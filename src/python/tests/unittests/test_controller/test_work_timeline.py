@@ -9,7 +9,7 @@ import pytest
 
 from controller.scan.multi_path_active_scanner import MultiPathActiveScanner
 from controller.scan.scanner_process import ScannerProcess
-import controller.model_updater as updater
+from controller import private_observation
 from model import ActiveProgressOverlay, ModelFile
 import tests.unittests.test_web.test_handler.test_model_api as web_fixture
 from web.handler.model_api import ModelApiHandler
@@ -27,7 +27,7 @@ def test_scoped_timeline_uses_actual_materialization_and_serialization(tmp_path)
                "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID":
                    ModelFile.build_file_id("item.bin", "pair-b") if mode == "unselected" else target,
                "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture if mode != "failing" else capture / "missing")}
-        updater._PRIVATE_STATUS_JOIN_STATE.clear()
+        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
         with patch.dict(os.environ, env):
             root = fixture._file("item.bin", "pair-a")
             root.state = ModelFile.State.DOWNLOADING
@@ -73,7 +73,7 @@ def test_scoped_timeline_uses_actual_materialization_and_serialization(tmp_path)
             assert target not in json.dumps(rows)
         if mode == "unselected":
             assert not list(capture.glob("status-join-*.jsonl"))
-        updater._PRIVATE_STATUS_JOIN_STATE.clear()
+        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     assert outcomes[0] == outcomes[1] == outcomes[2] == outcomes[3]
 
 
@@ -97,9 +97,9 @@ def test_scoped_projection_token_uses_the_captured_versions_outside_the_model_lo
             lock.release()
         return "a" * 24
 
-    with patch("controller.controller._private_terminal_target", return_value=(root.file_id, "pair-a", root.name)), \
+    with patch("controller.private_observation.terminal_target", return_value=(root.file_id, "pair-a", root.name)), \
             patch("controller.controller.secrets.token_hex", side_effect=generate_token), \
-            patch("controller.controller._private_terminal_emit") as emit:
+            patch("controller.private_observation.emit_terminal") as emit:
         result = fixture.controller.get_model_root_updates("pair-a", [root.file_id])
 
     assert [row["file_id"] for row in result["records"]] == [root.file_id]
@@ -108,7 +108,7 @@ def test_scoped_projection_token_uses_the_captured_versions_outside_the_model_lo
     assert result["_global_model_version"] == version
     assert result["_private_projection_ref"] == "a" * 24
     assert fixture.model.version > version
-    emit.assert_called_once_with(fixture.controller, root.file_id, "scoped_projection", {
+    emit.assert_called_once_with(root.file_id, "scoped_projection", {
         "source": {"source": "omitted"}, "projection_ref": "a" * 24,
         "scope_version": scope_version, "global_version": version,
     })

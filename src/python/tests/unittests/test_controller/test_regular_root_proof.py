@@ -6,6 +6,7 @@ import threading
 from unittest.mock import patch
 
 from common.path_pair import PathPair
+from controller import private_observation
 from controller.model_updater import ModelUpdater, _PendingCompletionPublication
 from controller.scan.local_scanner import LocalScanner
 from controller.scan.scanner_process import ScannerProcess
@@ -283,7 +284,6 @@ def test_enumerated_regular_root_disappearing_before_observation_never_grants_mo
 
 def test_regular_lineage_real_callsite_is_observational_and_selected(tmp_path):
     import json
-    import controller.model_updater as updater_module
     pair = 'pair-b'
     for mode in ('off', 'on', 'failure', 'unselected'):
         base = tmp_path / mode; base.mkdir()
@@ -294,7 +294,7 @@ def test_regular_lineage_real_callsite_is_observational_and_selected(tmp_path):
         env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '0' if mode == 'off' else '1',
                'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target,
                'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(journal)}
-        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
         with patch.dict(os.environ, env):
             # This exercises the same actual scanner, admission, Builder, gate and move assertions in all modes.
             test_regular_root_moves_while_unrelated_sibling_is_scanning(base)
@@ -329,19 +329,18 @@ def test_regular_lineage_real_callsite_is_observational_and_selected(tmp_path):
             assert lineage and all(item['state'] == 'not_visited' for item in lineage)
         elif mode == 'failure':
             assert not records
-    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
 
 def test_regular_lineage_reports_missing_selected_root(tmp_path):
     import json
-    import controller.model_updater as updater_module
     pair, name = 'pair-b', 'pending.bin'
     capture = tmp_path / 'capture'; capture.mkdir()
     base = tmp_path / 'case'; base.mkdir()
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1',
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': ModelFile.build_file_id(name, pair),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture)}
-    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     with patch.dict(os.environ, env):
         test_enumerated_regular_root_disappearing_before_observation_never_grants_move(base)
     rows = [json.loads(line) for path in capture.glob('status-join-*.jsonl')
@@ -350,12 +349,11 @@ def test_regular_lineage_reports_missing_selected_root(tmp_path):
                 and isinstance(row.get('source'), dict) and row['source'].get('outcome') == 'failure_lineage']
     assert any(item['state'] == 'failed' and item['root_outcome'] == 'missing_staging' and
                item['witness_accepted'] is False for item in failures)
-    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
 
 def test_regular_lineage_reports_sidecar_and_protected_intake(tmp_path):
     import json
-    import controller.model_updater as updater_module
     from controller.model_updater import _ProgressiveScanAccumulator
     for mode in ('sidecar', 'temporary', 'changed', 'protected'):
         base = tmp_path / mode; base.mkdir()
@@ -381,7 +379,7 @@ def test_regular_lineage_reports_sidecar_and_protected_intake(tmp_path):
         ])
         process = ScannerProcess(scanner, interval_in_ms=1, verbose=False)
         controller._Controller__local_scan_process = process
-        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
         try:
             with patch.dict(os.environ, env):
                 process.run_init()
@@ -415,16 +413,15 @@ def test_regular_lineage_reports_sidecar_and_protected_intake(tmp_path):
                 controller._Controller__move_from_staging.assert_not_called()
         finally:
             process.close_queues()
-    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
 
 def test_regular_lineage_records_stale_gate_without_changing_outcomes(tmp_path):
     import json
-    import controller.model_updater as updater_module
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1',
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': ModelFile.build_file_id('pending.bin', 'pair-b'),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(tmp_path)}
-    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     with patch.dict(os.environ, env):
         test_regular_root_pending_gate_rejects_stale_or_unsafe_evidence()
     rows = [json.loads(line) for path in tmp_path.glob('status-join-*.jsonl')
@@ -434,13 +431,12 @@ def test_regular_lineage_records_stale_gate_without_changing_outcomes(tmp_path):
     assert any(row['reason'] == 'current_observation_unavailable' and row['decision'] == 'held' for row in gates)
     assert any(row['reason'] == 'observation_not_after_retirement' and row['decision'] == 'held' for row in gates)
     assert any(row['reason'] == 'retirement_identity_unavailable_or_mismatch' for row in gates)
-    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
 
 def test_selected_post_start_scanner_errors_finish_lineage_without_changing_failure(tmp_path):
     import json
     import pytest
-    import controller.model_updater as updater_module
     from controller.scan.scanner_process import ScannerError
     from system.scanner import SystemScannerError
     pair, name = 'pair-b', 'pending.bin'
@@ -470,7 +466,7 @@ def test_selected_post_start_scanner_errors_finish_lineage_without_changing_fail
                         raise OSError('synthetic filesystem failure')
                     raise SystemScannerError('synthetic scanner failure')
                 return original(system_scanner, root)
-            updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+            private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
             try:
                 with patch.dict(os.environ, env), patch.object(SystemScanner, 'scan_single_if_present', fail_selected):
                     process.run_init()
@@ -506,12 +502,11 @@ def test_selected_post_start_scanner_errors_finish_lineage_without_changing_fail
                 process.close_queues()
     assert observed_results['os_error'] == [('returned', True)] * 3
     assert observed_results['scanner_error'] == [('raised', False)] * 3
-    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
 
 def test_regular_admission_distinguishes_incomplete_witness_from_absent(tmp_path):
     import json
-    import controller.model_updater as updater_module
     from controller.scan.scanner_process import ScannerResult
     pair, name = 'pair-b', 'pending.bin'
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1',
@@ -521,7 +516,7 @@ def test_regular_admission_distinguishes_incomplete_witness_from_absent(tmp_path
     scanner = LocalScanner(str(tmp_path), use_temp_file=False, path_pair_id=pair)
     process = ScannerProcess(scanner, interval_in_ms=1, verbose=False)
     controller._Controller__local_scan_process = process
-    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     try:
         with patch.dict(os.environ, env):
             process.run_init()
@@ -544,12 +539,11 @@ def test_regular_admission_distinguishes_incomplete_witness_from_absent(tmp_path
                    for row in admissions)
     finally:
         process.close_queues()
-        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
 
 def test_selected_failure_lineage_does_not_survive_new_requests(tmp_path):
     import json
-    import controller.model_updater as updater_module
     from controller.model_updater import _pop_scan_updates
     from controller.scan import MultiPathLocalScanner
     from controller.scan.scanner_process import ScannerError
@@ -573,7 +567,7 @@ def test_selected_failure_lineage_does_not_survive_new_requests(tmp_path):
         env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '0' if mode == 'off' else '1',
                'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': ModelFile.build_file_id('pending.bin', 'pair-a'),
                'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture)}
-        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
         original_scan = SystemScanner.scan_single_if_present
         original_names = SystemScanner.root_names
         original_multi_scan = MultiPathLocalScanner.scan
@@ -614,12 +608,11 @@ def test_selected_failure_lineage_does_not_survive_new_requests(tmp_path):
         finally:
             process.close_queues()
     assert modes[0] == modes[1] == modes[2] == [(True, 1, True), (True, 2, True), (True, 3, True)]
-    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
 
 def test_admission_does_not_attribute_unjoined_failure_lineage(tmp_path):
     import json
-    import controller.model_updater as updater_module
     from common.breadcrumb_trace import trace_session_digest
     from controller.model_updater import _pop_scan_updates
     from controller.scan.scanner_process import ScannerResult
@@ -632,7 +625,7 @@ def test_admission_does_not_attribute_unjoined_failure_lineage(tmp_path):
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1',
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': ModelFile.build_file_id('pending.bin', pair),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(tmp_path)}
-    updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     try:
         with patch.dict(os.environ, env):
             process.run_init()
@@ -655,4 +648,4 @@ def test_admission_does_not_attribute_unjoined_failure_lineage(tmp_path):
         assert not any(row['phase'] == 'terminal_regular_admission' for row in rows)
     finally:
         process.close_queues()
-        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()

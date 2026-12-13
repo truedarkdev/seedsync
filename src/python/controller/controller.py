@@ -16,7 +16,6 @@ import hashlib
 import json
 import os
 import posixpath
-import stat
 import time
 import errno
 import tempfile
@@ -162,9 +161,9 @@ from .lftp_operation_settlement import (
 )
 from .validate import ValidateProcess
 from .bounded_render import OrdinaryStopPeerProgress, _PositiveStatusRows
+from . import private_observation
 from .model_updater import (
-    ModelUpdater, _AutomaticMoveBoundary, _private_terminal_target, _private_terminal_emit,
-    _private_status_join_incomplete, _current_final_presentation_binding,
+    ModelUpdater, _AutomaticMoveBoundary, _current_final_presentation_binding,
 )
 from . import stop_trace
 from .poll_trace import PollTrace
@@ -4342,7 +4341,7 @@ class Controller:
         without rescanning the selected scope.
         """
         try:
-            selected = _private_terminal_target()
+            selected = private_observation.terminal_target()
         except Exception:
             selected = None
         root_ids = prepare_model_root_updates(scope_id, file_ids)
@@ -4354,7 +4353,7 @@ class Controller:
             try:
                 projection_ref = secrets.token_hex(12)
                 result["_private_projection_ref"] = projection_ref
-                _private_terminal_emit(self, selected[0], "scoped_projection", {
+                private_observation.emit_terminal(selected[0], "scoped_projection", {
                     "source": diagnostic_source, "projection_ref": projection_ref,
                     "scope_version": result["model_version"],
                     "global_version": result["_global_model_version"],
@@ -5595,17 +5594,6 @@ class Controller:
             return claim
         return None
 
-    @staticmethod
-    def __private_terminal_nofollow(path: str) -> dict[str, object]:
-        try:
-            value = os.lstat(path)
-            return {"present": True, "device": str(value.st_dev), "inode": str(value.st_ino),
-                    "mode": stat.S_IFMT(value.st_mode), "size": str(value.st_size)}
-        except FileNotFoundError:
-            return {"present": False}
-        except OSError:
-            return {"present": None}
-
     def __move_from_staging(
             self,
             name: str,
@@ -5617,51 +5605,20 @@ class Controller:
             retired_collision: RetiredRetryCollision | None = None,
             retry_first_claim: RetryFirstClaim | None = None,
     ) -> MoveFromStagingResult:
-        selected = _private_terminal_target()
-        target = None
-        capture = False
-        operation = None
-        try:
-            target = ModelFile.build_file_id(name, path_pair_id) if selected is not None else None
-            capture = selected is not None and selected[0] == target
-            operation = secrets.token_hex(8) if capture else None
-        except Exception:
-            if selected is not None:
-                _private_status_join_incomplete(self, selected[0], "terminal_move_begin")
-        if capture:
-            try:
-                caller = sys._getframe(1).f_code.co_name
-                owner = caller if caller in {"run_reserved_automatic_move", "_update_once_impl", "_finalize_staging_child",
-                                             "__queue_collision_preflight", "__process_commands_impl"} else "other"
-                _private_terminal_emit(self, target, "move_begin", {
-                    "operation": operation, "owner": owner,
-                    "automatic_boundary": automatic_move_boundary is not None,
-                    "collision_proof": require_collision_proof,
-                })
-            except Exception:
-                _private_status_join_incomplete(self, target, "terminal_move_begin")
+        observation = private_observation.ScopedMoveObservation.start(
+            name, path_pair_id, automatic=automatic_move_boundary is not None, collision_proof=require_collision_proof,
+        )
         result = None
-        returned = False
-        terminal_paths: list[str] = []
         try:
             result = self.__move_from_staging_impl(
                 name, path_pair_id, require_collision_proof, anchored_paths, automatic_move_boundary,
-                retirement_journal_enabled=retirement_journal_enabled, terminal_operation=operation,
-                terminal_paths=terminal_paths, retired_collision=retired_collision, retry_first_claim=retry_first_claim,
+                retirement_journal_enabled=retirement_journal_enabled, observation=observation,
+                retired_collision=retired_collision, retry_first_claim=retry_first_claim,
             )
-            returned = True
             return result
         finally:
-            if capture:
-                try:
-                    _private_terminal_emit(self, target, "move_result", {
-                        "operation": operation, "result": getattr(result, "name", None),
-                        "exception": not returned,
-                        "source": self.__private_terminal_nofollow(terminal_paths[0]) if len(terminal_paths) == 2 else None,
-                        "destination": self.__private_terminal_nofollow(terminal_paths[1]) if len(terminal_paths) == 2 else None,
-                    })
-                except Exception:
-                    _private_status_join_incomplete(self, target, "terminal_move_result")
+            if observation is not None:
+                observation.finish(result)
 
     def __move_from_staging_impl(
             self,
@@ -5670,8 +5627,8 @@ class Controller:
             require_collision_proof: bool = False,
             anchored_paths: Optional[Tuple[str, str, str, str]] = None,
             automatic_move_boundary: Optional[object] = None,
-            *, retirement_journal_enabled: bool = True, terminal_operation: Optional[str] = None,
-            terminal_paths: Optional[list[str]] = None,
+            *, retirement_journal_enabled: bool = True,
+            observation: private_observation.ScopedMoveObservation | None = None,
             retired_collision: RetiredRetryCollision | None = None,
             retry_first_claim: RetryFirstClaim | None = None,
     ) -> MoveFromStagingResult:
@@ -5689,17 +5646,8 @@ class Controller:
                 native_children.overlaps(src, dst, native_owner):
             return Controller.MoveFromStagingResult.DEFERRED
 
-        if terminal_operation is not None:
-            try:
-                if terminal_paths is not None:
-                    terminal_paths.extend((src, dst))
-                _private_terminal_emit(self, ModelFile.build_file_id(name, path_pair_id), "move_identity_before", {
-                    "operation": terminal_operation, "source": self.__private_terminal_nofollow(src),
-                    "destination": self.__private_terminal_nofollow(dst),
-                })
-            except Exception:
-                _private_status_join_incomplete(self, ModelFile.build_file_id(name, path_pair_id),
-                                                "terminal_move_identity_before")
+        if observation is not None:
+            observation.observe_paths(src, dst)
 
         trace_file_id = ModelFile.build_file_id(name, path_pair_id)
         required_collision_sources = None

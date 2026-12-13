@@ -421,6 +421,11 @@ class ModelBuilder:
         """Return the admitted Local root without substituting Active or Final presentation."""
         return self.__local_file(file_id)
 
+    def retained_path_pair_sources(self, pair: str, root_id: str) -> dict[str, Optional[SystemFile]]:
+        """Look up one exact root on each retained side; an unavailable side has no key."""
+        return {side: buckets[pair].get(root_id) for side, buckets in
+                (("local", self.__local_files_by_pair), ("remote", self.__remote_files_by_pair)) if pair in buckets}
+
     def has_verified_final_folder_identity(self, file_id: str) -> bool:
         """Prove all remote leaves are in Final using the authoritative local scan."""
         remote, local = self.__remote_file(file_id), self.__local_file(file_id)
@@ -8600,10 +8605,10 @@ class ModelBuilder:
         self.__check_persist_authority(model_file, incomplete_children)
         if terminal_trace:
             try:
-                from .model_updater import _private_terminal_emit, _private_terminal_target, _private_status_join_incomplete
-                selected = _private_terminal_target()
+                from . import private_observation
+                selected = private_observation.terminal_target()
                 if selected is not None and model_file.file_id == selected[0]:
-                    _private_terminal_emit(self, selected[0], "builder_persist", {
+                    private_observation.emit_terminal(selected[0], "builder_persist", {
                         "local_present": local is not None,
                         "local_size": model_file.local_size,
                         "remote_present": self.__remote_file(model_file.file_id) is not None,
@@ -8618,7 +8623,7 @@ class ModelBuilder:
             except Exception:
                 try:
                     if selected is not None:
-                        _private_status_join_incomplete(self, selected[0], "terminal_builder_persist")
+                        private_observation.incomplete(selected[0], "terminal_builder_persist")
                 except Exception:
                     pass
         if lifecycle_subject:

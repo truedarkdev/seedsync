@@ -267,8 +267,8 @@ class Model:
         selected = None
         try:
             if os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") == "1":
-                from controller.model_updater import _private_terminal_target
-                selected = _private_terminal_target()
+                from controller import private_observation
+                selected = private_observation.terminal_target()
             if selected is not None and selected[0] == file.file_id:
                 if not hasattr(self, "_Model__private_publication_ref"):
                     self.__private_publication_ref = secrets.token_hex(12)

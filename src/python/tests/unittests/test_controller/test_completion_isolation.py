@@ -13,6 +13,7 @@ from common.path_pair import PathPair
 from controller import placement_completion, placement_publication
 from controller.controller import Controller, _MoveMutationTracker
 import controller.model_updater as updater_module
+from controller import private_observation
 from controller.model_updater import ModelUpdater, _AutomaticMoveBoundary
 from controller.placement_completion import MoveBinding
 from controller.move_copy_ownership import AutomaticCopyPlacement
@@ -414,7 +415,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
             publication_errors.append(error)
             raise
     try:
-        with patch.dict(os.environ,env), patch.dict(updater_module._PRIVATE_STATUS_JOIN_STATE, {}, clear=True), \
+        with patch.dict(os.environ,env), patch.dict(private_observation._PRIVATE_STATUS_JOIN_STATE, {}, clear=True), \
                 patch.object(updater_module, "_pending_regular_proof_current", side_effect=current_proof), \
                 patch.object(active_scanner, "set_pending_regular_requests", side_effect=set_requests), \
                 patch.object(SystemScanner,'scan_single_if_present',block), \

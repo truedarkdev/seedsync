@@ -15,6 +15,7 @@ import bottle
 import pytest
 
 import controller.model_updater as updater
+from controller import private_observation
 from controller.model_updater import _pop_scan_updates
 from controller.scan import LocalScanner, MultiPathLocalScanner, MultiPathRemoteScanner, RemoteScanner, ScannerProcess
 from controller.scan.scanner_process import _create_scanner_worker
@@ -42,7 +43,7 @@ def test_nested_selected_tree_survives_scanner_intake(tmp_path, side):
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1',
            'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     with patch.dict(os.environ, env):
         scanner = MultiPathLocalScanner([LocalScanner(str(final), True, str(stage), path_pair_id=pair)])
         process = ScannerProcess(scanner, 0, False)
@@ -53,7 +54,7 @@ def test_nested_selected_tree_survives_scanner_intake(tmp_path, side):
         process._ScannerProcess__run_inline_scan()
         result = _pop_scan_updates(controller, side, process)
         assert result is not None
-        updater._private_terminal_scan(controller, result, side)
+        private_observation.record_scan(result, side)
         process.close_queues()
     records = rows(capture)
     intake = next(row for row in records if row['phase'] == 'terminal_' + side + '_scan_intake')
@@ -70,9 +71,9 @@ def test_fingerprint_only_scan_does_not_claim_selected_leaf_absence(tmp_path):
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
     scan = SimpleNamespace(files=[], scanned_path_pair_ids={pair}, unknown_path_pair_ids=set(),
                            completed_path_pair_ids={pair}, unchanged_root_fingerprints_by_pair={pair: {'root': 'digest'}})
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     with patch.dict(os.environ, env):
-        updater._private_terminal_scan(SimpleNamespace(), scan, 'remote')
+        private_observation.record_scan(scan, 'remote')
     intake = next(row for row in rows(tmp_path) if row['phase'] == 'terminal_remote_scan_intake')
     assert intake['selected_tree'] == {'state': 'unobserved', 'reason': 'fingerprint_only'}
 
@@ -84,9 +85,9 @@ def test_unknown_pair_without_root_is_not_absent(tmp_path):
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
     scan = SimpleNamespace(files=[], scanned_path_pair_ids={pair}, unknown_path_pair_ids={pair},
                            completed_path_pair_ids=set(), unchanged_root_fingerprints_by_pair={})
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     with patch.dict(os.environ, env):
-        updater._private_terminal_scan(SimpleNamespace(), scan, 'local')
+        private_observation.record_scan(scan, 'local')
     intake = next(row for row in rows(tmp_path) if row['phase'] == 'terminal_local_scan_intake')
     assert intake['selected_tree']['state'] == 'unknown'
 
@@ -98,8 +99,8 @@ def test_unknown_pair_missing_nested_segments_remain_unknown():
     non_directory = SystemFile('file', 1, False)
     root.add_child(non_directory)
     for path in ('root/missing/child', 'root/file/child'):
-        assert updater._private_terminal_tree_observation([root], pair, path, pair_unknown=True)['state'] == 'unknown'
-        assert updater._private_terminal_tree_observation([root], pair, path, pair_unknown=False)['state'] == 'absent'
+        assert private_observation.tree_snapshot([root], pair, path, pair_unknown=True)['state'] == 'unknown'
+        assert private_observation.tree_snapshot([root], pair, path, pair_unknown=False)['state'] == 'absent'
 
 
 def test_scan_observer_failure_marks_capture_incomplete(tmp_path):
@@ -112,8 +113,8 @@ def test_scan_observer_failure_marks_capture_incomplete(tmp_path):
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1', 'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
     with patch.dict(os.environ, env), \
-            patch.object(updater, '_private_terminal_tree_observation', side_effect=RuntimeError('synthetic')), \
-            patch.object(updater, '_private_status_join_incomplete') as incomplete:
+            patch.object(private_observation, 'tree_snapshot', side_effect=RuntimeError('synthetic')), \
+            patch.object(private_observation, 'incomplete') as incomplete:
         scanner = MultiPathLocalScanner([LocalScanner(str(final), True, str(stage), path_pair_id=pair)])
         process = ScannerProcess(scanner, 0, False)
         controller = SimpleNamespace(logger=logging.getLogger('test'),
@@ -123,7 +124,7 @@ def test_scan_observer_failure_marks_capture_incomplete(tmp_path):
         process._ScannerProcess__run_inline_scan()
         assert _pop_scan_updates(controller, 'local', process) is not None
         process.close_queues()
-    assert any(call.args[2] == 'terminal_scan_event' for call in incomplete.call_args_list)
+    assert any(call.args[1] == 'terminal_scan_event' for call in incomplete.call_args_list)
 
 
 def test_reconciliation_observation_failure_marks_capture_incomplete(tmp_path):
@@ -133,10 +134,10 @@ def test_reconciliation_observation_failure_marks_capture_incomplete(tmp_path):
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
     fixture = TestModelUpdater('test_joint_noop_successor_records_fresh_pair_authority_tokens')
     with patch.dict(os.environ, env), \
-            patch.object(updater, '_private_terminal_tree_observation', side_effect=RuntimeError('synthetic')), \
-            patch.object(updater, '_private_status_join_incomplete') as incomplete:
+            patch.object(private_observation, 'tree_snapshot', side_effect=RuntimeError('synthetic')), \
+            patch.object(private_observation, 'incomplete') as incomplete:
         fixture.test_joint_noop_successor_records_fresh_pair_authority_tokens()
-    assert any(call.args[2] == 'terminal_reconciliation' for call in incomplete.call_args_list)
+    assert any(call.args[1] == 'terminal_reconciliation' for call in incomplete.call_args_list)
 
 
 def test_remote_scanner_actual_decode_through_process_intake(tmp_path):
@@ -150,7 +151,7 @@ def test_remote_scanner_actual_decode_through_process_intake(tmp_path):
     output = subprocess.check_output([sys.executable, scanfs, str(remote)])
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1', 'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     with patch.dict(os.environ, env), patch('controller.scan.remote_scanner.Sshcp') as ssh:
         ssh.return_value.shell.return_value = output
         ssh.return_value.shell_stream = None
@@ -166,7 +167,7 @@ def test_remote_scanner_actual_decode_through_process_intake(tmp_path):
         result = _pop_scan_updates(controller, 'remote', process)
         assert result is not None and not result.failed
         assert [(item.name, item.path_pair_id) for item in result.files] == [('root', pair)]
-        updater._private_terminal_scan(controller, result, 'remote')
+        private_observation.record_scan(result, 'remote')
         process.close_queues()
     intake = next(row for row in rows(capture) if row['phase'] == 'terminal_remote_scan_intake')
     assert intake['selected_tree']['state'] == 'present'
@@ -197,12 +198,14 @@ def test_retained_sources_distinguish_missing_local_from_remote_only_publication
     controller = SimpleNamespace(_Controller__model_lock=RLock(), _Controller__model=model,
                                  _model_file_page_record_with_overlay=lambda item: {
                                      'local_size': item.local_size, 'remote_size': item.remote_size})
-    missing = updater._private_terminal_retained_snapshot(controller, builder, selected)
+    missing = private_observation.retained_snapshot(model, controller._model_file_page_record_with_overlay,
+                                                    builder.retained_path_pair_sources, selected)
     assert missing['local']['state'] == 'absent'
     assert missing['remote']['state'] == 'present'
     assert missing['model_view']['local_size'] is None
     builder.set_local_files([source()])
-    retained = updater._private_terminal_retained_snapshot(controller, builder, selected)
+    retained = private_observation.retained_snapshot(model, controller._model_file_page_record_with_overlay,
+                                                    builder.retained_path_pair_sources, selected)
     assert retained['local']['state'] == 'present'
     assert retained['model_view']['local_size'] is None
     assert retained['model_view']['remote_size'] == 7
@@ -226,7 +229,10 @@ def test_nested_model_view_matches_actual_child_api_after_live_divergence():
                                   params={'parent_file_id': parent_id})
     record = response.json['records'][0]
     selected = (child.file_id, pair, 'root/child.bin')
-    snapshot = updater._private_terminal_retained_snapshot(fixture.controller, ModelBuilder(), selected)
+    snapshot = private_observation.retained_snapshot(
+        fixture.model, fixture.controller._model_file_page_record_with_overlay,
+        ModelBuilder().retained_path_pair_sources, selected,
+    )
     assert snapshot['model_view']['basis'] == 'child_api_live'
     assert snapshot['model_view']['local_size'] == record['local_size'] == 3
     assert snapshot['model_view']['remote_size'] == record['remote_size'] == 7
@@ -243,8 +249,10 @@ def test_root_model_view_matches_actual_roots_api_after_live_divergence():
     fixture.model.add_file(root)
     root.local_size = 3
     record = fixture.client.get('/server/model/v1/pairs/pair-a/roots').json['records'][0]
-    snapshot = updater._private_terminal_retained_snapshot(
-        fixture.controller, ModelBuilder(), (root.file_id, pair, 'root.bin'))
+    snapshot = private_observation.retained_snapshot(
+        fixture.model, fixture.controller._model_file_page_record_with_overlay,
+        ModelBuilder().retained_path_pair_sources, (root.file_id, pair, 'root.bin'),
+    )
     assert snapshot['model_view']['basis'] == 'root_api_live'
     assert snapshot['model_view']['local_size'] == record['local_size'] == 3
     assert snapshot['model_view']['remote_size'] == record['remote_size'] == 7
@@ -263,7 +271,7 @@ def test_real_scanner_ipc_and_parent_admission(tmp_path, mode, execution):
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '0' if mode == 'disabled' else '1',
            'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     with patch.dict(os.environ, env):
         local = LocalScanner(str(final), True, str(stage), path_pair_id=pair)
         scanner = MultiPathLocalScanner([local]) if execution == 'inline' else local
@@ -324,7 +332,7 @@ def test_real_scanner_ipc_and_parent_admission(tmp_path, mode, execution):
             assert source['staging']['candidate_outcome'] == 'not_observed'
         raw = json.dumps(actual)
         assert name not in raw and pair not in raw and str(tmp_path) not in raw
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
 
 def test_source_identity_keeps_wide_integers_and_reports_stat_failure(tmp_path):
@@ -386,7 +394,7 @@ def test_hidden_witness_uses_full_existing_manifest_only(tmp_path, mode):
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '0' if mode == 'disabled' else '1',
            'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     with patch.dict(os.environ, env), patch('os.scandir', side_effect=counted_scandir):
         scanner = MultiPathLocalScanner([LocalScanner(str(final), True, path_pair_id=pair)])
         process = ScannerProcess(scanner, 0, False)
@@ -427,7 +435,7 @@ def test_hidden_witness_uses_full_existing_manifest_only(tmp_path, mode):
                        for item in witness['hidden_candidates']) <= 1024
     if mode == 'disabled':
         assert attempts == []
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
 
 def test_sse_actual_rendered_envelope_survives_background_and_failure(tmp_path):
@@ -439,14 +447,14 @@ def test_sse_actual_rendered_envelope_survives_background_and_failure(tmp_path):
     handler = ModelApiHandler(owner)
     payload = {'records': [{'file_id': target, 'path_pair_id': pair, 'state': 'downloaded',
                             'local_size': 2**53 + 1}], 'model_version': 3}
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     with patch.dict(os.environ, env):
         render = lambda: handler._ModelApiHandler__sse('scoped', 'model-page', payload, 3, 7, pair, 7)
         first = render()
         for _ in range(1000):
-            updater._private_terminal_emit(owner, target, 'background', {'size': 2**53 + 1})
+            private_observation.emit_terminal(target, 'background', {'size': 2**53 + 1})
         last = render()
-        with patch('web.handler.model_api._private_terminal_emit', side_effect=OSError('test')):
+        with patch('controller.private_observation.emit_terminal', side_effect=OSError('test')):
             assert render() == first
     result = rows(tmp_path)
     emitted = [row for row in result if row['phase'] == 'terminal_scoped_sse_produced']
@@ -455,10 +463,10 @@ def test_sse_actual_rendered_envelope_survives_background_and_failure(tmp_path):
     assert all(row['local_size'] == str(2**53 + 1) and row['state'] == 'downloaded' for row in emitted)
     assert first == last and result[-1]['phase'] == 'capture_incomplete'
     assert name not in json.dumps(result) and pair not in json.dumps(result)
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
 
-@pytest.mark.parametrize('mode', ['disabled', 'enabled', 'failure'])
+@pytest.mark.parametrize('mode', ['disabled', 'enabled', 'failure', 'selector_failure'])
 def test_real_scoped_stream_yield_matches_finalized_sink(tmp_path, mode):
     from tests.unittests.test_web.test_handler.test_model_api import TestModelApi
     final, capture = tmp_path / 'final', tmp_path / 'capture'
@@ -469,7 +477,7 @@ def test_real_scoped_stream_yield_matches_finalized_sink(tmp_path, mode):
     env = {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '0' if mode == 'disabled' else '1',
            'SEEDSYNC_PRIVATE_STATUS_JOIN_DIR': str(capture),
            'SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID': target}
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     fixture = TestModelApi()
     fixture.setUp()
     controller = fixture.controller
@@ -503,7 +511,10 @@ def test_real_scoped_stream_yield_matches_finalized_sink(tmp_path, mode):
         with patch.dict(os.environ, {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '0'}):
             reference_update = next(reference)
         if mode == 'failure':
-            with patch('web.handler.model_api._private_terminal_emit', side_effect=OSError('synthetic')):
+            with patch('controller.private_observation.emit_terminal', side_effect=OSError('synthetic')):
+                update = next(stream)
+        elif mode == 'selector_failure':
+            with patch.object(private_observation, 'terminal_target', side_effect=OSError('synthetic')):
                 update = next(stream)
         else:
             update = next(stream)
@@ -538,9 +549,10 @@ def test_real_scoped_stream_yield_matches_finalized_sink(tmp_path, mode):
             assert sse_rows[1]['state'] == 'deleted'
         else:
             assert len(sse_rows) == 1 and sink[-1]['phase'] == 'capture_incomplete'
+            assert sink[-1]['failed_phase'] == 'terminal_scoped_sse_produced'
         raw = json.dumps(sink)
         assert name not in raw and pair not in raw and str(tmp_path) not in raw
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
 
 @pytest.mark.parametrize("mode", ["enabled", "failure", "disabled"])
@@ -591,17 +603,17 @@ def test_selected_effective_build_records_nested_source_and_publication(tmp_path
         "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture),
         "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
     }
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     remote_process = None
     stream_calls = []
     try:
-        original_emit = updater._private_terminal_emit
-        def emit(owner, target_id, phase, details):
+        original_emit = private_observation.emit_terminal
+        def emit(target_id, phase, details, **options):
             if mode == "failure" and phase == "effective_build":
                 raise OSError("synthetic recorder failure")
-            return original_emit(owner, target_id, phase, details)
+            return original_emit(target_id, phase, details, **options)
         with patch("controller.scan.remote_scanner.Sshcp") as ssh, patch.dict(os.environ, env), \
-                patch.object(updater, "_private_terminal_emit", side_effect=emit):
+                patch.object(private_observation, "emit_terminal", side_effect=emit):
             ssh.return_value.shell.return_value = b""
 
             def shell_stream(command, on_chunk, *, retain_output=True):
@@ -742,15 +754,15 @@ def test_selected_regular_scanner_stat_to_publication(tmp_path, mode):
         "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": (ModelFile.build_file_id("root", "other-pair")
             if mode == "unselected" else "invalid" if mode == "malformed" else target),
     }
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     remote_process = None
     stream_calls = []
     try:
-        original_emit = updater._private_terminal_emit
-        def emit(owner, target_id, phase, details):
+        original_emit = private_observation.emit_terminal
+        def emit(target_id, phase, details, **options):
             if mode == "failure" and phase == "effective_build":
                 raise OSError("synthetic recorder failure")
-            return original_emit(owner, target_id, phase, details)
+            return original_emit(target_id, phase, details, **options)
         from system import SystemScanner
         original_create = SystemScanner._SystemScanner__create_system_file
         class StatProxy:
@@ -782,7 +794,7 @@ def test_selected_regular_scanner_stat_to_publication(tmp_path, mode):
                 return {"state": "observation_failed"}
             return original_stat(scanner)
         with patch("controller.scan.remote_scanner.Sshcp") as ssh, patch.dict(os.environ, env), \
-                patch.object(updater, "_private_terminal_emit", side_effect=emit), \
+                patch.object(private_observation, "emit_terminal", side_effect=emit), \
                 patch.object(SystemScanner, "private_terminal_stat", stat_observation), \
                 patch.object(SystemScanner, "_SystemScanner__create_system_file", create):
             ssh.return_value.shell.return_value = b""
@@ -951,7 +963,7 @@ def test_selected_regular_final_and_staging_stat_at_actual_admission(tmp_path, k
     controller = SimpleNamespace(logger=logging.getLogger("test"),
         _Controller__context=SimpleNamespace(breadcrumb_trace=None),
         _Controller__path_pairs_by_id={pair: object()})
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     from system import SystemScanner
     original_create = SystemScanner._SystemScanner__create_system_file
     class WideStat:

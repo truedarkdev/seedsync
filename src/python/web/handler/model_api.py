@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 from collections import OrderedDict
 import json
 import re
@@ -31,7 +30,7 @@ from controller.controller import (
     ModelPageCursorError,
     ModelPageBusyError,
 )
-from controller.model_updater import _private_terminal_target, _private_terminal_emit, _private_status_join_incomplete
+from controller import private_observation
 from model import IModelListener, ModelFile
 from ..web_app import IHandler, StreamShutdown, WebApp
 
@@ -91,7 +90,7 @@ class ScopedModelListener(IModelListener):
         if scope_id != self.__scope_id:
             return
         try:
-            selected = _private_terminal_target()
+            selected = private_observation.terminal_target()
             selected_event = selected is not None and file_id == selected[0] and scope_id == selected[1]
         except Exception:
             selected = None
@@ -130,7 +129,7 @@ class ScopedModelListener(IModelListener):
                     pass
         try:
             if selected_event and selected is not None:
-                _private_terminal_emit(self, selected[0], "scoped_enqueue", {
+                private_observation.emit_terminal(selected[0], "scoped_enqueue", {
                     "scope_version": version, "origin_global_version": global_version,
                     "boundary_wall_ns": str(boundary_wall_ns),
                     "boundary_monotonic_ns": str(boundary_monotonic_ns),
@@ -155,7 +154,7 @@ class ScopedModelListener(IModelListener):
 
     def take_next_event(self) -> Optional[dict[str, object]]:
         try:
-            selected = _private_terminal_target()
+            selected = private_observation.terminal_target()
         except Exception:
             selected = None
         with self.__lock:
@@ -202,7 +201,7 @@ class ScopedModelListener(IModelListener):
             event["_private_selected_origin"] = selected_origin
             event["_private_selected_version"] = selected_version
             try:
-                _private_terminal_emit(self, selected[0], "scoped_dequeue", {
+                private_observation.emit_terminal(selected[0], "scoped_dequeue", {
                     "scope_version": selected_version, "origin_global_version": selected_origin,
                     "coalesced_count": len(changes),
                     "boundary_wall_ns": str(boundary_wall_ns),
@@ -611,35 +610,12 @@ class ModelApiHandler(IHandler):
             ):
                 serialization_start_admitted = True
         rendered = self.__record_duration(serialization_metric, format_event)
-        if scoped and (selected := _private_terminal_target()) is not None and scope_id == selected[1]:
-            try:
-                target = selected[0]
-                records = payload.get("records")
-                matches = [record for record in records if isinstance(record, dict) and
-                           record.get("file_id") == target and record.get("path_pair_id") == selected[1]] \
-                    if isinstance(records, list) else []
-                record = matches[0] if len(matches) == 1 else None
-                removed = payload.get("removed_file_ids")
-                state = record.get("state") if record is not None else None
-                allowed_states = {"default", "deleted", "stopped", "queued", "downloading", "downloaded", "extracting", "extracted",
-                                  "validating", "validated", "corrupt", "moving", "move_failed"}
-                _private_terminal_emit(self.__controller, target, "scoped_sse_produced", {
-                    "event": event if event in {"model-page", "model-invalidate", "model-reset"} else "other",
-                    "scope_version": version, "global_version": global_model_version,
-                    "origin_global_version": lineage_model_version,
-                    "selected_origin_global_version": private_selected_origin,
-                    "selected_origin_scope_version": private_selected_version,
-                    "projection_ref": private_projection_ref,
-                    "bytes_sha256": hashlib.sha256(rendered.encode("utf-8")).hexdigest(),
-                    "bytes_length": len(rendered.encode("utf-8")), "target_count": len(matches),
-                    "target_removed": target in removed if isinstance(removed, list) else None,
-                    "state": state if state in allowed_states else None,
-                    "local_size": str(record["local_size"]) if record is not None and type(record.get("local_size")) is int else None,
-                    "transferred_size": str(record["transferred_size"]) if record is not None and type(record.get("transferred_size")) is int else None,
-                    "download_progress": record.get("download_progress") if record is not None else None,
-                })
-            except Exception:
-                _private_status_join_incomplete(self.__controller, selected[0], "terminal_scoped_sse_produced")
+        if scoped:
+            private_observation.record_scoped_sse(
+                scope_id, event, payload, rendered, scope_version=version, global_version=global_model_version,
+                origin_global_version=lineage_model_version, selected_origin_global_version=private_selected_origin,
+                selected_origin_scope_version=private_selected_version, projection_ref=private_projection_ref,
+            )
         if progress_started_ns is not None and progress_trace is not None:
             duration_ms = max(0, int((time.monotonic_ns() - progress_started_ns) / 1_000_000))
             progress_trace.record(

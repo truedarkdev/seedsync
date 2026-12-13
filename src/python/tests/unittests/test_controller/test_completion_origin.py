@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import controller.model_updater as updater
+from controller import private_observation
 from controller.scan import LocalScanner, MultiPathLocalScanner, MultiPathRemoteScanner, RemoteScanner, ScannerProcess
 from model import ModelFile
 from controller import ModelBuilder
@@ -84,7 +85,7 @@ def test_root_retry_gate(tmp_path, kind):
         "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture),
         "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
     }
-    updater._PRIVATE_STATUS_JOIN_STATE.clear()
+    private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
     remote_process = None
     stream_calls = []
     try:

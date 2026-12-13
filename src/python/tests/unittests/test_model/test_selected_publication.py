@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from common.breadcrumb_trace import BreadcrumbTraceCollector, opaque_trace_correlation
+from controller import private_observation
 from controller import Controller, ControllerPersist
 from model import ModelFile
 import tests.unittests.test_controller.test_controller as controller_fixture
@@ -31,10 +32,9 @@ def test_selected_downloaded_rollback_finalized(mode, tmp_path):
     with patch.dict('os.environ', env), patch('controller.controller.create_transfer_backend', return_value=MagicMock()):
         controller = Controller(context, ControllerPersist())
         model = controller._Controller__model
-        with patch('controller.model_updater._private_terminal_target',
+        with patch('controller.private_observation.terminal_target',
                    side_effect=RuntimeError('unavailable') if mode == 'selector_failure' else None,
-                   wraps=None if mode == 'selector_failure' else __import__(
-                       'controller.model_updater', fromlist=['_private_terminal_target'])._private_terminal_target):
+                   wraps=None if mode == 'selector_failure' else private_observation.terminal_target):
             model.add_file(_root('selected', ModelFile.State.DOWNLOADED))
             model.add_file(_root('other', ModelFile.State.DOWNLOADED))
             model.add_file(_root('selected', ModelFile.State.DOWNLOADED, 'pair-b'))
@@ -69,7 +69,7 @@ def test_selected_witness_failure_does_not_change_publication(failure):
     model.set_completion_provenance_diagnostics(gate, recorder)
     selected = ModelFile.build_file_id('selected', 'pair-a')
     with patch.dict('os.environ', {'SEEDSYNC_PRIVATE_TERMINAL_JOIN': '1'}), \
-            patch('controller.model_updater._private_terminal_target',
+            patch('controller.private_observation.terminal_target',
                   return_value=(selected, 'pair-a', 'selected')):
         model.add_file(_root('selected', ModelFile.State.DOWNLOADED))
         model.update_file(_root('selected', ModelFile.State.DEFAULT))

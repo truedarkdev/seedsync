@@ -16,7 +16,6 @@ import hashlib
 import json
 import logging
 import os
-import secrets
 import stat
 import time
 from collections import Counter, OrderedDict
@@ -25,7 +24,7 @@ from functools import cache, partial
 from itertools import islice
 from types import SimpleNamespace
 from enum import Enum
-from threading import Lock, RLock, get_ident
+from threading import Lock, RLock
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Mapping, Optional, Sequence, TYPE_CHECKING, cast
 
@@ -93,6 +92,7 @@ from transfer import RcloneTransferBackend
 
 from common.exclude_patterns import filter_excluded_files
 
+from . import private_observation
 from .archive_trace import ArchiveTrace
 from .child_placement import ChildPlacementSource
 from .active_progress_trace import ActiveProgressTrace
@@ -169,319 +169,6 @@ from .settled_copy_recovery import CopyRecoverySource
 
 # This private, opt-in stream is separate from the lossy breadcrumb queue.
 # A full file-id selector is required; no paths or raw selector are persisted.
-_PRIVATE_STATUS_JOIN_LOCK = Lock()
-_PRIVATE_STATUS_JOIN_STATE: dict[str, object] = {}
-_PRIVATE_STATUS_JOIN_LIMIT = 2 * 1024 * 1024
-_PRIVATE_TERMINAL_JOIN_LIMIT = 32 * 1024 * 1024
-
-
-def _private_status_join_target() -> Optional[str]:
-    directory = os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_DIR")
-    target = os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID")
-    return target if directory and target else None
-
-
-def _private_terminal_target() -> Optional[tuple[str, str, str]]:
-    """Select one exact pair/root for the opt-in terminal join."""
-    if os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") != "1":
-        return None
-    target = _private_status_join_target()
-    try:
-        parts = json.loads(target) if target else None
-        if isinstance(parts, list) and len(parts) == 2 and all(type(x) is str and x for x in parts) and \
-                ModelFile.build_file_id(parts[1], parts[0]) == target:
-            return target, parts[0], parts[1]
-    except (TypeError, ValueError):
-        pass
-    return None
-
-
-def _private_terminal_emit(owner: object, target: str, phase: str, details: dict[str, object]) -> None:
-    try:
-        selected = _private_terminal_target()
-        if selected is not None and selected[0] == target:
-            def decimal_sizes(value: object) -> object:
-                if isinstance(value, dict):
-                    return {key: str(item) if isinstance(key, str) and
-                            (key == "size" or key.endswith("_size")) and type(item) is int
-                            else decimal_sizes(item) for key, item in value.items()}
-                if isinstance(value, list):
-                    return [decimal_sizes(item) for item in value]
-                return value
-            _private_status_join(owner, target, "terminal_" + phase,
-                                 {"thread": str(get_ident()), **cast(dict[str, object], decimal_sizes(details))})
-    except Exception:
-        _private_status_join_incomplete(owner, target, "terminal_" + phase)
-
-
-def _private_pending_join_emit(owner: object, target: str, phase: str, details: dict[str, object]) -> None:
-    """Deduplicate unchanged selected pending snapshots without changing routing."""
-    try:
-        if _private_terminal_target() is None:
-            return
-        fingerprint = json.dumps({key: value for key, value in details.items() if key != "poll"},
-                                 sort_keys=True, separators=(",", ":"))
-        with _PRIVATE_STATUS_JOIN_LOCK:
-            state = _PRIVATE_STATUS_JOIN_STATE
-            if state.get("pid") != os.getpid():
-                state.clear()
-                state.update(pid=os.getpid(), count=0, size=0, stopped=False)
-            if state.get("pending_join_target") != target:
-                state["pending_join_target"] = target
-                state["pending_join_last"] = {}
-            previous = state.setdefault("pending_join_last", {})
-            key = phase
-            if isinstance(previous, dict) and previous.get(key) == fingerprint:
-                return
-            if isinstance(previous, dict):
-                previous[key] = fingerprint
-        _private_terminal_emit(owner, target, phase, details)
-    except Exception:
-        _private_status_join_incomplete(owner, target, "terminal_" + phase)
-
-
-def _private_terminal_tree_observation(files: object, pair: str, path: str, *, pair_unknown: bool = False) -> dict[str, object]:
-    """Inspect only the selected already-emitted root and its leaf path."""
-    parts = path.split("/")
-    if not parts or any(part in ("", ".", "..") for part in parts) or "\\" in path:
-        return {"state": "unknown"}
-    if not isinstance(files, (list, tuple)):
-        return {"state": "unobserved"}
-    roots = [item for item in files if isinstance(item, SystemFile) and
-             item.path_pair_id == pair and item.name == parts[0]]
-    if len(roots) != 1:
-        return {"state": ("unknown" if pair_unknown else "absent") if not roots else "ambiguous", "root_count": len(roots)}
-    current = roots[0]
-    for part in parts[1:]:
-        if not current.is_dir:
-            return {"state": "unknown" if pair_unknown else "absent", "root_count": 1}
-        matches = [child for child in current.iter_children() if child.name == part]
-        if len(matches) != 1:
-            return {"state": ("unknown" if pair_unknown else "absent") if not matches else "ambiguous", "root_count": 1}
-        current = matches[0]
-    return {"state": "present", "root_count": 1, "size": current.size,
-            "is_dir": current.is_dir}
-
-
-def _private_effective_node(root: object, parts: list[str]) -> dict[str, object]:
-    """Observe one already-selected tree without exposing its path."""
-    node = root
-    if node is None:
-        return {"state": "absent"}
-    for part in parts:
-        if not getattr(node, "is_dir", False):
-            return {"state": "absent"}
-        matches = [child for child in node.iter_children() if child.name == part]
-        if len(matches) != 1:
-            return {"state": "absent" if not matches else "ambiguous"}
-        node = matches[0]
-    mtime = getattr(node, "mtime_ns", None)
-    return {"state": "present", "size": getattr(node, "size", None),
-            "mtime_ns": str(mtime) if type(mtime) is int else None,
-            "is_dir": getattr(node, "is_dir", None),
-            "staging": getattr(node, "is_staging", None),
-            "staging_origin": getattr(node, "has_staging_origin", None),
-            "collision": getattr(node, "has_staging_collision", None)}
-
-
-def _private_effective_model_node(root: object, parts: list[str], controller: object = None) -> dict[str, object]:
-    node = root
-    if node is None:
-        return {"state": "absent"}
-    for part in parts:
-        if not getattr(node, "is_dir", False):
-            return {"state": "absent"}
-        matches = [child for child in node.iter_children() if child.name == part]
-        if len(matches) != 1:
-            return {"state": "absent" if not matches else "ambiguous"}
-        node = matches[0]
-    state = getattr(node, "state", None)
-    if controller is not None:
-        page_record = getattr(controller, "_model_file_page_record_with_overlay", None)
-        if not callable(page_record):
-            return {"state": "unknown"}
-        record = page_record(node)
-        if not isinstance(record, dict):
-            return {"state": "unknown"}
-        return {"state": "present", "local_size": record.get("local_size"),
-                "remote_size": record.get("remote_size"), "basis": "child_api_live"}
-    return {"state": "present", "local_size": getattr(node, "local_size", None),
-            "remote_size": getattr(node, "remote_size", None),
-            "local_present": getattr(node, "local_present", None),
-            "model_state": getattr(state, "name", None)}
-
-
-def _private_effective_live(controller: object, root_id: str, parts: list[str]) -> dict[str, object]:
-    with controller._Controller__model_lock:
-        model = controller._Controller__model
-        try:
-            root = model.get_file(root_id)
-        except ModelError:
-            root = None
-        return {"version": getattr(model, "version", None),
-                "leaf": _private_effective_model_node(root, parts, controller)}
-
-
-def _private_terminal_scan(owner: object, scan: object, side: str = "local") -> None:
-    selected = _private_terminal_target()
-    if selected is None or scan is None:
-        return
-    target, pair, name = selected
-    try:
-        if pair not in getattr(scan, "scanned_path_pair_ids", set()) and \
-                pair not in getattr(scan, "unknown_path_pair_ids", set()):
-            return
-        observation = _private_terminal_tree_observation(
-            scan.files, pair, name, pair_unknown=pair in getattr(scan, "unknown_path_pair_ids", set()),
-        )
-        root_name = name.split("/")[0]
-        fingerprints = getattr(scan, "unchanged_root_fingerprints_by_pair", {})
-        if observation.get("state") == "absent" and isinstance(fingerprints, dict) and \
-                root_name in fingerprints.get(pair, {}):
-            observation = {"state": "unobserved", "reason": "fingerprint_only"}
-        _private_terminal_emit(owner, target, side + "_scan_intake", {
-            "scan_session": trace_session_digest(getattr(scan, "session_token", None)),
-            "generation": getattr(scan, "generation", None),
-            "scan_started_at": str(getattr(scan, "scan_started_at", None)),
-            "failed": getattr(scan, "failed", None),
-            "final": getattr(scan, "is_scan_final", None),
-            "progress": getattr(scan, "is_progress", None),
-            "pair_scanned": pair in getattr(scan, "scanned_path_pair_ids", set()),
-            "pair_completed": pair in getattr(scan, "completed_path_pair_ids", set()),
-            "pair_unknown": pair in getattr(scan, "unknown_path_pair_ids", set()),
-            "root_count": observation.get("root_count", 0), "root_size": observation.get("size"),
-            "root_is_dir": observation.get("is_dir"), "selected_tree": observation,
-            "producer_physical_identity": "not_captured",
-        })
-    except Exception:
-        _private_status_join_incomplete(owner, target, "terminal_" + side + "_scan_intake")
-
-
-def _private_terminal_retained_snapshot(controller: object, builder: object, selected: tuple[str, str, str]) -> dict[str, object]:
-    """Read retained sources and the actual root/child API model view under its lock."""
-    _target, pair, path = selected
-    parts = path.split("/")
-    if not parts or any(part in ("", ".", "..") for part in parts) or "\\" in path:
-        return {"local": {"state": "unknown"}, "remote": {"state": "unknown"},
-                "model_view": {"state": "unknown"}}
-    result: dict[str, object] = {}
-    with controller._Controller__model_lock:
-        root_id = ModelFile.build_file_id(parts[0], pair)
-        for side in ("local", "remote"):
-            buckets = getattr(builder, "_ModelBuilder__{}_files_by_pair".format(side), None)
-            if not isinstance(buckets, dict):
-                result[side] = {"state": "unknown"}
-                continue
-            bucket = buckets.get(pair)
-            if not isinstance(bucket, dict):
-                result[side] = {"state": "unknown"}
-                continue
-            root = bucket.get(root_id)
-            result[side] = _private_terminal_tree_observation([root] if root is not None else [], pair, path)
-        model = getattr(controller, "_Controller__model", None)
-        getter = getattr(model, "get_file", None)
-        page_record = getattr(controller, "_model_file_page_record_with_overlay", None)
-        if not callable(getter) or not callable(page_record):
-            result["model_view"] = {"state": "unknown"}
-        else:
-            try:
-                current = getter(root_id)
-            except ModelError:
-                current = None
-            for part in parts[1:]:
-                if current is None or not current.is_dir:
-                    current = None
-                    break
-                matches = [child for child in current.iter_children() if child.name == part]
-                if len(matches) != 1:
-                    result["model_view"] = {"state": "ambiguous" if matches else "absent"}
-                    current = None
-                    break
-                current = matches[0]
-            if current is not None:
-                record = page_record(current)
-                result["model_view"] = {"state": "unknown"} if not isinstance(record, dict) else {
-                    "state": "present", "local_size": record.get("local_size"),
-                    "remote_size": record.get("remote_size")}
-            elif "model_view" not in result:
-                result["model_view"] = {"state": "absent"}
-    view = result.get("model_view")
-    if isinstance(view, dict):
-        view["basis"] = "child_api_live" if len(parts) > 1 else "root_api_live"
-    return result
-
-
-def _private_status_join(controller: object, target: str, phase: str, details: dict[str, object]) -> None:
-    """Write bounded path-free diagnostic records; failures never affect the update."""
-    try:
-        if target != _private_status_join_target():
-            return
-        with _PRIVATE_STATUS_JOIN_LOCK:
-            state = _PRIVATE_STATUS_JOIN_STATE
-            if state.get("pid") != os.getpid():
-                state.clear()
-                state.update(pid=os.getpid(), count=0, size=0, stopped=False)
-            if state["stopped"]:
-                return
-            if "path" not in state:
-                path = os.path.join(os.environ["SEEDSYNC_PRIVATE_STATUS_JOIN_DIR"],
-                                    "status-join-{}.jsonl".format(secrets.token_hex(12)))
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                os.close(fd)
-                state["path"] = path
-            envelope = {"schema": "seedsync.private-status-join.v1", "sequence": state["count"],
-                        "monotonic_ns": str(time.monotonic_ns()), "wall_ns": str(time.time_ns()),
-                        "target_ref": opaque_trace_correlation(target), "phase": phase}
-            record = {**details, **envelope}
-            payload_metadata = {key: details[key] for key in envelope if key in details}
-            if payload_metadata:
-                record["payload_metadata"] = payload_metadata
-            data = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-            limit = _PRIVATE_TERMINAL_JOIN_LIMIT if _private_terminal_target() is not None else _PRIVATE_STATUS_JOIN_LIMIT
-            if int(state["size"]) + len(data) > limit - 512:
-                data = (json.dumps({"schema": "seedsync.private-status-join.v1", "phase": "capture_limit",
-                                    "sequence": state["count"], "later_events_omitted": True}) + "\n").encode("utf-8")
-                state["stopped"] = True
-            with open(cast(str, state["path"]), "ab") as stream:
-                stream.write(data)
-                stream.flush()
-            state["size"] = int(state["size"]) + len(data)
-            state["count"] = int(state["count"]) + 1
-    except Exception:
-        # A missing or incomplete stream is not evidence of a complete window.
-        try:
-            _PRIVATE_STATUS_JOIN_STATE["stopped"] = True
-            controller.logger.warning("Private status join capture failed; coverage is incomplete")
-        except Exception:
-            pass
-
-
-def _private_status_join_incomplete(controller: object, target: str, phase: str) -> None:
-    """End the stream when a producer cannot construct a required record."""
-    try:
-        _private_status_join(controller, target, "capture_incomplete", {"failed_phase": phase})
-        with _PRIVATE_STATUS_JOIN_LOCK:
-            _PRIVATE_STATUS_JOIN_STATE["stopped"] = True
-    except Exception:
-        pass
-    try:
-        controller.logger.warning("Private status join capture incomplete; producer record failed")
-    except Exception:
-        pass
-
-
-def _private_status_join_model(model: object, target: str) -> dict[str, object]:
-    try:
-        item = model.get_file(target)
-        state = getattr(item, "state", None)
-        return {"present": True, "state": getattr(state, "name", "unknown"),
-                "pair_ref": opaque_trace_correlation(getattr(item, "path_pair_id", None)),
-                "version": getattr(model, "version", None)}
-    except ModelError:
-        return {"present": False}
-    except Exception:
-        return {"present": None}
-
 if TYPE_CHECKING:
     from .controller import Controller
     from .download_start_lifecycle import DownloadStartLifecycle
@@ -506,43 +193,13 @@ def _record_selected_root_scan_join(
         pending_targets: object,
         local_scan_mode: object = None, accepted_local_roots: object = None,
         selected_root_targets: object = (),
+        local_source: Callable[[str], Optional[SystemFile]] | None = None,
 ) -> None:
     """Join an accepted scan's opaque session identity to selected roots, boundedly."""
-    selected = _private_terminal_target()
-    selected_pair_scanned = False
-    if selected is not None and side == "local" and accepted_local_roots is not None:
-        try:
-            selected_pair_scanned = selected[1] in getattr(scan, "scanned_path_pair_ids", set())
-        except Exception:
-            _private_status_join_incomplete(controller, selected[0], "terminal_local_adoption")
-    if selected_pair_scanned and selected is not None:
-        try:
-            target = selected[0]
-            if isinstance(accepted_local_roots, dict):
-                present = target in accepted_local_roots
-            elif isinstance(accepted_local_roots, (list, tuple, set, frozenset)):
-                present = any(isinstance(item, SystemFile) and
-                              ModelFile.build_file_id(item.name, item.path_pair_id) == target
-                              for item in accepted_local_roots)
-            else:
-                present = None
-            regular_match = None
-            if isinstance(accepted_local_roots, dict):
-                source = accepted_local_roots.get(target)
-                builder = getattr(controller, "_Controller__model_builder", None)
-                buckets = getattr(builder, "_ModelBuilder__local_files_by_pair", None)
-                if isinstance(source, tuple) and len(source) == 3 and isinstance(source[0], SystemFile) and \
-                        not source[0].is_dir and isinstance(buckets, dict):
-                    bucket = buckets.get(selected[1], {})
-                    regular_match = bucket.get(target) is source[0] if isinstance(bucket, dict) else None
-            _private_terminal_emit(controller, target, "local_adoption", {
-                "mode": local_scan_mode, "root_present": present,
-                "generation": getattr(scan, "generation", None),
-                "scan_session": trace_session_digest(getattr(scan, "session_token", None)),
-                "regular_builder_object_match": regular_match,
-            })
-        except Exception:
-            _private_status_join_incomplete(controller, selected[0], "terminal_local_adoption")
+    if side == "local" and accepted_local_roots is not None:
+        private_observation.record_local_adoption(scan, accepted_local_roots, local_scan_mode, local_source)
+    if scan is None:
+        return
     try:
         if not _controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info"):
             return
@@ -3608,15 +3265,15 @@ def _ensure_progressive_scan_state(
             file_id = ModelFile.build_file_id(root_name, pair_id)
             if updater._completion_gate_trace_enabled():
                 updater._record_completion_gate_breadcrumb(file_id, message, payload)
-            selected = _private_terminal_target()
+            selected = private_observation.terminal_target()
             if selected is not None and selected[0] == file_id:
                 safe = dict(payload)
                 if type(safe.get("root_size")) is int:
                     safe["root_size"] = str(safe["root_size"])
-                _private_terminal_emit(controller, file_id, "fence", {"kind": message, **safe})
+                private_observation.emit_terminal(file_id, "fence", {"kind": message, **safe})
 
         accumulator.set_fence_diagnostic_callbacks(
-            lambda: updater._completion_gate_trace_enabled() or _private_terminal_target() is not None,
+            lambda: updater._completion_gate_trace_enabled() or private_observation.terminal_target() is not None,
             record_fence_diagnostic,
         )
     if bind_current_session:
@@ -3711,45 +3368,7 @@ def _drain_progressive_scan_updates(
             phase="accumulator_ingress",
             flow_id="scan-accumulator:{}".format(side),
         )
-    terminal_selected = _private_terminal_target()
-    def terminal_observer_impl(event: ScannerResult, pair_id: Optional[str], decision: str,
-                          protected: Optional[set[str]]) -> None:
-        if terminal_selected is None:
-            return
-        target, selected_pair, selected_name = terminal_selected
-        event_pairs = getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())
-        if pair_id is not None and pair_id != selected_pair or pair_id is None and selected_pair not in event_pairs:
-            return
-        source = getattr(event, "diagnostic_terminal_source", None)
-        observation = _private_terminal_tree_observation(
-            event.files, selected_pair, selected_name,
-            pair_unknown=selected_pair in getattr(event, "unknown_path_pair_ids", set()),
-        )
-        root_name = selected_name.split("/")[0]
-        fingerprints = getattr(event, "unchanged_root_fingerprints_by_pair", {})
-        if observation.get("state") == "absent" and isinstance(fingerprints, dict) and \
-                root_name in fingerprints.get(selected_pair, {}):
-            observation = {"state": "unobserved", "reason": "fingerprint_only"}
-        if source is None and observation.get("state") == "absent" and not event.is_scan_final and selected_pair not in event.completed_path_pair_ids:
-            return
-        _private_terminal_emit(controller, target, "scan_event", {
-            "side": side, "selected_tree": observation,
-            "decision": decision, "scan_session": trace_session_digest(event.session_token),
-            "generation": event.generation, "final": event.is_scan_final,
-            "progress": event.is_progress, "failed": event.failed,
-            "pair_completed": selected_pair in event.completed_path_pair_ids,
-            "root_count": observation.get("root_count", 0),
-            "root_size": observation.get("size"),
-            "root_protected": root_name in protected if protected is not None else None,
-            "source": source,
-        })
-    def terminal_observer(event: ScannerResult, pair_id: Optional[str], decision: str,
-                          protected: Optional[set[str]]) -> None:
-        try:
-            terminal_observer_impl(event, pair_id, decision, protected)
-        except Exception:
-            if terminal_selected is not None:
-                _private_status_join_incomplete(controller, terminal_selected[0], "terminal_scan_event")
+    terminal_selected = private_observation.terminal_target()
     final_sources = getattr(controller, "_final_presentation_sources", None)
 
     result = accumulator.apply(
@@ -3758,7 +3377,7 @@ def _drain_progressive_scan_updates(
         scan_marker_trace_enabled=scan_marker_trace_enabled,
         scan_marker_session_reset=session_changed,
         root_shape_trace_enabled=root_shape_trace_enabled,
-        terminal_observer=terminal_observer if terminal_selected is not None else None,
+        terminal_observer=private_observation.scan_observer(side, terminal_selected),
         authoritative_pair_observer=final_sources.retire_after_local_scan if side == "local" and final_sources else None,
     )
     # Stage digests after applying queued authority. The scanner retains these
@@ -3768,7 +3387,7 @@ def _drain_progressive_scan_updates(
             accumulator.accepted_root_fingerprints() if accumulator.session_token == session_token else {},
         )
     if terminal_selected is not None:
-        try:
+        with private_observation.observe_phase(terminal_selected[0], "terminal_regular_admission"):
             target, selected_pair, selected_name = terminal_selected
             relevant = [event for event in events if selected_pair in (
                 getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())) or
@@ -3801,7 +3420,7 @@ def _drain_progressive_scan_updates(
                 witness_source_state = witness_states[-1] if witness_states else "absent"
                 if witness_source_state not in ("finished", "failed", "observing", "not_visited"):
                     witness_source_state = "unknown" if witness_states else "absent"
-                _private_pending_join_emit(controller, target, "regular_admission", {
+                private_observation.emit_terminal(target, "regular_admission", {
                     "scan_session": trace_session_digest(getattr(relevant[-1], "session_token", None)),
                     "generation": getattr(relevant[-1], "generation", None),
                     "event_root_present": event_root_present, "proof_present": root is not None,
@@ -3819,9 +3438,7 @@ def _drain_progressive_scan_updates(
                     "fence_present": bool(fences.get((selected_pair, selected_name))) if isinstance(fences, dict) else None,
                     "event_failed": bool(getattr(relevant[-1], "failed", False)),
                     "order_basis": "accumulator_intake",
-                })
-        except Exception:
-            _private_status_join_incomplete(controller, terminal_selected[0], "terminal_regular_admission")
+                }, deduplicate=True)
     if root_shape_trace_enabled and events:
         result_files = list(getattr(result, "files", ())) if result is not None else []
         raw_result_generation = getattr(result, "generation", 0) if result is not None else 0
@@ -5749,14 +5366,14 @@ class ModelUpdater(_ControllerCoreAccess):
                 local_scan_forced: bool,
                 file_id: str | None = None,
         ) -> None:
-            private_target = _private_status_join_target()
+            private_target = private_observation.status_target()
             if private_target:
-                try:
+                with private_observation.observe_phase(private_target, "completion_decision"):
                     name, pair_id, _ = entry
                     if file_id is None:
                         file_id = ModelFile.build_file_id(name, pair_id)
                     if file_id == private_target:
-                        _private_status_join(controller, file_id, "completion_decision", {
+                        private_observation.emit_status(file_id, "completion_decision", {
                             "poll": poll_correlation, "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
                             "pair_ref": opaque_trace_correlation(pair_id), "decision": decision,
                             "reason": reason, "previous_active": entry in retirement.previous,
@@ -5764,8 +5381,6 @@ class ModelUpdater(_ControllerCoreAccess):
                             "poll_authoritative": poll_authoritative, "poll_fresh": poll_snapshot_fresh,
                             "poll_healthy": poll_healthy, "poll_source": poll_source,
                         })
-                except Exception:
-                    _private_status_join_incomplete(controller, private_target, "completion_decision")
             # Gate before file-id/correlation and payload work. The existing
             # completion.gate helper owns opaque correlation, bounded dedupe,
             # and tracer-failure isolation.
@@ -6701,29 +6316,27 @@ class ModelUpdater(_ControllerCoreAccess):
             # Fresh Local can match the pre-move partial scan. Render it even
             # when the scanner comparison would otherwise be a no-op.
             model_builder.request_rebuild()
-        _private_terminal_scan(controller, latest_remote_scan, "remote")
-        _private_terminal_scan(controller, latest_local_scan)
+        private_observation.record_scan(latest_remote_scan, "remote")
+        private_observation.record_scan(latest_local_scan)
         latest_active_scan = controller._Controller__active_scan_process.pop_latest_result()
         try:
-            selected = _private_terminal_target()
+            selected = private_observation.terminal_target()
         except Exception:
             selected = None
         if selected is not None and latest_active_scan is not None:
-            try:
+            with private_observation.observe_phase(selected[0], "terminal_active_sidecar"):
                 sidecar = getattr(latest_active_scan, "diagnostic_sidecar", None)
                 expected = hashlib.sha256(selected[0].encode("utf-8")).hexdigest()
                 if isinstance(sidecar, dict) and sidecar.get("selector_digest") == expected:
                     sidecar = {key: value for key, value in sidecar.items() if key != "selector_digest"}
                 else:
                     sidecar = {"state": "omitted_or_selector_changed"}
-                _private_pending_join_emit(controller, selected[0], "active_sidecar", {
+                private_observation.emit_terminal(selected[0], "active_sidecar", {
                     "scan_session": trace_session_digest(getattr(latest_active_scan, "session_token", None)),
                     "generation": getattr(latest_active_scan, "generation", None),
                     "failed": bool(getattr(latest_active_scan, "failed", False)),
                     "observation": sidecar,
-                })
-            except Exception:
-                _private_status_join_incomplete(controller, selected[0], "terminal_active_sidecar")
+                }, deduplicate=True)
         progressive_mode = bool(getattr(controller, "_Controller__progressive_joint_mode", False)) or \
             bool(getattr(latest_remote_scan, "is_progress", False)) or \
             bool(getattr(latest_local_scan, "is_progress", False))
@@ -7145,22 +6758,22 @@ class ModelUpdater(_ControllerCoreAccess):
             )
         selected = None
         try:
-            selected = _private_terminal_target()
+            selected = private_observation.terminal_target()
             if selected is not None and progressive_scan_event_arrived:
-                _private_terminal_emit(controller, selected[0], "reconciliation", {
+                private_observation.emit_terminal(selected[0], "reconciliation", {
                     "progressive": progressive_mode, "joint_final": scan_plan.final,
                     "publication_required": scan_plan.required,
                     "publication_allowed": scan_plan.allowed,
                     "local_pair_unknown": selected[1] in joint_unknown_local_ids,
-                    "local_tree": _private_terminal_tree_observation(joint_local_files, selected[1], selected[2],
+                    "local_tree": private_observation.tree_snapshot(joint_local_files, selected[1], selected[2],
                                                                       pair_unknown=selected[1] in joint_unknown_local_ids),
-                    "remote_tree": _private_terminal_tree_observation(joint_remote_files, selected[1], selected[2],
+                    "remote_tree": private_observation.tree_snapshot(joint_remote_files, selected[1], selected[2],
                         pair_unknown=not isinstance(lifecycle_remote_incomplete, (set, frozenset)) or
                         selected[1] in lifecycle_remote_incomplete),
                 })
         except Exception:
             if selected is not None:
-                _private_status_join_incomplete(controller, selected[0], "terminal_reconciliation")
+                private_observation.incomplete(selected[0], "terminal_reconciliation")
 
         def record_scan_result_attribution(source: str, result: ScannerResult) -> None:
             """Expose fixed scan cardinalities without retaining scan identities."""
@@ -7463,37 +7076,10 @@ class ModelUpdater(_ControllerCoreAccess):
         except Exception:
             pass
 
-        private_target = _private_status_join_target()
+        private_target = private_observation.status_target()
         if private_target:
-            try:
-                def private_rows(statuses: Sequence[object]) -> list[dict[str, object]]:
-                    rows: list[dict[str, object]] = []
-                    for status in statuses:
-                        if getattr(status, "file_id", None) != private_target:
-                            continue
-                        job = getattr(status, "job_correlation", None)
-                        transfer = getattr(status, "total_transfer_state", None)
-                        def number(name: str) -> Optional[int]:
-                            value = getattr(transfer, name, None)
-                            return value if type(value) is int else None
-                        presence = getattr(status, "record_field_presence", {})
-                        shape = getattr(status, "record_shape", "none")
-                        kind = getattr(getattr(status, "type", None), "value", None)
-                        rows.append({"job": job if isinstance(job, str) and len(job) == 25 and
-                                     job.startswith("lftp-job:") and all(c in "0123456789abcdef" for c in job[9:]) else None,
-                                     "state": "running" if status.state == LftpJobStatus.State.RUNNING else
-                                     "queued" if status.state == LftpJobStatus.State.QUEUED else "unknown",
-                                     "job_type": kind if kind in ("get", "pget", "mirror") else "unknown",
-                                     "record_shape": shape if shape in ("at", "got", "none") else "unknown",
-                                     "field_presence": {key: presence.get(key) is True for key in
-                                                        ("bytes", "percent", "speed", "eta")}
-                                     if isinstance(presence, dict) else None,
-                                     "parsed_local_size": str(number("size_local")) if number("size_local") is not None else None,
-                                     "parsed_remote_size": str(number("size_remote")) if number("size_remote") is not None else None,
-                                     "parsed_percent": number("percent_local"),
-                                     "parsed_speed": number("speed"), "parsed_eta": number("eta")})
-                    return rows[:32]
-                _private_status_join(controller, private_target, "status_intake", {
+            with private_observation.observe_phase(private_target, "status_intake"):
+                private_observation.record_status_intake(private_target, {
                     "poll": lftp_status_poll_correlation,
                     "poll_timing": "intake_only", "job_process_pid": "unavailable",
                     "job_exit": "unavailable",
@@ -7505,13 +7091,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     if lftp_status_retry_delay is not None else None,
                     "failure_reason": _lftp_status_poll_failure_reason(controller._Controller__lftp, intake.observation.error)
                     if lftp_status_retry_delay is not None else None,
-                    "previous": private_rows(pre_poll_lftp_statuses),
-                    "raw": private_rows(raw_lftp_statuses), "filtered": private_rows(post_filter_lftp_statuses),
-                    "rows_capped": any(sum(getattr(s, "file_id", None) == private_target for s in group) > 32
-                                       for group in (pre_poll_lftp_statuses, raw_lftp_statuses, post_filter_lftp_statuses)),
-                })
-            except Exception:
-                _private_status_join_incomplete(controller, private_target, "status_intake")
+                }, previous=pre_poll_lftp_statuses, raw=raw_lftp_statuses, filtered=post_filter_lftp_statuses)
 
         _record_lftp_status_membership_transition(
             controller, pre_poll_lftp_statuses, raw_lftp_statuses,
@@ -8872,11 +8452,11 @@ class ModelUpdater(_ControllerCoreAccess):
             except Exception:
                 return False
             if proof.regular_reason is not None:
-                try:
-                    selected = _private_terminal_target()
-                    if selected is not None and selected[0] == file_id:
+                selected = private_observation.terminal_target()
+                if selected is not None and selected[0] == file_id:
+                    with private_observation.observe_phase(file_id, "terminal_regular_gate"):
                         retired, observed = proof.retired_at, proof.observed_at
-                        _private_pending_join_emit(controller, file_id, "regular_gate", {
+                        private_observation.emit_terminal(file_id, "regular_gate", {
                             "poll": lftp_status_poll_correlation, "decision": "allowed" if proof.allowed else "held",
                             "reason": proof.regular_reason, "session": trace_session_digest(cohort.session),
                             "generation": cohort.generation, "retirement_known": isinstance(retired, datetime),
@@ -8885,9 +8465,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             "observation_wall_us": str(int(observed.timestamp() * 1_000_000))
                                 if isinstance(observed, datetime) else None,
                             "builder_object_match": proof.builder_match,
-                        })
-                except Exception:
-                    _private_status_join_incomplete(controller, file_id, "terminal_regular_gate")
+                        }, deduplicate=True)
             return proof.allowed
 
         def record_pending_completion_authority_wake(
@@ -9648,16 +9226,14 @@ class ModelUpdater(_ControllerCoreAccess):
                 overlay_admission_outcome = "exception"
                 deferred_rejected_overlay_clear = True
         if private_target:
-            try:
+            with private_observation.observe_phase(private_target, "terminal_overlay_admission"):
                 selected_overlay = direct_published_overlays.get(private_target)
-                _private_pending_join_emit(controller, private_target, "overlay_admission", {
+                private_observation.emit_terminal(private_target, "overlay_admission", {
                     "poll": lftp_status_poll_correlation, "outcome": overlay_admission_outcome,
                     "selected_accepted": selected_overlay is not None,
                     "progress": getattr(selected_overlay, "download_progress", None),
                     "transferred_size": getattr(selected_overlay, "transferred_size", None),
-                })
-            except Exception:
-                _private_status_join_incomplete(controller, private_target, "terminal_overlay_admission")
+                }, deduplicate=True)
         if _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
             _record_progress_lineage(
                 controller, lftp_status_poll_correlation, "active_progress_overlay_admission",
@@ -9925,7 +9501,7 @@ class ModelUpdater(_ControllerCoreAccess):
             not defer_nonfresh_active_only_inputs and \
             not active_progress_overlay_applied
         )
-        selected_pending = _private_terminal_target()
+        selected_pending = private_observation.terminal_target()
         selected_pending_id = selected_pending[0] if selected_pending is not None else None
         selected_pending_join: Optional[dict[str, object]] = None
         if selected_pending is not None:
@@ -9935,19 +9511,16 @@ class ModelUpdater(_ControllerCoreAccess):
                 accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
                 fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", None)
                 selected_fences = fences.get((selected_pair, selected_name), {}) if isinstance(fences, dict) else None
-                fence_entries = []
-                if isinstance(selected_fences, dict):
-                    for entry in selected_fences.values():
-                        if len(fence_entries) == 32:
-                            break
-                        fence_entries.append(entry)
-                fence_states = sorted({entry[1] for entry in fence_entries
-                                       if isinstance(entry, tuple) and len(entry) == 3 and
-                                       entry[1] in ("pending", "committed", "confirmed_delete")})
+                fence_entries = islice(selected_fences.values(), 32) if isinstance(selected_fences, dict) else ()
+                fence_states = sorted({entry[1] for entry in fence_entries if isinstance(entry, tuple) and len(entry) == 3
+                                       and entry[1] in ("pending", "committed", "confirmed_delete")})
+                remote_session = getattr(remote_process, "session_token", None)
+                remote_generation = getattr(remote_process, "generation", None)
                 selected_pending_join = {
                     "poll": lftp_status_poll_correlation,
-                    "pending_present": any(ModelFile.build_file_id(name, pair) == selected_id
-                                           for name, pair, _ in controller._Controller__pending_completion_file_names),
+                    "pending_present": private_observation.contains_pending(
+                        selected_pending, controller._Controller__pending_completion_file_names,
+                    ),
                     "full_build": full_build_triggered,
                     "candidate_scope": "global" if authoritative_pair_build is None else
                         "selected" if authoritative_pair_build.path_pair_id == selected_pair else "other_pair",
@@ -9956,11 +9529,9 @@ class ModelUpdater(_ControllerCoreAccess):
                     "local_session": trace_session_digest(local_scan_session),
                     "local_session_known": isinstance(local_scan_session, str) and bool(local_scan_session),
                     "local_generation": local_scan_generation if type(local_scan_generation) is int else None,
-                    "remote_session": trace_session_digest(getattr(remote_process, "session_token", None)),
-                    "remote_session_known": isinstance(getattr(remote_process, "session_token", None), str)
-                        and bool(getattr(remote_process, "session_token", None)),
-                    "remote_generation": getattr(remote_process, "generation", None)
-                        if type(getattr(remote_process, "generation", None)) is int else None,
+                    "remote_session": trace_session_digest(remote_session),
+                    "remote_session_known": isinstance(remote_session, str) and bool(remote_session),
+                    "remote_generation": remote_generation if type(remote_generation) is int else None,
                     "local_scan_known": latest_local_scan is not None,
                     "remote_scan_known": latest_remote_scan is not None,
                     "local_scan_unknown": selected_pair in getattr(latest_local_scan, "unknown_path_pair_ids", set())
@@ -9980,16 +9551,16 @@ class ModelUpdater(_ControllerCoreAccess):
                     "authority_visited": False, "move_visited": False,
                     "events": [], "events_truncated": False,
                 }
-                _private_pending_join_emit(controller, selected_id, "pending_scope", selected_pending_join)
+                private_observation.emit_terminal(selected_id, "pending_scope", selected_pending_join, deduplicate=True)
             except Exception:
-                _private_status_join_incomplete(controller, selected_id, "terminal_pending_scope")
+                private_observation.incomplete(selected_id, "terminal_pending_scope")
                 selected_pending_join = None
 
         def selected_pending_event(file_id: str, stage: str, decision: str, reason: str,
                                    proof_source: str, move_result: str = "not_attempted") -> None:
-            try:
-                if selected_pending_join is None or file_id != selected_pending_id:
-                    return
+            if selected_pending_join is None or file_id != selected_pending_id:
+                return
+            with private_observation.observe_phase(file_id, "terminal_pending_event"):
                 events = selected_pending_join["events"]
                 if not isinstance(events, list):
                     raise ValueError("invalid pending event state")
@@ -10000,8 +9571,6 @@ class ModelUpdater(_ControllerCoreAccess):
                         events.append(event)
                     else:
                         selected_pending_join["events_truncated"] = True
-            except Exception:
-                _private_status_join_incomplete(controller, file_id, "terminal_pending_event")
 
         completion_trace_enabled = self._completion_gate_trace_enabled()
         completion_transition_warning_enabled = self._completion_gate_trace_enabled("warning")
@@ -10093,7 +9662,7 @@ class ModelUpdater(_ControllerCoreAccess):
         )
         lifecycle_publication_subject_ids: set[str] = set()
         lifecycle_publication_build_kind = "none"
-        private_effective_join = None
+        effective_observation = None
         if full_build_triggered:
             diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
             if candidate_lifecycle_triggered:
@@ -10112,62 +9681,23 @@ class ModelUpdater(_ControllerCoreAccess):
                         )
                         full_diagnostic_kwargs = {"diagnostic_target_root_ids": full_diagnostic_ids} \
                             if full_diagnostic_ids else {}
-                        try:
-                            selected_effective = _private_terminal_target()
-                            if selected_effective is not None:
-                                target, pair, path = selected_effective
-                                parts = path.split("/")
-                                if all(part not in ("", ".", "..") for part in parts) and "\\" not in path:
-                                    root_id = ModelFile.build_file_id(parts[0], pair)
-                                    private_effective_join = str(time.monotonic_ns())
-                                    effective_input = {"selection": "root_unobserved", **{
-                                        key: {"state": "unknown"} for key in
-                                        ("remote_root", "local_root", "active_root",
-                                         "remote_leaf", "local_leaf", "active_leaf")}}
-                                    def record_effective(remote, local, active, reason):
-                                        try:
-                                            unknown = reason == "cached_unknown"
-                                            effective_input.update({
-                                                "selection": reason,
-                                                "remote_root": _private_effective_node(remote, []) if not unknown else {"state": "unknown"},
-                                                "local_root": _private_effective_node(local, []) if not unknown else {"state": "unknown"},
-                                                "active_root": _private_effective_node(active, []) if not unknown else {"state": "unknown"},
-                                                "remote_leaf": _private_effective_node(remote, parts[1:]) if not unknown else {"state": "unknown"},
-                                                "local_leaf": _private_effective_node(local, parts[1:]) if not unknown else {"state": "unknown"},
-                                                "active_leaf": _private_effective_node(active, parts[1:]) if not unknown else {"state": "unknown"},
-                                            })
-                                        except Exception:
-                                            effective_input.update({"selection": "observation_failed", **{
-                                                key: {"state": "unknown"} for key in
-                                                ("remote_root", "local_root", "active_root",
-                                                 "remote_leaf", "local_leaf", "active_leaf")}})
-                                    full_diagnostic_kwargs.update(private_selected_root_id=root_id,
-                                                                  private_selected_callback=record_effective)
-                        except Exception:
-                            private_effective_join = None
+                        effective_observation = private_observation.EffectiveBuildObservation.start()
+                        if effective_observation is not None:
+                            full_diagnostic_kwargs.update(private_selected_root_id=effective_observation.root_id,
+                                                          private_selected_callback=effective_observation.observe_inputs)
                         new_model = model_builder.build_model(
                             **current_local_render_authority_kwargs,
                             **full_diagnostic_kwargs,
                         )
-                        if private_effective_join is not None:
+                        if effective_observation is not None:
                             try:
-                                try:
-                                    built_root = new_model.get_file(root_id)
-                                except ModelError:
-                                    built_root = None
-                                before_view = _private_effective_live(controller, root_id, parts[1:])
-                                _private_terminal_emit(controller, target, "effective_build", {
-                                    "join": private_effective_join, **effective_input,
-                                    "local_generation": getattr(latest_local_scan, "generation", None),
-                                    "remote_generation": getattr(latest_remote_scan, "generation", None),
-                                    "local_session": trace_session_digest(getattr(latest_local_scan, "session_token", None)),
-                                    "remote_session": trace_session_digest(getattr(latest_remote_scan, "session_token", None)),
-                                    "built_version": getattr(new_model, "version", None),
-                                    "built_leaf": _private_effective_model_node(built_root, parts[1:]),
-                                    "before": before_view,
-                                })
+                                with controller._Controller__model_lock:
+                                    before = effective_observation.live_snapshot(
+                                        controller._Controller__model, getattr(controller, "_model_file_page_record_with_overlay", None),
+                                    )
+                                effective_observation.built(new_model, before, latest_local_scan, latest_remote_scan)
                             except Exception:
-                                _private_status_join_incomplete(controller, target, "terminal_effective_build")
+                                effective_observation.incomplete("terminal_effective_build")
                     except Exception:
                         retire_deferred_rejected_overlay()
                         raise
@@ -10515,7 +10045,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 """Describe the selected branch using existing evaluated evidence only."""
                 if selected_pending_join is None or file_id != selected_pending_id:
                     return
-                try:
+                with private_observation.observe_phase(file_id, "terminal_completion_proof_path"):
                     record = retirements.get(file_id) if isinstance(retirements, dict) else None
                     record = record if isinstance(record, tuple) and len(record) == 9 else None
                     proof = evaluated_proof if isinstance(evaluated_proof, dict) else None
@@ -10528,7 +10058,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         job_ref = "lftp-job:" + opaque_trace_correlation(
                             "lftp.job.v1|{}|{}".format(job[0], job[1]))
                     process = getattr(controller, "_Controller__active_scan_process", None)
-                    _private_pending_join_emit(controller, file_id, "completion_proof_path", {
+                    private_observation.emit_terminal(file_id, "completion_proof_path", {
                         "path": path, "poll": lftp_status_poll_correlation,
                         "retirement_present": record is not None,
                         "retired_at": record[4].isoformat() if record is not None and
@@ -10546,9 +10076,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         "active_session": trace_session_digest(getattr(process, "session_token", None)),
                         "active_generation": getattr(process, "generation", None) if
                             type(getattr(process, "generation", None)) is int else None,
-                    })
-                except Exception:
-                    _private_status_join_incomplete(controller, file_id, "terminal_completion_proof_path")
+                    }, deduplicate=True)
 
             def pending_completion_move_authorized(
                     file_id: str, trace_pending_decision: bool = False,
@@ -11007,10 +10535,10 @@ class ModelUpdater(_ControllerCoreAccess):
                             require_pending_regular = file.file_id in independent_authorized_ids
                             if selected_pending_join is not None and file.file_id == selected_pending_id:
                                 try:
-                                    _private_pending_join_emit(controller, file.file_id, "completion_move_boundary", {
+                                    private_observation.emit_terminal(file.file_id, "completion_move_boundary", {
                                         "require_pending_regular": require_pending_regular,
                                         "poll": lftp_status_poll_correlation,
-                                    })
+                                    }, deduplicate=True)
                                 except Exception:
                                     pass
                             boundary = _AutomaticMoveBoundary(
@@ -12206,16 +11734,11 @@ class ModelUpdater(_ControllerCoreAccess):
                     lifecycle_join_kwargs = {}
             candidate_recorder = getattr(model_builder, "record_lifecycle_candidate_publication", None)
             if full_build_triggered and private_target:
-                try:
-                    _private_status_join(controller, private_target, "model_candidate", {
-                        "poll": lftp_status_poll_correlation,
-                        "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
-                        "build_kind": lifecycle_publication_build_kind,
-                        "candidate": _private_status_join_model(new_model, private_target),
-                        "live": _private_status_join_model(controller._Controller__model, private_target),
-                    })
-                except Exception:
-                    _private_status_join_incomplete(controller, private_target, "model_candidate")
+                private_observation.record_model_join(
+                    private_target, "model_candidate", new_model, controller._Controller__model,
+                    poll=lftp_status_poll_correlation, epoch=getattr(controller, "_Controller__progress_publication_epoch", None),
+                    build_kind=lifecycle_publication_build_kind,
+                )
             if full_build_triggered and callable(candidate_recorder):
                 try:
                     recorded_ids = candidate_recorder(
@@ -12381,29 +11904,25 @@ class ModelUpdater(_ControllerCoreAccess):
                     **direct_publish_timing,
                 },
             )
-        if selected_pending_join is not None and selected_pending_id is not None:
-            try:
-                selected_pending_join["pending_after"] = any(
-                    ModelFile.build_file_id(name, pair) == selected_pending_id
-                    for name, pair, _ in controller._Controller__pending_completion_file_names)
+        if selected_pending_join is not None and selected_pending is not None:
+            selected_pending_id = selected_pending[0]
+            with private_observation.observe_phase(selected_pending_id, "terminal_pending_outcome"):
+                selected_pending_join["pending_after"] = private_observation.contains_pending(
+                    selected_pending, controller._Controller__pending_completion_file_names,
+                )
                 selected_pending_join["move_reserved"] = selected_pending_id in getattr(
                     controller, "_Controller__move_attempt_reservations", set())
-                _private_pending_join_emit(controller, selected_pending_id, "pending_outcome", selected_pending_join)
-            except Exception:
-                _private_status_join_incomplete(controller, selected_pending_id, "terminal_pending_outcome")
-        terminal_selected = _private_terminal_target()
-        if terminal_selected is not None and private_effective_join is not None:
+                private_observation.emit_terminal(selected_pending_id, "pending_outcome", selected_pending_join, deduplicate=True)
+        terminal_selected = private_observation.terminal_target()
+        if effective_observation is not None:
             try:
-                target, pair, path = terminal_selected
-                parts = path.split("/")
-                after_view = _private_effective_live(
-                    controller, ModelFile.build_file_id(parts[0], pair), parts[1:],
-                )
-                _private_terminal_emit(controller, target, "effective_after", {
-                    "join": private_effective_join, "after": after_view,
-                })
+                with controller._Controller__model_lock:
+                    after = effective_observation.live_snapshot(
+                        controller._Controller__model, getattr(controller, "_model_file_page_record_with_overlay", None),
+                    )
+                effective_observation.published(after)
             except Exception:
-                _private_status_join_incomplete(controller, terminal_selected[0], "terminal_effective_after")
+                effective_observation.incomplete("terminal_effective_after")
         if terminal_selected is not None:
             terminal_target, terminal_pair, _terminal_name = terminal_selected
             try:
@@ -12412,7 +11931,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 serialized_state = MODEL_FILE_STATE_NAMES.get(state)
                 pending = controller._Controller__pending_completion_file_names
                 reservations = getattr(controller, "_Controller__move_attempt_reservations", set())
-                _private_terminal_emit(controller, terminal_target, "publication", {
+                private_observation.emit_terminal(terminal_target, "publication", {
                     "build_kind": lifecycle_publication_build_kind,
                     "full": full_build_triggered, "pair_adopted": authoritative_pair_delta_applied,
                     "progressive_applied": progressive_delta_applied,
@@ -12421,33 +11940,27 @@ class ModelUpdater(_ControllerCoreAccess):
                     "local_generation": getattr(latest_local_scan, "generation", None),
                     "local_session": trace_session_digest(getattr(latest_local_scan, "session_token", None)),
                     "unknown_local": terminal_pair in model_builder.unknown_local_path_pair_ids_snapshot(),
-                    "live": _private_status_join_model(controller._Controller__model, terminal_target),
+                    "live": private_observation.model_snapshot(controller._Controller__model, terminal_target),
                     "published_present": published is not None,
                     "published_state": getattr(state, "name", None),
                     "serialized_state": serialized_state,
                     "serialized_state_basis": "serializer_state_mapping",
                     "published_local_size": getattr(published, "local_size", None),
                     "published_coverage": getattr(published, "complete_local_coverage", None),
-                    "pending_completion": any(ModelFile.build_file_id(name, pair_id) == terminal_target
-                                              for name, pair_id, _ in pending),
+                    "pending_completion": private_observation.contains_pending(terminal_selected, pending),
                     "move_reserved": terminal_target in reservations,
                 })
             except ModelError:
-                _private_terminal_emit(controller, terminal_target, "publication", {"published_present": False})
+                private_observation.emit_terminal(terminal_target, "publication", {"published_present": False})
             except Exception:
-                _private_status_join_incomplete(controller, terminal_target, "terminal_publication")
+                private_observation.incomplete(terminal_target, "terminal_publication")
         if full_build_triggered and private_target:
-            try:
-                _private_status_join(controller, private_target, "model_live_publication", {
-                    "poll": lftp_status_poll_correlation,
-                    "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
-                    "adoption": "pair" if authoritative_pair_delta_applied else
-                                "full" if global_full_build_triggered else "not_adopted",
-                    "candidate": _private_status_join_model(new_model, private_target),
-                    "live": _private_status_join_model(controller._Controller__model, private_target),
-                })
-            except Exception:
-                _private_status_join_incomplete(controller, private_target, "model_live_publication")
+            private_observation.record_model_join(
+                private_target, "model_live_publication", new_model, controller._Controller__model,
+                poll=lftp_status_poll_correlation, epoch=getattr(controller, "_Controller__progress_publication_epoch", None),
+                adoption="pair" if authoritative_pair_delta_applied else
+                         "full" if global_full_build_triggered else "not_adopted",
+            )
         if full_build_triggered and lifecycle_publication_subject_ids:
             live_recorder = getattr(model_builder, "record_lifecycle_live_publication", None)
             if callable(live_recorder):
@@ -12594,29 +12107,12 @@ class ModelUpdater(_ControllerCoreAccess):
             else:
                 local_root_source_adoption_succeeded = True
             if progressive_mode and local_root_source_adoption_succeeded:
-                selected = _private_terminal_target()
-                if selected is not None:
-                    try:
-                        source = local_root_sources.get(selected[0])
-                        buckets = getattr(model_builder, "_ModelBuilder__local_files_by_pair", None)
-                        root = source[0] if isinstance(source, tuple) and len(source) == 3 else None
-                        bucket = buckets.get(selected[1], {}) if isinstance(buckets, dict) else None
-                        _private_pending_join_emit(controller, selected[0], "regular_builder", {
-                            "source_present": isinstance(root, SystemFile),
-                            "source_regular": not root.is_dir if isinstance(root, SystemFile) else None,
-                            "source_session": trace_session_digest(source[1]) if root is not None else None,
-                            "source_generation": source[2] if root is not None else None,
-                            "builder_object_match": bucket.get(selected[0]) is root
-                                if root is not None and isinstance(bucket, dict) else None,
-                        })
-                    except Exception:
-                        _private_status_join_incomplete(controller, selected[0], "terminal_regular_builder")
-            if progressive_mode and local_root_source_adoption_succeeded and latest_local_scan is not None:
                 _record_selected_root_scan_join(
                     controller, latest_local_scan, side="local",
                     pending_targets=controller._Controller__pending_completion_file_names,
                     local_scan_mode="progressive", accepted_local_roots=local_root_sources,
-                    selected_root_targets=current_local_scan_root_targets(),
+                    local_source=model_builder.get_local_source_root,
+                    selected_root_targets=current_local_scan_root_targets() if latest_local_scan is not None else (),
                 )
 
         startup_recovery_gates = None
@@ -13283,20 +12779,14 @@ class ModelUpdater(_ControllerCoreAccess):
             self.__pending_fresh_lftp_ownership_witnesses = witnesses
         elif intake.source in {"cached_unhealthy", "fresh_unhealthy", "error_empty", "unhealthy_empty", "cached_error"}:
             self.__pending_fresh_lftp_ownership_witnesses = {}
-        selected = None
-        try:
-            selected = _private_terminal_target()
-            if selected is not None:
-                snapshot = _private_terminal_retained_snapshot(controller, model_builder, selected)
-                _private_terminal_emit(controller, selected[0], "retained_sources", {
-                    "local_input_session": trace_session_digest(getattr(latest_local_scan, "session_token", None)),
-                    "local_input_generation": getattr(latest_local_scan, "generation", None),
-                    "remote_input_session": trace_session_digest(getattr(latest_remote_scan, "session_token", None)),
-                    "remote_input_generation": getattr(latest_remote_scan, "generation", None),
-                    **snapshot,
-                })
-        except Exception:
-            if selected is not None:
-                _private_status_join_incomplete(controller, selected[0], "terminal_retained_sources")
+        selected = private_observation.terminal_target()
+        if selected is not None:
+            with private_observation.observe_phase(selected[0], "terminal_retained_sources"):
+                with controller._Controller__model_lock:
+                    snapshot = private_observation.retained_snapshot(
+                        controller._Controller__model, getattr(controller, "_model_file_page_record_with_overlay", None),
+                        model_builder.retained_path_pair_sources, selected,
+                    )
+                private_observation.record_retained(selected[0], snapshot, latest_local_scan, latest_remote_scan)
         return added_local_source_pair is not None or full_build_triggered or progressive_delta_applied or authoritative_pair_delta_applied or \
             active_transfer_delta_applied

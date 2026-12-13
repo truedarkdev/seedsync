@@ -4,6 +4,7 @@ import builtins
 import importlib.util
 import unittest
 import logging
+from controller import private_observation
 import json
 import os
 from pathlib import Path
@@ -659,12 +660,11 @@ class TestModelUpdater(unittest.TestCase):
                     scanner.close()
 
     def test_private_status_join_persists_actual_update_and_preserves_routing(self):
-        import controller.model_updater as updater_module
 
         outcomes = []
         for mode in ("disabled", "enabled", "failing"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
-                updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+                private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
                 root = SystemFile("sample-root", 1)
                 root.path_pair_id = "pair-a"
                 builder = ModelBuilder()
@@ -732,23 +732,21 @@ class TestModelUpdater(unittest.TestCase):
                 self.assertTrue(publication["live"]["present"])
         self.assertEqual(outcomes[0], outcomes[1])
         self.assertEqual(outcomes[0], outcomes[2])
-        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
     def test_private_status_join_keeps_envelope_and_payload_metadata(self):
-        import controller.model_updater as updater_module
 
         target = ModelFile.build_file_id("sample-root", "pair-a")
         payload = {"schema": "sample.details.v1", "phase": "producer_phase", "sequence": 41}
-        controller = SimpleNamespace(logger=MagicMock())
-        self.addCleanup(updater_module._PRIVATE_STATUS_JOIN_STATE.clear)
-        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+        self.addCleanup(private_observation._PRIVATE_STATUS_JOIN_STATE.clear)
+        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
                 "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": directory,
                 "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
                 "SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1",
         }):
-            updater_module._private_terminal_emit(controller, target, "selected", {**payload, "present": True})
-            updater_module._private_terminal_emit(controller, target, "next", {"present": False})
+            private_observation.emit_terminal(target, "selected", {**payload, "present": True})
+            private_observation.emit_terminal(target, "next", {"present": False})
             path = next(Path(directory).glob("status-join-*.jsonl"))
             records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
@@ -760,12 +758,11 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual([True, False], [row["present"] for row in records])
 
     def test_private_status_join_payload_failure_marks_stream_and_preserves_publication(self):
-        import controller.model_updater as updater_module
 
         outcomes = []
         for fail in (False, True):
             with tempfile.TemporaryDirectory() as directory:
-                updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+                private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
                 root = SystemFile("sample-root", 1)
                 root.path_pair_id = "pair-a"
                 builder = ModelBuilder()
@@ -778,9 +775,10 @@ class TestModelUpdater(unittest.TestCase):
                 target = ModelFile.build_file_id("sample-root", "pair-a")
                 with patch.dict(os.environ, {"SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": directory,
                                              "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target}), \
-                        patch.object(updater_module, "_private_status_join_model",
+                        patch.object(private_observation._LOG, "warning") as warn, \
+                        patch.object(private_observation, "model_snapshot",
                                      side_effect=RuntimeError("private diagnostic detail") if fail else None,
-                                     wraps=None if fail else updater_module._private_status_join_model):
+                                     wraps=None if fail else private_observation.model_snapshot):
                     ModelUpdater(controller).update()
                 outcomes.append(set(controller._Controller__model.get_file_ids()))
                 path = next(Path(directory).glob("status-join-*.jsonl"))
@@ -790,24 +788,23 @@ class TestModelUpdater(unittest.TestCase):
                     self.assertEqual("capture_incomplete", records[-1]["phase"])
                     self.assertEqual("model_candidate", records[-1]["failed_phase"])
                     self.assertNotIn("private diagnostic detail", raw)
-                    controller.logger.warning.assert_called_with(
+                    warn.assert_called_with(
                         "Private status join capture incomplete; producer record failed",
                     )
                 else:
                     self.assertIn("model_live_publication", [r["phase"] for r in records])
         self.assertEqual(outcomes[0], outcomes[1])
-        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
     def test_private_status_join_cap_and_explicit_stop(self):
-        import controller.model_updater as updater_module
 
         entry = ("sample-stopped.mkv", "pair-a", "Pair A")
         target = ModelFile.build_file_id(entry[0], entry[1])
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
                 "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": directory,
                 "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
-        }), patch.object(updater_module, "_PRIVATE_STATUS_JOIN_LIMIT", 1024):
-            updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+        }), patch.object(private_observation, "_PRIVATE_STATUS_JOIN_LIMIT", 1024):
+            private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
             controller = self._make_lftp_completion_controller({entry})
             controller._Controller__context = SimpleNamespace(breadcrumb_trace=None)
             controller._Controller__is_explicitly_stopped.return_value = True
@@ -819,14 +816,14 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual(set(), controller._Controller__pending_completion_file_names)
             controller._Controller__local_scan_process.force_scan.assert_not_called()
             for _ in range(20):
-                updater_module._private_status_join(controller, target, "test", {})
+                private_observation.emit_status(target, "test", {})
             path = next(Path(directory).glob("status-join-*.jsonl"))
             records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
             self.assertEqual("explicit_stop", records[0]["reason"])
             self.assertEqual("capture_limit", records[-1]["phase"])
             self.assertTrue(records[-1]["later_events_omitted"])
             self.assertLessEqual(path.stat().st_size, 1024)
-        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
     def test_local_scan_tick_details_distinguishes_current_result_states(self):
         same_generation_progress = ScannerResult(

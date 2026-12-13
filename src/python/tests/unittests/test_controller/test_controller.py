@@ -4,6 +4,7 @@ import errno
 import os
 import json
 import logging
+from controller import private_observation
 from contextlib import ExitStack, nullcontext
 import shutil
 import stat
@@ -16217,8 +16218,8 @@ class TestController(unittest.TestCase):
 
                 with patch.object(child_placement, "open_parent",
                                   side_effect=open_after_admission), \
-                        patch("controller.controller._private_terminal_target", return_value=(child_id, pair_id, child)), \
-                        patch("controller.controller._private_terminal_emit") as terminal:
+                        patch("controller.private_observation.terminal_target", return_value=(child_id, pair_id, child)), \
+                        patch("controller.private_observation.emit_terminal") as terminal:
                     result = controller._finalize_staging_child(parent, leaf, pair_id)
                     if not disappears:
                         self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, result)
@@ -16239,7 +16240,7 @@ class TestController(unittest.TestCase):
                     terminal.assert_not_called()
                     continue
                 self.assertIn(child_id, controller._Controller__persist.final_move_succeeded_file_names)
-                move_begin = next(call.args[3] for call in terminal.call_args_list if call.args[2] == "move_begin")
+                move_begin = next(call.args[2] for call in terminal.call_args_list if call.args[1] == "move_begin")
                 self.assertEqual("_finalize_staging_child", move_begin["owner"])
                 self.assertFalse(source.exists())
                 self.assertEqual(b"complete fixture", (final / child).read_bytes())
@@ -18425,9 +18426,9 @@ class TestController(unittest.TestCase):
                 # This fixture replaces the authoritative collision read.
                 # The diagnostic recorder must never initiate its own read.
                 builder = self.controller._Controller__model_builder
-                for observe in (builder.has_unresolved_staging_collision,
+                for lookup in (builder.has_unresolved_staging_collision,
                                 builder.get_terminalizable_staging_collision_file_ids):
-                    observe.assert_not_called()
+                    lookup.assert_not_called()
                 if mode == "record_fault":
                     self.assertTrue(faults)
                 elif mode == "on":
@@ -25214,11 +25215,10 @@ class TestController(unittest.TestCase):
         move.assert_not_called()
 
     def test_private_terminal_join_move_preserves_actual_result(self):
-        import controller.model_updater as updater_module
         results = []
         for mode in ("disabled", "enabled", "failing", "unselected", "producer_failure"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
-                updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+                private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
                 stage = os.path.join(directory, "stage")
                 final = os.path.join(directory, "final")
                 capture = os.path.join(directory, "capture")
@@ -25232,9 +25232,9 @@ class TestController(unittest.TestCase):
                        "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
                        "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": os.path.join(capture, "missing") if mode == "failing" else capture}
                 with patch.dict(os.environ, env), patch.object(
-                        Controller, "_Controller__private_terminal_nofollow",
+                        private_observation, "_nofollow",
                         side_effect=OSError("synthetic failure") if mode == "producer_failure" else None,
-                        wraps=None if mode == "producer_failure" else Controller._Controller__private_terminal_nofollow,
+                        wraps=None if mode == "producer_failure" else private_observation._nofollow,
                 ):
                     result = self.controller._Controller__move_from_staging(
                         "sample.bin", "pair-a", anchored_paths=(stage, final, src, dst),
@@ -25267,7 +25267,7 @@ class TestController(unittest.TestCase):
                 else:
                     self.assertEqual([], paths)
         self.assertEqual([Controller.MoveFromStagingResult.COMPLETED] * 5, results)
-        updater_module._PRIVATE_STATUS_JOIN_STATE.clear()
+        private_observation._PRIVATE_STATUS_JOIN_STATE.clear()
 
     @patch.object(Controller, "_Controller__publish_staging_no_replace")
     def test_archive_log_failure_cannot_change_final_publication(self, publish):
@@ -30313,8 +30313,8 @@ class TestController(unittest.TestCase):
 
     def test_reparse_point_source_root_is_rejected(self):
         root_stat = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=1)
-        with patch("controller.controller.stat.FILE_ATTRIBUTE_REPARSE_POINT", 1, create=True), \
-                patch("controller.controller.os.lstat", return_value=root_stat):
+        with patch.object(placement_publication.stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1, create=True), \
+                patch.object(placement_publication.os, "lstat", return_value=root_stat):
             with self.assertRaises(OSError) as error:
                 placement_publication.reject_nested_mounts_or_reparse_points("C:\\staging")
 
