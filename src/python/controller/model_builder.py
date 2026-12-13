@@ -18,6 +18,7 @@ from itertools import islice
 from system import SystemFile
 from lftp import LftpJobStatus
 from model import ActiveProgressOverlay, ModelFile, Model, ModelError
+from common.breadcrumb_trace import model_trace_enabled as _breadcrumb_effectively_enabled
 from common.breadcrumb_trace import BreadcrumbTraceEmitter, opaque_trace_correlation, trace_session_digest
 from common.root_progress_trace import RootProgressTrace
 from common.performance_diagnostics import (
@@ -127,34 +128,6 @@ _LIFECYCLE_COMPLETION_OUTCOMES = frozenset({"completed", "already_completed"})
 _RETIREMENT_CLAIM_NAME = re.compile(r"\.seedsync-retire-[0-9a-f]{48}")
 _LocalScanScope = tuple[str, int, int]
 _LocalScanAuthority = tuple[str, int, frozenset[Optional[str]], dict[str, _LocalScanScope]]
-
-
-def _breadcrumb_effectively_enabled(
-        breadcrumb: object, category: str, level: str = "info",
-) -> bool:
-    """Check the complete breadcrumb gate before diagnostic-only work.
-
-    Keep legacy test doubles that only implement ``is_enabled`` working while
-    treating record-only fakes as enabled and unconfigured mocks as disabled.
-    """
-    if breadcrumb is None:
-        return False
-    effective = getattr(breadcrumb, "is_effectively_enabled", None)
-    if callable(effective):
-        try:
-            result = effective(category, level)
-            if isinstance(result, bool):
-                return result
-        except Exception:
-            pass
-    enabled = getattr(breadcrumb, "is_enabled", None)
-    if not callable(enabled):
-        return True
-    try:
-        result = enabled()
-        return result if isinstance(result, bool) else False
-    except Exception:
-        return False
 
 
 @dataclass

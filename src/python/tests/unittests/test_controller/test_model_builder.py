@@ -5372,7 +5372,7 @@ class TestModelBuilder(unittest.TestCase):
         remote_root.add_child(SystemFile("remote.bin", 10, False, mtime_ns=1_700_000_000_000_000_000))
         local_root = SystemFile("sample-directory", 10, True)
         local_root.add_child(SystemFile("remote.bin", 10, False, mtime_ns=1_700_000_000_000_000_000))
-        emitter = MagicMock()
+        emitter = MagicMock(spec=["is_enabled", "record"])
         emitter.is_enabled.return_value = True
         # A worker emitter can only report enqueue admission, not retention.
         emitter.record.return_value = "enqueued"
@@ -5386,7 +5386,7 @@ class TestModelBuilder(unittest.TestCase):
         self.assertEqual(2, emitter.record.call_count)
 
     def test_lifecycle_trace_retries_after_loss_instead_of_caching_enqueue(self):
-        emitter = MagicMock()
+        emitter = MagicMock(spec=["is_enabled", "record"])
         emitter.is_enabled.return_value = True
         emitter.record.side_effect = ("dropped", "enqueued")
         self.model_builder.set_stop_resume_trace_breadcrumb(emitter)

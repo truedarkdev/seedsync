@@ -1614,24 +1614,31 @@ class _EffectiveBreadcrumbPolicy:
         return selected
 
 
-def breadcrumb_effectively_enabled(trace: object, category: str, level: str = "info") -> bool:
-    """Check the cheap breadcrumb gate before constructing trace evidence."""
+def breadcrumb_effectively_enabled(
+        trace: object, category: str, level: str = "info", *, strict: bool = False,
+) -> bool:
+    """Check policy before building evidence. Model observers require an explicit boolean."""
     if trace is None:
         return False
-    gate = getattr(trace, "is_effectively_enabled", None)
-    if callable(gate):
-        try:
-            return bool(gate(category, level))
-        except Exception:
+    try:
+        missing = object()
+        gate = getattr(trace, "is_effectively_enabled", missing)
+        if callable(gate):
+            result = gate(category, level)
+        elif strict and gate is not missing:
             return False
-    enabled = getattr(trace, "is_enabled", None)
-    if callable(enabled):
-        try:
-            return bool(enabled())
-        except Exception:
-            return False
-    # Keep compatibility with the small record-only fakes used by callers.
-    return True
+        else:
+            enabled = getattr(trace, "is_enabled", missing)
+            if not callable(enabled):
+                return enabled is missing or not strict
+            result = enabled()
+        return result is True if strict else bool(result)
+    except Exception:
+        return False
+
+
+def model_trace_enabled(trace: object, category: str, level: str = "info") -> bool:
+    return breadcrumb_effectively_enabled(trace, category, level, strict=True)
 
 
 def safe_lftp_poll_correlation(value: object) -> Optional[str]:

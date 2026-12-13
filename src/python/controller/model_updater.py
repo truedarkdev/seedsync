@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Mapping, Optional, Sequence, TYPE_CHECKING, cast
 
 from common import Constants
+from common.breadcrumb_trace import model_trace_enabled as _breadcrumb_effectively_enabled
 from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
 from common.breadcrumb_trace import safe_lftp_poll_correlation as _safe_lftp_status_poll_correlation
 from common.root_progress_trace import (
@@ -139,6 +140,7 @@ from .scan.intake import (
 )
 from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.reconciliation import JointScanReconciler, reconcile_scan_publication
+from .scan.reconciliation_trace import record_reconciliation
 from .scan.authority_trace import (
     record_remote_root_membership, record_scan_join, record_settled_scan_authority, select_remote_root_joins,
 )
@@ -1142,41 +1144,6 @@ def _fresh_lftp_ownership_witnesses(
             continue
         witnesses[key] = _FreshLftpOwnershipWitness((status.id, status.type.value), lifecycle, epoch, session, expiry)
     return witnesses
-
-
-def _breadcrumb_effectively_enabled(
-        breadcrumb_trace: object, category: str, level: str = "info",
-) -> bool:
-    """Check the complete breadcrumb gate without allocating trace inputs.
-
-    Real collectors and emitters expose ``is_effectively_enabled``.  Older
-    controller/test doubles may only expose ``is_enabled``; retain that
-    compatibility, while treating record-only fakes as enabled and
-    unconfigured mock method results as disabled.
-    """
-    if breadcrumb_trace is None:
-        return False
-    missing = object()
-    try:
-        effective = getattr(breadcrumb_trace, "is_effectively_enabled", missing)
-    except Exception:
-        return False
-    if effective is not missing:
-        if not callable(effective):
-            return False
-        try:
-            result = effective(category, level)
-            return result if isinstance(result, bool) else False
-        except Exception:
-            return False
-    enabled = getattr(breadcrumb_trace, "is_enabled", None)
-    if not callable(enabled):
-        return True
-    try:
-        result = enabled()
-        return result if isinstance(result, bool) else False
-    except Exception:
-        return False
 
 
 def _controller_breadcrumb_effectively_enabled(
@@ -6230,183 +6197,6 @@ class ModelUpdater:
             local_scan_root_targets_cache = tuple(selected)
             return local_scan_root_targets_cache
 
-        joint_root_shape_trace_enabled = progressive_mode and _controller_breadcrumb_effectively_enabled(
-            controller, "scan.root_shape", "info",
-        )
-
-        def record_joint_root_shape_boundary(
-                phase: str, local_roots: object, remote_roots: object,
-        ) -> None:
-            """Emit topology-only reconciler input/output evidence after the gate."""
-            if not joint_root_shape_trace_enabled:
-                return
-            try:
-                def roots_from(value: object) -> tuple[list[SystemFile], dict]:
-                    if isinstance(value, dict):
-                        values = value.values()
-                    elif isinstance(value, (list, tuple, set, frozenset)):
-                        values = value
-                    else:
-                        values = ()
-                    files = []
-                    members = {}
-                    for file in values:
-                        if isinstance(file, SystemFile):
-                            files.append(file)
-                            members[(file.path_pair_id, file.name)] = file
-                    return files, members
-
-                local_files, local_members = roots_from(local_roots)
-                remote_files, remote_members = roots_from(remote_roots)
-                raw_generations = [
-                    getattr(result, "generation", 0)
-                    for result in (latest_local_scan, latest_remote_scan)
-                    if result is not None and type(getattr(result, "generation", 0)) is int
-                ]
-                session = next(
-                    (
-                        getattr(result, "session_token", None)
-                        for result in (latest_remote_scan, latest_local_scan)
-                        if isinstance(getattr(result, "session_token", None), str)
-                    ),
-                    None,
-                )
-
-                def decode_root(file_id: object) -> Optional[tuple[Optional[str], str]]:
-                    if not isinstance(file_id, str) or not file_id or len(file_id) > 2048:
-                        return None
-                    try:
-                        value = json.loads(file_id)
-                    except (TypeError, ValueError):
-                        value = None
-                    if isinstance(value, list) and len(value) == 2 and \
-                            isinstance(value[0], str) and isinstance(value[1], str) and value[1]:
-                        pair_id, name = value
-                    elif ModelFile.build_file_id(file_id, None) == file_id:
-                        pair_id, name = None, file_id
-                    else:
-                        return None
-                    return (pair_id, name) if ModelFile.build_file_id(name, pair_id) == file_id else None
-
-                witness_ids: list[str] = []
-                seen_ids: set[str] = set()
-                witness_omitted = False
-
-                def add_witness(file_id: object) -> None:
-                    nonlocal witness_omitted
-                    if not isinstance(file_id, str) or decode_root(file_id) is None or file_id in seen_ids:
-                        return
-                    if len(witness_ids) >= 8:
-                        witness_omitted = True
-                        return
-                    seen_ids.add(file_id)
-                    witness_ids.append(file_id)
-
-                current_ids = getattr(
-                    controller, "_Controller__current_process_final_publication_file_ids", None,
-                )
-                handoff_ids = getattr(controller, "_Controller__successful_final_move_handoff_file_ids", None)
-                pending_entries = getattr(controller, "_Controller__pending_completion_file_names", None)
-                if isinstance(pending_entries, (set, frozenset, list, tuple)):
-                    pending_ids: set[str] = set()
-                    pending_omitted = False
-                    for entry in islice(pending_entries, 9):
-                        if isinstance(entry, tuple) and len(entry) >= 2 and isinstance(entry[0], str) and \
-                                (entry[1] is None or isinstance(entry[1], str)):
-                            pending_ids.add(ModelFile.build_file_id(entry[0], entry[1]))
-                    pending_omitted = len(pending_entries) > 8
-                    for file_id in pending_ids:
-                        add_witness(file_id)
-                else:
-                    pending_ids = set()
-                    pending_omitted = True
-                for selected_ids in (current_ids, handoff_ids):
-                    if isinstance(selected_ids, (set, frozenset, list, tuple)):
-                        for file_id in islice(selected_ids, 9):
-                            add_witness(file_id)
-                        witness_omitted = witness_omitted or len(selected_ids) > 8
-                witness_rows: list[dict[str, object]] = []
-                local_authority = lifecycle_local_authority
-                local_completed = lifecycle_local_completed
-                local_incomplete = lifecycle_local_incomplete
-                remote_completed = lifecycle_remote_completed
-                remote_incomplete = lifecycle_remote_incomplete
-
-                def pair_state(completed: object, incomplete: object, pair_id: Optional[str]) -> str:
-                    if not isinstance(completed, (set, frozenset)) or not isinstance(incomplete, (set, frozenset)):
-                        return "unknown"
-                    if pair_id in incomplete:
-                        return "incomplete"
-                    return "complete" if pair_id in completed else "unknown"
-
-                for file_id in witness_ids:
-                    decoded = decode_root(file_id)
-                    if decoded is None:
-                        continue
-                    pair_id, root_name = decoded
-                    key = (pair_id, root_name)
-                    if isinstance(local_authority, dict):
-                        if key in local_authority:
-                            authority_value = local_authority[key]
-                            authority_entry = "known_none" if authority_value is None else (
-                                "present" if isinstance(authority_value, SystemFile) and
-                                authority_value.name == root_name and authority_value.path_pair_id == pair_id
-                                else "malformed"
-                            )
-                        else:
-                            local_pair = pair_state(local_completed, local_incomplete, pair_id)
-                            authority_entry = "absent_{}".format(local_pair) if local_pair in {
-                                "complete", "incomplete",
-                            } else "absent_unknown"
-                    else:
-                        authority_entry = "unknown"
-                    local_member = key in local_members
-                    witness_rows.append({
-                        "root_ref": opaque_trace_correlation(file_id),
-                        "local_input_entry": authority_entry,
-                        "local_pair": pair_state(local_completed, local_incomplete, pair_id),
-                        "remote_pair": pair_state(remote_completed, remote_incomplete, pair_id),
-                        "local_member": local_member,
-                    })
-                for scanner_side, files in (("local", local_files), ("remote", remote_files)):
-                    _record_root_shape_breadcrumb(
-                        getattr(getattr(controller, "_Controller__context", None), "breadcrumb_trace", None),
-                        files,
-                        phase.endswith("output"),
-                        "joint_reconciler",
-                        "model_updater",
-                        scanner_side=scanner_side,
-                        generation=max(raw_generations, default=0),
-                        session_token=session,
-                        progressive=True,
-                        phase=phase,
-                        flow_id="joint-reconciler:{}".format(scanner_side),
-                    )
-                for witness in witness_rows:
-                    trace = getattr(getattr(controller, "_Controller__context", None), "breadcrumb_trace", None)
-                    recorder = getattr(trace, "record", None)
-                    if callable(recorder):
-                        recorder("model_updater", "root_shape", {
-                            "schema": "scan.root_shape.v1",
-                            "scanner_side": "local",
-                            "phase": phase,
-                            "generation": max(raw_generations, default=0),
-                            "topology_sampled": False,
-                            "postmove_reconcile_phase": phase,
-                            "postmove_reconcile_omitted": witness_omitted,
-                            "selected_root_ref": witness["root_ref"],
-                            "local_input_entry": witness["local_input_entry"],
-                            "local_pair_state": witness["local_pair"],
-                            "remote_pair_state": witness["remote_pair"],
-                            "local_member": witness["local_member"],
-                        }, stage="remote_scanner_stream", event_type="diagnostic",
-                            trace_scope="aggregate", category="scan.root_shape", level="info",
-                            corr_id=witness["root_ref"],
-                            flow_id=opaque_trace_correlation("joint-reconciler:local"))
-            except Exception:
-                # The witness is optional and cannot alter reconciliation or publication.
-                return
-
         unknown_overlay_changed = False
         # The reconciler owns uncertainty.  The builder only retains its
         # published safety overlay, which may shrink only with source-bucket
@@ -6437,23 +6227,16 @@ class ModelUpdater:
         lifecycle_local_incomplete = local_side.incomplete if local_side is not None else None
         lifecycle_local_completed = local_side.completed if local_side is not None else None
         lifecycle_remote_incomplete = remote_side.incomplete if remote_side is not None else None
-        lifecycle_remote_completed = remote_side.completed if remote_side is not None else None
         remote_scoped_snapshot = scan.remote_before_exclusions
         remote_filtered_snapshot = remote_side.snapshot if remote_side is not None else None
-        if joint_root_shape_trace_enabled and local_side is not None and remote_side is not None:
-            record_joint_root_shape_boundary("reconcile_delta_input", local_side.snapshot, remote_side.snapshot)
-            if scan_plan.final and scan_plan.required:
-                # The selected result already contains every touched root.
-                # Preserve the diagnostic view without a second reconciliation.
-                record_joint_root_shape_boundary(
-                    "reconcile_delta_output",
-                    [file for file in joint_local_files if (file.path_pair_id, file.name) in scan.touched],
-                    [file for file in joint_remote_files if (file.path_pair_id, file.name) in scan.touched],
-                )
-                record_joint_root_shape_boundary("reconcile_final_input", local_side.snapshot, remote_side.snapshot)
-                record_joint_root_shape_boundary("reconcile_final_output", joint_local_files, joint_remote_files)
-            else:
-                record_joint_root_shape_boundary("reconcile_delta_output", joint_local_files, joint_remote_files)
+        if progressive_mode:
+            record_reconciliation(
+                getattr(getattr(controller, "_Controller__context", None), "breadcrumb_trace", None),
+                scan, latest_local_scan, latest_remote_scan,
+                controller._Controller__pending_completion_file_names,
+                controller._Controller__current_process_final_publication_file_ids,
+                controller._Controller__successful_final_move_handoff_file_ids,
+            )
         local_noop_inventory_completion_ids = set(scan_plan.local_noop_completion_pairs)
         local_accumulator = local_scan_input.accumulator
         selected = None
