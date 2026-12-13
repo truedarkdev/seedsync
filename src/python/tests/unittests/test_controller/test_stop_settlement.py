@@ -783,53 +783,105 @@ def test_attributable_other_pair_peer_does_not_hide_target_absence(wrong_local):
     ct.doCleanups()
 
 
-def test_actual_stop_pending_completion_consumed_only_after_confirmed_census():
+@pytest.mark.parametrize(("callbackless", "user_waiter", "accepted"), [
+    (False, True, True),
+    (True, True, True),
+    (True, False, True),
+    (True, True, False),
+    (True, False, False),
+])
+def test_actual_stop_pending_completion_consumed_only_after_confirmed_census(callbackless, user_waiter, accepted):
     from controller.controller import PendingQueueDispatch
     ct = controller_fixture.TestController()
     ct.setUp()
     ht = handler_fixture.TestControllerHandler()
     ht.setUp()
     controller = ct.controller
-    file = ModelFile('target.bin', False)
+    file = ModelFile('target', True)
     file.state = ModelFile.State.DOWNLOADING
     file.is_stoppable = True
     controller._Controller__model.get_file.return_value = file
     controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
     controller._Controller__has_pending_completion_transaction = MagicMock(return_value=True)
     controller._Controller__consume_pending_completion_transaction = MagicMock()
-    controller._Controller__pending_queues._pending = {
-        file.file_id: PendingQueueDispatch(time.monotonic(), file.full_path, None, False, 1),
-    }
+    registry = controller._Controller__pending_queues
+    prior = PendingQueueDispatch(time.monotonic(), file.full_path, operation_sequence=registry.next_sequence(file.file_id))
+    registry.admit(file.file_id, prior)
+    saved = ('a' * 64, 'b' * 64)
+    persist = controller._Controller__persist = ControllerPersist()
+    persist.folder_resume_intents[file.file_id] = saved
+    controller._Controller__persist_controller_state = MagicMock()
     backend = Lftp.__new__(Lftp)
-    backend.kill = MagicMock(return_value=True)
+    entered, release = threading.Event(), threading.Event()
+
+    def kill(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+        return accepted
+
+    backend.kill = MagicMock(side_effect=kill)
     backend._status_with_private_census = MagicMock(return_value=([], True, False))
     controller._Controller__lftp = backend
     app = WebAppBuilder(ht.context, controller, ht.auto_queue_persist, ht.auth_store).build()
     client = _WebTestApp(app, extra_environ={'HTTP_AUTHORIZATION': 'Bearer ' + ht.integration_admin_secret})
     replies = []
-    thread = threading.Thread(target=lambda: replies.append(client.post('/server/command/stop/target.bin', expect_errors=True)))
+    thread = threading.Thread(target=lambda: replies.append(client.post('/server/command/stop/target', expect_errors=True)))
     try:
-        thread.start()
-        for _ in range(100):
-            if not controller._Controller__command_queue.empty(): break
-            time.sleep(.005)
-        controller._Controller__process_commands()
-        controller._Controller__lftp_owner._operations[0].future.result(timeout=1)
+        with patch.object(ControllerHandler, '_ACTION_TIMEOUT', 2):
+            owner = controller._Controller__lftp_owner
+            if callbackless:
+                controller.queue_command(Controller.Command(Controller.Command.Action.STOP, file.file_id))
+                controller._Controller__process_commands()
+                assert entered.wait(1)
+                initial, = owner.operations()
+            if user_waiter:
+                thread.start()
+                for _ in range(100):
+                    if not controller._Controller__command_queue.empty():
+                        break
+                    time.sleep(.005)
+                assert not controller._Controller__command_queue.empty()
+                controller._Controller__process_commands()
+            assert entered.wait(1)
+            operation, = owner.operations()
+            if callbackless:
+                assert operation is initial
+            backend.kill.assert_called_once()
+            assert file.file_id not in persist.folder_resume_intents
+            assert file.file_id in persist.stopped_file_names
+            assert file.file_id not in registry
+            release.set()
+            assert operation.future.result(timeout=1) is accepted
+            controller._Controller__drain_lftp_operations()
+            if accepted:
+                assert controller._get_lftp_status_snapshot() is None
+                owner.status_future.result(timeout=1)
+                controller._get_lftp_status_snapshot()
+                controller._Controller__consume_pending_completion_transaction.assert_not_called()
+                if user_waiter:
+                    assert thread.is_alive()
+                backend._status_with_private_census.return_value = ([], True, True)
+                assert controller._get_lftp_status_snapshot() is None
+                owner.status_future.result(timeout=1)
+                controller._get_lftp_status_snapshot()
+                controller._Controller__consume_pending_completion_transaction.assert_called_once_with(file.file_id)
+                assert file.file_id not in persist.folder_resume_intents
+            else:
+                controller._Controller__consume_pending_completion_transaction.assert_not_called()
+                assert persist.folder_resume_intents[file.file_id] == saved
+                assert file.file_id not in persist.stopped_file_names
+                assert registry[file.file_id] is prior
+            if user_waiter:
+                thread.join(1)
+                assert [reply.status_code for reply in replies] == [200 if accepted else 409]
         controller._Controller__drain_lftp_operations()
-        assert controller._get_lftp_status_snapshot() is None
-        controller._Controller__lftp_owner.status_future.result(timeout=1)
-        controller._get_lftp_status_snapshot()
-        controller._Controller__consume_pending_completion_transaction.assert_not_called()
-        assert thread.is_alive()
-        backend._status_with_private_census.return_value = ([], True, True)
-        assert controller._get_lftp_status_snapshot() is None
-        controller._Controller__lftp_owner.status_future.result(timeout=1)
-        controller._get_lftp_status_snapshot()
-        thread.join(1)
-        assert replies[0].status_code == 200
-        controller._Controller__consume_pending_completion_transaction.assert_called_once_with(file.file_id)
+        backend.kill.assert_called_once()
+        assert not tuple(controller._Controller__lftp_owner.operations())
+        assert controller._Controller__consume_pending_completion_transaction.call_count == int(accepted)
     finally:
-        thread.join(3)
+        release.set()
+        if thread.ident is not None:
+            thread.join(3)
         executor = controller._Controller__lftp_owner._executor
         if executor is not None: executor.shutdown(wait=True)
         ht.tearDown()

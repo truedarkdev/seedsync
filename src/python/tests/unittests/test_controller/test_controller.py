@@ -77,7 +77,7 @@ from controller.process_shutdown import ProcessShutdown
 from controller.process_wake import ProcessWake
 from controller.controller import (
     ControllerError, DeferredQueueIntent, PendingQueueDispatch,
-    _FolderStop, _LftpOperation, _StagingQueueScanWait,
+    _LftpOperation, _StagingQueueScanWait,
     _MoveMutationOutcome, _MoveMutationTracker,
     _COLLISION_CLAIM_SCAN_LIMIT,
 )
@@ -88,7 +88,7 @@ from controller.download_start_lifecycle import (
     DownloadStartLifecycle, DownloadStartLifecycleEntry, DownloadStartMetadataListener,
 )
 from controller.persist_keys import KEY_SEP, discard_stopped_subtree, persist_key
-from controller.stop_command import StopRoute
+from controller.stop_command import StopLaunch, StopRoute
 from common import AppError, Config, Constants, MultiprocessingLogger, PathPairError, PathPairManager
 from common.performance_diagnostics import (
     DURATION_CONTROLLER_AUXILIARY_REAP,
@@ -6411,6 +6411,30 @@ class TestController(unittest.TestCase):
         callback.on_success.assert_not_called()
         self.assertNotIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
 
+    def test_native_stop_refusal_does_not_retry_a_failure_callback_that_raises_backend_error(self):
+        file = ModelFile("example", False)
+        file.state = ModelFile.State.DOWNLOADING
+        file.is_stoppable = True
+        self.controller._Controller__model.get_file.return_value = file
+        self.controller._Controller__lftp.kill.return_value = False
+        command = Controller.Command(Controller.Command.Action.STOP, file.file_id)
+        callback = MagicMock()
+        callback.on_failure.side_effect = [LftpError("caller failed"), None]
+        command.add_callback(callback)
+        self.controller.queue_command(command)
+
+        error = None
+        try:
+            self.controller._Controller__process_commands()
+        except LftpError as caught:
+            error = caught
+
+        self.controller._Controller__lftp.kill.assert_called_once()
+        callback.on_failure.assert_called_once_with("File 'example' could not be stopped", 409)
+        self.assertEqual("caller failed", str(error))
+        callback.on_success.assert_not_called()
+        self.assertNotIn(file.file_id, self.controller._Controller__persist.stopped_file_names)
+
     def test_stop_folder_intent_is_scoped_and_failed_persistence_unwinds_dispatch(self):
         file = ModelFile("folder", True)
         file.path_pair_id = "pair-a"
@@ -6490,7 +6514,7 @@ class TestController(unittest.TestCase):
         def stop(file, identity):
             command = Controller.Command(Controller.Command.Action.STOP, file.file_id)
             command.add_callback(MagicMock())
-            return _FolderStop(command, file, StopRoute.TRANSFER, None, False, (file.file_id, identity), False, None)
+            return StopLaunch(command, file, StopRoute.TRANSFER, StopAdmission(False, (file.file_id, identity)))
 
         stale, queued = stop(selected, original), stop(peer, other)
         retained = stale.command.callbacks[0]
@@ -6553,7 +6577,7 @@ class TestController(unittest.TestCase):
                 file = ModelFile("same-name", True)
                 file.path_pair_id = pair_id
                 stop = controller.Command(controller.Command.Action.STOP, file.file_id)
-                launch = _FolderStop(stop, file, StopRoute.TRANSFER, None, False, None, False, None)
+                launch = StopLaunch(stop, file, StopRoute.TRANSFER, StopAdmission(False))
                 future = Future()
                 future.cancel()
                 executor.submit.return_value = future
@@ -11117,7 +11141,7 @@ class TestController(unittest.TestCase):
                     args[1]()
                     return True
                 with patch("lftp.lftp._lftp_private_status_frame_capture_enabled", return_value=enabled), \
-                        patch("controller.controller.secrets.token_hex", side_effect=RuntimeError() if token_error else None,
+                        patch("controller.stop_command.secrets.token_hex", side_effect=RuntimeError() if token_error else None,
                               return_value="0123456789abcdef"), \
                         patch.object(self.controller, "_Controller__submit_lftp_operation", side_effect=submit):
                     self.controller.queue_command(Controller.Command(Controller.Command.Action.STOP, file.file_id))
@@ -22918,7 +22942,9 @@ class TestController(unittest.TestCase):
                 controller._Controller__deferred_queue_intents.retain(intent)
                 stop = Controller.Command(Controller.Command.Action.STOP, root.file_id)
                 callback = MagicMock()
-                stop.add_callback(callback)
+                late_waiter = returned_original and not finish_in_turn
+                if not late_waiter:
+                    stop.add_callback(callback)
                 controller.queue_command(stop)
                 collisions = controller._collisions
                 release_restore = threading.Event()
@@ -22944,6 +22970,15 @@ class TestController(unittest.TestCase):
                         else:
                             self.assertIs(claim, cancellation.claim)
                             callback.on_success.assert_not_called()
+                        if late_waiter:
+                            receipt = intent.stop_settlement
+                            followup = Controller.Command(Controller.Command.Action.STOP, root.file_id)
+                            followup.add_callback(callback)
+                            controller.queue_command(followup)
+                            controller._Controller__process_commands()
+                            self.assertIs(receipt, intent.stop_settlement)
+                            self.assertEqual([callback], receipt.callbacks)
+                            self.assertIs(cancellation, collisions.settlement)
                     finally:
                         release_restore.set()
                 if cancellation is not None:

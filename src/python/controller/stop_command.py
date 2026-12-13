@@ -2,14 +2,28 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from enum import Enum
 import os
-from typing import Callable, Literal
+import secrets
+from typing import TYPE_CHECKING, Callable, Literal
 
-from lftp import LftpError, LftpJobStatusParserError
+from lftp import Lftp, LftpError, LftpJobStatusParserError
+from lftp import lftp as native_lftp
 from model import ModelFile
 from transfer import RcloneTransferError
+
+from .stop_settlement import StopAdmission, StopSettlement
+
+if TYPE_CHECKING:
+    from transfer import RcloneTransferBackend
+
+    from .command import Command
+    from .command_reply import CommandRecorder
+    from .download_start_lifecycle import DownloadStartLifecycle, DownloadStartLifecycleEntry
+    from .queue_dispatch_registry import QueueDispatchRegistry
+    from .queue_retry import DeferredQueueIntent
 
 
 class StopRoute(Enum):
@@ -58,6 +72,61 @@ def paired_stop_paths(relative_path: str, remote_root: str, staging_root: str) -
     return "/".join((remote_root.rstrip("/"), relative_path)), os.path.join(
         staging_root, *relative_path.split("/")[:-1],
     )
+
+
+@dataclass(frozen=True)
+class StopLaunch:
+    command: Command
+    file: ModelFile
+    route: StopRoute
+    admission: StopAdmission
+    deferred: DeferredQueueIntent | None = None
+    completion: bool = False
+    observed_stage: str | None = None
+    remote_path: str | None = None
+    local_path: str | None = None
+
+    def saved(self, *, retire_previous: bool) -> StopLaunch:
+        admission = self.admission
+        return replace(self, admission=replace(
+            admission, durable_folder_stop=True, folder_resume=None if retire_previous else admission.folder_resume,
+        ))
+
+    def claim(
+            self, file_id: str, pending: QueueDispatchRegistry, starts: DownloadStartLifecycle, markers: set[str],
+            stopped_in_turn: set[str], download_start: DownloadStartLifecycleEntry | None,
+    ) -> StopAdmission:
+        """Publish the Stop with the exact Queue and download state it displaced."""
+        markers.add(file_id)
+        dispatch = None if self.route is StopRoute.DEFERRED_QUEUE else pending.detach(file_id)
+        stopped_in_turn.add(file_id)
+        starts.suppress(file_id)
+        return replace(self.admission, dispatch=dispatch, download_start=download_start)
+
+    def bind_kill(
+            self, backend: Lftp | RcloneTransferBackend, admission: StopAdmission, *, asynchronous: bool,
+    ) -> tuple[Callable[[], object], StopSettlement | None, str | None]:
+        assert self.route is StopRoute.TRANSFER
+        poll = None
+        with suppress(Exception):
+            if isinstance(backend, Lftp) and native_lftp._lftp_private_status_frame_capture_enabled(
+                    "lftp-poll:" + "0" * 16, getattr(backend, "_Lftp__breadcrumb_trace", None)):
+                poll = "lftp-poll:" + secrets.token_hex(8)
+        name, pair_id = self.file.full_path, self.file.path_pair_id
+
+        def send() -> object:
+            trace = {"trace_poll_correlation": poll} if poll else {}
+            return backend.kill(name, path_pair_id=pair_id, remote_path=self.remote_path, local_path=self.local_path, **trace)
+
+        settlement = StopSettlement(
+            list(self.command.callbacks), admission=admission, remote_path=self.remote_path,
+            pair_id=pair_id, is_dir=self.file.is_dir, pending_completion=self.completion,
+        ) if asynchronous else None
+        return send, settlement, poll
+
+    def record_dispatch(self, record: CommandRecorder) -> None:
+        with suppress(Exception):
+            record(self.command, "command_dispatched", {"command": "STOP", "mode": self.route.value}, file=self.file)
 
 
 @dataclass(frozen=True)

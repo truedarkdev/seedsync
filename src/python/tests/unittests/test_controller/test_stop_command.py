@@ -2,7 +2,13 @@ from unittest.mock import Mock
 
 import pytest
 
-from controller.stop_command import StopDispatch, StopRefusal, StopRoute, dispatch_stop, idle_stop_confirmed, plan_stop
+from controller.command import Command
+from controller.download_start_lifecycle import DownloadStartLifecycle
+from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
+from controller.stop_command import (
+    StopDispatch, StopLaunch, StopRefusal, StopRoute, dispatch_stop, idle_stop_confirmed, plan_stop,
+)
+from controller.stop_settlement import StopAdmission
 from lftp import LftpError, LftpJobStatusParserError
 from model import ModelFile
 from transfer import RcloneTransferError
@@ -83,3 +89,38 @@ def test_dispatch_stop_preserves_unexpected_backend_errors():
     kill = Mock(side_effect=RuntimeError("backend unavailable"))
     with pytest.raises(RuntimeError, match="backend unavailable"):
         dispatch_stop(kill, asynchronous=False, filename="target")
+
+
+@pytest.mark.parametrize("route", [StopRoute.TRANSFER, StopRoute.DEFERRED_QUEUE])
+def test_stop_launch_claim_displaces_only_the_selected_transfer_that_it_can_stop(route):
+    file = ModelFile("folder", True)
+    file.path_pair_id = "selected"
+    peer_id = ModelFile.build_file_id(file.name, "peer")
+    pending = QueueDispatchRegistry()
+    prior = PendingQueueDispatch(0.0, operation_sequence=pending.next_sequence(file.file_id))
+    peer = PendingQueueDispatch(0.0, operation_sequence=pending.next_sequence(peer_id))
+    pending.admit(file.file_id, prior)
+    pending.admit(peer_id, peer)
+    starts = DownloadStartLifecycle()
+    starts.arm(file.file_id)
+    starts.arm(peer_id)
+    before = starts.snapshot(file.file_id)
+    peer_before = starts.snapshot(peer_id)
+    markers, stopped_in_turn = {peer_id}, set()
+    command = Command(Command.Action.STOP, file.file_id)
+    saved = file.file_id, ("source", "identity")
+    prepared = StopAdmission(False, saved, predecessor_sequence=prior.operation_sequence)
+    launch = StopLaunch(command, file, route, prepared).saved(retire_previous=False)
+
+    admission = launch.claim(file.file_id, pending, starts, markers, stopped_in_turn, before)
+
+    assert markers == {file.file_id, peer_id}
+    assert stopped_in_turn == {file.file_id}
+    assert admission.durable_folder_stop and admission.folder_resume == saved
+    assert admission.download_start is before and admission.predecessor_sequence == prior.operation_sequence
+    assert pending[peer_id] is peer and starts.snapshot(peer_id) is peer_before
+    assert starts.snapshot(file.file_id).state == "suppressed"
+    if route is StopRoute.TRANSFER:
+        assert admission.dispatch is prior and file.file_id not in pending
+    else:
+        assert admission.dispatch is None and pending[file.file_id] is prior

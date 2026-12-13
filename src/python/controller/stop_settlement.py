@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import os
 from typing import TYPE_CHECKING, Mapping, Optional, Protocol, Sequence
@@ -32,20 +32,21 @@ class StopAdmission:
     predecessor_sequence: int | None = None
     durable_folder_stop: bool = False
 
-    def folder_to_restore(
+    def completed_rollback(
             self, intents: Mapping[str, tuple[str, str]], *, backend_outcome: str,
-            completed: bool, predecessor_failed: bool,
-    ) -> tuple[str, tuple[str, str]] | None:
+            predecessor_failed: bool,
+    ) -> StopAdmission:
         folder = self.folder_resume
-        if folder is None or predecessor_failed:
-            return None
-        if completed and (backend_outcome != "rejected" or folder[0] in intents):
-            return None
-        return folder
+        if predecessor_failed:
+            return replace(self, dispatch=None, folder_resume=None)
+        if folder is not None and (backend_outcome != "rejected" or folder[0] in intents):
+            return replace(self, folder_resume=None)
+        return self
 
 
 @dataclass
 class StopSettlement:
+    # An empty list still owns an unfinished Stop. None marks a consumed result.
     callbacks: Optional[list[StopCallback]]
     admission: StopAdmission = StopAdmission(False)
     remote_path: Optional[str] = None
@@ -60,13 +61,16 @@ class StopSettlement:
 
     @staticmethod
     def admit_callbacks(callbacks: Sequence[StopCallback],
-                        existing: Optional[StopSettlement]) -> tuple[list[StopCallback], list[StopCallback]]:
+                        existing: Optional[StopSettlement]) -> tuple[list[StopCallback] | None, list[StopCallback]]:
+        """Join an existing Stop or identify the callback owner of a new one."""
         count = len(existing.callbacks or ()) if existing is not None else 0
         available = max(0, 8 - count)
         accepted, rejected = list(callbacks[:available]), list(callbacks[available:])
-        if existing is not None and existing.callbacks is not None:
+        if existing is None:
+            return accepted, rejected
+        if existing.callbacks is not None:
             existing.callbacks.extend(accepted)
-        return accepted, rejected
+        return None, rejected
 
     def take_callbacks(self) -> Optional[list[StopCallback]]:
         callbacks, self.callbacks = self.callbacks, None
