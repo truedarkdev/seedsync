@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import re
 import secrets
 import time
 from typing import Callable, Iterator, Protocol
 
 from common.breadcrumb_trace import breadcrumb_effectively_enabled, opaque_trace_correlation
+
+
+from .command import Command
 
 
 Timing = dict[str, object]
@@ -30,6 +33,19 @@ _OUTCOMES = {
 
 class TimedCommand(Protocol):
     diagnostic_timing: Timing | None
+
+
+def bind_queue_callbacks(command: Command, file_id: str, flow_id: str | None) -> None:
+    """Carry both correlations beyond dispatch retirement, even for partial callback interfaces."""
+    command.queue_trace_flow_id = flow_id
+    command.completion_trace_correlation = None
+    with suppress(Exception):
+        command.completion_trace_correlation = "completion:" + opaque_trace_correlation(file_id)
+    for callback in command.callbacks:
+        with suppress(Exception):
+            callback.queue_trace_flow_id = flow_id
+        with suppress(Exception):
+            callback.completion_trace_correlation = command.completion_trace_correlation
 
 
 def now_ns() -> int | None:

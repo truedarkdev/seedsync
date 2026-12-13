@@ -89,7 +89,7 @@ from .queue_retry import (
     StagingQueueScanWait as _StagingQueueScanWait, is_recoverable_initial_local_failure,
 )
 from .child_resume import (
-    CensusRoots, ChildResume, ChildResumeControls, ChildResumeEvidence, ChildResumeOwner, ScanToken,
+    CensusRoots, ChildQueueSource, ChildResume, ChildResumeControls, ChildResumeEvidence, ChildResumeOwner, ScanToken,
     child_census_inventory, child_census_matches,
 )
 from .queue_dispatch_registry import (
@@ -1768,7 +1768,7 @@ class Controller:
         guard = pending_dispatch.queue_guard if pending_dispatch is not None else None
         child_context = None
         if action == "queue" and isinstance(pending_dispatch, PendingQueueDispatch) and \
-                pending_dispatch.child_resume_parent is not None:
+                pending_dispatch.child_source is not None:
             try:
                 child_context = (self.__child_census_roots(), pending_dispatch.name,
                                  pending_dispatch.path_pair_id)
@@ -1886,11 +1886,11 @@ class Controller:
             return (
                 self.__pending_queues.owns(file_id, dispatch)
                 and dispatch.queue_guard is guarded
-                and dispatch.child_resume_parent is not None
-                and self.__is_explicitly_stopped(dispatch.child_resume_parent, dispatch.path_pair_id)
+                and (source := dispatch.child_source) is not None
+                and self.__is_explicitly_stopped(source.scope.root, dispatch.path_pair_id)
                 and self.__model_builder.get_remote_resume_source_identity(dispatch.name, dispatch.path_pair_id)
-                    == dispatch.child_resume_source_identity
-                and self.__allow_file_resume(file_id, False, dispatch.child_resume_source_identity)
+                    == source.identity
+                and self.__allow_file_resume(file_id, False, source.identity)
                 and guarded.boundary.run_if_scope_current()
                 and not self.__lftp_owner.closing
                 and (deadline is None or time.monotonic() < deadline)
@@ -2482,8 +2482,8 @@ class Controller:
 
     def __retain_lftp_child_resume(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
         try:
-            if dispatch.child_resume_parent is not None:
-                scope = PlacementCommandScope(dispatch.child_resume_parent, dispatch.name, dispatch.path_pair_id)
+            if dispatch.child_source is not None:
+                scope = dispatch.child_source.scope
                 tokens = self.__scan_authority_tokens
                 self.__child_resumes.accept(
                     file_id, scope, dispatch, self.__pending_queues, self.__child_resume_controls(scope, file_id),
@@ -13275,33 +13275,7 @@ class Controller:
                 queue_trace_flow_id = _fractional_queue_flow_id(
                     self, file.file_id, operation_sequence,
                 )
-                completion_trace_correlation: Optional[str] = None
-                try:
-                    completion_trace_correlation = "completion:{}".format(
-                        opaque_trace_correlation(file.file_id)
-                    )
-                except Exception:
-                    # Diagnostic transport must never alter Queue
-                    # admission or dispatch for an unusual identity.
-                    self.logger.debug(
-                        "Ignoring Queue completion correlation failure",
-                        exc_info=True,
-                    )
-                # Keep the existing operation flow available to the
-                # caller boundary even when a failed/cancelled Queue
-                # dispatch removes its pending registry entry before
-                # callbacks are delivered.
-                command.queue_trace_flow_id = queue_trace_flow_id
-                command.completion_trace_correlation = completion_trace_correlation
-                correlations = (("queue_trace_flow_id", queue_trace_flow_id),
-                                ("completion_trace_correlation", completion_trace_correlation))
-                for callback in command.callbacks:
-                    for field_name, correlation in correlations:
-                        try:
-                            setattr(callback, field_name, correlation)
-                        except Exception:
-                            # Fixed-slot callbacks may decline either optional correlation.
-                            pass
+                command_trace.bind_queue_callbacks(command, file.file_id, queue_trace_flow_id)
                 local_root_proof = self.__current_local_root_scan_proof(file) if transport.local_root_proven else None
                 startup_final = self.__model_builder.get_trusted_final_leaf_inventory(file.file_id) \
                     if transport.folder_resume_progress is not None else None
@@ -13385,37 +13359,19 @@ class Controller:
                             folder_source, accepted[1] if accepted is not None and accepted[0] is folder_source else None,
                             self.__path_pair_refresh_generation,
                         )
-                if (not file.is_dir and getattr(command, "origin", "manual") == "manual" and
-                        isinstance(file.full_path, str) and "/" in file.full_path and
-                        source_identity is not None):
-                    try:
-                        child_root = file.full_path.split("/", 1)[0]
-                        if self.__is_explicitly_stopped(child_root, file.path_pair_id):
-                            child_root_id = ModelFile.build_file_id(child_root, file.path_pair_id)
-                            dispatch.child_resume_parent = child_root
-                            dispatch.child_resume_parent_epoch = getattr(
-                                self, "_Controller__transfer_lifecycle_epochs", {},
-                            ).get(child_root_id, 0)
-                            dispatch.child_resume_source_identity = source_identity
-                            dispatch.child_resume_refresh_generation = getattr(
-                                self, "_Controller__path_pair_refresh_generation", None,
-                            )
-                    except Exception:
-                        # Optional child authority must never change Queue admission.
-                        dispatch.child_resume_parent = None
-                if (isinstance(self.__lftp, Lftp) and asynchronous and allow_resume
-                        and dispatch.child_resume_parent is not None):
+                # Optional child authority must never change Queue admission.
+                with suppress(Exception):
+                    dispatch.child_source = ChildQueueSource.capture(
+                        file, command.origin, source_identity, self.__is_explicitly_stopped,
+                        self.__transfer_lifecycle_epochs, self.__path_pair_refresh_generation,
+                    )
+                dispatch.queue_guard = staging_guard
+                if isinstance(self.__lftp, Lftp) and asynchronous and allow_resume and dispatch.child_source is not None:
                     dispatch.queue_guard = ChildQueueGuard(
                         command, file, stopped_marked, is_new_transfer_lifecycle,
-                        _ChildPublicationBoundary(
-                            self._placement_fence(PlacementCommandScope(
-                                dispatch.child_resume_parent, dispatch.name, dispatch.path_pair_id,
-                            )),
-                            lambda: True, expected_child_stop=stopped_marked,
-                        ),
+                        _ChildPublicationBoundary(self._placement_fence(dispatch.child_source.scope),
+                                                  lambda: True, expected_child_stop=stopped_marked),
                     )
-                else:
-                    dispatch.queue_guard = staging_guard
                 # Install the visible intent before submitting. This
                 # is deliberately local: Queue HTTP acknowledgement
                 # must not wait for the LFTP prompt.

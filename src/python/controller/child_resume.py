@@ -75,6 +75,26 @@ def _scan_token(token: object) -> bool:
             and type(token[1]) is int)
 
 
+@dataclass(frozen=True, slots=True)
+class ChildQueueSource:
+    scope: PlacementCommandScope
+    identity: tuple[int, int]
+    parent_epoch: int
+    refresh_generation: int
+
+    @classmethod
+    def capture(cls, file: ModelFile, origin: str, identity: tuple[int, int] | None,
+                stopped: Callable[[str, str | None], bool], epochs: dict[str, int],
+                generation: int) -> "ChildQueueSource | None":
+        if file.is_dir or origin != "manual" or identity is None or "/" not in file.full_path:
+            return None
+        root, pair = file.full_path.split("/", 1)[0], file.path_pair_id
+        if not stopped(root, pair):
+            return None
+        scope = PlacementCommandScope(root, file.full_path, pair)
+        return cls(scope, identity, epochs.get(ModelFile.build_file_id(root, pair), 0), generation)
+
+
 @dataclass(frozen=True)
 class ChildResumeControls:
     sequence: int
@@ -85,8 +105,9 @@ class ChildResumeControls:
     queue_pending: bool
 
     def admits(self, dispatch: PendingQueueDispatch) -> bool:
-        return (self.sequence == dispatch.operation_sequence and self.parent_epoch == dispatch.child_resume_parent_epoch
-                and self.refresh_generation == dispatch.child_resume_refresh_generation and self.parent_stopped)
+        source = dispatch.child_source
+        return (source is not None and self.sequence == dispatch.operation_sequence and self.parent_stopped
+                and self.parent_epoch == source.parent_epoch and self.refresh_generation == source.refresh_generation)
 
 
 @dataclass(frozen=True)
@@ -149,9 +170,9 @@ class ChildResumeOwner:
         pending: QueueDispatchRegistry, controls: ChildResumeControls,
         local: ScanToken | None, remote: ScanToken | None, read_root_floor: Callable[[], ScanToken | None],
     ) -> None:
-        source = dispatch.child_resume_source_identity
-        if (source is None or type(dispatch.child_resume_parent_epoch) is not int or
-                not controls.admits(dispatch) or scope.root != dispatch.child_resume_parent or
+        source = dispatch.child_source
+        if (source is None or type(source.parent_epoch) is not int or source.scope != scope or
+                not controls.admits(dispatch) or
                 scope.child != dispatch.name or scope.pair_id != dispatch.path_pair_id or
                 file_id != ModelFile.build_file_id(scope.child, scope.pair_id) or not pending.owns(file_id, dispatch) or
                 not _scan_token(remote)):
@@ -160,7 +181,7 @@ class ChildResumeOwner:
         floor = local if local is not None else read_root_floor()
         if floor is None or not _scan_token(floor):
             return
-        resume = ChildResume(scope, dispatch, source, floor)
+        resume = ChildResume(scope, dispatch, source.identity, floor)
         now = monotonic()
         if resume.expired(now):
             return
@@ -297,11 +318,11 @@ class ChildResumeOwner:
 
         def matches(dispatch: PendingQueueDispatch) -> bool:
             nonlocal command
-            child, parent = dispatch.name, dispatch.child_resume_parent
-            if isinstance(parent, str):
+            child = dispatch.name
+            if dispatch.child_source is not None:
                 if command is None:
                     command = PlacementCommand.capture(*ingress)
-                if PlacementCommandScope(parent, child, dispatch.path_pair_id).overlaps(command):
+                if dispatch.child_source.scope.overlaps(command):
                     return True
             return (prefix is not None and dispatch.path_pair_id == pair and isinstance(child, str) and
                     (child == path or child.startswith(prefix)))
@@ -309,7 +330,7 @@ class ChildResumeOwner:
         for file_id, resume in tuple(self._accepted.items()):
             if matches(resume.dispatch):
                 self.consume(file_id, resume)
-                resume.dispatch.child_resume_parent = None
+                resume.dispatch.child_source = None
         for dispatch in pending.values():
             if matches(dispatch):
-                dispatch.child_resume_parent = None
+                dispatch.child_source = None

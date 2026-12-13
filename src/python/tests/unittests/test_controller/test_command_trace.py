@@ -43,3 +43,19 @@ def test_ingress_rejects_unrecognized_fields_before_emitting_anything():
     command_trace.record_ingress(trace, token, "callback", "failure")
     trace.record.assert_called_once()
     assert trace.record.call_args.args[2]["outcome"] == "failure"
+
+
+def test_queue_callback_correlations_fail_independently_and_clear_stale_values():
+    class CompletionOnly:
+        __slots__ = ("completion_trace_correlation",)
+
+    callback, peer = CompletionOnly(), SimpleNamespace()
+    command = SimpleNamespace(callbacks=[callback, peer])
+    command_trace.bind_queue_callbacks(command, "folder", "flow")
+    assert callback.completion_trace_correlation == peer.completion_trace_correlation
+    assert command.completion_trace_correlation.startswith("completion:")
+    assert peer.queue_trace_flow_id == "flow"
+    with patch.object(command_trace, "opaque_trace_correlation", side_effect=ValueError):
+        command_trace.bind_queue_callbacks(command, "folder", "next")
+    assert command.completion_trace_correlation is callback.completion_trace_correlation is None
+    assert peer.queue_trace_flow_id == "next" and peer.completion_trace_correlation is None

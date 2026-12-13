@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from controller.child_resume import ChildResumeControls, ChildResumeEvidence, ChildResumeOwner
+from controller.child_resume import ChildQueueSource, ChildResumeControls, ChildResumeEvidence, ChildResumeOwner
 from controller.placement_commands import PlacementCommand, PlacementCommandScope
 from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 from lftp import LftpJobStatus
@@ -18,8 +18,7 @@ def accept_child(owner, registry, root, child, pair, *, floor=("local", 2), remo
     file_id = ModelFile.build_file_id(child, pair)
     sequence = registry.next_sequence(file_id)
     dispatch = PendingQueueDispatch(monotonic(), child, pair, operation_sequence=sequence,
-                                    child_resume_parent=root, child_resume_parent_epoch=0,
-                                    child_resume_refresh_generation=0, child_resume_source_identity=source)
+                                    child_source=ChildQueueSource(scope, source, 0, 0))
     registry.admit(file_id, dispatch)
     controls = ChildResumeControls(sequence, 0, 0, True, False, True)
     owner.accept(file_id, scope, dispatch, registry, controls, floor, remote, lambda: None)
@@ -126,7 +125,23 @@ def test_control_revokes_ingress_and_resolved_children_in_one_receipt_walk():
         owner.revoke(registry, ("STOP", alias, alias), ("canonical", "pair-a"))
     assert list(owner) == [peer]
     assert owner.get(peer) is peer_resume and owner.get(lexical) is None
-    assert alias_resume.dispatch.child_resume_parent is None and resolved_resume.dispatch.child_resume_parent is None
-    assert set(registry) == {resolved, peer} and peer_resume.dispatch.child_resume_parent == "canonical"
+    assert alias_resume.dispatch.child_source is None and resolved_resume.dispatch.child_source is None
+    assert set(registry) == {resolved, peer} and peer_resume.dispatch.child_source.scope.root == "canonical"
     capture.assert_called_once()
     assert registry.walks == 1
+
+
+def test_child_request_binds_one_stopped_parent_and_source():
+    file = ModelFile("folder/child", False)
+    file.path_pair_id = "pair"
+    epochs = {ModelFile.build_file_id("folder", "pair"): 2}
+
+    def capture(origin="manual", source=(1, 2), stopped=True):
+        return ChildQueueSource.capture(file, origin, source, lambda root, pair: stopped, epochs, 8)
+
+    bound = capture()
+    epochs.clear()
+    assert bound == ChildQueueSource(PlacementCommandScope("folder", "folder/child", "pair"), (1, 2), 2, 8)
+    assert capture(origin="startup_recovery") is None
+    assert capture(source=None) is None
+    assert capture(stopped=False) is None

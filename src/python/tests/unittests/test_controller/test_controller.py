@@ -26505,9 +26505,9 @@ class TestController(unittest.TestCase):
 
                 self.assertEqual({canonical_id, peer_id}, set(owner))
                 self.assertIsNone(owner.get(lexical_id))
-                self.assertIsNone(lexical.dispatch.child_resume_parent)
-                self.assertEqual("canonical", canonical.dispatch.child_resume_parent)
-                self.assertEqual("alias", peer.dispatch.child_resume_parent)
+                self.assertIsNone(lexical.dispatch.child_source)
+                self.assertEqual("canonical", canonical.dispatch.child_source.scope.root)
+                self.assertEqual("alias", peer.dispatch.child_source.scope.root)
                 if case == "missing":
                     callback.on_failure.assert_called_once_with(f"File '{alias}' not found", 404)
                 if case == "bind_refused":

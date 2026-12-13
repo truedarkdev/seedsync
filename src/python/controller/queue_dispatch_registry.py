@@ -16,6 +16,7 @@ from .queue_status_reconciliation import (
 if TYPE_CHECKING:
     from system import SystemFile
 
+    from .child_resume import ChildQueueSource
     from .controller import _FolderQueueAuthority
     from .controller_persist import FolderIntentWrite
     from .download_start_lifecycle import DownloadStartLifecycleEntry
@@ -41,10 +42,7 @@ class PendingQueueDispatch:
     operation_sequence: int = 0
     resume_source_identity: tuple[int, int] | None = None
     # Submission alone does not grant nested-leaf publication authority.
-    child_resume_parent: str | None = None
-    child_resume_parent_epoch: int | None = None
-    child_resume_source_identity: tuple[int, int] | None = None
-    child_resume_refresh_generation: int | None = None
+    child_source: ChildQueueSource | None = None
     queue_guard: QueueGuard | None = None
     status_lifecycle_recorded: bool = field(default=False, compare=False)
     folder_resume_intent: tuple[str, str] | None = None

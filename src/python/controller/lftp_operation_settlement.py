@@ -178,7 +178,7 @@ def drain_lftp_operations(
             if dispatch is not None and (guard := dispatch.take_guard()) is not None:
                 assert file_id is not None
                 current = (actions.is_current(operation) and registry.get(file_id) is dispatch and
-                           (isinstance(guard, StagingQueueGuard) or dispatch.child_resume_parent is not None))
+                           (isinstance(guard, StagingQueueGuard) or dispatch.child_source is not None))
                 if current and completion.definitively_accepted:
                     actions.publish_guarded(operation, dispatch, guard)
                 else:
@@ -201,7 +201,7 @@ def drain_lftp_operations(
                 remaining.append(operation)
         if (operation.action == "queue" and completion.definitively_accepted and receipt is not None and
                 receipt.child_pre_census_clear and file_id is not None and dispatch is not None and
-                dispatch.child_resume_parent is not None and actions.is_current(operation)):
+                dispatch.child_source is not None and actions.is_current(operation)):
             actions.accept_child(file_id, dispatch)
         if completion.failed and actions.is_current(operation):
             actions.rollback(operation, completion, predecessor_failed)
