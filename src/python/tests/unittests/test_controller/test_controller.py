@@ -2806,22 +2806,57 @@ class TestController(unittest.TestCase):
                 self.assertFalse(admissions.owns(delete))
                 self.assertFalse(admissions.owns(unrelated))
 
-    def test_command_drain_releases_failed_delete_lookup_after_lexical_revocation(self):
+    def test_command_drain_releases_failed_delete_target_after_lexical_revocation(self):
         controller = self.controller
         selected = ModelFile("same", False)
         selected.path_pair_id = "one"
         controller._Controller__model = model = Model()
         model.add_file(selected)
-        delete = Controller.Command(Controller.Command.Action.DELETE_LOCAL, selected.file_id)
-        controller.queue_command(delete)
         admissions = controller._Controller__command_processes.admissions
-        with patch.object(controller._Controller__child_resumes, "revoke") as revoke, \
-                patch.object(controller, "_Controller__find_command_model_file", side_effect=RuntimeError("lookup failed")):
-            with self.assertRaisesRegex(RuntimeError, "lookup failed"):
-                controller._Controller__process_commands()
-        revoke.assert_called_once_with(controller._Controller__pending_queues,
-                                       ("DELETE_LOCAL", selected.file_id, selected.file_id), None)
-        self.assertFalse(admissions.owns(delete))
+        for owner, method in ((controller, "_Controller__find_command_model_file"), (admissions, "matches")):
+            with self.subTest(method=method):
+                delete = Controller.Command(Controller.Command.Action.DELETE_LOCAL, selected.file_id)
+                controller.queue_command(delete)
+                with patch.object(controller._Controller__child_resumes, "revoke") as revoke, \
+                        patch.object(owner, method, side_effect=RuntimeError("target binding failed")):
+                    with self.assertRaisesRegex(RuntimeError, "target binding failed"):
+                        controller._Controller__process_commands()
+                revoke.assert_called_once_with(controller._Controller__pending_queues,
+                                               ("DELETE_LOCAL", selected.file_id, selected.file_id), None)
+                self.assertFalse(admissions.owns(delete))
+
+    def test_command_drain_renews_queue_against_the_same_canonical_id_before_dispatch(self):
+        controller = self.controller
+        for replacement_pair in ("one", "two"):
+            with self.subTest(replacement_pair=replacement_pair):
+                selected, replacement = ModelFile("same", False), ModelFile("same", False)
+                selected.path_pair_id, replacement.path_pair_id = "one", replacement_pair
+                controller._Controller__model = model = Model()
+                model.add_file(selected)
+                # The request uses a legacy alias. A replacement from a
+                # different pair can resolve that alias but cannot inherit dispatch.
+                command = Controller.Command(Controller.Command.Action.QUEUE, selected.name)
+                callback = MagicMock()
+                command.add_callback(callback)
+                controller.queue_command(command)
+
+                def update_model(phase, **kwargs):
+                    if phase == "command_received":
+                        model.remove_file(selected.file_id)
+                        model.add_file(replacement)
+                        raise OSError("command diagnostic unavailable")
+
+                with patch.object(controller, "_Controller__temp_diag", side_effect=update_model), \
+                        patch.object(controller, "_Controller__dispatch_queue_command") as dispatch:
+                    controller._Controller__process_commands()
+
+                if replacement_pair == selected.path_pair_id:
+                    dispatch.assert_called_once()
+                    self.assertIs(replacement, dispatch.call_args.args[1])
+                    callback.on_failure.assert_not_called()
+                else:
+                    dispatch.assert_not_called()
+                    callback.on_failure.assert_called_once_with("File 'same' not found", 404)
 
     def test_parked_delete_protects_exact_legacy_and_configured_paths(self):
         controller = self.controller
@@ -22847,8 +22882,8 @@ class TestController(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "requires native collision claim identity")
     def test_deferred_stop_requires_the_original_inode_when_private_name_is_missing(self):
-        for returned_original in (False, True):
-            with self.subTest(returned_original=returned_original):
+        for returned_original, finish_in_turn in ((False, False), (True, False), (True, True)):
+            with self.subTest(returned_original=returned_original, finish_in_turn=finish_in_turn):
                 root, intent, _, _, _, _ = self._prepare_incomplete_collision_batch()
                 controller = self.controller
                 self.assertEqual(("deferred", "comparison_pending"),
@@ -22858,6 +22893,7 @@ class TestController(unittest.TestCase):
                 controller._collisions._executor.submit(lambda: None).result(timeout=2)
                 original, private, sidecar = (Path(claim[index]) for index in (0, 1, 4))
                 owned = private.stat()
+                owned_bytes = private.read_bytes()
                 retained = private.with_name("externally-retained.fixture")
                 if returned_original:
                     private.replace(original)
@@ -22869,22 +22905,49 @@ class TestController(unittest.TestCase):
                 callback = MagicMock()
                 stop.add_callback(callback)
                 controller.queue_command(stop)
-                controller._Controller__process_commands()
-                cancellation = controller._collisions.settlement
-                self.assertIs(claim, cancellation.claim)
-                if returned_original:
-                    cancellation.settled.result(timeout=2)
-                else:
-                    cancellation.attempt.result(timeout=2)
-                    self.assertFalse(cancellation.settled.done())
-                    intent.stop_settlement.deadline = 0.0
+                collisions = controller._collisions
+                release_restore = threading.Event()
+                restore, watch = collisions.restore_cancelled, collisions._watch
+
+                def hold_restore(cancellation):
+                    if not release_restore.wait(timeout=2):
+                        raise TimeoutError("collision restoration was not released")
+                    return restore(cancellation)
+
+                def finish_restore(future):
+                    future.result(timeout=2)
+                    watch(future)
+
+                with (patch.object(collisions, "_watch", side_effect=finish_restore) if finish_in_turn
+                      else patch.object(collisions, "restore_cancelled", side_effect=hold_restore)):
+                    try:
+                        controller._Controller__process_commands()
+                        cancellation = collisions.settlement
+                        if finish_in_turn:
+                            self.assertIsNone(cancellation)
+                            callback.on_success.assert_called_once()
+                        else:
+                            self.assertIs(claim, cancellation.claim)
+                            callback.on_success.assert_not_called()
+                    finally:
+                        release_restore.set()
+                if cancellation is not None:
+                    if returned_original:
+                        cancellation.settled.result(timeout=2)
+                    else:
+                        cancellation.attempt.result(timeout=2)
+                        self.assertFalse(cancellation.settled.done())
+                        intent.stop_settlement.deadline = 0.0
                 controller._Controller__process_commands()
                 controller._Controller__lftp.queue.assert_not_called()
                 if returned_original:
                     callback.on_success.assert_called_once()
                     callback.on_failure.assert_not_called()
                     self.assertTrue(os.path.samestat(owned, original.stat()))
+                    self.assertEqual(owned_bytes, original.read_bytes())
                     self.assertFalse(sidecar.exists())
+                    self.assertIsNone(collisions.claim)
+                    self.assertIsNone(collisions.settlement)
                     self.assertNotIn(root.file_id, controller._Controller__deferred_queue_intents)
                 else:
                     callback.on_success.assert_not_called()

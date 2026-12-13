@@ -7656,7 +7656,8 @@ class Controller:
         with self.__work_state_lock:
             work_lock_acquired_ns = command_trace.now_ns()
             drain = CommandDrain(self.__command_queue, self.__command_state_lock(),
-                                 self.__command_processes.admissions, self.__auxiliary_starts)
+                                 self.__command_processes.admissions, self.__auxiliary_starts,
+                                 self.__find_command_model_file, getattr(self, "_Controller__folder_writes", None))
             try:
                 self.__settle_collision_preparation()
                 self.__harvest_collision_settlement()
@@ -7667,7 +7668,7 @@ class Controller:
                         self.__command_queue.put(command)
                 self.__process_commands_impl(drain, work_lock_attempt_ns, work_lock_acquired_ns)
             finally:
-                drain.finish(self._pair_work.dispatching, getattr(self, "_Controller__folder_writes", ()))
+                drain.finish(self._pair_work.dispatching)
 
     @staticmethod
     def __auxiliary_unavailable(command: Command) -> str:
@@ -7924,10 +7925,6 @@ class Controller:
         return queue_staging.has_custody(
             launch.source.stage_root, launch.source.final_root, launch.file.name, launch.leaves,
         )
-
-    def __wait_for_overlapping_folder_queue(self, command: Command, file: ModelFile) -> bool:
-        folder_id = ModelFile.build_file_id(file.full_path.split("/", 1)[0], file.path_pair_id)
-        return self.__folder_writes.park(folder_id, command, stop=command.action is Controller.Command.Action.STOP)
 
     def __folder_queue_paths(self, pair_id: str | None) -> tuple[str, str, str | None] | None:
         pair = self.__get_path_pair(pair_id)
@@ -8613,7 +8610,7 @@ class Controller:
         self.__start_queue_launch(launch, joined_handoff, stopped_queue_lifecycle_ids, fail)
 
     def __process_commands_impl(
-            self, drain: CommandDrain, work_lock_attempt_ns: Optional[int] = None,
+            self, drain: CommandDrain[_FolderWriteCommand], work_lock_attempt_ns: Optional[int] = None,
             work_lock_acquired_ns: Optional[int] = None,
     ):
         retry_moves = self.__retry_moves
@@ -8670,13 +8667,7 @@ class Controller:
             self.__command_queue.put(continuation)
         for command, resumed_id in drain.commands(_reject_auxiliary_start):
             action = command.action
-            checked_overlap = bool(self.__folder_writes)
-            target_generation = self.__model.structure_generation
-            target = command.delete_identity if action in DELETE_ACTIONS else command.filename
-            file = self.__find_command_model_file(target) if checked_overlap else None
-            if file is not None and self.__wait_for_overlapping_folder_queue(command, file):
-                continue
-            if not drain.claim(command):
+            if not drain.claim(command, self.__model.structure_generation):
                 continue
             if action is ControllerCommand.Action.RETRY_MOVE and \
                     not retry_moves.dequeued(command, self.__retry_move_census_current):
@@ -8703,11 +8694,7 @@ class Controller:
                     timing = command_trace.dequeue(command, work_lock_attempt_ns, work_lock_acquired_ns)
                 with suppress(Exception):
                     self.logger.info("Received command {} for file {}".format(str(command.action), command.filename))
-                generation = self.__model.structure_generation
-                if not checked_overlap or target_generation != generation:
-                    target_generation = generation
-                    file = self.__find_command_model_file(target)
-                file, bound = drain.bind_target(command, target, file)
+                file, bound = drain.bind_target(command, drain.resolve_target(self.__model.structure_generation))
                 if bound:
                     command_trace.stamp(timing, "model_resolved_ns")
                     if ingress is not None and file is not None:
@@ -8724,11 +8711,10 @@ class Controller:
                     command, "command_dequeued",
                     command_dequeued_details(command, file, self.__safe_command_queue_size()), file=file,
                 )
-            if file is None:
-                _notify_failure(command, "File '{}' not found".format(command.filename), 404)
-                continue
-            if self.__path_pair_runtime_error is not None:
-                _notify_failure(command, self.__path_pair_runtime_error, 503, file)
+            runtime_error = self.__path_pair_runtime_error
+            if file is None or runtime_error is not None:
+                reason, status = (f"File '{command.filename}' not found", 404) if file is None else (runtime_error, 503)
+                _notify_failure(command, reason, status, file)
                 continue
             if (finish_old_writes and action is ControllerCommand.Action.QUEUE
                     and command.origin == "manual" and file.is_dir):
@@ -8736,17 +8722,17 @@ class Controller:
                 # reserved writes finish. Later Queue actions use that mapping.
                 drain.deferred.append(command)
                 continue
-            retry_copy = command.retry_move_copy
-            own_native = retry_copy.native_placement if retry_copy is not None and \
-                self.__move_attempt_reservations.get(file.file_id) is retry_copy else None
+            file_id, pair_id, retry_copy = file.file_id, file.path_pair_id, command.retry_move_copy
+            own_native = (retry_copy.native_placement if retry_copy is not None
+                          and self.__move_attempt_reservations.get(file_id) is retry_copy else None)
             if action is not ControllerCommand.Action.STOP and \
                     (self.__native_child_io_blocks_file(file, own_native) or
-                     any(scope.overlaps_path(file.file_id) for scope in self.__copy_marker_commit_scopes()) or
+                     any(scope.overlaps_path(file_id) for scope in self.__copy_marker_commit_scopes()) or
                      any(move is not retry_copy and move.retirement_admitted and
-                         self.__retry_root_overlaps(move.authority, file.file_id) for move in self.__manual_retry_moves())):
+                         self.__retry_root_overlaps(move.authority, file_id) for move in self.__manual_retry_moves())):
                 _notify_failure(command, "A child move is awaiting durable settlement", 409, file)
                 continue
-            if not self._pair_work.begin_dispatch(file.file_id, file.path_pair_id, drain.file_ids):
+            if not self._pair_work.begin_dispatch(file_id, pair_id, drain.file_ids):
                 _notify_failure(command, "Path pair relocation is in progress", 409, file)
                 continue
             preparation = self._collisions.preparation
@@ -8755,38 +8741,34 @@ class Controller:
                                cancellation.claim.file_id if cancellation is not None else None)
             if collision_owner is not None and action not in (
                     ControllerCommand.Action.QUEUE, ControllerCommand.Action.RETRY_MOVE,
-            ) and (action is not ControllerCommand.Action.STOP or collision_owner != file.file_id) and \
+            ) and (action is not ControllerCommand.Action.STOP or collision_owner != file_id) and \
                     (action is not ControllerCommand.Action.DELETE_LOCAL or preparation is not None) and \
-                    self._has_active_collision_comparison(file.full_path, file.path_pair_id):
+                    self._has_active_collision_comparison(file.full_path, pair_id):
                 _notify_failure(command, "Collision custody is still pending", 409, file)
                 continue
             auxiliary = action in (ControllerCommand.Action.EXTRACT, ControllerCommand.Action.VALIDATE)
-            if ((resumed_id is not None and file.file_id != resumed_id) or
+            if ((resumed_id is not None and file_id != resumed_id) or
                 (not auxiliary and drain.starts.control_scope(
                     file, drain.file_ids, _reject_auxiliary_start, stop=action is ControllerCommand.Action.STOP,
                 ))):
                 _notify_failure(command, "Controller is busy", 503, file)
                 continue
             if action is not ControllerCommand.Action.RETRY_MOVE:
-                self.__supersede_retry_root_proofs(file.file_id)
+                self.__supersede_retry_root_proofs(file_id)
             if action is ControllerCommand.Action.STOP and preparation is not None and \
-                    isinstance(preparation.intent, RetryFirstClaim) and preparation.intent.file_id == file.file_id:
+                    isinstance(preparation.intent, RetryFirstClaim) and preparation.intent.file_id == file_id:
                 preparation.cancelled.set()
             with suppress(Exception):
                 self.__temp_diag(
-                    "command_received", file_id=file.file_id, file_name=file.name, command=action.name,
+                    "command_received", file_id=file_id, file_name=file.name, command=action.name,
                     state=getattr(file.state, "name", file.state), local_size=file.local_size,
                     remote_size=file.remote_size, is_dir=file.is_dir,
                 )
             if action is ControllerCommand.Action.QUEUE:
-                # The current row can change while this command is evaluated.
-                # Keep the canonical dispatch reservation bound to that row.
-                if target_generation != self.__model.structure_generation:
-                    current = self.__find_command_model_file(target)
-                    if current is None or current.file_id != file.file_id:
-                        _notify_failure(command, "File '{}' not found".format(command.filename), 404)
-                        continue
-                    file = current
+                file = drain.resolve_target(self.__model.structure_generation, exact=file_id)
+                if file is None:
+                    _notify_failure(command, "File '{}' not found".format(command.filename), 404)
+                    continue
                 self.__dispatch_queue_command(command, file, joined_handoff, drain.stopped, _notify_failure)
                 continue
             elif action is ControllerCommand.Action.STOP:

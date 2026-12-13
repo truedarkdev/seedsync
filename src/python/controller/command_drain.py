@@ -5,33 +5,42 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from queue import Empty, Queue
 from time import monotonic
-from typing import TYPE_CHECKING, Callable, ContextManager, Iterable, Iterator
+from typing import TYPE_CHECKING, Callable, ContextManager, Generic, Iterator, TypeVar
+
+from model import ModelFile
 
 from .command import Command
 from .delete_ingress import DELETE_ACTIONS
 
 if TYPE_CHECKING:
-    from model import ModelFile
-
     from .auxiliary_process import PendingAuxiliaryStarts
     from .delete_ingress import DeleteAdmissions
+    from .folder_write_lifecycle import FolderWrites
 
 
 MIN_BATCH_SIZE = 64
+_FolderLaunch = TypeVar("_FolderLaunch")
 
 
 @dataclass
-class CommandDrain:
+class CommandDrain(Generic[_FolderLaunch]):
     queue: Queue[Command]
     lock: ContextManager
     admissions: DeleteAdmissions
     starts: PendingAuxiliaryStarts[Command]
+    read_target: Callable[[str], ModelFile | None]
+    folder_writes: FolderWrites[_FolderLaunch, Command] | None = None
     file_ids: set[str] = field(default_factory=set, init=False)
     deferred: list[Command] = field(default_factory=list, init=False)
     stopped: set[str] = field(default_factory=set, init=False)
     _deletes: list[Command] = field(default_factory=list, init=False)
+    _target: tuple[str, int | None, ModelFile | None] = field(default=("", None, None), init=False)
 
-    def claim(self, command: Command) -> bool:
+    def claim(self, command: Command, generation: int) -> bool:
+        if self.folder_writes and (file := self.resolve_target(generation)) is not None:
+            root = ModelFile.build_file_id(file.full_path.split("/", 1)[0], file.path_pair_id)
+            if self.folder_writes.park(root, command, stop=command.action is Command.Action.STOP):
+                return False
         if command.action in DELETE_ACTIONS:
             with self.lock:
                 if not self.admissions.claim(command):
@@ -39,13 +48,19 @@ class CommandDrain:
             self._deletes.append(command)
         return True
 
-    def bind_target(
-            self, command: Command, target: str, file: ModelFile | None,
-    ) -> tuple[ModelFile | None, bool]:
+    def resolve_target(self, generation: int, *, exact: str | None = None) -> ModelFile | None:
+        """Reuse this command's lookup and check the reserved identity at dispatch."""
+        name, observed_generation, file = self._target
+        if observed_generation != generation:
+            file = self.read_target(name)
+            self._target = name, generation, file
+        return file if exact is None or (file is not None and file.file_id == exact) else None
+
+    def bind_target(self, command: Command, file: ModelFile | None) -> tuple[ModelFile | None, bool]:
         if file is None or command.action not in DELETE_ACTIONS:
             return file, True
         if command.delete_guard_name is not None and (
-                file.name != command.delete_guard_name or file.file_id != target):
+                file.name != command.delete_guard_name or file.file_id != self._target[0]):
             return None, True
         with self.lock:
             return file, self.admissions.matches(command, file.file_id)
@@ -69,17 +84,20 @@ class CommandDrain:
                 command = self.queue.get_nowait()
             except Empty:
                 break
+            name = command.delete_identity if command.action in DELETE_ACTIONS else command.filename
+            self._target = name, None, None
             yield command, None
         # A Stop admitted during the batch precedes only overlapping starts.
         if self.starts.file_ids():
             with self.queue.mutex:
                 stops = tuple(cmd.filename for cmd in self.queue.queue if cmd.action is Command.Action.STOP)
-            yield from self.starts.resume(monotonic(), self.file_ids, reject, stops=stops)
+            for command, resumed_id in self.starts.resume(monotonic(), self.file_ids, reject, stops=stops):
+                self._target = command.filename, None, None
+                yield command, resumed_id
 
-    def finish(self, pending: set[str], folder_writes: Iterable[str]) -> None:
+    def finish(self, pending: set[str]) -> None:
         '''Return deferred work even when a later command or callback raised.'''
-        parked = self.starts.file_ids()
-        parked.update(folder_writes)
+        parked = self.starts.file_ids() | set(self.folder_writes or ())
         with self.lock:
             for command in self.deferred:
                 self.admissions.requeue(command)
