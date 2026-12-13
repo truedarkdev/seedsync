@@ -6,6 +6,7 @@ import unittest
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from wsgiref.util import setup_testing_defaults
 from threading import RLock, Timer
@@ -19,10 +20,12 @@ from common import BreadcrumbTraceCollector, Config, Status
 from common.completion_trace import CompletionTrace
 from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_correlation
 from common.performance_diagnostics import PerformanceDiagnosticsCollector
+from controller.model_query import ModelReads
 from controller import Controller
 from controller.controller import MODEL_LEGACY_SCOPE_ID, ModelPageBusyError
 from controller.model_builder import ModelBuilder
 from controller.model_summary import ModelSummary
+from model.file_record import render_model_file_record
 from controller.scan import LocalScanner, MultiPathLocalScanner
 from lftp import LftpJobStatus
 from model import ActiveProgressOverlay, Model, ModelError, ModelFile
@@ -36,6 +39,7 @@ import bottle
 class TestModelApi(unittest.TestCase):
     def setUp(self):
         self.controller = Controller.__new__(Controller)
+        self.controller._Controller__model_reads = ModelReads()
         self.controller.logger = logging.getLogger("test-model-api")
         self.model = Model()
         self.controller._Controller__model = self.model
@@ -293,7 +297,7 @@ class TestModelApi(unittest.TestCase):
         handler = ModelApiHandler(self.controller, breadcrumb_trace=trace)
         with (
             patch.object(self.controller, "_Controller__model_lock") as model_lock,
-            patch.object(Controller, "_Controller__capture_model_summary") as capture,
+            patch("controller.model_query.ModelSummary.capture") as capture,
         ):
             model_lock.acquire.return_value = False
             response = handler._ModelApiHandler__handle_summary()
@@ -417,8 +421,8 @@ class TestModelApi(unittest.TestCase):
         )
         self.controller._Controller__context.breadcrumb_trace = trace
         failure = ModelError("page generation failed")
-        with patch.object(
-            self.controller, "_Controller__get_model_page_locked", side_effect=failure,
+        with patch(
+            "controller.model_query.capture_model_page", side_effect=failure,
         ):
             with self.assertRaisesRegex(ModelError, "page generation failed"):
                 self.controller.get_model_page("pair-a", 50)
@@ -429,8 +433,8 @@ class TestModelApi(unittest.TestCase):
         self.assertEqual("model_error", entries[0]["details"]["error_class"])
 
         trace.record = MagicMock(side_effect=RuntimeError("diagnostic failure"))
-        with patch.object(
-            self.controller, "_Controller__get_model_page_locked", side_effect=failure,
+        with patch(
+            "controller.model_query.capture_model_page", side_effect=failure,
         ):
             with self.assertRaisesRegex(ModelError, "page generation failed"):
                 self.controller.get_model_page("pair-a", 50)
@@ -521,7 +525,7 @@ class TestModelApi(unittest.TestCase):
                 release_error = RuntimeError("release failed")
                 lock.release.side_effect = release_error
                 primary = ModelError("capture failed")
-                with patch.object(self.controller, "_Controller__get_model_page_locked", side_effect=primary):
+                with patch("controller.model_query.capture_model_page", side_effect=primary):
                     with self.assertRaises(ModelError) as failed:
                         self.controller.get_model_page("pair-a", 50)
                 self.assertIs(primary, failed.exception)
@@ -645,7 +649,7 @@ class TestModelApi(unittest.TestCase):
         page = {"records": [{"private": "record"}] * 9, "model_version": 4, "next_cursor": "private"}
         disabled = BreadcrumbTraceCollector(lambda: True, policy={"default": "off"})
         self.controller._Controller__context.breadcrumb_trace = disabled
-        with patch("controller.controller.opaque_trace_correlation") as correlation:
+        with patch("controller.model_read_trace.opaque_trace_correlation") as correlation:
             self.controller.record_scoped_model_stream_breadcrumb("atomic_registered", "private-pair", page)
         correlation.assert_not_called()
         self.assertEqual([], disabled.snapshot()["entries"])
@@ -682,6 +686,13 @@ class TestModelApi(unittest.TestCase):
             "outcome": "adopt", "reason": "source_buckets_adopted",
             "path_pair_id": "private-pair", "private_path": "/private/path",
         }
+        before = self.client.get("/server/model/v1/pairs/pair-a/roots").json
+        baseline = ModelApiHandler(self.controller)._ModelApiHandler__handle_stream("pair-a")
+        try:
+            initial = next(baseline)
+        finally:
+            baseline.close()
+
         trace = BreadcrumbTraceCollector(
             lambda: True, policy={"default": "off", "rules": {"model_stream": "debug"}},
         )
@@ -719,6 +730,11 @@ class TestModelApi(unittest.TestCase):
         self.assertNotIn("publication_id", rest)
         self.assertNotIn("private-pair", str(rest))
 
+        with self.subTest(transport="roots"):
+            self.assertEqual(before, rest)
+        with self.subTest(transport="stream"):
+            self.assertEqual(initial, body)
+
     def test_scoped_stream_authority_projection_is_gated_and_bounded(self):
         self.model.add_file(self._file("root", "pair-a"))
         self.controller._Controller__scan_authority_snapshot = {
@@ -728,7 +744,7 @@ class TestModelApi(unittest.TestCase):
         }
         disabled = BreadcrumbTraceCollector(lambda: True, policy={"default": "off"})
         self.controller._Controller__context.breadcrumb_trace = disabled
-        with patch("controller.controller._bounded_scan_authority_stream_projection") as projection:
+        with patch("controller.model_query.scan_authority_projection") as projection:
             stream = ModelApiHandler(self.controller)._ModelApiHandler__handle_stream("pair-a")
             next(stream)
             stream.close()
@@ -1599,6 +1615,91 @@ class TestModelApi(unittest.TestCase):
         self.assertEqual({added.file_id, existing.file_id}, set(event["file_ids"]))
         self.controller.remove_model_listener(listener)
         listener.close()
+
+    def test_page_render_releases_model_and_listener_keeps_following_updates(self):
+        pair = "pair-a"
+        original = self._file("same-root", pair)
+        original.local_modified_timestamp = datetime.fromtimestamp(100, timezone.utc)
+        self.model.add_file(original)
+        listener = ScopedModelListener(pair)
+        entered, release = threading.Event(), threading.Event()
+
+        def held(record):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return render_model_file_record(record)
+
+        lock = self.controller._Controller__model_lock
+        with patch("controller.model_query.render_model_file_record", side_effect=held), ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(self.controller.get_model_page_and_add_listener, listener, pair, 10)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(lock.acquire(blocking=False), "wire formatting held the live model lock")
+                try:
+                    replacement = self._file("same-root", pair)
+                    replacement.local_modified_timestamp = datetime.fromtimestamp(200, timezone.utc)
+                    self.model.update_file(replacement)
+                finally:
+                    lock.release()
+                self.assertEqual([replacement.file_id], listener.take_next_event()["file_ids"])
+            finally:
+                release.set()
+            initial = result.result(timeout=3)
+        self.assertEqual("100.0", initial["records"][0]["local_modified_timestamp"])
+        change = self.controller.get_model_root_updates(pair, [replacement.file_id])
+        self.assertEqual("200.0", change["records"][0]["local_modified_timestamp"])
+        self.assertGreater(change["model_version"], initial["model_version"])
+        self.controller.remove_model_listener(listener)
+
+    def test_failed_page_render_rolls_back_listener_on_captured_model_after_swap(self):
+        original = self.model
+        original.add_file(self._file("first", "pair-a"))
+        listener = ScopedModelListener("pair-a")
+        replacement = Model()
+
+        def fail(_record):
+            with self.controller._Controller__model_lock:
+                self.controller._Controller__model = replacement
+            raise RuntimeError("wire format failed")
+
+        with patch("controller.model_query.render_model_file_record", side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, "wire format failed"):
+                self.controller.get_model_page_and_add_listener(listener, "pair-a", 10)
+        original.add_file(self._file("late", "pair-a"))
+        self.assertIsNone(listener.take_next_event())
+        self.assertEqual([], original._Model__listeners)
+
+    def test_unstarted_scoped_stream_close_releases_original_model_listener(self):
+        original = self.model
+        original.add_file(self._file("first", "pair-a"))
+        stream = ModelApiHandler(self.controller)._ModelApiHandler__handle_stream("pair-a")
+        self.assertEqual(1, len(original._Model__listeners))
+        with self.controller._Controller__model_lock:
+            self.controller._Controller__model = Model()
+        stream.close()
+        stream.close()
+        self.assertEqual([], original._Model__listeners)
+
+    def test_stream_page_preparation_failure_removes_eager_listener(self):
+        self.model.add_file(self._file("first", "pair-a"))
+        handler = ModelApiHandler(self.controller)
+        with patch.object(handler, "_ModelApiHandler__public_page", side_effect=ValueError("cursor formatting failed")):
+            with self.assertRaisesRegex(ValueError, "cursor formatting failed"):
+                handler._ModelApiHandler__handle_stream("pair-a")
+        self.assertEqual([], self.model._Model__listeners)
+
+    def test_summary_does_not_reuse_prior_model_cache_at_same_version(self):
+        self.model.add_file(self._file("old", "pair-a"))
+        before = self.controller.get_model_summary(max_age_seconds=10)
+        replacement = Model()
+        replacement.add_file(self._file("new", "pair-b"))
+        self.assertEqual(self.model.version, replacement.version)
+        with self.controller._Controller__model_lock:
+            self.controller._Controller__model = replacement
+        after = self.controller.get_model_summary(max_age_seconds=10)
+        self.assertEqual(before["model_version"], after["model_version"])
+        self.assertEqual(["pair-a"], [row["path_pair_id"] for row in before["path_pairs"]])
+        self.assertEqual(["pair-b"], [row["path_pair_id"] for row in after["path_pairs"]])
 
     def test_child_identity_maps_to_one_shallow_root_patch_and_root_removal(self):
         root = self._file("root", "pair-a", directory=True)

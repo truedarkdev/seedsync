@@ -203,21 +203,18 @@ from common.completion_trace import CompletionTrace
 from common.status import TransferIssue
 from model import ModelError, ModelFile, Model, IModelListener
 from model.file import rendered_descendant_matches
-from .errors import ControllerError, ModelPageBusyError, ModelPageCursorError
+from .errors import ControllerError, ModelPageBusyError as ModelPageBusyError, ModelPageCursorError
 from .model_query import (
-    MODEL_LEGACY_SCOPE_ID, model_file_progress_presentation, model_page_record, model_scope_pair_id,
-    prepare_model_root_updates, query_model_page, query_model_root_updates, resolve_scoped_model_file,
-    scoped_file_path, startup_folder_is_published_queued,
+    MODEL_LEGACY_SCOPE_ID as MODEL_LEGACY_SCOPE_ID, ModelReadAccess, ModelReads, ModelSummarySources,
+    model_file_progress_presentation, model_page_record, resolve_scoped_model_file, scoped_file_path,
 )
+from .model_read_trace import record_scoped_stream, scoped_stream_trace_enabled
 from model.model import ModelFileCommandIdentity
 from lftp import Lftp, LftpError, LftpJobStatus, LftpJobStatusParserError
 from transfer import RcloneTransferBackend, create_transfer_backend, RcloneTransferError
 from .controller_persist import ControllerPersist, FolderIntentWrite
 from .folder_write_lifecycle import FolderWriteCompletion, FolderWriteKind, FolderWriteResult, FolderWrites
-from .model_summary import (
-    ModelProgressPresentation, ModelSummary, ModelSummaryInputs, ModelSummaryRoot,
-    ModelSummarySnapshot, model_record_visible_state,
-)
+from .model_summary import ModelProgressPresentation, model_record_visible_state
 from .delete import DeleteRemoteProcess
 from .delete.delete_plan import LocalDeleteMode, LocalDeleteProof, LocalDeleteScope
 from system import SystemFile
@@ -238,99 +235,6 @@ LocalScannerRuntime = LocalScanner | MultiPathLocalScanner
 RemoteScannerRuntime = RemoteScanner | MultiPathRemoteScanner
 
 
-_MODEL_PAGE_SNAPSHOT_TRACE_CATEGORY = "model_page_snapshot"
-_MODEL_PAGE_SNAPSHOT_TRACE_LEVEL = "debug"
-_MODEL_PAGE_SNAPSHOT_MAX_DURATION_MS = 2_147_483_647
-_MODEL_PAGE_SNAPSHOT_ERROR_CLASSES = frozenset({
-    "cancelled", "model_error", "runtime_error", "unknown",
-})
-
-
-def _model_page_snapshot_trace_enabled(controller: object) -> bool:
-    """Require an explicit opt-in for the per-page snapshot diagnostic."""
-    context = getattr(controller, "_Controller__context", None)
-    trace = getattr(context, "breadcrumb_trace", None)
-    if not _breadcrumb_effectively_enabled(
-            trace, _MODEL_PAGE_SNAPSHOT_TRACE_CATEGORY, _MODEL_PAGE_SNAPSHOT_TRACE_LEVEL):
-        return False
-    explicitly_configured = getattr(trace, "is_explicitly_configured", None)
-    if not callable(explicitly_configured):
-        return False
-    try:
-        return explicitly_configured(_MODEL_PAGE_SNAPSHOT_TRACE_CATEGORY) is True
-    except Exception:
-        return False
-
-
-def _model_page_snapshot_error_class(error: BaseException) -> str:
-    """Project page failures to a fixed, privacy-safe diagnostic enum."""
-    if isinstance(error, (KeyboardInterrupt, SystemExit)):
-        return "cancelled"
-    if isinstance(error, ModelError):
-        return "model_error"
-    if isinstance(error, RuntimeError):
-        return "runtime_error"
-    return "unknown"
-
-
-def _model_page_snapshot_duration_ms(started_ns: Optional[int], ended_ns: Optional[int]) -> Optional[int]:
-    if type(started_ns) is not int or type(ended_ns) is not int:
-        return None
-    return min(
-        _MODEL_PAGE_SNAPSHOT_MAX_DURATION_MS,
-        max(0, (ended_ns - started_ns) // 1_000_000),
-    )
-
-
-def _model_page_snapshot_time() -> Optional[int]:
-    try:
-        return time.monotonic_ns()
-    except Exception:
-        return None
-
-
-def _record_model_page_snapshot(
-        controller: object,
-        scope_id: object,
-        page: Optional[dict[str, object]],
-        wait_started_ns: Optional[int],
-        acquired_ns: Optional[int],
-        finished_ns: Optional[int],
-        error_class: Optional[str],
-) -> None:
-    """Emit one fixed-schema page snapshot record after model-lock release."""
-    try:
-        context = getattr(controller, "_Controller__context", None)
-        trace = getattr(context, "breadcrumb_trace", None)
-        scope_version = page.get("model_version") if isinstance(page, dict) else None
-        global_version = page.get("_global_model_version") if isinstance(page, dict) else None
-        capture_ms = _model_page_snapshot_duration_ms(acquired_ns, finished_ns)
-        details: dict[str, object] = {
-            "scope_version": scope_version
-            if type(scope_version) is int and 0 <= scope_version <= _MODEL_PAGE_SNAPSHOT_MAX_DURATION_MS
-            else None,
-            "global_version": global_version
-            if type(global_version) is int and 0 <= global_version <= _MODEL_PAGE_SNAPSHOT_MAX_DURATION_MS
-            else None,
-            "lock_wait_ms": _model_page_snapshot_duration_ms(wait_started_ns, acquired_ns),
-            "lock_hold_ms": capture_ms,
-            "snapshot_elapsed_ms": capture_ms,
-            "outcome": "success" if error_class is None else "error",
-        }
-        if error_class is not None:
-            details["error_class"] = error_class if error_class in _MODEL_PAGE_SNAPSHOT_ERROR_CLASSES else "unknown"
-        trace.record(
-            "controller", "model_page_snapshot", details,
-            stage="model_page_snapshot", event_type="diagnostic",
-            corr_id=opaque_trace_correlation(scope_id), trace_scope="flow",
-            category=_MODEL_PAGE_SNAPSHOT_TRACE_CATEGORY,
-            level=_MODEL_PAGE_SNAPSHOT_TRACE_LEVEL,
-        )
-    except Exception:
-        # Diagnostics must never affect page delivery or its production error.
-        return
-
-
 def _authority_handoff_trace_enabled(controller: object) -> bool:
     context = getattr(controller, "_Controller__context", None)
     return _breadcrumb_effectively_enabled(
@@ -338,74 +242,6 @@ def _authority_handoff_trace_enabled(controller: object) -> bool:
         queue_scan_trace.AUTHORITY,
         "info",
     )
-
-
-_SCAN_AUTHORITY_STREAM_PROJECTION_KEY = "_scan_authority_projection"
-_SCAN_AUTHORITY_STREAM_MAX_COUNTER = 2_147_483_647
-_SCAN_AUTHORITY_STREAM_OUTCOMES = frozenset({
-    "adopt", "publish", "reject", "no_op",
-})
-_SCAN_AUTHORITY_STREAM_REASONS = frozenset({
-    "no_scan_event",
-    "pair_delta_adopted",
-    "source_buckets_adopted",
-    "source_buckets_adopted_after_pair_fallback",
-    "published_after_active_delta_rejection",
-    "published_after_pair_fallback",
-    "published",
-    "active_delta_rejected",
-    "pair_delta_fallback",
-    "joint_not_final",
-    "comparison_proven_noop",
-    "unknown_overlay_retained",
-    "no_change",
-})
-
-_SCOPED_MODEL_STREAM_TIMING_PHASES = frozenset({
-    "handler_entry", "priority", "page_listener_snapshot", "initial_sse_preparation",
-    "generator_finally",
-})
-_SCOPED_MODEL_STREAM_TIMING_OUTCOMES = frozenset({
-    "started", "completed", "error", "cancelled", "unavailable",
-})
-_SCOPED_MODEL_STREAM_TIMING_DURATION_MAX_MS = 2_147_483_647
-_SCOPED_MODEL_STREAM_TIMING_CORRELATION = "opaque_scope_time_version"
-
-
-def _scoped_model_stream_duration_bucket(duration_ms: object) -> str:
-    if type(duration_ms) is not int or duration_ms < 0:
-        return "unknown"
-    if duration_ms < 5:
-        return "0-4"
-    if duration_ms < 20:
-        return "5-19"
-    if duration_ms < 100:
-        return "20-99"
-    if duration_ms < 500:
-        return "100-499"
-    if duration_ms < 2000:
-        return "500-1999"
-    return "2000+"
-
-
-def _bounded_scan_authority_stream_projection(snapshot: object) -> dict[str, object]:
-    """Return the bounded, identity-free scan authority stream projection."""
-    source = snapshot if isinstance(snapshot, dict) else {}
-
-    def bounded_counter(value: object) -> Optional[int]:
-        return value if type(value) is int and 0 <= value <= _SCAN_AUTHORITY_STREAM_MAX_COUNTER else None
-
-    def bounded_enum(value: object, allowed: frozenset[str]) -> str:
-        return value if type(value) is str and value in allowed else "unknown"
-
-    return {
-        "publication_id": bounded_counter(source.get("publication_id")),
-        "model_version": bounded_counter(source.get("model_version")),
-        "local_scan_generation": bounded_counter(source.get("local_scan_generation")),
-        "remote_scan_generation": bounded_counter(source.get("remote_scan_generation")),
-        "outcome": bounded_enum(source.get("outcome"), _SCAN_AUTHORITY_STREAM_OUTCOMES),
-        "reason": bounded_enum(source.get("reason"), _SCAN_AUTHORITY_STREAM_REASONS),
-    }
 
 
 def _fractional_queue_trace_enabled(controller: object) -> bool:
@@ -1033,6 +869,7 @@ class Controller:
         # Lock for the model. Listeners may re-enter controller model access
         # while the model updater is mutating the model, so this must be reentrant.
         self.__model_lock = ObservedLock("model", self.logger, reentrant=True)
+        self.__model_reads = ModelReads()
         self.__persist_state_lock = persist.state_lock_for_monitor(self.logger)
         self.__lock_monitor = ControllerLockMonitor((self.__work_state_lock, self.__model_lock,
                                                       self.__command_flow_lock, self.__persist_state_lock))
@@ -4017,13 +3854,8 @@ class Controller:
                 self.logger.info("Exited controller")
 
     def get_model_files(self) -> List[ModelFile]:
-        """
-        Returns a copy of all the model files
-        :return:
-        """
-        with self.__model_lock:
-            model_files = self.__get_model_files()
-        return model_files
+        self.__count_model_read("model_full_snapshot_requests")
+        return self.__model_reads.full(self.__model_read_access())
 
     def get_model_file_command_identities(self) -> tuple[ModelFileCommandIdentity, ...]:
         """Return immutable rendered identities needed to resolve commands.
@@ -4127,9 +3959,14 @@ class Controller:
         with self.__model_lock:
             return list(self.__model.iter_files_by_id())
 
-    @staticmethod
-    def _model_scope_id(path_pair_id: Optional[str]) -> str:
-        return path_pair_id if path_pair_id is not None else MODEL_LEGACY_SCOPE_ID
+    def __model_read_access(self) -> ModelReadAccess:
+        return ModelReadAccess(self.__model_lock, lambda: self.__model)
+
+    def __count_model_read(self, metric: str) -> None:
+        diagnostics = getattr(self.__context, "performance_diagnostics", None)
+        if diagnostics is not None:
+            with suppress(Exception):
+                diagnostics.increment(metric)
 
     _model_file_page_record = staticmethod(model_page_record)
     _model_record_visible_state = staticmethod(model_record_visible_state)
@@ -4144,132 +3981,39 @@ class Controller:
     ) -> ModelProgressPresentation:
         return model_file_progress_presentation(self.__model, file, file_id)
 
-    def __get_model_page_locked(
-        self, scope_id: str, limit: int, cursor_file_id: str | None,
-        cursor_sort_key: tuple[object, ...] | None, parent_file_id: str | None,
+    def __read_model_page(
+            self, scope_id: str, limit: int, cursor_file_id: Optional[str], cursor_sort_key: Optional[tuple[object, ...]],
+            parent_file_id: Optional[str], *, lock_timeout: Optional[float] = None, listener: IModelListener | None = None,
     ) -> dict[str, object]:
-        page = query_model_page(self.__model, scope_id, limit, cursor_file_id, cursor_sort_key, parent_file_id)
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        if _breadcrumb_effectively_enabled(breadcrumb_trace, "model_stream", "debug"):
-            # Capture only the standing aggregate authority projection while
-            # this page still shares the controller model-lock snapshot.  It
-            # remains an internal breadcrumb handoff and is never transported.
-            page[_SCAN_AUTHORITY_STREAM_PROJECTION_KEY] = \
-                _bounded_scan_authority_stream_projection(
-                    getattr(self, "_Controller__scan_authority_snapshot", {}),
-                )
-        return page
+        return self.__model_reads.page(
+            self.__model_read_access(), scope_id, limit, cursor_file_id, cursor_sort_key, parent_file_id,
+            trace=getattr(self.__context, "breadcrumb_trace", None),
+            scan_authority=lambda: getattr(self, "_Controller__scan_authority_snapshot", {}),
+            timeout=lock_timeout, listener=listener,
+        )
 
     def get_model_page(
-        self,
-        scope_id: str,
-        limit: int,
-        cursor_file_id: Optional[str] = None,
-        cursor_version: Optional[int] = None,
-        cursor_sort_key: Optional[tuple[object, ...]] = None,
-        parent_file_id: Optional[str] = None, sort_mode: int = 1, status_filter: Optional[str] = None,
-        name_filter: Optional[str] = None, *, lock_timeout: Optional[float] = None,
+        self, scope_id: str, limit: int, cursor_file_id: Optional[str] = None, cursor_version: Optional[int] = None,
+        cursor_sort_key: Optional[tuple[object, ...]] = None, parent_file_id: Optional[str] = None, sort_mode: int = 1,
+        status_filter: Optional[str] = None, name_filter: Optional[str] = None, *, lock_timeout: Optional[float] = None,
     ) -> dict[str, object]:
-        traced = _model_page_snapshot_trace_enabled(self)
-        wait_started_ns = _model_page_snapshot_time() if traced else None
-        acquired_ns = finished_ns = None
-        page = None
-        error_class = None
-        lock = self.__model_lock
-        try:
-            acquired = lock.acquire() if lock_timeout is None else lock.acquire(timeout=lock_timeout)
-            if not acquired:
-                error_class = "unknown"
-                if traced and lock_timeout is None:
-                    raise RuntimeError("model lock acquisition failed")
-                raise ModelPageBusyError("model lock acquisition timed out")
-            snapshot_failed = False
-            try:
-                if traced:
-                    acquired_ns = _model_page_snapshot_time()
-                page = self.__get_model_page_locked(
-                    scope_id, limit, cursor_file_id, cursor_sort_key, parent_file_id,
-                )
-                return page
-            except BaseException:
-                snapshot_failed = True
-                raise
-            finally:
-                try:
-                    if traced:
-                        finished_ns = _model_page_snapshot_time()
-                finally:
-                    try:
-                        lock.release()
-                    except Exception:
-                        if not snapshot_failed:
-                            raise
-        except BaseException as error:
-            if traced and error_class is None:
-                error_class = _model_page_snapshot_error_class(error)
-            raise
-        finally:
-            if traced:
-                _record_model_page_snapshot(self, scope_id, page, wait_started_ns, acquired_ns, finished_ns, error_class)
+        return self.__read_model_page(scope_id, limit, cursor_file_id, cursor_sort_key, parent_file_id,
+                                      lock_timeout=lock_timeout)
 
     def get_model_page_and_add_listener(
-        self,
-        listener: IModelListener,
-        scope_id: str,
-        limit: int,
-        cursor_file_id: Optional[str] = None,
-        cursor_version: Optional[int] = None,
-        cursor_sort_key: Optional[tuple[object, ...]] = None,
+        self, listener: IModelListener, scope_id: str, limit: int, cursor_file_id: Optional[str] = None,
+        cursor_version: Optional[int] = None, cursor_sort_key: Optional[tuple[object, ...]] = None,
         parent_file_id: Optional[str] = None, sort_mode: int = 1, status_filter: Optional[str] = None,
         name_filter: Optional[str] = None,
     ) -> dict[str, object]:
-        """Atomically register a scoped listener and return its initial page."""
-        diagnostics = getattr(self.__context, "performance_diagnostics", None)
-        if diagnostics is not None:
-            diagnostics.increment("model_scoped_snapshot_registrations")
-        with self.__model_lock:
-            page = self.__get_model_page_locked(
-                scope_id, limit, cursor_file_id, cursor_sort_key, parent_file_id,
-            )
-            self.__model.add_listener(listener)
-            return page
+        self.__count_model_read("model_scoped_snapshot_registrations")
+        return self.__read_model_page(scope_id, limit, cursor_file_id, cursor_sort_key, parent_file_id, listener=listener)
 
     def get_model_root_updates(self, scope_id: str, file_ids: Iterable[str]) -> dict[str, object]:
-        """Map primitive changed identities to bounded shallow root patches.
-
-        Listener queues deliberately retain no ModelFile references.  A child
-        identity maps to its root at emission time so dashboard rows can patch
-        without rescanning the selected scope.
-        """
-        try:
-            selected = private_observation.terminal_target()
-        except Exception:
-            selected = None
-        root_ids = prepare_model_root_updates(scope_id, file_ids)
-        with self.__model_lock:
-            result, diagnostic_source = query_model_root_updates(
-                self.__model, scope_id, root_ids, selected[0] if selected is not None else None,
-            )
-        if diagnostic_source is not None and selected is not None:
-            try:
-                projection_ref = secrets.token_hex(12)
-                result["_private_projection_ref"] = projection_ref
-                private_observation.emit_terminal(selected[0], "scoped_projection", {
-                    "source": diagnostic_source, "projection_ref": projection_ref,
-                    "scope_version": result["model_version"],
-                    "global_version": result["_global_model_version"],
-                })
-            except Exception:
-                pass
-        return result
+        return self.__model_reads.root_updates(self.__model_read_access(), scope_id, file_ids)
 
     def get_model_scope_version_snapshot(self, scope_id: str) -> dict[str, int]:
-        """Capture scoped and global versions atomically for an SSE reset."""
-        with self.__model_lock:
-            return {
-                "model_version": self.__model.scope_version(model_scope_pair_id(scope_id)),
-                "_global_model_version": self.__model.version,
-            }
+        return self.__model_reads.versions(self.__model_read_access(), scope_id)
 
     def _publish_scan_authority_snapshot(self, snapshot: dict[str, object]) -> dict[str, object]:
         """Atomically publish the diagnostic scan-authority identity.
@@ -4317,190 +4061,42 @@ class Controller:
                 covered=True,
             )
 
-    def __capture_model_summary(
-            self, max_age_seconds: float,
-    ) -> tuple[Model, int, ModelSummary, ModelSummaryInputs | ModelSummarySnapshot]:
-        now = time.monotonic()
-        model = self.__model
+    def __model_summary_sources(self) -> ModelSummarySources:
         builder = getattr(self, "_Controller__model_builder", None)
         inventory_snapshot = getattr(builder, "local_library_inventory_snapshot", None)
         revision, inventory = inventory_snapshot() if callable(inventory_snapshot) else (0, {})
         unknown_snapshot = getattr(builder, "unknown_local_path_pair_ids_snapshot", None)
-        summary = getattr(self, "_Controller__model_summary", None)
-        if summary is None:
-            summary = self.__model_summary = ModelSummary(MODEL_LEGACY_SCOPE_ID)
-
-        def roots() -> Iterator[ModelSummaryRoot]:
-            for file_id, file in model.iter_file_items():
-                published = model.published_file(file_id)
-                counters = published if published is not None else file
-                startup_queued = published is not None and startup_folder_is_published_queued(
-                    model, file, published, file_id,
-                )
-                yield ModelSummaryRoot(
-                    file.path_pair_id, file.path_pair_name, file.state, file.is_dir,
-                    file.final_move_active, file.final_move_pending, file.final_move_succeeded,
-                    file.complete_local_coverage, file.explicitly_stopped, file.local_present,
-                    file.remote_has_transferable_content, file.display_size_total, file.display_transferred_size,
-                    file.remote_size, file.transferred_size, file.download_progress, file.current_child_active,
-                    file.local_size, startup_queued, counters.transferred_size, counters.downloading_speed, counters.eta,
-                )
-
-        captured = summary.capture(
-            model_version=model.version, now=now, max_age_seconds=max_age_seconds,
-            inventory_revision=revision, inventory=inventory,
-            configured_pairs=getattr(self, "_Controller__path_pairs_by_id", {}),
-            reconciled_local=self.__reconciled_local_path_pair_ids,
-            reconciled_remote=self.__reconciled_remote_path_pair_ids,
-            unknown_local=unknown_snapshot() if callable(unknown_snapshot) else (),
-            scan_authority=getattr(self, "_Controller__scan_authority_snapshot", {}),
-            roots=roots,
+        return ModelSummarySources(
+            revision, inventory, getattr(self, "_Controller__path_pairs_by_id", {}),
+            self.__reconciled_local_path_pair_ids, self.__reconciled_remote_path_pair_ids,
+            unknown_snapshot() if callable(unknown_snapshot) else (), getattr(self, "_Controller__scan_authority_snapshot", {}),
         )
-        return model, model.structure_generation, summary, captured
-
-    def __render_model_summary(
-            self, captured: tuple[Model, int, ModelSummary, ModelSummaryInputs | ModelSummarySnapshot],
-    ) -> dict[str, object]:
-        model, generation, owner, inputs = captured
-        if isinstance(inputs, ModelSummarySnapshot):
-            return inputs.payload()
-        snapshot = owner.aggregate(inputs)
-        # A newer model transaction need not wait for this read, and a
-        # completed read need not wait to cache an already captured result.
-        lock = self.__model_lock
-        if lock.acquire(blocking=False):
-            try:
-                if self.__model is model and model.version == snapshot.model_version and \
-                        model.structure_generation == generation:
-                    owner.remember(inputs, snapshot)
-            finally:
-                lock.release()
-        return snapshot.payload()
 
     def get_model_summary(
             self, max_age_seconds: float = 0.0, *, lock_timeout: float | None = None,
     ) -> dict[str, object]:
-        """Return compact root-only counts from one model snapshot."""
-        lock = self.__model_lock
-        acquired = lock.acquire() if lock_timeout is None else lock.acquire(timeout=lock_timeout)
-        if not acquired:
-            raise ModelPageBusyError("model summary lock acquisition timed out")
-        try:
-            captured = Controller.__capture_model_summary(self, max_age_seconds)
-        finally:
-            lock.release()
-        return Controller.__render_model_summary(self, captured)
+        return self.__model_reads.summary(self.__model_read_access(), self.__model_summary_sources,
+                                          max_age_seconds, timeout=lock_timeout)
 
     def notify_model_summary_changed(self) -> None:
-        """Publish a bounded summary-only state change without altering roots."""
         with self.__model_lock:
             self.__model.notify_summary_changed()
 
     def get_model_summary_and_add_listener(self, listener: IModelListener) -> dict[str, object]:
-        """Atomically subscribe a compact-summary stream after its snapshot."""
-        diagnostics = getattr(self.__context, "performance_diagnostics", None)
-        if diagnostics is not None:
-            diagnostics.increment("model_summary_snapshot_registrations")
-        with self.__model_lock:
-            captured = Controller.__capture_model_summary(self, 0.0)
-            model = captured[0]
-            model.add_listener(listener)
-        try:
-            return Controller.__render_model_summary(self, captured)
-        except BaseException:
-            with self.__model_lock:
-                model.remove_listener(listener)
-            raise
+        self.__count_model_read("model_summary_snapshot_registrations")
+        return self.__model_reads.summary(self.__model_read_access(), self.__model_summary_sources, 0.0, listener=listener)
 
     def is_scoped_model_stream_breadcrumb_enabled(self) -> bool:
-        """Return the fail-closed gate for opt-in scoped-stream timing."""
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        return _breadcrumb_effectively_enabled(breadcrumb_trace, "model_stream", "debug")
+        return scoped_stream_trace_enabled(getattr(self.__context, "breadcrumb_trace", None))
 
     def record_scoped_model_stream_breadcrumb(
             self, phase: str, scope_id: object, page: object = None,
             details: Optional[dict[str, object]] = None,
     ) -> None:
-        """Record bounded, identity-free scoped-stream handshake/timing evidence.
-
-        Timing records intentionally carry only an opaque scope correlation,
-        the collector's UTC timestamp, bounded model versions, and monotonic
-        duration buckets.  Browser joins therefore remain temporal and
-        scope/version based, with ambiguity unresolved; no browser/session
-        identity is accepted here.
-        """
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        if not _breadcrumb_effectively_enabled(breadcrumb_trace, "model_stream", "debug"):
-            return
-        if phase not in {"atomic_registered", "initial_page_emitted"} and \
-                phase not in _SCOPED_MODEL_STREAM_TIMING_PHASES:
-            return
-        if phase in {"atomic_registered", "initial_page_emitted"} and not isinstance(page, dict):
-            return
-        if not isinstance(page, dict):
-            page = {}
-        records = page.get("records")
-        record_count = len(records) if isinstance(records, list) else 0
-        version = page.get("model_version")
-        authority = _bounded_scan_authority_stream_projection(
-            page.get(_SCAN_AUTHORITY_STREAM_PROJECTION_KEY),
+        record_scoped_stream(
+            getattr(self.__context, "breadcrumb_trace", None), phase, scope_id, page, details,
+            legacy=scope_id == MODEL_LEGACY_SCOPE_ID,
         )
-        try:
-            if phase in {"atomic_registered", "initial_page_emitted"}:
-                details = {
-                    "phase": phase,
-                    "scope_kind": "legacy" if scope_id == MODEL_LEGACY_SCOPE_ID else "scoped",
-                    "record_count_bucket": "0" if record_count < 1 else "1" if record_count == 1 else "2-4" if record_count <= 4 else "5+",
-                    "model_version": version if type(version) is int and version >= 0 else None,
-                    "next_page": type(page.get("next_cursor")) is str,
-                    # Preserve the scoped-page version separately from the
-                    # aggregate scan publication, without retaining scope or
-                    # record identities.
-                    "stream_linkage": "linked" if type(version) is int and version >= 0 else "unlinked",
-                    "scan_publication_id": authority["publication_id"],
-                    "scan_global_version": authority["model_version"],
-                    "scan_local_generation": authority["local_scan_generation"],
-                    "scan_remote_generation": authority["remote_scan_generation"],
-                    "scan_outcome": authority["outcome"],
-                    "scan_reason": authority["reason"],
-                }
-            else:
-                supplied = details if isinstance(details, dict) else {}
-                supplied_outcome = supplied.get("outcome")
-                outcome = supplied_outcome if (
-                    type(supplied_outcome) is str and
-                    supplied_outcome in _SCOPED_MODEL_STREAM_TIMING_OUTCOMES
-                ) else "unknown"
-                supplied_duration = supplied.get("duration_ms")
-                duration_ms = (
-                    min(_SCOPED_MODEL_STREAM_TIMING_DURATION_MAX_MS, supplied_duration)
-                    if type(supplied_duration) is int and supplied_duration >= 0
-                    else None
-                )
-                details = {
-                    "phase": phase,
-                    "outcome": outcome,
-                    "duration_ms": duration_ms,
-                    "duration_bucket": _scoped_model_stream_duration_bucket(duration_ms),
-                    "scope_kind": "legacy" if scope_id == MODEL_LEGACY_SCOPE_ID else "scoped",
-                    "record_count_bucket": "0" if record_count < 1 else "1" if record_count == 1 else "2-4" if record_count <= 4 else "5+",
-                    "model_version": version if type(version) is int and 0 <= version <= _SCOPED_MODEL_STREAM_TIMING_DURATION_MAX_MS else None,
-                    "scope_version": version if type(version) is int and 0 <= version <= _SCOPED_MODEL_STREAM_TIMING_DURATION_MAX_MS else None,
-                    "next_page": type(page.get("next_cursor")) is str,
-                    "browser_correlation": _SCOPED_MODEL_STREAM_TIMING_CORRELATION,
-                    "correlation_ambiguity": "unresolved",
-                    "timestamp_basis": "collector_utc",
-                }
-                if phase == "initial_sse_preparation":
-                    details["delivery_semantic"] = "prepared_before_yield_not_sent"
-            breadcrumb_trace.record(
-                "model_stream", "scoped_stream_{}".format(phase), details,
-                stage="scoped_model_stream", event_type="diagnostic",
-                corr_id=opaque_trace_correlation(scope_id), trace_scope="flow",
-                category="model_stream", level="debug",
-            )
-        except Exception:
-            self.logger.debug("Ignoring scoped model stream breadcrumb failure", exc_info=True)
 
     def is_file_stopped(self, filename: str) -> bool:
         return filename in self.__persist.stopped_file_names
@@ -4550,23 +4146,11 @@ class Controller:
     ) -> None:
         stop_trace.stream(self.__context, self.get_stop_resume_trace_metadata, stage, file, details)
 
-    def add_model_listener(self, listener: IModelListener):
-        """
-        Adds a listener to the controller's model
-        :param listener:
-        :return:
-        """
-        with self.__model_lock:
-            self.__model.add_listener(listener)
+    def add_model_listener(self, listener: IModelListener) -> None:
+        self.__model_reads.add_listener(self.__model_read_access(), listener)
 
-    def remove_model_listener(self, listener: IModelListener):
-        """
-        Removes a listener from the controller's model
-        :param listener:
-        :return:
-        """
-        with self.__model_lock:
-            self.__model.remove_listener(listener)
+    def remove_model_listener(self, listener: IModelListener) -> None:
+        self.__model_reads.remove_listener(self.__model_read_access(), listener)
 
     def request_full_scan(self) -> dict[str, object]:
         return scan_dispatch.request_full_scan(
@@ -4735,26 +4319,10 @@ class Controller:
             except Exception:
                 self.logger.warning("Remote delete success listener failed", exc_info=True)
 
-    def get_model_files_and_add_listener(self, listener: IModelListener):
-        """
-        Adds a listener and returns the current state of model files in one atomic operation
-        This guarantees that model update events are not missed or duplicated for the clients
-        Without an atomic operation, the following scenarios can happen:
-            1. get_model() -> model updated -> add_listener()
-               The model update never propagates to client
-            2. add_listener() -> model updated -> get_model()
-               The model update is duplicated on client side (once through listener, and once
-               through the model).
-        :param listener:
-        :return:
-        """
-        diagnostics = getattr(self.__context, "performance_diagnostics", None)
-        if diagnostics is not None:
-            diagnostics.increment("model_full_snapshot_listener_registrations")
-        with self.__model_lock:
-            self.__model.add_listener(listener)
-            model_files = self.__get_model_files()
-        return model_files
+    def get_model_files_and_add_listener(self, listener: IModelListener) -> list[ModelFile]:
+        self.__count_model_read("model_full_snapshot_listener_registrations")
+        self.__count_model_read("model_full_snapshot_requests")
+        return self.__model_reads.full(self.__model_read_access(), listener)
 
     def queue_command(self, command: Command):
         timing = command_trace.begin_admission(command, self.command_timing_enabled)
@@ -4889,25 +4457,6 @@ class Controller:
             command=command, message="command_failed", details=details, event_type="failure",
         )
         CommandReply(error, 429).notify(command)
-
-    def __get_model_files(self) -> List[ModelFile]:
-        diagnostics = getattr(self.__context, "performance_diagnostics", None)
-        if diagnostics is not None:
-            diagnostics.increment("model_full_snapshot_requests")
-        model_files: list[ModelFile] = []
-        identifiers = self.__model.get_file_ids()
-        for identifier in identifiers:
-            published = self.__model.published_file(identifier)
-            snapshot = self.__model.get_file(identifier).detached_snapshot()
-            if published is not None:
-                snapshot.download_progress = published.download_progress
-                snapshot.transferred_size = published.transferred_size
-                snapshot.downloading_speed = published.downloading_speed
-                snapshot.eta = published.eta
-                if startup_folder_is_published_queued(self.__model, snapshot, published):
-                    snapshot.state = ModelFile.State.QUEUED
-            model_files.append(snapshot)
-        return model_files
 
     def __get_path_pair(self, path_pair_id: Optional[str]) -> Optional[PathPair]:
         if not path_pair_id:

@@ -4,6 +4,7 @@ import errno
 import os
 import json
 import logging
+from controller.model_query import ModelReads
 from controller import private_observation
 from contextlib import ExitStack, nullcontext
 import shutil
@@ -138,6 +139,7 @@ class TestController(unittest.TestCase):
 
     def setUp(self):
         controller = self.controller = Controller.__new__(Controller)
+        self.controller._Controller__model_reads = ModelReads()
         self.controller.logger = MagicMock()
         self.controller._stop_samples = stop_trace.BoundarySampler()
         self.addCleanup(self._finish_boundary_samples)

@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 import json
 import re
 import time
 from threading import Event, Lock
-from typing import Iterator, Optional
+from typing import Callable, Generator, Iterator, Optional
 
 import bottle
 from bottle import HTTPResponse
@@ -31,12 +33,36 @@ from controller.controller import (
     ModelPageBusyError,
 )
 from controller import private_observation
+from controller.model_read_trace import SCAN_AUTHORITY_PROJECTION
 from model import IModelListener, ModelFile
 from ..web_app import IHandler, StreamShutdown, WebApp
 
 
 class _CursorContractError(ValueError):
     """A well-formed cursor belongs to a different scoped request."""
+
+
+def _registered_stream(
+        stream: Callable[[], Generator[str, None, None]], cleanup: Callable[[], None],
+) -> Generator[str, None, None]:
+    def run() -> Generator[str, None, None]:
+        try:
+            yield ""
+            yield from stream()
+        finally:
+            with suppress(Exception):
+                cleanup()
+
+    # Prime only the cleanup guard, so close also works before the first event.
+    body = run()
+    next(body)
+    return body
+
+
+@dataclass
+class _StreamPhase:
+    page: object = None
+    outcome: str = "completed"
 
 
 class ScopedModelListener(IModelListener):
@@ -335,7 +361,9 @@ class ModelApiHandler(IHandler):
         """Capture a monotonic start only while the current gate is enabled."""
         if not self.__scoped_stream_trace_enabled(recorder):
             return None
-        return time.monotonic_ns()
+        with suppress(Exception):
+            return time.monotonic_ns()
+        return None
 
     def __scoped_stream_phase_start(
         self, recorder: object, phase: str, scope_id: str, page: object = None,
@@ -353,13 +381,25 @@ class ModelApiHandler(IHandler):
     ) -> None:
         if started_ns is None or not self.__scoped_stream_trace_enabled(recorder):
             return
-        self.__record_scoped_stream_breadcrumb(
-            recorder, phase, scope_id, page,
-            {
-                "outcome": outcome,
-                "duration_ms": self.__scoped_stream_duration_ms(started_ns),
-            },
-        )
+        with suppress(Exception):
+            self.__record_scoped_stream_breadcrumb(
+                recorder, phase, scope_id, page,
+                {"outcome": outcome, "duration_ms": self.__scoped_stream_duration_ms(started_ns)},
+            )
+
+    @contextmanager
+    def __scoped_stream_phase(
+            self, recorder: object, phase: str, scope: str, *, page: object = None, outcome: str = "completed",
+    ) -> Iterator[_StreamPhase]:
+        state = _StreamPhase(page, outcome)
+        started = self.__scoped_stream_phase_start(recorder, phase, scope, page)
+        try:
+            yield state
+        except BaseException:
+            state.outcome = "error"
+            raise
+        finally:
+            self.__scoped_stream_phase_finish(recorder, phase, scope, state.page, started, state.outcome)
 
     @staticmethod
     def __record_scoped_stream_breadcrumb(
@@ -821,7 +861,7 @@ class ModelApiHandler(IHandler):
         if not preserve_global_model_version:
             page.pop("_global_model_version", None)
         if not preserve_stream_authority_projection:
-            page.pop("_scan_authority_projection", None)
+            page.pop(SCAN_AUTHORITY_PROJECTION, None)
         return page
 
     def __get_page(
@@ -849,10 +889,16 @@ class ModelApiHandler(IHandler):
                 )
         except ModelPageCursorError:
             return {"error": "invalid_model_cursor"}
-        return self.__public_page(
-            page, query_signature, preserve_global_model_version=True,
-            preserve_stream_authority_projection=preserve_stream_authority_projection,
-        )
+        try:
+            return self.__public_page(
+                page, query_signature, preserve_global_model_version=True,
+                preserve_stream_authority_projection=preserve_stream_authority_projection,
+            )
+        except BaseException:
+            if add_listener is not None:
+                with suppress(Exception):
+                    self.__controller.remove_model_listener(add_listener)
+            raise
 
     def __handle_summary(self) -> HTTPResponse:
         # A fresh multi-pair scan can hold the model publication boundary long
@@ -992,59 +1038,32 @@ class ModelApiHandler(IHandler):
             bottle.abort(503)
         scope_id = self.__validate_scope_id(path_pair_id)
         trace_scoped_stream = getattr(self.__controller, "record_scoped_model_stream_breadcrumb", None)
-        handler_entry_started_ns = self.__scoped_stream_phase_start(
-            trace_scoped_stream, "handler_entry", scope_id,
-        )
+        with self.__scoped_stream_phase(trace_scoped_stream, "handler_entry", scope_id) as entry:
+            return self.__prepare_scoped_stream(scope_id, shutdown, trace_scoped_stream, entry)
+
+    def __prepare_scoped_stream(
+        self, scope_id: str, shutdown: StreamShutdown, trace_scoped_stream: object, entry: _StreamPhase,
+    ) -> Iterator[str]:
         prioritize = getattr(self.__controller, "prioritize_path_pair_scan", None)
-        priority_started_ns = self.__scoped_stream_phase_start(
-            trace_scoped_stream, "priority", scope_id,
-        )
-        try:
+        with self.__scoped_stream_phase(trace_scoped_stream, "priority", scope_id,
+                                       outcome="completed" if callable(prioritize) else "unavailable"):
             if callable(prioritize):
                 prioritize(scope_id)
-        except BaseException:
-            self.__scoped_stream_phase_finish(
-                trace_scoped_stream, "priority", scope_id, None,
-                priority_started_ns, "error",
-            )
-            self.__scoped_stream_phase_finish(
-                trace_scoped_stream, "handler_entry", scope_id, None,
-                handler_entry_started_ns, "error",
-            )
-            raise
-        self.__scoped_stream_phase_finish(
-            trace_scoped_stream, "priority", scope_id, None,
-            priority_started_ns, "completed" if callable(prioritize) else "unavailable",
-        )
         include_summary = bottle.request.query.get("summary") == "1"
         listener = ScopedModelListener(scope_id, include_summary)
-        page_started_ns = self.__scoped_stream_phase_start(
-            trace_scoped_stream, "page_listener_snapshot", scope_id,
-        )
         try:
-            page = self.__get_page(
-                scope_id, None, add_listener=listener, preserve_global_model_version=True,
-                preserve_stream_authority_projection=True,
-            )
+            with self.__scoped_stream_phase(trace_scoped_stream, "page_listener_snapshot", scope_id) as captured:
+                page = self.__get_page(
+                    scope_id, None, add_listener=listener, preserve_global_model_version=True,
+                    preserve_stream_authority_projection=True,
+                )
+                entry.page = captured.page = page
+                if page.get("error"):
+                    entry.outcome = captured.outcome = "error"
         except BaseException:
-            self.__scoped_stream_phase_finish(
-                trace_scoped_stream, "page_listener_snapshot", scope_id, None,
-                page_started_ns, "error",
-            )
-            self.__scoped_stream_phase_finish(
-                trace_scoped_stream, "handler_entry", scope_id, None,
-                handler_entry_started_ns, "error",
-            )
+            listener.close()
             raise
-        self.__scoped_stream_phase_finish(
-            trace_scoped_stream, "page_listener_snapshot", scope_id, page,
-            page_started_ns, "error" if page.get("error") else "completed",
-        )
         if page.get("error"):
-            self.__scoped_stream_phase_finish(
-                trace_scoped_stream, "handler_entry", scope_id, page,
-                handler_entry_started_ns, "error",
-            )
             listener.close()
             return self.__json_response(
                 page, 409 if page.get("error") == "cursor_reset_required" else 400,
@@ -1055,7 +1074,11 @@ class ModelApiHandler(IHandler):
         bottle.response.content_type = "text/event-stream"
         bottle.response.cache_control = "no-cache"
 
-        def stream() -> Iterator[str]:
+        def cleanup() -> None:
+            listener.close()
+            self.__controller.remove_model_listener(listener)
+
+        def stream() -> Generator[str, None, None]:
             generator_started_ns = self.__scoped_stream_capture_start(trace_scoped_stream)
             generator_outcome = "completed"
             shutdown.register(listener.wake_event)
@@ -1068,27 +1091,14 @@ class ModelApiHandler(IHandler):
                 last_keepalive_at = time.monotonic()
                 next_summary_at = last_keepalive_at
                 summary_pending = False
-                initial_sse_started_ns = self.__scoped_stream_phase_start(
-                    trace_scoped_stream, "initial_sse_preparation", scope_id, page,
-                )
-                self.__record_scoped_stream_breadcrumb(trace_scoped_stream, "initial_page_emitted", scope_id, page)
-                page.pop("_scan_authority_projection", None)
-                try:
+                with self.__scoped_stream_phase(trace_scoped_stream, "initial_sse_preparation", scope_id, page=page):
+                    self.__record_scoped_stream_breadcrumb(trace_scoped_stream, "initial_page_emitted", scope_id, page)
+                    page.pop(SCAN_AUTHORITY_PROJECTION, None)
                     initial_event = self.__sse(
                         "scoped", "model-page", page, version if isinstance(version, int) else None,
                         global_model_version if isinstance(global_model_version, int) else None,
                         scope_id, global_model_version if isinstance(global_model_version, int) else None,
                     )
-                except BaseException:
-                    self.__scoped_stream_phase_finish(
-                        trace_scoped_stream, "initial_sse_preparation", scope_id, page,
-                        initial_sse_started_ns, "error",
-                    )
-                    raise
-                self.__scoped_stream_phase_finish(
-                    trace_scoped_stream, "initial_sse_preparation", scope_id, page,
-                    initial_sse_started_ns, "completed",
-                )
                 yield initial_event
                 if reconnect_id:
                     yield self.__sse(
@@ -1177,11 +1187,5 @@ class ModelApiHandler(IHandler):
                     trace_scoped_stream, "generator_finally", scope_id, page,
                     generator_started_ns, generator_outcome,
                 )
-                listener.close()
-                self.__controller.remove_model_listener(listener)
 
-        self.__scoped_stream_phase_finish(
-            trace_scoped_stream, "handler_entry", scope_id, page,
-            handler_entry_started_ns, "completed",
-        )
-        return stream()
+        return _registered_stream(stream, cleanup)

@@ -1471,28 +1471,20 @@ class Model:
         return file.name
 
     def add_listener(self, listener: IModelListener) -> None:
-        """
-        Add a model listener
-        :param listener:
-        :return:
-        """
-        self.logger.debug("LftpModel: Adding a listener")
         with self.__listeners_lock:
             if listener not in self.__listeners:
                 self.__listeners.append(listener)
 
-    def remove_listener(self, listener: IModelListener) -> None:
-        """
-        Add a model listener
-        :param listener:
-        :return:
-        """
-        self.logger.debug("LftpModel: Removing a listener")
+    def discard_listener(self, listener: IModelListener) -> bool:
         with self.__listeners_lock:
             if listener not in self.__listeners:
-                self.logger.error("LftpModel: listener does not exist!")
-            else:
-                self.__listeners.remove(listener)
+                return False
+            self.__listeners.remove(listener)
+            return True
+
+    def remove_listener(self, listener: IModelListener) -> None:
+        if not self.discard_listener(listener):
+            self.logger.error("LftpModel: listener does not exist!")
 
     def add_file(
             self, file: ModelFile,

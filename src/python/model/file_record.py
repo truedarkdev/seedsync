@@ -1,15 +1,17 @@
 """Ordered common wire fields for a rendered model file."""
 
+from datetime import datetime
+
 from .file import ModelFile
 
 
 MODEL_FILE_STATE_NAMES = {state: state.name.lower() for state in ModelFile.State}
 
 
-def model_file_record(
+def capture_model_file_record(
         file: ModelFile, file_id: str | None = None, *, counters: ModelFile | None = None,
 ) -> dict[str, object]:
-    """Capture scalar fields; the caller owns the child representation."""
+    """Copy the wire fields while the caller owns the model snapshot."""
     counters = file if counters is None else counters
     return {
         "name": file.name,
@@ -31,11 +33,11 @@ def model_file_record(
         "current_child_active": file.current_child_active,
         "explicitly_stopped": file.explicitly_stopped,
         "complete_local_coverage": file.complete_local_coverage,
-        "local_created_timestamp": str(file.local_created_timestamp.timestamp()) if file.local_created_timestamp else None,
-        "local_modified_timestamp": str(file.local_modified_timestamp.timestamp()) if file.local_modified_timestamp else None,
-        "remote_created_timestamp": str(file.remote_created_timestamp.timestamp()) if file.remote_created_timestamp else None,
-        "remote_modified_timestamp": str(file.remote_modified_timestamp.timestamp()) if file.remote_modified_timestamp else None,
-        "downloaded_timestamp": str(file.downloaded_timestamp.timestamp()) if file.downloaded_timestamp else None,
+        "local_created_timestamp": file.local_created_timestamp,
+        "local_modified_timestamp": file.local_modified_timestamp,
+        "remote_created_timestamp": file.remote_created_timestamp,
+        "remote_modified_timestamp": file.remote_modified_timestamp,
+        "downloaded_timestamp": file.downloaded_timestamp,
         "full_path": file.full_path,
         "file_id": file.file_id if file_id is None else file_id,
         "path_pair_id": file.path_pair_id,
@@ -47,3 +49,19 @@ def model_file_record(
         "final_move_pending": file.final_move_pending,
         "final_move_active": file.final_move_active,
     }
+
+
+
+def render_model_file_record(record: dict[str, object]) -> dict[str, object]:
+    """Format the owned scalar snapshot without retaining live model references."""
+    for key in ("local_created_timestamp", "local_modified_timestamp", "remote_created_timestamp",
+                "remote_modified_timestamp", "downloaded_timestamp"):
+        value = record[key]
+        record[key] = str(value.timestamp()) if isinstance(value, datetime) else None
+    return record
+
+
+def model_file_record(
+        file: ModelFile, file_id: str | None = None, *, counters: ModelFile | None = None,
+) -> dict[str, object]:
+    return render_model_file_record(capture_model_file_record(file, file_id, counters=counters))

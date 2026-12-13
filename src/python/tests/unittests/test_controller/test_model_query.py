@@ -1,7 +1,7 @@
 import json
 
 from controller.model_query import (
-    model_file_progress_presentation, prepare_model_root_updates, query_model_page, query_model_root_updates,
+    model_file_progress_presentation, prepare_model_root_updates, capture_model_page, capture_model_root_updates, render_model_records,
 )
 from model import Model, ModelFile
 from web.serialize import SerializeModel
@@ -27,7 +27,7 @@ def test_standing_queue_preserves_distinct_legacy_and_scoped_overrides():
     model = Model([parent.file_id])
     model.add_file(parent)
 
-    record, = query_model_page(model, "pair-a", 4, None, None, None)["records"]
+    record, = render_model_records(capture_model_page(model, "pair-a", 4, None, None, None))["records"]
     event = SerializeModel.UpdateEvent(SerializeModel.UpdateEvent.Change.UPDATED, parent, parent)
     legacy = _legacy_data(SerializeModel().update_event(event, lambda file: model_file_progress_presentation(model, file)))
     old, new = legacy["old_file"], legacy["new_file"]
@@ -57,7 +57,8 @@ def test_prepared_patch_keeps_distinct_legacy_name_fallback_and_stale_identity(m
         raise AssertionError("root patch repeated exact membership lookup")
 
     monkeypatch.setattr(model, "has_root_file", repeated_lookup)
-    patch, source = query_model_root_updates(model, "pair-a", root_ids, requested)
+    patch, source = capture_model_root_updates(model, "pair-a", root_ids, requested)
+    render_model_records(patch)
     assert source == {"source": "omitted"}
     assert patch["removed_file_ids"] == [stale]
     # Distinct exact and name-fallback request IDs can resolve the same row.

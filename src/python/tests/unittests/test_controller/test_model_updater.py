@@ -38,6 +38,7 @@ from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll, 
 from controller.local_library_inventory import count_regular_files
 from controller.queue_dispatch_registry import QueueDispatchRegistry
 from controller.model_builder import _RecentLiveTransferSnapshot
+from controller.model_query import ModelReads
 from controller.persist_keys import KEY_SEP, stale_marker_ids
 from controller.private_move_copy import PrivateMoveCopy
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
@@ -174,6 +175,13 @@ class _SynchronousStatusController(SimpleNamespace):
 
     def _has_current_complete_lftp_membership(self, statuses):
         return False
+
+
+def _bind_model_summary(controller):
+    controller._Controller__model_reads = ModelReads()
+    controller._Controller__model_read_access = Controller._Controller__model_read_access.__get__(controller, Controller)
+    controller._Controller__model_summary_sources = Controller._Controller__model_summary_sources.__get__(controller, Controller)
+    controller.get_model_summary = Controller.get_model_summary.__get__(controller, Controller)
 
 
 class TestModelUpdater(unittest.TestCase):
@@ -3725,8 +3733,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__model.iter_files.return_value = []
         model_builder.local_library_inventory_snapshot.return_value = (0, {})
         model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
-        controller._model_scope_id = Controller._model_scope_id
-        controller.get_model_summary = Controller.get_model_summary.__get__(controller, Controller)
+        _bind_model_summary(controller)
         controller._Controller__record_breadcrumb = MagicMock()
         controller._record_authority_handoff_publication = MagicMock()
 
@@ -3894,8 +3901,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__model.iter_files.return_value = []
         model_builder.local_library_inventory_snapshot.return_value = (0, {})
         model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
-        controller._model_scope_id = Controller._model_scope_id
-        controller.get_model_summary = Controller.get_model_summary.__get__(controller, Controller)
+        _bind_model_summary(controller)
         controller._Controller__record_breadcrumb = MagicMock()
         updater = ModelUpdater(controller)
 
@@ -3965,8 +3971,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__model.iter_files.return_value = []
         model_builder.local_library_inventory_snapshot.return_value = (0, {})
         model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
-        controller._model_scope_id = Controller._model_scope_id
-        controller.get_model_summary = Controller.get_model_summary.__get__(controller, Controller)
+        _bind_model_summary(controller)
         controller._Controller__record_breadcrumb = MagicMock()
         updater = ModelUpdater(controller)
 

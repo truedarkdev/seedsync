@@ -1,17 +1,27 @@
-"""Pure reads of a locked Model snapshot and preparation of scoped identities."""
+"""Scoped model reads, detached projections and atomic subscriptions."""
 
-from collections.abc import Iterable
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Iterator, Mapping, Set
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from typing import Protocol, TypeVar, cast
+from weakref import ReferenceType, ref
 import heapq
 import json
 import os
-from typing import TYPE_CHECKING
+import secrets
+import time
 
-from model import Model, ModelError, ModelFile
-from model.file_record import model_file_record
-from .errors import ModelPageCursorError
-
-if TYPE_CHECKING:
-    from .model_summary import ModelProgressPresentation
+from common import PathPair
+from model import IModelListener, Model, ModelError, ModelFile
+from model.file_record import capture_model_file_record, render_model_file_record
+from . import private_observation
+from .errors import ModelPageBusyError, ModelPageCursorError
+from .model_read_trace import PageTiming, SCAN_AUTHORITY_PROJECTION, scan_authority_projection, scoped_stream_trace_enabled
+from .model_summary import (
+    ModelProgressPresentation, ModelSummary, ModelSummaryInputs, ModelSummaryRoot, ModelSummarySnapshot, SummaryInventory,
+)
 
 
 # A single-path configuration has plain legacy file IDs on the wire.
@@ -112,14 +122,14 @@ def model_file_progress_presentation(
     return presentation
 
 
-def model_page_record(
+def _capture_page_record(
         file: ModelFile, file_id: str | None = None, *, model: Model | None = None,
 ) -> dict[str, object]:
     """A detached shallow record with live structure and committed counters."""
     if model is not None and file_id is None:
         file_id = file.file_id
     published = model.published_file(file_id) if model is not None and file_id is not None else None
-    record = model_file_record(file, file_id, counters=published)
+    record = capture_model_file_record(file, file_id, counters=published)
     if model is not None and published is not None and \
             startup_folder_is_published_queued(model, file, published, file_id):
         record["state"] = "queued"
@@ -128,6 +138,16 @@ def model_page_record(
     record["child_count"] = child_count
     record["has_children"] = child_count > 0
     return record
+
+
+def model_page_record(file: ModelFile, file_id: str | None = None, *, model: Model | None = None) -> dict[str, object]:
+    return render_model_file_record(_capture_page_record(file, file_id, model=model))
+
+
+def render_model_records(snapshot: dict[str, object]) -> dict[str, object]:
+    for record in cast(list[dict[str, object]], snapshot["records"]):
+        render_model_file_record(record)
+    return snapshot
 
 
 class _ReverseModelSortKey:
@@ -169,7 +189,7 @@ def _bounded_model_child_page(
     return total, selected, has_successor
 
 
-def query_model_page(
+def capture_model_page(
         model: Model, scope_id: str, limit: int, cursor_file_id: str | None,
         cursor_sort_key: tuple[object, ...] | None, parent_file_id: str | None,
 ) -> dict[str, object]:
@@ -191,13 +211,13 @@ def query_model_page(
         "parent_file_id": parent_file_id,
         "limit": limit,
         "total": total,
-        "records": [model_page_record(file, file_id, model=model) for file_id, file in page_files],
+        "records": [_capture_page_record(file, file_id, model=model) for file_id, file in page_files],
         "next_cursor_file_id": successor,
         "next_cursor_sort_key": (successor,) if successor else None,
     }
 
 
-def query_model_root_updates(
+def capture_model_root_updates(
         model: Model, scope_id: str, root_ids: Iterable[str], selected_root_id: str | None,
 ) -> tuple[dict[str, object], dict[str, object] | None]:
     pair_id = model_scope_pair_id(scope_id)
@@ -214,7 +234,7 @@ def query_model_root_updates(
             removed_ids.append(root_id)
             continue
         # A legacy name fallback can resolve a differently indexed identity.
-        records.append(model_page_record(root, root_id if indexed_id == root_id else None, model=model))
+        records.append(_capture_page_record(root, root_id if indexed_id == root_id else None, model=model))
         if root_id == selected_root_id:
             try:
                 diagnostic_source = model.private_selected_publication(root_id) or {"source": "omitted"}
@@ -226,3 +246,233 @@ def query_model_root_updates(
         "records": records,
         "removed_file_ids": removed_ids,
     }, diagnostic_source
+
+class ModelReadLock(Protocol):
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool: ...
+    def release(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class ModelReadAccess:
+    lock: ModelReadLock
+    current: Callable[[], Model]
+
+
+@dataclass(frozen=True)
+class ModelSummarySources:
+    inventory_revision: int
+    inventory: Mapping[str | None, SummaryInventory]
+    configured_pairs: Mapping[str, PathPair]
+    reconciled_local: Set[str | None]
+    reconciled_remote: Set[str | None]
+    unknown_local: object
+    scan_authority: object
+
+
+@dataclass(frozen=True)
+class _Subscription:
+    model: Model
+    listener: IModelListener
+
+
+_Result = TypeVar("_Result")
+@contextmanager
+def _admit(lock: ModelReadLock, timeout: float | None = None, *, timing: PageTiming | None = None,
+           busy: str = "model lock acquisition timed out") -> Iterator[None]:
+    if not (lock.acquire() if timeout is None else lock.acquire(timeout=timeout)):
+        if timing is not None:
+            timing.unavailable = True
+            if timeout is None:
+                raise RuntimeError("model lock acquisition failed")
+        raise ModelPageBusyError(busy)
+    failed = True
+    try:
+        if timing is not None:
+            timing.entered()
+        yield
+        failed = False
+    finally:
+        try:
+            if timing is not None:
+                timing.released()
+        finally:
+            try:
+                lock.release()
+            except Exception:
+                if not failed:
+                    raise
+
+
+def _summary_roots(model: Model) -> Iterator[ModelSummaryRoot]:
+    for file_id, file in model.iter_file_items():
+        published = model.published_file(file_id)
+        counters = published if published is not None else file
+        yield ModelSummaryRoot(
+            file.path_pair_id, file.path_pair_name, file.state, file.is_dir,
+            file.final_move_active, file.final_move_pending, file.final_move_succeeded,
+            file.complete_local_coverage, file.explicitly_stopped, file.local_present,
+            file.remote_has_transferable_content, file.display_size_total, file.display_transferred_size,
+            file.remote_size, file.transferred_size, file.download_progress, file.current_child_active,
+            file.local_size, published is not None and startup_folder_is_published_queued(model, file, published, file_id),
+            counters.transferred_size, counters.downloading_speed, counters.eta,
+        )
+
+
+def _full_snapshot(model: Model) -> list[ModelFile]:
+    snapshots = []
+    for file_id in model.get_file_ids():
+        published = model.published_file(file_id)
+        snapshot = model.get_file(file_id).detached_snapshot()
+        if published is not None:
+            snapshot.download_progress = published.download_progress
+            snapshot.transferred_size = published.transferred_size
+            snapshot.downloading_speed = published.downloading_speed
+            snapshot.eta = published.eta
+            if startup_folder_is_published_queued(model, snapshot, published):
+                snapshot.state = ModelFile.State.QUEUED
+        snapshots.append(snapshot)
+    return snapshots
+
+
+class ModelReads:
+    """Own consistent read snapshots and listener receipts across model replacement."""
+
+    def __init__(self) -> None:
+        self._subscriptions: dict[int, _Subscription] = {}
+        self._summary = ModelSummary(MODEL_LEGACY_SCOPE_ID)
+        self._summary_binding: tuple[ReferenceType[Model], int] | None = None
+
+    def _register(self, model: Model, listener: IModelListener) -> _Subscription:
+        receipt = _Subscription(model, listener)
+        previous = self._subscriptions.get(id(listener))
+        model.add_listener(listener)
+        if previous is not None and previous.model is not model:
+            previous.model.discard_listener(listener)
+        self._subscriptions[id(listener)] = receipt
+        return receipt
+
+    def add_listener(self, access: ModelReadAccess, listener: IModelListener) -> None:
+        with _admit(access.lock):
+            self._register(access.current(), listener)
+
+    def remove_listener(self, access: ModelReadAccess, listener: IModelListener) -> None:
+        with _admit(access.lock):
+            receipt = self._subscriptions.pop(id(listener), None)
+            model = receipt.model if receipt is not None else access.current()
+            removed = model.discard_listener(listener)
+        if not removed:
+            model.logger.error("LftpModel: listener does not exist!")
+
+    @contextmanager
+    def _snapshot(
+            self, access: ModelReadAccess, take: Callable[[Model], _Result], *,
+            timeout: float | None = None, timing: PageTiming | None = None, listener: IModelListener | None = None,
+            busy: str = "model lock acquisition timed out",
+    ) -> Iterator[tuple[Model, _Result]]:
+        receipt = None
+        try:
+            with _admit(access.lock, timeout, timing=timing, busy=busy):
+                model = access.current()
+                snapshot = take(model)
+                if listener is not None:
+                    receipt = self._register(model, listener)
+            yield model, snapshot
+        except BaseException:
+            if receipt is not None:
+                with suppress(Exception), _admit(access.lock):
+                    identity = id(receipt.listener)
+                    if self._subscriptions.get(identity) is receipt:
+                        self._subscriptions.pop(identity)
+                        receipt.model.discard_listener(receipt.listener)
+            raise
+
+    def page(
+            self, access: ModelReadAccess, scope: str, limit: int, cursor: str | None,
+            sort_key: tuple[object, ...] | None, parent: str | None, *, trace: object,
+            scan_authority: Callable[[], object], timeout: float | None = None, listener: IModelListener | None = None,
+    ) -> dict[str, object]:
+        timing = PageTiming.begin(trace) if listener is None else None
+        capture_authority = scoped_stream_trace_enabled(trace)
+        page = None
+        error = None
+
+        def take(model: Model) -> tuple[dict[str, object], object]:
+            page = capture_model_page(model, scope, limit, cursor, sort_key, parent)
+            return page, scan_authority() if capture_authority else None
+
+        try:
+            with self._snapshot(access, take, timeout=timeout, timing=timing, listener=listener) as (_, captured):
+                page, authority = captured
+                if capture_authority:
+                    page[SCAN_AUTHORITY_PROJECTION] = scan_authority_projection(authority)
+                return render_model_records(page)
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            if timing is not None:
+                timing.emit(trace, scope, page, error)
+
+    def root_updates(self, access: ModelReadAccess, scope: str, file_ids: Iterable[str]) -> dict[str, object]:
+        selected = None
+        with suppress(Exception):
+            selected = private_observation.terminal_target()
+        roots = prepare_model_root_updates(scope, file_ids)
+        with _admit(access.lock):
+            result, source = capture_model_root_updates(access.current(), scope, roots, selected[0] if selected else None)
+        render_model_records(result)
+        if source is not None and selected is not None:
+            with suppress(Exception):
+                projection = secrets.token_hex(12)
+                result["_private_projection_ref"] = projection
+                private_observation.emit_terminal(selected[0], "scoped_projection", {
+                    "source": source, "projection_ref": projection,
+                    "scope_version": result["model_version"], "global_version": result["_global_model_version"],
+                })
+        return result
+
+    @staticmethod
+    def versions(access: ModelReadAccess, scope: str) -> dict[str, int]:
+        with _admit(access.lock):
+            model = access.current()
+            return {"model_version": model.scope_version(model_scope_pair_id(scope)),
+                    "_global_model_version": model.version}
+
+    def full(self, access: ModelReadAccess, listener: IModelListener | None = None) -> list[ModelFile]:
+        with self._snapshot(access, _full_snapshot, listener=listener) as (_, files):
+            return files
+
+    def summary(
+            self, access: ModelReadAccess, context: Callable[[], ModelSummarySources], max_age_seconds: float,
+            *, timeout: float | None = None, listener: IModelListener | None = None,
+    ) -> dict[str, object]:
+        def take(model: Model) -> tuple[int, ModelSummary, ModelSummaryInputs | ModelSummarySnapshot]:
+            generation = model.structure_generation
+            binding = self._summary_binding
+            if binding is None or binding[0]() is not model or binding[1] != generation:
+                self._summary_binding = ref(model), generation
+                self._summary = ModelSummary(MODEL_LEGACY_SCOPE_ID)
+            sources = context()
+            inputs = self._summary.capture(
+                model_version=model.version, now=time.monotonic(), max_age_seconds=max_age_seconds,
+                inventory_revision=sources.inventory_revision, inventory=sources.inventory,
+                configured_pairs=sources.configured_pairs, reconciled_local=sources.reconciled_local,
+                reconciled_remote=sources.reconciled_remote, unknown_local=sources.unknown_local,
+                scan_authority=sources.scan_authority, roots=lambda: _summary_roots(model),
+            )
+            return generation, self._summary, inputs
+
+        with self._snapshot(access, take, timeout=timeout, listener=listener,
+                            busy="model summary lock acquisition timed out") as (model, captured):
+            generation, summary, inputs = captured
+            if isinstance(inputs, ModelSummarySnapshot):
+                return inputs.payload()
+            snapshot = summary.aggregate(inputs)
+            if access.lock.acquire(blocking=False):
+                try:
+                    if access.current() is model and model.version == snapshot.model_version and \
+                            model.structure_generation == generation:
+                        summary.remember(inputs, snapshot)
+                finally:
+                    access.lock.release()
+            return snapshot.payload()

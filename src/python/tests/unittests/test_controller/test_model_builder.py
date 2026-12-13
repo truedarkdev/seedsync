@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from system import SystemFile, SystemScanner
 from lftp import Lftp, LftpJobStatus, LftpJobStatusParser
 from model import ActiveProgressOverlay, ModelError, ModelFile, Model
+from controller.model_query import ModelReads
 from controller import placement_publication
 from controller import Controller, ModelBuilder
 from controller.effective_local_source import (
@@ -8176,6 +8177,7 @@ class TestModelBuilder(unittest.TestCase):
         self.assertEqual("stopped", Controller._model_record_visible_state(stopped_file))
 
         summary_controller = Controller.__new__(Controller)
+        summary_controller._Controller__model_reads = ModelReads()
         summary_controller._Controller__model = stopped_model
         summary_controller._Controller__model_lock = RLock()
         summary_controller._Controller__reconciled_local_path_pair_ids = set()
