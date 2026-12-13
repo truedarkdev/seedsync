@@ -51,7 +51,8 @@ def test_joint_diagnostics_do_not_own_scan_publication(mode):
         result = fixture._progressive_final_result(side)
         process = fixture._progressive_process(side, [[result]])
         setattr(controller, "_Controller__" + side + "_scan_process", process)
-    controller._Controller__current_process_final_publication_file_ids = {'root'}
+    updater = ModelUpdater(controller)
+    controller._final_moves.published = {'root'}
     phases, selected = [], []
 
     def record(source, message, details, **meta):
@@ -66,7 +67,7 @@ def test_joint_diagnostics_do_not_own_scan_publication(mode):
         is_effectively_enabled=lambda category, level="info": mode != "off" and category == "scan.root_shape",
         record=record,
     )
-    ModelUpdater(controller).update()
+    updater.update()
     assert bool(phases) == (mode != "off")
     if mode == "enabled":
         assert selected == [opaque_trace_correlation("root")] * 4

@@ -511,7 +511,7 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
             while frame is not None:
                 if frame.f_code is retirement_journal.NativeRenameBinding.handoff.__code__:
                     assert not staged_child.exists() and _inode_hash(final_child) == expected
-                    assert CHILD_ID not in getattr(controller, "_Controller__current_process_final_publication_file_ids", set())
+                    assert CHILD_ID not in controller._final_moves.published
                     journal_sync_rejected.set()
                     raise OSError(errno.EIO, "one post-unlink directory sync failure")
                 frame = frame.f_back
@@ -525,7 +525,7 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
                 assert CHILD_ID not in persist.downloaded_file_names
                 assert retirement_journal.read(str(marker))["phase"] == "intent"
             elif (effects_submission and not marker.exists() and CHILD_ID in
-                    getattr(controller, "_Controller__current_process_final_publication_file_ids", set())):
+                    controller._final_moves.published):
                 assert _inode_hash(final_child) == expected and not staged_child.exists()
                 assert CHILD_ID in persist.downloaded_file_names
             else:
@@ -703,7 +703,7 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
                 if publication_handoff:
                     row = controller._Controller__model.published_file(CHILD_ID)
                     assert row is None or row.state is not ModelFile.State.DOWNLOADED
-                    assert CHILD_ID not in controller._Controller__current_process_final_publication_file_ids
+                    assert CHILD_ID not in controller._final_moves.published
                 assert not release.is_set()
                 print(f"held green {peer_pair} {control}: queue_ms={(timestamps['queue_done']-timestamps['queue_start'])*1000:.1f} "
                       f"streamed_ms={[round((at-timestamps['queue_start'])*1000, 1) for _, at in observed]} "
@@ -784,14 +784,14 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
         assert (CHILD_ID in persist.downloaded_file_names) is not (stopped or refreshed or replaced)
         if publication_handoff:
             assert CHILD_ID not in persist.final_move_succeeded_file_names
-            assert CHILD_ID not in controller._Controller__current_process_final_publication_file_ids
+            assert CHILD_ID not in controller._final_moves.published
         assert submission_rejected.is_set() is (control == "submission" or effects_submission)
         if control == "handoff-config-sync-retry":
             assert journal_sync_rejected.is_set()
             assert not _native_marker(tmp_path).exists()
             assert not staged_child.exists() and _inode_hash(final_child) == expected
             assert controller._Controller__native_children.find(CHILD_ID) is None, "handoff failed to resume after post-unlink sync error"
-            assert CHILD_ID in controller._Controller__current_process_final_publication_file_ids
+            assert CHILD_ID in controller._final_moves.published
         if effects_submission:
             assert controller._Controller__native_children.find(CHILD_ID) is None
             scans[1].force_scan(PAIR)

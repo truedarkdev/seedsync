@@ -1203,7 +1203,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 def reject_first_effects(thread):
                     if (thread.name == "SeedSyncNativeChild" and not effects_rejected.is_set()
                             and directory_cleanup.is_set()
-                            and file_id in getattr(controller, "_Controller__current_process_final_publication_file_ids", set())):
+                            and file_id in controller._final_moves.published):
                         effects_rejected.set()
                         raise RuntimeError("fixture placement thread capacity")
                     return native_start(thread)

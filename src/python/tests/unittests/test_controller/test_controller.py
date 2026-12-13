@@ -53,6 +53,7 @@ from controller.queue_dispatch_registry import (
     PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows,
 )
 from controller.scan.active_demand import ActiveScanDemand
+from controller.scan.final_visibility import FinalMoveVisibility
 from controller.scan.queue_rescan import QueueScanBlocked, ScopedQueueScan
 from controller.queue_retry import DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueRetries, InitialScanWait
 from controller.queue_dispatch import QueueStagingPlan
@@ -221,7 +222,7 @@ class TestController(unittest.TestCase):
         self.controller._pair_work = PairWork()
         self.controller._Controller__auxiliary_starts = PendingAuxiliaryStarts()
         self.controller._Controller__work_state_lock = threading.RLock()
-        self.controller._Controller__current_process_final_publication_file_ids = set()
+        self.controller._final_moves = FinalMoveVisibility()
         self.controller._Controller__reconciled_local_path_pair_ids = set()
         self.controller._Controller__reconciled_remote_path_pair_ids = set()
         self.controller._Controller__path_pair_runtime_error = None
@@ -6123,7 +6124,7 @@ class TestController(unittest.TestCase):
         active_file.path_pair_id = "movies"
         completion_file_id = active_file.file_id
         self.controller._Controller__persist.final_move_succeeded_file_names = {completion_file_id}
-        self.controller._Controller__successful_final_move_handoff_file_ids = {completion_file_id}
+        self.controller._final_moves.awaiting_scan = {completion_file_id}
         self.controller._Controller__active_scan_process.pop_latest_result.side_effect = [
             SimpleNamespace(
                 files=[active_file],
@@ -6142,14 +6143,14 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_builder.set_active_files.assert_called_once_with([])
         self.assertEqual(
             {completion_file_id},
-            self.controller._Controller__successful_final_move_handoff_file_ids,
+            self.controller._final_moves.awaiting_scan,
         )
 
         self.controller._Controller__model_builder.set_active_files.reset_mock()
         self.controller._Controller__update_model()
 
         self.controller._Controller__model_builder.set_active_files.assert_called_once_with([])
-        self.assertEqual(set(), self.controller._Controller__successful_final_move_handoff_file_ids)
+        self.assertEqual(set(), self.controller._final_moves.awaiting_scan)
 
     def test_update_model_keeps_malformed_status_only_suppression_across_missing_active_scan_cycle(self):
         status_a = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "a", "")
@@ -12959,7 +12960,7 @@ class TestController(unittest.TestCase):
         seed_completion_progress(self.controller, counters={
             file.file_id: (10, 10)
         })
-        self.controller._Controller__successful_final_move_handoff_file_ids = {file.file_id}
+        self.controller._final_moves.awaiting_scan = {file.file_id}
         self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
@@ -12999,7 +13000,7 @@ class TestController(unittest.TestCase):
         self.assertEqual({}, self.controller._Controller__persist.resume_source_identities)
         self.assertEqual(set(), self.controller._Controller__pending_completion_file_names)
         self.assertEqual({}, completion_progress_field(self.controller, 'counters'))
-        self.assertEqual(set(), self.controller._Controller__successful_final_move_handoff_file_ids)
+        self.assertEqual(set(), self.controller._final_moves.awaiting_scan)
         self.assertEqual("fresh_after_delete", self.controller._download_starts._entries[file.file_id].state)
         self.controller._Controller__model.get_file.return_value = file
         file.remote_size = 10
@@ -25849,7 +25850,7 @@ class TestController(unittest.TestCase):
         self.assertIn(file.file_id, self.controller._Controller__persist.downloaded_file_names)
         self.assertIn(file.file_id, self.controller._Controller__persist.final_move_succeeded_file_names)
         self.assertIn(file.file_id, self.controller._Controller__persist.downloaded_timestamps)
-        self.assertIn(file.file_id, self.controller._Controller__successful_final_move_handoff_file_ids)
+        self.assertIn(file.file_id, self.controller._final_moves.awaiting_scan)
         self.assertNotIn(file.file_id, completion_progress_field(self.controller, 'counters'))
         self.controller._Controller__model_builder.record_lifecycle_completion_arbitration.assert_called_once_with(
             file.file_id, "completed", True,
@@ -26300,7 +26301,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_lock = threading.RLock()
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__lftp.last_status_poll_healthy = False
-        self.controller._Controller__successful_final_move_handoff_file_ids = set()
+        self.controller._final_moves.awaiting_scan = set()
         seed_completion_progress(self.controller, counters={})
         pending_entry = ("release", None, None)
         self.controller._Controller__pending_completion_file_names = {pending_entry}
@@ -26376,7 +26377,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_lock = threading.RLock()
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__lftp.last_status_poll_healthy = False
-        self.controller._Controller__successful_final_move_handoff_file_ids = set()
+        self.controller._final_moves.awaiting_scan = set()
         seed_completion_progress(self.controller, counters={})
         pending_entry = ("release", None, None)
         self.controller._Controller__pending_completion_file_names = {pending_entry}
@@ -26430,7 +26431,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_lock = threading.RLock()
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__lftp.last_status_poll_healthy = False
-        self.controller._Controller__successful_final_move_handoff_file_ids = set()
+        self.controller._final_moves.awaiting_scan = set()
         release_id = ModelFile.build_file_id("release", None)
         seed_completion_progress(self.controller, counters={release_id: (99, 10)})
 
@@ -26479,7 +26480,7 @@ class TestController(unittest.TestCase):
         builder.set_active_files([active_root])
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__lftp.last_status_poll_healthy = True
-        self.controller._Controller__successful_final_move_handoff_file_ids = set()
+        self.controller._final_moves.awaiting_scan = set()
         seed_completion_progress(self.controller, counters={})
         self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
 
@@ -28940,7 +28941,7 @@ class TestController(unittest.TestCase):
         # This marker is set only after a real COMPLETED final publication in
         # the current controller process, so it authorizes the skipped-status
         # completion without weakening initial reconciliation safety.
-        self.controller._Controller__current_process_final_publication_file_ids.add(completed.file_id)
+        self.controller._final_moves.published.add(completed.file_id)
         self.controller._Controller__model.update_file(completed)
         auto_queue.process()
         delete_command = self.controller._Controller__command_queue.get_nowait()
@@ -29117,26 +29118,31 @@ class TestController(unittest.TestCase):
         self.assertTrue(self.controller.is_remote_delete_eligible(file))
 
     def test_current_publication_proof_clears_on_path_pair_refresh(self):
-        self.controller._Controller__current_process_final_publication_file_ids = {"old-proof"}
+        self.controller._final_moves.published = {"old-proof"}
+        self.controller._final_moves.awaiting_scan = {"old-proof"}
         with patch.object(self.controller, "_Controller__refresh_path_pair_runtime_state"):
             self.controller._Controller__apply_path_pair_refresh()
-        self.assertEqual(set(), self.controller._Controller__current_process_final_publication_file_ids)
+        self.assertEqual(set(), self.controller._final_moves.published)
+        self.assertEqual(set(), self.controller._final_moves.awaiting_scan)
 
     def test_current_publication_proof_clears_on_new_queue_lifecycle(self):
         file = ModelFile("movie.mkv", False)
         file.remote_size = 10
         self.controller._Controller__model.get_file.return_value = file
-        self.controller._Controller__current_process_final_publication_file_ids = {file.file_id}
+        self.controller._final_moves.published = {file.file_id}
+        self.controller._final_moves.awaiting_scan = {file.file_id, "peer"}
+        self.controller._Controller__persist.final_move_succeeded_file_names = {file.file_id, "peer"}
         self.controller._Controller__command_queue.put(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
-        self.assertNotIn(file.file_id, self.controller._Controller__current_process_final_publication_file_ids)
+        self.assertNotIn(file.file_id, self.controller._final_moves.published)
+        self.assertEqual({"peer"}, self.controller._final_moves.awaiting_scan)
 
     def test_new_queue_rejects_stale_auto_queue_remote_delete_in_same_drain(self):
         file = ModelFile("movie.mkv", False)
         file.remote_size = 10
         self.controller._Controller__model.get_file.return_value = file
         self.controller._Controller__persist.final_move_succeeded_file_names = {file.file_id}
-        self.controller._Controller__current_process_final_publication_file_ids = {file.file_id}
+        self.controller._final_moves.published = {file.file_id}
         callback = MagicMock()
         stale_delete = Controller.Command(Controller.Command.Action.DELETE_REMOTE, file.file_id, origin="auto_queue")
         stale_delete.lifecycle_token = self.controller.remote_delete_lifecycle_token(file)

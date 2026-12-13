@@ -29,6 +29,7 @@ from .scan.scanner_process import force_scan_with_caller
 from .scan import dispatch as scan_dispatch, root_proof
 from .scan.authority import external_scan_failure_reason, read_scan_token
 from .scan.active_demand import ActiveScanDemand
+from .scan.final_visibility import FinalMoveVisibility
 from .scan.queue_intake import admit_scan, handoff_sample
 from .scan.intake import scan_session_token
 from .scan.queue_rescan import QueueScanBlocked, QueueScanEvidence, QueueScanFailed, ScopedQueueScan, reserve_local_queue
@@ -769,6 +770,7 @@ class Controller:
         self.__active_downloading_file_names = []
         self.__active_extracting_file_names = []
         self._active_demand = ActiveScanDemand()
+        self._final_moves = FinalMoveVisibility()
         # Keep completed transfers visible until the model reaches a terminal state.
         self.__prev_downloading_file_names = set()
         self.__pending_completion_file_names = set()
@@ -1285,7 +1287,7 @@ class Controller:
                     ),
                 }, flow_id=Controller.__fractional_queue_flow_id(self, file.file_id, operation_sequence),
             )
-            getattr(self, "_Controller__current_process_final_publication_file_ids", set()).discard(file.file_id)
+            self._final_moves.revoke(file.file_id)
             self._sync_final_move_succeeded_files_to_model()
 
     def __rollback_queue_dispatch(
@@ -2109,7 +2111,7 @@ class Controller:
         return not requires_final_move or file.file_id in self.__persist.final_move_succeeded_file_names
 
     def has_current_process_final_publication(self, file: ModelFile) -> bool:
-        return file.file_id in getattr(self, "_Controller__current_process_final_publication_file_ids", set())
+        return file.file_id in self._final_moves.published
 
     def remote_delete_lifecycle_token(self, file: ModelFile) -> tuple[int, int]:
         return (
@@ -2754,8 +2756,8 @@ class Controller:
         self._Controller__last_local_reconciliation_healthy = False
         self.__reconciled_local_path_pair_ids = set()
         self.__reconciled_remote_path_pair_ids = set()
-        self.__current_process_final_publication_file_ids = set()
         self._active_demand = ActiveScanDemand()
+        self._final_moves = FinalMoveVisibility()
         self.__begin_local_inventory_runtime_generation(self.__path_pairs_by_id)
         with self.__work_state_lock:
             active_files = list(
@@ -2791,8 +2793,8 @@ class Controller:
         self.__child_resumes.clear()
         self.__reconciled_local_path_pair_ids = set()
         self.__reconciled_remote_path_pair_ids = set()
-        self.__current_process_final_publication_file_ids = set()
         self._active_demand = ActiveScanDemand()
+        self._final_moves = FinalMoveVisibility()
         self.__begin_local_inventory_runtime_generation(self.__path_pairs_by_id)
         runtime = self.__capture_path_pair_runtime()
         runtime.paths.preflight(self.__context.config.controller)
@@ -3375,18 +3377,14 @@ class Controller:
 
     def _mark_successful_final_move_handoff(self, file_id: str) -> None:
         """Quarantine a stale active-scan root while a completed move settles."""
-        if not hasattr(self, "_Controller__successful_final_move_handoff_file_ids"):
-            self.__successful_final_move_handoff_file_ids = set()
-        self.__successful_final_move_handoff_file_ids.add(file_id)
+        self._final_moves.awaiting_scan.add(file_id)
 
     def _mark_current_process_final_publication(self, file_id: str) -> None:
         self.__record_current_process_final_publication(file_id)
         self.__active_scan_process.force_scan()
 
     def __record_current_process_final_publication(self, file_id: str) -> None:
-        if not hasattr(self, "_Controller__current_process_final_publication_file_ids"):
-            self.__current_process_final_publication_file_ids = set()
-        self.__current_process_final_publication_file_ids.add(file_id)
+        self._final_moves.published.add(file_id)
         evict_active_file_ids = getattr(self.__model_builder, "evict_active_file_ids", None)
         if callable(evict_active_file_ids):
             evict_active_file_ids({file_id})
@@ -6224,9 +6222,8 @@ class Controller:
             confirm_local_deletions({file_id})
         self._clear_move_retry_state(file_id)
         self.__consume_pending_completion_transaction(file_id)
-        getattr(self, "_Controller__successful_final_move_handoff_file_ids", set()).discard(file_id)
         self.__persist.final_move_succeeded_file_names.discard(file_id)
-        getattr(self, "_Controller__current_process_final_publication_file_ids", set()).discard(file_id)
+        self._final_moves.revoke(file_id)
         self._sync_final_move_succeeded_files_to_model()
         self.__model_builder.set_move_failed_files({
             failed_file_id for failed_file_id, count in self.__persist.move_failure_counts.items()
@@ -9242,7 +9239,7 @@ class Controller:
             self.__persist.downloaded_file_names.discard(event_file.file_id)
             self.__model_builder.set_downloaded_files(self.__persist.downloaded_file_names)
             self.__persist.final_move_succeeded_file_names.discard(file_id)
-            getattr(self, "_Controller__current_process_final_publication_file_ids", set()).discard(file_id)
+            self._final_moves.revoke(file_id)
             self._sync_final_move_succeeded_files_to_model()
 
     def __cleanup_commands(self, deliveries: list[Callable[[], None]]) -> None:

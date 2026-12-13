@@ -209,7 +209,7 @@ class TestModelUpdater(unittest.TestCase):
         remote.path_pair_id = pair_id
         remote.add_child(SystemFile("payload.bin", 100))
         file_id = candidate.file_id
-        controller._Controller__current_process_final_publication_file_ids = {file_id}
+        controller._final_moves.published = {file_id}
         controller._Controller__persist.final_move_succeeded_file_names = {file_id}
         lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None)
         bind_automatic_placement_observation(controller)

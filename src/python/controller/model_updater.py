@@ -140,6 +140,7 @@ from .scan.intake import (
 )
 from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.active_demand import ActiveScanDemand
+from .scan.final_visibility import FinalMoveVisibility
 from .scan.reconciliation import JointScanReconciler, reconcile_scan_publication
 from .scan.reconciliation_trace import record_reconciliation
 from .scan.authority_trace import (
@@ -2740,7 +2741,7 @@ def _current_final_presentation_binding(
     if getattr(controller, "_Controller__path_pair_refresh_requested", False):
         return None
     if require_published:
-        current = getattr(controller, "_Controller__current_process_final_publication_file_ids", set())
+        current = getattr(getattr(controller, "_final_moves", None), "published", None)
         persisted = getattr(getattr(controller, "_Controller__persist", None), "final_move_succeeded_file_names", set())
         if not isinstance(current, set) or not isinstance(persisted, set) or file_id not in current or file_id not in persisted:
             return None
@@ -3192,11 +3193,7 @@ def _drain_progressive_scan_updates(
     before_details: Optional[dict[str, object]] = None
     before_authority_state: Optional[object] = None
     if trace_enabled:
-        handoff_file_ids = getattr(
-            controller, "_Controller__successful_final_move_handoff_file_ids", set()
-        )
-        if not isinstance(handoff_file_ids, set):
-            handoff_file_ids = set()
+        handoff_file_ids = getattr(getattr(controller, "_final_moves", None), "awaiting_scan", set())
         before_details = _lifecycle_scan_details(events, accumulator, handoff_file_ids)
         before_authority_state = accumulator.lifecycle_trace_transition_token()
     if session_changed:
@@ -3388,6 +3385,8 @@ class ModelUpdater:
         self._controller = cast(ControllerType, controller)
         if not hasattr(controller, "_active_demand"):
             self._controller._active_demand = ActiveScanDemand()
+        if not hasattr(controller, "_final_moves"):
+            self._controller._final_moves = FinalMoveVisibility()
         _ensure_progressive_scan_state(self._controller, "local")
         # Diagnostic-only dedupe. Correlations are opaque and this cache never
         # participates in completion, scan, or model authority.
@@ -5911,13 +5910,7 @@ class ModelUpdater:
             controller._Controller__pending_completion_file_names = set()
         if not hasattr(controller, "_Controller__pending_completion_authority_rebuild_ids"):
             controller._Controller__pending_completion_authority_rebuild_ids = set()
-        if not hasattr(controller, "_Controller__successful_final_move_handoff_file_ids"):
-            controller._Controller__successful_final_move_handoff_file_ids = set()
-        if not hasattr(controller, "_Controller__current_process_final_publication_file_ids"):
-            controller._Controller__current_process_final_publication_file_ids = set()
-        controller._Controller__successful_final_move_handoff_file_ids.intersection_update(
-            persist.final_move_succeeded_file_names
-        )
+        controller._final_moves.awaiting_scan.intersection_update(persist.final_move_succeeded_file_names)
         pending_completion_ids = {
             ModelFile.build_file_id(file_name, path_pair_id)
             for file_name, path_pair_id, _ in controller._Controller__pending_completion_file_names
@@ -6135,8 +6128,8 @@ class ModelUpdater:
                 getattr(getattr(controller, "_Controller__context", None), "breadcrumb_trace", None),
                 scan, latest_local_scan, latest_remote_scan,
                 controller._Controller__pending_completion_file_names,
-                controller._Controller__current_process_final_publication_file_ids,
-                controller._Controller__successful_final_move_handoff_file_ids,
+                controller._final_moves.published,
+                controller._final_moves.awaiting_scan,
             )
         local_noop_inventory_completion_ids = set(scan_plan.local_noop_completion_pairs)
         local_accumulator = local_scan_input.accumulator
@@ -7391,29 +7384,10 @@ class ModelUpdater:
             persisted_floors_setter(persisted_display_floors)
         if latest_active_scan is not None:
             record_scan_result_attribution("active", latest_active_scan)
-            active_scan_files = list(latest_active_scan.files)
-            raw_active_scan_files = active_scan_files
-            handoff_file_ids = controller._Controller__successful_final_move_handoff_file_ids
-            handoff_suppressed_file_ids = set()
-            if handoff_file_ids:
-                active_scan_root_ids = {
-                    ModelFile.build_file_id(
-                        active_file.name,
-                        getattr(active_file, "path_pair_id", None),
-                    )
-                    for active_file in active_scan_files
-                }
-                handoff_suppressed_file_ids = handoff_file_ids.intersection(active_scan_root_ids)
-                if not bool(getattr(latest_active_scan, "failed", False)):
-                    handoff_file_ids.intersection_update(active_scan_root_ids)
-                active_scan_files = [
-                    active_file
-                    for active_file in active_scan_files
-                    if ModelFile.build_file_id(
-                        active_file.name,
-                        getattr(active_file, "path_pair_id", None),
-                    ) not in handoff_file_ids
-                ]
+            raw_active_scan_files = list(latest_active_scan.files)
+            active_scan_files, handoff_suppressed_file_ids = controller._final_moves.active_roots(
+                raw_active_scan_files, failed=bool(getattr(latest_active_scan, "failed", False)),
+            )
             if active_scan_trace_enabled:
                 def record_active_scan_setter_outcome(succeeded: bool) -> None:
                     _record_active_scan_adoption_join(
@@ -7426,9 +7400,7 @@ class ModelUpdater:
                         poll_correlation=lftp_status_poll_correlation,
                         raw_active_files=raw_active_scan_files,
                         handoff_file_ids=handoff_suppressed_file_ids,
-                        current_process_final_file_ids=getattr(
-                            controller, "_Controller__current_process_final_publication_file_ids", None,
-                        ),
+                        current_process_final_file_ids=controller._final_moves.published,
                     )
 
                 try:
@@ -9633,8 +9605,7 @@ class ModelUpdater:
                     deferred_moves = controller._root_retries.deferred
                     request_rescan = consume_budget or file.file_id not in deferred_moves
                     persist.final_move_succeeded_file_names.discard(file.file_id)
-                    controller._Controller__successful_final_move_handoff_file_ids.discard(file.file_id)
-                    controller._Controller__current_process_final_publication_file_ids.discard(file.file_id)
+                    controller._final_moves.revoke(file.file_id)
                     controller._sync_final_move_succeeded_files_to_model()
                     path_pair_name = file.path_pair_name
                     if path_pair_name is None:
@@ -9870,8 +9841,7 @@ class ModelUpdater:
                     """Park an unprovable split-root collision for manual retry."""
                     persist.move_failure_counts[file.file_id] = controller._Controller__MAX_MOVE_FAILURES
                     persist.final_move_succeeded_file_names.discard(file.file_id)
-                    controller._Controller__successful_final_move_handoff_file_ids.discard(file.file_id)
-                    controller._Controller__current_process_final_publication_file_ids.discard(file.file_id)
+                    controller._final_moves.revoke(file.file_id)
                     controller._root_retries.reset(file.file_id)
                     self._clear_pending_completion_progress_floor(controller, file.file_id)
                     terminalized_collision_file_ids.add(file.file_id)
@@ -10857,9 +10827,7 @@ class ModelUpdater:
                         "local_accumulator_session": getattr(local_accumulator, "session_token", None),
                         "local_process_generation": getattr(local_process, "generation", None),
                         "pre_poll_file_ids": pre_poll_active_lftp_file_ids,
-                        "current_process_final_publication_file_ids": getattr(
-                            controller, "_Controller__current_process_final_publication_file_ids", None,
-                        ),
+                        "current_process_final_publication_file_ids": controller._final_moves.published,
                     }
                 except Exception:
                     lifecycle_join_kwargs = {}

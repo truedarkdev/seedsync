@@ -4182,7 +4182,6 @@ def test_postmove_reconcile_flat_roots_from_updater_reach_finalized_sink(tmp_pat
             None, None, authoritative=False, model_builder=builder, model=Model(),
         )
         controller._Controller__context.breadcrumb_trace = trace
-        controller._Controller__current_process_final_publication_file_ids = set(names)
         controller._Controller__remote_scan_process = fixture._progressive_process(
             "remote-instance", [[result(remote_roots, "remote-instance", 1)], []],
         )
@@ -4191,6 +4190,7 @@ def test_postmove_reconcile_flat_roots_from_updater_reach_finalized_sink(tmp_pat
                                [result(local_roots[:4], "local-instance", 2)]],
         )
         updater = ModelUpdater(controller)
+        controller._final_moves.published = set(names)
         updater.update()
         if trace is collector:
             assert collector.flush_durable(2.0)
