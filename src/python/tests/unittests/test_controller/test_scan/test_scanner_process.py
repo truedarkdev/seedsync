@@ -10,6 +10,7 @@ import pickle
 import queue
 import threading
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import sys
 import tempfile
@@ -87,6 +88,65 @@ class ProgressiveScanner(DummyScanner):
         self.callback([SystemFile("a", 1)], self.path_pair_id, self.path_pair_name, None, False)
         self.callback([], self.path_pair_id, self.path_pair_name, None, True)
         return [SystemFile("a", 1), SystemFile("b", 2)]
+
+
+class OverlappingPairScanner(ProgressiveScanner):
+    """Complete one pair while the other still owns a partial scan."""
+
+    def scanned_path_pair_ids(self):
+        return {"first", "peer"}
+
+    def scan(self):
+        started = threading.Event()
+        release = threading.Event()
+        now = datetime.now()
+
+        def emit(pair, root, complete):
+            self.callback([], pair, pair, None, complete, {root: "digest"}, {root: (True, False)}, {root: now})
+
+        def peer():
+            emit("peer", "early", False)
+            started.set()
+            assert release.wait(3)
+            emit("peer", "late", True)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            other = pool.submit(peer)
+            try:
+                assert started.wait(3)
+                emit("first", "only", True)
+            finally:
+                release.set()
+            other.result(timeout=3)
+        return []
+
+
+@pytest.mark.parametrize("recycled", [False, True])
+def test_completed_pair_snapshot_is_independent_of_parallel_progress(recycled):
+    scanner = OverlappingPairScanner()
+    if recycled:
+        messages = []
+        control = SimpleNamespace(send=messages.append, close=lambda: None)
+        _run_scanner_once(scanner, None, None, control, None, "scan", None, None, generation=1,
+                          session_token="test", result_via_control=True)
+        results = [message[1] for message in messages if message[0] == "result"]
+    else:
+        process = ScannerProcess(scanner=scanner, interval_in_ms=0, verbose=False)
+        try:
+            process.run_loop()
+            results = process.pop_results()
+        finally:
+            process.close_queues()
+
+    snapshots = [result for result in results if result.is_full_snapshot]
+    assert [s.full_snapshot_path_pair_ids for s in snapshots] == [{"first"}, {"peer"}, {"first", "peer"}]
+    expected = {"first": {"only"}, "peer": {"early", "late"}}
+    for snapshot in snapshots:
+        scope = snapshot.full_snapshot_path_pair_ids
+        assert snapshot.scanned_path_pair_ids == snapshot.completed_path_pair_ids == scope
+        for metadata in (snapshot.root_scan_outcomes_by_pair, snapshot.regular_root_observed_at_by_pair,
+                         snapshot.unchanged_root_fingerprints_by_pair):
+            assert {pair: set(values) for pair, values in metadata.items()} == {pair: expected[pair] for pair in scope}
 
 
 class FingerprintProgressiveScanner(ProgressiveScanner):

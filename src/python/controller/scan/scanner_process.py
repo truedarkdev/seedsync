@@ -640,6 +640,25 @@ def _record_scan_breadcrumb(scanner: IScanner, breadcrumb_trace: Optional[_Bread
                             category="scanner_process", level="info")
 
 
+def _completed_pair_snapshot(
+        pair: Optional[str], generation: int, session_token: str, started_at: datetime,
+        files: list[SystemFile], fingerprints: Optional[dict[str, str]],
+        outcomes: Optional[dict[str, tuple[bool, bool]]], observed: Optional[dict[str, datetime]],
+) -> ScannerResult:
+    """Freeze only this worker's pair. Other workers can still be adding roots."""
+    hints = dict(fingerprints) if fingerprints else {}
+    return ScannerResult(
+        datetime.now(), list(files), scanned_path_pair_ids={pair}, generation=generation,
+        is_progress=True, completed_path_pair_ids={pair}, is_full_snapshot=True,
+        full_snapshot_path_pair_ids={pair}, session_token=session_token,
+        unchanged_root_fingerprints=hints,
+        unchanged_root_fingerprints_by_pair={pair: hints} if hints else {},
+        regular_root_observed_at_by_pair={pair: dict(observed)} if observed else {},
+        root_scan_outcomes_by_pair={pair: dict(outcomes)} if outcomes else {},
+        scan_started_at=started_at,
+    )
+
+
 def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
                       scan_target_path_pair_ids: Optional[set[str]], control_connection: object,
                       breadcrumb_trace: Optional[_BreadcrumbEmitter], flow_id: str,
@@ -733,23 +752,10 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
         elif output_queue is not None:
             _publish_bounded_result(output_queue, progress_result)
         if complete:
-            pair_snapshot = ScannerResult(
-                datetime.now(),
-                list(progress_files_by_pair.get(path_pair_id, [])),
-                scanned_path_pair_ids={path_pair_id},
-                generation=generation,
-                is_progress=True,
-                completed_path_pair_ids={path_pair_id},
-                is_full_snapshot=True,
-                full_snapshot_path_pair_ids={path_pair_id},
-                session_token=session_token,
-                unchanged_root_fingerprints=unchanged_root_fingerprints_by_pair.get(path_pair_id),
-                unchanged_root_fingerprints_by_pair=unchanged_root_fingerprints_by_pair,
-                regular_root_observed_at_by_pair={pair_id: dict(values) for pair_id, values in regular_root_observed_at_by_pair.items()},
-                root_scan_outcomes_by_pair={
-                    pair_id: dict(outcomes) for pair_id, outcomes in root_scan_outcomes_by_pair.items()
-                },
-                scan_started_at=scan_started_at,
+            pair_snapshot = _completed_pair_snapshot(
+                path_pair_id, generation, session_token, scan_started_at, progress_files_by_pair[path_pair_id],
+                unchanged_root_fingerprints_by_pair.get(path_pair_id), root_scan_outcomes_by_pair.get(path_pair_id),
+                regular_root_observed_at_by_pair.get(path_pair_id),
             )
             if result_via_control:
                 send_control_message(("result", pair_snapshot))
@@ -1287,22 +1293,10 @@ class ScannerProcess:
                     self.__session_token, generation, scan_target_path_pair_ids),
             ))
             if complete:
-                self.__publish_result(ScannerResult(
-                    datetime.now(), list(progress_files_by_pair.get(path_pair_id, [])),
-                    scanned_path_pair_ids={path_pair_id},
-                    generation=generation,
-                    is_progress=True,
-                    completed_path_pair_ids={path_pair_id},
-                    is_full_snapshot=True,
-                    full_snapshot_path_pair_ids={path_pair_id},
-                    session_token=self.__session_token,
-                    unchanged_root_fingerprints=unchanged_root_fingerprints_by_pair.get(path_pair_id),
-                    unchanged_root_fingerprints_by_pair=unchanged_root_fingerprints_by_pair,
-                    regular_root_observed_at_by_pair={pair_id: dict(values) for pair_id, values in regular_root_observed_at_by_pair.items()},
-                    root_scan_outcomes_by_pair={
-                        pair_id: dict(outcomes) for pair_id, outcomes in root_scan_outcomes_by_pair.items()
-                    },
-                    scan_started_at=scan_started_at,
+                self.__publish_result(_completed_pair_snapshot(
+                    path_pair_id, generation, self.__session_token, scan_started_at, progress_files_by_pair[path_pair_id],
+                    unchanged_root_fingerprints_by_pair.get(path_pair_id), root_scan_outcomes_by_pair.get(path_pair_id),
+                    regular_root_observed_at_by_pair.get(path_pair_id),
                 ))
         self.__scanner.set_progress_callback(publish_progress)
         try:
