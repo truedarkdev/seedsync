@@ -721,7 +721,7 @@ class TestControllerMultiPath(unittest.TestCase):
                     self.assertFalse(selected.done())
                 else:
                     stop = pool.submit(action, "stop", first)
-                    owner = controller._Controller__pending_folder_queue_writes[first_id]
+                    owner = controller._Controller__folder_writes._pending[first_id]
                     self._process_until(lambda: bool(owner.waiters), "Same-scope Stop did not join the selected owner")
                     self.assertFalse(stop.done())
             finally:

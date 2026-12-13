@@ -938,7 +938,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             and file_id not in persist.final_move_succeeded_file_names):
                         frame = sys._getframe(1)
                         while frame is not None:
-                            if frame.f_code.co_name in ("receipt_is_current", "verify_and_commit", "__write_folder_record"):
+                            if frame.f_code.co_name in ("receipt_is_current", "verify_and_commit", "_write_folder_record"):
                                 entered.set()
                                 assert release.wait(5), "prepublication Final stat barrier expired"
                                 break
@@ -2159,7 +2159,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             proofs.close()
         if "controller" in locals() and controller._Controller__lftp_owner._executor is not None:
             controller._Controller__lftp_owner._executor.shutdown(wait=True)
-        if "controller" in locals() and getattr(controller, "_Controller__folder_queue_writer", None) is not None:
+        if "controller" in locals() and getattr(controller, "_Controller__folder_writes", None) is not None:
             controller._Controller__close_folder_queue_writes()
         fixture.tearDown()
         fixture.doCleanups()

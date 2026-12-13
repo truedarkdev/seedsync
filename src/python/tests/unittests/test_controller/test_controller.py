@@ -58,12 +58,13 @@ from controller.scan import (
 from controller.scan.authority_trace import selected_scan_failure_origin
 from controller.controller import (
     ControllerError, DeferredQueueIntent, PendingQueueDispatch,
-    _CollisionSettlement, _FolderStop, _LftpOperation, _LftpQueueResult, _PendingFolderIntentWrite, _StagingQueueScanWait,
+    _CollisionSettlement, _FolderStop, _LftpOperation, _LftpQueueResult, _StagingQueueScanWait,
     _MoveMutationOutcome, _MoveMutationTracker,
     _COLLISION_CLAIM_SCAN_LIMIT,
     _lftp_executor_trace_enabled,
 )
 from controller.controller_persist import FolderIntentWrite
+from controller.folder_write_lifecycle import FolderWrites
 from controller.download_start_lifecycle import (
     DownloadStartLifecycle, DownloadStartLifecycleEntry, DownloadStartMetadataListener,
 )
@@ -124,7 +125,6 @@ class TestController(unittest.TestCase):
         self.controller._Controller__retry_moves = self.controller._Controller__make_retry_moves()
         self.controller._Controller__command_queue = Queue()
         self.controller._Controller__deferred_queue_intents = {}
-        self.controller._Controller__pending_folder_queue_writes = {}
         self.controller._Controller__command_flow_lock = Lock()
         self.controller._Controller__process_wake_condition = threading.Condition()
         self.controller._Controller__process_wake_generation = 0
@@ -153,6 +153,9 @@ class TestController(unittest.TestCase):
         self.controller._Controller__legacy_local_path = "/local"
         self.controller._Controller__legacy_remote_path = "/remote"
         self.controller._Controller__persist = MagicMock()
+        self.controller._Controller__folder_writes = FolderWrites(
+            self.controller._Controller__persist, controller.wake_process, controller.logger,
+        )
         self.controller._Controller__persist.downloaded_file_names = set()
         self.controller._Controller__persist.downloaded_timestamps = {}
         self.controller._Controller__persist.resume_source_identities = {}
@@ -6244,31 +6247,35 @@ class TestController(unittest.TestCase):
             return _FolderStop(command, file, StopRoute.TRANSFER, None, False, (file.file_id, identity), False, None)
 
         stale, queued = stop(selected, original), stop(peer, other)
+        retained = stale.command.callbacks[0]
+        broken = MagicMock()
+        broken.on_failure.side_effect = RuntimeError("stopped caller disconnected")
+        stale.command.callbacks.insert(0, broken)
         release, cancelled = threading.Event(), threading.Event()
         with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as writer, \
                 ThreadPoolExecutor(max_workers=1) as closing:
             path = str(Path(directory, "controller.json"))
             controller._Controller__persist_controller_path = path
-            controller._Controller__folder_queue_writer = writer
+            writes = controller._Controller__folder_writes = FolderWrites(persist, controller.wake_process, controller.logger)
             selected_receipt = FolderIntentWrite(selected.file_id, None, (selected.file_id, True))
-            write = Future()
-            write.set_result((persist.write_folder_intent(path, selected_receipt), True))
+            with patch("controller.folder_write_lifecycle.ThreadPoolExecutor", return_value=writer):
+                self.assertTrue(controller._Controller__schedule_folder_write(stale, path, selected_receipt))
+            owner = writes._pending[selected.file_id]
+            owner.future.result(timeout=3)
             persist.folder_resume_intents[selected.file_id] = newer
-            owner = _PendingFolderIntentWrite(stale, write)
-            pending = controller._Controller__pending_folder_queue_writes = {selected.file_id: owner}
             held = writer.submit(release.wait, 5)
             fail = MagicMock()
             try:
                 controller._Controller__resume_folder_queue_launches(set(), set(), fail)
-                self.assertIsNotNone(owner.cleanup)
-                self.assertFalse(owner.cleanup.done())
+                self.assertIsNotNone(owner.correction)
+                self.assertFalse(owner.correction.done())
                 disk = ControllerPersist.from_file(path)
                 self.assertEqual({selected.file_id}, disk.stopped_file_names)
                 self.assertNotIn(selected.file_id, disk.folder_resume_intents)
 
                 peer_edit = FolderIntentWrite(peer.file_id, None, (peer.file_id, True))
                 self.assertTrue(controller._Controller__schedule_folder_write(queued, path, peer_edit))
-                queued_write = pending[peer.file_id].future
+                queued_write = writes._pending[peer.file_id].future
                 queued_write.add_done_callback(lambda _: cancelled.set())
                 shutdown = closing.submit(controller._Controller__close_folder_queue_writes)
                 self.assertTrue(cancelled.wait(3))
@@ -6278,34 +6285,38 @@ class TestController(unittest.TestCase):
                 release.set()
             self.assertTrue(held.result(timeout=3))
             shutdown.result(timeout=3)
-            self.assertFalse(pending)
+            self.assertFalse(writes)
             disk = ControllerPersist.from_file(path)
             self.assertEqual({selected.file_id: newer, peer.file_id: other}, disk.folder_resume_intents)
             self.assertFalse(disk.stopped_file_names)
-            self.assertIsNone(owner.cleanup.result(timeout=3))
+            self.assertIsNone(owner.correction.result(timeout=3))
         fail.assert_not_called()
-        for launch in (stale, queued):
-            callback, = launch.command.callbacks
+        broken.on_failure.assert_called_once_with("Command outcome unavailable during shutdown", 503)
+        for callback in (retained, queued.command.callbacks[0]):
             callback.on_failure.assert_called_once_with("Command outcome unavailable during shutdown", 503)
             callback.on_success.assert_not_called()
 
     def test_folder_write_handoff_requeues_parked_commands_when_a_terminal_stop_reply_raises(self):
         controller = self.controller
-        pending = controller._Controller__pending_folder_queue_writes
+        writes = controller._Controller__folder_writes
         commands = controller._Controller__command_queue
         parked = []
-        for pair_id in ("pair-a", "pair-b"):
-            file = ModelFile("same-name", True)
-            file.path_pair_id = pair_id
-            stop = controller.Command(controller.Command.Action.STOP, file.file_id)
-            owner = _PendingFolderIntentWrite(
-                _FolderStop(stop, file, StopRoute.TRANSFER, None, False, None, False, None), Future(),
-            )
-            owner.future.cancel()
-            pending[file.file_id] = owner
-            queue = controller.Command(controller.Command.Action.QUEUE, file.file_id)
-            owner.waiters.append(queue)
-            parked.append(queue)
+        executor = MagicMock()
+        with patch("controller.folder_write_lifecycle.ThreadPoolExecutor", return_value=executor):
+            for pair_id in ("pair-a", "pair-b"):
+                file = ModelFile("same-name", True)
+                file.path_pair_id = pair_id
+                stop = controller.Command(controller.Command.Action.STOP, file.file_id)
+                launch = _FolderStop(stop, file, StopRoute.TRANSFER, None, False, None, False, None)
+                future = Future()
+                future.cancel()
+                executor.submit.return_value = future
+                self.assertTrue(controller._Controller__schedule_folder_write(
+                    launch, "unused", FolderIntentWrite(file.file_id, None),
+                ))
+                queue = controller.Command(controller.Command.Action.QUEUE, file.file_id)
+                self.assertTrue(writes.park(file.file_id, queue, stop=False))
+                parked.append(queue)
         later = controller.Command(controller.Command.Action.STOP, parked[0].filename)
         commands.put(later)
         fail = MagicMock(side_effect=[None, RuntimeError("Stop reply disconnected")])
@@ -6313,7 +6324,7 @@ class TestController(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Stop reply disconnected"):
             controller._Controller__resume_folder_queue_launches(set(), set(), fail)
 
-        self.assertFalse(pending)
+        self.assertFalse(writes)
         self.assertEqual([*parked, later], [commands.get_nowait() for _ in range(3)])
         self.assertEqual([command.filename for command in parked], [call.args[0].filename for call in fail.call_args_list])
 

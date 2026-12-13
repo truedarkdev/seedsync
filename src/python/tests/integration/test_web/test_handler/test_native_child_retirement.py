@@ -1758,7 +1758,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
         persist.folder_resume_intents[recovery_id] = identity
         persist.to_file(persisted_path)
         assert ControllerPersist.from_file(persisted_path).folder_resume_intents[recovery_id] == identity
-        assert recovery_id not in getattr(controller, "_Controller__pending_folder_queue_writes", {})
+        assert recovery_id not in getattr(controller, "_Controller__folder_writes", ())
     if case == "settling-resume-owned":
         # The ineligible synchronous confirmation keeps its original path
         # even when this fixture exceeds the worker's independent buffer.
