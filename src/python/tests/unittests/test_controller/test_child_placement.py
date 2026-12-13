@@ -40,6 +40,21 @@ def test_racing_parent_creation_reopens_real_directory_only(tmp_path, link):
             os.close(descriptor)
 
 
+@pytest.mark.parametrize("name", ["folder\\leaf", "folder/other"])
+def test_child_does_not_substitute_a_leaf_for_its_resolved_path(tmp_path, name):
+    stage, final = tmp_path / "stage", tmp_path / "final"
+    (stage / "folder").mkdir(parents=True)
+    final.mkdir()
+    source = stage / "folder/leaf"
+    for candidate in (source, stage / name):
+        candidate.write_bytes(b"fixture")
+    resolved = tuple(map(str, (stage, final, source, final / "folder/leaf")))
+    with ExitStack() as stack:
+        assert prepare(stack, name, resolved, None, lambda: False) is MoveFromStagingResult.FAILED
+    assert source.read_bytes() == (stage / name).read_bytes() == b"fixture"
+    assert not list(final.iterdir())
+
+
 def test_offer_remains_bound_across_replacement_with_same_remote_metadata(tmp_path):
     stage, final = tmp_path / "stage", tmp_path / "final"
     (stage / "folder").mkdir(parents=True)

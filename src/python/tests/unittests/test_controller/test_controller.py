@@ -15931,7 +15931,6 @@ class TestController(unittest.TestCase):
     def test_directory_merge_partial_mutation_commits_local_invalidation(self, _):
         self.controller._Controller__local_scan_process.generation = 58
         self.controller._Controller__updater.begin_final_move_local_root_invalidation.return_value = 17
-        self.controller._Controller__safe_existing_directory = MagicMock(return_value=True)
 
         def partial_merge(owner, src, dst, *, flat=None):
             self.assertIsNone(flat)
@@ -15940,6 +15939,7 @@ class TestController(unittest.TestCase):
 
         with patch.object(self.controller, "_Controller__directory_merge",
                           wraps=self.controller._Controller__directory_merge) as factory, \
+                patch.object(directory_merge, "safe_existing_directory", return_value=True), \
                 patch.object(directory_merge.DirectoryMerge, "run", autospec=True, side_effect=partial_merge):
             self.assertEqual(Controller.MoveFromStagingResult.CONFLICT,
                              self.controller._Controller__move_from_staging("directory"))
@@ -26793,11 +26793,7 @@ class TestController(unittest.TestCase):
                 os.unlink(source_leaf)
                 return True
 
-            with patch.object(
-                    self.controller,
-                    "_Controller__collision_move_source_has_physical_proof",
-                    side_effect=remove_after_proof,
-            ):
+            with patch("controller.controller.collision_sources_match", side_effect=remove_after_proof):
                 self.controller.queue_command(command)
                 self.controller._Controller__process_commands()
 

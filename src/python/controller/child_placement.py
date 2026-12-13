@@ -9,6 +9,7 @@ from typing import Callable, Optional
 from .placement_artifacts import staging_artifacts_present
 from .placement_namespace import file_stamp
 from .retry_move import MoveFromStagingResult
+from .storage_geometry import mkdir_if_missing, placement_path_parts
 
 
 def _valid_part(name: str) -> bool:
@@ -36,10 +37,7 @@ def open_parent(root: str, components: list[str], create: bool) -> Optional[int]
             except FileNotFoundError:
                 if not create:
                     return None
-                try:
-                    os.mkdir(component, dir_fd=descriptor)
-                except FileExistsError:
-                    pass  # Another child won creation. Reopen with O_DIRECTORY | O_NOFOLLOW.
+                mkdir_if_missing(component, dir_fd=descriptor)
                 child = os.open(component, flags, dir_fd=descriptor)
             parent_descriptor = descriptor
             descriptor = child
@@ -93,10 +91,12 @@ def prepare(
         expected: ChildPlacementSource | None, may_adopt_final: Callable[[], bool],
 ) -> AnchoredChild | MoveFromStagingResult:
     """The caller retains the stack through publication, including any worker handoff."""
-    *components, leaf = name.split("/")
-    if not _valid_part(leaf):
+    parts = placement_path_parts(name)
+    staging, final, source_path, destination_path = resolved
+    if parts is None or (source_path, destination_path) != tuple(
+            os.path.normpath(os.path.join(root, *parts)) for root in (staging, final)):
         return MoveFromStagingResult.FAILED
-    staging, final = resolved[:2]
+    *components, leaf = parts
     src = open_parent(staging, components, False)
     if src is None:
         return MoveFromStagingResult.FAILED

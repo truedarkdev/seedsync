@@ -191,8 +191,7 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
             file = controller._Controller__model.get_file(file_id)
             proof = controller._Controller__current_local_root_scan_proof(file)
             assert (proof is not None) is not late_target_failure
-            claim = controller._Controller__completed_manual_retry_collision_claim(file_id)
-            paths = controller._Controller__manual_retry_collision_paths(file, claim)
+            paths = controller._Controller__retry_move_collision(file, fallback=True).paths
             claimed_paths = paths.claimed if paths is not None else None
             assert claimed_paths is not None
             assert builder.has_verified_staging_collision_remote_identity(file_id, claimed_paths=claimed_paths)

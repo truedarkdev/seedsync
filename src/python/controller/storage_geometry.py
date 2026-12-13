@@ -47,8 +47,10 @@ def move_path_parts(name: str) -> tuple[str, ...] | None:
 
 def safe_local_candidate(root: str, name: str) -> str | None:
     parts = move_path_parts(name)
-    if parts is None:
-        return None
+    return _safe_local_candidate(root, parts) if parts is not None else None
+
+
+def _safe_local_candidate(root: str, parts: tuple[str, ...]) -> str | None:
     try:
         canonical_root = os.path.realpath(root)
         candidate = os.path.normpath(os.path.join(root, *parts))
@@ -66,6 +68,51 @@ def safe_local_candidate(root: str, name: str) -> str | None:
         return candidate
     except (OSError, ValueError):
         return None
+
+
+def placement_path_parts(name: str) -> tuple[str, ...] | None:
+    parts = move_path_parts(name)
+    # On POSIX a backslash can name a different physical file, not a component separator.
+    if parts is None or "\x00" in name or (os.sep == "/" and "\\" in name):
+        return None
+    return parts
+
+
+def resolve_placement_paths(
+        staging: str, final: str, name: str, *, legacy_lookup: bool = False,
+) -> tuple[str, str, str, str] | None:
+    parts = move_path_parts(name) if legacy_lookup else placement_path_parts(name)
+    if parts is None:
+        return None
+    source, destination = _safe_local_candidate(staging, parts), _safe_local_candidate(final, parts)
+    return (staging, final, source, destination) if source is not None and destination is not None else None
+
+
+def mkdir_if_missing(path: str, *, dir_fd: int | None = None) -> None:
+    """A competing creation is allowed. The caller must still check the new entry."""
+    try:
+        os.mkdir(path, dir_fd=dir_fd)
+    except FileExistsError:
+        pass
+
+
+def ensure_placement_parent(root: str, name: str) -> bool:
+    parts = placement_path_parts(name)
+    if parts is None:
+        return False
+    try:
+        for part in parts[:-1]:
+            root = os.path.join(root, part)
+            try:
+                entry = os.lstat(root)
+            except FileNotFoundError:
+                mkdir_if_missing(root)
+                entry = os.lstat(root)
+            if not stat.S_ISDIR(entry.st_mode):
+                return False
+        return True
+    except OSError:
+        return False
 
 
 def linux_mountinfo_roots() -> list[tuple[str, str, str]]:

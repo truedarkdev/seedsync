@@ -23,7 +23,7 @@ from .retirement_journal import (
 from .scan.scanner_process import ScannerProcess, force_scan_with_caller
 from .storage_geometry import (
     backing_directory, linux_mountinfo_roots, local_path_pairs_overlap, move_path_parts, retry_root_layout_is_disjoint,
-    safe_local_candidate,
+    placement_path_parts, resolve_placement_paths,
 )
 
 
@@ -414,7 +414,7 @@ class NativeChildScope:
                 or not (remote is None or isinstance(remote, str))):
             raise ValueError("invalid native placement identity")
         scope = cls(pair_id, child)
-        parts = move_path_parts(child)
+        parts = placement_path_parts(child)
         directory = record["version"] == 5
         source_kind = stat.S_IFDIR if directory else stat.S_IFREG
         if (parts is None or directory != scope.directory or child != "/".join(parts)
@@ -447,15 +447,12 @@ class NativeChildRuntime:
     def binding(self, scope: NativeChildScope) -> NativeRenameBinding | None:
         if not self.config_path or not self.staging or not self.final:
             return None
-        source = safe_local_candidate(self.staging, scope.child)
-        destination = safe_local_candidate(self.final, scope.child)
-        if source is None or destination is None:
-            return None
-        return scope.bind(self.config_path, self.remote, (self.staging, self.final, source, destination))
+        paths = resolve_placement_paths(self.staging, self.final, scope.child)
+        return scope.bind(self.config_path, self.remote, paths) if paths is not None else None
 
     def matches_receipt(self, scope: NativeChildScope, binding: NativeRenameBinding) -> bool:
         """Check configuration; the receipt's fresh proof checks the filesystem."""
-        parts = move_path_parts(scope.child)
+        parts = placement_path_parts(scope.child)
         if not self.config_path or not self.staging or not self.final or parts is None:
             return False
         roots = self.staging, self.final

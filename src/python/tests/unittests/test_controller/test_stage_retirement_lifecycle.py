@@ -11,11 +11,55 @@ from controller import Controller, placement_publication, retirement_journal
 from controller.model_updater import _AutomaticMoveBoundary, _ModelUpdateTimedModelLock
 from controller.placement_observation import LocalMovePublication, _MoveMutationOutcome, _MoveMutationTracker
 from controller.scan.progressive import _ProgressiveScanAccumulator
+from controller.storage_geometry import ensure_placement_parent
 from model import ModelFile
 from tests.unittests.test_controller.test_private_copy_controller_isolation import _fixture_controller
 
 
 requires_native_retirement = pytest.mark.skipif(sys.platform != "linux", reason="requires native hard-link recovery")
+
+
+@requires_native_retirement
+@pytest.mark.parametrize("arrival", ["directory", "symlink", "ambiguous"])
+def test_direct_placement_checks_the_exact_parent_even_when_a_sibling_creates_it(tmp_path, monkeypatch, arrival):
+    controller = _fixture_controller(tmp_path)
+    stage, final, outside = tmp_path / "stage", tmp_path / "final", tmp_path / "outside"
+    (stage / "folder").mkdir(parents=True)
+    final.mkdir()
+    outside.mkdir()
+    path = final / "folder"
+    source = stage / "folder/leaf"
+    source.write_bytes(b"physical staged bytes")
+    controller._Controller__staging_path = str(stage)
+    controller._Controller__legacy_local_path = str(final)
+    controller._Controller__legacy_remote_path = '/synthetic-remote'
+    mkdir = os.mkdir
+    arrivals = []
+
+    def competing_mkdir(candidate, *args, **kwargs):
+        if Path(candidate) == path and not arrivals:
+            if arrival == "symlink":
+                path.symlink_to(outside, target_is_directory=True)
+            else:
+                mkdir(path)
+            arrivals.append(candidate)
+        return mkdir(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", competing_mkdir)
+    name = "folder\\leaf" if arrival == "ambiguous" else "folder/leaf"
+    if arrival == "ambiguous":
+        assert controller._Controller__resolve_safe_final_move_paths(name)[2] == str(source)
+    result = controller._Controller__move_from_staging(name)
+    if arrival == "directory":
+        assert result is Controller.MoveFromStagingResult.COMPLETED
+        assert not source.exists()
+        assert (path / "leaf").read_bytes() == b"physical staged bytes"
+    else:
+        assert result is Controller.MoveFromStagingResult.FAILED
+        assert source.read_bytes() == b"physical staged bytes"
+        assert not (path / "leaf").exists()
+    assert bool(arrivals) == (arrival != "ambiguous")
+    assert not list(outside.iterdir())
 
 
 def _leave_linked_retirement(source, destination, journal, context, roots, *, claimed=False):
@@ -53,7 +97,6 @@ def test_late_link_retirement_does_not_bypass_the_ordinary_stop_gate(tmp_path, m
     candidate = ModelFile(name, False)
     roots = (str(stage), str(final))
     journal, context = controller._Controller__retirement_binding(name, None, str(src), str(dst), roots)
-    original_ensure_parent = controller._Controller__ensure_safe_final_move_parent
     original_path_exists = retirement_journal.path_exists
     injecting = False
     before = []
@@ -77,7 +120,7 @@ def test_late_link_retirement_does_not_bypass_the_ordinary_stop_gate(tmp_path, m
 
     def enter_publisher(final_root, filename):
         install_late_journal()
-        return original_ensure_parent(final_root, filename)
+        return ensure_placement_parent(final_root, filename)
 
     def entry_probe(path):
         present = original_path_exists(path)
@@ -88,7 +131,7 @@ def test_late_link_retirement_does_not_bypass_the_ordinary_stop_gate(tmp_path, m
     if arrival != 'lower_publisher':
         monkeypatch.setattr(retirement_journal, 'path_exists', entry_probe)
     else:
-        monkeypatch.setattr(controller, '_Controller__ensure_safe_final_move_parent', enter_publisher)
+        monkeypatch.setattr('controller.controller.ensure_placement_parent', enter_publisher)
     lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None)
     try:
         with lock:
