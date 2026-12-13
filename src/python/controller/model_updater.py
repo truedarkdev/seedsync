@@ -4868,16 +4868,6 @@ class ModelUpdater:
         except (AttributeError, TypeError):
             pass
 
-    @staticmethod
-    def _get_exclude_patterns(controller: Controller) -> str:
-        exclude_patterns = getattr(controller, "_Controller__exclude_patterns", None)
-        if isinstance(exclude_patterns, str):
-            return exclude_patterns
-        config = getattr(getattr(controller, "_Controller__context", None), "config", None)
-        general = getattr(config, "general", None)
-        exclude_patterns = getattr(general, "exclude_patterns", "")
-        return exclude_patterns if isinstance(exclude_patterns, str) else ""
-
     def sync_persist_to_all_builders(self):
         controller = self._controller
         persist = controller._Controller__persist
@@ -6060,7 +6050,7 @@ class ModelUpdater:
         scan = reconcile_scan_publication(
             joint_reconciler if progressive_mode else None, local_scan_input, remote_scan_input,
             set(getattr(controller, "_Controller__path_pairs_by_id", {})) or {None},
-            self._get_exclude_patterns(controller) if progressive_mode and (
+            controller._transfer_settings.exclude_patterns if progressive_mode and (
                 progressive_scan_event_arrived or not joint_authoritative
             ) else "",
             authoritative=joint_authoritative,
@@ -7004,7 +6994,7 @@ class ModelUpdater:
                     controller,
                     "remote",
                     latest_remote_scan,
-                    filter_excluded_files(latest_remote_scan.files, self._get_exclude_patterns(controller)),
+                    filter_excluded_files(latest_remote_scan.files, controller._transfer_settings.exclude_patterns),
                 )
             remote_final = bool(getattr(latest_remote_scan, "is_scan_final", True)) and \
                 not bool(getattr(latest_remote_scan, "unknown_path_pair_ids", set()))

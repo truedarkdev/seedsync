@@ -143,7 +143,7 @@ from .storage_geometry import (
 from .stop_command import StopRefusal, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
 from .stop_settlement import StopAdmission, StopCallback, StopCensus, StopSettlement
 from .startup_config import (
-    missing_startup_fields, require_runtime_int, require_runtime_path, runtime_bool_or_default,
+    missing_startup_fields, require_runtime_int, require_runtime_path,
     runtime_int_or_default, runtime_str_or_default, startup_passwords,
 )
 from .persist_keys import discard_stopped_subtree, has_persist_marker, marker_paths_for_pair
@@ -170,6 +170,7 @@ from .lftp_operation_settlement import (
     LftpCompletion, LftpOperation as _LftpOperation, LftpSettlementActions,
 )
 from .lftp_status_intake import LftpStatusState
+from .transfer_settings import TransferSettings
 from .validate import ValidateProcess
 from .bounded_render import OrdinaryStopPeerProgress, _PositiveStatusRows
 from . import private_observation
@@ -426,7 +427,6 @@ class Controller:
     _Controller__pending_auto_purge_file_ids: set[str]
     _Controller__startup_recovery_done: bool
     _Controller__startup_recovered_path_pair_ids: set[Optional[str]]
-    _Controller__exclude_patterns: str
     _Controller__model_lock: RLock
     _Controller__MAX_MOVE_FAILURES: int
     _Controller__MOVE_RETRY_DELAYS: tuple[int, ...]
@@ -443,23 +443,13 @@ class Controller:
         backend = cast(_PathPairTransferBackend, self.__lftp)
         backend.set_path_pairs(path_pairs)
 
-    @staticmethod
-    def __get_exclude_patterns(config: object) -> str:
-        controller_exclude_patterns = getattr(config, "_Controller__exclude_patterns", None)
-        if isinstance(controller_exclude_patterns, str):
-            return controller_exclude_patterns
-        config_obj = getattr(config, "config", config)
-        general_cfg = getattr(config_obj, "general", None)
-        exclude_patterns = getattr(general_cfg, "exclude_patterns", "")
-        return exclude_patterns if isinstance(exclude_patterns, str) else ""
-
     def __transfer_exclude_patterns(
             self, file_id: str, is_dir: bool, flow_id: Optional[str] = None,
             path_pair_id: Optional[str] = None,
             local_root_proof: Optional[tuple[SystemFile, str, int]] = None,
             startup_final: FinalLeafInventory | None = None,
     ) -> str | list[str | ExactPathExclusion]:
-        configured_patterns = Controller.__get_exclude_patterns(self)
+        configured_patterns = self._transfer_settings.exclude_patterns
         patterns = parse_exclude_patterns(configured_patterns)
         trace = Controller.__queue_trace(self)
         if not is_dir:
@@ -600,7 +590,6 @@ class Controller:
         self.__ssh_password = self.__transfer_password = None
         self.__staging_path = ""
         self.__explicit_staging_path_configured = False
-        self.__exclude_patterns = ""
         # Lifecycle entry points reject this state before using config-bound resources.
         self.__lftp = cast(Lftp | RcloneTransferBackend, None)
         self.__legacy_local_path = self.__legacy_remote_path = cast(str, None)
@@ -714,8 +703,7 @@ class Controller:
             str, dict[str | None, tuple[str, int]]
         ] = {"local": {}, "remote": {}}
         self.__path_pair_runtime_error = None
-        self.__lftp_reconfigure_lock = Lock()
-        self.__lftp_reconfigure_requested = False
+        self._transfer_settings = TransferSettings()
 
         # Model builder
         self.__model_builder = ModelBuilder(publish_rendered_roots=False)
@@ -774,7 +762,6 @@ class Controller:
             )
             return
 
-        self.__exclude_patterns = Controller.__get_exclude_patterns(config)
         lftp_cfg = config.lftp
         self.__ssh_password, self.__transfer_password = startup_passwords(lftp_cfg)
         self.__remote_scan_lease = RemoteScanLease.create()
@@ -803,7 +790,7 @@ class Controller:
                 breadcrumb_setter(self.__context.breadcrumb_trace.create_emitter())
             self.__lftp.set_base_remote_dir_path(self.__legacy_remote_path)
             self.__lftp.set_base_local_dir_path(self.__staging_path)
-            self.__configure_lftp()
+            self._transfer_settings.apply(self.__lftp, config, startup=True)
         except (LftpError, RcloneTransferError) as exc:
             self.__record_startup_failure(str(exc))
             return
@@ -879,46 +866,6 @@ class Controller:
         grace = self.__AUXILIARY_WORKER_IDLE_GRACE_IN_SECS
         self.__extract_worker.reap(extract_pending, now, grace)
         self.__validate_worker.reap(validate_pending, now, grace)
-
-    def __configure_lftp(self, runtime_reconfigure: bool = False):
-        # Configure the active transfer backend while preserving the legacy lftp
-        # runtime path unchanged when lftp remains selected.
-        config = self.__context.config
-        lftp_cfg = config.lftp
-        validate_cfg = getattr(config, "validate", None)
-        general_cfg = config.general
-        self.__lftp.num_parallel_jobs = runtime_int_or_default(
-            lftp_cfg.num_max_parallel_downloads, 1
-        )
-        self.__lftp.num_parallel_files = runtime_int_or_default(
-            lftp_cfg.num_max_parallel_files_per_download, 1
-        )
-        self.__lftp.num_connections_per_root_file = runtime_int_or_default(
-            lftp_cfg.num_max_connections_per_root_file, 1
-        )
-        self.__lftp.num_connections_per_dir_file = runtime_int_or_default(
-            lftp_cfg.num_max_connections_per_dir_file, 1
-        )
-        self.__lftp.num_max_total_connections = runtime_int_or_default(
-            lftp_cfg.num_max_total_connections, 0
-        )
-        if not runtime_reconfigure:
-            # Scanners capture this setting when they are built.  It is
-            # restart-required, so a runtime reconfigure must not make the
-            # transfer backend disagree with the existing scanners.
-            self.__lftp.use_temp_file = runtime_bool_or_default(lftp_cfg.use_temp_file, False)
-        rate_limit = lftp_cfg.rate_limit
-        self.__lftp.rate_limit = 0 if rate_limit in (None, "") else rate_limit
-        net_socket_buffer = lftp_cfg.net_socket_buffer
-        self.__lftp.net_socket_buffer = 0 if net_socket_buffer in (None, "") else net_socket_buffer
-        if getattr(self.__lftp, "backend_name", "lftp") != "rclone":
-            self.__lftp.temp_file_name = "*" + Constants.LFTP_TEMP_FILE_SUFFIX
-            if getattr(validate_cfg, "xfer_verify", True):
-                self.__lftp.xfer_verify = True
-                self.__lftp.xfer_verify_command = ValidateProcess.HASH_COMMAND
-            else:
-                self.__lftp.xfer_verify = False
-        self.__lftp.set_verbose_logging(runtime_bool_or_default(general_cfg.verbose, False))
 
     def __uses_async_lftp_owner(self) -> bool:
         """Only the real LFTP backend owns its PTY through this executor."""
@@ -1594,7 +1541,7 @@ class Controller:
                 **({"restore_attempted": True} if restore_attempted else {}),
             )
         elif operation.action == "reconfigure":
-            self.__restore_lftp_reconfigure_request()
+            self._transfer_settings.request()
         if stop is not None and stop.callbacks is not None and not restore_pending:
             self.__settle_stop_callbacks(operation, False, *completion.stop_failure(operation.future.cancelled()))
         self._lftp_status.refresh_at()
@@ -2450,8 +2397,7 @@ class Controller:
             self.__model.clear_active_progress_overlays()
             self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
             self.__retire_lftp_status_future_locked()
-        with self.__lftp_reconfigure_lock:
-            self.__lftp_reconfigure_requested = True
+        self._transfer_settings.request()
         self._poll_trace.correlation = None
         self._lftp_status.refresh_at()
         self.wake_process()
@@ -2538,7 +2484,7 @@ class Controller:
                 return True
             return (self.__lftp_owner.has_pending_work() or self._collisions.has_pending_work()
                     or busy(self.__path_pair_refresh_lock, lambda: self.__path_pair_refresh_requested)
-                    or busy(self.__lftp_reconfigure_lock, lambda: self.__lftp_reconfigure_requested))
+                    or self._transfer_settings.pending())
         except Exception:
             return True
 
@@ -2557,7 +2503,7 @@ class Controller:
                 delay = min(delay, max(0.0, deadline - time.monotonic()))
             next_lftp_poll = self._lftp_status.next_poll_at
             if next_lftp_poll is not None and not self._lftp_status.idle_authoritative and \
-                    not self._lftp_status.retry_active and not self.__lftp_reconfigure_requested and \
+                    not self._lftp_status.retry_active and not self._transfer_settings.requested and \
                     self.__lftp_owner.status_future is None and self.__uses_async_lftp_owner():
                 # Another active wake can arrive just before a healthy poll is
                 # due. Wait only for the remaining time without spinning on
@@ -2614,19 +2560,6 @@ class Controller:
     def __has_pending_folder_write_admission(self) -> bool:
         writes = getattr(self, "_Controller__folder_writes", None)
         return writes is not None and writes.has_admission()
-
-    def __consume_lftp_reconfigure_request(self) -> bool:
-        if self.__has_pending_folder_write_admission():
-            return False
-        with self.__lftp_reconfigure_lock:
-            if not self.__lftp_reconfigure_requested:
-                return False
-            self.__lftp_reconfigure_requested = False
-            return True
-
-    def __restore_lftp_reconfigure_request(self):
-        with self.__lftp_reconfigure_lock:
-            self.__lftp_reconfigure_requested = True
 
     def __consume_path_pair_refresh_request(self):
         # A reserved Queue must submit against the mapping it proved. Continue
@@ -2873,28 +2806,16 @@ class Controller:
                     self.logger.exception("Ignoring path pair refresh failure")
                 finally:
                     self.__mark_path_pair_refresh_completed(refresh_generation)
-            lftp_reconfigure_requested = self.__consume_lftp_reconfigure_request()
-            if lftp_reconfigure_requested:
-                if self.__uses_async_lftp_owner():
-                    def reconfigure_lftp() -> object:
-                        # Publish the derived exclusion state only after all
-                        # PTY-backed settings have been accepted.  A failure
-                        # therefore leaves both runtime and controller state
-                        # on the previous configuration until the request is
-                        # retried.
-                        self.__configure_lftp(runtime_reconfigure=True)
-                        self.__exclude_patterns = Controller.__get_exclude_patterns(self.__context)
-                        return None
-
-                    if not self.__submit_lftp_operation("reconfigure", reconfigure_lftp):
-                        self.__restore_lftp_reconfigure_request()
-                else:
-                    try:
-                        self.__configure_lftp(runtime_reconfigure=True)
-                        self.__exclude_patterns = Controller.__get_exclude_patterns(self.__context)
-                    except Exception:
-                        self.__restore_lftp_reconfigure_request()
-                        self.logger.exception("Ignoring lftp reconfigure failure")
+            if not self.__has_pending_folder_write_admission() and self._transfer_settings.take():
+                apply_settings = partial(self._transfer_settings.apply, self.__lftp, self.__context.config)
+                try:
+                    if not self.__uses_async_lftp_owner():
+                        apply_settings()
+                    elif not self.__submit_lftp_operation("reconfigure", apply_settings):
+                        self._transfer_settings.request()
+                except Exception:
+                    self._transfer_settings.request()
+                    self.logger.exception("Ignoring lftp reconfigure failure")
             stage_timer.switch(DURATION_MODEL_UPDATE)
             self.__sync_private_move_copies()
             self.__recover_native_child_renames(native_publications)
@@ -6349,7 +6270,7 @@ class Controller:
         cfg = self.__context.config.lftp
         return SavedFolderSource(
             file.file_id, file.name, source, remote, stage, final, self.__folder_queue_endpoint(),
-            Controller.__get_exclude_patterns(self),
+            self._transfer_settings.exclude_patterns,
             cfg.use_temp_file is True and cfg.num_max_connections_per_dir_file == 1,
         )
 
@@ -8738,7 +8659,7 @@ class Controller:
         pending_queue_dispatches = self.__pending_queues
         finish_old_writes = self.__has_pending_folder_write_admission() and (
             getattr(self, "_Controller__path_pair_refresh_requested", False) or
-            getattr(self, "_Controller__lftp_reconfigure_requested", False)
+            self._transfer_settings.requested
         )
         self.__resume_folder_queue_launches(drain.file_ids, drain.stopped, _notify_failure)
         # Commands already queued keep precedence over proof and copy settlement.
@@ -9005,17 +8926,19 @@ class Controller:
             processes = getattr(self, "_Controller__command_processes", None)
             return (len(processes),) if isinstance(processes, CommandProcesses) else "active_commands_unavailable"
 
+        settings = getattr(self, "_transfer_settings", None)
+
         def operations() -> tuple[int, ...] | str:
             if getattr(self, "_Controller__started", None) is not True or self.__lftp_owner.closing is not False:
                 return "lftp_owner_unavailable"
-            requested = getattr(self, "_Controller__lftp_reconfigure_requested", None)
+            requested = getattr(settings, "requested", None)
             return ((self.__lftp_owner.operation_count() + int(requested),) if type(requested) is bool
                     else "lftp_registry_unavailable")
 
         return runtime_counts(
             self.__command_queue, getattr(self, "_Controller__work_state_lock", None),
             getattr(self, "_Controller__command_flow_lock", None), dispatch, status, commands,
-            getattr(self, "_Controller__persist", None), getattr(self, "_Controller__lftp_reconfigure_lock", None), operations,
+            getattr(self, "_Controller__persist", None), getattr(settings, "lock", None), operations,
         )
 
     def get_memory_ownership_census(self) -> dict[str, object]:

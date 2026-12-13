@@ -4,6 +4,7 @@ import errno
 import os
 import json
 import logging
+from controller.transfer_settings import TransferSettings
 from controller.pair_work import PairWork
 from controller.root_move_retries import RootMoveRetries
 from controller.model_query import ModelReads
@@ -67,7 +68,6 @@ from controller.placement_observation import _FINAL_MOVE_REMOVE_SOURCE_METRICS
 from controller.path_pair_runtime import (
     PathPairProgressHandoff, PathPairRuntime, PathPairRuntimePaths, RetiredPathPairScanners,
 )
-from controller.validate import ValidateProcess
 from controller.scan import (
     LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess, ScannerResult,
 )
@@ -226,8 +226,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__reconciled_local_path_pair_ids = set()
         self.controller._Controller__reconciled_remote_path_pair_ids = set()
         self.controller._Controller__path_pair_runtime_error = None
-        self.controller._Controller__lftp_reconfigure_lock = Lock()
-        self.controller._Controller__lftp_reconfigure_requested = False
+        self.controller._transfer_settings = TransferSettings()
         self.controller._Controller__lftp = MagicMock()
         self.controller._Controller__lftp.net_socket_buffer = ""
         self.controller._Controller__active_scan_process = MagicMock()
@@ -843,7 +842,7 @@ class TestController(unittest.TestCase):
             self.addCleanup(scanner.close_queues)
             controller._Controller__local_scan_process = scanner
             for lock in (controller._Controller__work_state_lock, controller._Controller__path_pair_refresh_lock,
-                         controller._Controller__lftp_reconfigure_lock, controller._Controller__command_queue.mutex,
+                         controller._transfer_settings.lock, controller._Controller__command_queue.mutex,
                          scanner._ScannerProcess__queue.mutex):
                 with self.subTest(lock=lock), lock:
                     probe = pool.submit(controller.next_process_delay_seconds)
@@ -889,7 +888,7 @@ class TestController(unittest.TestCase):
                     controller._Controller__lftp.backend_name = backend
                     controller._Controller__lftp_owner._status = LftpStatusPoll(future)
                     controller._lftp_status.retry_active = retry
-                    controller._Controller__lftp_reconfigure_requested = reconfigure
+                    controller._transfer_settings.requested = reconfigure
                     self.assertEqual(expected, controller.next_process_delay_seconds())
 
     def test_pending_scan_results_keep_active_cadence_until_bounded_drain_finishes(self):
@@ -4947,75 +4946,10 @@ class TestController(unittest.TestCase):
         self.assertFalse(process_thread.is_alive())
         self.assertFalse(serialization_thread.is_alive())
 
-    def test_configure_lftp_applies_net_socket_buffer_when_configured(self):
-        self.controller._Controller__context.config.lftp.net_socket_buffer = "512K"
-
-        self.controller._Controller__configure_lftp()
-
-        self.assertEqual("512K", self.controller._Controller__lftp.net_socket_buffer)
-
-    def test_configure_lftp_applies_use_temp_file_at_startup(self):
-        self.controller._Controller__context.config.lftp.use_temp_file = True
-
-        self.controller._Controller__configure_lftp()
-
-        self.assertTrue(self.controller._Controller__lftp.use_temp_file)
-
-    def test_runtime_reconfigure_lftp_does_not_apply_use_temp_file(self):
-        self.controller._Controller__context.config.general = SimpleNamespace(verbose=False)
-        self.controller._Controller__context.config.validate = SimpleNamespace(xfer_verify=False)
-        self.controller._Controller__context.config.lftp.use_temp_file = True
-        self.controller._Controller__lftp.use_temp_file = False
-
-        self.controller._Controller__configure_lftp(runtime_reconfigure=True)
-
-        self.assertFalse(self.controller._Controller__lftp.use_temp_file)
-
-    def test_configure_lftp_applies_rate_limit_when_configured(self):
-        self.controller._Controller__context.config.lftp.rate_limit = "512K"
-
-        self.controller._Controller__configure_lftp()
-
-        self.assertEqual("512K", self.controller._Controller__lftp.rate_limit)
-
-    def test_configure_lftp_clears_blank_rate_limit_and_net_socket_buffer(self):
-        self.controller._Controller__context.config.general = SimpleNamespace(verbose=True)
-        self.controller._Controller__context.config.lftp.rate_limit = ""
-        self.controller._Controller__context.config.lftp.net_socket_buffer = ""
-        self.controller._Controller__lftp.rate_limit = "2048"
-        self.controller._Controller__lftp.net_socket_buffer = "16M"
-
-        self.controller._Controller__configure_lftp()
-
-        self.assertEqual(0, self.controller._Controller__lftp.rate_limit)
-        self.assertEqual(0, self.controller._Controller__lftp.net_socket_buffer)
-        self.controller._Controller__lftp.set_verbose_logging.assert_called_once_with(True)
-
-    def test_configure_lftp_enables_xfer_verify_with_validate_hash_command(self):
-        self.controller._Controller__context.config.general = SimpleNamespace(verbose=False)
-        self.controller._Controller__context.config.validate = SimpleNamespace(xfer_verify=True)
-
-        self.controller._Controller__configure_lftp()
-
-        self.assertTrue(self.controller._Controller__lftp.xfer_verify)
-        self.assertEqual(
-            ValidateProcess.HASH_COMMAND,
-            self.controller._Controller__lftp.xfer_verify_command
-        )
-
-    def test_configure_lftp_disables_xfer_verify_without_setting_verify_command(self):
-        self.controller._Controller__context.config.general = SimpleNamespace(verbose=False)
-        self.controller._Controller__context.config.validate = SimpleNamespace(xfer_verify=False)
-
-        self.controller._Controller__configure_lftp()
-
-        self.assertFalse(self.controller._Controller__lftp.xfer_verify)
-        self.assertNotIn("xfer_verify_command", self.controller._Controller__lftp.__dict__)
-
     def test_request_lftp_reconfigure_marks_pending_request(self):
         self.controller.request_lftp_reconfigure()
 
-        self.assertTrue(self.controller._Controller__lftp_reconfigure_requested)
+        self.assertTrue(self.controller._transfer_settings.requested)
 
     def test_process_reapplies_lftp_settings_and_clears_pending_request(self):
         self.controller._Controller__started = True
@@ -5028,15 +4962,14 @@ class TestController(unittest.TestCase):
             verbose=True,
             exclude_patterns="*.nfo,Season */*.nfo",
         )
-        self.controller._Controller__configure_lftp = MagicMock()
-        self.controller._Controller__exclude_patterns = "stale"
+        self.controller._transfer_settings.exclude_patterns = "stale"
         self.controller.request_lftp_reconfigure()
 
         self.controller.process()
 
-        self.controller._Controller__configure_lftp.assert_called_once_with(runtime_reconfigure=True)
-        self.assertEqual("*.nfo,Season */*.nfo", self.controller._Controller__exclude_patterns)
-        self.assertFalse(self.controller._Controller__lftp_reconfigure_requested)
+        self.controller._Controller__lftp.set_verbose_logging.assert_called_once()
+        self.assertEqual("*.nfo,Season */*.nfo", self.controller._transfer_settings.exclude_patterns)
+        self.assertFalse(self.controller._transfer_settings.requested)
         self.controller._Controller__propagate_exceptions.assert_called_once_with()
         self.controller._Controller__cleanup_commands.assert_called_once_with([])
         self.controller._Controller__process_commands.assert_called_once_with()
@@ -5108,6 +5041,28 @@ class TestController(unittest.TestCase):
                 if entries:
                     self.assertEqual("default_incomplete", entries[0]["details"]["publication_outcome"])
 
+    def test_reconfigure_keeps_exclusions_with_the_applied_backend_settings(self):
+        controller = self.controller
+        controller._Controller__started = True
+        controller._Controller__updater.update = MagicMock()
+        general = controller._Controller__context.config.general = SimpleNamespace(
+            verbose=False, exclude_patterns="first",
+        )
+
+        def change_during_apply(_verbose):
+            general.exclude_patterns = "later"
+            controller.request_lftp_reconfigure()
+
+        controller._Controller__lftp.set_verbose_logging.side_effect = change_during_apply
+        controller.request_lftp_reconfigure()
+        controller.process()
+        self.assertEqual("first", controller._transfer_settings.exclude_patterns)
+        self.assertTrue(controller._transfer_settings.requested)
+        controller._Controller__lftp.set_verbose_logging.side_effect = None
+        controller.process()
+        self.assertEqual("later", controller._transfer_settings.exclude_patterns)
+        self.assertFalse(controller._transfer_settings.requested)
+
     def test_process_clears_blank_lftp_settings_during_reconfigure(self):
         self.controller._Controller__started = True
         self.controller._Controller__propagate_exceptions = MagicMock()
@@ -5127,7 +5082,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(0, self.controller._Controller__lftp.rate_limit)
         self.assertEqual(0, self.controller._Controller__lftp.net_socket_buffer)
         self.controller._Controller__lftp.set_verbose_logging.assert_called_once_with(True)
-        self.assertFalse(self.controller._Controller__lftp_reconfigure_requested)
+        self.assertFalse(self.controller._transfer_settings.requested)
 
     def test_process_keeps_lftp_reconfigure_pending_after_failure(self):
         self.controller._Controller__started = True
@@ -5136,13 +5091,13 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands = MagicMock()
         self.controller._Controller__updater.update = MagicMock()
         self.controller._Controller__log_memory_usage = MagicMock()
-        self.controller._Controller__configure_lftp = MagicMock(side_effect=RuntimeError("boom"))
+        self.controller._Controller__lftp.set_verbose_logging = MagicMock(side_effect=RuntimeError("boom"))
         self.controller.request_lftp_reconfigure()
 
         self.controller.process()
 
-        self.controller._Controller__configure_lftp.assert_called_once_with(runtime_reconfigure=True)
-        self.assertTrue(self.controller._Controller__lftp_reconfigure_requested)
+        self.controller._Controller__lftp.set_verbose_logging.assert_called_once()
+        self.assertTrue(self.controller._transfer_settings.requested)
 
     def test_async_lftp_reconfigure_publishes_exclusions_only_after_success(self):
         self.controller._Controller__started = True
@@ -5156,10 +5111,10 @@ class TestController(unittest.TestCase):
             verbose=True,
             exclude_patterns="new-pattern",
         )
-        self.controller._Controller__configure_lftp = MagicMock(
+        self.controller._Controller__lftp.set_verbose_logging = MagicMock(
             side_effect=RuntimeError("reconfigure failed")
         )
-        self.controller._Controller__exclude_patterns = "stale"
+        self.controller._transfer_settings.exclude_patterns = "stale"
         self.controller.request_lftp_reconfigure()
 
         self.controller.process()
@@ -5168,8 +5123,8 @@ class TestController(unittest.TestCase):
             future.result(timeout=1)
         self.controller._Controller__drain_lftp_operations()
 
-        self.assertEqual("stale", self.controller._Controller__exclude_patterns)
-        self.assertTrue(self.controller._Controller__lftp_reconfigure_requested)
+        self.assertEqual("stale", self.controller._transfer_settings.exclude_patterns)
+        self.assertTrue(self.controller._transfer_settings.requested)
         self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
     def test_update_model_records_scan_and_extract_breadcrumbs(self):
@@ -8791,7 +8746,7 @@ class TestController(unittest.TestCase):
         file.path_pair_id = "movies"
         file.remote_size = 10
         self.controller._Controller__model.get_file.return_value = file
-        self.controller._Controller__exclude_patterns = "*.nfo,Sample/"
+        self.controller._transfer_settings.exclude_patterns = "*.nfo,Sample/"
         self.controller._Controller__context.config.general.exclude_patterns = ""
         self.controller._Controller__path_pairs_by_id = {
             "movies": SimpleNamespace(remote_path="/remote/movies", local_path="/local/movies")
@@ -18602,7 +18557,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(os.path.exists(source_leaf))
 
     def test_transfer_exclusions_preserve_user_patterns_and_escape_final_leaf_globs(self):
-        self.controller._Controller__exclude_patterns = "*.nfo, Sample/"
+        self.controller._transfer_settings.exclude_patterns = "*.nfo, Sample/"
         self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = (
             "nested/[E06]*?.mkv",
             "name,with,commas.mkv",
@@ -18627,7 +18582,7 @@ class TestController(unittest.TestCase):
             "trusted/odd ' space [brackets].bin",
             "trusted/nested/semicolon;name.bin",
         ))
-        self.controller._Controller__exclude_patterns = ""
+        self.controller._transfer_settings.exclude_patterns = ""
         self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = tuple(trusted_paths)
 
         exclusions = self.controller._Controller__transfer_exclude_patterns("Incoming", True)
@@ -18638,7 +18593,7 @@ class TestController(unittest.TestCase):
     def test_fractional_queue_exclusion_serialization_trace_is_target_correlated(self):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
         self.controller._Controller__context.breadcrumb_trace = trace
-        self.controller._Controller__exclude_patterns = "*.nfo"
+        self.controller._transfer_settings.exclude_patterns = "*.nfo"
         self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = (
             "existing.bin", "nested/other.bin",
         )
@@ -22949,7 +22904,7 @@ class TestController(unittest.TestCase):
     def test_fractional_queue_file_exclusion_trace_reports_configured_only(self):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
         self.controller._Controller__context.breadcrumb_trace = trace
-        self.controller._Controller__exclude_patterns = "*.nfo"
+        self.controller._transfer_settings.exclude_patterns = "*.nfo"
 
         self.assertEqual(
             "*.nfo",
@@ -22995,7 +22950,7 @@ class TestController(unittest.TestCase):
     def test_fractional_queue_trace_is_silent_when_breadcrumbs_are_disabled(self):
         trace = BreadcrumbTraceCollector(lambda: False, max_entries=16)
         self.controller._Controller__context.breadcrumb_trace = trace
-        self.controller._Controller__exclude_patterns = "*.nfo"
+        self.controller._transfer_settings.exclude_patterns = "*.nfo"
         self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = ("existing.bin",)
 
         self.controller._Controller__transfer_exclude_patterns("sample-directory", True)
@@ -23144,7 +23099,7 @@ class TestController(unittest.TestCase):
         builder.set_local_files([local_root])
         builder.set_unknown_local_path_pair_ids({"pair-a"})
         self.controller._Controller__model_builder = builder
-        self.controller._Controller__exclude_patterns = "*.nfo"
+        self.controller._transfer_settings.exclude_patterns = "*.nfo"
         file_id = ModelFile.build_file_id("release", "pair-a")
 
         # The retained roots are real builder inputs, but an incomplete local
@@ -23158,7 +23113,7 @@ class TestController(unittest.TestCase):
         )
 
     def test_transfer_exclusions_skip_unrepresentable_exact_path_without_losing_user_globs(self):
-        self.controller._Controller__exclude_patterns = "*.nfo"
+        self.controller._transfer_settings.exclude_patterns = "*.nfo"
         self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = (
             "E06.mkv",
             "nested/bad\nname.mkv",
@@ -23175,7 +23130,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model.get_file.return_value = file
         self.controller._Controller__reconciled_local_path_pair_ids = {None}
         self.controller._Controller__reconciled_remote_path_pair_ids = {None}
-        self.controller._Controller__exclude_patterns = "*.nfo"
+        self.controller._transfer_settings.exclude_patterns = "*.nfo"
         self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = (
             "E06.mkv",
         )
@@ -26069,7 +26024,7 @@ class TestController(unittest.TestCase):
                 model = Model()
                 model.set_base_logger(controller.logger)
                 controller._Controller__model = model
-                controller._Controller__exclude_patterns = ''
+                controller._transfer_settings.exclude_patterns = ''
                 controller._Controller__context.config.general.exclude_patterns = ''
                 controller._Controller__path_pairs_by_id = {
                     key: PathPair(f'/remote/{key}', f'/final/{key}', key, id=key)
@@ -28392,7 +28347,7 @@ class TestController(unittest.TestCase):
 
     def test_recover_interrupted_downloads_queues_path_pair_directory(self):
         self.controller._Controller__persist.downloaded_file_names = set()
-        self.controller._Controller__exclude_patterns = "*.nfo,Sample/"
+        self.controller._transfer_settings.exclude_patterns = "*.nfo,Sample/"
         self.controller._Controller__context.config.general.exclude_patterns = ""
         self.controller._Controller__path_pairs_by_id = {
             "movies": SimpleNamespace(remote_path="/remote/movies", local_path="/local/movies")

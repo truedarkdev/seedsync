@@ -4,6 +4,7 @@ import builtins
 import importlib.util
 import unittest
 import logging
+from controller.transfer_settings import TransferSettings
 from controller.pair_work import PairWork
 from controller.root_move_retries import RootMoveRetries
 from controller import private_observation, private_status_writer
@@ -6737,7 +6738,7 @@ class TestModelUpdater(unittest.TestCase):
             _lftp_status=LftpStatusState(),
             _Controller__active_downloading_file_names=[],
             _Controller__active_extracting_file_names=[],
-            _Controller__exclude_patterns="",
+            _transfer_settings=TransferSettings(""),
             _Controller__last_remote_reconciliation_healthy=False,
             _Controller__last_local_reconciliation_healthy=False,
             _Controller__reconciled_local_path_pair_ids=set(),
@@ -21207,7 +21208,7 @@ class TestModelUpdater(unittest.TestCase):
             _lftp_status=LftpStatusState(),
             _Controller__active_downloading_file_names=[],
             _Controller__active_extracting_file_names=[],
-            _Controller__exclude_patterns="*.nfo, Sample/",
+            _transfer_settings=TransferSettings("*.nfo, Sample/"),
         )
         controller._Controller__context.config.general.exclude_patterns = ""
         controller._Controller__remote_scan_process.pop_latest_result.return_value = latest_remote_scan
@@ -21322,7 +21323,7 @@ class TestModelUpdater(unittest.TestCase):
             _lftp_status=LftpStatusState(),
             _Controller__active_downloading_file_names=[],
             _Controller__active_extracting_file_names=[],
-            _Controller__exclude_patterns="",
+            _transfer_settings=TransferSettings(""),
             _Controller__last_remote_reconciliation_healthy=True,
             _Controller__last_local_reconciliation_healthy=True,
             _Controller__path_pairs_by_id={},

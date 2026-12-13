@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 from common import BreadcrumbTraceCollector, Config, PerformanceDiagnosticsCollector
 from common.breadcrumb_trace import BreadcrumbDurableSpool
+from controller.transfer_settings import TransferSettings
 from controller.pair_work import PairWork
 from controller.command_cleanup import CommandProcesses
 from controller import Controller
@@ -42,8 +43,7 @@ def _controller() -> Controller:
     controller._poll_trace = PollTrace()
     controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
     controller._lftp_status = controller._Controller__lftp_owner.status
-    controller._Controller__lftp_reconfigure_lock = Lock()
-    controller._Controller__lftp_reconfigure_requested = False
+    controller._transfer_settings = TransferSettings()
     controller._Controller__started = True
     controller._Controller__persist = ControllerPersist()
     return controller
@@ -139,7 +139,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         controller = _controller()
         for lock, reason in (
             (controller._Controller__persist._ControllerPersist__lock, "lftp_registry_busy"),
-            (controller._Controller__lftp_reconfigure_lock, "lftp_reconfigure_busy"),
+            (controller._transfer_settings.lock, "lftp_reconfigure_busy"),
         ):
             with self.subTest(reason=reason):
                 thread, release = _hold_lock(lock)
