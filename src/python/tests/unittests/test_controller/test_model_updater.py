@@ -8597,6 +8597,74 @@ class TestModelUpdater(unittest.TestCase):
             inventory["pair-b"].file_count, inventory["pair-b"].size, inventory["pair-b"].state,
         ))
 
+    def test_ordinary_local_progress_is_not_hidden_by_unjoined_remote_final(self):
+        def result(session, generation, sizes, *, final=True):
+            roots = []
+            for pair_id, size in sizes.items():
+                root = SystemFile("file.bin", size)
+                root.path_pair_id = pair_id
+                roots.append(root)
+            ids = set(sizes)
+            return ScannerResult(
+                datetime.now(), roots, scanned_path_pair_ids=ids, generation=generation,
+                session_token=session, is_progress=True, is_scan_final=final,
+                completed_path_pair_ids=ids if final else set(), is_full_snapshot=final,
+                full_snapshot_path_pair_ids=ids if final else set(), is_targeted_scan=len(ids) == 1,
+            )
+
+        for remote_size, prior_partial, active in (
+                (7, False, False), (9, False, False), (7, True, False), (30, False, True)):
+            with self.subTest(remote_size=remote_size, prior_partial=prior_partial, active=active):
+                self._check_disjoint_scan_progress(result, remote_size, prior_partial, active)
+
+    def _check_disjoint_scan_progress(self, result, remote_size, prior_partial, active):
+        builder, model = ModelBuilder(), Model()
+        controller, _ = self._make_progressive_update_controller(
+            None, local_scan=None, authoritative=False, model_builder=builder, model=model,
+        )
+        controller._Controller__path_pairs_by_id = {"selected": MagicMock(), "peer": MagicMock()}
+        controller._Controller__local_scan_process = self._progressive_process(
+            "local", [[result("local", 1, {"selected": 7, "peer": 11})],
+                      *([[]] if prior_partial else []),
+                      [result("local", 2, {"peer": 19}, final=False)], [],
+                      [result("local", 2, {"peer": 21})]],
+        )
+        controller._Controller__remote_scan_process = self._progressive_process(
+            "remote", [[result("remote", 1, {"selected": 7, "peer": 30})],
+                       *([[result("remote", 2, {"selected": 10}, final=False)]] if prior_partial else []),
+                       [result("remote", 2, {"selected": remote_size})], [], []],
+        )
+        updater = ModelUpdater(controller)
+        peer = ModelFile.build_file_id("file.bin", "peer")
+        updater.update()
+        selected = ModelFile.build_file_id("file.bin", "selected")
+        if active:
+            status = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "file.bin", "")
+            status.path_pair_id = "selected"
+            status.total_transfer_state = LftpJobStatus.TransferState(12, 30, 40, 10, 2)
+            controller._Controller__lftp.status.return_value = [status]
+            controller._Controller__next_lftp_status_poll_at = datetime.min
+            controller._Controller__lftp_idle_status_authoritative = False
+        if prior_partial:
+            updater.update()
+            self.assertEqual(10, model.get_file(selected).remote_size)
+        self.assertEqual(11, model.get_file(peer).local_size)
+        for _ in range(2):
+            updater.update()
+            self.assertEqual(19, model.get_file(peer).local_size)
+            self.assertEqual(30, model.get_file(peer).remote_size)
+            self.assertEqual(7, model.get_file(selected).local_size)
+            if active:
+                self.assertEqual(12, model.get_file(selected).transferred_size)
+            self.assertEqual(remote_size, model.get_file(selected).remote_size)
+            # A Remote-only final cannot clear prior Local uncertainty.
+            expected_unknown = {"peer", "selected"} if prior_partial else {"peer"}
+            self.assertEqual(expected_unknown, builder.unknown_local_path_pair_ids_snapshot())
+
+        updater.update()
+        self.assertEqual(21, model.get_file(peer).local_size)
+        self.assertEqual(set(), builder.unknown_local_path_pair_ids_snapshot())
+
     def test_multi_pair_progressive_final_completes_local_inventory_after_full_source_publication(self):
         """A healthy multi-pair final uses whole-source publication, not the single-pair delta."""
         builder = ModelBuilder()

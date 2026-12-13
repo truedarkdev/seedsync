@@ -9745,6 +9745,7 @@ class ModelUpdater(_ControllerCoreAccess):
         joint_remote_files: list[SystemFile] = []
         joint_unknown_local_ids: set[Optional[str]] = set()
         joint_remote_excluded_keys: set[tuple[Optional[str], str]] = set()
+        disjoint_local_keys: set[tuple[Optional[str], str]] = set()
         progressive_joint_delta_keys: set[tuple[Optional[str], str]] = set()
         progressive_remote_delta_keys: set[tuple[Optional[str], str]] = set()
         remote_scoped_snapshot: object = None
@@ -9949,16 +9950,32 @@ class ModelUpdater(_ControllerCoreAccess):
             # event still re-enters reconciliation against the standing side.
             if progressive_scan_event_arrived or not bool(
                     getattr(controller, "_Controller__progressive_joint_authoritative", False)):
+                progressive_remote_delta_keys = side_touched_keys("remote", latest_remote_scan)
+                progressive_joint_delta_keys = side_touched_keys("local", latest_local_scan) \
+                    | progressive_remote_delta_keys
+                # A final for one pair can share a drain with progress on another.
+                # Read both halves of every changed root without granting the
+                # unfinished pair the final event's publication authority.
+                snapshot_pairs = scoped_final_pair_ids
+                if (snapshot_pairs is not None and latest_local_scan is not None
+                        and not latest_local_scan.is_scan_final and not latest_local_scan.failed):
+                    snapshot_pairs = snapshot_pairs | {pair for pair, _ in progressive_joint_delta_keys}
                 local_snapshot, local_authority, local_incomplete, local_completed = side_state(
-                    "local", latest_local_scan, scoped_final_pair_ids
+                    "local", latest_local_scan, snapshot_pairs
                 )
                 lifecycle_local_snapshot = local_snapshot
                 lifecycle_local_authority = local_authority
                 lifecycle_local_incomplete = local_incomplete
                 lifecycle_local_completed = local_completed
                 remote_snapshot, remote_authority, remote_incomplete, remote_completed = side_state(
-                    "remote", latest_remote_scan, scoped_final_pair_ids
+                    "remote", latest_remote_scan, snapshot_pairs
                 )
+                if scoped_final_pair_ids and snapshot_pairs != scoped_final_pair_ids:
+                    disjoint_local_keys = {
+                        key for key in progressive_joint_delta_keys
+                        if key[0] not in scoped_final_pair_ids and key[0] in local_incomplete
+                        and key[0] in remote_completed and local_authority.get(key) is not None
+                    }
                 lifecycle_remote_incomplete = remote_incomplete
                 lifecycle_remote_completed = remote_completed
                 # Keep the already-computed accumulator view by reference for
@@ -9974,9 +9991,6 @@ class ModelUpdater(_ControllerCoreAccess):
                 enabled_pair_ids = set(getattr(controller, "_Controller__path_pairs_by_id", {}).keys())
                 if not enabled_pair_ids:
                     enabled_pair_ids = {None}
-                progressive_remote_delta_keys = side_touched_keys("remote", latest_remote_scan)
-                progressive_joint_delta_keys = side_touched_keys("local", latest_local_scan) \
-                    | progressive_remote_delta_keys
                 record_joint_root_shape_boundary(
                     "reconcile_delta_input", local_snapshot, remote_snapshot,
                 )
@@ -12732,18 +12746,20 @@ class ModelUpdater(_ControllerCoreAccess):
             and (bool(active_only_change()) or unknown_overlay_only)
         ):
             progressive_delta_eligible = True
-        if progressive_delta_eligible:
+
+        def publish_progressive_roots(keys: set[tuple[Optional[str], str]]) -> None:
+            nonlocal progressive_delta_eligible, progressive_delta_applied
             progressive_local_delta_files = [
                 file for file in joint_local_files
-                if (file.path_pair_id, file.name) in progressive_joint_delta_keys
+                if (file.path_pair_id, file.name) in keys
             ]
             progressive_remote_delta_files = [
                 file for file in joint_remote_files
-                if (file.path_pair_id, file.name) in progressive_joint_delta_keys
+                if (file.path_pair_id, file.name) in keys
             ]
             delta_file_ids = {
                 ModelFile.build_file_id(name, path_pair_id)
-                for path_pair_id, name in progressive_joint_delta_keys
+                for path_pair_id, name in keys
             }
             partial_diagnostic_ids = diagnostic_target_root_ids(
                 delta_file_ids, current_active_ids=active_lftp_status_file_ids,
@@ -12871,6 +12887,9 @@ class ModelUpdater(_ControllerCoreAccess):
                         diagnostics.increment("progressive_delta_publications")
                 except Exception:
                     pass
+
+        if progressive_delta_eligible:
+            publish_progressive_roots(progressive_joint_delta_keys)
 
         # A completed progressive pair may replace roots, so render it in
         # isolation and compose a temporary complete candidate from the live
@@ -16530,6 +16549,22 @@ class ModelUpdater(_ControllerCoreAccess):
             except Exception:
                 retire_deferred_rejected_overlay()
                 raise
+            # A completed pair can require a global rebuild. Its source
+            # buckets intentionally exclude unfinished scans. Publish only
+            # disjoint presence deltas after adoption so partial roots can
+            # never authorize removal, completion or inventory changes.
+            if (disjoint_local_keys and remote_pair_sources_committed_for_event
+                    and progressive_joint_partial_publication and progressive_joint_publication_allowed
+                    and not progressive_delta_eligible):
+                # A transfer retains its own counters even while a namesake
+                # in another pair is publishing fresh scan progress.
+                disjoint_local_keys = {
+                    (pair, name) for pair, name in disjoint_local_keys
+                    if ModelFile.build_file_id(name, pair) not in active_lftp_status_file_ids
+                    and name not in active_unscoped_lftp_status_names
+                }
+                if disjoint_local_keys:
+                    publish_progressive_roots(disjoint_local_keys)
         if render_state == "ready" and global_full_build_triggered:
             lane.finish(returned_committed)
         if metadata_due:
