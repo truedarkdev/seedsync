@@ -9191,21 +9191,16 @@ class Controller:
             self, drain: CommandDrain, work_lock_attempt_ns: Optional[int] = None,
             work_lock_acquired_ns: Optional[int] = None,
     ):
+        retry_moves = self.__retry_moves
+
         def _notify_failure(_command: Controller.Command,
                             _msg: str,
                             _error_code: int = 400,
                             _file: Optional[ModelFile] = None,
                             *, retry_move_reason: Optional[str] = None,
                             retry_move_authority: Optional[dict[str, object]] = None):
-            retired = _command.retry_collision_result
-            if isinstance(retired, RetiredRetryCollision):
-                _command.retry_collision_result = None
-                self._release_move_attempt(retired.authority.target.file_id, retired.authority)
-            if _command.action in DELETE_ACTIONS:
-                with self.__command_state_lock():
-                    self.__command_processes.admissions.release(_command)
-            if _command.retry_move_copy is not None:
-                self.__retry_moves.finish(_command)
+            drain.release(_command)
+            retry_moves.reject(_command)
             if _command.origin == "startup_recovery":
                 self.__retire_startup_folder_presentation(_command.filename)
             with suppress(Exception):
@@ -9250,24 +9245,22 @@ class Controller:
         )
         self.__resume_folder_queue_launches(drain.file_ids, drain.stopped, _notify_failure)
         # Commands already queued keep precedence over proof and copy settlement.
-        retry_moves = self.__retry_moves
         for continuation in retry_moves.continuations(
                 self.__manual_retry_moves(), self.__retry_move_census_current, self._take_root_copy_ready_signal,
                 status_pending=self.__lftp_owner.status_future is not None,
         ):
             self.__command_queue.put(continuation)
         for command, resumed_id in drain.commands(_reject_auxiliary_start):
+            action = command.action
             checked_overlap = bool(self.__folder_writes)
             target_generation = self.__model.structure_generation
-            target = command.delete_identity if command.action in DELETE_ACTIONS else command.filename
+            target = command.delete_identity if action in DELETE_ACTIONS else command.filename
             file = self.__find_command_model_file(target) if checked_overlap else None
             if file is not None and self.__wait_for_overlapping_folder_queue(command, file):
                 continue
-            if command.action in DELETE_ACTIONS:
-                with self.__command_state_lock():
-                    if not self.__command_processes.admissions.claim(command):
-                        continue
-            if command.action == Controller.Command.Action.RETRY_MOVE and \
+            if not drain.claim(command):
+                continue
+            if action is ControllerCommand.Action.RETRY_MOVE and \
                     not retry_moves.dequeued(command, self.__retry_move_census_current):
                 continue
             joined_handoff = joined_queue_commands.get(command)
@@ -9276,35 +9269,30 @@ class Controller:
                 if self.__deferred_queue_intents.get(joined_intent.file_id) is not joined_intent or \
                         joined_intent.stop_requested:
                     continue
-            pending_exact = pending_queue_dispatches.get(command.filename)
-            if command.action == Controller.Command.Action.QUEUE and pending_exact is not None and \
-                    (guarded := pending_exact.queue_guard) is not None:
-                _notify_failure(command, f"This {guarded.target} Queue is already awaiting transfer admission", 409)
-                continue
-            if command.action == Controller.Command.Action.QUEUE:
+            if action is ControllerCommand.Action.QUEUE:
+                pending = pending_queue_dispatches.get(command.filename)
+                if pending is not None and (guard := pending.queue_guard) is not None:
+                    _notify_failure(command, f"This {guard.target} Queue is already awaiting transfer admission", 409)
+                    continue
                 try:
                     self.record_queue_ingress_phase(getattr(command, "queue_ingress_token", None), "dequeued")
                 except BaseException:
                     pass
-            startup_queue = command.action == Controller.Command.Action.QUEUE and command.origin == "startup_recovery"
-            ingress = (command.action.name, command.filename, command.delete_identity) \
+            startup_queue = action is ControllerCommand.Action.QUEUE and command.origin == "startup_recovery"
+            ingress = (action.name, command.filename, command.delete_identity) \
                 if command_affects_transfer_paths(command) and not startup_queue else None
             resolved = None
-            bound = True
             try:
-                timing = command_trace.dequeue(command, work_lock_attempt_ns, work_lock_acquired_ns)
+                timing = None
+                with suppress(Exception):
+                    timing = command_trace.dequeue(command, work_lock_attempt_ns, work_lock_acquired_ns)
                 with suppress(Exception):
                     self.logger.info("Received command {} for file {}".format(str(command.action), command.filename))
-                if not checked_overlap or target_generation != self.__model.structure_generation:
-                    target_generation = self.__model.structure_generation
+                generation = self.__model.structure_generation
+                if not checked_overlap or target_generation != generation:
+                    target_generation = generation
                     file = self.__find_command_model_file(target)
-                if file is not None and command.action in DELETE_ACTIONS:
-                    if command.delete_guard_name is not None and (
-                            file.name != command.delete_guard_name or file.file_id != target):
-                        file = None
-                    else:
-                        with self.__command_state_lock():
-                            bound = self.__command_processes.admissions.matches(command, file.file_id)
+                file, bound = drain.bind_target(command, target, file)
                 if bound:
                     command_trace.stamp(timing, "model_resolved_ns")
                     if ingress is not None and file is not None:
@@ -9316,19 +9304,18 @@ class Controller:
             if not bound:
                 _notify_failure(command, "Controller is busy", 503, file)
                 continue
-            self.__record_command_breadcrumb(
-                command=command,
-                message="command_dequeued",
-                details=command_dequeued_details(command, file, self.__safe_command_queue_size()),
-                file=file,
-            )
+            with suppress(Exception):
+                self.__record_command_breadcrumb(
+                    command, "command_dequeued",
+                    command_dequeued_details(command, file, self.__safe_command_queue_size()), file=file,
+                )
             if file is None:
                 _notify_failure(command, "File '{}' not found".format(command.filename), 404)
                 continue
             if self.__path_pair_runtime_error is not None:
                 _notify_failure(command, self.__path_pair_runtime_error, 503, file)
                 continue
-            if (finish_old_writes and command.action == Controller.Command.Action.QUEUE
+            if (finish_old_writes and action is ControllerCommand.Action.QUEUE
                     and command.origin == "manual" and file.is_dir):
                 # Let the requested configuration advance once the already
                 # reserved writes finish. Later Queue actions use that mapping.
@@ -9337,9 +9324,7 @@ class Controller:
             retry_copy = command.retry_move_copy
             own_native = retry_copy.native_placement if retry_copy is not None and \
                 self.__move_attempt_reservations.get(file.file_id) is retry_copy else None
-            if command.action in (Controller.Command.Action.QUEUE, Controller.Command.Action.RETRY_MOVE,
-                                  Controller.Command.Action.DELETE_LOCAL, Controller.Command.Action.DELETE_REMOTE,
-                                  Controller.Command.Action.EXTRACT, Controller.Command.Action.VALIDATE) and \
+            if action is not ControllerCommand.Action.STOP and \
                     (self.__native_child_io_blocks_file(file, own_native) or
                      any(scope.overlaps_path(file.file_id) for scope in self.__copy_marker_commit_scopes()) or
                      any(move is not retry_copy and move.retirement_admitted and
@@ -9351,86 +9336,63 @@ class Controller:
                 continue
             preparation = self._collisions.preparation
             cancellation = self._collisions.settlement
-            if preparation is not None:
-                collision_owner = preparation.intent.file_id
-            elif cancellation is not None:
-                collision_owner = cancellation.claim.file_id
-            else:
-                collision_owner = None
-            if (preparation is not None or cancellation is not None) and command.action in (
-                    Controller.Command.Action.STOP, Controller.Command.Action.DELETE_LOCAL,
-                    Controller.Command.Action.DELETE_REMOTE, Controller.Command.Action.EXTRACT,
-                    Controller.Command.Action.VALIDATE,
-            ) and (command.action != Controller.Command.Action.STOP or collision_owner != file.file_id) and \
-                    (command.action != Controller.Command.Action.DELETE_LOCAL or preparation is not None) and \
+            collision_owner = (preparation.intent.file_id if preparation is not None else
+                               cancellation.claim.file_id if cancellation is not None else None)
+            if collision_owner is not None and action not in (
+                    ControllerCommand.Action.QUEUE, ControllerCommand.Action.RETRY_MOVE,
+            ) and (action is not ControllerCommand.Action.STOP or collision_owner != file.file_id) and \
+                    (action is not ControllerCommand.Action.DELETE_LOCAL or preparation is not None) and \
                     self._has_active_collision_comparison(file.full_path, file.path_pair_id):
                 _notify_failure(command, "Collision custody is still pending", 409, file)
                 continue
-            if resumed_id is not None and file.file_id != resumed_id:
+            auxiliary = action in (ControllerCommand.Action.EXTRACT, ControllerCommand.Action.VALIDATE)
+            if ((resumed_id is not None and file.file_id != resumed_id) or
+                (not auxiliary and drain.starts.control_scope(
+                    file, drain.file_ids, _reject_auxiliary_start, stop=action is ControllerCommand.Action.STOP,
+                ))):
                 _notify_failure(command, "Controller is busy", 503, file)
                 continue
-            auxiliary = command.action in (Controller.Command.Action.EXTRACT, Controller.Command.Action.VALIDATE)
-            if not auxiliary and self.__auxiliary_starts.control_scope(
-                    file, drain.file_ids, _reject_auxiliary_start, stop=command.action == Controller.Command.Action.STOP,
-            ):
-                _notify_failure(command, "Controller is busy", 503, file)
-                continue
-            if command.action != Controller.Command.Action.RETRY_MOVE:
+            if action is not ControllerCommand.Action.RETRY_MOVE:
                 self.__supersede_retry_root_proofs(file.file_id)
-            if command.action == Controller.Command.Action.STOP and preparation is not None and \
+            if action is ControllerCommand.Action.STOP and preparation is not None and \
                     isinstance(preparation.intent, RetryFirstClaim) and preparation.intent.file_id == file.file_id:
                 preparation.cancelled.set()
-            self.__temp_diag(
-                "command_received",
-                file_id=file.file_id,
-                file_name=file.name,
-                command=getattr(command.action, "name", str(command.action)),
-                state=getattr(file.state, "name", file.state),
-                local_size=file.local_size,
-                remote_size=file.remote_size,
-                is_dir=file.is_dir,
-            )
-
-            if command.action == Controller.Command.Action.QUEUE:
+            with suppress(Exception):
+                self.__temp_diag(
+                    "command_received", file_id=file.file_id, file_name=file.name, command=action.name,
+                    state=getattr(file.state, "name", file.state), local_size=file.local_size,
+                    remote_size=file.remote_size, is_dir=file.is_dir,
+                )
+            if action is ControllerCommand.Action.QUEUE:
                 # The current row can change while this command is evaluated.
                 # Keep the canonical dispatch reservation bound to that row.
                 if target_generation != self.__model.structure_generation:
-                    current = self.__find_command_model_file(command.filename)
+                    current = self.__find_command_model_file(target)
                     if current is None or current.file_id != file.file_id:
                         _notify_failure(command, "File '{}' not found".format(command.filename), 404)
                         continue
                     file = current
-                self.__dispatch_queue_command(
-                    command, file, joined_handoff, drain.stopped, _notify_failure,
-                )
+                self.__dispatch_queue_command(command, file, joined_handoff, drain.stopped, _notify_failure)
                 continue
-
-            elif command.action == Controller.Command.Action.STOP:
+            elif action is ControllerCommand.Action.STOP:
                 self.__process_stop_command(command, file, pending_queue_dispatches, drain.stopped,
                                             _notify_failure)
                 continue
-
+            elif action in DELETE_ACTIONS:
+                delete = self.__process_delete_local if action is ControllerCommand.Action.DELETE_LOCAL \
+                    else self.__process_delete_remote
+                delete(command, file, drain.deferred, _notify_failure)
+                continue
             elif auxiliary:
                 if not self.__dispatch_auxiliary_command(command, file, _notify_failure):
                     continue
-
-            elif command.action == Controller.Command.Action.DELETE_LOCAL:
-                self.__process_delete_local(command, file, drain.deferred, _notify_failure)
-                continue
-
-            elif command.action == Controller.Command.Action.RETRY_MOVE:
+            elif action is ControllerCommand.Action.RETRY_MOVE:
                 def fail_retry(failure: RetryMoveFailure) -> None:
                     _notify_failure(command, failure.message, failure.status, file,
                                     retry_move_reason=failure.reason, retry_move_authority=failure.authority)
 
                 if not retry_moves.run(command, file, drain.deferred, fail_retry):
                     continue
-
-            elif command.action == Controller.Command.Action.DELETE_REMOTE:
-                self.__process_delete_remote(command, file, drain.deferred, _notify_failure)
-                continue
-
-            # Only commands accepted in this drain reach the direct reply.
             CommandReply().publish_dispatch(
                 command, file, self.__record_command_breadcrumb, self.__record_queue_callback_trace,
             )

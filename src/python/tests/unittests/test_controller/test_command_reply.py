@@ -7,8 +7,9 @@ from controller.command_reply import CommandReply, command_dequeued_details
 from model import ModelFile
 
 
+@pytest.mark.parametrize("broken_recorder", [False, True])
 @pytest.mark.parametrize("error,status,guarded", [(None, 0, False), (None, 0, True), ("target unavailable", 409, False)])
-def test_dispatch_orders_reply_and_breadcrumb_with_duplicate_waiters(error, status, guarded):
+def test_dispatch_orders_reply_and_breadcrumb_with_duplicate_waiters(error, status, guarded, broken_recorder):
     file = ModelFile("same-name", False)
     file.path_pair_id = "pair-b"
     command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
@@ -20,6 +21,8 @@ def test_dispatch_orders_reply_and_breadcrumb_with_duplicate_waiters(error, stat
 
     def record(command, message, details, file, event_type="state_transition"):
         calls.append(("breadcrumb", message, tuple(details.items()), command, file, event_type))
+        if broken_recorder:
+            raise RuntimeError("breadcrumb unavailable")
 
     callback = SimpleNamespace(on_success=lambda: calls.append(("success",)),
                                on_failure=lambda *args: calls.append(("failure", *args)))

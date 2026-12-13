@@ -193,10 +193,10 @@ class DeleteAdmissions:
                 self.cancel_proof(proof)
         return proofs
 
-    def release(self, command: Command) -> None:
+    def release(self, command: Command, *, dispatch_only: bool = False) -> None:
         key = self._key(command)
         lease = self._waiting.get(key)
-        if lease is not None and lease.command is command:
+        if lease is not None and lease.command is command and (not dispatch_only or lease.phase is _Phase.DISPATCH):
             del self._waiting[key]
 
     def refuse_auto_queue(self, command: Command) -> bool:
@@ -204,11 +204,6 @@ class DeleteAdmissions:
             return False
         self.release(command)
         return True
-
-    def release_dispatches(self) -> None:
-        for key, lease in tuple(self._waiting.items()):
-            if lease.phase is _Phase.DISPATCH:
-                del self._waiting[key]
 
     def pending(self, file_id: str, action: Command.Action) -> bool:
         key = file_id, action

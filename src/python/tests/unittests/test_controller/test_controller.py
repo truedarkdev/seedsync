@@ -2769,6 +2769,57 @@ class TestController(unittest.TestCase):
                 reply.on_failure.assert_called_once()
                 self.assertFalse(controller._Controller__command_processes.admissions.owns(command))
 
+    def test_reentrant_command_drain_keeps_exact_delete_lease_even_if_breadcrumb_raises(self):
+        controller = self.controller
+        controller._Controller__model = model = Model()
+        selected, peer = ModelFile("same", False), ModelFile("same", False)
+        selected.path_pair_id, peer.path_pair_id = "one", "two"
+        for file in selected, peer:
+            model.add_file(file)
+        admissions = controller._Controller__command_processes.admissions
+        for broken_observer in (False, True):
+            with self.subTest(broken_observer=broken_observer):
+                delete = Controller.Command(Controller.Command.Action.DELETE_LOCAL, selected.file_id)
+                unrelated = Controller.Command(Controller.Command.Action.DELETE_REMOTE, peer.file_id)
+                seen = []
+
+                def record(command, message, details, **kwargs):
+                    if command is delete and message == "command_dequeued":
+                        controller.queue_command(unrelated)
+                        controller._Controller__process_commands()
+                        if broken_observer:
+                            raise OSError("command breadcrumb unavailable")
+
+                def dispatch(command, file, deferred, fail):
+                    seen.append((command, file, admissions.matches(command, file.file_id)))
+
+                controller.queue_command(delete)
+                with patch.object(controller, "_Controller__record_command_breadcrumb", side_effect=record), \
+                        patch.object(controller, "_Controller__process_delete_local", side_effect=dispatch), \
+                        patch.object(controller, "_Controller__process_delete_remote", side_effect=dispatch):
+                    controller._Controller__process_commands()
+
+                self.assertEqual([(unrelated, peer, True), (delete, selected, True)], seen)
+                self.assertFalse(admissions.owns(delete))
+                self.assertFalse(admissions.owns(unrelated))
+
+    def test_command_drain_releases_failed_delete_lookup_after_lexical_revocation(self):
+        controller = self.controller
+        selected = ModelFile("same", False)
+        selected.path_pair_id = "one"
+        controller._Controller__model = model = Model()
+        model.add_file(selected)
+        delete = Controller.Command(Controller.Command.Action.DELETE_LOCAL, selected.file_id)
+        controller.queue_command(delete)
+        admissions = controller._Controller__command_processes.admissions
+        with patch.object(controller._Controller__child_resumes, "revoke") as revoke, \
+                patch.object(controller, "_Controller__find_command_model_file", side_effect=RuntimeError("lookup failed")):
+            with self.assertRaisesRegex(RuntimeError, "lookup failed"):
+                controller._Controller__process_commands()
+        revoke.assert_called_once_with(controller._Controller__pending_queues,
+                                       ("DELETE_LOCAL", selected.file_id, selected.file_id), None)
+        self.assertFalse(admissions.owns(delete))
+
     def test_parked_delete_protects_exact_legacy_and_configured_paths(self):
         controller = self.controller
         legacy = ModelFile("same", False)

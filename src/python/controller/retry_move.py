@@ -335,6 +335,13 @@ class RetryMoveCoordinator:
             attempt.finish_prepared_copy()
             self._operations.release(attempt.authority.target.file_id, attempt)
 
+    def reject(self, command: Command) -> None:
+        retired = command.retry_collision_result
+        if isinstance(retired, RetiredRetryCollision):
+            command.retry_collision_result = None
+            self._operations.release(retired.authority.target.file_id, retired.authority)
+        self.finish(command)
+
     def close(self, attempts: Iterable[ManualRetryMove[Command]]) -> list[Command]:
         interrupted = []
         for command, authority in self._proofs.close():

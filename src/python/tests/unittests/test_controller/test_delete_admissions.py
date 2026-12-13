@@ -101,7 +101,7 @@ def test_alias_cannot_inherit_another_target_even_after_its_lease_is_released():
     assert owner.matches(alias, alias.delete_identity)
     assert owner.pending("selected", Command.Action.DELETE_LOCAL)
     assert not owner.pending(current.delete_identity, Command.Action.DELETE_LOCAL)
-    owner.release_dispatches()
+    owner.release(alias, dispatch_only=True)
     assert not owner.pending("selected", Command.Action.DELETE_LOCAL)
     assert not owner.pending(current.delete_identity, Command.Action.DELETE_LOCAL)
 

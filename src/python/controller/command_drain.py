@@ -8,8 +8,11 @@ from time import monotonic
 from typing import TYPE_CHECKING, Callable, ContextManager, Iterable, Iterator
 
 from .command import Command
+from .delete_ingress import DELETE_ACTIONS
 
 if TYPE_CHECKING:
+    from model import ModelFile
+
     from .auxiliary_process import PendingAuxiliaryStarts
     from .delete_ingress import DeleteAdmissions
 
@@ -26,6 +29,31 @@ class CommandDrain:
     file_ids: set[str] = field(default_factory=set, init=False)
     deferred: list[Command] = field(default_factory=list, init=False)
     stopped: set[str] = field(default_factory=set, init=False)
+    _deletes: list[Command] = field(default_factory=list, init=False)
+
+    def claim(self, command: Command) -> bool:
+        if command.action in DELETE_ACTIONS:
+            with self.lock:
+                if not self.admissions.claim(command):
+                    return False
+            self._deletes.append(command)
+        return True
+
+    def bind_target(
+            self, command: Command, target: str, file: ModelFile | None,
+    ) -> tuple[ModelFile | None, bool]:
+        if file is None or command.action not in DELETE_ACTIONS:
+            return file, True
+        if command.delete_guard_name is not None and (
+                file.name != command.delete_guard_name or file.file_id != target):
+            return None, True
+        with self.lock:
+            return file, self.admissions.matches(command, file.file_id)
+
+    def release(self, command: Command) -> None:
+        if command.action in DELETE_ACTIONS:
+            with self.lock:
+                self.admissions.release(command)
 
     def resume_delete_proofs(self) -> None:
         with self.lock:
@@ -58,5 +86,6 @@ class CommandDrain:
                 self.queue.put(command)
             parked.update(proof.file_id for command, proof in self.admissions.parked_proofs()
                           if command.auto_purge is None)
-            self.admissions.release_dispatches()
+            for command in self._deletes:
+                self.admissions.release(command, dispatch_only=True)
         pending.difference_update(self.file_ids - parked)

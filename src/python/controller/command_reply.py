@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Protocol
 
@@ -53,26 +54,23 @@ class CommandReply:
             callback_failed: Callable[[], None] | None = None,
             record_before_reply: bool = False,
     ) -> None:
-        if self.error is None:
-            if not record_before_reply:
-                self.notify(command, trace, callback_failed=callback_failed)
-            record(command=command, message="command_finished", file=file,
-                   details={"command": getattr(command.action, "name", str(command.action)),
-                            "lifecycle_phase": "dispatch", "completion": "accepted"})
-            if record_before_reply:
-                self.notify(command, trace, callback_failed=callback_failed)
-            return
-        details: dict[str, object] = {
-            "command": getattr(command.action, "name", str(command.action)),
-            "message": self.error,
-            "error_code": self.status,
-            "file_name": file.name if file is not None else command.filename,
-            "lifecycle_phase": "dispatch",
-        }
-        if retry_move_reason:
-            details["retry_move_admission_reason"] = retry_move_reason
-        record(command=command, message="command_failed", details=details, event_type="failure", file=file)
-        self.notify(command, trace, callback_failed=callback_failed)
+        reply_first = self.error is None and not record_before_reply
+        if reply_first:
+            self.notify(command, trace, callback_failed=callback_failed)
+        with suppress(Exception):
+            details: dict[str, object] = {"command": getattr(command.action, "name", str(command.action))}
+            if self.error is None:
+                details.update(lifecycle_phase="dispatch", completion="accepted")
+                record(command=command, message="command_finished", file=file, details=details)
+            else:
+                details.update(message=self.error, error_code=self.status,
+                               file_name=file.name if file is not None else command.filename,
+                               lifecycle_phase="dispatch")
+                if retry_move_reason:
+                    details["retry_move_admission_reason"] = retry_move_reason
+                record(command=command, message="command_failed", details=details, event_type="failure", file=file)
+        if not reply_first:
+            self.notify(command, trace, callback_failed=callback_failed)
 
 
 def command_dequeued_details(
