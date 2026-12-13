@@ -18,7 +18,6 @@ import os
 import posixpath
 import time
 import errno
-import tempfile
 import secrets
 import sys
 from dataclasses import dataclass, replace
@@ -42,13 +41,7 @@ from .collision_claim import CollisionClaim
 from .retry_claim import observe_retry_claim
 from .scan import (
     ScannerProcess,
-    ActiveScanner,
-    LocalScanner,
-    RemoteScanner,
     RemoteScanLease,
-    MultiPathActiveScanner,
-    MultiPathLocalScanner,
-    MultiPathRemoteScanner,
 )
 from .auxiliary_process import AuxiliaryDispatchStatus, AuxiliaryProcess, PendingAuxiliaryStarts, auxiliary_preflight
 from .delete_ingress import AutoPurgeRequest, DELETE_ACTIONS, DeleteAdmission, DeleteAdmissionKind
@@ -120,7 +113,9 @@ from .retry_collision_admission import (
 )
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock, defer_lock_observations
 from .path_pair_runtime import (
-    PathPairProgressHandoff, PathPairRelocation, PathPairRuntime, PathPairRuntimePaths, RetiredPathPairScanners,
+    ActiveScannerRuntime, LocalScannerRuntime, PathPairProgressHandoff, PathPairRelocation, PathPairRuntime,
+    PathPairRuntimePaths, RemoteScannerRuntime, RetiredPathPairScanners, fallback_runtime_paths,
+    prepare_path_pair_runtime, set_active_scanner_files, staging_path,
 )
 from .retry_move import (
     MoveFromStagingResult, RetainCollisionClaim, RetiredRetryCollision, RetryCollisionDecision, RetryCollisionSettlement,
@@ -138,7 +133,7 @@ from .storage_geometry import (
 from .stop_command import StopRefusal, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
 from .stop_settlement import StopAdmission, StopCallback, StopCensus, StopSettlement
 from .startup_config import (
-    missing_startup_fields, require_runtime_bool, require_runtime_int, require_runtime_path, runtime_bool_or_default,
+    missing_startup_fields, require_runtime_int, require_runtime_path, runtime_bool_or_default,
     runtime_int_or_default, runtime_str_or_default, startup_passwords,
 )
 from .persist_keys import discard_stopped_subtree, has_persist_marker, marker_paths_for_pair
@@ -234,9 +229,6 @@ _QUEUE_EXECUTOR_INFO_OUTCOMES = frozenset({
 
 
 _AUTHORITY_HANDOFF_MAX_INTENTS = 16
-ActiveScannerRuntime = ActiveScanner | MultiPathActiveScanner
-LocalScannerRuntime = LocalScanner | MultiPathLocalScanner
-RemoteScannerRuntime = RemoteScanner | MultiPathRemoteScanner
 
 
 def _authority_handoff_trace_enabled(controller: object) -> bool:
@@ -1004,16 +996,14 @@ class Controller:
         self.__configured_legacy_local_path = lftp_cfg.local_path
         self.__configured_legacy_remote_path = lftp_cfg.remote_path
         enabled_path_pairs = self.__get_enabled_path_pairs()
-        self.__legacy_local_path, self.__legacy_remote_path = \
-            self.__resolve_runtime_fallback_paths(enabled_path_pairs)
+        self.__legacy_local_path, self.__legacy_remote_path = fallback_runtime_paths(
+            enabled_path_pairs, (self.__configured_legacy_local_path, self.__configured_legacy_remote_path),
+        )
 
         self.__explicit_staging_path_configured = bool(
             isinstance(lftp_cfg.staging_path, str) and lftp_cfg.staging_path.strip()
         )
-        self.__staging_path = self.__build_staging_path(
-            self.__legacy_local_path,
-            lftp_cfg.staging_path
-        )
+        self.__staging_path = staging_path(self.__legacy_local_path, lftp_cfg.staging_path)
 
         # Lftp
         try:
@@ -1030,7 +1020,7 @@ class Controller:
             return
 
         try:
-            self.__refresh_path_pair_runtime_state()
+            self.__refresh_path_pair_runtime_state(enabled_path_pairs)
         except Exception as exc:
             self.__record_path_pair_runtime_error(
                 "Path pair runtime activation failed: {}".format(exc)
@@ -2162,15 +2152,6 @@ class Controller:
             return []
         return self.__context.path_pair_manager.get_enabled_pairs()
 
-    def __resolve_runtime_fallback_paths(self, enabled_path_pairs: Sequence[PathPair]) -> tuple[str, str]:
-        first_path_pair = enabled_path_pairs[0] if enabled_path_pairs else None
-        local_path = first_path_pair.local_path if first_path_pair is not None else self.__configured_legacy_local_path
-        remote_path = first_path_pair.remote_path if first_path_pair is not None else self.__configured_legacy_remote_path
-        return (
-            require_runtime_path(local_path, "Lftp.local_path"),
-            require_runtime_path(remote_path, "Lftp.remote_path"),
-        )
-
     def __apply_runtime_fallback_paths(self,
                                        local_path: str,
                                        remote_path: str,
@@ -2194,79 +2175,6 @@ class Controller:
         validate_worker = getattr(self, "_Controller__validate_worker", None)
         if validate_worker is not None:
             validate_worker.configure("paths", lambda worker: worker.set_base_paths(local_path, remote_path))
-
-    def __preflight_runtime_storage_roots(
-            self,
-            enabled_path_pairs: Sequence[PathPair],
-            path_pair_staging_paths: Dict[str, str],
-            fallback_local_path: Optional[str] = None,
-            fallback_staging_path: Optional[str] = None) -> None:
-        """Fail before workers use configured storage roots.
-
-        Staging and explicit extraction directories retain the existing
-        controller/extractor creation behavior. Final roots are probed after
-        those creation steps so a new pair's staging child can establish its
-        previously-created parent root.
-        """
-        config = self.__context.config
-        controller_cfg = config.controller
-        roots: list[tuple[str, str, bool]] = []
-        if enabled_path_pairs:
-            for pair in enabled_path_pairs:
-                roots.append((pair.local_path, "path pair '{}' local root".format(pair.name), False))
-                roots.append((
-                    path_pair_staging_paths[pair.id],
-                    "path pair '{}' staging root".format(pair.name),
-                    True,
-                ))
-        else:
-            roots.extend((
-                (fallback_local_path or self.__legacy_local_path, "legacy local root", False),
-                (fallback_staging_path or self.__staging_path, "legacy staging root", True),
-            ))
-
-        if controller_cfg.use_local_path_as_extract_path is False:
-            extract_path = require_runtime_path(
-                controller_cfg.extract_path,
-                "Controller.extract_path",
-            )
-            roots.append((extract_path, "explicit extraction root", True))
-
-        deduplicated_roots: dict[str, tuple[str, str, bool]] = {}
-        for root, label, create_if_staging in roots:
-            root_key = os.path.normcase(os.path.abspath(root))
-            if root_key in deduplicated_roots:
-                previous_root, previous_label, previous_create = deduplicated_roots[root_key]
-                deduplicated_roots[root_key] = (previous_root, previous_label, previous_create or create_if_staging)
-            else:
-                deduplicated_roots[root_key] = (root, label, create_if_staging)
-
-        for root, _, create_if_staging in deduplicated_roots.values():
-            if create_if_staging:
-                try:
-                    os.makedirs(root, exist_ok=True)
-                except OSError as exc:
-                    raise ControllerError(
-                        "Required runtime storage root '{}' is not creatable: {}".format(root, exc)
-                    ) from exc
-
-        for root, label, _ in deduplicated_roots.values():
-            probe_path = None
-            try:
-                descriptor, probe_path = tempfile.mkstemp(prefix=".seedsync_write_test.", dir=root)
-                os.close(descriptor)
-                os.unlink(probe_path)
-                probe_path = None
-            except OSError as exc:
-                raise ControllerError(
-                    "Required runtime storage root '{}' ({}) is not writable: {}".format(root, label, exc)
-                ) from exc
-            finally:
-                if probe_path is not None:
-                    try:
-                        os.unlink(probe_path)
-                    except OSError:
-                        pass
 
     def __capture_path_pair_runtime(self) -> PathPairRuntime:
         return PathPairRuntime(
@@ -2293,63 +2201,6 @@ class Controller:
         self.__local_scan_process = runtime.local_process
         self.__remote_scan_process = runtime.remote_process
 
-    def __prepare_path_pair_runtime(self, enabled_path_pairs: list[PathPair], cleanup: ExitStack) -> PathPairRuntime:
-        config = self.__context.config
-        controller_cfg = config.controller
-        fallback_local_path, fallback_remote_path = self.__resolve_runtime_fallback_paths(enabled_path_pairs)
-        fallback_staging_path = self.__build_staging_path(fallback_local_path, config.lftp.staging_path)
-        path_pairs_by_id = {pair.id: pair for pair in enabled_path_pairs}
-        path_pair_staging_paths = {pair.id: self.__build_path_pair_staging_path(pair) for pair in enabled_path_pairs}
-
-        if getattr(self, "_Controller__started", False):
-            # Storage preparation creates staging directories and probes
-            # writability. Reject a repointed alias before either operation.
-            self.__validate_reserved_relocation_identities(path_pairs_by_id)
-            self.__preflight_runtime_storage_roots(
-                enabled_path_pairs, path_pair_staging_paths, fallback_local_path, fallback_staging_path,
-            )
-
-        active_scanner = self.__build_active_scanner(
-            enabled_path_pairs, path_pair_staging_paths, fallback_staging_path
-        )
-        local_scanner = self.__build_local_scanner(
-            enabled_path_pairs, path_pair_staging_paths, fallback_local_path, fallback_staging_path
-        )
-        remote_scanner = self.__build_remote_scanner(enabled_path_pairs, fallback_remote_path)
-        def prepare_process(
-                role: str, scanner: ActiveScannerRuntime | LocalScannerRuntime | RemoteScannerRuntime,
-                interval_attr: str, *, recycle: bool, **options,
-        ) -> ScannerProcess:
-            process = ScannerProcess(
-                scanner=scanner,
-                interval_in_ms=require_runtime_int(getattr(controller_cfg, interval_attr), f"Controller.{interval_attr}"),
-                breadcrumb_trace=self.__context.breadcrumb_trace.create_emitter(),
-                recycle_scan_worker=recycle,
-                result_available_callback=self.wake_process,
-                **options,
-            )
-            cleanup.callback(self.__best_effort_teardown, f"unstarted {role} scan queues", process.close_queues)
-            return process
-
-        active_scan_process = prepare_process(
-            "active", active_scanner, "interval_ms_downloading_scan", recycle=False, verbose=False,
-        )
-        # Local scanning keeps its retained graph inline. Only the remote
-        # scanner benefits from recycling a serialized scanfs response.
-        local_scan_process = prepare_process("local", local_scanner, "interval_ms_local_scan", recycle=False)
-        remote_scan_process = prepare_process(
-            "remote", remote_scanner, "interval_ms_remote_scan", recycle=True,
-            performance_diagnostics=getattr(self.__context, "performance_diagnostics", None),
-        )
-        return PathPairRuntime(
-            PathPairRuntimePaths(
-                path_pairs_by_id, path_pair_staging_paths,
-                (fallback_local_path, fallback_remote_path, fallback_staging_path),
-            ),
-            active_scanner, local_scanner, remote_scanner,
-            active_scan_process, local_scan_process, remote_scan_process,
-        )
-
     def __refresh_path_pair_runtime_state(
             self, enabled_path_pairs: Optional[List[PathPair]] = None,
             *, active_files: list[tuple[str, Optional[str], Optional[str]]] | None = None,
@@ -2366,50 +2217,50 @@ class Controller:
                 )
             if not retirement.available():
                 raise ControllerError("Path pair refresh is waiting for retired scanners")
-        with ExitStack() as cleanup:
-            replacement = self.__prepare_path_pair_runtime(enabled_path_pairs, cleanup)
-            previous = self.__capture_path_pair_runtime()
-            paths = replacement.paths
-            # An alias can change after the HTTP reservation. Recheck immediately
-            # before mutating any collaborator; a rejection needs no runtime rollback.
+        config = self.__context.config
+        paths = PathPairRuntimePaths.resolve(
+            enabled_path_pairs, (self.__configured_legacy_local_path, self.__configured_legacy_remote_path),
+            config.lftp.staging_path, self.__staging_path if self.__explicit_staging_path_configured else None,
+        )
+        if self.__started:
+            # Never create or probe directories through a repointed reserved alias.
             self.__validate_reserved_relocation_identities(paths.path_pairs)
-            activating_scanners = False
-            try:
+            paths.preflight(config.controller)
+
+        previous = self.__capture_path_pair_runtime()
+        configuring = activating_scanners = False
+        try:
+            with prepare_path_pair_runtime(
+                    paths, self.__context, self.__ssh_password, getattr(self, "_Controller__remote_scan_lease", None),
+                    self.wake_process, retirement=retirement,
+            ) as replacement:
+                self.__validate_reserved_relocation_identities(paths.path_pairs)
+                configuring = True
                 self.__configure_path_pair_runtime_paths(paths)
                 self.__publish_path_pair_runtime_references(replacement)
                 self.__sync_persist_to_model_builder_if_ready()
                 self.__begin_local_inventory_runtime_generation(paths.path_pairs)
                 if active_files is not None:
                     activating_scanners = True
-                    # The exact prepared bundle owns these same queues after
-                    # start, but partially started processes now need joining.
-                    cleanup.pop_all()
-                    cleanup.callback(self.__teardown_path_pair_runtime_scanners, replacement)
                     self.__configure_path_pair_validation(paths)
                     if self.__started:
                         replacement.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
                         replacement.start()
-                        self.__set_active_scanner_files(active_files)
-                        self.__active_scan_process.force_scan()
-                        force_scan_with_caller(self.__local_scan_process, caller="path_pair_refresh")
-                        self.__remote_scan_process.force_scan()
+                        replacement.prime(active_files)
                         self.__next_lftp_status_poll_at = None
                         self._poll_trace.correlation = None
                         self.__lftp_idle_status_authoritative = False
-            except Exception:
-                if activating_scanners:
-                    cleanup.close()
-                # Marker replay reads Controller pair IDs, so republish the old
-                # references before restoring and synchronizing the old mapping.
+        except Exception:
+            if configuring:
+                # Marker replay uses Controller pair IDs and must see the previous mapping.
                 self.__publish_path_pair_runtime_references(previous)
                 try:
                     self.__restore_path_pair_runtime_state(previous, restore_validation=activating_scanners)
                 except Exception as restore_exc:
-                    message = "Path pair runtime consistency restore failed: {}".format(restore_exc)
+                    message = f"Path pair runtime consistency restore failed: {restore_exc}"
                     self.__record_path_pair_runtime_error(message)
                     raise _PathPairRuntimeRestoreError(message) from restore_exc
-                raise
-            cleanup.pop_all()
+            raise
         if retirement is not None:
             retirement.retire(previous)
         return previous
@@ -2420,27 +2271,7 @@ class Controller:
         self.__set_transfer_path_pairs(paths.transfer_pairs())
         if transfer_first:
             self.__apply_runtime_fallback_paths(*paths.fallback_paths)
-        self.__refresh_model_builder_local_paths(paths.path_pairs, paths.staging_paths)
-
-    def __refresh_model_builder_local_paths(
-            self,
-            path_pairs_by_id: Optional[Dict[str, PathPair]] = None,
-            path_pair_staging_paths: Optional[Dict[str, str]] = None,
-            fallback_local_path: Optional[str] = None,
-            fallback_staging_path: Optional[str] = None):
-        if path_pairs_by_id is None:
-            path_pairs_by_id = self.__path_pairs_by_id
-        if path_pair_staging_paths is None:
-            path_pair_staging_paths = self.__path_pair_staging_paths
-
-        local_root_paths: Dict[Optional[str], str] = {None: fallback_local_path or self.__legacy_local_path}
-        local_staging_paths: Dict[Optional[str], str] = {None: fallback_staging_path or self.__staging_path}
-        for pair_id, pair in path_pairs_by_id.items():
-            local_root_paths[pair_id] = pair.local_path
-            local_staging_paths[pair_id] = path_pair_staging_paths.get(
-                pair_id, fallback_staging_path or self.__staging_path
-            )
-        self.__model_builder.set_local_root_paths(local_root_paths, local_staging_paths)
+        self.__model_builder.set_local_root_paths(*paths.model_roots())
 
     def __begin_local_inventory_runtime_generation(self, path_pairs: Mapping[str, PathPair]) -> None:
         """Delegate inventory freshness to the existing path-pair runtime transition."""
@@ -2476,108 +2307,6 @@ class Controller:
             self.__context.status.server.up = True
             self.__context.status.server.error_msg = None
         self.__path_pair_runtime_error = None
-
-    def __build_active_scanner(
-        self,
-        enabled_path_pairs: List[PathPair],
-        path_pair_staging_paths: dict[str, str],
-        fallback_staging_path: Optional[str] = None,
-    ) -> ActiveScannerRuntime:
-        config = self.__context.config
-        if enabled_path_pairs:
-            return MultiPathActiveScanner({
-                pair.id: path_pair_staging_paths[pair.id] for pair in enabled_path_pairs
-            }, use_temp_file=require_runtime_bool(config.lftp.use_temp_file, "Lftp.use_temp_file"))
-        return ActiveScanner(
-            fallback_staging_path or self.__staging_path,
-            use_temp_file=require_runtime_bool(config.lftp.use_temp_file, "Lftp.use_temp_file")
-        )
-
-    def __build_local_scanner(
-        self,
-        enabled_path_pairs: List[PathPair],
-        path_pair_staging_paths: dict[str, str],
-        fallback_local_path: Optional[str] = None,
-        fallback_staging_path: Optional[str] = None,
-    ) -> LocalScannerRuntime:
-        config = self.__context.config
-        performance_diagnostics = getattr(self.__context, "performance_diagnostics", None)
-        if enabled_path_pairs:
-            return MultiPathLocalScanner([
-                LocalScanner(
-                    local_path=pair.local_path,
-                    use_temp_file=require_runtime_bool(config.lftp.use_temp_file, "Lftp.use_temp_file"),
-                    staging_path=path_pair_staging_paths[pair.id],
-                    managed_extract_folders_enabled=require_runtime_bool(
-                        config.controller.managed_extract_folders_enabled,
-                        "Controller.managed_extract_folders_enabled",
-                    ),
-                    path_pair_id=pair.id,
-                    path_pair_name=pair.name,
-                    performance_diagnostics=performance_diagnostics,
-                ) for pair in enabled_path_pairs
-            ], performance_diagnostics=performance_diagnostics)
-        return LocalScanner(
-            local_path=fallback_local_path or self.__legacy_local_path,
-            use_temp_file=require_runtime_bool(config.lftp.use_temp_file, "Lftp.use_temp_file"),
-            staging_path=fallback_staging_path or self.__staging_path,
-            managed_extract_folders_enabled=require_runtime_bool(
-                config.controller.managed_extract_folders_enabled,
-                "Controller.managed_extract_folders_enabled",
-            ),
-            performance_diagnostics=performance_diagnostics,
-        )
-
-    def __build_remote_scanner(
-            self,
-            enabled_path_pairs: List[PathPair],
-            fallback_remote_path: Optional[str] = None) -> RemoteScannerRuntime:
-        config = self.__context.config
-        performance_diagnostics = getattr(self.__context, "performance_diagnostics", None)
-        remote_python_path = getattr(config.lftp, "remote_python_path", None)
-        if not isinstance(remote_python_path, str):
-            remote_python_path = None
-        remote_scan_lease = getattr(self, "_Controller__remote_scan_lease", None)
-        remote_scan_lease_kwargs = {} if remote_scan_lease is None else {
-            "remote_scan_lease": remote_scan_lease,
-        }
-        if enabled_path_pairs:
-            return MultiPathRemoteScanner([
-                RemoteScanner(
-                    remote_address=require_runtime_path(config.lftp.remote_address, "Lftp.remote_address"),
-                    remote_username=require_runtime_path(config.lftp.remote_username, "Lftp.remote_username"),
-                    remote_password=self.__ssh_password,
-                    remote_port=require_runtime_int(config.lftp.remote_port, "Lftp.remote_port"),
-                    remote_path_to_scan=pair.remote_path,
-                    local_path_to_scan_script=require_runtime_path(
-                        self.__context.args.local_path_to_scanfs, "Args.local_path_to_scanfs"
-                    ),
-                    remote_path_to_scan_script=require_runtime_path(
-                        config.lftp.remote_path_to_scan_script, "Lftp.remote_path_to_scan_script"
-                    ),
-                    remote_python_path=remote_python_path,
-                    path_pair_id=pair.id,
-                    path_pair_name=pair.name,
-                    performance_diagnostics=performance_diagnostics,
-                    **remote_scan_lease_kwargs,
-                ) for pair in enabled_path_pairs
-            ], performance_diagnostics=performance_diagnostics)
-        return RemoteScanner(
-            remote_address=require_runtime_path(config.lftp.remote_address, "Lftp.remote_address"),
-            remote_username=require_runtime_path(config.lftp.remote_username, "Lftp.remote_username"),
-            remote_password=self.__ssh_password,
-            remote_port=require_runtime_int(config.lftp.remote_port, "Lftp.remote_port"),
-            remote_path_to_scan=fallback_remote_path or self.__legacy_remote_path,
-            local_path_to_scan_script=require_runtime_path(
-                self.__context.args.local_path_to_scanfs, "Args.local_path_to_scanfs"
-            ),
-            remote_path_to_scan_script=require_runtime_path(
-                config.lftp.remote_path_to_scan_script, "Lftp.remote_path_to_scan_script"
-            ),
-            remote_python_path=remote_python_path,
-            performance_diagnostics=performance_diagnostics,
-            **remote_scan_lease_kwargs,
-        )
 
     def __mark_path_pair_refresh_completed(self, generation: Optional[int] = None):
         if generation is None:
@@ -3383,11 +3112,6 @@ class Controller:
             corr_id="path_pair_runtime",
         )
 
-    def __teardown_path_pair_runtime_scanners(self, runtime: PathPairRuntime) -> None:
-        self.__teardown_process("refresh active scanner", runtime.active_process)
-        self.__teardown_process("refresh local scanner", runtime.local_process)
-        self.__teardown_process("refresh remote scanner", runtime.remote_process)
-
     def __sync_persist_to_model_builder_if_ready(self) -> None:
         """Refresh marker/timestamp overlays after runtime pair identity changes."""
         updater = getattr(self, "_Controller__updater", None)
@@ -3506,15 +3230,13 @@ class Controller:
         self.__active_scan_lftp_roots_awaiting = set()
         self.__active_scan_lftp_roots_seen = set()
         self.__begin_local_inventory_runtime_generation(self.__path_pairs_by_id)
-        self.__preflight_runtime_storage_roots(
-            list(self.__path_pairs_by_id.values()),
-            self.__path_pair_staging_paths,
-        )
+        runtime = self.__capture_path_pair_runtime()
+        runtime.paths.preflight(self.__context.config.controller)
         # Keep partial startup failure separate so exit() can clean up already
         # started workers without making process() look fully live.
         self.__startup_failed = False
         try:
-            self.__capture_path_pair_runtime().start()
+            runtime.start()
             self.__mp_logger.start()
         except Exception:
             self.__startup_failed = True
@@ -4331,18 +4053,6 @@ class Controller:
             return None
         return getattr(self, "_Controller__path_pairs_by_id", {}).get(path_pair_id)
 
-    @staticmethod
-    def __build_staging_path(local_path: str, staging_path: Optional[str] = None) -> str:
-        return staging_path or os.path.join(local_path, "incomplete")
-
-    def __build_path_pair_staging_path(self, pair: PathPair) -> str:
-        if not self.__explicit_staging_path_configured:
-            return self.__build_staging_path(pair.local_path)
-        # Keep pair staging roots stable across display-name changes and safely
-        # contained even if an imported pair id contains path separators.
-        pair_directory = hashlib.sha256(pair.id.encode("utf-8")).hexdigest()[:16]
-        return os.path.join(self.__staging_path, pair_directory)
-
     def __is_previously_downloaded(self, name: str, path_pair_id: Optional[str] = None) -> bool:
         return has_persist_marker(self.__persist.downloaded_file_names, name, path_pair_id)
 
@@ -4353,7 +4063,7 @@ class Controller:
         if path_pair_id:
             path_pair = self.__get_path_pair(path_pair_id)
             if path_pair is not None:
-                return self.__path_pair_staging_paths.get(path_pair_id, self.__build_staging_path(path_pair.local_path))
+                return self.__path_pair_staging_paths.get(path_pair_id, staging_path(path_pair.local_path))
             return self.__path_pair_staging_paths.get(path_pair_id)
         return self.__staging_path
 
@@ -8875,10 +8585,7 @@ class Controller:
     def __set_active_scanner_files(
         self, active_files: list[tuple[str, Optional[str], Optional[str]]]
     ) -> None:
-        if isinstance(self.__active_scanner, MultiPathActiveScanner):
-            self.__active_scanner.set_active_files(active_files)
-        else:
-            self.__active_scanner.set_active_files([name for name, _, _ in active_files])
+        set_active_scanner_files(self.__active_scanner, active_files)
 
     def _update_model_compat(self) -> None:
         updater = getattr(self, "_Controller__updater", None)

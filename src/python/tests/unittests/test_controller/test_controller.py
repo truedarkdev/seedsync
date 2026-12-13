@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pexpect
 
-from controller import child_placement, collision_claim, directory_merge, placement_publication
+from controller import child_placement, collision_claim, directory_merge, path_pair_runtime, placement_publication
 from controller.archive_trace import ArchiveTrace
 from controller.collision_work import PendingSettlement
 from controller.child_resume import ChildResumeOwner
@@ -174,6 +174,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.config.lftp.net_socket_buffer = ""
         self.controller._Controller__ssh_password = None
         self.controller._Controller__transfer_password = None
+        self.controller._Controller__configured_legacy_local_path = "/local"
+        self.controller._Controller__configured_legacy_remote_path = "/remote"
         self.controller._Controller__legacy_local_path = "/local"
         self.controller._Controller__legacy_remote_path = "/remote"
         self.controller._Controller__persist = MagicMock()
@@ -3206,7 +3208,15 @@ class TestController(unittest.TestCase):
         self.assertIsNone(controller._Controller__ssh_password)
         self.assertEqual("password", controller._Controller__transfer_password)
 
-    @patch("controller.controller.RemoteScanner")
+    def _remote_scanner_for(self, pairs):
+        paths = PathPairRuntimePaths({pair.id: pair for pair in pairs}, {}, ("/legacy", "/remote", "/stage"))
+        controller = self.controller
+        return path_pair_runtime.build_remote_scanner(
+            paths, controller._Controller__context, controller._Controller__ssh_password,
+            getattr(controller, "_Controller__remote_scan_lease", None),
+        )
+
+    @patch("controller.path_pair_runtime.RemoteScanner")
     def test_build_remote_scanner_passes_remote_python_path(self, mock_remote_scanner):
         diagnostics = PerformanceDiagnosticsCollector(lambda: True)
         self.controller._Controller__context.config = SimpleNamespace(
@@ -3230,7 +3240,7 @@ class TestController(unittest.TestCase):
             auto_queue=False,
         )
 
-        self.controller._Controller__build_remote_scanner([path_pair])
+        self._remote_scanner_for([path_pair])
 
         mock_remote_scanner.assert_called_once_with(
             remote_address="remote.server.com",
@@ -3278,9 +3288,9 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.args = SimpleNamespace(local_path_to_scanfs="/local-scanfs")
         self.controller._Controller__context.performance_diagnostics = diagnostics
 
-        with patch("controller.controller.RemoteScanner", side_effect=[scanner_a, scanner_b]) as mock_remote, \
-                patch("controller.controller.MultiPathRemoteScanner") as mock_multi:
-            scanner = self.controller._Controller__build_remote_scanner([pair_a, pair_b])
+        with patch("controller.path_pair_runtime.RemoteScanner", side_effect=[scanner_a, scanner_b]) as mock_remote, \
+                patch("controller.path_pair_runtime.MultiPathRemoteScanner") as mock_multi:
+            scanner = self._remote_scanner_for([pair_a, pair_b])
 
         self.assertIs(scanner, mock_multi.return_value)
         self.assertEqual(2, mock_remote.call_count)
@@ -3326,10 +3336,10 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.args = SimpleNamespace(local_path_to_scanfs="/local-scanfs")
         self.controller._Controller__context.performance_diagnostics = diagnostics
 
-        with patch("controller.controller.RemoteScanner", side_effect=scanners) as mock_remote, \
-                patch("controller.controller.MultiPathRemoteScanner") as mock_multi:
-            self.controller._Controller__build_remote_scanner([pair_a, pair_b])
-            self.controller._Controller__build_remote_scanner([pair_a, pair_b])
+        with patch("controller.path_pair_runtime.RemoteScanner", side_effect=scanners) as mock_remote, \
+                patch("controller.path_pair_runtime.MultiPathRemoteScanner") as mock_multi:
+            self._remote_scanner_for([pair_a, pair_b])
+            self._remote_scanner_for([pair_a, pair_b])
 
         self.assertEqual(4, mock_remote.call_count)
         self.assertTrue(all(
@@ -3425,7 +3435,7 @@ class TestController(unittest.TestCase):
 
     def _refresh_runtime_fallback(self, path_pairs):
         self.controller._Controller__context.config = SimpleNamespace(
-            lftp=SimpleNamespace(staging_path=None),
+            lftp=SimpleNamespace(staging_path=None, use_temp_file=False),
             controller=SimpleNamespace(
                 interval_ms_downloading_scan=100,
                 interval_ms_local_scan=100,
@@ -3433,10 +3443,10 @@ class TestController(unittest.TestCase):
                 use_local_path_as_extract_path=True,
             ),
         )
-        with patch("controller.controller.ScannerProcess"), \
-                patch.object(self.controller, "_Controller__build_active_scanner", return_value=MagicMock()), \
-                patch.object(self.controller, "_Controller__build_local_scanner", return_value=MagicMock()), \
-                patch.object(self.controller, "_Controller__build_remote_scanner", return_value=MagicMock()), \
+        with patch("controller.path_pair_runtime.ScannerProcess"), \
+                patch.object(path_pair_runtime, "build_active_scanner", return_value=MagicMock()), \
+                patch.object(path_pair_runtime, "build_local_scanner", return_value=MagicMock()), \
+                patch.object(path_pair_runtime, "build_remote_scanner", return_value=MagicMock()), \
                 patch.object(self.controller, "_Controller__validate_reserved_relocation_identities"):
             self.controller._Controller__refresh_path_pair_runtime_state(path_pairs)
 
@@ -3497,10 +3507,10 @@ class TestController(unittest.TestCase):
         self._set_configured_runtime_fallback()
         self._refresh_runtime_fallback([pair_a])
 
-        with patch("controller.controller.ScannerProcess"), \
-                patch.object(self.controller, "_Controller__build_active_scanner", return_value=MagicMock()), \
-                patch.object(self.controller, "_Controller__build_local_scanner", return_value=MagicMock()), \
-                patch.object(self.controller, "_Controller__build_remote_scanner", return_value=MagicMock()), \
+        with patch("controller.path_pair_runtime.ScannerProcess"), \
+                patch.object(path_pair_runtime, "build_active_scanner", return_value=MagicMock()), \
+                patch.object(path_pair_runtime, "build_local_scanner", return_value=MagicMock()), \
+                patch.object(path_pair_runtime, "build_remote_scanner", return_value=MagicMock()), \
                 patch.object(self.controller, "_Controller__validate_reserved_relocation_identities"), \
                 patch.object(
                     self.controller,
@@ -3651,10 +3661,10 @@ class TestController(unittest.TestCase):
                 reserve_error = PathPairError("reservation") if fault == "reservation" else None
                 inventory_error = RuntimeError("inventory") if fault in ("inventory", "restoration") else None
                 transfer_result = [None, RuntimeError("restoration")] if fault == "restoration" else None
-                with patch("controller.controller.ScannerProcess", side_effect=allocations), \
-                        patch.object(controller, "_Controller__build_active_scanner", return_value=scanner), \
-                        patch.object(controller, "_Controller__build_local_scanner", return_value=MagicMock()), \
-                        patch.object(controller, "_Controller__build_remote_scanner", return_value=MagicMock()), \
+                with patch("controller.path_pair_runtime.ScannerProcess", side_effect=allocations), \
+                        patch.object(path_pair_runtime, "build_active_scanner", return_value=scanner), \
+                        patch.object(path_pair_runtime, "build_local_scanner", return_value=MagicMock()), \
+                        patch.object(path_pair_runtime, "build_remote_scanner", return_value=MagicMock()), \
                         patch.object(controller, "_Controller__validate_reserved_relocation_identities",
                                      side_effect=reserve_error), \
                         patch.object(controller, "_Controller__begin_local_inventory_runtime_generation",
@@ -4402,7 +4412,7 @@ class TestController(unittest.TestCase):
         process.join.assert_not_called()
         process.close_queues.assert_called_once_with()
 
-    @patch.object(Controller, "_Controller__preflight_runtime_storage_roots")
+    @patch.object(PathPairRuntimePaths, "preflight", autospec=True)
     def test_start_records_breadcrumb_when_enabled(self, preflight):
         self.controller._Controller__context.breadcrumb_trace = MagicMock()
 
@@ -4430,7 +4440,10 @@ class TestController(unittest.TestCase):
         self.controller.extract_process.start.assert_not_called()
         self.controller.validate_process.start.assert_not_called()
         self.controller._Controller__mp_logger.start.assert_called_once_with()
-        preflight.assert_called_once_with([], {})
+        preflight.assert_called_once_with(
+            PathPairRuntimePaths({}, {}, ("/local", "/remote", "/local/incomplete")),
+            self.controller._Controller__context.config.controller,
+        )
         self.assertTrue(self.controller._Controller__started)
 
     def test_ordinary_stop_carries_only_verified_live_peer_until_authority_changes(self):
@@ -4584,7 +4597,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(0, model.published_file(peer).transferred_size)
             self.assertIsNone(model.active_progress_overlay(peer))
 
-    @patch.object(Controller, "_Controller__preflight_runtime_storage_roots")
+    @patch.object(PathPairRuntimePaths, "preflight")
     def test_start_leaves_started_false_if_child_start_fails(self, _preflight):
         self.controller._Controller__mp_logger.start.side_effect = RuntimeError("boom")
 
@@ -4630,7 +4643,9 @@ class TestController(unittest.TestCase):
                 controller=SimpleNamespace(use_local_path_as_extract_path=True, extract_path=None)
             )
 
-            self.controller._Controller__preflight_runtime_storage_roots([pair], {pair.id: pair_staging})
+            PathPairRuntimePaths(
+                {pair.id: pair}, {pair.id: pair_staging}, ("/unused/legacy", "/legacy", "/unused/legacy/incomplete"),
+            ).preflight(self.controller._Controller__context.config.controller)
 
             self.assertTrue(os.path.isdir(pair_local))
             self.assertTrue(os.path.isdir(pair_staging))
@@ -4646,7 +4661,9 @@ class TestController(unittest.TestCase):
                 controller=SimpleNamespace(use_local_path_as_extract_path=True, extract_path=None)
             )
 
-            self.controller._Controller__preflight_runtime_storage_roots([], {})
+            PathPairRuntimePaths({}, {}, (local_root, "/legacy", staging_root)).preflight(
+                self.controller._Controller__context.config.controller,
+            )
 
             self.assertTrue(os.path.isdir(local_root))
             self.assertTrue(os.path.isdir(staging_root))
@@ -4662,7 +4679,9 @@ class TestController(unittest.TestCase):
                 controller=SimpleNamespace(use_local_path_as_extract_path=False, extract_path=extract_root)
             )
 
-            self.controller._Controller__preflight_runtime_storage_roots([], {})
+            PathPairRuntimePaths({}, {}, (local_root, "/legacy", staging_root)).preflight(
+                self.controller._Controller__context.config.controller,
+            )
 
             self.assertTrue(os.path.isdir(extract_root))
 
@@ -4675,14 +4694,16 @@ class TestController(unittest.TestCase):
                 controller=SimpleNamespace(use_local_path_as_extract_path=True, extract_path=None)
             )
 
-            with patch("controller.controller.tempfile.mkstemp", side_effect=PermissionError("read-only")):
+            with patch("controller.path_pair_runtime.tempfile.mkstemp", side_effect=PermissionError("read-only")):
                 with self.assertRaises(ControllerError) as error:
-                    self.controller._Controller__preflight_runtime_storage_roots([pair], {pair.id: pair_staging})
+                    PathPairRuntimePaths(
+                        {pair.id: pair}, {pair.id: pair_staging}, (pair_local, pair.remote_path, pair_staging),
+                    ).preflight(self.controller._Controller__context.config.controller)
 
             self.assertIn(pair_local, str(error.exception))
             self.assertIn("not writable", str(error.exception))
 
-    @patch("controller.controller.ScannerProcess")
+    @patch("controller.path_pair_runtime.ScannerProcess")
     def test_refresh_records_storage_preflight_failure_without_replacing_active_roots(self, scanner_process):
         old_pair = PathPair(id="pair-old", name="Pair Old", remote_path="/remote/source-old", local_path="/data/root-old")
         new_pair = PathPair(id="pair-new", name="Pair New", remote_path="/remote/source-new", local_path="/data/root-new")
@@ -4704,9 +4725,9 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__context.args = SimpleNamespace(local_path_to_scanfs="/scanfs")
 
-        with patch.object(self.controller, "_Controller__build_active_scanner",
-                          wraps=self.controller._Controller__build_active_scanner) as active_builder, \
-                patch.object(self.controller, "_Controller__preflight_runtime_storage_roots",
+        with patch.object(path_pair_runtime, "build_active_scanner",
+                          wraps=path_pair_runtime.build_active_scanner) as active_builder, \
+                patch.object(PathPairRuntimePaths, "preflight",
                              side_effect=ControllerError("root is not writable")):
             self.controller._Controller__apply_path_pair_refresh()
 
@@ -4720,7 +4741,7 @@ class TestController(unittest.TestCase):
             backend.set_path_pairs.call_count, backend.set_base_local_dir_path.call_count,
         ))
 
-    @patch.object(Controller, "_Controller__preflight_runtime_storage_roots")
+    @patch.object(PathPairRuntimePaths, "preflight")
     def test_process_rejects_partial_start_failure_before_exit(self, _preflight):
         self.controller._Controller__mp_logger.start.side_effect = RuntimeError("boom")
 
@@ -5474,7 +5495,7 @@ class TestController(unittest.TestCase):
                 row = current["path_pairs"][0]
                 self.assertEqual(expected, (row["path_pair_name"], row["reconciled_local"], row["reconciled_remote"]))
 
-    @patch("controller.controller.ScannerProcess")
+    @patch("controller.path_pair_runtime.ScannerProcess")
     def test_refresh_path_pairs_rebuilds_runtime_state_and_forces_rescan(self, scanner_process_cls):
         pair_a = PathPair(
             id="pair-a",
@@ -5510,7 +5531,6 @@ class TestController(unittest.TestCase):
         self.controller._Controller__reconciled_remote_path_pair_ids = {"pair-a"}
         self.controller._Controller__active_downloading_file_names = [("sample-a.bin", "pair-a", "Pair Alpha")]
         self.controller._Controller__active_extracting_file_names = []
-        self.controller._Controller__set_active_scanner_files = MagicMock()
         old_active_process.is_alive.return_value = False
         old_local_process.is_alive.return_value = False
         old_remote_process.is_alive.return_value = False
@@ -5519,16 +5539,16 @@ class TestController(unittest.TestCase):
         new_remote_process = MagicMock()
         scanner_process_cls.side_effect = [new_active_process, new_local_process, new_remote_process]
 
-        with patch.object(self.controller, "_Controller__preflight_runtime_storage_roots") as preflight:
+        with patch.object(PathPairRuntimePaths, "preflight", autospec=True) as preflight, \
+                patch.object(MultiPathActiveScanner, "set_active_files", autospec=True) as set_active_files:
             self.controller._Controller__apply_path_pair_refresh()
         self.controller._Controller__retired_path_pair_scanners.close(3)
 
-        preflight.assert_called_once_with(
-            [pair_a],
-            {"pair-a": os.path.join("/data/root-a", "incomplete")},
-            "/data/root-a",
-            os.path.join("/data/root-a", "incomplete"),
+        expected_paths = PathPairRuntimePaths(
+            {pair_a.id: pair_a}, {pair_a.id: os.path.join("/data/root-a", "incomplete")},
+            ("/data/root-a", pair_a.remote_path, os.path.join("/data/root-a", "incomplete")),
         )
+        preflight.assert_called_once_with(expected_paths, self.controller._Controller__context.config.controller)
         old_active_process.terminate.assert_called_once_with()
         old_local_process.terminate.assert_called_once_with()
         old_remote_process.terminate.assert_called_once_with()
@@ -5545,8 +5565,8 @@ class TestController(unittest.TestCase):
         new_active_process.force_scan.assert_called_once_with()
         new_local_process.force_scan.assert_called_once_with()
         new_remote_process.force_scan.assert_called_once_with()
-        self.controller._Controller__set_active_scanner_files.assert_called_once_with(
-            [("sample-a.bin", "pair-a", "Pair Alpha")]
+        set_active_files.assert_called_once_with(
+            self.controller._Controller__active_scanner, [("sample-a.bin", "pair-a", "Pair Alpha")],
         )
 
         validate_process.set_path_pairs_by_id.assert_called_once()
@@ -5624,7 +5644,7 @@ class TestController(unittest.TestCase):
         _, inventory = builder.local_library_inventory_snapshot()
         self.assertNotIn("pair-b", inventory)
 
-    @patch("controller.controller.ScannerProcess")
+    @patch("controller.path_pair_runtime.ScannerProcess")
     def test_refresh_path_pairs_resyncs_pair_scoped_download_timestamps(self, scanner_process_cls):
         movies_pair = PathPair(
             id="movies", name="Movies", remote_path="/remote/movies",
@@ -5665,7 +5685,7 @@ class TestController(unittest.TestCase):
             tv_id: 1760000200.0,
         })
 
-    @patch("controller.controller.ScannerProcess")
+    @patch("controller.path_pair_runtime.ScannerProcess")
     def test_refresh_path_pairs_retains_old_active_scanner_until_its_process_stops(self, scanner_process_cls):
         movies_pair = PathPair(
             id="movies",
@@ -5712,7 +5732,7 @@ class TestController(unittest.TestCase):
         new_remote_process = MagicMock()
         scanner_process_cls.side_effect = [new_active_process, new_local_process, new_remote_process]
 
-        with patch.object(self.controller, "_Controller__preflight_runtime_storage_roots"):
+        with patch.object(PathPairRuntimePaths, "preflight"):
             self.controller._Controller__apply_path_pair_refresh()
 
         retirement = self.controller._Controller__retired_path_pair_scanners
@@ -6142,7 +6162,7 @@ class TestController(unittest.TestCase):
 
         context = self._make_startup_context(local_path="/local")
         with patch("controller.controller.create_transfer_backend") as create_transfer_backend_mock, \
-                patch("controller.controller.ScannerProcess") as scanner_process_cls, \
+                patch("controller.path_pair_runtime.ScannerProcess") as scanner_process_cls, \
                 patch("controller.controller.ExtractProcess"), \
                 patch("controller.controller.ValidateProcess"), \
                 patch("controller.controller.MultiprocessingLogger"):
@@ -15118,7 +15138,7 @@ class TestController(unittest.TestCase):
     def test_build_staging_path_prefers_explicit_single_path_override(self):
         self.assertEqual(
             "/custom/staging",
-            self.controller._Controller__build_staging_path("/local", "/custom/staging")
+            path_pair_runtime.staging_path("/local", "/custom/staging")
         )
 
     def test_build_path_pair_staging_path_uses_explicit_root_and_stable_safe_subdir(self):
@@ -15128,17 +15148,14 @@ class TestController(unittest.TestCase):
             remote_path="/remote/movies",
             local_path="/local/movies",
         )
-        self.controller._Controller__explicit_staging_path_configured = True
-        self.controller._Controller__staging_path = "/custom/staging"
-
-        staging_path = self.controller._Controller__build_path_pair_staging_path(pair)
+        staging_path = path_pair_runtime.pair_staging_path(pair, "/custom/staging")
         pair.name = "A different display name"
 
         self.assertEqual("/custom/staging", os.path.dirname(staging_path))
         self.assertRegex(os.path.basename(staging_path), r"^[0-9a-f]{16}$")
         self.assertEqual(
             staging_path,
-            self.controller._Controller__build_path_pair_staging_path(pair),
+            path_pair_runtime.pair_staging_path(pair, "/custom/staging"),
         )
 
     @patch.object(Controller, "_Controller__publish_staging_no_replace")
@@ -28691,6 +28708,13 @@ class TestController(unittest.TestCase):
         self.assertEqual(Controller.Command.Action.DELETE_REMOTE, delete_command.action)
         self.assertEqual(completed.file_id, delete_command.filename)
 
+    def _configure_replacement_pair(self, pair):
+        startup = self._make_startup_context(local_path="/local", use_local_path_as_extract_path=True)
+        context = self.controller._Controller__context
+        context.config = startup.config
+        context.args = startup.args
+        context.path_pair_manager = SimpleNamespace(get_enabled_pairs=lambda: [pair])
+
     def test_path_pair_refresh_nested_restore_failure_records_consistency_error_and_restores_parent_references(self):
         self.controller._Controller__started = True
         old_pairs = {"old": PathPair(id="old", name="Old", remote_path="/remote", local_path="/local")}
@@ -28702,19 +28726,17 @@ class TestController(unittest.TestCase):
             self.controller._Controller__remote_scanner, self.controller._Controller__active_scan_process,
             self.controller._Controller__local_scan_process, self.controller._Controller__remote_scan_process,
         )
-        new_process = MagicMock()
+        new_process = MagicMock(pid=1)
+        new_process.is_alive.return_value = False
         new_process.set_mp_log_queue.side_effect = RuntimeError("late activation failure")
 
         new_pair = PathPair(id="new", name="New", remote_path="/remote/new", local_path="/new")
-        new_paths = PathPairRuntimePaths(
-            {"new": new_pair}, {"new": "/new/incomplete"}, ("/new", "/remote/new", "/new/incomplete"),
-        )
-        new_runtime = PathPairRuntime(
-            new_paths, MagicMock(), MagicMock(), MagicMock(), new_process, MagicMock(), MagicMock(),
-        )
-        with patch.object(self.controller, "_Controller__prepare_path_pair_runtime", return_value=new_runtime), \
+        self._configure_replacement_pair(new_pair)
+        with patch.object(PathPairRuntimePaths, "preflight"), \
+                patch("controller.path_pair_runtime.ScannerProcess", side_effect=[new_process, MagicMock(pid=None), MagicMock(pid=None)]), \
                 patch.object(self.controller, "_Controller__restore_path_pair_runtime_state", side_effect=RuntimeError("restore failure")):
             self.controller._Controller__apply_path_pair_refresh()
+        self.controller._Controller__retired_path_pair_scanners.close(3)
 
         self.assertIn("consistency restore failed", self.controller._Controller__path_pair_runtime_error)
         self.assertFalse(self.controller._Controller__context.status.server.up)
@@ -28748,21 +28770,22 @@ class TestController(unittest.TestCase):
             self.controller._Controller__remote_scanner, self.controller._Controller__active_scan_process,
             self.controller._Controller__local_scan_process, self.controller._Controller__remote_scan_process,
         )
-        new_active_process = MagicMock()
+        new_active_process = MagicMock(pid=1)
+        new_active_process.is_alive.return_value = False
         new_active_process.set_mp_log_queue.side_effect = RuntimeError("post-activation failure")
-        new_local_process = MagicMock()
-        new_remote_process = MagicMock()
+        new_local_process = MagicMock(pid=2)
+        new_local_process.is_alive.return_value = False
+        new_remote_process = MagicMock(pid=3)
+        new_remote_process.is_alive.return_value = False
 
         new_pair = PathPair(id="new", name="New", remote_path="/remote/new", local_path="/new")
-        new_paths = PathPairRuntimePaths(
-            {"new": new_pair}, {"new": "/new/incomplete"}, ("/new", "/remote/new", "/new/incomplete"),
-        )
-        new_runtime = PathPairRuntime(
-            new_paths, MagicMock(), MagicMock(), MagicMock(),
-            new_active_process, new_local_process, new_remote_process,
-        )
-        with patch.object(self.controller, "_Controller__prepare_path_pair_runtime", return_value=new_runtime):
+        self._configure_replacement_pair(new_pair)
+        with patch.object(PathPairRuntimePaths, "preflight"), \
+                patch("controller.path_pair_runtime.ScannerProcess", side_effect=[
+                    new_active_process, new_local_process, new_remote_process,
+                ]):
             self.controller._Controller__apply_path_pair_refresh()
+        self.controller._Controller__retired_path_pair_scanners.close(3)
 
         new_active_process.terminate.assert_called_once()
         new_local_process.terminate.assert_called_once()
@@ -28788,17 +28811,13 @@ class TestController(unittest.TestCase):
             self.controller._Controller__local_scan_process, self.controller._Controller__remote_scan_process,
         )
         pair = PathPair(id="new", name="New", remote_path="/remote/new", local_path="/local/new")
-        self.controller._Controller__context.path_pair_manager = MagicMock()
-        self.controller._Controller__context.path_pair_manager.get_enabled_pairs.return_value = [pair]
-        self.controller._Controller__context.config.controller = SimpleNamespace(
-            interval_ms_downloading_scan=100, interval_ms_local_scan=100, interval_ms_remote_scan=100,
-        )
+        self._configure_replacement_pair(pair)
         self.controller._Controller__set_transfer_path_pairs = MagicMock(side_effect=[
             RuntimeError("activation mutation failed"), RuntimeError("old transfer restore failed"),
         ])
-        with patch.object(self.controller, "_Controller__build_active_scanner", return_value=MagicMock()), \
-                patch.object(self.controller, "_Controller__build_local_scanner", return_value=MagicMock()), \
-                patch.object(self.controller, "_Controller__build_remote_scanner", return_value=MagicMock()):
+        with patch.object(path_pair_runtime, "build_active_scanner", return_value=MagicMock()), \
+                patch.object(path_pair_runtime, "build_local_scanner", return_value=MagicMock()), \
+                patch.object(path_pair_runtime, "build_remote_scanner", return_value=MagicMock()):
             self.controller._Controller__apply_path_pair_refresh()
 
         error = self.controller._Controller__path_pair_runtime_error

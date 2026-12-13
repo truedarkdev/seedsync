@@ -2610,7 +2610,6 @@ class TestControllerMultiPath(unittest.TestCase):
             if rejected and not restored:
                 self.assertEqual(original, scanners())
                 self.assertTrue(all(process.is_alive() for process in original))
-                self.assertFalse(rejected[0].is_alive())
                 self.assertIsNone(rejected[1].pid)
                 self.assertIsNone(rejected[2].pid)
                 restored = True
@@ -2631,6 +2630,7 @@ class TestControllerMultiPath(unittest.TestCase):
             self.assertEqual(500, response.status_int)
             self.assertFalse(response.json["success"])
             self.assertTrue(restored)
+            self.assertFalse(rejected[0].is_alive())
             self.assertEqual(existing, self.context.path_pair_manager.get_pair_by_id(existing.id))
             self.assertTrue(all(process.is_alive() for process in scanners()))
             self.assertEqual(2, controller._Controller__path_pair_refresh_completed_generation)
