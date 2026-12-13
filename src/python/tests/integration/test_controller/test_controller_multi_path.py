@@ -1846,7 +1846,10 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_authenticated_same_name_queues_complete_when_completion_trace_raises(self):
         self._assert_authenticated_same_name_completion_traces("raising")
 
-    def _assert_authenticated_same_name_completion_traces(self, mode):
+    def test_authenticated_queues_complete_while_boundary_stat_is_held(self):
+        self._assert_authenticated_same_name_completion_traces("enabled", hold_stat=True)
+
+    def _assert_authenticated_same_name_completion_traces(self, mode, *, hold_stat=False):
         name = "trace-selected.bin"
         peers = (
             (self.movies_pair_id, self.remote_movies, self.local_movies, 200 * 1024),
@@ -1859,10 +1862,23 @@ class TestControllerMultiPath(unittest.TestCase):
         trace = BreadcrumbTraceCollector(
             lambda: True, max_entries=128, durable_enabled=True, durable_path=spool,
             policy={"default": "off", "rules": {
+                "controller": "info" if hold_stat else "off",
                 "queue.readiness": "info", "queue.exclusion": "info",
                 "completion.gate": "off" if mode == "disabled" else "info",
             }},
         )
+        entered, release = Event(), Event()
+        if hold_stat:
+            from controller import stop_trace
+            facts = stop_trace._facts
+
+            def held(path, allocated=False):
+                if allocated:
+                    entered.set()
+                    release.wait(15)
+                return facts(path, allocated)
+
+            self.enterContext(patch.object(stop_trace, "_facts", held))
         self.context.breadcrumb_trace = trace
         original_record = trace.record
         marker_attempts = set()
@@ -1900,12 +1916,22 @@ class TestControllerMultiPath(unittest.TestCase):
                     self._process_until(lambda: find(file_id).state is ModelFile.State.DOWNLOADED,
                                         "Scoped file was not published as downloaded")
                     selected.append(file_id)
+                    if hold_stat:
+                        self.assertTrue(entered.wait(1))
+                        self.assertTrue(self.controller._stop_samples.worker.is_alive())
+            if hold_stat:
+                release.set()
+                self.controller._stop_samples.worker.join(2)
             self.controller.exit()
             self.controller = None
             self.assertTrue(trace.wait_for_ingress(4.0), trace.durable_snapshot())
             self.assertTrue(trace.flush_durable(4.0), trace.durable_snapshot())
             with open(os.path.join(spool, "breadcrumbs.jsonl"), encoding="utf-8") as file:
                 rows = [json.loads(line) for line in file if line.strip()]
+            if hold_stat:
+                samples = {row["file_id"]: row["details"]["disk_sample"] for row in rows
+                           if row.get("message") == "stop_resume_boundary"}
+                self.assertEqual({selected[0]: "async", selected[1]: "busy"}, samples)
             observed = set()
             for file_id in selected:
                 correlation = f"fractional-mtime:{opaque_trace_correlation(file_id)}"
@@ -1942,6 +1968,7 @@ class TestControllerMultiPath(unittest.TestCase):
                 f"completion:{opaque_trace_correlation(file_id)}" for file_id in selected
             }, marker_attempts)
         finally:
+            release.set()
             trace.close()
 
     def test_authenticated_compact_summary_stream_and_read_follow_normal_queue(self):

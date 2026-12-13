@@ -29,7 +29,7 @@ from controller.command_cleanup import CommandProcesses
 from controller.delete import DeleteLocalProcess
 from controller.delete.delete_plan import LocalDeleteMode, LocalDeleteScope
 from controller.auxiliary_process import AuxiliaryProcess, PendingAuxiliaryStarts
-from controller import retirement_journal
+from controller import retirement_journal, stop_trace
 from controller import AutoQueue, AutoQueuePersist, Controller, ControllerPersist, ModelBuilder
 from controller.bounded_render import OrdinaryStopPeerProgress, _PositiveStatusRows
 from controller.pending_completion_floor import PendingFloorEvidence
@@ -128,6 +128,7 @@ class TestController(unittest.TestCase):
     def setUp(self):
         controller = self.controller = Controller.__new__(Controller)
         self.controller.logger = MagicMock()
+        self.controller._stop_samples = stop_trace.BoundarySampler()
         self.controller._poll_trace = PollTrace()
         self.controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
         self.controller._Controller__pending_queues = QueueDispatchRegistry()
@@ -27896,6 +27897,42 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__lftp.queue.assert_not_called()
 
+    def test_queue_does_not_wait_for_stop_trace_disk_read(self):
+        file = ModelFile("sample", False)
+        file.path_pair_id, file.remote_size = "pair", 10
+        self.controller._Controller__model.get_file.return_value = file
+        self.controller._Controller__path_pairs_by_id = {
+            "pair": SimpleNamespace(remote_path="/remote", local_path="/final")
+        }
+        self.controller._Controller__path_pair_staging_paths = {"pair": "/stage"}
+        trace = self.controller._Controller__context.breadcrumb_trace
+        trace.is_enabled.return_value = True
+        trace.is_effectively_enabled.side_effect = lambda category, level="info": category == "controller"
+        entered, release = threading.Event(), threading.Event()
+        stat = os.stat
+
+        def stalled(path, *args, **kwargs):
+            if path == os.path.join("/stage", "sample.lftp"):
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError
+            return stat(path, *args, **kwargs)
+
+        with patch("controller.controller.os.stat", side_effect=stalled):
+            self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                command = pool.submit(self.controller._Controller__process_commands)
+                try:
+                    self.assertTrue(entered.wait(2))
+                    command.result(timeout=1)
+                    self.controller._Controller__lftp.queue.assert_called_once()
+                    lock = self.controller._Controller__work_state_lock
+                    self.assertTrue(lock.acquire(False))
+                    lock.release()
+                finally:
+                    release.set()
+                    self.controller._stop_samples.worker.join(2)
+
     def test_process_commands_queue_records_sanitized_boundary_breadcrumb(self):
         file = ModelFile("dup", False)
         file.path_pair_id = "movies"
@@ -27922,6 +27959,7 @@ class TestController(unittest.TestCase):
         with patch("controller.controller.os.stat", side_effect=stat_side_effect):
             self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
             self.controller._Controller__process_commands()
+            self.controller._stop_samples.worker.join(2)
 
         boundary_calls = [call for call in breadcrumb_trace.record.call_args_list if call.args[1] == "stop_resume_boundary"]
         payload = boundary_calls[-1].args[2]
@@ -27941,6 +27979,7 @@ class TestController(unittest.TestCase):
         with patch("controller.controller.os.stat", side_effect=stat_side_effect):
             self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
             self.controller._Controller__process_commands()
+            self.controller._stop_samples.worker.join(2)
 
         boundary_calls = [call for call in breadcrumb_trace.record.call_args_list if call.args[1] == "stop_resume_boundary"]
         payload = boundary_calls[-1].args[2]
@@ -27963,6 +28002,7 @@ class TestController(unittest.TestCase):
 
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
+        self.controller._stop_samples.worker.join(2)
 
         boundary_calls = [call for call in breadcrumb_trace.record.call_args_list if call.args[1] == "stop_resume_boundary"]
         payload = boundary_calls[-1].args[2]
@@ -28021,6 +28061,7 @@ class TestController(unittest.TestCase):
         with patch("controller.controller.os.stat", side_effect=stat_side_effect):
             self.controller.queue_command(Controller.Command(Controller.Command.Action.STOP, file.file_id))
             self.controller._Controller__process_commands()
+            self.controller._stop_samples.worker.join(2)
 
         boundary_calls = [call for call in breadcrumb_trace.record.call_args_list if call.args[1] == "stop_resume_boundary"]
         payload = boundary_calls[-1].args[2]
@@ -28042,7 +28083,7 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__context.breadcrumb_trace = trace
 
-        self.controller._Controller__record_transfer_stop_breadcrumb(
+        stop_trace.transition(self.controller._Controller__context,
             "private-file-id",
             source="stop",
             marker_before=False,
@@ -28052,7 +28093,7 @@ class TestController(unittest.TestCase):
             operation_sequence=7,
             rejection_reason="none",
         )
-        self.controller._Controller__record_transfer_stop_breadcrumb(
+        stop_trace.transition(self.controller._Controller__context,
             "private-file-id",
             source="queue",
             marker_before=True,
@@ -28083,7 +28124,7 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__context.breadcrumb_trace = trace
 
-        self.controller._Controller__record_transfer_stop_breadcrumb(
+        stop_trace.transition(self.controller._Controller__context,
             "private-file-id",
             source="rollback",
             marker_before=True,
@@ -28109,10 +28150,10 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__context.breadcrumb_trace = DisabledTrace()
         with patch(
-            "controller.controller.opaque_trace_correlation",
+            "controller.stop_trace.opaque_trace_correlation",
             side_effect=AssertionError("disabled Stop trace built correlation"),
         ):
-            self.controller._Controller__record_transfer_stop_breadcrumb(
+            stop_trace.transition(self.controller._Controller__context,
                 "private-file-id",
                 source="stop",
                 marker_before=False,
@@ -28140,6 +28181,7 @@ class TestController(unittest.TestCase):
                 patch.object(Controller, "_Controller__safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)), \
                 patch("controller.controller.os.stat", side_effect=stat_side_effect):
             self.controller._Controller__recover_interrupted_downloads([remote_file])
+            self.controller._stop_samples.worker.join(2)
 
         boundary_calls = [call for call in breadcrumb_trace.record.call_args_list if call.args[1] == "stop_resume_boundary"]
         payload = boundary_calls[-1].args[2]

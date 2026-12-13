@@ -21,7 +21,6 @@ import time
 import errno
 import tempfile
 import secrets
-import re
 import sys
 from dataclasses import dataclass, replace
 
@@ -166,6 +165,7 @@ from .model_updater import (
     ModelUpdater, _AutomaticMoveBoundary, _private_terminal_target, _private_terminal_emit,
     _private_status_join_incomplete, _current_final_presentation_binding,
 )
+from . import stop_trace
 from .poll_trace import PollTrace
 from .final_leaf_inventory import FinalLeafInventory
 from .model_builder import ModelBuilder
@@ -632,14 +632,6 @@ def _lftp_executor_correlation(value: object) -> Optional[str]:
         return None
     return value
 
-_TRANSFER_STOP_TRACE_CATEGORY = "transfer.stop"
-_TRANSFER_STOP_TRACE_SCHEMA = "transfer_stop.v1"
-_TRANSFER_STOP_TRACE_SOURCES = frozenset({"stop", "queue", "rollback"})
-_TRANSFER_STOP_TRACE_OUTCOMES = frozenset({"pending", "success", "error", "rejected"})
-_TRANSFER_STOP_TRACE_REASONS = frozenset({
-    "none", "backend_error", "backend_rejected", "executor_unavailable",
-    "stale_operation", "marker_not_observed",
-})
 _QUEUE_LIFECYCLE_RESET_TRACE_SCHEMA = "fractional_mtime_redownload.queue_lifecycle_reset.v1"
 _QUEUE_TRACE_MAX_EPOCH = 2_147_483_647
 
@@ -1787,7 +1779,7 @@ class Controller:
                 except (OSError, ValueError, TypeError):
                     self.logger.warning("Could not save folder restart after clearing Stop markers", exc_info=True)
         marked = file_id in stopped
-        self.__record_transfer_stop_breadcrumb(
+        stop_trace.transition(self.__context,
             file_id, source="queue", marker_before=stopped_marked, marker_after=marked,
             backend_outcome="pending" if not idempotent and self.__uses_async_lftp_owner() else "success",
             marker_observed=not idempotent and marked, operation_sequence=operation_sequence,
@@ -1908,90 +1900,12 @@ class Controller:
                 self.__pending_queues.restore(file_id, admission.dispatch)
         self._download_starts.restore_stop(file_id, admission.download_start)
         marker_after = file_id in stopped
-        self.__record_transfer_stop_breadcrumb(
+        stop_trace.transition(self.__context,
             file_id, source="rollback", marker_before=marker_before, marker_after=marker_after,
             backend_outcome=backend_outcome, marker_observed=marker_after, operation_sequence=sequence,
             rejection_reason=rejection_reason, message="transfer_stop_marker_rollback",
             stop_poll_correlation=poll_correlation,
         )
-
-    def __record_transfer_stop_breadcrumb(
-            self,
-            file_id: Optional[str],
-            *,
-            source: str,
-            marker_before: bool,
-            marker_after: bool,
-            backend_outcome: str,
-            marker_observed: Optional[bool] = None,
-            operation_sequence: Optional[int] = None,
-            descendant_stop_markers_cleared: Optional[int] = None,
-            rejection_reason: str = "none",
-            message: str = "transfer_stop_transition",
-            stop_poll_correlation: Optional[str] = None,
-    ) -> None:
-        """Record identity-free Stop/Queue marker ordering evidence."""
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        level = "warning" if source == "rollback" else "info"
-        if not _breadcrumb_effectively_enabled(
-                breadcrumb_trace, _TRANSFER_STOP_TRACE_CATEGORY, level,
-        ):
-            return
-        if source not in _TRANSFER_STOP_TRACE_SOURCES or \
-                backend_outcome not in _TRANSFER_STOP_TRACE_OUTCOMES or \
-                rejection_reason not in _TRANSFER_STOP_TRACE_REASONS:
-            return
-        try:
-            # Correlation and all diagnostic payload work stay behind the
-            # complete category/level gate.  The file identity is never
-            # passed to the collector; only a process-local opaque digest is.
-            operation_correlation = None
-            if isinstance(file_id, str):
-                correlation_seed = file_id
-                if type(operation_sequence) is int and operation_sequence > 0:
-                    correlation_seed = "{}:{}".format(file_id, operation_sequence)
-                    operation_correlation = opaque_trace_correlation(correlation_seed)
-                else:
-                    operation_correlation = opaque_trace_correlation(correlation_seed)
-            details = {
-                "schema": _TRANSFER_STOP_TRACE_SCHEMA,
-                "transition_source": source,
-                "marker_before": bool(marker_before),
-                "marker_after": bool(marker_after),
-                "backend_outcome": backend_outcome,
-                "marker_observed": (
-                    marker_observed if isinstance(marker_observed, bool) else None
-                ),
-                "operation_correlation": operation_correlation,
-                "operation_sequence": (
-                    operation_sequence
-                    if type(operation_sequence) is int and operation_sequence > 0
-                    else None
-                ),
-                "rejection_reason": rejection_reason,
-            }
-            if type(descendant_stop_markers_cleared) is int and \
-                    0 <= descendant_stop_markers_cleared <= 2_147_483_647:
-                details["descendant_stop_markers_cleared"] = descendant_stop_markers_cleared
-            self.__record_breadcrumb(
-                stage="transfer_stop",
-                message=message,
-                details=details,
-                event_type="state_transition",
-                corr_id=(
-                    "transfer-stop:{}".format(operation_correlation)
-                    if operation_correlation is not None
-                    else "transfer-stop:aggregate"
-                ),
-                flow_id=(stop_poll_correlation if isinstance(stop_poll_correlation, str) and
-                         re.fullmatch(r"lftp-poll:[0-9a-f]{16}", stop_poll_correlation) else None),
-                trace_scope="flow" if operation_correlation is not None else "aggregate",
-                category=_TRANSFER_STOP_TRACE_CATEGORY,
-                level=level,
-            )
-        except Exception:
-            # Diagnostics must never affect marker/lifecycle or backend work.
-            self.logger.debug("Ignoring transfer Stop breadcrumb failure", exc_info=True)
 
     def __notify_stop_callbacks(self, callbacks: Sequence[StopCallback], success: bool,
                                 message: str = "", status: int = 409) -> None:
@@ -2049,7 +1963,7 @@ class Controller:
                 getattr(self, "_Controller__path_pair_refresh_requested", False):
             self.__notify_stop_callbacks(callbacks, False, "Stop was superseded", 409)
             return
-        self.__record_transfer_stop_breadcrumb(
+        stop_trace.transition(self.__context,
             intent.file_id, source="stop", marker_before=stop.admission.marker_before,
             marker_after=True, backend_outcome="success", marker_observed=True,
             rejection_reason="none", message="transfer_stop_marker_transition",
@@ -2164,7 +2078,7 @@ class Controller:
             return
         marked = file_id in self.__persist.stopped_file_names
         if action == "stop" or marked:
-            self.__record_transfer_stop_breadcrumb(
+            stop_trace.transition(self.__context,
                 file_id, source=action, marker_before=marked, marker_after=marked, marker_observed=marked,
                 backend_outcome=completion.outcome if completion.failed else "success",
                 operation_sequence=getattr(operation, "operation_sequence", None),
@@ -3888,6 +3802,7 @@ class Controller:
         if startup_validation_error is not None:
             raise ControllerError(startup_validation_error)
         self.logger.debug("Starting controller")
+        self._stop_samples = stop_trace.BoundarySampler()
         # A restarted controller must not reuse scan authority from an earlier
         # process generation.
         self.__child_resumes.clear()
@@ -4096,6 +4011,8 @@ class Controller:
 
     def exit(self):
         self.logger.debug("Exiting controller")
+        if (sampler := getattr(self, "_stop_samples", None)) is not None:
+            sampler.close()
         if self.__started or getattr(self, "_Controller__startup_failed", False):
             self.__command_processes.begin_close(self.__command_state_lock(), self.__clear_cancelled_delete_stop)
         with self.__work_state_lock:
@@ -4730,44 +4647,7 @@ class Controller:
         file: Optional[ModelFile],
         details: Optional[dict[str, object]] = None,
     ) -> None:
-        """Record stream breadcrumbs without exposing local/remote paths."""
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        if not _breadcrumb_effectively_enabled(breadcrumb_trace, "model_stream", "info"):
-            return
-        metadata = self.get_stop_resume_trace_metadata(file)
-        if not isinstance(metadata, dict):
-            return
-        supplied_details = details if isinstance(details, dict) else {}
-        supplied_corr_id = supplied_details.get("corr_id")
-        supplied_file_id = supplied_details.get("file_id")
-        corr_id = supplied_corr_id if isinstance(supplied_corr_id, str) else (
-            metadata.get("corr_id") if isinstance(metadata.get("corr_id"), str) else None
-        )
-        file_id = supplied_file_id if isinstance(supplied_file_id, str) else (
-            metadata.get("file_id") if isinstance(metadata.get("file_id"), str) else None
-        )
-        safe_details: dict[str, object] = {
-            "cycle": supplied_details.get("cycle", metadata.get("cycle")),
-            "corr_id": corr_id,
-            "file_id": file_id,
-        }
-        safe_details.update(supplied_details)
-        try:
-            breadcrumb_trace.record(
-                "model_stream",
-                "stop_resume_trace_{}".format(stage),
-                safe_details,
-                stage="model_stream_{}".format(stage),
-                event_type="diagnostic",
-                corr_id=corr_id,
-                file_id=file_id,
-                trace_scope="flow",
-                category="model_stream",
-                level="info",
-            )
-        except Exception:
-            # Diagnostics must never affect SSE/model delivery.
-            self.logger.debug("Ignoring model stream breadcrumb failure", exc_info=True)
+        stop_trace.stream(self.__context, self.get_stop_resume_trace_metadata, stage, file, details)
 
     def add_model_listener(self, listener: IModelListener):
         """
@@ -5258,117 +5138,12 @@ class Controller:
             out_dir_path_fallback=out_dir_path_fallback,
         )
 
-    def __get_stop_resume_trace_file_details(
-        self, path: Optional[str], include_allocated_size: bool = False
-    ) -> dict[str, object]:
-        if path is None:
-            return {
-                "exists": False,
-                "size": None,
-                "mtime": None,
-                "allocated_size": None
-            }
-
-        try:
-            stat_result = os.stat(path)
-        except (OSError, TypeError, ValueError):
-            return {
-                "exists": False,
-                "size": None,
-                "mtime": None,
-                "allocated_size": None
-            }
-
-        details: dict[str, object] = {
-            "exists": True,
-            "size": stat_result.st_size,
-            "mtime": stat_result.st_mtime,
-            "allocated_size": None
-        }
-        if include_allocated_size:
-            blocks = getattr(stat_result, "st_blocks", None)
-            if blocks is not None:
-                try:
-                    details["allocated_size"] = int(blocks) * 512
-                except (TypeError, ValueError, OverflowError):
-                    details["allocated_size"] = None
-        return details
-
-    def __log_stop_resume_trace(self,
-                                reason: str,
-                                file_id: str,
-                                file_name: str,
-                                path_pair_id: Optional[str] = None,
-                                is_dir: bool = False,
-                                current_state: Optional[object] = None,
-                                remote_base_dir_path: Optional[str] = None,
-                                local_base_dir_path: Optional[str] = None,
-                                stopped_marked: bool = False):
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        if not _breadcrumb_effectively_enabled(breadcrumb_trace, "controller", "info"):
-            return
-        # Older test/compatibility traces can expose an unconfigured effective
-        # gate alongside an explicit global gate.  Do not touch staging
-        # artifacts solely to build this optional boundary diagnostic when the
-        # latter has disabled tracing.
-        effective_gate = getattr(breadcrumb_trace, "is_effectively_enabled", None)
-        if callable(effective_gate):
-            try:
-                effective_result = effective_gate("controller", "info")
-            except Exception:
-                return
-            if not isinstance(effective_result, bool):
-                global_gate = getattr(breadcrumb_trace, "is_enabled", None)
-                if callable(global_gate):
-                    try:
-                        global_result = global_gate()
-                    except Exception:
-                        return
-                    if isinstance(global_result, bool) and not global_result:
-                        return
-
-        temp_path = None
-        sidecar_path = None
-        try:
-            if local_base_dir_path is not None and not is_dir:
-                temp_path = os.path.join(local_base_dir_path, file_name + Constants.LFTP_TEMP_FILE_SUFFIX)
-                sidecar_path = temp_path + ".lftp-pget-status"
-            temp_details = self.__get_stop_resume_trace_file_details(temp_path, include_allocated_size=True)
-            sidecar_details = self.__get_stop_resume_trace_file_details(sidecar_path)
-        except Exception:
-            # A diagnostic probe must never interfere with the command path.
-            return
-        # Keep boundary records safe for post-hoc diagnostics: canonical file
-        # identity and scalar filesystem facts are useful, while local/remote
-        # paths, command data, and credentials are intentionally omitted.
-        try:
-            breadcrumb_trace.record(
-                "controller",
-                "stop_resume_boundary",
-                {
-                    "reason": reason,
-                    "file_id": file_id,
-                    "path_pair_id": path_pair_id,
-                    "current_state": current_state,
-                    "is_dir": is_dir,
-                    "stopped_marked": stopped_marked,
-                    "temp": temp_details,
-                    "sidecar": sidecar_details,
-                },
-                stage="controller_boundary_{}".format(reason),
-                event_type="diagnostic",
-                corr_id="stop-resume:{}:{}".format(
-                    file_id,
-                    getattr(self, "_Controller__stop_resume_trace_cycle_id", 0),
-                ),
-                file_id=file_id,
-                trace_scope="flow",
-                category="controller",
-                level="info",
-            )
-        except Exception:
-            # Diagnostics must never alter transfer commands or model delivery.
-            self.logger.debug("Ignoring stop/resume boundary breadcrumb failure", exc_info=True)
+    def __observe_stop_boundary(self, reason: str, file_id: str, name: str, pair: str | None,
+                                directory: bool, state: object, local: str | None, marked: bool) -> None:
+        sampler = getattr(self, "_stop_samples", None)
+        if sampler is not None:
+            sampler.observe(self.__context, getattr(self, "_Controller__stop_resume_trace_cycle_id", 0),
+                            reason, file_id, name, pair, directory, state, local, marked)
 
     def __record_breadcrumb(self,
                             stage: str,
@@ -9004,8 +8779,8 @@ class Controller:
             sequence = self.__pending_queues.next_sequence(file_id)
             identity = checkpoint.source_identity
             permission = self.__file_resume_permission(file_id, is_dir, identity)
-            self.__log_stop_resume_trace(
-                "recover_interrupted_download", file_id, name, pair_id, is_dir, None, remote_path, staging_path, False,
+            self.__observe_stop_boundary(
+                "recover_interrupted_download", file_id, name, pair_id, is_dir, None, staging_path, False,
             )
             exclusions = self.__transfer_exclude_patterns(file_id, is_dir, None, path_pair_id=pair_id)
 
@@ -10327,12 +10102,12 @@ class Controller:
         file_id, folder = file.file_id, launch.folder_resume
         lifecycle_before = None
         if launch.transfer_paths is not None:
-            _, _, remote_base, local_base = launch.transfer_paths
+            local_base = launch.transfer_paths[3]
             lifecycle_before = self._download_starts.snapshot(file_id)
             with suppress(Exception):
-                self.__log_stop_resume_trace(
+                self.__observe_stop_boundary(
                     "stop", file_id, file.name, file.path_pair_id, file.is_dir, getattr(file.state, "name", file.state),
-                    remote_base, local_base, launch.marker_before,
+                    local_base, launch.marker_before,
                 )
         if not launch.durable and folder is not None and \
                 not self.__write_folder_resume_intent(folder[0], None, stopped_id=file_id):
@@ -10383,7 +10158,7 @@ class Controller:
             self.__advance_transfer_lifecycle(file_id)
             self.__next_lftp_status_poll_at = None
             self.__lftp_idle_status_authoritative = False
-            self.__record_transfer_stop_breadcrumb(
+            stop_trace.transition(self.__context,
                 file_id, source="stop", marker_before=admission.marker_before, marker_after=True,
                 backend_outcome="success", marker_observed=True, rejection_reason="none",
                 message="transfer_stop_pending_completion",
@@ -10437,7 +10212,7 @@ class Controller:
                 fail(command, dispatch.error, dispatch.status, file)
                 return
 
-            self.__record_transfer_stop_breadcrumb(
+            stop_trace.transition(self.__context,
                 file_id, source="stop", marker_before=admission.marker_before, marker_after=True,
                 backend_outcome=dispatch.outcome, marker_observed=True, operation_sequence=sequence,
                 message="transfer_stop_marker_transition", stop_poll_correlation=poll_correlation,
@@ -10807,7 +10582,7 @@ class Controller:
         )
         if submission in (QueueSubmission.ASYNC_SUBMITTED, QueueSubmission.EXECUTOR_UNAVAILABLE):
             sent = submission is QueueSubmission.ASYNC_SUBMITTED
-            self.__record_transfer_stop_breadcrumb(
+            stop_trace.transition(self.__context,
                 file_id, source="queue", marker_before=stopped_marked, marker_after=stopped_marked,
                 backend_outcome="pending" if sent else "rejected", marker_observed=stopped_marked,
                 operation_sequence=sequence, rejection_reason="none" if sent else "executor_unavailable",
@@ -11658,14 +11433,13 @@ class Controller:
         )
         if stopped_marked is None:
             return
-        self.__log_stop_resume_trace(
+        self.__observe_stop_boundary(
             "queue_after_stop" if stopped_marked else "queue_fresh",
             file.file_id,
             file.name,
             file.path_pair_id,
             file.is_dir,
             getattr(file.state, "name", file.state),
-            path_pair.remote_path if path_pair else None,
             local_base_dir_path,
             stopped_marked
         )
