@@ -4,6 +4,7 @@ import builtins
 import importlib.util
 import unittest
 import logging
+from controller.root_move_retries import RootMoveRetries
 from controller import private_observation, private_status_writer
 import json
 import os
@@ -73,7 +74,6 @@ from controller.model_updater import (
     _ModelUpdateDurationSpan,
     _ModelUpdateStageTimer,
     _ModelUpdateTimedModelLock,
-    _MoveRetryRebuildGate,
     _AutomaticMoveBoundary,
     _bounded_child_finalization_epoch,
     _filter_actionable_move_retry_ids,
@@ -162,7 +162,6 @@ def _load_breadcrumb_spool_capture_modules():
 
 class _SynchronousStatusController(SimpleNamespace):
     _clear_move_retry_state = Controller._clear_move_retry_state
-    _reset_move_retry_rebuild_gate = Controller._reset_move_retry_rebuild_gate
     _discard_pending_completion_admission = Controller._discard_pending_completion_admission
     _Controller__clear_lftp_status_authority = Controller._Controller__clear_lftp_status_authority
 
@@ -2700,95 +2699,6 @@ class TestModelUpdater(unittest.TestCase):
             call(DURATION_MODEL_UPDATE_TRACE_FINALIZATION, (DURATION_MODEL_UPDATE_TRACE_FINALIZATION,)),
         ], diagnostics.finish_duration.call_args_list)
 
-    def test_move_retry_rebuild_gate_is_edge_triggered_and_rearms_after_future_due(self):
-        gate = _MoveRetryRebuildGate()
-        now = datetime.now()
-        failure_counts = {"retry": 1}
-        retry_due = {}
-
-        self.assertEqual(["retry"], gate.due_ids(failure_counts, retry_due, 4, now))
-        self.assertEqual([], gate.due_ids(failure_counts, retry_due, 4, now))
-
-        retry_due["retry"] = now + timedelta(seconds=10)
-        self.assertEqual([], gate.due_ids(failure_counts, retry_due, 4, now))
-        retry_due["retry"] = now - timedelta(seconds=1)
-        self.assertEqual(["retry"], gate.due_ids(failure_counts, retry_due, 4, now))
-
-        failure_counts.clear()
-        self.assertEqual([], gate.due_ids(failure_counts, retry_due, 4, now))
-
-    def test_move_retry_gate_detects_due_token_change_without_intermediate_tick(self):
-        gate = _MoveRetryRebuildGate()
-        now = datetime.now()
-        failure_counts = {"retry": 1}
-        self.assertEqual(["retry"], gate.due_ids(failure_counts, {}, 4, now))
-
-        # A failed attempt writes a new future due time while the controller
-        # is busy.  The next observation is already past that due time.
-        retry_due = {"retry": now + timedelta(seconds=10)}
-        later = now + timedelta(seconds=20)
-        self.assertEqual(["retry"], gate.due_ids(failure_counts, retry_due, 4, later))
-
-    def test_deferred_attempt_stays_retryable_without_repeated_idle_rebuilds(self):
-        gate = _MoveRetryRebuildGate()
-        now = datetime.now()
-        failure_counts = {"retry": 1}
-        self.assertEqual(["retry"], gate.due_ids(failure_counts, {}, 4, now))
-        gate.record_attempt("retry", consume_budget=False)
-        self.assertEqual([], gate.due_ids(failure_counts, {}, 4, now))
-        self.assertEqual([], gate.due_ids(failure_counts, {}, 4, now))
-        self.assertEqual(["retry"], gate.due_ids(
-            failure_counts, {"retry": now - timedelta(seconds=1)}, 4, now
-        ))
-
-    def test_move_retry_gate_resets_when_an_identical_marker_is_recreated(self):
-        gate = _MoveRetryRebuildGate()
-        now = datetime.now()
-        failure_counts = {"retry": 1}
-
-        self.assertEqual(["retry"], gate.due_ids(failure_counts, {}, 4, now))
-        self.assertEqual([], gate.due_ids(failure_counts, {}, 4, now))
-
-        # The marker can be removed and recreated before the next updater
-        # observation.  Explicit lifecycle reset must not suppress the new
-        # marker merely because its persisted token is identical.
-        gate.reset("retry")
-        failure_counts.clear()
-        failure_counts["retry"] = 1
-        self.assertEqual(["retry"], gate.due_ids(failure_counts, {}, 4, now))
-
-        deferred_ids = {"retry"}
-        pending_ids = {"retry"}
-        self.assertEqual(["retry"], gate.deferred_recovery_ids(
-            failure_counts, {}, deferred_ids, pending_ids, 4, now
-        ))
-        self.assertEqual([], gate.deferred_recovery_ids(
-            failure_counts, {}, deferred_ids, pending_ids, 4, now
-        ))
-        gate.reset("retry")
-        self.assertEqual(["retry"], gate.deferred_recovery_ids(
-            failure_counts, {}, deferred_ids, pending_ids, 4, now
-        ))
-
-    def test_deferred_recovery_gate_is_edge_triggered_and_rearms_on_token_change(self):
-        gate = _MoveRetryRebuildGate()
-        now = datetime.now()
-        failure_counts = {"retry": 0}
-        retry_due = {}
-        deferred_ids = {"retry"}
-        pending_ids = {"retry"}
-
-        self.assertEqual(["retry"], gate.deferred_recovery_ids(
-            failure_counts, retry_due, deferred_ids, pending_ids, 4, now
-        ))
-        self.assertEqual([], gate.deferred_recovery_ids(
-            failure_counts, retry_due, deferred_ids, pending_ids, 4, now
-        ))
-        failure_counts["retry"] = 1
-        self.assertEqual(["retry"], gate.deferred_recovery_ids(
-            failure_counts, retry_due, deferred_ids, pending_ids, 4, now
-        ))
-
     def test_rebuild_reason_attribution_is_fixed_and_fail_closed(self):
         builder = MagicMock()
         diagnostics = MagicMock()
@@ -2821,16 +2731,16 @@ class TestModelUpdater(unittest.TestCase):
         builder = MagicMock()
         builder.has_unresolved_staging_collision.return_value = False
         builder.has_complete_local_coverage.return_value = True
-        gate = _MoveRetryRebuildGate()
+        gate = RootMoveRetries()
         now = datetime.now()
         failure_counts = {"retry": 1}
 
-        first_due = gate.due_ids(failure_counts, {}, 4, now)
+        first_due = gate.due_ids(failure_counts, 4, now)
         actionable, collisions = _filter_actionable_move_retry_ids(builder, first_due)
         self.assertEqual(["retry"], actionable)
         self.assertEqual(set(), collisions)
 
-        second_due = gate.due_ids(failure_counts, {}, 4, now)
+        second_due = gate.due_ids(failure_counts, 4, now)
         actionable, collisions = _filter_actionable_move_retry_ids(builder, second_due)
         self.assertEqual([], actionable)
         self.assertEqual(set(), collisions)
@@ -11248,7 +11158,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__path_pairs_by_id = {"pair-a": MagicMock(), "pair-b": MagicMock()}
         retry_id = ModelFile.build_file_id("retry.bin", "pair-b")
         controller._Controller__persist.move_failure_counts = {retry_id: 1}
-        controller._Controller__move_retry_due = {retry_id: datetime.now() + timedelta(minutes=1)}
+        controller._root_retries = RootMoveRetries(due={retry_id: datetime.now() + timedelta(minutes=1)})
         controller._Controller__context.performance_diagnostics = PerformanceDiagnosticsCollector(lambda: True)
 
         ModelUpdater(controller).update()
@@ -18518,7 +18428,7 @@ class TestModelUpdater(unittest.TestCase):
             ModelUpdater(controller).update()
         self.assertEqual(1, controller._Controller__move_from_staging.call_count)
 
-        controller._Controller__move_retry_due[file_id] = datetime.now() - timedelta(seconds=1)
+        controller._root_retries.due[file_id] = datetime.now() - timedelta(seconds=1)
         with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
         self.assertEqual(2, controller._Controller__move_from_staging.call_count)
@@ -18601,7 +18511,7 @@ class TestModelUpdater(unittest.TestCase):
 
                 for failure in range(1, limit + 1):
                     if failure > 1:
-                        controller._Controller__move_retry_due[file_id] = datetime.now() - timedelta(seconds=1)
+                        controller._root_retries.due[file_id] = datetime.now() - timedelta(seconds=1)
                     builder.request_rebuild()
                     updater.update()
                     self.assertEqual(failure, persist.move_failure_counts[file_id])
@@ -18802,7 +18712,7 @@ class TestModelUpdater(unittest.TestCase):
         with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]), \
                 patch("controller.model_updater.force_scan_with_caller") as scan_request:
             updater.update()
-            self.assertIn(file_id, controller._Controller__deferred_move_file_ids)
+            self.assertIn(file_id, controller._root_retries.deferred)
             self.assertEqual("moving", Controller._model_record_visible_state(model.get_file(file_id)))
             self.assertNotIn(file_id, controller._Controller__persist.downloaded_file_names)
             controller._release_move_attempt.assert_called_once_with(file_id, True)
@@ -18827,7 +18737,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(3, move.call_count)
         self.assertEqual({file_id}, controller._Controller__persist.downloaded_file_names)
         self.assertEqual("downloaded", Controller._model_record_visible_state(model.get_file(file_id)))
-        self.assertNotIn(file_id, controller._Controller__deferred_move_file_ids)
+        self.assertNotIn(file_id, controller._root_retries.deferred)
 
     def test_v092_pending_completion_publishes_moving_through_unlocked_copy(self):
         controller = self._make_v092_pending_completion_controller()

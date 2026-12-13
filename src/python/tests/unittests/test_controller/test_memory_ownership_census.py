@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+from controller.root_move_retries import RootMoveRetries
 from controller import Controller, ModelBuilder
 from controller.ownership_census import (
     _CompactIdSet, OwnershipRoot, build_ownership_census,
@@ -32,8 +33,7 @@ class TestMemoryOwnershipCensus(unittest.TestCase):
         self.controller._Controller__pending_completion_file_names = set()
         self.controller._Controller__pending_extract_file_ids = set()
         self.controller._Controller__pending_validation_file_ids = set()
-        self.controller._Controller__move_retry_due = {}
-        self.controller._Controller__deferred_move_file_ids = set()
+        self.controller._root_retries = RootMoveRetries()
         self.controller._Controller__malformed_status_only_file_ids = set()
         self.controller._Controller__pending_auto_purge_file_ids = set()
 

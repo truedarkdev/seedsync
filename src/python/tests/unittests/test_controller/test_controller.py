@@ -4,6 +4,7 @@ import errno
 import os
 import json
 import logging
+from controller.root_move_retries import RootMoveRetries
 from controller.model_query import ModelReads
 from controller.queue_admission import ChildQueueGuard, LftpQueueResult
 from controller import private_observation
@@ -163,10 +164,9 @@ class TestController(unittest.TestCase):
         self.controller._Controller__prev_downloading_file_names = set()
         self.controller._Controller__pending_completion_file_names = set()
         self.controller._Controller__pending_completion_progress = new_completion_progress()
-        self.controller._Controller__move_retry_due = {}
+        self.controller._root_retries = RootMoveRetries()
         self.controller._Controller__move_attempt_reservations = {}
         self.controller._Controller__move_attempt_lock = Lock()
-        self.controller._Controller__deferred_move_file_ids = set()
         self.controller._Controller__pending_auto_purge_file_ids = set()
         self.controller._Controller__context = MagicMock()
         self.controller._Controller__context.status.controller = MagicMock()
@@ -7068,8 +7068,8 @@ class TestController(unittest.TestCase):
         keep_id = ModelFile.build_file_id("keep", None)
         stale_id = ModelFile.build_file_id("stale", None)
         self.controller._Controller__persist.move_failure_counts = {keep_id: 4, stale_id: 4}
-        self.controller._Controller__move_retry_due = {stale_id: datetime.now()}
-        self.controller._Controller__deferred_move_file_ids = {stale_id}
+        self.controller._root_retries.due = {stale_id: datetime.now()}
+        self.controller._root_retries.deferred = {stale_id}
         self.controller._Controller__move_attempt_reservations = {stale_id: object()}
         self.controller._Controller__model_builder.has_changes.return_value = True
         self.controller._Controller__model_builder.build_model.return_value = self.controller._Controller__model
@@ -7085,8 +7085,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__update_model()
 
         self.assertEqual({keep_id: 4}, self.controller._Controller__persist.move_failure_counts)
-        self.assertNotIn(stale_id, self.controller._Controller__move_retry_due)
-        self.assertNotIn(stale_id, self.controller._Controller__deferred_move_file_ids)
+        self.assertNotIn(stale_id, self.controller._root_retries.due)
+        self.assertNotIn(stale_id, self.controller._root_retries.deferred)
         self.assertIn(stale_id, self.controller._Controller__move_attempt_reservations)
 
     def test_update_model_forwards_stopped_file_names(self):
@@ -25686,10 +25686,10 @@ class TestController(unittest.TestCase):
         controller = self.controller
         persist = controller._Controller__persist
         persist.move_failure_counts = {target: 3, peer: 4}
-        controller._Controller__move_retry_rebuild_gate = MagicMock()
-        controller._Controller__deferred_move_file_ids = {target, peer}
+        controller._root_retries.deferred = {target, peer}
         when = datetime.now()
-        controller._Controller__move_retry_due = {target: when, peer: when}
+        controller._root_retries.due = {target: when, peer: when}
+        self.assertEqual([target], controller._root_retries.due_ids(persist.move_failure_counts, 4, when))
         controller._Controller__pending_completion_file_names = {
             ("movie.mkv", "movies", "Movies"), ("movie.mkv", "movies", "Old name"), peer_entry,
         }
@@ -25699,9 +25699,9 @@ class TestController(unittest.TestCase):
         controller._discard_pending_completion_admission(target)
 
         self.assertEqual({target: 3, peer: 4}, persist.move_failure_counts)
-        controller._Controller__move_retry_rebuild_gate.reset.assert_called_once_with(target)
-        self.assertEqual({peer}, controller._Controller__deferred_move_file_ids)
-        self.assertEqual({peer: when}, controller._Controller__move_retry_due)
+        self.assertEqual([target], controller._root_retries.due_ids(persist.move_failure_counts, 4, when))
+        self.assertEqual({peer}, controller._root_retries.deferred)
+        self.assertEqual({peer: when}, controller._root_retries.due)
         self.assertEqual({peer_entry}, controller._Controller__pending_completion_file_names)
         self.assertEqual({peer}, controller._Controller__pending_completion_authority_rebuild_ids)
 
@@ -25760,8 +25760,8 @@ class TestController(unittest.TestCase):
         seed_completion_progress(self.controller, counters={file.file_id: (100, 1000)})
         seed_completion_progress(self.controller, overlay_ids={file.file_id})
         seed_completion_progress(self.controller, publications={})
-        self.controller._Controller__move_retry_due[file.file_id] = datetime.now() + timedelta(seconds=30)
-        self.controller._Controller__deferred_move_file_ids.add(file.file_id)
+        self.controller._root_retries.due[file.file_id] = datetime.now() + timedelta(seconds=30)
+        self.controller._root_retries.deferred.add(file.file_id)
         self.controller._Controller__move_attempt_reservations[file.file_id] = object()
         self.controller._Controller__persist.final_move_succeeded_file_names.add(file.file_id)
         callback = MagicMock()
@@ -25773,8 +25773,8 @@ class TestController(unittest.TestCase):
 
         callback.on_success.assert_called_once_with()
         self.assertNotIn(file.file_id, self.controller._Controller__persist.move_failure_counts)
-        self.assertNotIn(file.file_id, self.controller._Controller__move_retry_due)
-        self.assertNotIn(file.file_id, self.controller._Controller__deferred_move_file_ids)
+        self.assertNotIn(file.file_id, self.controller._root_retries.due)
+        self.assertNotIn(file.file_id, self.controller._root_retries.deferred)
         self.assertIn(file.file_id, self.controller._Controller__move_attempt_reservations)
         self.assertEqual(set(), self.controller._Controller__pending_completion_file_names)
         self.assertNotIn(file.file_id, self.controller._Controller__pending_completion_authority_rebuild_ids)
@@ -25939,14 +25939,14 @@ class TestController(unittest.TestCase):
         observed_delays = []
         for expected_count in range(1, 5):
             if expected_count > 1:
-                self.controller._Controller__move_retry_due[terminal.file_id] = datetime.now() - timedelta(seconds=1)
+                self.controller._root_retries.due[terminal.file_id] = datetime.now() - timedelta(seconds=1)
             self.controller._Controller__update_model()
             self.assertEqual(
                 expected_count,
                 self.controller._Controller__persist.move_failure_counts[terminal.file_id],
             )
             if expected_count < 4:
-                due = self.controller._Controller__move_retry_due[terminal.file_id]
+                due = self.controller._root_retries.due[terminal.file_id]
                 observed_delays.append(round((due - datetime.now()).total_seconds()))
                 # The unchanged future timestamp is stable: it must not
                 # consume another retry before the scheduled authority edge.
@@ -25958,7 +25958,7 @@ class TestController(unittest.TestCase):
 
         self.assertEqual([2, 10, 30], observed_delays)
         self.assertEqual(5, self.controller._Controller__move_from_staging.call_count)
-        self.assertNotIn(terminal.file_id, self.controller._Controller__move_retry_due)
+        self.assertNotIn(terminal.file_id, self.controller._root_retries.due)
 
     @patch("controller.model_updater.ModelDiffUtil.diff_models")
     def test_automatic_move_conflict_stays_pending_and_consumes_failure_budget(self, diff_models):
@@ -25991,7 +25991,7 @@ class TestController(unittest.TestCase):
         self.assertNotIn(terminal.file_id, self.controller._Controller__persist.downloaded_file_names)
         self.assertIn(completion_entry, self.controller._Controller__pending_completion_file_names)
 
-        self.controller._Controller__move_retry_due[terminal.file_id] = datetime.now() - timedelta(seconds=1)
+        self.controller._root_retries.due[terminal.file_id] = datetime.now() - timedelta(seconds=1)
         self.controller._Controller__update_model()
         self.assertEqual(2, self.controller._Controller__persist.move_failure_counts[terminal.file_id])
         self.assertNotIn(terminal.file_id, self.controller._Controller__persist.downloaded_file_names)
@@ -26062,7 +26062,7 @@ class TestController(unittest.TestCase):
         release_id = ModelFile.build_file_id(*pending_entry[:2])
         self.controller._Controller__pending_completion_file_names = {pending_entry}
         self.controller._Controller__persist.move_failure_counts = {release_id: 1}
-        self.controller._Controller__deferred_move_file_ids.add(release_id)
+        self.controller._root_retries.deferred.add(release_id)
         self.controller._Controller__move_from_staging = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED
         )
@@ -26072,7 +26072,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__move_from_staging.assert_not_called()
         self.assertEqual({pending_entry}, self.controller._Controller__pending_completion_file_names)
         self.assertEqual({release_id: 1}, self.controller._Controller__persist.move_failure_counts)
-        self.assertIn(release_id, self.controller._Controller__deferred_move_file_ids)
+        self.assertIn(release_id, self.controller._root_retries.deferred)
         self.assertNotIn(release_id, self.controller._Controller__persist.downloaded_file_names)
 
         active_clean = SystemFile("release", 10, True)
@@ -26083,7 +26083,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__move_from_staging.assert_called_once_with("release", None)
         self.assertEqual(set(), self.controller._Controller__pending_completion_file_names)
         self.assertEqual({}, self.controller._Controller__persist.move_failure_counts)
-        self.assertNotIn(release_id, self.controller._Controller__deferred_move_file_ids)
+        self.assertNotIn(release_id, self.controller._root_retries.deferred)
         self.assertIn(release_id, self.controller._Controller__persist.downloaded_file_names)
 
     def test_model_updater_waits_for_fresh_healthy_empty_status_before_terminalizing_collision(self):
@@ -26135,7 +26135,7 @@ class TestController(unittest.TestCase):
         self.assertNotIn(release.file_id, self.controller._Controller__persist.move_failure_counts)
         self.assertIn(pending_entry, self.controller._Controller__pending_completion_file_names)
         self.assertNotIn(release.file_id, self.controller._Controller__persist.downloaded_file_names)
-        self.assertNotIn(release.file_id, self.controller._Controller__move_retry_due)
+        self.assertNotIn(release.file_id, self.controller._root_retries.due)
 
         self.controller._Controller__lftp.last_status_poll_healthy = True
         self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
@@ -26389,11 +26389,14 @@ class TestController(unittest.TestCase):
             ModelUpdater(self.controller).update()
             ModelUpdater(self.controller).update()
             self.assertEqual(1, build_model.call_count)
-            self.controller._Controller__move_retry_due["retry"] = datetime.now() + timedelta(seconds=10)
+            self.controller._root_retries.due["retry"] = datetime.now() + timedelta(seconds=10)
             ModelUpdater(self.controller).update()
-            self.controller._Controller__move_retry_due["retry"] = datetime.now() - timedelta(seconds=1)
+            self.controller._root_retries.due["retry"] = datetime.now() - timedelta(seconds=1)
             ModelUpdater(self.controller).update()
             self.assertEqual(2, build_model.call_count)
+            # Once consumed, that same deadline must not spin the idle scheduler.
+            self.assertGreater(self.controller.next_process_delay_seconds(active=False), 0)
+
 
     @patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[])
     def test_model_updater_retries_deferred_pending_after_fresh_healthy_poll_without_model_diff(
@@ -26428,7 +26431,7 @@ class TestController(unittest.TestCase):
                 self.controller._Controller__persist.move_failure_counts = {
                     release_id: initial_count,
                 }
-                self.controller._Controller__deferred_move_file_ids = {release_id}
+                self.controller._root_retries.deferred = {release_id}
                 self.controller._Controller__move_from_staging = MagicMock(
                     side_effect=[
                         Controller.MoveFromStagingResult.DEFERRED,
@@ -26470,7 +26473,7 @@ class TestController(unittest.TestCase):
                 self.assertEqual(3, self.controller._Controller__move_from_staging.call_count)
                 self.assertNotIn(pending_entry, self.controller._Controller__pending_completion_file_names)
                 self.assertNotIn(release_id, self.controller._Controller__persist.move_failure_counts)
-                self.assertNotIn(release_id, self.controller._Controller__deferred_move_file_ids)
+                self.assertNotIn(release_id, self.controller._root_retries.deferred)
 
     def test_model_updater_does_not_trigger_for_collision_with_partial_remote_leaf_and_active_extra(self):
         mtime_ns = 1786400003000000000

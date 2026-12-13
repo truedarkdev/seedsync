@@ -86,6 +86,7 @@ from .queue_retry import (
     DeferredQueueIntent, DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueWaiter, InitialScanHandoff, InitialScanWait,
     StagingQueueScanWait as _StagingQueueScanWait, is_recoverable_initial_local_failure,
 )
+from .root_move_retries import RootMoveRetries
 from .child_placement_retries import ChildPlacementRetries
 from .child_resume import (
     CensusRoots, ChildQueueSource, ChildResume, ChildResumeControls, ChildResumeEvidence, ChildResumeOwner, ScanToken,
@@ -531,9 +532,8 @@ class Controller:
     __pending_completion_file_names: set[tuple[str, Optional[str], Optional[str]]]
     __pending_completion_authority_rebuild_ids: set[str]
     __pending_completion_progress: PendingCompletionProgress
-    __move_retry_due: dict[str, datetime]
+    _root_retries: RootMoveRetries
     __move_attempt_reservations: dict[str, object]
-    __deferred_move_file_ids: set[str]
     __malformed_status_only_file_ids: set[str]
     __pending_auto_purge_file_ids: set[str]
     __last_lftp_statuses: Optional[list[LftpJobStatus]]
@@ -566,11 +566,9 @@ class Controller:
     _Controller__pending_completion_file_names: set[tuple[str, Optional[str], Optional[str]]]
     _Controller__pending_completion_authority_rebuild_ids: set[str]
     _Controller__pending_completion_progress: PendingCompletionProgress
-    _Controller__move_retry_due: dict[str, datetime]
     _Controller__move_attempt_lock: Lock
     __copy_ownership: Optional[MoveCopyOwnership] = None
     _Controller__move_attempt_reservations: dict[str, object]
-    _Controller__deferred_move_file_ids: set[str]
     _Controller__malformed_status_only_file_ids: set[str]
     _Controller__pending_auto_purge_file_ids: set[str]
     _Controller__last_lftp_statuses: Optional[list[LftpJobStatus]]
@@ -952,11 +950,10 @@ class Controller:
         self.__pending_completion_file_names = set()
         self.__pending_completion_authority_rebuild_ids = set()
         self.__pending_completion_progress = PendingCompletionProgress()
-        self.__move_retry_due = {}
+        self._root_retries = RootMoveRetries()
         self.__child_retries = ChildPlacementRetries(self.__MOVE_RETRY_DELAYS)
         self.__move_attempt_reservations = {}
         self.__move_attempt_lock = Lock()
-        self.__deferred_move_file_ids = set()
         self.__malformed_status_only_file_ids = set()
         self.__pending_auto_purge_file_ids = set()
         self.__last_lftp_statuses = []
@@ -1533,10 +1530,7 @@ class Controller:
         # intentionally at-least-once: LFTP acknowledgement is
         # not transactional with controller model observation.
         if is_new_transfer_lifecycle:
-            self.__persist.move_failure_counts.pop(file.file_id, None)
-            self._reset_move_retry_rebuild_gate(file.file_id)
-            self.__move_retry_due.pop(file.file_id, None)
-            self.__deferred_move_file_ids.discard(file.file_id)
+            self._clear_move_retry_state(file.file_id)
             self.__consume_pending_completion_transaction(file.file_id)
             self.__model_builder.set_move_failed_files({
                 file_id for file_id, count in self.__persist.move_failure_counts.items()
@@ -2757,7 +2751,7 @@ class Controller:
         with self.__move_attempt_lock if publication_controls is None else nullcontext():
             pending_ids = {file_id for file_id, owner in self.__move_attempt_reservations.items()
                            if ignored_move_attempt is None or owner is not ignored_move_attempt}
-            pending_ids.update(file_id for file_id in self.__deferred_move_file_ids
+            pending_ids.update(file_id for file_id in self._root_retries.deferred
                                if file_id != ignored_deferred_move_file_id)
             pending_ids.update(self.__pending_auto_purge_file_ids)
         file_ids.update(file_id for file_id in pending_ids if self.__file_id_targets_path_pair(file_id, pair_id))
@@ -3016,13 +3010,9 @@ class Controller:
         next_active_scan = getattr(self, "_Controller__next_active_scan_force_at", None)
         if isinstance(next_active_scan, datetime):
             delays.append(max(0.0, (next_active_scan - now).total_seconds()))
-        retry_delays = [
-            max(0.0, (due_at - now).total_seconds())
-            for due_at in getattr(self, "_Controller__move_retry_due", {}).values()
-            if isinstance(due_at, datetime)
-        ]
-        if retry_delays:
-            delays.append(min(retry_delays))
+        retry_delay = self._root_retries.next_delay(self.__persist.move_failure_counts, self.__MAX_MOVE_FAILURES, now)
+        if retry_delay is not None:
+            delays.append(retry_delay)
         for deadline in (
             getattr(self.__extract_worker, "idle_deadline", None),
             getattr(self.__validate_worker, "idle_deadline", None),
@@ -6383,19 +6373,11 @@ class Controller:
                         Controller.MoveFromStagingResult.CONFLICT):
             self.__child_retries.failed(child_file_id)
 
-    def _reset_move_retry_rebuild_gate(self, file_id: str) -> None:
-        gate = getattr(self, "_Controller__move_retry_rebuild_gate", None)
-        reset = getattr(gate, "reset", None)
-        if callable(reset):
-            reset(file_id)
-
     def _clear_move_retry_state(self, file_id: str, *, clear_failure_marker: bool = True) -> None:
         """Retire the retry state for one completed canonical file."""
         if clear_failure_marker:
             self.__persist.move_failure_counts.pop(file_id, None)
-        self._reset_move_retry_rebuild_gate(file_id)
-        self.__deferred_move_file_ids.discard(file_id)
-        self.__move_retry_due.pop(file_id, None)
+        self._root_retries.reset(file_id)
 
     def __source_has_lftp_temp_artifact(self, staging_path: str, src: str, file_id: str) -> bool:
         def remote_leaf_exists(relative_path: str) -> bool:
@@ -6448,7 +6430,7 @@ class Controller:
 
         if file.file_id in self.__path_pair_busy_file_ids_locked(
                 file.path_pair_id, ignored_dispatch_file_id=file.file_id
-        ) or file.file_id in getattr(self, "_Controller__move_retry_due", {}):
+        ) or file.file_id in self._root_retries.due:
             return "Final move reset is blocked by active transfer work"
         return None
 
@@ -6539,7 +6521,7 @@ class Controller:
         busy = self.__path_pair_busy_file_ids_locked(pair_id)
         final_sources = getattr(self, "_final_presentation_sources", None)
         for file_ids in (self.__deferred_queue_intents, self.__child_resumes,
-                         final_sources.file_ids() if final_sources else (), self.__move_retry_due):
+                         final_sources.file_ids() if final_sources else (), self._root_retries.due):
             busy.update(file_id for file_id in file_ids if self.__file_id_targets_path_pair(file_id, pair_id))
         for file_id in self.__lftp_owner.non_status_file_ids():
             if file_id is None:
@@ -7153,10 +7135,7 @@ class Controller:
         )
         if callable(confirm_local_deletions):
             confirm_local_deletions({file_id})
-        self.__persist.move_failure_counts.pop(file_id, None)
-        self._reset_move_retry_rebuild_gate(file_id)
-        self.__deferred_move_file_ids.discard(file_id)
-        self.__move_retry_due.pop(file_id, None)
+        self._clear_move_retry_state(file_id)
         self.__consume_pending_completion_transaction(file_id)
         getattr(self, "_Controller__successful_final_move_handoff_file_ids", set()).discard(file_id)
         self.__persist.final_move_succeeded_file_names.discard(file_id)
@@ -9507,7 +9486,7 @@ class Controller:
             overlaps = ScopedOwnerOverlap(pair, (name,), include_unscoped=True)
             with self.__move_attempt_lock:
                 moving = any(map(overlaps, self.__move_attempt_reservations)) or \
-                    any(map(overlaps, self.__deferred_move_file_ids))
+                    any(map(overlaps, self._root_retries.deferred))
             if moving:
                 return _QueueStagingAuthority.CHANGED
             stopped = marker_paths_for_pair(self.__persist.stopped_file_names, pair)
@@ -10139,7 +10118,7 @@ class Controller:
         }
         with self.__move_attempt_lock:
             move_reservations = set(self.__move_attempt_reservations)
-            deferred_moves = set(self.__deferred_move_file_ids)
+            deferred_moves = set(self._root_retries.deferred)
             pending_auto_purge = set(self.__pending_auto_purge_file_ids)
         pair_busy = self.__path_pair_busy_file_ids_locked(
             pair_id, file_id, pending_completion_scope=file.full_path if pair_id is not None else None,
@@ -10291,8 +10270,8 @@ class Controller:
                     snapshot_container("controller_pending_completion_authority_rebuild", getattr(self, "_Controller__pending_completion_authority_rebuild_ids", None)),
                     snapshot_container("controller_pending_extract", getattr(self, "_Controller__pending_extract_file_ids", None)),
                     snapshot_container("controller_pending_validation", getattr(self, "_Controller__pending_validation_file_ids", None)),
-                    snapshot_container("controller_move_retries", getattr(self, "_Controller__move_retry_due", None)),
-                    snapshot_container("controller_deferred_moves", getattr(self, "_Controller__deferred_move_file_ids", None)),
+                    snapshot_container("controller_move_retries", self._root_retries.due),
+                    snapshot_container("controller_deferred_moves", self._root_retries.deferred),
                     snapshot_container("controller_malformed_status_only", getattr(self, "_Controller__malformed_status_only_file_ids", None)),
                     snapshot_container("controller_pending_auto_purge", getattr(self, "_Controller__pending_auto_purge_file_ids", None)),
                 ]

@@ -93,6 +93,7 @@ from transfer import RcloneTransferBackend
 from common.exclude_patterns import filter_excluded_files
 
 from . import private_observation
+from .root_move_retries import RootMoveRetries
 from .archive_trace import ArchiveTrace
 from .child_placement import ChildPlacementSource
 from .active_progress_trace import ActiveProgressTrace
@@ -2138,100 +2139,6 @@ _MODEL_REBUILD_REASON_COUNTERS = {
 }
 
 
-class _MoveRetryRebuildGate:
-    """Edge-trigger rebuild requests for durable, due move-failure markers."""
-
-    def __init__(self) -> None:
-        self.__disarmed: set[str] = set()
-        self.__marker_tokens: dict[str, tuple[int, Optional[datetime]]] = {}
-        self.__deferred_recovery_disarmed: set[str] = set()
-        self.__deferred_recovery_tokens: dict[str, tuple[int, Optional[datetime]]] = {}
-
-    def reset(self, file_id: str) -> None:
-        """Forget all lifecycle state when a persisted marker is cleared."""
-        if not isinstance(file_id, str):
-            return
-        self.__disarmed.discard(file_id)
-        self.__marker_tokens.pop(file_id, None)
-        self.__deferred_recovery_disarmed.discard(file_id)
-        self.__deferred_recovery_tokens.pop(file_id, None)
-
-    def record_attempt(self, file_id: str, consume_budget: bool) -> None:
-        """Keep a deferred unchanged marker disarmed until its token changes."""
-        if not consume_budget and isinstance(file_id, str):
-            self.__disarmed.add(file_id)
-
-    def due_ids(
-        self,
-        failure_counts: dict[str, int],
-        retry_due: dict[str, datetime],
-        max_failures: int,
-        now: datetime,
-    ) -> list[str]:
-        self.__disarmed.intersection_update(failure_counts)
-        self.__marker_tokens = {
-            file_id: token for file_id, token in self.__marker_tokens.items()
-            if file_id in failure_counts
-        }
-        due: list[str] = []
-        for file_id, count in failure_counts.items():
-            if type(file_id) is not str or type(count) is not int or not 0 < count < max_failures:
-                self.__disarmed.discard(file_id)
-                self.__marker_tokens.pop(file_id, None)
-                continue
-            due_at = retry_due.get(file_id)
-            token_due = due_at if isinstance(due_at, datetime) else None
-            token = (count, token_due)
-            if self.__marker_tokens.get(file_id) != token:
-                self.__disarmed.discard(file_id)
-            self.__marker_tokens[file_id] = token
-            if isinstance(due_at, datetime) and due_at > now:
-                # A failed attempt re-arms this identity for its next due edge.
-                self.__disarmed.discard(file_id)
-                continue
-            if file_id not in self.__disarmed:
-                due.append(file_id)
-                self.__disarmed.add(file_id)
-        return due
-
-    def deferred_recovery_ids(
-        self,
-        failure_counts: dict[str, int],
-        retry_due: dict[str, datetime],
-        deferred_file_ids: set[str],
-        pending_file_ids: set[str],
-        max_failures: int,
-        now: datetime,
-    ) -> list[str]:
-        """Edge-trigger recovery rebuilds for unchanged deferred markers."""
-        eligible_ids = deferred_file_ids.intersection(pending_file_ids)
-        self.__deferred_recovery_disarmed.intersection_update(eligible_ids)
-        self.__deferred_recovery_tokens = {
-            file_id: token for file_id, token in self.__deferred_recovery_tokens.items()
-            if file_id in eligible_ids
-        }
-        recovery_ids: list[str] = []
-        for file_id in eligible_ids:
-            count = failure_counts.get(file_id, 0)
-            if type(file_id) is not str or type(count) is not int or not 0 <= count < max_failures:
-                self.__deferred_recovery_disarmed.discard(file_id)
-                self.__deferred_recovery_tokens.pop(file_id, None)
-                continue
-            due_at = retry_due.get(file_id)
-            token_due = due_at if isinstance(due_at, datetime) else None
-            token = (count, token_due)
-            if self.__deferred_recovery_tokens.get(file_id) != token:
-                self.__deferred_recovery_disarmed.discard(file_id)
-            self.__deferred_recovery_tokens[file_id] = token
-            if isinstance(due_at, datetime) and due_at > now:
-                self.__deferred_recovery_disarmed.discard(file_id)
-                continue
-            if file_id not in self.__deferred_recovery_disarmed:
-                recovery_ids.append(file_id)
-                self.__deferred_recovery_disarmed.add(file_id)
-        return recovery_ids
-
-
 class _CandidateLifecycleFallback:
     """Make staged pair authority durable if its shared lifecycle raises."""
 
@@ -3535,10 +3442,9 @@ class _ControllerCoreAccess:
     _Controller__active_scan_lftp_roots_seen: set[str]
     _Controller__pending_completion_progress: PendingCompletionProgress
     _Controller__successful_final_move_handoff_file_ids: set[str]
-    _Controller__move_retry_due: dict[str, datetime]
+    _root_retries: RootMoveRetries
     _Controller__move_attempt_lock: Lock
     _Controller__move_attempt_reservations: dict[str, object]
-    _Controller__deferred_move_file_ids: set[str]
     _Controller__malformed_status_only_file_ids: set[str]
     _Controller__pending_auto_purge_file_ids: set[str]
     _Controller__last_lftp_statuses: Optional[list[LftpJobStatus]]
@@ -6277,12 +6183,8 @@ class ModelUpdater(_ControllerCoreAccess):
             controller._Controller__active_scan_ready_file_ids = set()
         if not hasattr(controller, "_Controller__next_active_scan_force_at"):
             controller._Controller__next_active_scan_force_at = None
-        if not hasattr(controller, "_Controller__move_retry_due"):
-            controller._Controller__move_retry_due = {}
-        if not hasattr(controller, "_Controller__move_retry_rebuild_gate"):
-            controller._Controller__move_retry_rebuild_gate = _MoveRetryRebuildGate()
-        if not hasattr(controller, "_Controller__deferred_move_file_ids"):
-            controller._Controller__deferred_move_file_ids = set()
+        if not hasattr(controller, "_root_retries"):
+            controller._root_retries = RootMoveRetries()
         if not hasattr(controller, "_Controller__move_attempt_reservations"):
             controller._Controller__move_attempt_reservations = {}
         if not hasattr(controller, "_Controller__move_attempt_lock"):
@@ -8569,10 +8471,8 @@ class ModelUpdater(_ControllerCoreAccess):
                 model_builder, diagnostics, MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING,
             )
         if recovering_from_unhealthy_poll and fresh_healthy_status:
-            deferred_recovery_ids = controller._Controller__move_retry_rebuild_gate.deferred_recovery_ids(
+            deferred_recovery_ids = controller._root_retries.deferred_recovery_ids(
                 persist.move_failure_counts,
-                controller._Controller__move_retry_due,
-                set(getattr(controller, "_Controller__deferred_move_file_ids", set())),
                 pending_completion_ids,
                 getattr(controller, "_Controller__MAX_MOVE_FAILURES", 4),
                 retry_now,
@@ -8668,9 +8568,8 @@ class ModelUpdater(_ControllerCoreAccess):
                     live=False, stopped=False, maximum=False)
                 break
 
-        due_retry_ids = controller._Controller__move_retry_rebuild_gate.due_ids(
+        due_retry_ids = controller._root_retries.due_ids(
             persist.move_failure_counts,
-            controller._Controller__move_retry_due,
             getattr(controller, "_Controller__MAX_MOVE_FAILURES", 4),
             retry_now,
         )
@@ -10318,7 +10217,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     completion_progress.remember(file.file_id, current, overlay_sourced=overlay is not None)
 
                 def keep_completion_pending_after_failed_staging_move(file: ModelFile, consume_budget: bool):
-                    deferred_moves = controller._Controller__deferred_move_file_ids
+                    deferred_moves = controller._root_retries.deferred
                     request_rescan = consume_budget or file.file_id not in deferred_moves
                     persist.final_move_succeeded_file_names.discard(file.file_id)
                     controller._Controller__successful_final_move_handoff_file_ids.discard(file.file_id)
@@ -10335,27 +10234,16 @@ class ModelUpdater(_ControllerCoreAccess):
                     ))
                     remember_pending_completion_floor(file)
                     if consume_budget:
-                        deferred_moves.discard(file.file_id)
-                        count = min(
-                            controller._Controller__MAX_MOVE_FAILURES,
-                            persist.move_failure_counts.get(file.file_id, 0) + 1,
+                        controller._root_retries.failed(
+                            file.file_id, persist.move_failure_counts, controller._Controller__MAX_MOVE_FAILURES,
+                            controller._Controller__MOVE_RETRY_DELAYS, datetime.now(),
                         )
-                        persist.move_failure_counts[file.file_id] = count
-                        if count < controller._Controller__MAX_MOVE_FAILURES:
-                            delay = controller._Controller__MOVE_RETRY_DELAYS[count - 1]
-                            controller._Controller__move_retry_due[file.file_id] = datetime.now() + timedelta(seconds=delay)
-                        else:
-                            controller._Controller__move_retry_due.pop(file.file_id, None)
                         model_builder.set_move_failed_files({
                             file_id for file_id, failures in persist.move_failure_counts.items()
                             if failures >= controller._Controller__MAX_MOVE_FAILURES
                         })
                     else:
                         deferred_moves.add(file.file_id)
-                    controller._Controller__move_retry_rebuild_gate.record_attempt(
-                        file.file_id,
-                        consume_budget,
-                    )
                     if request_rescan:
                         # A scan can rebuild the model while the same move is
                         # still deferred. Keep the pending move and let later
@@ -10643,8 +10531,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     persist.final_move_succeeded_file_names.discard(file.file_id)
                     controller._Controller__successful_final_move_handoff_file_ids.discard(file.file_id)
                     controller._Controller__current_process_final_publication_file_ids.discard(file.file_id)
-                    controller._Controller__deferred_move_file_ids.discard(file.file_id)
-                    controller._Controller__move_retry_due.pop(file.file_id, None)
+                    controller._root_retries.reset(file.file_id)
                     self._clear_pending_completion_progress_floor(controller, file.file_id)
                     terminalized_collision_file_ids.add(file.file_id)
                     controller._Controller__pending_completion_file_names.add((
@@ -11080,7 +10967,7 @@ class ModelUpdater(_ControllerCoreAccess):
                                 continue
                             else:
                                 failure_count = persist.move_failure_counts.get(new_file.file_id, 0)
-                                retry_due = controller._Controller__move_retry_due.get(new_file.file_id)
+                                retry_due = controller._root_retries.due.get(new_file.file_id)
                                 if failure_count >= controller._Controller__MAX_MOVE_FAILURES or (
                                         retry_due is not None and datetime.now() < retry_due):
                                     record_prepublication_completion_deferred(
@@ -11316,7 +11203,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     if completion_proved and new_file is not None:
                         try:
                             failure_count = persist.move_failure_counts.get(new_file.file_id, 0)
-                            retry_due = controller._Controller__move_retry_due.get(new_file.file_id)
+                            retry_due = controller._root_retries.due.get(new_file.file_id)
                             retry_blocked = new_file.file_id not in retirement_recovery_ids and (
                                 failure_count >= controller._Controller__MAX_MOVE_FAILURES or (
                                     retry_due is not None and datetime.now() < retry_due
@@ -11450,7 +11337,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         )
                         if authority_available or (
                                 (failure_count > 0 or
-                                 file_id in controller._Controller__deferred_move_file_ids) and
+                                 file_id in controller._root_retries.deferred) and
                                  candidate_has_actionable_unrelated_retry(file_id)
                         ):
                             if authority_available:
@@ -11475,7 +11362,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             "candidate_scope",
                         )
                         continue
-                    retry_due = controller._Controller__move_retry_due.get(file_id)
+                    retry_due = controller._root_retries.due.get(file_id)
                     if retry_due is not None and datetime.now() < retry_due and file_id not in retirement_recovery_ids:
                         record_pending_completion_move_decision(
                             file_id, "candidate", "skipped", "retry_not_due",
@@ -11608,10 +11495,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         )
                     if stale_move_failure_ids:
                         for file_id in stale_move_failure_ids:
-                            persist.move_failure_counts.pop(file_id, None)
-                            controller._Controller__move_retry_rebuild_gate.reset(file_id)
-                            controller._Controller__move_retry_due.pop(file_id, None)
-                            controller._Controller__deferred_move_file_ids.discard(file_id)
+                            controller._clear_move_retry_state(file_id)
                         model_builder.set_move_failed_files({
                             file_id for file_id, failures in persist.move_failure_counts.items()
                             if failures >= controller._Controller__MAX_MOVE_FAILURES

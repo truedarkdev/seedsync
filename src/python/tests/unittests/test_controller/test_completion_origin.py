@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import controller.model_updater as updater
+from controller.root_move_retries import RootMoveRetries
 from controller.scan import LocalScanner, MultiPathLocalScanner, MultiPathRemoteScanner, RemoteScanner, ScannerProcess
 from model import ModelFile
 from tests.private_capture_fixture import private_capture_paths, reset_private_capture
@@ -70,7 +71,7 @@ def test_root_retry_gate(tmp_path, kind):
     controller._Controller__model = builder.build_model()
     controller._Controller__persist.move_failure_counts = {root_id: 1}
     controller._Controller__pending_completion_file_names = {("root", pair, pair)}
-    controller._Controller__move_retry_due = {root_id: datetime.now() + timedelta(hours=1)}
+    controller._root_retries = RootMoveRetries(due={root_id: datetime.now() + timedelta(hours=1)})
     controller._has_active_collision_comparison = MagicMock(return_value=False)
     controller._Controller__path_pairs_by_id = {pair: PathPair(str(remote), str(final), name=pair, id=pair)}
     controller._Controller__path_pair_staging_paths = {pair: str(stage)}

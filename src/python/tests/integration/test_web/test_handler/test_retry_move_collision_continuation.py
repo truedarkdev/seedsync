@@ -430,9 +430,9 @@ def _exercise_expired_idle_retry(
     if scenario == 'renew-guard-terminal-markers':
         pair, name = json.loads(file_id)
         controller._Controller__pending_completion_file_names.add((name, pair, None))
-        controller._Controller__deferred_move_file_ids.add(ModelFile.build_file_id(name + '/marker.bin', pair))
-        controller._Controller__deferred_move_file_ids.add(ModelFile.build_file_id('unrelated', 'another-pair'))
-        controller._Controller__deferred_move_file_ids.add(json.dumps([pair, None]))
+        controller._root_retries.deferred.add(ModelFile.build_file_id(name + '/marker.bin', pair))
+        controller._root_retries.deferred.add(ModelFile.build_file_id('unrelated', 'another-pair'))
+        controller._root_retries.deferred.add(json.dumps([pair, None]))
     pair, name = json.loads(file_id)
     sibling_markers = set()
     reservation = None
