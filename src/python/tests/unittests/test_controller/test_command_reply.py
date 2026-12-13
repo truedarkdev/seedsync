@@ -15,9 +15,10 @@ def test_dispatch_orders_reply_and_breadcrumb_with_duplicate_waiters(error, stat
     command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
     calls = []
 
-    def trace(traced_command, index, outcome, error_code):
-        assert traced_command is command
-        calls.append(("trace", index, outcome, error_code))
+    def trace(observation):
+        assert observation.command is command
+        assert observation.callback is callback and observation.count == 2
+        calls.append(("trace", observation.index, observation.outcome, observation.status))
 
     def record(command, message, details, file, event_type="state_transition"):
         calls.append(("breadcrumb", message, tuple(details.items()), command, file, event_type))
@@ -75,9 +76,9 @@ def test_owned_queue_reply_delivers_remaining_waiters_when_callbacks_and_observe
     def next_callback(*args):
         calls.append(args)
 
-    def broken_trace(traced_command, index, outcome, status):
-        assert traced_command is command
-        calls.append(("trace", index, outcome, status))
+    def broken_trace(observation):
+        assert observation.command is command
+        calls.append(("trace", observation.index, observation.outcome, observation.status))
         raise RuntimeError("Queue trace sink unavailable")
 
     def broken_report():
@@ -94,15 +95,21 @@ def test_owned_queue_reply_delivers_remaining_waiters_when_callbacks_and_observe
                      ("trace", 1, outcome, reply.status), reply_args]
 
 
-def test_direct_reply_preserves_trace_exception_before_callback():
-    command = Controller.Command(Controller.Command.Action.EXTRACT, "bundle.zip")
+@pytest.mark.parametrize("reply", [CommandReply(), CommandReply("busy", 503)])
+def test_direct_reply_is_delivered_once_when_trace_raises(reply):
+    command = Controller.Command(Controller.Command.Action.QUEUE, "bundle.zip")
+    events = []
 
-    def broken_trace(*_args):
+    def broken_trace(observation):
+        events.append(("trace", observation.status))
         raise RuntimeError("trace error")
 
-    command.callbacks.append(SimpleNamespace(on_success=lambda: pytest.fail("callback must not run")))
-    with pytest.raises(RuntimeError, match="trace error"):
-        CommandReply().notify(command, broken_trace)
+    command.callbacks.append(SimpleNamespace(
+        on_success=lambda: events.append(("success",)),
+        on_failure=lambda message, status: events.append((message, status)),
+    ))
+    reply.notify(command, broken_trace)
+    assert events == [("trace", reply.status), ("success",) if reply.error is None else ("busy", 503)]
 
 
 def test_dequeued_details_keep_canonical_name_only_when_resolved():

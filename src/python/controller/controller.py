@@ -106,9 +106,9 @@ from .queue_dispatch import (
 )
 from .queue_status_reconciliation import QueueDisposition
 from .queue_trace import (
-    QUEUE_LIFECYCLE_CATEGORY, bind_lifecycle_recorder, dispatch_fields,
+    QUEUE_LIFECYCLE_CATEGORY, QueueTrace, bind_lifecycle_recorder, dispatch_fields,
     queue_submission_fields,
-    readiness_fields, record_queue_trace, startup_dispatch_trace, status_membership_fields,
+    readiness_fields, startup_dispatch_trace, status_membership_fields,
 )
 from .queue_collision import (
     CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, check_collision_mounts,
@@ -159,7 +159,7 @@ from .command import Command as ControllerCommand
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses
 from .command_drain import CommandDrain
 from .command_targets import CommandTargets, EMPTY_TARGETS
-from .command_reply import CommandReply, command_dequeued_details
+from .command_reply import CallbackObservation, CommandReply, command_dequeued_details
 from .lftp_operation_owner import (
     LftpAction, LftpCommand, LftpOperationOwner,
     complete_membership_states, poll_lftp_status,
@@ -239,51 +239,6 @@ def _authority_handoff_trace_enabled(controller: object) -> bool:
         queue_scan_trace.AUTHORITY,
         "info",
     )
-
-
-def _fractional_queue_trace_enabled(controller: object) -> bool:
-    """Read the optional Queue trace hook without requiring a full Controller."""
-    checker = getattr(controller, "_Controller__fractional_queue_trace_is_enabled", None)
-    if not callable(checker):
-        return False
-    try:
-        return bool(checker())
-    except Exception:
-        return False
-
-
-def _record_fractional_queue_trace(
-        controller: object, file_id: str, event: str,
-        details: dict[str, object] | Callable[[], dict[str, object]],
-        flow_id: Optional[str] = None,
-) -> None:
-    """Route optional Queue trace evidence through a callable compatibility hook."""
-    recorder = getattr(controller, "_Controller__record_fractional_queue_trace", None)
-    if not callable(recorder):
-        return
-    try:
-        recorder(file_id, event, details, flow_id=flow_id)
-    except Exception:
-        logger = getattr(controller, "logger", None)
-        if logger is not None:
-            try:
-                logger.debug("Ignoring fractional-mtime Queue breadcrumb failure", exc_info=True)
-            except Exception:
-                pass
-
-
-def _fractional_queue_flow_id(
-        controller: object, file_id: str, operation_sequence: object,
-) -> Optional[str]:
-    """Read the optional Queue flow hook without requiring a full Controller."""
-    factory = getattr(controller, "_Controller__fractional_queue_flow_id", None)
-    if not callable(factory):
-        return None
-    try:
-        result = factory(file_id, operation_sequence)
-    except Exception:
-        return None
-    return result if isinstance(result, str) else None
 
 
 class _PathPairTransferBackend(Protocol):
@@ -541,18 +496,11 @@ class Controller:
     ) -> str | list[str | ExactPathExclusion]:
         configured_patterns = Controller.__get_exclude_patterns(self)
         patterns = parse_exclude_patterns(configured_patterns)
-        trace_enabled = _fractional_queue_trace_enabled(self)
+        trace = Controller.__queue_trace(self)
         if not is_dir:
-            _record_fractional_queue_trace(self, file_id, "queue_exclusion_serialization", lambda: {
-                "schema": "fractional_mtime_redownload.queue_exclusion_serialization.v2",
-                "configured_patterns_present": bool(patterns),
-                "exact_leaf_candidates_present": False,
-                "exact_exclusions_serialized": False,
-                "exact_exclusion_count": 0,
-                "serialization_skipped": False,
-                "serialized_exclusions_present": bool(patterns),
-                "result": "configured_only",
-            }, flow_id=flow_id)
+            trace.exclusion_serialization(
+                file_id, flow_id, configured=bool(patterns), candidates=False, count=0, skipped=False,
+            )
             return configured_patterns
         trusted_patterns: list[ExactPathExclusion] = []
         remote_reconciled = getattr(self, "_Controller__reconciled_remote_path_pair_ids", set())
@@ -565,7 +513,7 @@ class Controller:
             local_scan_generation=local_generation,
             remote_path_pair_ready=isinstance(remote_reconciled, set) and path_pair_id in remote_reconciled,
         )
-        serialization_skipped = 0
+        serialization_skipped = False
         for relative_path in trusted_paths:
             try:
                 exact_path = ExactPathExclusion(relative_path)
@@ -573,35 +521,15 @@ class Controller:
                 # A Linux filename can contain control characters which neither
                 # transport can safely encode in its command grammar.  Keep
                 # user globs and redownload that uncertain leaf instead.
-                if trace_enabled:
-                    serialization_skipped += 1
+                serialization_skipped = True
                 continue
             if exact_path not in trusted_patterns:
                 trusted_patterns.append(exact_path)
-        if not trusted_patterns:
-            _record_fractional_queue_trace(self, file_id, "queue_exclusion_serialization", lambda: {
-                "schema": "fractional_mtime_redownload.queue_exclusion_serialization.v2",
-                "configured_patterns_present": bool(patterns),
-                "exact_leaf_candidates_present": bool(trusted_paths),
-                "exact_exclusions_serialized": False,
-                "exact_exclusion_count": 0,
-                "serialization_skipped": serialization_skipped > 0,
-                "serialized_exclusions_present": bool(patterns),
-                "result": "configured_only",
-            }, flow_id=flow_id)
-            return configured_patterns
-        result = [*patterns, *trusted_patterns]
-        _record_fractional_queue_trace(self, file_id, "queue_exclusion_serialization", lambda: {
-            "schema": "fractional_mtime_redownload.queue_exclusion_serialization.v2",
-            "configured_patterns_present": bool(patterns),
-            "exact_leaf_candidates_present": bool(trusted_paths),
-            "exact_exclusions_serialized": bool(trusted_patterns),
-            "exact_exclusion_count": len(trusted_patterns),
-            "serialization_skipped": serialization_skipped > 0,
-            "serialized_exclusions_present": bool(result),
-            "result": "configured_plus_exact",
-        }, flow_id=flow_id)
-        return result
+        trace.exclusion_serialization(
+            file_id, flow_id, configured=bool(patterns), candidates=bool(trusted_paths),
+            count=len(trusted_patterns), skipped=serialization_skipped,
+        )
+        return [*patterns, *trusted_patterns] if trusted_patterns else configured_patterns
 
     def __queue_staging_plan(
             self, file: ModelFile, wait_for_local_scan: bool = False,
@@ -1052,18 +980,16 @@ class Controller:
             diagnostic_recorder = self.__incoming_recovery_flow_recorder(
                 file_id, operation_sequence,
             )
-        queue_flow_id = _fractional_queue_flow_id(
-            self, file_id, operation_sequence,
-        ) if action == "queue" and isinstance(file_id, str) else None
+        queue_flow_id = (Controller.__fractional_queue_flow_id(self, file_id, operation_sequence)
+                         if action == "queue" and isinstance(file_id, str) else None)
+
         def record_start() -> None:
             if isinstance(file_id, str):
-                _record_fractional_queue_trace(
-                    self, file_id, "queue_worker_start", lambda: {
-                        "schema": "fractional_mtime_redownload.queue_worker.v1",
-                        "phase": "executor_start", "dispatch_mode": "async_future",
-                        "operation_sequence_present": type(operation_sequence) is int and operation_sequence > 0,
-                    }, flow_id=queue_flow_id,
-                )
+                Controller.__queue_trace(self).exclusion(file_id, "queue_worker_start", lambda: {
+                    "schema": "fractional_mtime_redownload.queue_worker.v1",
+                    "phase": "executor_start", "dispatch_mode": "async_future",
+                    "operation_sequence_present": type(operation_sequence) is int and operation_sequence > 0,
+                }, flow_id=queue_flow_id)
 
         events = executor_trace.queue_events(
             getattr(self, "_Controller__queue_executor_info_emitter", None), queue_flow_id, diagnostic_recorder,
@@ -1108,9 +1034,9 @@ class Controller:
     def __incoming_recovery_flow_recorder(
             self, file_id: object, operation_sequence: object,
     ) -> Callable[[str, dict[str, object]], None] | None:
-        trace = getattr(getattr(self, "_Controller__context", None), "breadcrumb_trace", None)
+        trace = Controller.__queue_trace(self)
         return bind_lifecycle_recorder(
-            trace, getattr(self, "logger", None), file_id, operation_sequence,
+            trace.sink, trace.logger, file_id, operation_sequence,
             lambda identity, sequence: self.__pending_queues.record_membership(identity, sequence),
         )
 
@@ -1344,8 +1270,8 @@ class Controller:
             lifecycle_epoch_after = getattr(
                 self, "_Controller__transfer_lifecycle_epochs", {}
             ).get(file.file_id)
-            _record_fractional_queue_trace(
-                self, file.file_id, "queue_lifecycle_reset", lambda: {
+            Controller.__queue_trace(self).exclusion(
+                file.file_id, "queue_lifecycle_reset", lambda: {
                     "schema": _QUEUE_LIFECYCLE_RESET_TRACE_SCHEMA,
                     "phase": "lifecycle_reset",
                     "outcome": "accepted",
@@ -1368,9 +1294,7 @@ class Controller:
                         0 <= lifecycle_epoch_after <= _QUEUE_TRACE_MAX_EPOCH
                         else None
                     ),
-                }, flow_id=_fractional_queue_flow_id(
-                    self, file.file_id, operation_sequence,
-                ),
+                }, flow_id=Controller.__fractional_queue_flow_id(self, file.file_id, operation_sequence),
             )
             getattr(self, "_Controller__current_process_final_publication_file_ids", set()).discard(file.file_id)
             self._sync_final_move_succeeded_files_to_model()
@@ -1579,7 +1503,7 @@ class Controller:
             self.logger.warning("Asynchronous lftp %s failed: %s", action, completion.error)
         if authority is not None:
             self.logger.info("Folder Queue declined before download: %s", authority.value)
-        flow_id = _fractional_queue_flow_id(self, file_id, operation.operation_sequence) \
+        flow_id = Controller.__fractional_queue_flow_id(self, file_id, operation.operation_sequence) \
             if action == "queue" and isinstance(file_id, str) else None
         executor_trace.observe(
             getattr(getattr(self, "_Controller__context", None), "breadcrumb_trace", None),
@@ -1598,7 +1522,7 @@ class Controller:
                 message="transfer_stop_backend_outcome" if action == "stop" else "transfer_stop_queue_backend_outcome",
             )
         if action == "queue":
-            _record_fractional_queue_trace(self, file_id, "queue_future_outcome", completion.queue_trace, flow_id=flow_id)
+            Controller.__queue_trace(self).exclusion(file_id, "queue_future_outcome", completion.queue_trace, flow_id=flow_id)
 
     def __publish_lftp_guarded_queue(
             self, operation: _LftpOperation, dispatch: PendingQueueDispatch, guarded: QueueGuard,
@@ -3125,7 +3049,7 @@ class Controller:
             self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
             self.__retire_lftp_status_future_locked()
         with self.__work_state_lock:
-            for _, attempt in self.__native_children.snapshot():
+            for attempt in self.__native_children.snapshot():
                 if (command := attempt.take_directory_command()) is not None:
                     retry_commands.append(command)
             preparation = self._collisions.preparation
@@ -3807,21 +3731,18 @@ class Controller:
     ) -> None:
         CompletionTrace(getattr(self.__context, "breadcrumb_trace", None)).scan_join(file_id, message, details)
 
-    def __record_fractional_queue_trace(
-            self, file_id: str, event: str,
-            details: dict[str, object] | Callable[[], dict[str, object]],
-            flow_id: Optional[str] = None,
-    ) -> None:
-        record_queue_trace(getattr(self.__context, "breadcrumb_trace", None), getattr(self, "logger", None),
-                           file_id, event, details, flow_id=flow_id, exclusion=True)
+    def __queue_trace(self) -> QueueTrace:
+        with suppress(Exception):
+            context = getattr(self, "_Controller__context", None)
+            return QueueTrace(getattr(context, "breadcrumb_trace", None), getattr(self, "logger", None))
+        return QueueTrace(None)
 
     def __record_queue_readiness_trace(
             self, file_id: str, event: str,
             details: dict[str, object] | Callable[[], dict[str, object]],
             flow_id: Optional[str] = None,
     ) -> None:
-        record_queue_trace(getattr(self.__context, "breadcrumb_trace", None), getattr(self, "logger", None),
-                           file_id, event, details, flow_id=flow_id)
+        Controller.__queue_trace(self).record(file_id, event, details, flow_id=flow_id)
 
     def _record_authority_handoff_breadcrumb(
             self,
@@ -3840,75 +3761,39 @@ class Controller:
             event=event, side=side, outcome=outcome, fresh=fresh, covered=covered, scan_facts=scan_facts,
         )
 
-    def __record_queue_callback_trace(
-            self, command: "Controller.Command", callback_index: int,
-            outcome: str, error_code: int = 0,
-    ) -> None:
-        """Record a bounded Queue callback entry without callback payloads."""
-        if command.action != Controller.Command.Action.QUEUE:
-            return
-        if type(callback_index) is int and 0 <= callback_index < len(command.callbacks):
-            try:
-                token = getattr(command.callbacks[callback_index], "queue_ingress_token", None)
-                self.record_queue_ingress_phase(token, "callback", outcome=outcome)
-            except BaseException:
-                pass
-        callback_flow_id = getattr(command, "queue_trace_flow_id", None)
-        if callback_flow_id is None:
-            callback_flow_id = self.__queue_flow_id_for_pending_file(command.filename)
-        if type(callback_index) is int and 0 <= callback_index < len(command.callbacks):
-            try:
-                # Web callbacks use this transient value to bind their HTTP
-                # wait result to the same admitted Queue operation. Generic
-                # callbacks may reject attributes; diagnostics stay best
-                # effort in that case.
-                setattr(command.callbacks[callback_index], "queue_trace_flow_id", callback_flow_id)
-            except Exception:
-                pass
-        self.__record_queue_readiness_trace(command.filename, "queue_callback", readiness_fields(
-            "entry", outcome=outcome, callback_index=callback_index, callback_count=len(command.callbacks),
-            error_code=error_code if type(error_code) is int else 0,
-        ), flow_id=callback_flow_id)
+    def __record_queue_callback_trace(self, observation: CallbackObservation) -> None:
+        command = observation.command
+        if command.action is ControllerCommand.Action.QUEUE:
+            flow_id = observation.queue_flow_id
+            if flow_id is None:
+                flow_id = self.__queue_flow_id_for_pending_file(command.filename)
+            Controller.__queue_trace(self).callback(observation, flow_id)
 
     def record_queue_http_wait_trace(
             self, file_id: str, completed: bool, callback_success: object,
             flow_id: Optional[str] = None, duration_ms: object = None,
     ) -> None:
         """Record the Queue HTTP wait result without request identity."""
-        outcome = "timeout"
-        if completed:
-            outcome = "success" if callback_success is True else \
-                "failure" if callback_success is False else "unknown"
-        details = readiness_fields("wait_return", outcome=outcome)
-        if type(duration_ms) is int and 0 <= duration_ms <= 2**31 - 1:
-            details["duration_ms"] = duration_ms
-        self.__record_queue_readiness_trace(
-            file_id, "queue_http_wait", details,
-            flow_id=(flow_id if isinstance(flow_id, str) else
-                     self.__queue_flow_id_for_pending_file(file_id)),
-        )
+        if not isinstance(flow_id, str):
+            flow_id = self.__queue_flow_id_for_pending_file(file_id)
+        Controller.__queue_trace(self).http_wait(file_id, completed, callback_success, flow_id, duration_ms)
 
     def queue_http_wait_trace_enabled(self) -> bool:
         """Return whether the existing Queue-readiness INFO trace is enabled."""
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        return _breadcrumb_effectively_enabled(breadcrumb_trace, "queue.readiness", "info")
+        return Controller.__queue_trace(self).readiness_enabled()
 
     def __queue_flow_id_for_pending_file(self, file_id: object) -> Optional[str]:
         """Reuse the existing pending dispatch identity when it is available."""
-        if not isinstance(file_id, str):
-            return None
-        dispatch = self.__pending_queues.get(file_id)
-        operation_sequence = getattr(dispatch, "operation_sequence", None)
-        if dispatch is None or type(operation_sequence) is not int or operation_sequence < 1:
-            return None
-        return self.__fractional_queue_flow_id(file_id, operation_sequence)
-
-    def __fractional_queue_trace_is_enabled(self) -> bool:
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        return _breadcrumb_effectively_enabled(breadcrumb_trace, "queue.exclusion", "info")
+        with suppress(Exception):
+            if isinstance(file_id, str):
+                dispatch = self.__pending_queues.get(file_id)
+                return Controller.__fractional_queue_flow_id(self, file_id, getattr(dispatch, "operation_sequence", None))
+        return None
 
     def __fractional_queue_flow_id(self, file_id: str, operation_sequence: object) -> str | None:
-        return executor_trace.queue_flow(getattr(self.__context, "breadcrumb_trace", None), file_id, operation_sequence)
+        with suppress(Exception):
+            return executor_trace.queue_flow(Controller.__queue_trace(self).sink, file_id, operation_sequence)
+        return None
 
     def __command_state_lock(self):
         lock = getattr(self, "_Controller__command_flow_lock", None)
@@ -4616,14 +4501,12 @@ class Controller:
             return
         session = scanner.session_token
         with self.__work_state_lock:
-            for file_id, attempt in owner.snapshot():
+            for attempt in owner.snapshot():
                 scope = attempt.scope
-                if attempt.placement.directory_admitting:
+                if attempt.placement.directory_admitting or not owner.is_current(attempt):
                     continue
                 if not attempt.preparing() and not getattr(self.__get_path_pair(scope.pair_id), "enabled", False):
-                    self.__reply_to_native_directory(
-                        attempt, CommandReply("Move retry is temporarily unavailable", 409),
-                    )
+                    self.__reply_to_native_directory(attempt, child_placement.NATIVE_CHILD_UNAVAILABLE)
                     continue
                 if attempt.needs_fence(scanner, session):
                     if attempt.fence is not None and attempt.fence.token is not None:
@@ -4639,53 +4522,26 @@ class Controller:
                 if time.monotonic() < attempt.retry_at:
                     continue
                 try:
-                    result = self.__advance_native_child_rename(file_id, attempt, publications)
+                    result = self.__advance_native_child_rename(attempt, publications)
                 except (OSError, ValueError, TypeError, KeyError):
                     result = NativeChildStep.RETRY
-                if result is NativeChildStep.WAITING:
+                completed = child_placement.settle_native_child(
+                    owner, attempt, result, self.__persist, self.logger,
+                    self.__reply_to_native_directory, self._release_move_attempt,
+                )
+                if completed is None:
                     continue
-                if result is NativeChildStep.SUPERSEDED:
-                    self.__reply_to_native_directory(
-                        attempt, CommandReply("Move retry is temporarily unavailable", 409),
-                    )
-                    attempt.retry(time.monotonic())
-                    continue
-                if result is NativeChildStep.RETRY:
-                    self.__reply_to_native_directory(attempt, CommandReply("Final move failed", 500))
-                    if attempt.retry(time.monotonic()):
-                        self.logger.warning("Automatic child retirement awaits verified custody")
-                    continue
-                if (result in (NativeChildStep.HANDOFF_UNCONFIRMED, NativeChildStep.HANDOFF_SUPERSEDED)
-                        and attempt.publication_projection_due and not attempt.publication_confirmed):
-                    # Leave the live path to the next scoped Local scan.
-                    self.__persist.final_move_succeeded_file_names.discard(file_id)
-                    if attempt.provisional_child_download:
-                        self.__persist.downloaded_file_names.discard(file_id)
-                merge = attempt.authority.merge if attempt.authority is not None else None
-                if merge is not None:
-                    owner.finish_merge_plan(scope.pair_id, merge.plan, durable_leaf=(
-                        merge.leaf.relative if result is NativeChildStep.COMPLETED else None
-                    ))
-                owner.release(file_id)
-                if attempt.reservation is not None:
-                    self._release_move_attempt(file_id, attempt.reservation)
-                completed = result is NativeChildStep.COMPLETED
-                if result is NativeChildStep.HANDOFF_SUPERSEDED:
-                    self.__reply_to_native_directory(
-                        attempt, CommandReply("Move retry is temporarily unavailable", 409),
-                    )
-                elif not completed:
-                    self.__reply_to_native_directory(attempt, CommandReply("Final move failed", 500))
-                if attempt.fence is not None and attempt.fence.token is not None:
+                fence = attempt.fence
+                if fence is not None and fence.token is not None:
                     self.__updater.finish_final_move_local_root_invalidation(
-                        scope.root, scope.pair_id, attempt.fence.token, completed, datetime.now(),
+                        scope.root, scope.pair_id, fence.token, completed, datetime.now(),
                     )
-                    if (completed and not scope.directory and attempt.publication_confirmed
-                            and attempt.authority is not None and attempt.fence.matches(scanner, session)
-                            and file_id in self.__persist.final_move_succeeded_file_names):
+                    guard = child_placement.confirmed_child_scan_guard(
+                        attempt, scanner, session, completed, self.__persist.final_move_succeeded_file_names,
+                    )
+                    if guard is not None:
                         self.__updater.await_native_child_scan(
-                            scope.pair_id, scope.root, scope.child, session, attempt.fence.token,
-                            attempt.authority.boundary.child_scan_guard(),
+                            scope.pair_id, scope.root, scope.child, session, fence.token, guard,
                         )
                 # The invalidation may have hidden the only post-restart
                 # observation even when we proved that the native rename did not run.
@@ -4790,19 +4646,25 @@ class Controller:
             return NativeChildStep.PUBLISHED
 
     def __advance_native_child_rename(
-            self, file_id: str, attempt: NativeChildAttempt[_NativeChildAuthority],
+            self, attempt: NativeChildAttempt[_NativeChildAuthority],
             publications: list[Callable[[], None]] | None,
     ) -> NativeChildStep:
         move = attempt.placement
         scope = attempt.scope
+        file_id = scope.file_id
         pair = self.__get_path_pair(scope.pair_id)
         runtime = NativeChildRuntime(self.__retirement_config_path(), getattr(pair, "remote_path", None),
                                      self.__get_staging_path(scope.pair_id), getattr(pair, "local_path", None))
         step = attempt.recovery_step(runtime, refreshing=self.__path_pair_refresh_requested)
         if step is NativeChildStep.RENAME_READY:
-            return self.__harvest_prepared_native_child(file_id, attempt, move)
+            return self.__harvest_prepared_native_child(attempt)
         if step in (NativeChildStep.PREPARED, NativeChildStep.FALLBACK):
-            return self.__commit_prepared_native_child(file_id, attempt)
+            step, result = child_placement.commit_prepared_child(
+                attempt, self.__local_scan_process, partial(self.__publish_anchored_child, scope),
+            )
+            if result is not None:
+                self.__record_native_child_result(attempt, result)
+            return step
         if step not in (NativeChildStep.IDLE, NativeChildStep.VERIFIED, NativeChildStep.PUBLISHED,
                         NativeChildStep.HANDED_OFF):
             return step
@@ -4875,7 +4737,7 @@ class Controller:
                     with self.__placement_controls() as controls:
                         effects = merge.settled_cleanup(self.__native_children, attempt, controls, wake)
                 self.__record_native_child_result(
-                    attempt.scope.file_id, attempt, MoveFromStagingResult.COMPLETED, request_active_scan=False,
+                    attempt, MoveFromStagingResult.COMPLETED, request_active_scan=False,
                 )
                 attempt.publication_projection_due = False
             else:
@@ -4909,9 +4771,8 @@ class Controller:
         scanner = self.__active_scan_process if project else None
         return partial(self.__finish_native_directory_effects, attempt, scanner, root_file)
 
-    def __harvest_prepared_native_child(
-            self, file_id: str, attempt: NativeChildAttempt[_NativeChildAuthority], move: NativeChildPlacement,
-    ) -> NativeChildStep:
+    def __harvest_prepared_native_child(self, attempt: NativeChildAttempt[_NativeChildAuthority]) -> NativeChildStep:
+        move = attempt.placement
         with self.__path_pair_refresh_lock:
             outcome = move.harvest_rename()
         if outcome.layout_proven:
@@ -4925,7 +4786,7 @@ class Controller:
                 # authoritative until exact Stage/Final recovery succeeds.
                 if outcome.error is not None:
                     self.logger.warning("Prepared native child rename could not be confirmed: %s", outcome.error)
-                    self.__record_native_child_result(file_id, attempt, MoveFromStagingResult.FAILED)
+                    self.__record_native_child_result(attempt, MoveFromStagingResult.FAILED)
                 move.finish_rename()
                 return NativeChildStep.WAITING
         if attempt.fence is not None and attempt.fence.token is not None:
@@ -4944,18 +4805,8 @@ class Controller:
             automatic_move_boundary=boundary, retirement_journal_enabled=False, observation_owner=owner,
         )
 
-    def __commit_prepared_native_child(
-            self, file_id: str, attempt: NativeChildAttempt[_NativeChildAuthority],
-    ) -> NativeChildStep:
-        step, result = child_placement.commit_prepared_child(
-            attempt, self.__local_scan_process, partial(self.__publish_anchored_child, attempt.scope),
-        )
-        if result is not None:
-            self.__record_native_child_result(file_id, attempt, result)
-        return step
-
     def __record_native_child_result(
-            self, file_id: str, attempt: NativeChildAttempt[_NativeChildAuthority], result: MoveFromStagingResult,
+            self, attempt: NativeChildAttempt[_NativeChildAuthority], result: MoveFromStagingResult,
             *, request_active_scan: bool = True,
     ) -> None:
         self.__record_staging_child_result(
@@ -4963,7 +4814,7 @@ class Controller:
         )
         child_resume = attempt.authority.child_resume if attempt.authority is not None else None
         if result is MoveFromStagingResult.COMPLETED and child_resume is not None:
-            self.__child_resumes.consume(file_id, child_resume)
+            self.__child_resumes.consume(attempt.scope.file_id, child_resume)
 
     def __reset_settled_retirement(self, name: str, path_pair_id: Optional[str]) -> None:
         resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
@@ -6811,8 +6662,9 @@ class Controller:
             self.__pending_queues.retire(file_id, dispatch)
         if submission is QueueSubmission.EXECUTOR_UNAVAILABLE:
             error_text = "transfer backend is shutting down"
-        _record_fractional_queue_trace(self, file_id, "startup_recovery_queue_dispatch",
-                                       lambda: startup_dispatch_trace(submission))
+        Controller.__queue_trace(self).exclusion(
+            file_id, "startup_recovery_queue_dispatch", lambda: startup_dispatch_trace(submission),
+        )
         if not submission.submitted:
             if error_text is not None:
                 self.logger.warning("Failed to recover interrupted download '%s' from '%s': %s",
@@ -6917,13 +6769,13 @@ class Controller:
     def __reconcile_queue_dispatch_pending(self) -> None:
         for file_id, dispatch in self.__pending_queues.retire_missing_targets(self.__model):
             operation_sequence = dispatch.operation_sequence
-            _record_fractional_queue_trace(
-                self, file_id, "queue_pending_dispatch_retired", lambda: {
+            Controller.__queue_trace(self).exclusion(
+                file_id, "queue_pending_dispatch_retired", lambda: {
                     "schema": "fractional_mtime_redownload.queue_pending.v1",
                     "phase": "pending_dispatch_retired",
                     "retirement_reason": "model_missing",
                     "operation_sequence_present": type(operation_sequence) is int and operation_sequence > 0,
-                }, flow_id=_fractional_queue_flow_id(self, file_id, operation_sequence),
+                }, flow_id=Controller.__fractional_queue_flow_id(self, file_id, operation_sequence),
             )
 
     def __has_final_folder_queue_proof(
@@ -7030,9 +6882,9 @@ class Controller:
             elif disposition.retires_dispatch and file_id in recovery_owners:
                 self.__model_builder.clear_startup_folder_progress(file_id)
             settled = pending.settle_status(observation)
-            _record_fractional_queue_trace(
-                self, file_id, "queue_status_ack", acknowledgement.trace_details,
-                flow_id=_fractional_queue_flow_id(self, file_id, dispatch.operation_sequence),
+            Controller.__queue_trace(self).exclusion(
+                file_id, "queue_status_ack", acknowledgement.trace_details,
+                flow_id=Controller.__fractional_queue_flow_id(self, file_id, dispatch.operation_sequence),
             )
             if not settled:
                 continue
@@ -8244,7 +8096,7 @@ class Controller:
     def __trace_queue_without_transport(
             self, file: ModelFile, result: str, acknowledgement: str, *, reason: str | None = None,
     ) -> None:
-        _record_fractional_queue_trace(self, file.file_id, "queue_dispatch", lambda: dispatch_fields(
+        Controller.__queue_trace(self).exclusion(file.file_id, "queue_dispatch", lambda: dispatch_fields(
             "idempotent_noop" if result == "accepted" else "not_dispatched", "not_applicable",
             acknowledgement, result, reason=reason,
         ))
@@ -8253,9 +8105,9 @@ class Controller:
             self, file_id: str, sequence: int | None, submission: QueueSubmission, *,
             exclusions: bool, stopped_marked: bool,
     ) -> None:
-        _record_fractional_queue_trace(
-            self, file_id, "queue_dispatch", lambda: queue_submission_fields(submission, exclusions),
-            flow_id=_fractional_queue_flow_id(self, file_id, sequence),
+        Controller.__queue_trace(self).exclusion(
+            file_id, "queue_dispatch", lambda: queue_submission_fields(submission, exclusions),
+            flow_id=Controller.__fractional_queue_flow_id(self, file_id, sequence),
         )
         if submission in (QueueSubmission.ASYNC_SUBMITTED, QueueSubmission.EXECUTOR_UNAVAILABLE):
             sent = submission is QueueSubmission.ASYNC_SUBMITTED
@@ -9018,7 +8870,7 @@ class Controller:
             return
         # A Stage wait owns no native attempt or exclusion serialization.
         operation_sequence = self.__pending_queues.next_sequence(file.file_id)
-        queue_trace_flow_id = _fractional_queue_flow_id(self, file.file_id, operation_sequence)
+        queue_trace_flow_id = Controller.__fractional_queue_flow_id(self, file.file_id, operation_sequence)
         command_trace.bind_queue_callbacks(command, file.file_id, queue_trace_flow_id)
         startup_final = self.__model_builder.get_trusted_final_leaf_inventory(file.file_id) if saved_proof else None
         exclude_patterns = self.__transfer_exclude_patterns(
@@ -9121,7 +8973,8 @@ class Controller:
             if is_queue and (staged_wait := retries.direct_failure(_command, _file.file_id if _file else None)) is not None:
                 self.__retire_deferred_queue_intent(staged_wait, "staging_wait_rejected")
             CommandReply(_msg, _error_code).publish_dispatch(
-                _command, _file, self.__record_command_breadcrumb, self.__record_queue_callback_trace,
+                _command, _file, self.__record_command_breadcrumb,
+                self.__record_queue_callback_trace if is_queue else None,
                 retry_move_reason=retry_move_reason,
                 callback_failed=self.__queue_callback_failed if is_queue else None,
             )
@@ -9287,9 +9140,7 @@ class Controller:
 
                 if not retry_moves.run(command, file, drain.deferred, fail_retry):
                     continue
-            CommandReply().publish_dispatch(
-                command, file, self.__record_command_breadcrumb, self.__record_queue_callback_trace,
-            )
+            CommandReply().publish_dispatch(command, file, self.__record_command_breadcrumb)
 
     def __log_memory_usage(self) -> None:
         sample_memory_and_performance(

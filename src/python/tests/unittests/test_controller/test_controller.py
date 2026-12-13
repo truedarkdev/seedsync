@@ -32,6 +32,7 @@ from controller.collision_work import PendingSettlement
 from controller.child_placement_retries import ChildPlacementRetries
 from controller.child_resume import ChildResumeOwner
 from controller.command_cleanup import CommandProcesses
+from controller.command_reply import CallbackObservation
 from controller.delete import DeleteLocalProcess
 from controller.delete.delete_plan import LocalDeleteMode, LocalDeleteScope
 from controller.auxiliary_process import AuxiliaryProcess, PendingAuxiliaryStarts
@@ -9385,7 +9386,8 @@ class TestController(unittest.TestCase):
         command = Controller.Command(Controller.Command.Action.QUEUE, file_id)
         command.add_callback(MagicMock())
 
-        self.controller._Controller__record_queue_callback_trace(command, 0, "failure", 409)
+        observation = CallbackObservation(command, command.callbacks[0], 0, 1, "failure", 409)
+        self.controller._Controller__record_queue_callback_trace(observation)
 
         entry = trace.snapshot()["entries"][0]
         self.assertIsNone(entry["flow_id"])
@@ -9762,9 +9764,10 @@ class TestController(unittest.TestCase):
             opaque_trace_correlation("queue:{}:7".format(file_id)),
         )
 
-        self.controller._Controller__record_queue_callback_trace(command, 0, "success")
+        observation = CallbackObservation(command, command.callbacks[0], 0, 1, "success", 0)
+        self.controller._Controller__record_queue_callback_trace(observation)
         self.controller.record_queue_http_wait_trace(file_id, False, None)
-        self.controller._Controller__record_queue_callback_trace(command, 0, "success")
+        self.controller._Controller__record_queue_callback_trace(observation)
         self.controller.record_queue_http_wait_trace(file_id, True, True)
         _record_lftp_sidecar_breadcrumb(
             trace, "missing", "private-sidecar.bin", flow_id=expected_flow,
@@ -10151,6 +10154,33 @@ class TestController(unittest.TestCase):
             self.assertIsNone(entry["file_id"])
             self.assertNotIn("private-queue-target.mkv", str(entry))
 
+    def test_queue_lifecycle_raising_gate_does_not_interrupt_retired_dispatch_acknowledgements(self):
+        controller = self.controller
+        controller._Controller__lftp.backend_name = "lftp"
+        registry = controller._Controller__pending_queues
+        dispatches = []
+        for file in (ModelFile("first", False), ModelFile("peer", False)):
+            sequence = registry.next_sequence(file.file_id)
+            dispatch = PendingQueueDispatch(0.0, file.name, None, False, sequence)
+            registry.admit(file.file_id, dispatch)
+            self.assertTrue(controller._Controller__submit_lftp_operation(
+                "queue", lambda: True, file.file_id, sequence, pending_dispatch=dispatch,
+            ))
+            dispatches.append((file.file_id, dispatch))
+        for operation in controller._Controller__lftp_owner._operations:
+            operation.future.result(timeout=1)
+
+        class BrokenGate:
+            @property
+            def is_effectively_enabled(self):
+                raise RuntimeError("gate unavailable")
+
+        controller._Controller__context.breadcrumb_trace = BrokenGate()
+        with patch.object(registry, "acknowledge_final_folder", wraps=registry.acknowledge_final_folder) as acknowledge:
+            controller._Controller__drain_lftp_operations()
+        self.assertEqual(dispatches, [call.args for call in acknowledge.call_args_list])
+        self.assertTrue(all(registry.owns(*attempt) for attempt in dispatches))
+
     def test_queue_future_trace_captures_prompt_timeout_before_later_command(self):
         file = ModelFile("ambiguous-queue", False)
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
@@ -10237,7 +10267,8 @@ class TestController(unittest.TestCase):
         operation.future.result(timeout=1)
         self.controller._Controller__drain_lftp_operations()
         self.controller._Controller__pending_queues._pending.clear()
-        self.controller._Controller__record_queue_callback_trace(command, 0, "success")
+        observation = CallbackObservation(command, command.callbacks[0], 0, 1, "success", 0, queue_flow_id=admitted_flow)
+        self.controller._Controller__record_queue_callback_trace(observation)
         self.controller.record_queue_http_wait_trace(
             file.file_id, True, True, flow_id=command.callbacks[0].queue_trace_flow_id,
         )
@@ -22830,7 +22861,7 @@ class TestController(unittest.TestCase):
         flow_id = self.controller._Controller__fractional_queue_flow_id("sample-file", 7)
 
         self.assertIsNotNone(flow_id)
-        self.controller._Controller__record_fractional_queue_trace(
+        self.controller._Controller__queue_trace().exclusion(
             "sample-file",
             "queue_dispatch",
             {
@@ -22874,7 +22905,7 @@ class TestController(unittest.TestCase):
         }
 
         for event, details_factory in factories.items():
-            self.controller._Controller__record_fractional_queue_trace(
+            self.controller._Controller__queue_trace().exclusion(
                 "sample-directory",
                 event,
                 details_factory,

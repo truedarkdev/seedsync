@@ -5,7 +5,7 @@ import pytest
 
 from controller.queue_admission import QueueSubmission
 from controller.queue_trace import (
-    dispatch_fields, queue_submission_fields, queue_trace_correlation, readiness_fields, record_queue_trace,
+    QueueTrace, dispatch_fields, queue_submission_fields, queue_trace_correlation, readiness_fields,
 )
 
 
@@ -46,8 +46,9 @@ def test_queue_producer_preserves_stage_category_and_failure_classification():
     trace.is_effectively_enabled.return_value = True
     details = readiness_fields("final_decision", outcome="rejected")
     correlation = queue_trace_correlation("selected")
-    record_queue_trace(trace, None, "selected", "queue_final_decision", details)
-    record_queue_trace(trace, None, "selected", "queue_dispatch", details, exclusion=True, flow_id="operation")
+    owner = QueueTrace(trace)
+    owner.record("selected", "queue_final_decision", details)
+    owner.exclusion("selected", "queue_dispatch", details, flow_id="operation")
     assert trace.record.call_args_list == [
         call("controller", "queue_final_decision", details, stage="queue_readiness", event_type="failure",
              category="queue.readiness", level="info", corr_id=correlation, flow_id=None, trace_scope="flow"),
@@ -60,7 +61,7 @@ def test_queue_producer_does_not_evaluate_disabled_payload_or_raise_through_brok
     trace = Mock()
     trace.is_effectively_enabled.return_value = False
     details = Mock(return_value={})
-    record_queue_trace(trace, None, "selected", "queue_dispatch", details, exclusion=True)
+    QueueTrace(trace).exclusion("selected", "queue_dispatch", details)
     details.assert_not_called()
     trace.record.assert_not_called()
 
@@ -68,7 +69,7 @@ def test_queue_producer_does_not_evaluate_disabled_payload_or_raise_through_brok
     trace.record.side_effect = OSError("broken sink")
     logger = Mock()
     logger.debug.side_effect = OSError("broken logger")
-    record_queue_trace(trace, logger, "selected", "queue_dispatch", details, exclusion=True)
+    QueueTrace(trace, logger).exclusion("selected", "queue_dispatch", details)
     details.assert_called_once_with()
     logger.debug.assert_called_once()
 
@@ -85,7 +86,7 @@ def test_queue_producer_logs_the_original_recorder_failure(caplog, exclusion, me
     logger = logging.getLogger("seedsync.test.queue_trace")
 
     with caplog.at_level(logging.DEBUG, logger=logger.name):
-        record_queue_trace(trace, logger, "selected", "queue_dispatch", {}, exclusion=exclusion)
+        QueueTrace(trace, logger).record("selected", "queue_dispatch", {}, exclusion=exclusion)
 
     trace.record.assert_called_once()
     records = [record for record in caplog.records if record.name == logger.name]

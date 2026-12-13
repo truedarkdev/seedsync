@@ -6,9 +6,10 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Protocol
 
+from .command import Command
+
 if TYPE_CHECKING:
     from model import ModelFile
-    from .command import Command
 
 
 class CommandRecorder(Protocol):
@@ -17,23 +18,35 @@ class CommandRecorder(Protocol):
 
 
 @dataclass(frozen=True)
+class CallbackObservation:
+    command: Command
+    callback: Command.ICallback
+    index: int
+    count: int
+    outcome: str
+    status: int
+    queue_flow_id: str | None = None
+
+
+@dataclass(frozen=True)
 class CommandReply:
     error: str | None = None
     status: int = 0
 
     def notify(self, command: Command,
-               trace: Callable[[Command, int, str, int], None] | None = None, *,
+               trace: Callable[[CallbackObservation], None] | None = None, *,
                callback_failed: Callable[[], None] | None = None) -> None:
         """Deliver in order, isolating the captured waiters when requested by their owner."""
         outcome = "success" if self.error is None else "failure"
         callbacks = command.callbacks if callback_failed is None else tuple(command.callbacks)
+        queue_flow_id = None
+        if trace is not None:
+            with suppress(Exception):
+                queue_flow_id = command.queue_trace_flow_id
         for index, callback in enumerate(callbacks):
             if trace is not None:
-                try:
-                    trace(command, index, outcome, self.status)
-                except Exception:
-                    if callback_failed is None:
-                        raise
+                with suppress(Exception):
+                    trace(CallbackObservation(command, callback, index, len(callbacks), outcome, self.status, queue_flow_id))
             try:
                 if self.error is None:
                     callback.on_success()
@@ -49,7 +62,7 @@ class CommandReply:
 
     def publish_dispatch(
             self, command: Command, file: ModelFile | None,
-            record: CommandRecorder, trace: Callable[[Command, int, str, int], None], *,
+            record: CommandRecorder, trace: Callable[[CallbackObservation], None] | None = None, *,
             retry_move_reason: str | None = None,
             callback_failed: Callable[[], None] | None = None,
             record_before_reply: bool = False,

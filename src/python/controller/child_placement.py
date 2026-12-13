@@ -6,13 +6,16 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import partial
 import errno
+import logging
 import os
 import stat
 import sys
-from typing import Callable, Optional
+import time
+from typing import TYPE_CHECKING, Callable, Optional
 
 from . import retirement_journal
 from .child_resume import ChildResume, ChildResumeReceipt
+from .command_reply import CommandReply
 from .directory_merge import NativeMergePlan, PlannedNativeLeaf
 from .move_copy_ownership import MoveCopyOwnership
 from .native_child_placement import (
@@ -28,6 +31,10 @@ from .placement_artifacts import staging_artifacts_present
 from .placement_namespace import file_stamp
 from .retry_move import MoveFromStagingResult
 from .storage_geometry import mkdir_if_missing, placement_path_parts
+
+
+if TYPE_CHECKING:
+    from .controller_persist import ControllerPersist
 
 
 def _valid_part(name: str) -> bool:
@@ -195,6 +202,56 @@ class ChildPlacementAuthority:
     boundary: ChildPublicationBoundary
     child_resume: ChildResume | None = None
     merge: MergeLeafOffer | None = None
+
+
+NATIVE_CHILD_UNAVAILABLE = CommandReply("Move retry is temporarily unavailable", 409)
+_NATIVE_CHILD_FAILED = CommandReply("Final move failed", 500)
+
+
+def settle_native_child(
+        recovery: NativeChildRecovery[ChildPlacementAuthority], attempt: NativeChildAttempt[ChildPlacementAuthority],
+        step: NativeChildStep, persist: ControllerPersist, logger: logging.Logger,
+        reply: Callable[[NativeChildAttempt[ChildPlacementAuthority], CommandReply], None],
+        release_reservation: Callable[[str, object], None],
+) -> bool | None:
+    """Settle a recovered or live receipt; return its move outcome when retired."""
+    scope = attempt.scope
+    file_id = scope.file_id
+    if step is NativeChildStep.WAITING or not recovery.is_current(attempt):
+        return None
+    completed = step is NativeChildStep.COMPLETED
+    refusal = (NATIVE_CHILD_UNAVAILABLE
+               if step in (NativeChildStep.SUPERSEDED, NativeChildStep.HANDOFF_SUPERSEDED)
+               else _NATIVE_CHILD_FAILED)
+    if step in (NativeChildStep.SUPERSEDED, NativeChildStep.RETRY):
+        reply(attempt, refusal)
+        if attempt.retry(time.monotonic()) and step is NativeChildStep.RETRY:
+            logger.warning("Automatic child retirement awaits verified custody")
+        return None
+    if (step in (NativeChildStep.HANDOFF_UNCONFIRMED, NativeChildStep.HANDOFF_SUPERSEDED)
+            and attempt.publication_projection_due and not attempt.publication_confirmed):
+        persist.final_move_succeeded_file_names.discard(file_id)
+        if attempt.provisional_child_download:
+            persist.downloaded_file_names.discard(file_id)
+    if attempt.authority is not None and (merge := attempt.authority.merge) is not None:
+        recovery.finish_merge_plan(scope.pair_id, merge.plan, durable_leaf=merge.leaf.relative if completed else None)
+    recovery.release(file_id)
+    if attempt.reservation is not None:
+        release_reservation(file_id, attempt.reservation)
+    if not completed:
+        reply(attempt, refusal)
+    return completed
+
+
+def confirmed_child_scan_guard(
+        attempt: NativeChildAttempt[ChildPlacementAuthority], scanner: ScannerProcess, session: str,
+        completed: bool, persisted_final: set[str],
+) -> Callable[[], bool] | None:
+    if (completed and not attempt.scope.directory and attempt.publication_confirmed and attempt.authority is not None
+            and (fence := attempt.fence) is not None and fence.token is not None and fence.matches(scanner, session)
+            and attempt.scope.file_id in persisted_final):
+        return attempt.authority.boundary.child_scan_guard()
+    return None
 
 
 @dataclass(frozen=True)

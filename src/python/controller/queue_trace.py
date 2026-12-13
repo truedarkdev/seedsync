@@ -2,11 +2,15 @@
 
 import re
 from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass
 from logging import Logger
 
 from common.breadcrumb_trace import breadcrumb_effectively_enabled, opaque_trace_correlation
 from lftp import LftpJobStatus
 
+from .command_reply import CallbackObservation
+from .command_trace import record_ingress
 from .queue_admission import QueueSubmission
 
 
@@ -149,10 +153,10 @@ def bind_lifecycle_recorder(
 ) -> Callable[[str, dict[str, object]], None] | None:
     if not isinstance(file_id, str) or type(operation_sequence) is not int or operation_sequence < 1:
         return None
-    if not any(breadcrumb_effectively_enabled(breadcrumb_trace, QUEUE_LIFECYCLE_CATEGORY, level)
-               for level in ("debug", "info", "warning")):
-        return None
     try:
+        if not any(breadcrumb_effectively_enabled(breadcrumb_trace, QUEUE_LIFECYCLE_CATEGORY, level)
+                   for level in ("debug", "info", "warning")):
+            return None
         flow_id = queue_operation_flow_id(file_id, operation_sequence)
     except Exception:
         return None
@@ -325,31 +329,80 @@ def status_membership_fields(
     return fields
 
 
-def record_queue_trace(
-        trace: object, logger: Logger | None, file_id: str, event: str,
-        details: dict[str, object] | Callable[[], dict[str, object]], *,
-        flow_id: str | None = None, exclusion: bool = False,
-) -> None:
-    category, stage = ("queue.exclusion", "queue_fractional_mtime") if exclusion else (
-        "queue.readiness", "queue_readiness",
-    )
-    if not breadcrumb_effectively_enabled(trace, category, "info"):
-        return
-    try:
-        payload = details() if callable(details) else details
-        outcome = payload.get("outcome") if not exclusion and isinstance(payload, dict) else None
-        event_type = "failure" if outcome in ("rejected", "failed", "failure") else "diagnostic"
-        recorder = getattr(trace, "record")
-        recorder("controller", event, payload, stage=stage, event_type=event_type,
-                 category=category, level="info", corr_id=queue_trace_correlation(file_id), flow_id=flow_id,
-                 trace_scope="flow")
-    except Exception:
-        if logger is not None:
-            try:
-                message = (
-                    "Ignoring fractional-mtime Queue breadcrumb failure" if exclusion
-                    else "Ignoring Queue readiness breadcrumb failure"
-                )
-                logger.debug(message, exc_info=True)
-            except Exception:
-                pass
+@dataclass(frozen=True)
+class QueueTrace:
+    sink: object
+    logger: Logger | None = None
+
+    def readiness_enabled(self) -> bool:
+        with suppress(Exception):
+            return breadcrumb_effectively_enabled(self.sink, "queue.readiness", "info")
+        return False
+
+    def record(
+            self, file_id: str, event: str, details: dict[str, object] | Callable[[], dict[str, object]], *,
+            flow_id: str | None = None, exclusion: bool = False,
+    ) -> None:
+        category, stage = ("queue.exclusion", "queue_fractional_mtime") if exclusion else (
+            "queue.readiness", "queue_readiness",
+        )
+        try:
+            if not breadcrumb_effectively_enabled(self.sink, category, "info"):
+                return
+            payload = details() if callable(details) else details
+            outcome = payload.get("outcome") if not exclusion and isinstance(payload, dict) else None
+            event_type = "failure" if outcome in ("rejected", "failed", "failure") else "diagnostic"
+            recorder = getattr(self.sink, "record")
+            recorder("controller", event, payload, stage=stage, event_type=event_type,
+                     category=category, level="info", corr_id=queue_trace_correlation(file_id),
+                     flow_id=flow_id, trace_scope="flow")
+        except Exception:
+            if self.logger is not None:
+                with suppress(Exception):
+                    message = ("Ignoring fractional-mtime Queue breadcrumb failure" if exclusion
+                               else "Ignoring Queue readiness breadcrumb failure")
+                    self.logger.debug(message, exc_info=True)
+
+    def exclusion(
+            self, file_id: str, event: str, details: dict[str, object] | Callable[[], dict[str, object]], *,
+            flow_id: str | None = None,
+    ) -> None:
+        self.record(file_id, event, details, flow_id=flow_id, exclusion=True)
+
+    def callback(self, observation: CallbackObservation, flow_id: str | None) -> None:
+        callback = observation.callback
+        with suppress(BaseException):
+            record_ingress(self.sink, getattr(callback, "queue_ingress_token", None), "callback", observation.outcome)
+        with suppress(Exception):
+            setattr(callback, "queue_trace_flow_id", flow_id)
+        self.record(observation.command.filename, "queue_callback", lambda: readiness_fields(
+            "entry", outcome=observation.outcome, callback_index=observation.index,
+            callback_count=observation.count, error_code=observation.status if type(observation.status) is int else 0,
+        ), flow_id=flow_id)
+
+    def http_wait(
+            self, file_id: str, completed: bool, success: object, flow_id: str | None, duration_ms: object,
+    ) -> None:
+        def details() -> dict[str, object]:
+            outcome = "timeout" if not completed else "success" if success is True else \
+                "failure" if success is False else "unknown"
+            fields = readiness_fields("wait_return", outcome=outcome)
+            if type(duration_ms) is int and 0 <= duration_ms <= 2**31 - 1:
+                fields["duration_ms"] = duration_ms
+            return fields
+
+        self.record(file_id, "queue_http_wait", details, flow_id=flow_id)
+
+    def exclusion_serialization(
+            self, file_id: str, flow_id: str | None, *, configured: bool, candidates: bool, count: int, skipped: bool,
+    ) -> None:
+        self.exclusion(file_id, "queue_exclusion_serialization", lambda: {
+            "schema": "fractional_mtime_redownload.queue_exclusion_serialization.v2",
+            "configured_patterns_present": configured,
+            "exact_leaf_candidates_present": candidates,
+            "exact_exclusions_serialized": count > 0,
+            "exact_exclusion_count": count,
+            "serialization_skipped": skipped,
+            "serialized_exclusions_present": configured or count > 0,
+            "result": "configured_plus_exact" if count else "configured_only",
+        }, flow_id=flow_id)

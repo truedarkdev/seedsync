@@ -2,6 +2,7 @@
 
 import errno
 import json
+import logging
 import os
 import stat
 import sys
@@ -13,7 +14,11 @@ from unittest.mock import patch
 
 import pytest
 
-from controller import native_child_placement, retirement_journal
+from controller import child_placement, native_child_placement, retirement_journal
+from controller.child_placement import ChildPlacementAuthority
+from controller.controller_persist import ControllerPersist
+from controller.placement_boundary import ChildPublicationBoundary, PlacementFence
+from controller.placement_commands import PlacementCommandScope
 from controller.move_copy_ownership import MoveCopyAttempt
 from controller.native_child_placement import (
     DamagedNativeRoot, NativeChildAttempt, NativeChildInventoryChange, NativeChildPlacement, NativeChildRecovery,
@@ -535,6 +540,95 @@ def test_native_attempt_retry_and_overlap_use_the_exact_live_owner(tmp_path):
     assert recovery.overlaps(final, str(tmp_path / "unrelated"))
     assert not recovery.overlaps(final, str(tmp_path / "unrelated"), ignore=move)
     assert not recovery.overlaps(str(tmp_path / "stage" / "other"), str(tmp_path / "final" / "other"))
+
+
+def _recovery_attempt(tmp_path, pair="pair-a"):
+    scope = NativeChildScope(pair, "root/leaf.bin")
+    runtime = NativeChildRuntime(str(tmp_path / "settings.cfg"), "/remote", str(tmp_path / "stage"), str(tmp_path / "final"))
+    binding = runtime.binding(scope)
+    assert binding is not None
+    return NativeChildAttempt(scope, NativeChildPlacement(binding))
+
+
+@pytest.mark.parametrize("provisional,confirmed", [(True, False), (False, False), (True, True)])
+def test_native_settlement_rolls_back_only_the_exact_unconfirmed_handoff(tmp_path, provisional, confirmed):
+    attempt, peer = _recovery_attempt(tmp_path), _recovery_attempt(tmp_path, "pair-b")
+    selected, untouched = attempt.scope.file_id, peer.scope.file_id
+    attempt.publication_projection_due = True
+    attempt.publication_confirmed = confirmed
+    attempt.provisional_child_download = provisional
+    attempt.reservation = object()
+    recovery = NativeChildRecovery[ChildPlacementAuthority]()
+    recovery.register(attempt)
+    recovery.register(peer)
+    persist = ControllerPersist()
+    persist.final_move_succeeded_file_names.update((selected, untouched))
+    persist.downloaded_file_names.update((selected, untouched))
+    releases, replies = [], []
+
+    def reply(owner, refusal):
+        assert recovery.find(selected) is None
+        assert releases == [(selected, attempt.reservation)]
+        replies.append((owner, refusal.status))
+
+    def settle():
+        return child_placement.settle_native_child(
+            recovery, attempt, NativeChildStep.HANDOFF_SUPERSEDED, persist, logging.getLogger(__name__),
+            reply, lambda *reservation: releases.append(reservation),
+        )
+
+    assert settle() is False
+    replacement = _recovery_attempt(tmp_path)
+    recovery.register(replacement)
+    assert settle() is None
+    assert replies == [(attempt, 409)]
+    assert recovery.find(untouched) is peer and recovery.find(selected) is replacement
+    assert persist.final_move_succeeded_file_names == ({untouched, selected} if confirmed else {untouched})
+    assert persist.downloaded_file_names == ({untouched} if provisional and not confirmed else {untouched, selected})
+
+
+def test_retry_retains_ownership_and_reports_the_first_custody_failure(tmp_path, caplog):
+    attempt = _recovery_attempt(tmp_path)
+    recovery = NativeChildRecovery[ChildPlacementAuthority]()
+    recovery.register(attempt)
+    persist, replies = ControllerPersist(), []
+
+    def reply(owner, refusal):
+        assert recovery.find(owner.scope.file_id) is owner
+        replies.append((refusal.status, owner.retry_at))
+
+    with patch.object(child_placement, "time", SimpleNamespace(monotonic=lambda: 10)):
+        for step in (NativeChildStep.WAITING, NativeChildStep.RETRY, NativeChildStep.RETRY, NativeChildStep.SUPERSEDED):
+            assert child_placement.settle_native_child(
+                recovery, attempt, step, persist, logging.getLogger(__name__), reply,
+                lambda *_: pytest.fail("a pending attempt cannot release its reservation"),
+            ) is None
+    assert replies == [(500, 0), (500, 11), (409, 11)]
+    assert attempt.retry_at == 11
+    assert caplog.messages.count("Automatic child retirement awaits verified custody") == 1
+
+
+def test_confirmed_child_scan_requires_the_exact_recovery_session_and_marker(tmp_path):
+    attempt = _recovery_attempt(tmp_path)
+    scope = attempt.scope
+    scanner = object()
+
+    def current():
+        return True
+
+    fence = PlacementFence(PlacementCommandScope(scope.root, scope.child, scope.pair_id), scope.file_id,
+                           None, (0, 0), current, None)
+    attempt.authority = ChildPlacementAuthority(ChildPublicationBoundary(fence))
+    attempt.fence = NativeChildScanFence(scanner, "session", 5)
+    attempt.publication_confirmed = True
+    scan_guard = child_placement.confirmed_child_scan_guard
+    assert scan_guard(attempt, scanner, "session", True, {scope.file_id}) is current
+    assert scan_guard(attempt, object(), "session", True, {scope.file_id}) is None
+    assert scan_guard(attempt, scanner, "previous", True, {scope.file_id}) is None
+    assert scan_guard(attempt, scanner, "session", False, {scope.file_id}) is None
+    assert scan_guard(attempt, scanner, "session", True, {_recovery_attempt(tmp_path, "pair-b").scope.file_id}) is None
+    attempt.fence = NativeChildScanFence(scanner, "session", None)
+    assert scan_guard(attempt, scanner, "session", True, {scope.file_id}) is None
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native journal and directory sync")

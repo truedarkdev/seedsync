@@ -234,6 +234,9 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_duplicate_queue_collision_mount_walk_survives_raising_preflight_trace(self):
         self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete", duplicate=True, trace_mode="raising")
 
+    def test_native_duplicate_queue_completes_when_callback_trace_emission_raises(self):
+        self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete", duplicate=True, trace_mode="callback")
+
     def test_queue_child_collision_mount_walk_rejoins_for_one_native_send(self):
         self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete", child=True)
 
@@ -283,9 +286,13 @@ class TestControllerMultiPath(unittest.TestCase):
         self.context.config.controller.interval_ms_remote_scan = 10_000
         trace = None
         trace_attempts = []
+        flow_events = []
         if trace_mode is not None:
+            rules = {"queue.readiness": "info"}
+            if trace_mode == "callback":
+                rules["queue.exclusion"] = "info"
             trace = BreadcrumbTraceCollector(
-                lambda: True, max_entries=256, policy={"default": "off", "rules": {"queue.readiness": "info"}},
+                lambda: True, max_entries=256, policy={"default": "off", "rules": rules},
             )
             self.context.breadcrumb_trace = trace
             self.addCleanup(trace.close)
@@ -293,10 +300,15 @@ class TestControllerMultiPath(unittest.TestCase):
             selected_correlation = f"fractional-mtime:{opaque_trace_correlation(selected_id)}"
 
             def record_preflight(source, message, details, **envelope):
-                if message == "queue_preflight_outcome" and envelope["corr_id"] == selected_correlation:
-                    trace_attempts.append(details)
-                    if trace_mode == "raising":
-                        raise RuntimeError("selected collision trace sink")
+                if envelope.get("corr_id") == selected_correlation:
+                    if message == "queue_preflight_outcome":
+                        trace_attempts.append(details)
+                        if trace_mode == "raising":
+                            raise RuntimeError("selected collision trace sink")
+                    if trace_mode == "callback" and message in ("queue_dispatch", "queue_callback", "queue_http_wait"):
+                        flow_events.append((message, details, envelope["flow_id"]))
+                        if message == "queue_callback":
+                            raise RuntimeError("selected callback trace sink")
                 return record(source, message, details, **envelope)
 
             self.enterContext(patch.object(trace, "record", side_effect=record_preflight))
@@ -545,7 +557,17 @@ class TestControllerMultiPath(unittest.TestCase):
             events = trace.query_events(category="queue.readiness", stage="queue_readiness", limit=256)["events"]
             selected_events = [event for event in events if event["message"] == "queue_preflight_outcome" and
                                event["corr_id"] == selected_correlation]
-            self.assertEqual(trace_mode == "enabled", bool(selected_events))
+            self.assertEqual(trace_mode != "raising", bool(selected_events))
+            if trace_mode == "callback":
+                submitted = [flow for message, details, flow in flow_events
+                             if message == "queue_dispatch" and details["result"] == "submitted"]
+                self.assertEqual(1, len(submitted))
+                self.assertRegex(submitted[0], r"^fractional-queue:[0-9a-f]{16}$")
+                callbacks = [(details["callback_index"], details["callback_count"], flow)
+                             for message, details, flow in flow_events if message == "queue_callback"]
+                self.assertEqual([(0, 2, submitted[0]), (1, 2, submitted[0])], callbacks)
+                waits = [(details["outcome"], flow) for message, details, flow in flow_events if message == "queue_http_wait"]
+                self.assertEqual([("success", submitted[0])] * 2, waits)
 
     def test_admitted_stop_commits_restart_revocation_before_native_kill_without_holding_peer(self):
         self._exercise_ordered_folder_stop("accepted")

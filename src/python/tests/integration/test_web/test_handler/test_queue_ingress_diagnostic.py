@@ -2,7 +2,9 @@ from unittest.mock import patch
 
 import pytest
 from common.breadcrumb_trace import BreadcrumbTraceCollector
+from controller.command_reply import CommandReply
 from controller.controller import Controller
+from controller.queue_trace import queue_operation_flow_id
 from model import ModelError
 from tests.integration.test_web.test_handler import test_controller as web_fixtures
 from tests.unittests.test_controller import test_controller as controller_fixtures
@@ -24,9 +26,7 @@ def test_authenticated_queue_request_emits_three_private_boundaries():
 
     def submit_and_complete(command):
         queue_command(command)
-        for index, callback in enumerate(command.callbacks):
-            controller._Controller__record_queue_callback_trace(command, index, "success")
-            callback.on_success()
+        CommandReply().notify(command, controller._Controller__record_queue_callback_trace)
 
     controller.queue_command = submit_and_complete
     web.web_app_builder.controller_handler = ControllerHandler(controller, local_path=web.temp_dir)
@@ -72,8 +72,7 @@ def test_authenticated_bulk_queue_traces_each_item_without_changing_results(mode
     def submit(command):
         queue_command(command)
         if command.filename == "private-success":
-            controller._Controller__record_queue_callback_trace(command, 0, "success")
-            command.callbacks[0].on_success()
+            CommandReply().notify(command, controller._Controller__record_queue_callback_trace)
 
     controller.queue_command = submit
     web.web_app_builder.controller_handler = ControllerHandler(controller, local_path=web.temp_dir)
@@ -132,6 +131,81 @@ def test_coalesced_callbacks_keep_their_own_request_tokens():
         assert all(callback.success is False for callback in command.callbacks)
     finally:
         owner.doCleanups()
+
+
+def test_coalesced_trace_observes_the_captured_waiter_after_callback_reentry():
+    owner = controller_fixtures.TestController()
+    owner.setUp()
+    controller = owner.controller
+    collector = BreadcrumbTraceCollector(lambda: True, policy={
+        "default": "off", "rules": {"queue.admission": "info", "queue.readiness": "info"},
+    })
+    controller._Controller__context.breadcrumb_trace = collector
+    try:
+        command = Controller.Command(Controller.Command.Action.QUEUE, "root")
+        flow_id = queue_operation_flow_id(command.filename, 1)
+        command.queue_trace_flow_id = flow_id
+        first, second = WebResponseActionCallback(), WebResponseActionCallback()
+        for callback in (first, second):
+            callback.queue_ingress_token = controller.begin_queue_ingress_trace()
+            command.add_callback(callback)
+
+        def reenter(*_args):
+            command.callbacks.clear()
+            command.queue_trace_flow_id = queue_operation_flow_id(command.filename, 2)
+            raise RuntimeError("waiter disconnected")
+
+        first.on_failure = reenter
+        controller._Controller__notify_queue_failure_callbacks(command, "test", 409)
+        assert second.success is False
+        assert second.queue_trace_flow_id == flow_id
+        entries = collector.snapshot()["entries"]
+        phases = [row for row in entries if row["message"] == "queue_ingress" and row["details"]["phase"] == "callback"]
+        callback_entries = [row for row in entries if row["message"] == "queue_callback"]
+        assert [row["corr_id"] for row in phases] == ["queue-ingress:" + callback.queue_ingress_token
+                                                    for callback in (first, second)]
+        assert [(row["details"]["callback_index"], row["details"]["callback_count"], row["flow_id"])
+                for row in callback_entries] == [(0, 2, flow_id), (1, 2, flow_id)]
+    finally:
+        owner.doCleanups()
+
+
+@pytest.mark.parametrize("observer_failure", [False, True])
+def test_authenticated_early_queue_refusal_survives_raising_trace_gate(observer_failure):
+    web = web_fixtures.TestControllerHandler()
+    web.setUp()
+    owner = controller_fixtures.TestController()
+    owner.setUp()
+    controller = owner.controller
+
+    class BrokenGate:
+        @property
+        def is_effectively_enabled(self):
+            raise RuntimeError("gate unavailable")
+
+    controller._Controller__context.breadcrumb_trace = BrokenGate()
+    observations = []
+    if observer_failure:
+        def broken_observer(observation):
+            observations.append(observation.outcome)
+            raise RuntimeError("callback trace unavailable")
+
+        controller._Controller__record_queue_callback_trace = broken_observer
+    controller._Controller__startup_validation_error = "Queue setup is incomplete"
+    controller.get_model_file_command_identities = lambda: (("root", "root", None),)
+    web.web_app_builder.controller_handler = ControllerHandler(controller, local_path=web.temp_dir)
+    web.web_app = web.web_app_builder.build()
+    web.test_app = web.build_browser_test_app(auth_secret=web.integration_admin_secret)
+    try:
+        response = web.test_app.post("/server/command/queue/root", status=400)
+        assert "Queue setup is incomplete" in response.text
+        assert observations == (["failure"] if observer_failure else [])
+        assert controller._Controller__command_queue.empty()
+        controller._Controller__lftp.queue.assert_not_called()
+    finally:
+        owner.doCleanups()
+        web.tearDown()
+        web.doCleanups()
 
 
 def test_queue_wait_timeout_keeps_request_token():
@@ -195,8 +269,7 @@ def test_queue_failure_callback_before_wait_keeps_request_token():
     token = controller.begin_queue_ingress_trace()
 
     def reject(command):
-        controller._Controller__record_queue_callback_trace(command, 0, "failure", 409)
-        command.callbacks[0].on_failure("rejected", 409)
+        CommandReply("rejected", 409).notify(command, controller._Controller__record_queue_callback_trace)
 
     try:
         with patch.object(controller, "queue_command", side_effect=reject):

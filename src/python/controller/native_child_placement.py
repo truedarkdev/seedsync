@@ -653,8 +653,8 @@ class NativeChildRecovery(Generic[_Authority]):
     def stop_admitting(self) -> None:
         self._closed = True
 
-    def snapshot(self) -> tuple[tuple[str, NativeChildAttempt[_Authority]], ...]:
-        return tuple(self._attempts.items())
+    def snapshot(self) -> tuple[NativeChildAttempt[_Authority], ...]:
+        return tuple(self._attempts.values())
 
     def find(self, file_id: str) -> NativeChildAttempt[_Authority] | None:
         return self._attempts.get(file_id)
