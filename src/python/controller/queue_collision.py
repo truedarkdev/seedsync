@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import errno
+import os
 from dataclasses import dataclass, field
 from typing import Callable
 
 from . import collision_claim, placement_publication, retirement_journal
 from .collision_claim import CollisionClaim, Signature
+from .placement_artifacts import staging_artifacts_present
 from .scan.authority import ScanToken
 from .storage_geometry import safe_local_candidate
+
+
 RemoteIdentity = tuple[str, int | None, int | None]
 
 
@@ -22,9 +26,10 @@ class CollisionLeafReaders:
     staging: str
     final: str
     remote_identity: Callable[[str], RemoteIdentity]
-    has_temporary_source: Callable[[str], bool]
 
     def paths(self, relative: str) -> tuple[str, str] | None:
+        if relative == "":
+            return self.staging, self.final
         source = safe_local_candidate(self.staging, relative)
         destination = safe_local_candidate(self.final, relative)
         return (source, destination) if source is not None and destination is not None else None
@@ -49,8 +54,8 @@ class CollisionLeaf:
 class QueueCollisionBatch:
     leaves: tuple[CollisionLeaf, ...]
     token: ScanToken
+    _mount_roots: tuple[str, str]
     fingerprint: str | None = None
-    _deferred_mount_roots: tuple[str, str] | None = None
     _index: int = field(default=0, init=False)
     _rescan_requested: bool = field(default=False, init=False)
 
@@ -64,7 +69,7 @@ class QueueCollisionBatch:
 
     @property
     def mounts_before_first_claim(self) -> tuple[str, str] | None:
-        return self._deferred_mount_roots if self._index == 0 else None
+        return self._mount_roots if self._index == 0 else None
 
     def accepts_remote(self, token: ScanToken | None, fingerprint: str | None = None) -> bool:
         return token is not None and token[0] == self.token[0] and token[1] >= self.token[1] and (
@@ -82,26 +87,31 @@ class QueueCollisionBatch:
     @classmethod
     def capture(
             cls, readers: CollisionLeafReaders, paths: object, token: ScanToken,
-            limit: int, max_bytes: int, trace: CollisionLeafTrace, *, defer_mounts: bool = False,
-            fingerprint: str | None = None,
+            limit: int, max_bytes: int, trace: CollisionLeafTrace, *,
+            fingerprint: str | None = None, claim: CollisionClaim | None = None,
     ) -> QueueCollisionBatch:
         if not isinstance(paths, tuple):
             trace.snapshot = "not_tuple"
             raise CollisionRefusal("collision_not_terminalizable")
+        if claim is not None:
+            relative = "" if claim.original == readers.staging else os.path.relpath(
+                claim.original, readers.staging,
+            ).replace(os.sep, "/")
+            if readers.paths(relative) != (claim.original, claim.destination):
+                raise CollisionRefusal("collision_claim_identity_unknown")
+            paths = (relative, *(path for path in paths if path != relative))
         count = trace.path_count = len(paths)
         trace.snapshot = "over_limit" if count > limit else "valid" if count else "empty"
         if not count or count > limit:
             raise CollisionRefusal("collision_not_terminalizable")
         roots = readers.staging, readers.final
-        if not defer_mounts:
-            check_collision_mounts(roots, trace)
         leaves = []
         total_bytes = 0
         for relative in paths:
             trace.examined += 1
             trace.identity = trace.source = trace.destination = None
             trace.gate = "relative_path"
-            if not isinstance(relative, str) or not relative:
+            if not isinstance(relative, str):
                 raise CollisionRefusal("collision_claim_identity_unknown")
             trace.gate = "candidate_path"
             candidates = readers.paths(relative)
@@ -109,11 +119,15 @@ class QueueCollisionBatch:
                 raise CollisionRefusal("collision_claim_identity_unknown")
             source, destination = candidates
             trace.gate = "source_signature"
-            source_signature = trace.source = collision_claim.path_signature(source)
+            owned = claim is not None and (source, destination) == (claim.original, claim.destination)
+            source_signature = trace.source = collision_claim.path_signature(claim.private if owned else source)
+            if owned and (retirement_journal.path_exists(source) or not collision_claim.signatures_match(
+                    source_signature, claim.source_signature)):
+                raise CollisionRefusal("collision_authority_stale")
             trace.gate = "destination_signature"
             destination_signature = trace.destination = collision_claim.path_signature(destination)
             trace.gate = "temp_artifact"
-            if readers.has_temporary_source(source):
+            if staging_artifacts_present(source):
                 raise CollisionRefusal("collision_not_terminalizable")
             trace.gate = "source_identity"
             identity = trace.identity = readers.remote_identity(relative)
@@ -131,10 +145,10 @@ class QueueCollisionBatch:
                 raise CollisionRefusal("collision_not_terminalizable")
             leaves.append(CollisionLeaf(relative, candidates, source_signature, destination_signature, identity))
             trace.checked += 1
-        return cls(tuple(leaves), token, fingerprint, roots if defer_mounts else None)
+        return cls(tuple(leaves), token, roots, fingerprint)
 
     def select(
-            self, readers: CollisionLeafReaders, token: ScanToken, owner: tuple[str, str],
+            self, readers: CollisionLeafReaders, token: ScanToken, owner: tuple[str, str | None],
             claim: CollisionClaim | None, trace: CollisionLeafTrace, *, fingerprint: str | None = None,
     ) -> CollisionLeaf | None:
         if self._rescan_requested or not self.accepts_remote(token, fingerprint):
@@ -196,8 +210,9 @@ class QueueCollisionBatch:
                 continue
             active, before = (claim.private, claim.source_signature) if claim is not None and source == claim.original \
                 else (source, leaf.source)
-            if not collision_claim.signatures_match(collision_claim.path_signature(active), before) or \
-                    readers.has_temporary_source(source):
+            if (active != source and retirement_journal.path_exists(source)) or \
+                    not collision_claim.signatures_match(collision_claim.path_signature(active), before) or \
+                    staging_artifacts_present(source):
                 raise CollisionRefusal("collision_authority_stale")
 
 

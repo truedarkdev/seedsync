@@ -3253,6 +3253,23 @@ class ModelBuilder:
             return False
         return has_staging_collision_descendant(local_file)
 
+    def has_staging_collision_child(self, name: str, pair_id: str | None) -> bool | None:
+        root, *children = name.split("/")
+        if not children or any(part in ("", ".", "..") or "\\" in part for part in (root, *children)):
+            return None
+        root_id = ModelFile.build_file_id(root, pair_id)
+        current = self.__build_effective_local_files(only_file_id=root_id).get(root_id)
+        inherited = False
+        for part in children:
+            if current is None or not current.is_dir:
+                return False
+            inherited = inherited or current.has_staging_collision
+            matches = [child for child in current.iter_children() if child.name == part]
+            if len(matches) > 1:
+                return None
+            current = matches[0] if matches else None
+        return current is not None and not current.is_dir and (inherited or current.has_staging_collision)
+
     def get_unresolved_staging_collision_file_ids(self) -> set[str]:
         """Return a copy of collision roots computed for the cached model."""
         return set(self.__cached_staging_collision_coverage) if self.__cached_model is not None else set()

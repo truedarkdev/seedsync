@@ -81,10 +81,17 @@ class QueueCollisionObservation(NamedTuple):
     verified_file_id: str | None = None
 
 
-def observe_queue_collision(file_id: str, builder: ModelBuilder) -> QueueCollisionObservation:
+def observe_queue_collision(
+        file_id: str, builder: ModelBuilder, *, name: str | None = None, pair_id: str | None = None,
+) -> QueueCollisionObservation:
     """Capture the collision verdict and its exact model identity."""
     unresolved = False
     try:
+        if name is not None and "/" in name:
+            child = builder.has_staging_collision_child(name, pair_id)
+            if type(child) is not bool:
+                return QueueCollisionObservation()
+            return QueueCollisionObservation("present" if child else "absent", child, child, file_id)
         raw_unresolved = builder.has_unresolved_staging_collision(file_id)
         unresolved = bool(raw_unresolved)
         terminalizable_ids = builder.get_terminalizable_staging_collision_file_ids()

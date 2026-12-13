@@ -226,7 +226,6 @@ class DeferredQueueIntent(DeferredQueueState):
     # Runtime-only, root-owned comparison batch. Each entry retains the
     # independent physical twins and source authority before any claim.
     collision_leaf_batch: QueueCollisionBatch | None = None
-    collision_claim_fallback: bool = False
     collision_claim_failure: CollisionLeafTrace | None = None
     prepared_collision_claim: CollisionClaim | None = field(default=None, repr=False, compare=False)
     collision_terminal_reason: str | None = None

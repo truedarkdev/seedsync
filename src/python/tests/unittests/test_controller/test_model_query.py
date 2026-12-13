@@ -1,7 +1,11 @@
 import json
 
+import pytest
+
+from controller.errors import ModelPageCursorError
 from controller.model_query import (
     model_file_progress_presentation, prepare_model_root_updates, capture_model_page, capture_model_root_updates, render_model_records,
+    resolve_scoped_model_file,
 )
 from model import Model, ModelFile
 from web.serialize import SerializeModel
@@ -15,6 +19,22 @@ def _file(name, pair="pair-a", directory=False):
 
 def _legacy_data(sse):
     return json.loads(next(line[6:] for line in sse.splitlines() if line.startswith("data: ")))
+
+
+def test_scoped_command_lookup_refuses_ambiguous_children_without_searching_other_roots(monkeypatch):
+    model = Model()
+    selected = _file("root", directory=True)
+    peer = _file("root", "pair-b", directory=True)
+    child = _file("same.bin")
+    selected.add_child(child)
+    peer.add_child(_file("same.bin", "pair-b"))
+    model.add_file(selected)
+    model.add_file(peer)
+    monkeypatch.setattr(model, "iter_files_by_id", lambda: pytest.fail("unexpected model root scan"))
+    assert resolve_scoped_model_file(model, "pair-a", child.file_id, require_unique=True) is child
+    selected.add_child(_file(child.name), _verified_unique=True)
+    with pytest.raises(ModelPageCursorError, match="ambiguous"):
+        resolve_scoped_model_file(model, "pair-a", child.file_id, require_unique=True)
 
 
 def test_standing_queue_preserves_distinct_legacy_and_scoped_overrides():

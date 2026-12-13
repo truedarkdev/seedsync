@@ -28,6 +28,10 @@ from .model_summary import (
 MODEL_LEGACY_SCOPE_ID = "__legacy__"
 
 
+def model_scope_id(pair_id: str | None) -> str:
+    return pair_id if pair_id is not None else MODEL_LEGACY_SCOPE_ID
+
+
 def model_scope_pair_id(scope_id: str) -> str | None:
     return None if scope_id == MODEL_LEGACY_SCOPE_ID else scope_id
 
@@ -75,7 +79,7 @@ def prepare_model_root_updates(scope_id: str, file_ids: Iterable[str]) -> list[s
     return sorted(roots)
 
 
-def resolve_scoped_model_file(model: Model, scope_id: str, file_id: str) -> ModelFile:
+def resolve_scoped_model_file(model: Model, scope_id: str, file_id: str, *, require_unique: bool = False) -> ModelFile:
     path = scoped_file_path(scope_id, file_id)
     components = path.split(os.sep)
     if not components or any(not component for component in components):
@@ -89,9 +93,12 @@ def resolve_scoped_model_file(model: Model, scope_id: str, file_id: str) -> Mode
     if current.path_pair_id != expected_path_pair_id:
         raise ModelPageCursorError("File is outside this path-pair scope")
     for component in components[1:]:
-        current = next((child for child in current.iter_children() if child.name == component), None)
+        matches = (child for child in current.iter_children() if child.name == component)
+        current = next(matches, None)
         if current is None:
             raise ModelPageCursorError("File does not exist in this path-pair scope")
+        if require_unique and next(matches, None) is not None:
+            raise ModelPageCursorError("File lookup is ambiguous in this path-pair scope")
     if current.file_id != file_id:
         raise ModelPageCursorError("File identity is not canonical")
     return current

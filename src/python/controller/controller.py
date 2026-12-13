@@ -206,7 +206,7 @@ from model.file import rendered_descendant_matches
 from .errors import ControllerError, ModelPageBusyError as ModelPageBusyError, ModelPageCursorError
 from .model_query import (
     MODEL_LEGACY_SCOPE_ID as MODEL_LEGACY_SCOPE_ID, ModelReadAccess, ModelReads, ModelSummarySources,
-    model_file_progress_presentation, model_page_record, resolve_scoped_model_file, scoped_file_path,
+    model_file_progress_presentation, model_page_record, model_scope_id, resolve_scoped_model_file, scoped_file_path,
 )
 from .model_read_trace import record_scoped_stream, scoped_stream_trace_enabled
 from model.model import ModelFileCommandIdentity
@@ -6027,7 +6027,8 @@ class Controller:
             self, owner: CollisionPreparation, staging: str, final: str,
     ) -> bool:
         """Reserve the exact leaf before a worker touches its paths."""
-        if not isinstance(getattr(self, "_Controller__local_scan_process", None), ScannerProcess):
+        queued = isinstance(owner.intent, DeferredQueueIntent)
+        if not queued and not isinstance(getattr(self, "_Controller__local_scan_process", None), ScannerProcess):
             return False
         pair_id = owner.intent.path_pair_id
         peers = owner.intent.target.peer_roots if isinstance(owner.intent, RetryFirstClaim) else tuple(
@@ -6047,9 +6048,9 @@ class Controller:
                 mounts = linux_mountinfo_roots()
             except (OSError, ValueError):
                 return None
-            if not retry_root_layout_is_disjoint(owner.root, staging, final, peers, mounts):
+            if not retry_root_layout_is_disjoint(owner.root, staging, final, peers, mounts, compare_only=queued):
                 return None
-            if owner.queue_mount_roots is not None:
+            if queued:
                 relative = os.path.relpath(owner.source, staging)
                 paths = resolve_placement_paths(staging, final, relative, legacy_lookup=True)
                 if paths is None or paths[2:] != (owner.source, owner.destination) or \
@@ -6185,7 +6186,7 @@ class Controller:
         if retry:
             stale = stale or not self.__retry_first_claim_current(intent, before_rename=not owner.rename_admitted)
         else:
-            token, fingerprint = self.__queue_collision_remote(file_id, owner.root, pair_id)
+            token, fingerprint = self.__queue_collision_remote(owner.root, pair_id)
             lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0)
             batch = intent.collision_leaf_batch
             stale = stale or owner.lifecycle != lifecycle or batch is None or not batch.accepts_remote(token, fingerprint) or \
@@ -6238,11 +6239,8 @@ class Controller:
                 return
             claim = None
         fallback = not (stale or failed or artifact_blocked) and claim is None and owner.sidecar is None
-        if not retry:
-            if stale and not intent.stop_requested:
-                intent.collision_claim_failure = owner.trace
-            elif fallback:
-                intent.collision_claim_fallback = True
+        if not retry and (stale or fallback) and not intent.stop_requested:
+            intent.collision_claim_failure = owner.trace
 
         register_completion = None
         with self._collisions.lock:
@@ -6300,12 +6298,12 @@ class Controller:
             assert isinstance(owner.intent, DeferredQueueIntent)
             batch = owner.intent.collision_leaf_batch
             try:
-                token, fingerprint = self.__queue_collision_remote(file_id, owner.root, pair_id)
-                resolved = self.__resolve_safe_final_move_paths(owner.root, pair_id)
-                if batch is None or token is None or pair_id is None or resolved is None or resolved[2:] != owner.queue_mount_roots:
+                token, fingerprint = self.__queue_collision_remote(owner.root, pair_id)
+                resolved = self.__resolve_safe_final_move_paths(owner.queue_name or owner.root, pair_id)
+                if batch is None or token is None or resolved is None or resolved[2:] != owner.queue_mount_roots:
                     return False
                 leaf = batch.select(self.__queue_collision_readers(
-                    file_id, resolved, self.__reconciled_remote_path_pair_ids,
+                    file_id, resolved, self.__reconciled_remote_path_pair_ids, owner.queue_name or owner.root, pair_id,
                 ), token, (file_id, pair_id), None, owner.trace, fingerprint=fingerprint)
                 if leaf is None or leaf.paths != (owner.source, owner.destination):
                     return False
@@ -6313,12 +6311,14 @@ class Controller:
                 owner.trace.record_failure(error)
                 return False
         with ExitStack() as held:
-            if owner.queue_mount_roots is not None:
+            if owner.queue_name is not None:
                 # The filesystem proof above cannot hold the ingress locks.
                 held.enter_context(self.__path_pair_refresh_lock)
                 held.enter_context(self.__command_queue.mutex)
+                stop_scope = PlacementCommandScope.retry(owner.queue_name, pair_id, (owner.queue_name,))
                 if self.__path_pair_refresh_requested or any(
-                        command.action is Controller.Command.Action.STOP and command.filename == file_id
+                        command.action is Controller.Command.Action.STOP and (
+                            command.filename == file_id or stop_scope.overlaps(PlacementCommand.observe(command)))
                         for command in self.__command_queue.queue):
                     return False
             held.enter_context(self._collisions.lock)
@@ -6626,7 +6626,7 @@ class Controller:
     def __queue_collision_terminal_current(self, settlement: PendingSettlement, scope: QueueCollisionTerminal) -> bool:
         intent = scope.intent
         lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(intent.file_id, 0)
-        token, fingerprint = self.__queue_collision_remote(intent.file_id, scope.root, intent.path_pair_id)
+        token, fingerprint = self.__queue_collision_remote(scope.root, intent.path_pair_id)
         return not settlement.cancelled.is_set() and not intent.stop_requested and not self.__path_pair_refresh_requested and \
             self.__local_scan_process is scope.scanner and scope.lifecycle == lifecycle and \
             scope.batch.accepts_remote(token, fingerprint) and \
@@ -8489,9 +8489,8 @@ class Controller:
         if not isinstance(claim, CollisionClaim):
             return None
         claim_path_pair_id = claim.pair_id
-        # Legacy/unscoped claims cannot be safely attributed to a deferred
-        # intent, including another legacy intent.  Retain them fail-closed.
-        if intent.path_pair_id is None or claim_path_pair_id is None:
+        # A legacy claim is attributable only to the intent that prepared it.
+        if (intent.path_pair_id is None or claim_path_pair_id is None) and claim is not intent.prepared_collision_claim:
             return None
         claim_owner_file_id = claim.file_id
         if not isinstance(claim_owner_file_id, str):
@@ -8502,18 +8501,9 @@ class Controller:
             return False
         if claim_path_pair_id != intent.path_pair_id:
             return False
-        move_name = intent.file_id
         try:
-            decoded_file_id = json.loads(intent.file_id)
-            if isinstance(decoded_file_id, list) and len(decoded_file_id) == 2 and \
-                    decoded_file_id[0] == intent.path_pair_id and isinstance(decoded_file_id[1], str):
-                move_name = decoded_file_id[1]
-        except (TypeError, ValueError):
-            pass
-        try:
-            resolved = self.__resolve_safe_final_move_paths(
-                move_name, intent.path_pair_id,
-            )
+            move_name = scoped_file_path(model_scope_id(intent.path_pair_id), intent.file_id)
+            resolved = self.__resolve_safe_final_move_paths(move_name, intent.path_pair_id)
         except Exception:
             resolved = None
         if resolved is not None:
@@ -8862,8 +8852,13 @@ class Controller:
             try:
                 deferred_file = self.__model.get_file(intent.command.filename)
             except ModelError:
-                self.__fail_deferred_queue_intent(intent, "file_missing", 404)
-                continue
+                try:
+                    deferred_file = resolve_scoped_model_file(
+                        self.__model, model_scope_id(intent.path_pair_id), file_id, require_unique=True,
+                    )
+                except ModelPageCursorError:
+                    self.__fail_deferred_queue_intent(intent, "file_missing", 404)
+                    continue
             if file_id in queued_stops or intent.command.filename in queued_stops:
                 continue
             try:
@@ -8930,20 +8925,21 @@ class Controller:
         return candidate, False
 
     def __queue_collision_readers(
-            self, file_id: str, resolved: tuple[str, str, str, str], authority: set[str],
+            self, file_id: str, resolved: tuple[str, str, str, str], authority: set[str | None],
+            name: str, pair_id: str | None,
     ) -> CollisionLeafReaders:
-        staging_root, _, source, destination = resolved
-        remote_identity = self.__model_builder.get_queue_collision_source_identity
+        _, _, source, destination = resolved
         reconciled = frozenset(authority)
-        return CollisionLeafReaders(
-            source, destination,
-            lambda leaf: remote_identity(file_id, leaf, reconciled),
-            lambda path: self.__source_has_lftp_temp_artifact(staging_root, path, file_id),
-        )
 
-    def __queue_collision_remote(
-            self, file_id: str, root: str, pair_id: str | None,
-    ) -> tuple[ScanToken | None, str | None]:
+        def remote_identity(leaf: str) -> tuple[str, int | None, int | None]:
+            if leaf:
+                return self.__model_builder.get_queue_collision_source_identity(file_id, leaf, reconciled)
+            identity = self.__model_builder.get_remote_resume_source_identity(name, pair_id) if pair_id in reconciled else None
+            return ("file", identity[0], identity[1] * 1_000_000_000) if identity is not None else ("unknown", None, None)
+
+        return CollisionLeafReaders(source, destination, remote_identity)
+
+    def __queue_collision_remote(self, root: str, pair_id: str | None) -> tuple[ScanToken | None, str | None]:
         if pair_id not in getattr(self, "_Controller__reconciled_remote_path_pair_ids", ()):
             return None, None
         tokens = getattr(self, "_Controller__scan_authority_tokens", {})
@@ -8953,6 +8949,7 @@ class Controller:
             return None, None
         progress = getattr(self, "_Controller__progressive_remote_scan_state", None)
         accepted = progress.accepted_root_source(pair_id, root) if progress is not None else None
+        file_id = ModelFile.build_file_id(root, pair_id)
         fingerprint = accepted[1] if accepted is not None and accepted[0] is self.__model_builder.get_remote_source_root(file_id) else None
         return token, fingerprint
 
@@ -8979,48 +8976,40 @@ class Controller:
                 return outcome("reject", intent.collision_terminal_reason)
             if intent.collision_claim_failure is not None:
                 return outcome("reject", "collision_preflight_error")
-            preparation = self._collisions.preparation
-            if preparation is not None and preparation.intent is intent:
-                return outcome("deferred", "comparison_pending")
             trace.gate = "root_resolution"
             resolved = self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id)
-            if resolved is None or file.path_pair_id is None:
+            if resolved is None:
                 return outcome("reject", "collision_claim_identity_unknown")
             staging_root, final_root, source_root, destination_root = resolved
             if self._collisions.io_overlaps(source_root, destination_root):
                 return outcome("reject", "collision_claim_identity_unknown")
             trace.gate = "safe_roots"
-            if not directory_merge.safe_existing_directory(source_root) or not directory_merge.safe_existing_directory(destination_root):
+            if file.is_dir and (not directory_merge.safe_existing_directory(source_root) or
+                                not directory_merge.safe_existing_directory(destination_root)):
                 return outcome("reject", "collision_not_terminalizable")
             trace.gate = "authority"
             authority = getattr(self, "_Controller__reconciled_remote_path_pair_ids", None)
-            token, fingerprint = self.__queue_collision_remote(file.file_id, file.name, file.path_pair_id)
-            if not isinstance(authority, set) or token is None:
-                return outcome("reject", "collision_authority_unknown")
-            readers = self.__queue_collision_readers(file.file_id, resolved, authority)
-            updater = getattr(self, "_Controller__updater", None)
-            begin = getattr(updater, "begin_final_move_local_root_invalidation", None)
-            finish = getattr(updater, "finish_final_move_local_root_invalidation", None)
             root_name = file.full_path.replace("\\", "/").split("/", 1)[0]
+            token, fingerprint = self.__queue_collision_remote(root_name, file.path_pair_id)
             generation = getattr(self.__local_scan_process, "generation", None)
-            can_invalidate = callable(begin) and type(generation) is int
-            prepare_async = (can_invalidate and not intent.collision_claim_fallback and file.full_path == root_name
-                             and isinstance(self.__local_scan_process, ScannerProcess))
+            if not isinstance(authority, set) or token is None or type(generation) is not int:
+                return outcome("reject", "collision_authority_unknown")
+            readers = self.__queue_collision_readers(file.file_id, resolved, authority, file.full_path, file.path_pair_id)
+            claim = self._collisions.claim
             batch = intent.collision_leaf_batch
             if batch is None:
                 trace.gate = "snapshot"
+                paths = self.__model_builder.get_staging_collision_relative_paths(file.file_id) if file.is_dir else ("",)
                 batch = QueueCollisionBatch.capture(
-                    readers, self.__model_builder.get_staging_collision_relative_paths(file.file_id), token,
-                    _COLLISION_CLAIM_SCAN_LIMIT, collision_claim.COMPARE_MAX_BYTES, trace, defer_mounts=prepare_async,
-                    fingerprint=fingerprint,
+                    readers, paths, token, _COLLISION_CLAIM_SCAN_LIMIT, collision_claim.COMPARE_MAX_BYTES,
+                    trace, fingerprint=fingerprint, claim=claim,
                 )
                 intent.collision_leaf_batch = batch
                 # Cleanup gets a successor fence after the earlier classification scan.
                 intent.reset_for_collision()
-            claim = self._collisions.claim
             queue_mounts = batch.mounts_before_first_claim
             leaf = (batch.candidate_for_mount_check(readers, token, fingerprint)
-                    if claim is None and prepare_async and queue_mounts is not None
+                    if claim is None and queue_mounts is not None
                     else batch.select(readers, token, (file.file_id, file.path_pair_id), claim, trace, fingerprint=fingerprint))
             if leaf is None:
                 trace.gate = "scoped_rescan"
@@ -9028,52 +9017,29 @@ class Controller:
                 return outcome("deferred", "collision_equal_scoped_rescan")
             source, destination = leaf.paths
             tracker = _MoveMutationTracker(file.file_id, getattr(self.__context, "breadcrumb_trace", None))
-            index = batch.index
-            invalidation = None
-            try:
-                if claim is not None:
-                    if can_invalidate:
-                        invalidation = begin(root_name, file.path_pair_id, generation)
-                    trace.gate = "settlement"
-                    if intent.prepared_collision_claim is claim and type(invalidation) is int:
-                        lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file.file_id, 0)
-                        scope = QueueCollisionTerminal(
-                            intent=intent, root=root_name, pair_id=intent.path_pair_id, scanner=self.__local_scan_process,
-                            invalidation=invalidation, lifecycle=lifecycle, batch=batch, index=index, tracker=tracker,
-                        )
-                        if self.__start_collision_terminal(claim, scope):
-                            invalidation = None
-                        return outcome("deferred", "comparison_pending")
-                    batch.settle(self._collisions.settle_for_tree(source_root, destination_root, tracker), index)
-                else:
-                    trace.gate = "cached_conflict"
-                    if self._collisions.cached_outcome(source, destination) is not None:
-                        return outcome("reject", "collision_conflict")
-                    trace.gate = "claim"
-                    if prepare_async:
-                        epoch = self._collisions.epoch
-                        lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file.file_id, 0)
-                        worker_trace = replace(trace, claim=trace.claim.copy())
-                        owner = CollisionPreparation(
-                            intent, root_name, source, destination, leaf.source, leaf.destination,
-                            epoch, lifecycle, token, None, tracker, worker_trace, queue_mount_roots=queue_mounts,
-                        )
-                        self.__prepare_collision_claim(owner, staging_root, final_root)
-                        return outcome("deferred", "comparison_pending")
-                    if queue_mounts is not None:
-                        check_collision_mounts(queue_mounts, trace)
-                        trace.gate = "claim"
-                    if can_invalidate:
-                        invalidation = begin(root_name, file.path_pair_id, generation)
-                    self._collisions.compare_leaf(
-                        source, destination, file.path_pair_id, tracker,
-                        expected_source_signature=leaf.source, expected_destination_signature=leaf.destination,
-                        claim_diagnostic=trace.record_claim,
-                    )
-            finally:
-                if type(invalidation) is int and callable(finish):
-                    finish(root_name, file.path_pair_id, invalidation,
-                           tracker.outcome != _MoveMutationOutcome.NO_MUTATION)
+            lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file.file_id, 0)
+            if claim is not None:
+                trace.gate = "settlement"
+                invalidation = self.__updater.begin_final_move_local_root_invalidation(root_name, file.path_pair_id, generation)
+                if type(invalidation) is not int:
+                    return outcome("reject", "collision_authority_unknown")
+                scope = QueueCollisionTerminal(
+                    intent=intent, root=root_name, pair_id=intent.path_pair_id, scanner=self.__local_scan_process,
+                    invalidation=invalidation, lifecycle=lifecycle, batch=batch, index=batch.index, tracker=tracker,
+                )
+                if not self.__start_collision_terminal(claim, scope):
+                    self.__updater.finish_final_move_local_root_invalidation(root_name, file.path_pair_id, invalidation, False)
+            else:
+                trace.gate = "cached_conflict"
+                if self._collisions.cached_outcome(source, destination) is not None:
+                    return outcome("reject", "collision_conflict")
+                trace.gate = "claim"
+                owner = CollisionPreparation(
+                    intent, root_name, source, destination, leaf.source, leaf.destination, self._collisions.epoch,
+                    lifecycle, token, None, tracker, replace(trace, claim=trace.claim.copy()),
+                    queue_mount_roots=queue_mounts, queue_name=file.full_path,
+                )
+                self.__prepare_collision_claim(owner, staging_root, final_root)
             return outcome("deferred", "comparison_pending")
         except CollisionRefusal as refusal:
             return outcome("reject", str(refusal))
@@ -9088,14 +9054,14 @@ class Controller:
             *, collision: QueueCollisionObservation | None = None,
     ) -> tuple[str, str, Optional[DeferredQueueIntent], QueueCollisionObservation | None]:
         """Settle a stopped-root collision before exclusions or LFTP."""
-        preparation = self._collisions.preparation
-        if preparation is not None and self._has_active_collision_comparison(file.full_path, file.path_pair_id):
-            if isinstance(preparation.intent, DeferredQueueIntent) and preparation.intent.file_id == file.file_id:
-                return (*self.__queue_collision_wait(preparation.intent, command), collision)
-            return "reject", "collision_claim_identity_unknown", intent, collision
-        cancellation = self._collisions.settlement
-        if cancellation is not None and self._has_active_collision_comparison(file.full_path, file.path_pair_id):
-            if intent is not None and self.__deferred_collision_claim_match(intent) is True:
+        preparation, settlement = self._collisions.preparation, self._collisions.settlement
+        if (preparation is not None or settlement is not None) and self._has_active_collision_comparison(
+                file.full_path, file.path_pair_id):
+            if preparation is not None:
+                owner = preparation.intent
+                if isinstance(owner, DeferredQueueIntent) and owner.file_id == file.file_id:
+                    return (*self.__queue_collision_wait(owner, command), collision)
+            elif intent is not None and self.__deferred_collision_claim_match(intent) is True:
                 return (*self.__queue_collision_wait(intent, command), collision)
             return "reject", "collision_claim_identity_unknown", intent, collision
         active_claim = self._collisions.claim
@@ -9132,26 +9098,19 @@ class Controller:
             # A ready scan cannot authorize admission while the exact active
             # claim is still private.  Re-enter collision settlement first;
             # equal cleanup will request a new post-cleanup scan fence.
-            if intent is not None and claim_match is True and (
-                    self._collisions.claim is not None or
-                    self._collisions.comparison is not None
-            ):
+            if intent is not None and claim_match:
                 intent.phase = "collision"
         # A scan can report no collision while a completed comparison still owns
         # its private claim. Settle the claim before trusting that snapshot.
-        if intent is not None and intent.collision_leaf_batch is not None and intent.phase == "collision":
-            return (*self.__queue_collision_leaf_batch(file, intent), collision)
-        if intent is not None and intent.phase == "collision" and claim_match is True:
-            claim = self._collisions.claim
+        if intent is not None and intent.phase == "collision" and (claim_match or intent.collision_leaf_batch is not None):
             future = self._collisions.comparison
-            if claim is not None or future is not None:
-                if future is not None and not future.done():
-                    return (*self.__queue_collision_wait(intent, command), collision)
-                return (*self.__queue_collision_move(file, command, intent), collision)
+            if claim_match and future is not None and not future.done():
+                return (*self.__queue_collision_wait(intent, command), collision)
+            return (*self.__queue_collision_leaf_batch(file, intent), collision)
         # A resumed Stage wait can already have checked this model root in
         # the same work turn. Private claims still take precedence.
         if collision is None or collision.verified_file_id != file.file_id:
-            collision = observe_queue_collision(file.file_id, self.__model_builder)
+            collision = observe_queue_collision(file.file_id, self.__model_builder, name=file.full_path, pair_id=file.path_pair_id)
         if collision.verified_file_id != file.file_id:
             return "reject", "collision_authority_unknown", intent, collision
         if not collision.unresolved:
@@ -9162,9 +9121,11 @@ class Controller:
                                 if batch.awaiting_successor else None)
                     if resolved is None:
                         return "reject", "collision_authority_stale", intent, collision
-                    token, fingerprint = self.__queue_collision_remote(file.file_id, file.name, file.path_pair_id)
+                    root_name = file.full_path.replace("\\", "/").split("/", 1)[0]
+                    token, fingerprint = self.__queue_collision_remote(root_name, file.path_pair_id)
                     batch.prove_successor(self.__queue_collision_readers(
                         file.file_id, resolved, self.__reconciled_remote_path_pair_ids,
+                        file.full_path, file.path_pair_id,
                     ), token, fingerprint)
                 except Exception:
                     return "reject", "collision_authority_stale", intent, collision
@@ -9185,13 +9146,12 @@ class Controller:
         future = self._collisions.comparison
         if active_compare and future is not None and not future.done():
             return (*self.__queue_collision_wait(intent, command), collision)
-        if collision.terminalizable:
-            return (*self.__queue_collision_move(file, command, intent), collision)
-        if intent.scoped_rescan_attempts < 1:
-            return (*self.__queue_collision_rescan(intent, "collision_scan_not_terminalizable"), collision)
-        if file.is_dir:
-            return (*self.__queue_collision_leaf_batch(file, intent), collision)
-        return "reject", "collision_not_terminalizable", intent, collision
+        if not collision.terminalizable:
+            if intent.scoped_rescan_attempts < 1:
+                return (*self.__queue_collision_rescan(intent, "collision_scan_not_terminalizable"), collision)
+            if not file.is_dir:
+                return "reject", "collision_not_terminalizable", intent, collision
+        return (*self.__queue_collision_leaf_batch(file, intent), collision)
 
     def __queue_collision_observe(self, file_id: str, command: Command, outcome: str, reason: str) -> None:
         self.__record_queue_readiness_trace(file_id, "queue_preflight_outcome", {
@@ -9209,25 +9169,6 @@ class Controller:
         intent.phase = "collision"
         self.__queue_collision_observe(intent.file_id, command, "deferred", "comparison_pending")
         return "deferred", "comparison_pending", intent
-
-    def __queue_collision_move(self, file: ModelFile, command: Command,
-                               intent: DeferredQueueIntent) -> tuple[str, str, DeferredQueueIntent]:
-        try:
-            result = self.__move_from_staging(file.full_path, file.path_pair_id, require_collision_proof=True)
-        except Exception:
-            self.logger.warning("Queue collision preflight failed", exc_info=True)
-            return "reject", "collision_preflight_error", intent
-        if result in (MoveFromStagingResult.COMPLETED, MoveFromStagingResult.ALREADY_COMPLETED):
-            return self.__queue_collision_rescan(intent, "collision_equal_scoped_rescan")
-        if result == MoveFromStagingResult.DEFERRED:
-            # Even a completed compare still owns its claim until a Controller
-            # turn settles it. A scan must not bypass that ownership.
-            if self._collisions.comparison is None:
-                return "reject", "collision_deferred_terminal", intent
-            return self.__queue_collision_wait(intent, command)
-        reason = "collision_{}".format(getattr(result, "name", "unknown").lower())
-        self.__queue_collision_observe(file.file_id, command, "rejected", reason)
-        return "reject", reason, intent
 
     def __set_active_scanner_files(
         self, active_files: list[tuple[str, Optional[str], Optional[str]]]
@@ -10591,7 +10532,7 @@ class Controller:
         # A waiting staging Queue uses this early authority check. Ordinary
         # Queue reads collision authority later, in preflight.
         if staging_owner is not None:
-            collision = observe_queue_collision(file.file_id, self.__model_builder)
+            collision = observe_queue_collision(file.file_id, self.__model_builder, name=file.full_path, pair_id=file.path_pair_id)
         is_dir = file.is_dir
         remote_available = file.remote_size is not None
         remote_transferable = file.remote_has_transferable_content

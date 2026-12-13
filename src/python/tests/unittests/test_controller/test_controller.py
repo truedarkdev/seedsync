@@ -14,7 +14,7 @@ import sys
 import time
 import tempfile
 import unittest
-from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from queue import Queue
 from threading import Lock, RLock
@@ -192,6 +192,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_builder.has_changes.return_value = False
         self.controller._Controller__model_builder.has_complete_local_coverage.return_value = True
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = False
+        self.controller._Controller__model_builder.has_staging_collision_child.return_value = False
         self.controller._Controller__model_builder.get_unresolved_staging_collision_file_ids.return_value = set()
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = set()
         self.controller._Controller__model_lock = MagicMock()
@@ -20090,8 +20091,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = {
             file.file_id,
         }
-        self.controller._Controller__move_from_staging = MagicMock(
-            return_value=Controller.MoveFromStagingResult.COMPLETED,
+        self.controller._Controller__queue_collision_leaf_batch = (
+            lambda _file, intent: self.controller._Controller__queue_collision_rescan(intent, "collision_equal_scoped_rescan")
         )
         callback = MagicMock()
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
@@ -21362,8 +21363,22 @@ class TestController(unittest.TestCase):
         root = model.get_file(ModelFile.build_file_id("release", "pair-a"))
         intent = DeferredQueueIntent(Controller.Command(Controller.Command.Action.QUEUE, root.file_id),
                                      root.file_id, "pair-a", scoped_rescan_attempts=1)
+        self.controller._Controller__deferred_queue_intents[root.file_id] = intent
+        self.controller._Controller__local_scan_process.generation = 0
+        self.controller._Controller__updater.begin_final_move_local_root_invalidation.return_value = 1
         self.addCleanup(self.controller._collisions.shutdown)
         return root, intent, builder, scanner, final, staging
+
+    def _harvest_queue_collision_workers(self):
+        collisions = self.controller._collisions
+        while collisions.preparation is not None:
+            wait([collisions.preparation.future], timeout=5)
+            self.assertTrue(collisions.preparation.future.done())
+            self.controller._Controller__settle_collision_preparation()
+        if collisions.settlement is not None:
+            wait([collisions.settlement.attempt], timeout=5)
+            self.assertTrue(collisions.settlement.attempt.done())
+            self.controller._Controller__harvest_collision_settlement()
 
     def _drive_incomplete_collision_batch(self, root, intent):
         outcome = None
@@ -21371,9 +21386,9 @@ class TestController(unittest.TestCase):
             outcome = self.controller._Controller__queue_collision_preflight(root, intent.command, intent)
             if outcome[0] == "reject" or outcome[1] == "collision_equal_scoped_rescan":
                 break
-            future = self.controller._collisions.comparison
-            if future is not None:
-                future.result(timeout=5)
+            self._harvest_queue_collision_workers()
+            if self.controller._collisions.comparison is not None:
+                self.controller._collisions.comparison.result(timeout=5)
         return outcome
 
     def test_incomplete_collision_batch_admits_current_snapshot_before_model_rebuild(self):
@@ -21394,6 +21409,7 @@ class TestController(unittest.TestCase):
         outcome = self.controller._Controller__queue_collision_preflight(root, intent.command, intent)
         self.assertEqual(("deferred", "comparison_pending"), outcome[:2])
         self.assertIsNone(builder._ModelBuilder__cached_model)
+        self._harvest_queue_collision_workers()
         self.assertEqual(root.file_id, self.controller._collisions.claim[6])
         self.controller._Controller__lftp.queue.assert_not_called()
         self.controller._collisions.comparison.result(timeout=5)
@@ -21703,6 +21719,7 @@ class TestController(unittest.TestCase):
         root, intent, _, _, _, staging = self._prepare_incomplete_collision_batch()
         outcome = self.controller._Controller__queue_collision_preflight(root, intent.command, intent)
         self.assertEqual(("deferred", "comparison_pending"), outcome[:2])
+        self._harvest_queue_collision_workers()
         claim = self.controller._collisions.claim
         self.assertEqual(root.file_id, claim[6])
         wrong_intent = DeferredQueueIntent(intent.command, root.file_id, "pair-b")
@@ -21736,6 +21753,7 @@ class TestController(unittest.TestCase):
                         outcome = self._drive_incomplete_collision_batch(root, intent)
                 else:
                     self.controller._Controller__queue_collision_preflight(root, intent.command, intent)
+                    self._harvest_queue_collision_workers()
                     self.controller._collisions.comparison.result(timeout=5)
                     destination.write_bytes(b"conflict")
                     outcome = self._drive_incomplete_collision_batch(root, intent)
@@ -21813,6 +21831,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__model_builder.get_staging_collision_relative_paths.return_value = (
                 "same.bin",
             )
+            self._seed_queue_collision_worker_authority(pair.id, 10)
             callback = MagicMock()
             command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
             command.add_callback(callback)
@@ -21823,11 +21842,13 @@ class TestController(unittest.TestCase):
             self.assertEqual(0, self.controller._Controller__lftp.queue.call_count)
             self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
 
-            self.controller._Controller__process_commands()
+            self._harvest_queue_collision_workers()
             self.assertEqual(0, self.controller._Controller__lftp.queue.call_count)
             future = self.controller._collisions.comparison
             if future is not None:
                 future.result(timeout=5)
+            self.controller._Controller__process_commands()
+            self._harvest_queue_collision_workers()
             self.controller._Controller__process_commands()
             deferred_intent = self.controller._Controller__deferred_queue_intents.get(file.file_id)
             self.assertIsNotNone(
@@ -21852,6 +21873,28 @@ class TestController(unittest.TestCase):
             self.assertNotIn(file.file_id, self.controller._Controller__deferred_queue_intents)
             callback.on_success.assert_called_once_with()
             callback.on_failure.assert_not_called()
+
+    def test_queue_collision_missing_local_generation_never_opens_storage_worker(self):
+        root, intent, _, _, final, staging = self._prepare_incomplete_collision_batch()
+        self.controller._Controller__local_scan_process.generation = None
+        with patch.object(placement_publication, "reject_nested_mounts_or_reparse_points") as walk:
+            outcome = self.controller._Controller__queue_collision_preflight(root, intent.command, intent)
+        self.assertEqual(("reject", "collision_authority_unknown"), outcome[:2])
+        walk.assert_not_called()
+        self.assertIsNone(self.controller._collisions.preparation)
+        for base in (final, staging):
+            self.assertEqual(b"complete", Path(base, "release", "legacy", "extra.bin").read_bytes())
+
+    def _seed_queue_collision_worker_authority(self, pair_id, size):
+        self.controller._Controller__scan_authority_tokens = {
+            "local": {pair_id: ("local-test-session", 0)},
+            "remote": {pair_id: ("remote-test-session", 0)},
+        }
+        self.controller._Controller__local_scan_process.generation = 0
+        self.controller._Controller__updater.begin_final_move_local_root_invalidation.return_value = 1
+        self.controller._Controller__model_builder.get_queue_collision_source_identity.return_value = (
+            "file", size, 1_700_000_000_000_000_000,
+        )
 
     def _seed_active_deferred_collision_claim(self, *, future_done=True):
         temp_dir = tempfile.TemporaryDirectory()
@@ -22078,9 +22121,8 @@ class TestController(unittest.TestCase):
         callback = MagicMock()
         self.controller._Controller__deferred_queue_intents[file.file_id].command.add_callback(callback)
         try:
-            self.controller._Controller__move_from_staging = MagicMock(
-                side_effect=RuntimeError("preflight failure"),
-            )
+            self._seed_queue_collision_worker_authority(file.path_pair_id, 10)
+            self.controller._Controller__model_builder.get_staging_collision_relative_paths.side_effect = RuntimeError("preflight failure")
             self.controller._Controller__process_commands()
             self._drain_restored_collision()
 
@@ -22099,9 +22141,8 @@ class TestController(unittest.TestCase):
         callback = MagicMock()
         intent = self.controller._Controller__deferred_queue_intents[file.file_id]
         intent.command.add_callback(callback)
-        self.controller._Controller__move_from_staging = MagicMock(
-            side_effect=RuntimeError("preflight failure"),
-        )
+        self._seed_queue_collision_worker_authority(file.path_pair_id, 10)
+        self.controller._Controller__model_builder.get_staging_collision_relative_paths.side_effect = RuntimeError("preflight failure")
         release = threading.Event()
         native_restore = collision_claim.restore_source
 
@@ -22273,6 +22314,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__model_builder.get_staging_collision_relative_paths.return_value = (
                 "same.bin",
             )
+            self._seed_queue_collision_worker_authority(pair.id, 10)
             queue_callback = MagicMock()
             queue_command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
             queue_command.add_callback(queue_callback)
@@ -22280,6 +22322,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__process_commands()
 
             self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
+            self._harvest_queue_collision_workers()
             self.assertIsNotNone(self.controller._collisions.claim)
             self.controller.queue_command(
                 Controller.Command(Controller.Command.Action.STOP, file.file_id)
@@ -22364,11 +22407,13 @@ class TestController(unittest.TestCase):
             self.controller._Controller__model_builder.get_staging_collision_relative_paths.return_value = (
                 "same.bin",
             )
+            self._seed_queue_collision_worker_authority(pair.id, 10)
             queue_callback = MagicMock()
             queue_command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
             queue_command.add_callback(queue_callback)
             self.controller.queue_command(queue_command)
             self.controller._Controller__process_commands()
+            self._harvest_queue_collision_workers()
             self.assertIsNotNone(self.controller._collisions.claim)
 
             stop_callback = MagicMock()
@@ -22428,6 +22473,7 @@ class TestController(unittest.TestCase):
                 controller = self.controller
                 self.assertEqual(("deferred", "comparison_pending"),
                                  controller._Controller__queue_collision_preflight(root, intent.command, intent)[:2])
+                self._harvest_queue_collision_workers()
                 claim = controller._collisions.claim
                 controller._collisions._executor.submit(lambda: None).result(timeout=2)
                 original, private, sidecar = (Path(claim[index]) for index in (0, 1, 4))

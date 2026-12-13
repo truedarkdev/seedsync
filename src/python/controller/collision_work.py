@@ -69,6 +69,7 @@ class CollisionPreparation:
     prefix_tracker: _MoveMutationTracker | None = None
     rename_admitted: bool = False
     queue_mount_roots: tuple[str, str] | None = None
+    queue_name: str | None = None
 
 
 @dataclass(slots=True, kw_only=True)

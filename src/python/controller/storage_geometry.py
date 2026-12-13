@@ -176,13 +176,15 @@ def retry_root_logical_scopes(name: str, staging_root: str, final_root: str) -> 
 
 def retry_root_layout_is_disjoint(
         name: str, staging_root: str, final_root: str, peer_roots: tuple[str | None, ...], mounts: MountRoots,
+        *, compare_only: bool = False,
 ) -> bool:
     """Prove a folder has one unambiguous Stage and Final namespace.
 
     Different devices can be alternate views of the same files on union or
     network storage. A same-pair Stage nested naturally inside Final is safe
     when the logical and backing coordinates agree and their target paths
-    remain disjoint. Peer pairs own their complete configured roots.
+    remain disjoint. Byte comparison can span devices when the backing paths
+    still prove separation. Peer pairs own their complete configured roots.
     """
     try:
         if name in ('', '.', '..') or '/' in name or '\\' in name or \
@@ -190,7 +192,7 @@ def retry_root_layout_is_disjoint(
             return False
         _, staging_dev, staging = backing_directory(staging_root, mounts)
         _, final_dev, final = backing_directory(final_root, mounts)
-        if staging_dev != final_dev:
+        if staging_dev != final_dev and not compare_only:
             return False
         for outer_path, outer, inner_path, inner in (
                 (staging_root, staging, final_root, final), (final_root, final, staging_root, staging)):
@@ -208,7 +210,7 @@ def retry_root_layout_is_disjoint(
                 return False
             _, device, backing = backing_directory(root, mounts)
             backing = backing.casefold()
-            if device != staging_dev or any(
+            if (not compare_only and device != staging_dev) or any(
                     path_contains(target, backing) or path_contains(backing, target)
                     for target in (stage_target, final_target)):
                 return False

@@ -1,5 +1,6 @@
 # Copyright 2026, SeedSync Contributors, All rights reserved.
 
+import inspect
 import json
 import logging
 import os
@@ -30,6 +31,7 @@ from common.breadcrumb_trace import BreadcrumbTraceCollector, opaque_trace_corre
 from common.path_pair import PathPair, PathPairManager
 from controller import AutoQueuePersist, Controller, ControllerPersist, collision_claim, placement_publication
 from controller.controller import _LftpOperation
+from controller.model_query import model_scope_id
 from controller.delete.delete_process import DeleteLocalProcess
 from controller.queue_admission import StagingQueueGuard
 from controller.queue_collision import CollisionRefusal, QueueCollisionBatch
@@ -224,9 +226,44 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_queue_collision_mount_walk_rejoins_for_one_native_send(self):
         self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete")
 
-    def _exercise_queue_collision_mount_walk(self, peer_pair, outcome):
-        pair, name, peer_name = self.movies_pair_id, "collision-root", "independent-root"
-        selected_id, peer_id = ModelFile.build_file_id(name, pair), ModelFile.build_file_id(peer_name, peer_pair)
+    def test_queue_child_collision_mount_walk_rejoins_for_one_native_send(self):
+        self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete", child=True)
+
+    def test_queue_child_collision_mount_walk_yields_to_ancestor_stop(self):
+        self._exercise_queue_collision_mount_walk(self.tv_pair_id, "stop", child=True)
+
+    def test_queue_complete_folder_collision_mount_walk_rejoins_for_one_native_send(self):
+        self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete", terminalizable=True)
+
+    def test_queue_legacy_collision_mount_walk_rejoins_for_one_native_send(self):
+        self.context.path_pair_manager = None
+        self._exercise_queue_collision_mount_walk(None, "complete")
+
+    def test_queue_legacy_bracket_named_collision_mount_walk_yields_to_stop(self):
+        self.context.path_pair_manager = None
+        self._exercise_queue_collision_mount_walk(None, "stop", name="[collision-root")
+
+    def test_queue_collision_mount_walk_ignores_same_named_stop_in_other_pair(self):
+        self._exercise_queue_collision_mount_walk(self.tv_pair_id, "other-pair-stop")
+
+    def test_queue_collision_cross_device_mount_walk_releases_the_drain(self):
+        if not Path("/dev/shm").is_dir() or Path("/dev/shm").stat().st_dev == Path(self.local_movies).stat().st_dev:
+            self.skipTest("requires writable Stage and Final on separate devices")
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as staging:
+            self.context.config.lftp.staging_path = staging
+            self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete", cross_device=True)
+
+    def _exercise_queue_collision_mount_walk(self, peer_pair, outcome, *, cross_device=False, child=False,
+                                             terminalizable=False, name="collision-root"):
+        pair, peer_name = self.movies_pair_id if peer_pair is not None else None, "independent-root"
+        leaf_name = "retained.bin"
+        selected = f"{name}/{leaf_name}" if child else name
+        root_id = ModelFile.build_file_id(name, pair)
+        selected_id, peer_id = ModelFile.build_file_id(selected, pair), ModelFile.build_file_id(peer_name, peer_pair)
+        other_stop = outcome == "other-pair-stop"
+        stop_at_rejoin = other_stop or outcome == "stop"
+        success = other_stop or outcome == "complete"
+        stop_id = ModelFile.build_file_id(name, peer_pair) if other_stop else root_id
         peer_remote, peer_local = ((self.remote_movies, self.local_movies) if peer_pair == pair
                                   else (self.remote_tv, self.local_tv))
         stage_stamp = 1_700_000_000_000_000_000
@@ -237,7 +274,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self.context.config.lftp.num_max_connections_per_dir_file = 1
         self.context.config.controller.interval_ms_remote_scan = 10_000
         self.controller = owner = Controller(self.context, self.controller_persist)
-        stage = Path(owner._Controller__get_staging_path(pair), name, "retained.bin")
+        stage = Path(owner._Controller__get_staging_path(pair), name, leaf_name)
         source = Path(self.remote_movies, name, stage.name)
         final = Path(self.local_movies, name, stage.name)
         for path in (stage, source, final):
@@ -250,41 +287,59 @@ class TestControllerMultiPath(unittest.TestCase):
                 sibling.write_bytes(retained)
                 os.utime(sibling, ns=(stage_stamp, stage_stamp))
         original_inode = stage.stat().st_ino
-        self._write_file(source.parent, "remaining.bin", 16 * 1024)
+        if terminalizable:
+            self.controller_persist.stopped_file_names.add(root_id)
+            for path in (stage, source):
+                sibling = path.with_name("remaining.bin")
+                sibling.write_bytes(b"complete Stage-only sibling")
+                os.utime(sibling, ns=(stage_stamp, stage_stamp))
+        else:
+            self._write_file(source.parent, "remaining.bin", 16 * 1024)
         peer_source = Path(peer_remote, peer_name, "payload.bin")
         peer_source.parent.mkdir()
         self._write_file(peer_source.parent, peer_source.name, peer_size)
+        if other_stop:
+            other_dir = Path(peer_remote, name)
+            other_dir.mkdir()
+            self._write_file(other_dir, leaf_name, len(retained))
         for root in (self.remote_movies, peer_remote):
             self._allow_group_access(root)
         owner.start()
         builder = owner._Controller__model_builder
         self._process_until(lambda: all(owner.is_path_pair_reconciled(scope) for scope in (pair, peer_pair))
-                            and builder.has_unresolved_staging_collision(selected_id),
+                            and builder.has_unresolved_staging_collision(root_id)
+                            and (not terminalizable or root_id in builder.get_terminalizable_staging_collision_file_ids()),
                             "Native scanners did not establish the selected collision")
-        self.assertNotIn(selected_id, builder.get_terminalizable_staging_collision_file_ids())
+        self.assertEqual(terminalizable, root_id in builder.get_terminalizable_staging_collision_file_ids())
         app = self._authenticated_delete_app()
         held, release, stop_enqueued = Event(), Event(), Event()
         joining, release_join = Event(), Event()
         stale_outcomes = []
         seen_rejoins = []
         successors = []
+        storage_calls = []
+        refusals = []
         mounts = placement_publication.reject_nested_mounts_or_reparse_points
         select = QueueCollisionBatch.select
         prove_successor = QueueCollisionBatch.prove_successor
         claim = collision_claim.begin_comparison
         sidecar = collision_claim.write_sidecar
         ingress, native = owner.queue_command, owner._Controller__lftp.queue
+        record_readiness = owner._Controller__record_queue_readiness_trace
 
         def action(verb, filename, file_id):
-            return app.post(f"/server/command/{verb}/{filename}?{urlencode({'file_id': file_id})}", expect_errors=True)
+            encoded = quote(quote(filename, safe=""), safe="")
+            return app.post(f"/server/command/{verb}/{encoded}?{urlencode({'file_id': file_id})}", expect_errors=True)
 
         def observe_ingress(command):
             ingress(command)
-            if command.action is Controller.Command.Action.STOP and command.filename == selected_id:
+            if command.action is Controller.Command.Action.STOP and command.filename == stop_id:
                 stop_enqueued.set()
 
         def hold_mount(path, **kwargs):
-            if path == str(stage.parent) and not held.is_set():
+            if cross_device and path == str(stage.parent):
+                storage_calls.append(any(frame.function == "__process_commands_impl" for frame in inspect.stack(context=0)))
+            if path == str(stage if child else stage.parent) and not held.is_set():
                 held.set()
                 self.assertTrue(release.wait(9), "selected mount walk expired")
             return mounts(path, **kwargs)
@@ -308,7 +363,7 @@ class TestControllerMultiPath(unittest.TestCase):
                 except CollisionRefusal as refusal:
                     stale_outcomes.append(str(refusal))
                     raise
-            if outcome == "stop" and identity[0] == selected_id and not joining.is_set():
+            if stop_at_rejoin and identity[0] == selected_id and not joining.is_set():
                 self.assertIsNone(active_claim)
                 self.assertTrue(list(stage.parent.glob(".seedsync-retire-*.json")))
                 joining.set()
@@ -317,8 +372,16 @@ class TestControllerMultiPath(unittest.TestCase):
 
         def observe_successor(batch, readers, token=None, fingerprint=None):
             prove_successor(batch, readers, token, fingerprint)
-            if readers.staging == str(stage.parent):
+            if readers.staging == str(stage if child else stage.parent):
                 successors.append((token, fingerprint, stage.exists()))
+
+        def observe_readiness(file_id, event, details):
+            if file_id == selected_id and event == "queue_preflight_outcome":
+                fields = details() if callable(details) else details
+                if fields.get("outcome") in ("reject", "rejected"):
+                    refusals.append((fields.get("reason"), fields.get("collision_gate"),
+                                     owner._Controller__scan_authority_tokens["remote"].get(pair)))
+            return record_readiness(file_id, event, details)
 
         with patch.object(placement_publication, "reject_nested_mounts_or_reparse_points", hold_mount), \
                 patch.object(QueueCollisionBatch, "select", hold_rejoin), \
@@ -326,15 +389,17 @@ class TestControllerMultiPath(unittest.TestCase):
                 patch.object(collision_claim, "begin_comparison", wraps=claim) as claimed, \
                 patch.object(collision_claim, "write_sidecar", wraps=sidecar) as sidecars, \
                 patch.object(owner, "queue_command", side_effect=observe_ingress), \
+                patch.object(owner, "_Controller__record_queue_readiness_trace", side_effect=observe_readiness), \
                 patch.object(owner._Controller__lftp, "queue", wraps=native) as sent, \
                 ThreadPoolExecutor(max_workers=2) as requests, ThreadPoolExecutor(max_workers=1) as processing:
-            target = requests.submit(action, "queue", name, selected_id)
+            target = requests.submit(action, "queue", leaf_name if child else name, selected_id)
             turn = processing.submit(self._process_until, held.is_set, "Selected Queue missed its mount walk")
             try:
                 self.assertTrue(held.wait(5))
                 turn.result(timeout=0.75)
                 preparation = owner._collisions.preparation
-                self.assertEqual((str(stage.parent), str(final.parent)), preparation.queue_mount_roots)
+                self.assertEqual(tuple(str(path if child else path.parent) for path in (stage, final)),
+                                 preparation.queue_mount_roots)
                 self.assertFalse(target.done())
                 self.assertTrue(stage.is_file() and not list(stage.parent.glob(".seedsync-retire-*")))
                 queue = owner._Controller__command_queue
@@ -345,7 +410,7 @@ class TestControllerMultiPath(unittest.TestCase):
                     samples = set()
 
                     def peer_progress():
-                        records = owner.get_model_root_updates(peer_pair, [peer_id])["records"]
+                        records = owner.get_model_root_updates(model_scope_id(peer_pair), [peer_id])["records"]
                         if records and 0 < (records[0]["transferred_size"] or 0) < peer_size:
                             samples.add(records[0]["transferred_size"])
                         return len(samples) >= 2
@@ -353,7 +418,8 @@ class TestControllerMultiPath(unittest.TestCase):
                     self._process_until(peer_progress, "Peer native progress did not advance under the held walk")
                 self.assertFalse(release.is_set())
                 stop = None
-                if outcome in ("complete", "stale-final", "stop"):
+                renewed_token, fingerprint = preparation.scan_token, None
+                if success or stop_at_rejoin or outcome == "stale-final":
                     authority = owner._Controller__progressive_remote_scan_state
                     accepted = authority.accepted_root_source(pair, name)
                     self.assertIsNotNone(accepted)
@@ -365,13 +431,14 @@ class TestControllerMultiPath(unittest.TestCase):
                     )
                     renewed = authority.accepted_root_source(pair, name)
                     self.assertEqual(accepted[1], renewed[1])
-                    self.assertIs(renewed[0], builder.get_remote_source_root(selected_id))
+                    self.assertIs(renewed[0], builder.get_remote_source_root(root_id))
+                    fingerprint = renewed[1]
                     renewed_token = owner._Controller__scan_authority_tokens["remote"][pair]
-                if outcome == "stop":
+                if stop_at_rejoin:
                     release.set()
                     rejoin_turn = processing.submit(self._process_until, joining.is_set, "Selected Queue missed its rejoin")
                     self.assertTrue(joining.wait(3))
-                    stop = requests.submit(action, "stop", name, selected_id)
+                    stop = requests.submit(action, "stop", name, stop_id)
                     self.assertTrue(stop_enqueued.wait(1))
                     release_join.set()
                     rejoin_turn.result(timeout=2)
@@ -393,20 +460,28 @@ class TestControllerMultiPath(unittest.TestCase):
             self._process_until(lambda: target.done() and (stop is None or stop.done()),
                                 "Selected Queue did not settle after the mount walk")
             if stop is not None:
-                self.assertEqual(200, stop.result().status_int)
+                self.assertEqual(409 if child or other_stop else 200, stop.result().status_int, stop.result().text)
+                if other_stop:
+                    self.assertIn(f"File '{stop_id}' is not Queued or Downloading", stop.result().text)
+                elif child:
+                    self.assertIn("Collision custody is still pending", stop.result().text)
             self.assertFalse(any(call.args[0] is preparation.intent.command for call in enqueue.call_args_list),
                              "Queue restarted preflight while its preparation was still running")
-            self.assertEqual(200 if outcome == "complete" else 409, target.result().status_int, target.result().text)
-            if outcome == "complete":
+            self.assertEqual(200 if success else 409, target.result().status_int,
+                             (target.result().text, refusals))
+            if success:
                 self.assertTrue(successors)
                 self.assertTrue(all(token[0] == renewed_token[0] and token[1] > renewed_token[1] and
-                                    fingerprint == renewed[1] and not staged
-                                    for token, fingerprint, staged in successors))
+                                    value == fingerprint and not staged
+                                    for token, value, staged in successors))
             if outcome == "stale-final":
                 self.assertEqual(["collision_authority_stale"], stale_outcomes, seen_rejoins)
-            self.assertEqual([peer_name] if outcome != "complete" else [peer_name, name],
+            self.assertEqual([peer_name, selected] if success else [peer_name],
                              [call.args[0] for call in sent.call_args_list])
-            self.assertEqual(1 if outcome == "complete" else 0, claimed.call_count)
+            self.assertEqual(1 if success else 0, claimed.call_count)
+            if cross_device:
+                self.assertNotEqual(stage.parent.stat().st_dev, final.parent.stat().st_dev)
+                self.assertEqual([False], storage_calls)
             if outcome == "root-link":
                 sidecars.assert_not_called()
                 self.assertTrue(stage.parent.is_symlink())
@@ -414,11 +489,11 @@ class TestControllerMultiPath(unittest.TestCase):
         self._process_until(peer_final.is_file, "Independent payload did not reach Final")
         self.assertEqual(peer_source.read_bytes(), peer_final.read_bytes())
         self.assertEqual(retained, final.read_bytes())
-        if outcome == "complete":
+        if success and not child:
             self._process_until(lambda: final.with_name("remaining.bin").is_file(), "Selected Queue did not reach Final")
             self.assertEqual(source.with_name("remaining.bin").read_bytes(),
                              final.with_name("remaining.bin").read_bytes())
-        else:
+        elif not success:
             self.assertEqual(original_inode, stage.stat().st_ino)
             self.assertEqual(retained, stage.read_bytes())
             if outcome == "stale-final":

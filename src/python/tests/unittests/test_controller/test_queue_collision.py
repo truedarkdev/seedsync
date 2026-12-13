@@ -21,10 +21,7 @@ def twins(tmp_path):
         for name in NAMES:
             (root / name).write_bytes(b"complete")
     remote = {name: ("absent", None, None) for name in NAMES}
-    readers = CollisionLeafReaders(
-        str(staging), str(final), remote.__getitem__,
-        lambda path: Path(path + ".lftp-pget-status").exists(),
-    )
+    readers = CollisionLeafReaders(str(staging), str(final), remote.__getitem__)
     return staging, final, remote, readers
 
 
@@ -130,7 +127,7 @@ def test_collision_budget_refuses_before_claim(twins, monkeypatch, limit, max_by
     with pytest.raises(CollisionRefusal, match="collision_not_terminalizable"):
         QueueCollisionBatch.capture(readers, NAMES, TOKEN, limit, max_bytes, trace)
     assert trace.gate == gate
-    assert mounts == ([readers.staging, readers.final] if gate == "byte_budget" else [])
+    assert not mounts
 
 
 @pytest.mark.parametrize(("token", "fingerprint", "allowed"), [
