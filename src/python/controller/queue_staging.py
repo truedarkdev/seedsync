@@ -5,9 +5,8 @@ import os
 import stat
 from typing import NamedTuple
 
-from common import Constants
-
 from .final_leaf_inventory import final_mtime_category
+from .placement_artifacts import STAGING_SIDECARS
 
 
 class QueueStagingLeaf(NamedTuple):
@@ -16,10 +15,6 @@ class QueueStagingLeaf(NamedTuple):
     remote_mtime_ns: int
     staging_mtime_ns: int
     staging_created_at: datetime
-
-
-_CHECKPOINTS = (Constants.LFTP_TEMP_FILE_SUFFIX, ".lftp-pget-status",
-                Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status")
 
 
 def _stable_leaf(directory: str, parts: tuple[str, ...], *, checkpoints: bool) -> os.stat_result | None:
@@ -45,7 +40,7 @@ def _stable_leaf(directory: str, parts: tuple[str, ...], *, checkpoints: bool) -
             directory = os.path.join(directory, component)
         leaf = parts[-1]
         initial = named(leaf)
-        if checkpoints and any(named(leaf + suffix) is not None for suffix in _CHECKPOINTS):
+        if checkpoints and any(named(leaf + suffix) is not None for suffix in STAGING_SIDECARS):
             raise OSError("Queue plan staging checkpoint changed")
         current = named(leaf)
         if initial != current or (initial is not None and current is not None and (

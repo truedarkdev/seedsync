@@ -61,7 +61,7 @@ from .native_child_placement import (
     NativeChildRuntime, NativeChildScanFence, NativeChildScope, NativeChildStep,
 )
 from . import placement_publication
-from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, is_lftp_artifact
+from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, staging_artifacts_present, source_has_artifact
 from .placement_boundary import (
     AutomaticPlacementAuthority, PublishedPlacementSnapshot, placement_file_snapshot,
     ChildPublicationBoundary as _ChildPublicationBoundary, ManualRetryMove as _ManualRetryMove,
@@ -8879,12 +8879,7 @@ class Controller:
                     return False
                 try:
                     current = os.lstat(anchored_source)
-                    for suffix in (Constants.LFTP_TEMP_FILE_SUFFIX, ".lftp-pget-status",
-                                   Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status"):
-                        try:
-                            os.lstat(anchored_source + suffix)
-                        except FileNotFoundError:
-                            continue
+                    if staging_artifacts_present(anchored_source):
                         return False
                     return (self.__child_copy_source_identity(current) == source_identity and
                             (current.st_size, current.st_mtime_ns // 1_000_000_000) == resume_receipt.resume.source_identity and
@@ -9086,30 +9081,6 @@ class Controller:
         self.__move_retry_due.pop(file_id, None)
 
     def __source_has_lftp_temp_artifact(self, staging_path: str, src: str, file_id: str) -> bool:
-        suffix = Constants.LFTP_TEMP_FILE_SUFFIX
-        try:
-            resolved_staging_root = os.path.realpath(staging_path)
-            resolved_src = os.path.realpath(src)
-        except OSError:
-            return False
-
-        if os.path.islink(src):
-            return False
-
-        try:
-            if os.path.normcase(os.path.commonpath([resolved_staging_root, resolved_src])) != os.path.normcase(resolved_staging_root):
-                return False
-        except ValueError:
-            return False
-
-        def is_contained(candidate: str) -> bool:
-            try:
-                return os.path.normcase(os.path.commonpath([
-                    resolved_staging_root, os.path.realpath(candidate)
-                ])) == os.path.normcase(resolved_staging_root)
-            except (OSError, ValueError):
-                return False
-
         def remote_leaf_exists(relative_path: str) -> bool:
             try:
                 result = self.__model_builder.is_remote_leaf_path(file_id, relative_path)
@@ -9117,36 +9088,7 @@ class Controller:
                 return False
             return result if type(result) is bool else False
 
-        def visit(candidate: str, relative_path: str) -> bool:
-            if not is_contained(candidate):
-                return True
-            try:
-                candidate_stat = os.lstat(candidate)
-            except OSError:
-                return True
-            if stat.S_ISLNK(candidate_stat.st_mode):
-                return True
-            if not stat.S_ISDIR(candidate_stat.st_mode):
-                # A remote leaf really named ``foo.lftp`` is payload.  An
-                # otherwise absent ``foo.lftp`` beside remote ``foo`` is the
-                # pget artifact and must remain in staging.
-                return is_lftp_artifact(relative_path, remote_leaf_exists)
-            try:
-                with os.scandir(candidate) as entries:
-                    for entry in entries:
-                        child_relative = entry.name if not relative_path else relative_path + "/" + entry.name
-                        if visit(entry.path, child_relative):
-                            return True
-            except OSError:
-                return True
-            return False
-
-        # A single file whose requested name itself ends in .lftp remains a
-        # supported payload.  Directory descendants use the remote scan to
-        # distinguish a real ``foo.lftp`` from a pget temporary for ``foo``.
-        if os.path.isdir(src) and not os.path.islink(src):
-            return visit(src, "")
-        return os.path.lexists(src + suffix) or os.path.lexists(src + ".lftp-pget-status")
+        return source_has_artifact(staging_path, src, remote_leaf_exists)
 
     def __local_delete_scope(self, file: ModelFile) -> LocalDeleteScope:
         path_pair = self.__get_path_pair(file.path_pair_id)
@@ -9953,16 +9895,7 @@ class Controller:
             if isinstance(staging_path, str) else None
         if target is None:
             return
-        candidates = (
-            target,
-            target + Constants.LFTP_TEMP_FILE_SUFFIX,
-            target + ".lftp-pget-status",
-            target + Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status",
-        )
-        try:
-            if any(os.path.lexists(candidate) for candidate in candidates):
-                return
-        except OSError:
+        if staging_artifacts_present(target, include_source=True):
             return
         self.__persist.resume_source_identities.pop(file_id, None)
 

@@ -12,6 +12,51 @@ from .placement_namespace import file_stamp
 from .storage_geometry import path_is_within
 
 
+STAGING_SIDECARS = (Constants.LFTP_TEMP_FILE_SUFFIX, ".lftp-pget-status",
+                    Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status")
+
+
+def staging_artifacts_present(source: str, *, include_source: bool = False) -> bool:
+    """A missing file is the only evidence that a transfer companion is absent."""
+    for suffix in (("", *STAGING_SIDECARS) if include_source else STAGING_SIDECARS):
+        try:
+            os.lstat(source + suffix)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        return True
+    return False
+
+
+def source_has_artifact(staging: str, source: str, remote_leaf_exists: Callable[[str], bool]) -> bool:
+    """Inspect one source without following links or treating a real .lftp leaf as temporary."""
+    try:
+        root = os.path.realpath(staging)
+        if os.path.islink(source) or not path_is_within(os.path.realpath(source), root):
+            return True
+        if not os.path.isdir(source):
+            return staging_artifacts_present(source)
+        directories = [(source, "")]
+        while directories:
+            directory, prefix = directories.pop()
+            if not stat.S_ISDIR(os.lstat(directory).st_mode) or not path_is_within(os.path.realpath(directory), root):
+                return True
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    mode = os.lstat(entry.path).st_mode
+                    if stat.S_ISLNK(mode) or not path_is_within(os.path.realpath(entry.path), root):
+                        return True
+                    relative = prefix + entry.name
+                    if stat.S_ISDIR(mode):
+                        directories.append((entry.path, relative + "/"))
+                    elif is_lftp_artifact(relative, remote_leaf_exists):
+                        return True
+        return False
+    except (OSError, ValueError):
+        return True
+
+
 class StagingArtifactBlocked(Exception):
     """Stage contains temporary transfer data or its namespace changed."""
 

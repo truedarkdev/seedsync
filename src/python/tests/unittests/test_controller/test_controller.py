@@ -24881,6 +24881,33 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__local_scan_process.force_scan.assert_not_called()
 
+    def test_move_defers_when_only_the_temporary_pget_checkpoint_remains(self):
+        with tempfile.TemporaryDirectory() as root:
+            stage, final = Path(root, "stage"), Path(root, "final")
+            stage.mkdir()
+            final.mkdir()
+            source = stage / "selected.bin"
+            source.write_bytes(b"partial")
+            checkpoint = stage / "selected.bin.lftp.lftp-pget-status"
+            checkpoint.write_bytes(b"size=12")
+            self.controller._Controller__staging_path = str(stage)
+            self.controller._Controller__legacy_local_path = str(final)
+
+            result = self.controller._Controller__move_from_staging(source.name)
+
+            self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, result)
+            self.assertFalse((final / source.name).exists())
+            self.assertEqual(b"partial", source.read_bytes())
+            self.assertEqual(b"size=12", checkpoint.read_bytes())
+            self.controller._Controller__local_scan_process.force_scan.assert_not_called()
+
+            checkpoint.rename(Path(root, "retired-checkpoint"))
+            source.write_bytes(b"finished now")
+            self.assertEqual(Controller.MoveFromStagingResult.COMPLETED,
+                             self.controller._Controller__move_from_staging(source.name))
+            self.assertFalse(source.exists())
+            self.assertEqual(b"finished now", (final / source.name).read_bytes())
+
     @patch.object(Controller, "_Controller__publish_staging_no_replace")
     def test_move_from_staging_does_not_walk_symlink_source_tree(self, move):
         with tempfile.TemporaryDirectory() as temp_dir:

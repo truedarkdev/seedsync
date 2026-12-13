@@ -1108,9 +1108,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert release.wait(5), "native directory Final proof barrier expired"
                     elif held_artifact and not stage_digest_busy and not entered.is_set():
                         frame = sys._getframe(1)
-                        legacy = frame.f_code.co_name == "visit" and frame.f_back.f_code.co_name in (
-                            "__source_has_lftp_temp_artifact", "visit",
-                        )
+                        legacy = (frame.f_code.co_name == "source_has_artifact" and
+                                  frame.f_globals.get("__name__") == "controller.placement_artifacts")
                         if same_mount:
                             legacy = frame.f_globals.get("__name__") == "controller.placement_manifest"
                             captured = (frame.f_code.co_name == "inspect" and
