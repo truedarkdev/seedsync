@@ -1,5 +1,6 @@
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from threading import Event
 from unittest.mock import patch
 
@@ -52,3 +53,68 @@ def test_claim_io_does_not_hold_state_lock_or_lose_private_file(tmp_path, interr
         assert set(tmp_path.iterdir()) <= {source, target}
     finally:
         work.shutdown()
+
+
+@pytest.mark.parametrize("change", ["none", "released", "cancelled", "new-comparison", "new-epoch"])
+def test_retry_observation_rechecks_owner_after_unlocked_disk_read(tmp_path, change):
+    from tests.unittests.test_controller.test_private_copy_controller_isolation import _fixture_controller
+
+    controller = _fixture_controller(tmp_path)
+    controller._Controller__retry_move_incarnation = "a" * 32
+    owner = controller._collisions
+    retries = controller._Controller__retry_moves
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"payload")
+    target.write_bytes(b"payload")
+    file_id = "source"
+    subject = sha256(file_id.encode()).hexdigest()
+    entered, release = Event(), Event()
+    read_sidecar = collision_claim.read_sidecar
+
+    def hold(path):
+        entered.set()
+        assert release.wait(5)
+        return read_sidecar(path)
+
+    claim = collision_claim.begin_comparison(
+        str(source), str(target), None, file_id, None, None, None, controller.logger,
+    )
+    try:
+        with owner.lock:
+            callback = owner.start_comparison(claim, Event(), lambda *_: None)
+            retries.collision_claim = claim
+        callback()
+        assert owner.comparison.result(timeout=3)[0] == "equal"
+        with ThreadPoolExecutor(1) as pool, patch.object(collision_claim, "read_sidecar", hold):
+            pending = pool.submit(controller.get_retry_move_claim_observation, subject)
+            try:
+                assert entered.wait(3)
+                work = controller._Controller__work_state_lock
+                assert work.acquire(False)
+                try:
+                    assert owner.lock.acquire(False)
+                    try:
+                        if change == "released":
+                            retries.collision_claim = None
+                        elif change == "cancelled":
+                            owner.cancelled.set()
+                        elif change == "new-comparison":
+                            owner.comparison = pool.submit(lambda: None)
+                        elif change == "new-epoch":
+                            owner.epoch += 1
+                    finally:
+                        owner.lock.release()
+                finally:
+                    work.release()
+            finally:
+                release.set()
+            observed = pending.result(timeout=3)
+            assert observed["state"] == ("equal" if change == "none" else "unknown")
+            assert bool(observed["claim_token"]) == (change == "none")
+    finally:
+        with owner.lock:
+            owner.clear()
+            retries.collision_claim = None
+        owner.shutdown()
+        claim.restore_cancelled()
+    assert source.read_bytes() == target.read_bytes() == b"payload"

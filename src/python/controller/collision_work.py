@@ -107,7 +107,7 @@ class CollisionWork:
         self.settlement: PendingSettlement | None = None
 
     def idle(self) -> bool:
-        scope = self.settlement.scope if self.settlement is not None else None
+        scope = getattr(self.settlement, "scope", None)
         return (self._opening is None and self.claim is None and self.comparison is None and self.preparation is None
                 and not (isinstance(scope, RetryCollisionSettlement) and scope.merge_sync is not None))
 

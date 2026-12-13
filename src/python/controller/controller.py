@@ -41,6 +41,7 @@ from .collision_work import (
     CollisionWork, CollisionPreparation, PendingSettlement, QueueCollisionTerminal, RetryFirstClaim,
 )
 from .collision_claim import CollisionClaim
+from .retry_claim import observe_retry_claim
 from .scan import (
     ScannerProcess,
     ActiveScanner,
@@ -12381,56 +12382,11 @@ class Controller:
             self, subject_sha256: str, *, distinguish_busy: bool = False,
     ) -> dict[str, object]:
         """Observe an exact manual comparison without settling or waking it."""
-        def result(state: str, token: Optional[str] = None) -> dict[str, object]:
-            return {
-                "schema": "seedsync.retry-move-claim.v1",
-                "subject_sha256": subject_sha256,
-                "incarnation": self.__retry_move_incarnation,
-                "state": state,
-                "claim_token": token,
-                "sampled_at_utc": datetime.now(timezone.utc).isoformat(),
-            }
-
-        work_lock = getattr(self, "_Controller__work_state_lock", None)
-        if work_lock is None or not work_lock.acquire(False):
-            return result("unknown")
-        try:
-            claim = self._collisions.claim
-            future = self._collisions.comparison
-            if claim is None and future is None:
-                return result("absent")
-            if claim is not self.__held_retry_move_claim() or \
-                    not isinstance(claim, CollisionClaim) or claim.file_id is None or \
-                    hashlib.sha256(claim.file_id.encode("utf-8")).hexdigest() != subject_sha256:
-                return result("unknown")
-            compare_lock = self._collisions.lock
-            if not compare_lock.acquire(False):
-                return result("busy" if distinguish_busy else "unknown")
-            try:
-                if claim is not self._collisions.claim or future is not self._collisions.comparison or future is None:
-                    return result("unknown")
-                token = hashlib.sha256(os.fsencode(os.path.basename(claim.private))).hexdigest()
-                if not future.done():
-                    return result("pending", token)
-                outcome, claimed_stat, final_stat = future.result()
-                if outcome in ("mismatch", "changed", "error", "over_budget"):
-                    return result(outcome, token)
-                if outcome != "equal" or os.path.lexists(claim.original) or \
-                        collision_claim.read_sidecar(claim.sidecar) != (os.path.basename(claim.original), claim.pair_id):
-                    return result("unknown")
-                current_claimed = collision_claim.path_signature(claim.private)
-                current_final = collision_claim.path_signature(claim.destination)
-                if current_claimed != claim.source_signature or current_final != claim.destination_signature or \
-                        not collision_claim.signatures_match(current_claimed, claimed_stat) or \
-                        not collision_claim.signatures_match(current_final, final_stat):
-                    return result("changed", token)
-                return result("equal", token)
-            except Exception:
-                return result("unknown")
-            finally:
-                compare_lock.release()
-        finally:
-            work_lock.release()
+        return observe_retry_claim(
+            subject_sha256, self.__retry_move_incarnation, self._collisions,
+            getattr(self, "_Controller__work_state_lock", None), self.__held_retry_move_claim,
+            distinguish_busy=distinguish_busy,
+        )
 
     def _has_current_complete_lftp_membership(self, statuses: Optional[list[LftpJobStatus]]) -> bool:
         """Require the real adapter's same-epoch census for a native membership claim."""
