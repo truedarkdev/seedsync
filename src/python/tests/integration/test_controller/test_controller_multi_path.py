@@ -505,6 +505,9 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_guarded_queue_waits_for_current_periodic_local_scan(self):
         self._exercise_guarded_queue_during_local_scan("queue")
 
+    def test_guarded_queue_survives_unrelated_remote_folder_change(self):
+        self._exercise_guarded_queue_during_local_scan("peer_change")
+
     def test_stop_cancels_guarded_queue_waiting_for_local_scan(self):
         self._exercise_guarded_queue_during_local_scan("stop")
 
@@ -620,6 +623,17 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertTrue(os.path.samestat(before, stage.stat()))
                 if saved_path.exists():
                     self.assertNotIn(file_id, ControllerPersist.from_file(saved_path).folder_resume_intents)
+                if mode == "peer_change":
+                    other = Path(self.remote_movies, "unrelated")
+                    other.mkdir()
+                    self._write_file(other, "new.bin", 512)
+                    self._allow_group_access(str(other))
+                    other_id = ModelFile.build_file_id(other.name, pair)
+                    self._process_until(
+                        lambda: controller._Controller__model_builder.get_remote_source_root(other_id) is not None,
+                        "The unrelated Remote change was not admitted while Local was held",
+                    )
+                    mode = "queue"
                 if mode == "stop":
                     stop = pool.submit(action, "stop", pair)
                     self._process_until(lambda: stop.done() and request.done(), "Stop did not retire the waiting Queue")

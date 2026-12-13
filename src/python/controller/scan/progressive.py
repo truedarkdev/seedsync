@@ -1137,6 +1137,14 @@ class _ProgressiveScanAccumulator:
                         previous_committed.get(file.name)
                         if full_snapshot else working.get(file.name)
                     )
+                    changed = previous_file != file
+                    # A different folder can cause a whole pair to be republished.
+                    # Keep the accepted Remote directory for an identical tree so
+                    # existing Queue guards stay bound. Local proof is scan-specific.
+                    if (not changed and self.__retain_remote_fingerprints and file.is_dir
+                            and previous_file is previous_committed.get(file.name)
+                            and file.name in previous_fingerprints):
+                        file = previous_file
                     working[file.name] = file
                     # This event's outcome and time belong only to this admitted
                     # object. Protected or earlier-generation objects never inherit it.
@@ -1164,7 +1172,7 @@ class _ProgressiveScanAccumulator:
                     # A new progressive generation starts from committed
                     # authority.  An unchanged periodic chunk must refresh
                     # that standing source without re-rendering its root.
-                    if previous_file != file:
+                    if changed:
                         self.__last_touched_keys.add((pair_id, file.name))
                 if full_snapshot:
                     full_snapshot_completed.add(pair_id)
