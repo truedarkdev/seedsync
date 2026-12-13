@@ -643,6 +643,10 @@ class NativeChildRecovery(Generic[_Authority]):
     def find(self, file_id: str) -> NativeChildAttempt[_Authority] | None:
         return self._attempts.get(file_id)
 
+    def owns_reservation(self, file_id: str, token: object) -> bool:
+        attempt = self.find(file_id)
+        return attempt is not None and attempt.reservation is token
+
     def merge_plan(self, pair: str, root: str) -> NativeMergePlan | None:
         plan = self._merge_plans.get((pair, root))
         if plan is not None and not plan.is_current():

@@ -1,7 +1,7 @@
 from dataclasses import replace
 from datetime import datetime, timedelta
 from time import monotonic
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -89,9 +89,16 @@ def test_bound_receipt_reads_origin_once_and_requires_exact_authority(root_mode)
         calls.append((token, adaptive))
         return source, now
 
-    receipt = owner.authorize(file_id, resume.scope, evidence, read_scan, lambda: resume.source_identity, lambda: True)
-    assert receipt is not None and calls == [(("local", 3), root_mode)]
-    assert owner.current(file_id, receipt, evidence, read_scan)
+    trace = Mock(spec=["record"], record=Mock(side_effect=RuntimeError("fixture trace failure")))
+    grant = owner.authorize(file_id, resume.scope, lambda: evidence, read_scan, lambda: resume.source_identity, lambda: True,
+                            lambda: trace)
+    assert grant is not None and calls == [(("local", 3), root_mode)]
+    trace.record.assert_called_once()
+    assert trace.record.call_args.args[2] == {
+        "schema": "child_resume_authority.v1", "receipt_phase": "retired", "decision": "accepted",
+    }
+    receipt = grant.receipt
+    assert grant.is_current()
     assert calls == [(("local", 3), root_mode)] * 2
     for changed in (replace(evidence, census=tuple(list(census))), replace(evidence, statuses=[]),
                     replace(evidence, controls=replace(controls, sequence=controls.sequence + 1)),
@@ -102,7 +109,7 @@ def test_bound_receipt_reads_origin_once_and_requires_exact_authority(root_mode)
         assert not owner.current(file_id, receipt, changed, read_scan)
     assert len(calls) == 2
     assert not owner.current(file_id, receipt, evidence, lambda *_: (object(), now))
-    assert owner.authorize(file_id, resume.scope, evidence, lambda *_: (source, resume.retired_at),
+    assert owner.authorize(file_id, resume.scope, lambda: evidence, lambda *_: (source, resume.retired_at),
                            lambda: resume.source_identity, lambda: True) is None
     owner.consume(file_id, resume)
     assert not owner.current(file_id, receipt, evidence, read_scan)

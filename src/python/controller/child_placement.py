@@ -14,7 +14,7 @@ import time
 from typing import TYPE_CHECKING, Callable, Optional
 
 from . import retirement_journal
-from .child_resume import ChildResume, ChildResumeReceipt
+from .child_resume import ChildResume, ChildResumeGrant
 from .command_reply import CommandReply
 from .directory_merge import NativeMergePlan, PlannedNativeLeaf
 from .move_copy_ownership import MoveCopyOwnership
@@ -111,28 +111,35 @@ class AnchoredChild:
                 _remote_identity(current) == remote and not staging_artifacts_present(self.paths[2]))
 
 
-def prepare(
-        stack: ExitStack, name: str, resolved: tuple[str, str, str, str],
+def _prepare(
+        stack: ExitStack, parts: tuple[str, ...], roots: tuple[str, str],
         expected: ChildPlacementSource | None, may_adopt_final: Callable[[], bool], *,
         create_final_parent: bool = True,
 ) -> AnchoredChild | MoveFromStagingResult:
     """The caller retains the stack through publication, including any worker handoff."""
-    parts = placement_path_parts(name)
-    staging, final, source_path, destination_path = resolved
-    if parts is None or (source_path, destination_path) != tuple(
-            os.path.normpath(os.path.join(root, *parts)) for root in (staging, final)):
-        return MoveFromStagingResult.FAILED
+    staging, final = roots
+    unavailable = MoveFromStagingResult.FAILED if create_final_parent else MoveFromStagingResult.DEFERRED
     *components, leaf = parts
     src = open_parent(staging, components, False)
     if src is None:
-        return MoveFromStagingResult.FAILED
+        return unavailable
     stack.callback(os.close, src)
+    source = f"/proc/self/fd/{src}/{leaf}"
+    try:
+        if stat.S_ISLNK(os.lstat(source).st_mode):
+            return unavailable
+    except FileNotFoundError:
+        pass
     dst = open_parent(final, components, create_final_parent)
     if dst is None:
-        return MoveFromStagingResult.FAILED if create_final_parent else MoveFromStagingResult.DEFERRED
+        return unavailable
     stack.callback(os.close, dst)
-    source = f"/proc/self/fd/{src}/{leaf}"
     destination = f"/proc/self/fd/{dst}/{leaf}"
+    try:
+        if stat.S_ISLNK(os.lstat(destination).st_mode):
+            return unavailable
+    except FileNotFoundError:
+        pass
     try:
         info = os.lstat(source)
     except FileNotFoundError:
@@ -166,10 +173,8 @@ class MergeLeafOffer:
     def can_publish(
             self, recovery: NativeChildRecovery[ChildPlacementAuthority], pair: str,
             expected: ChildPlacementSource, read_remote: Callable[[], tuple[int, int] | None], stopped: Callable[[str], bool],
-            batch_current: Callable[[], bool] | None = None,
     ) -> bool:
-        return ((batch_current is None or batch_current()) and
-                recovery.owns_merge_plan(pair, self.plan) and self.is_current(stopped)
+        return (recovery.owns_merge_plan(pair, self.plan) and self.is_current(stopped)
                 and read_remote() == expected.remote_identity)
 
     def settled_cleanup(
@@ -256,16 +261,9 @@ def confirmed_child_scan_guard(
 
 @dataclass(frozen=True)
 class NativeChildEnvironment:
-    scope: NativeChildScope
     config_path: str
     remote_path: str | None
     peer_roots: tuple[str | None, ...]
-
-
-@dataclass(frozen=True)
-class ChildPlacementResult:
-    result: MoveFromStagingResult
-    handed_off: bool = False
 
 
 ChildStagePublisher = Callable[[tuple[str, str, str, str], ChildPublicationBoundary], MoveFromStagingResult]
@@ -273,18 +271,6 @@ ChildStagePublisher = Callable[[tuple[str, str, str, str], ChildPublicationBound
 
 def child_allowed(scope: PlacementCommandScope, stopped: Callable[[str, str | None], bool], resumed: bool) -> bool:
     return (resumed or not stopped(scope.root, scope.pair_id)) and not stopped(scope.child, scope.pair_id)
-
-
-@dataclass(frozen=True)
-class ChildResumeGrant:
-    receipt: ChildResumeReceipt
-    is_current: Callable[[], bool]
-
-    def allows(self, anchor: AnchoredChild) -> bool:
-        try:
-            return anchor.still_matches(self.receipt.resume.source_identity) and self.is_current()
-        except Exception:
-            return False
 
 
 @dataclass(frozen=True)
@@ -305,35 +291,42 @@ class ChildPlacement:
         ))
 
     def publish(
-            self, resolved: tuple[str, str, str, str], reservation: object,
+            self, roots: tuple[str, str], reservation: object,
             recovery: NativeChildRecovery[ChildPlacementAuthority], copies: MoveCopyOwnership | None,
             scanner: ScannerProcess | None, stopped: Callable[[str, str | None], bool], publish: ChildStagePublisher, *,
             defer_completed_scan: Callable[[], bool] | None = None, batch_current: Callable[[], bool] | None = None,
-    ) -> ChildPlacementResult:
+    ) -> MoveFromStagingResult:
         scope = self.fence.scope
         if not self.fence.is_current() or not child_allowed(scope, stopped, self.resume is not None):
-            return ChildPlacementResult(MoveFromStagingResult.DEFERRED)
+            return MoveFromStagingResult.DEFERRED
+        parts = placement_path_parts(scope.child)
+        if parts is None:
+            return MoveFromStagingResult.FAILED
         retirement = None
+        native_scope = None
         try:
             with ExitStack() as parents:
-                anchor = prepare(parents, scope.child, resolved, self.source, self.may_adopt_final,
-                                 create_final_parent=self.merge is None)
+                anchor = _prepare(parents, parts, roots, self.source, self.may_adopt_final,
+                                  create_final_parent=self.merge is None)
                 if isinstance(anchor, MoveFromStagingResult):
-                    return ChildPlacementResult(anchor)
+                    return anchor
                 if self.merge is not None and not self.merge.leaf.anchors_are_current(anchor.parents):
-                    return ChildPlacementResult(MoveFromStagingResult.DEFERRED)
-                if (self.native is not None and sys.platform.startswith("linux")
+                    return MoveFromStagingResult.DEFERRED
+                source, final = (os.path.normpath(os.path.join(root, *parts)) for root in roots)
+                if (self.native is not None and scope.pair_id is not None and sys.platform.startswith("linux")
                         and anchor.source_stat.st_dev == os.fstat(anchor.parents[1]).st_dev):
                     if copies is None or scanner is None:
-                        return ChildPlacementResult(MoveFromStagingResult.DEFERRED)
-                    retirement = self.native.scope.bind(self.native.config_path, self.native.remote_path, resolved), anchor.source_stat
+                        return MoveFromStagingResult.DEFERRED
+                    native_scope = NativeChildScope(scope.pair_id, scope.child)
+                    binding = native_scope.bind(self.native.config_path, self.native.remote_path, (*roots, source, final))
+                    retirement = binding, anchor.source_stat
                 if self.merge is not None and retirement is None:
-                    return ChildPlacementResult(MoveFromStagingResult.DEFERRED)
+                    return MoveFromStagingResult.DEFERRED
                 boundary = ChildPublicationBoundary(
                     self.fence,
-                    stopped_parent_authorized=partial(self.resume.allows, anchor) if self.resume is not None else None,
+                    stopped_parent_authorized=partial(self.resume.allows, anchor.still_matches) if self.resume is not None else None,
                     copy_preparation=copies.child_attempt(scope.pair_id, scope.root, self.fence.child_id) if copies is not None else None,
-                    copy_paths=resolved[2:], copy_parents=anchor.parents,
+                    copy_paths=(source, final), copy_parents=anchor.parents,
                     defer_completed_scan=defer_completed_scan, batch_authority_current=batch_current,
                     native_retirement=retirement, native_peer_roots=self.native.peer_roots if self.native is not None else None,
                     inline_native_rename=self.merge is not None,
@@ -341,27 +334,26 @@ class ChildPlacement:
                 result = publish(anchor.paths, boundary)
                 continuation = boundary.native_continuation
                 if continuation is not None and continuation.step is NativeChildPublishStep.PREPARE:
-                    assert retirement is not None and self.native is not None and copies is not None
+                    assert retirement is not None and native_scope is not None and copies is not None
                     binding, expected = retirement
                     child = NativeChildPlacement(binding)
                     lane = copies.child_attempt(scope.pair_id, scope.root, self.fence.child_id, native=True,
-                                                retained_preparations=recovery.retained_preparations(self.native.scope.pair_id))
+                                                retained_preparations=recovery.retained_preparations(native_scope.pair_id))
                     if lane is not None and child.prepare(lane, partial(binding.prepare, expected),
                                                           anchored=(anchor.paths, parents)):
                         boundary.native_placement = child
                         recovery.register(NativeChildAttempt(
-                            self.native.scope, child, ChildPlacementAuthority(
+                            native_scope, child, ChildPlacementAuthority(
                                 boundary, self.resume.receipt.resume if self.resume is not None else None, self.merge,
                             ), reservation,
                         ))
-                        return ChildPlacementResult(result, handed_off=True)
-                    return ChildPlacementResult(result)
+                    return result
         except Exception:
             result = MoveFromStagingResult.FAILED
-        if result is not MoveFromStagingResult.COMPLETED and retirement is not None and self.native is not None \
+        if result is not MoveFromStagingResult.COMPLETED and retirement is not None and native_scope is not None \
                 and retirement_journal.path_exists(retirement[0].path):
-            recovery.remember(self.native.scope, retirement[0])
-        return ChildPlacementResult(result)
+            recovery.remember(native_scope, retirement[0])
+        return result
 
 
 def commit_prepared_child(

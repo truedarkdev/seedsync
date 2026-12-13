@@ -26,7 +26,7 @@ from types import SimpleNamespace
 
 import pexpect
 
-from controller import child_placement, collision_claim, directory_merge, path_pair_runtime, placement_publication, stage_publication
+from controller import child_placement, collision_claim, directory_merge, path_pair_runtime, placement_publication, stage_publication, storage_geometry
 from controller.archive_trace import ArchiveTrace
 from controller.collision_work import PendingSettlement
 from controller.child_placement_retries import ChildPlacementRetries
@@ -17118,15 +17118,41 @@ class TestController(unittest.TestCase):
         self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, result)
         self.controller._reserve_move_attempt.assert_not_called()
 
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires descriptor-anchored child parents")
     def test_child_finalization_containment_failure_is_accounted(self):
-        self.controller._Controller__is_explicitly_stopped = MagicMock(return_value=False)
-        self.controller._Controller__resolve_safe_final_move_paths = MagicMock(return_value=None)
-        child_id = ModelFile.build_file_id("release/complete.bin", None)
+        with tempfile.TemporaryDirectory() as root:
+            stage, final, outside = (Path(root, name) for name in ("stage", "final", "outside"))
+            for path in (stage, final, outside):
+                path.mkdir()
+            source = outside / "complete.bin"
+            source.write_bytes(b"outside payload")
+            (stage / "release").symlink_to(outside, target_is_directory=True)
+            self.controller._Controller__staging_path = str(stage)
+            self.controller._Controller__legacy_local_path = str(final)
+            child_id = ModelFile.build_file_id("release/complete.bin", None)
+            result = self.controller._finalize_staging_child("release", "complete.bin")
+            self.assertEqual(Controller.MoveFromStagingResult.FAILED, result)
+            self.assertEqual(1, self.controller._Controller__child_retries.failures(child_id))
+            self.assertEqual(b"outside payload", source.read_bytes())
+            self.assertFalse((final / "release").exists())
 
-        result = self.controller._finalize_staging_child("release", "complete.bin")
-
-        self.assertEqual(Controller.MoveFromStagingResult.FAILED, result)
-        self.assertEqual(1, self.controller._Controller__child_retries.failures(child_id))
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires descriptor-anchored child parents")
+    def test_child_finalization_does_not_repeat_the_pathname_containment_walk(self):
+        with tempfile.TemporaryDirectory() as root:
+            stage, final = (Path(root, name) for name in ("stage", "final"))
+            source = stage / "release/complete.bin"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"staged payload")
+            final.mkdir()
+            self.controller._Controller__staging_path = str(stage)
+            self.controller._Controller__legacy_local_path = str(final)
+            walk = storage_geometry._safe_local_candidate
+            with patch.object(storage_geometry, "_safe_local_candidate", wraps=walk) as pathname_walk:
+                result = self.controller._finalize_staging_child("release", "complete.bin")
+            self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
+            self.assertEqual(b"staged payload", (final / "release/complete.bin").read_bytes())
+            self.assertFalse(source.exists())
+            pathname_walk.assert_not_called()
 
     def test_child_finalization_new_root_lifecycle_clears_descendant_retry_state(self):
         child_id = ModelFile.build_file_id("release/complete.bin", None)
@@ -17258,6 +17284,30 @@ class TestController(unittest.TestCase):
             result = self.controller._finalize_staging_child("release", "complete.bin")
 
             self.assertEqual(Controller.MoveFromStagingResult.ALREADY_COMPLETED, result)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires descriptor-anchored child parents")
+    def test_child_finalization_rechecks_final_after_the_stage_absence_proof(self):
+        with tempfile.TemporaryDirectory() as root:
+            stage, final = (Path(root, name) for name in ("stage", "final"))
+            (stage / "release").mkdir(parents=True)
+            (final / "release").mkdir(parents=True)
+            destination = final / "release/complete.bin"
+            retained = destination.with_suffix(".retained")
+            destination.write_bytes(b"earlier payload")
+            self.controller._Controller__staging_path = str(stage)
+            self.controller._Controller__legacy_local_path = str(final)
+            artifacts_present = child_placement.staging_artifacts_present
+
+            def recheck_after_rename(source, *, include_source=False):
+                self.assertTrue(include_source)
+                destination.rename(retained)
+                return artifacts_present(source, include_source=include_source)
+
+            with patch.object(child_placement, "staging_artifacts_present", side_effect=recheck_after_rename):
+                result = self.controller._finalize_staging_child("release", "complete.bin")
+            self.assertEqual(Controller.MoveFromStagingResult.FAILED, result)
+            self.assertEqual(b"earlier payload", retained.read_bytes())
+            self.assertNotIn("release/complete.bin", self.controller._Controller__persist.downloaded_file_names)
 
     @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires descriptor-anchored child parents")
     def test_final_file_does_not_clear_a_still_active_staging_checkpoint(self):

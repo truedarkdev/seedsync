@@ -3882,9 +3882,7 @@ class Controller:
 
     __safe_recovery_staging_entry = staticmethod(safe_recovery_staging_entry)
 
-    def __resolve_safe_final_move_paths(
-            self, name: str, path_pair_id: Optional[str] = None, *, exact_placement: bool = False,
-    ) -> Optional[Tuple[str, str, str, str]]:
+    def __placement_roots(self, name: str, path_pair_id: str | None) -> tuple[str, str] | None:
         if path_pair_id:
             staging_path = self.__get_staging_path(path_pair_id)
             path_pair = self.__get_path_pair(path_pair_id)
@@ -3903,8 +3901,15 @@ class Controller:
                 final_path,
             )
             return None
+        return staging_path, final_path
 
-        paths = resolve_placement_paths(staging_path, final_path, name, legacy_lookup=not exact_placement)
+    def __resolve_safe_final_move_paths(
+            self, name: str, path_pair_id: Optional[str] = None, *, exact_placement: bool = False,
+    ) -> Optional[Tuple[str, str, str, str]]:
+        roots = self.__placement_roots(name, path_pair_id)
+        if roots is None:
+            return None
+        paths = resolve_placement_paths(*roots, name, legacy_lookup=not exact_placement)
         if paths is None:
             self.logger.warning("Rejected unsafe final move path")
         return paths
@@ -4153,7 +4158,7 @@ class Controller:
         )
 
     def __placement_peer_roots(self, pair_id: str) -> tuple[str | None, ...]:
-        return tuple(root for key, pair in self.__path_pairs_by_id.items() if key != pair_id and pair.enabled
+        return tuple(root for key, pair in self.__path_pairs_by_id.items() if key != pair_id and getattr(pair, "enabled", True)
                      for root in (self.__get_staging_path(key), pair.local_path))
 
     def __check_copy_retirement(
@@ -5237,11 +5242,11 @@ class Controller:
     ) -> "Controller.MoveFromStagingResult":
         """Publish one proven directory leaf without completing its root."""
         child_name = root_name.rstrip("/\\") + "/" + relative_path
-        if self.__native_children.unresolved_root(path_pair_id, child_name):
+        recovery = self.__native_children
+        if recovery.unresolved_root(path_pair_id, child_name):
             return Controller.MoveFromStagingResult.DEFERRED
         child_file_id = ModelFile.build_file_id(child_name, path_pair_id)
-        native_scope = NativeChildScope(path_pair_id, child_name) if isinstance(path_pair_id, str) else None
-        plan = self.__native_children.merge_plan(native_scope.pair_id, root_name) if native_scope is not None else None
+        plan = recovery.merge_plan(path_pair_id, root_name) if isinstance(path_pair_id, str) else None
         # A planned merge already owns these leaves across scan generations.
         # A per-scan batch must not start a second publication for that plan.
         if plan is not None and batch_authority_current is not None:
@@ -5249,101 +5254,68 @@ class Controller:
         planned_leaf = plan.remaining.get(relative_path) if plan is not None else None
         merge = child_placement.MergeLeafOffer(plan, planned_leaf) if plan is not None and planned_leaf is not None else None
         if merge is not None:
-            assert native_scope is not None
+            assert path_pair_id is not None
             expected_stage_source = merge.source(
-                expected_stage_source or self._child_placement_source_proof(root_name, relative_path, native_scope.pair_id),
+                expected_stage_source or self._child_placement_source_proof(root_name, relative_path, path_pair_id),
             )
-            stopped = partial(self.__is_explicitly_stopped, path_pair_id=native_scope.pair_id)
+            stopped = partial(self.__is_explicitly_stopped, path_pair_id=path_pair_id)
             if expected_stage_source is None or not merge.is_current(stopped):
-                self.__native_children.finish_merge_plan(native_scope.pair_id, merge.plan)
+                recovery.finish_merge_plan(path_pair_id, merge.plan)
                 return MoveFromStagingResult.DEFERRED
-            read_remote = partial(self.__model_builder.get_remote_resume_source_identity, child_name, native_scope.pair_id)
+            read_remote = partial(self.__model_builder.get_remote_resume_source_identity, child_name, path_pair_id)
             batch_authority_current = partial(
-                merge.can_publish, self.__native_children, native_scope.pair_id, expected_stage_source, read_remote, stopped,
-                batch_authority_current,
+                merge.can_publish, recovery, path_pair_id, expected_stage_source, read_remote, stopped,
             )
-        parent_stopped = self.__is_explicitly_stopped(root_name, path_pair_id)
         scope = PlacementCommandScope(root_name, child_name, path_pair_id)
-        child_resume = self.__child_resumes.get(child_file_id)
-        resume_receipt = None
-        authority_unknown = False
-        read_scan = partial(self.__read_child_resume_scan, scope)
-        if parent_stopped and child_resume is not None:
-            try:
-                builder = self.__model_builder
-                resume_receipt = self.__child_resumes.authorize(
-                    child_file_id, scope, self.__child_resume_evidence(scope, child_file_id), read_scan,
-                    lambda: builder.get_remote_resume_source_identity(child_name, path_pair_id),
-                    lambda: builder.get_finalizable_staging_leaf_candidate_reason(
-                        ModelFile.build_file_id(root_name, path_pair_id), relative_path,
-                    ) == "match",
-                )
-            except Exception:
-                authority_unknown = True
-        resume_authorized = resume_receipt is not None
-        # Diagnostic only: expose the receipt already consulted above; never
-        # repeat the authority check or let tracing alter the decision.
-        if parent_stopped:
-            try:
-                trace = getattr(self.__context, "breadcrumb_trace", None)
-                if _breadcrumb_effectively_enabled(trace, "finalization.child", "info"):
-                    phase = child_resume.phase if child_resume is not None else "missing"
-                    correlation = "child:" + opaque_trace_correlation(child_file_id)
-                    self.__record_breadcrumb(
-                        stage="finalization_child", message="child_resume_authority",
-                        event_type="state_transition", category="finalization.child", level="info",
-                        corr_id=correlation, flow_id=correlation, trace_scope="flow",
-                        details={"schema": "child_resume_authority.v1", "receipt_phase": phase,
-                                 "decision": "unknown" if authority_unknown else (
-                                     "accepted" if resume_authorized else "rejected")},
-                    )
-            except Exception:
-                pass
-        if not child_placement.child_allowed(scope, self.__is_explicitly_stopped, resume_authorized):
+        resume = None
+        if self.__is_explicitly_stopped(root_name, path_pair_id):
+            resume = self.__child_resumes.authorize(
+                child_file_id, scope, partial(self.__child_resume_evidence, scope, child_file_id),
+                partial(self.__read_child_resume_scan, scope),
+                lambda: self.__model_builder.get_remote_resume_source_identity(child_name, path_pair_id),
+                lambda: self.__model_builder.get_finalizable_staging_leaf_candidate_reason(
+                    ModelFile.build_file_id(root_name, path_pair_id), relative_path,
+                ) == "match",
+                lambda: getattr(self.__context, "breadcrumb_trace", None),
+            )
+        if not child_placement.child_allowed(scope, self.__is_explicitly_stopped, resume is not None):
             if self.__copy_ownership is not None:
                 self.__copy_ownership.discard(child_file_id)
             return Controller.MoveFromStagingResult.DEFERRED
         if self.__child_retries.blocked(child_file_id):
             return Controller.MoveFromStagingResult.DEFERRED
 
-        resume = None
-        if resume_receipt is not None:
-            def resume_still_authorized() -> bool:
-                return self.__child_resumes.current(child_file_id, resume_receipt,
-                                                    self.__child_resume_evidence(scope, child_file_id), read_scan)
-
-            resume = child_placement.ChildResumeGrant(resume_receipt, resume_still_authorized)
-
         token = self._reserve_move_attempt(child_file_id)
         if token is None:
             return MoveFromStagingResult.DEFERRED
-        handed_off = False
         try:
             result = MoveFromStagingResult.FAILED
             try:
                 if path_pair_id is not None and not getattr(self.__get_path_pair(path_pair_id), "enabled", True):
                     return MoveFromStagingResult.DEFERRED
                 fence = self._placement_fence(scope, expected_stage_source)
-                resolved = self.__resolve_safe_final_move_paths(child_name, path_pair_id)
-                if resolved is not None:
-                    setup = self.__native_child_environment(native_scope)
+                roots = self.__placement_roots(child_name, path_pair_id)
+                if roots is not None:
+                    config = self.__retirement_config_path() if isinstance(path_pair_id, str) else None
+                    native = (child_placement.NativeChildEnvironment(
+                        config, self.__retirement_remote_path(path_pair_id), self.__placement_peer_roots(path_pair_id),
+                    ) if config and path_pair_id is not None else None)
                     scanner = self.__local_scan_process
                     placement = child_placement.ChildPlacement(
-                        fence, expected_stage_source, setup, merge,
+                        fence, expected_stage_source, native, merge,
                         getattr(self, "_Controller__progressive_local_scan_state", None), resume,
                     )
-                    outcome = placement.publish(
-                        resolved, token, self.__native_children, self.__copy_ownership,
+                    result = placement.publish(
+                        roots, token, recovery, self.__copy_ownership,
                         scanner if isinstance(scanner, ScannerProcess) else None, self.__is_explicitly_stopped,
                         partial(self.__publish_anchored_child, scope, owner="_finalize_staging_child"),
                         defer_completed_scan=defer_completed_scan,
                         batch_current=batch_authority_current,
                     )
-                    result, handed_off = outcome.result, outcome.handed_off
-                    if handed_off:
+                    if recovery.owns_reservation(child_file_id, token):
                         self.wake_process()
-                    elif resume_receipt is not None and result is MoveFromStagingResult.COMPLETED:
-                        self.__child_resumes.consume(child_file_id, resume_receipt.resume)
+                    elif resume is not None and result is MoveFromStagingResult.COMPLETED:
+                        self.__child_resumes.consume(child_file_id, resume.receipt.resume)
                 elif merge is not None:
                     result = MoveFromStagingResult.DEFERRED
             except Exception:
@@ -5351,19 +5323,8 @@ class Controller:
             self.__record_staging_child_result(child_name, path_pair_id, result)
             return result
         finally:
-            if not handed_off:
+            if not recovery.owns_reservation(child_file_id, token):
                 self._release_move_attempt(child_file_id, token)
-
-    def __native_child_environment(self, scope: NativeChildScope | None) -> child_placement.NativeChildEnvironment | None:
-        config = self.__retirement_config_path() if scope is not None else None
-        if scope is None or not config:
-            return None
-        return child_placement.NativeChildEnvironment(
-            scope, config, self.__retirement_remote_path(scope.pair_id),
-            tuple(path for key, pair in self.__path_pairs_by_id.items()
-                  if key != scope.pair_id and getattr(pair, "enabled", True)
-                  for path in (self.__get_staging_path(key), pair.local_path)),
-        )
 
     def __record_staging_child_result(
             self, child_name: str, path_pair_id: Optional[str], result: MoveFromStagingResult,

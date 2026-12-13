@@ -302,7 +302,8 @@ def test_merge_leaf_rejoins_equal_refreshed_source_and_rejects_replaced_authorit
     source, _, scope, artifacts = flat_merge
     proof = directory_merge.read_merge_preflight(scope, artifacts, lambda: False)
     assert proof is not None
-    plan = proof.native_plan(lambda: True)
+    current = [True]
+    plan = proof.native_plan(lambda: current[0])
     assert plan is not None
     offer = child_placement.MergeLeafOffer(plan, plan.remaining["selected.bin"])
     recovery = NativeChildRecovery()
@@ -325,11 +326,10 @@ def test_merge_leaf_rejoins_equal_refreshed_source_and_rejects_replaced_authorit
     expected = offer.source(earlier)
     assert expected is not None and earlier.filesystem_identity is None
     assert expected.filesystem_identity is not None
-    current = [True]
-    check = lambda: offer.can_publish(recovery, "pair", expected, read_remote, lambda _: False, lambda: current[0])
-    assert check()
+    assert offer.can_publish(recovery, "pair", expected, read_remote, lambda _: False)
     current[0] = False
-    assert not check()
+    assert not offer.can_publish(recovery, "pair", expected, read_remote, lambda _: False)
+    current[0] = True
     assert offer.can_publish(recovery, "pair", expected, read_remote, lambda _: False)
     list_remote(identity[0])
     assert offer.can_publish(recovery, "pair", expected, read_remote, lambda _: False)

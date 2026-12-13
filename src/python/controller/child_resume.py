@@ -6,6 +6,7 @@ from datetime import datetime
 from time import monotonic
 import posixpath
 
+from common.breadcrumb_trace import breadcrumb_effectively_enabled, opaque_trace_correlation
 from lftp import LftpJobStatus
 from model import ModelFile
 
@@ -146,6 +147,18 @@ class ChildResumeReceipt:
     scan_source: tuple[object, datetime]
 
 
+@dataclass(frozen=True)
+class ChildResumeGrant:
+    receipt: ChildResumeReceipt
+    is_current: Callable[[], bool]
+
+    def allows(self, source_matches: Callable[[tuple[int, int]], bool]) -> bool:
+        try:
+            return source_matches(self.receipt.resume.source_identity) and self.is_current()
+        except Exception:
+            return False
+
+
 class ChildResumeOwner:
     """The Controller serializes use with its existing transfer authority locks."""
 
@@ -270,19 +283,39 @@ class ChildResumeOwner:
         return None
 
     def authorize(
-        self, file_id: str, scope: PlacementCommandScope, evidence: ChildResumeEvidence,
+        self, file_id: str, scope: PlacementCommandScope, observe: Callable[[], ChildResumeEvidence],
         read_scan: Callable[[ScanToken, bool], tuple[object, datetime] | None],
         read_remote: Callable[[], tuple[int, int] | None], candidate_matches: Callable[[], bool],
-    ) -> ChildResumeReceipt | None:
+        read_trace: Callable[[], object] | None = None,
+    ) -> ChildResumeGrant | None:
         resume = self.get(file_id)
-        now = datetime.now()
-        if (resume is None or resume.scope != scope or not self._current(file_id, resume, evidence, now) or
-                read_remote() != resume.source_identity):
-            return None
-        source = self._scan(resume, evidence, now, read_scan)
-        if source is not None and candidate_matches():
-            return ChildResumeReceipt(resume, evidence, resume.retired_at, source)
-        return None
+        grant, decision = None, "rejected"
+        try:
+            if resume is not None and resume.scope == scope:
+                evidence, now = observe(), datetime.now()
+                if self._current(file_id, resume, evidence, now) and read_remote() == resume.source_identity:
+                    source = self._scan(resume, evidence, now, read_scan)
+                    if source is not None and candidate_matches():
+                        receipt = ChildResumeReceipt(resume, evidence, resume.retired_at, source)
+                        grant = ChildResumeGrant(receipt, lambda: self.current(file_id, receipt, observe(), read_scan))
+                        decision = "accepted"
+        except Exception:
+            decision = "unknown"
+        try:
+            trace = read_trace() if read_trace is not None else None
+            if breadcrumb_effectively_enabled(trace, "finalization.child", "info"):
+                record = getattr(trace, "record", None)
+                if callable(record):
+                    correlation = "child:" + opaque_trace_correlation(file_id)
+                    record("controller", "child_resume_authority", {
+                        "schema": "child_resume_authority.v1", "receipt_phase": resume.phase if resume else "missing",
+                        "decision": decision,
+                    }, stage="finalization_child", event_type="state_transition", category="finalization.child",
+                       level="info", corr_id=correlation, flow_id=correlation, trace_scope="flow",
+                       file_id=None, path_pair_id=None, path_pair_name=None)
+        except Exception:
+            pass
+        return grant
 
     def current(
         self, file_id: str, receipt: ChildResumeReceipt, evidence: ChildResumeEvidence,
