@@ -55,7 +55,7 @@ from .native_child_placement import (
     DamagedNativeRoot, NativeChildAttempt, NativeChildInventoryChange, NativeChildPlacement, NativeChildRecovery,
     NativeChildRuntime, NativeChildScanFence, NativeChildScope, NativeChildStep,
 )
-from . import placement_publication
+from . import placement_publication, stage_publication
 from . import child_placement
 from .placement_namespace import file_stamp
 from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, staging_artifacts_present, source_has_artifact
@@ -110,7 +110,7 @@ from .queue_collision import (
 )
 from .retry_collision_admission import (
     RetryCollisionAdmission, RetryCollisionPaths, collision_leaf_destination, collision_sources,
-    collision_sources_match, equivalent_leaf, held_collision_leaf_matches,
+    collision_sources_match, equivalent_leaf,
 )
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock, defer_lock_observations
 from .path_pair_runtime import (
@@ -4514,31 +4514,14 @@ class Controller:
             *, required_sources: set[str] | None = None, retry_first_claim: RetryFirstClaim | None = None,
             defer_sync: bool = False, resume: dict[str, tuple[str, ...]] | None = None,
     ) -> directory_merge.DirectoryMerge:
-        def active() -> CollisionClaim | None:
-            return self._collisions.claim
-
-        def settle(src: str, dst: str, claim: CollisionClaim | None) -> directory_merge.ClaimSettlement:
-            outcome = self._collisions.settle_for_tree(src, dst, tracker)
-            return directory_merge.ClaimSettlement(outcome, outcome == "terminal" and claim is self.__held_retry_move_claim())
-
-        def compare(src: str, dst: str, source_stat: os.stat_result, final_stat: os.stat_result) -> directory_merge.CollisionAction:
-            if self._collisions.cached_outcome(src, dst) is not None:
-                return directory_merge.CollisionAction.CACHED
-            if retry_first_claim is not None and self.__prepare_retry_first_claim(retry_first_claim, src, dst, source_stat, final_stat):
-                return directory_merge.CollisionAction.PARKED
-            if self._collisions.compare_leaf(src, dst, path_pair_id, tracker) != "pending":
-                raise OSError(errno.EAGAIN, "collision claim could not be scheduled")
-            return directory_merge.CollisionAction.COMPARE
-
-        def can_bind_sync() -> bool:
-            return self._collisions.idle() and self._collisions.settlement is None
-
         copy = boundary.copy_placement if isinstance(boundary, _AutomaticMoveBoundary) else boundary
         scratch = getattr(copy, "active_scratch_directory", None)
         return directory_merge.DirectoryMerge(
             path_pair_id, tracker, self.logger,
-            lambda src, dst: self.__publish_staging_no_replace(src, dst, tracker, boundary),
-            directory_merge.MergeCollisions(active, settle, compare, can_bind_sync, self._collisions.idle),
+            partial(stage_publication.publish_bound_stage, mutation_tracker=tracker, automatic_move_boundary=boundary,
+                    copy_placement=copy if isinstance(boundary, _AutomaticMoveBoundary) else None),
+            self._collisions, held_claim=self.__held_retry_move_claim,
+            claim_leaf=partial(self.__prepare_retry_first_claim, retry_first_claim) if retry_first_claim is not None else None,
             scratch_directory=scratch if callable(scratch) else None, required_sources=required_sources,
             defer_sync=defer_sync, resume=resume, claim_limit=_COLLISION_CLAIM_SCAN_LIMIT,
         )
@@ -4551,13 +4534,9 @@ class Controller:
             return None
         return paths if isinstance(paths, tuple) else None
 
-    def __completed_collision_claim(self, file_id: str, *, manual: bool = False) -> CollisionClaim | None:
-        claim = self._collisions.claim
-        future = self._collisions.comparison
-        if claim is not None and claim.file_id == file_id and future is not None and future.done() and \
-                self._collisions.settlement is None and (not manual or claim is self.__held_retry_move_claim()):
-            return claim
-        return None
+    def __completed_manual_claim(self, file_id: str) -> CollisionClaim | None:
+        claim = self._collisions.completed_claim(file_id)
+        return claim if claim is not None and claim is self.__held_retry_move_claim() else None
 
     def __move_from_staging(
             self,
@@ -4565,7 +4544,7 @@ class Controller:
             path_pair_id: Optional[str] = None,
             require_collision_proof: bool = False,
             anchored_paths: Optional[Tuple[str, str, str, str]] = None,
-            automatic_move_boundary: Optional[object] = None,
+            automatic_move_boundary: placement_publication.PublicationFence | None = None,
             *, retirement_journal_enabled: bool = True,
             retired_collision: RetiredRetryCollision | None = None,
             retry_first_claim: RetryFirstClaim | None = None,
@@ -4591,7 +4570,7 @@ class Controller:
             path_pair_id: Optional[str] = None,
             require_collision_proof: bool = False,
             anchored_paths: Optional[Tuple[str, str, str, str]] = None,
-            automatic_move_boundary: Optional[object] = None,
+            automatic_move_boundary: placement_publication.PublicationFence | None = None,
             *, retirement_journal_enabled: bool = True,
             observation: private_observation.ScopedMoveObservation | None = None,
             retired_collision: RetiredRetryCollision | None = None,
@@ -4620,7 +4599,7 @@ class Controller:
         if require_collision_proof:
             held = None
             if retired_collision is None:
-                held = self.__completed_collision_claim(trace_file_id)
+                held = self._collisions.completed_claim(trace_file_id)
                 required_collision_sources = collision_sources(
                     src, self.__collision_move_relative_paths(trace_file_id),
                     held if held is self.__held_retry_move_claim() else None,
@@ -4635,19 +4614,12 @@ class Controller:
                 report.warn("Deferring collision retry of '%s': physical staging collision proof is unavailable")
                 return Controller.MoveFromStagingResult.DEFERRED
         report.attempt(src, dst)
-        manual_move = automatic_move_boundary if isinstance(automatic_move_boundary, _ManualRetryMove) else None
-        pending_final = manual_move.pending_final_verification if manual_move is not None else None
-        captured_stage = manual_move.captured_stage_placement(src, dst) if manual_move is not None else None
-        native_scope = None
-        native_directory = None
-        if (retirement_journal_enabled and pending_final is None and path_pair_id is not None
-                and isinstance(captured_stage, RetryStageRename) and captured_stage.directory_digest is not None
-                and self.__retirement_config_path()):
-            native_scope = NativeChildScope(path_pair_id, name)
-            native_directory = self.__native_child_binding(native_scope, (staging_path, final_path, src, dst))
-        mutation_tracker = pending_final.tracker if pending_final is not None else _MoveMutationTracker(
+        manual = automatic_move_boundary if isinstance(automatic_move_boundary, _ManualRetryMove) else None
+        pending_final = manual.pending_final_verification if manual is not None else None
+        tracker = pending_final.tracker if pending_final is not None else _MoveMutationTracker(
             trace_file_id, getattr(self.__context, "breadcrumb_trace", None),
         )
+        automatic = automatic_move_boundary if isinstance(automatic_move_boundary, _AutomaticMoveBoundary) else None
         updater = getattr(self, "_Controller__updater", None)
         scans = getattr(self, "_Controller__progressive_local_scan_state", None)
         publication = LocalMovePublication(
@@ -4657,6 +4629,16 @@ class Controller:
             bind=getattr(automatic_move_boundary, "bind_move_invalidation", None),
             record=getattr(automatic_move_boundary, "record_final_publication", None),
         )
+        move = stage_publication.StagePublication(
+            path_pair_id, src, dst, automatic_move_boundary, publication, tracker, report,
+            copy_placement=automatic.copy_placement if automatic is not None else None,
+        )
+        native_scope = native_directory = None
+        if (retirement_journal_enabled and pending_final is None and path_pair_id is not None
+                and isinstance(move.captured_stage, RetryStageRename) and move.captured_stage.directory_digest is not None
+                and self.__retirement_config_path()):
+            native_scope = NativeChildScope(path_pair_id, name)
+            native_directory = self.__native_child_binding(native_scope, (staging_path, final_path, src, dst))
         retirement = None
         native_only = getattr(automatic_move_boundary, "native_only", False) is True
         if retirement_journal_enabled and pending_final is None:
@@ -4669,60 +4651,28 @@ class Controller:
                     journal_path, retirement_context, roots, replay_at_entry=True,
                 )
                 prepare = None
-                if (isinstance(automatic_move_boundary, _AutomaticMoveBoundary) and path_pair_id is not None
-                        and os.path.basename(name) == name and isinstance(self.__local_scan_process, ScannerProcess)):
-                    lane = automatic_move_boundary.copy_placement.directory_recovery_attempt()
+                if (automatic is not None and path_pair_id is not None and os.path.basename(name) == name
+                        and isinstance(self.__local_scan_process, ScannerProcess)):
+                    lane = automatic.copy_placement.directory_recovery_attempt()
                     if lane is not None:
                         prepare = lambda: self.__check_copy_retirement(
                             lane, name, path_pair_id, CopyRecoveryPaths(src, dst, journal_path, roots, retirement_context),
-                            automatic_move_boundary.directory_recovery_source(),
+                            automatic.directory_recovery_source(),
                         )
-                replay = placement_publication.replay_stage_retirement(
-                    src, dst, retirement, mutation_tracker, automatic_move_boundary,
-                    defer=native_only, prepare=prepare,
-                )
+                replay = move.replay(retirement, getattr(self.__local_scan_process, "generation", None), prepare=prepare)
             except (OSError, ValueError, TypeError, KeyError, _MovePublicationDeferred):
                 return Controller.MoveFromStagingResult.DEFERRED
-            if replay is True:
-                publication.recovered(mutation_tracker, dst, getattr(self.__local_scan_process, "generation", None))
-                return Controller.MoveFromStagingResult.COMPLETED
-            if replay is False:
-                return Controller.MoveFromStagingResult.DEFERRED
+            if replay is not None:
+                return replay
             if not native_only:
                 self.__cleanup_empty_retired_source_claims(os.path.dirname(src))
-        if not (pending_final is not None and pending_final.retiring) and not os.path.exists(src):
-            if pending_final is not None:
-                return Controller.MoveFromStagingResult.DEFERRED
-            try:
-                # A late claim can hide Stage before the next journal replay.
-                if retirement is not None and retirement.marker_present(src):
-                    return Controller.MoveFromStagingResult.DEFERRED
-            except OSError:
-                return Controller.MoveFromStagingResult.DEFERRED
-            if require_collision_proof:
-                if retired_collision is not None:
-                    return Controller.MoveFromStagingResult.ALREADY_COMPLETED \
-                        if retired_collision.claim.original == src else Controller.MoveFromStagingResult.DEFERRED
-                held = self.__completed_collision_claim(trace_file_id)
-                if held is not None and held_collision_leaf_matches(held, src, dst):
-                    settled_claim = self._collisions.settle_for_tree(src, dst)
-                    if settled_claim == "equal":
-                        return Controller.MoveFromStagingResult.ALREADY_COMPLETED
-                    if settled_claim == "terminal":
-                        return Controller.MoveFromStagingResult.CONFLICT
-                return Controller.MoveFromStagingResult.DEFERRED
-            if staging_artifacts_present(src, include_source=True):
-                return Controller.MoveFromStagingResult.DEFERRED
-            destination_exists = os.path.exists(dst)
-            if not destination_exists:
-                report.warn("Failed to move '%s' from staging '%s' to '%s': source does not exist", staging_path, final_path)
-            report.result("missing_source", destination_exists=destination_exists)
-            return Controller.MoveFromStagingResult.ALREADY_COMPLETED if destination_exists \
-                else Controller.MoveFromStagingResult.FAILED
+        missing = move.missing_source(retirement, self._collisions,
+                                     collision_proof=require_collision_proof, retired=retired_collision)
+        if missing is not None:
+            return missing
         if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
             report.result("same_path")
-            return Controller.MoveFromStagingResult.NO_MOVE_APPLICABLE
-        directory_admission_current = None
+            return MoveFromStagingResult.NO_MOVE_APPLICABLE
         try:
             # Re-resolve immediately before the mutation to narrow the window
             # for a path component to be replaced with a symlink.
@@ -4731,33 +4681,32 @@ class Controller:
                 if current is None or current[2:] != (src, dst):
                     return Controller.MoveFromStagingResult.FAILED
             if pending_final is None and (retry_first_claim is not None or retired_collision is not None) and \
-                    directory_merge.safe_existing_directory(src) and directory_merge.safe_existing_directory(dst):
-                if (
-                        retry_first_claim is not None and required_collision_sources and sys.platform.startswith("linux") and
-                        self.__prepare_next_retry_merge_claim(retry_first_claim, src, dst, required_collision_sources)
-                ) or (
-                        retired_collision is not None and
-                        self.__start_retired_empty_retry_merge(src, dst, mutation_tracker, retired_collision)
-                ):
-                    return Controller.MoveFromStagingResult.DEFERRED
+                    move.directory_merge():
+                if (retry_first_claim is not None and required_collision_sources and sys.platform.startswith("linux")
+                        and self.__prepare_next_retry_merge_claim(retry_first_claim, src, dst, required_collision_sources)):
+                    return MoveFromStagingResult.DEFERRED
+                if retired_collision is not None and (settlement := move.prepare_empty_merge(
+                        retired_collision, self.__local_scan_process, self._collisions, self._FINALIZED_RETRY_MAX_DEPTH,
+                )) is not None:
+                    return self.__schedule_stage_merge(move, settlement)
             merge_preflight = None
             if (pending_final is None and not require_collision_proof and path_pair_id is not None
-                    and isinstance(automatic_move_boundary, _AutomaticMoveBoundary)):
+                    and automatic is not None):
                 def peer_roots() -> tuple[str | None, ...]:
                     return tuple(root for key, pair in self.__path_pairs_by_id.items() if key != path_pair_id and pair.enabled
                                  for root in (self.__get_staging_path(key), pair.local_path))
 
                 proof = directory_merge.prepare_flat_merge(
                     name, src, dst, staging_path, final_path, peer_roots,
-                    lambda: self.__model_builder.get_remote_source_root(trace_file_id), automatic_move_boundary.copy_placement,
+                    lambda: self.__model_builder.get_remote_source_root(trace_file_id), automatic.copy_placement,
                     self._collisions.claim,
                 )
                 if proof is not None:
                     merge_preflight = directory_merge.FlatMergeCommit(
-                        proof, automatic_move_boundary.bind_merge_namespace, automatic_move_boundary.publish_no_replace,
+                        proof, automatic.bind_merge_namespace, automatic.publish_no_replace,
                     )
             # The publisher rechecks captured Stage evidence before mutation.
-            if (merge_preflight is None and pending_final is None and captured_stage is None
+            if (merge_preflight is None and pending_final is None and move.captured_stage is None
                     and self.__source_has_lftp_temp_artifact(staging_path, src, trace_file_id)):
                 report.warn("Deferring move of '%s' from staging '%s' to '%s': staging source still has an lftp temp artifact",
                             staging_path, final_path)
@@ -4765,82 +4714,28 @@ class Controller:
                 return Controller.MoveFromStagingResult.DEFERRED
             if anchored_paths is None and not ensure_placement_parent(final_path, name):
                 return Controller.MoveFromStagingResult.FAILED
-            if native_scope is not None and native_directory is not None:
-                assert manual_move is not None and isinstance(captured_stage, RetryStageRename)
-                if native_owner is None:
-                    if not manual_move.run_if_scope_current():
-                        return Controller.MoveFromStagingResult.DEFERRED
-                    move = NativeChildPlacement(native_directory)
-                    manual_move.prepare_native_directory(move, captured_stage)
-                    if manual_move.native_placement is move:
-                        native_children.register(NativeChildAttempt(native_scope, move))
-                    return Controller.MoveFromStagingResult.DEFERRED
-                if native_owner.binding != native_directory:
-                    return Controller.MoveFromStagingResult.DEFERRED
-                native_step = native_owner.poll_directory_admission()
-                if native_step is NativeChildStep.WAITING:
-                    manual_move.waiting_for_copy = True
-                    return Controller.MoveFromStagingResult.DEFERRED
-                if native_step not in (NativeChildStep.PREPARED, NativeChildStep.FALLBACK):
-                    return Controller.MoveFromStagingResult.DEFERRED
-            if pending_final is not None:
-                publication.invalidation = pending_final.invalidation
-                pending_final.invalidation = None
-            else:
-                publication.begin(getattr(self.__local_scan_process, "generation", None))
-            if pending_final is not None:
-                manual_move.settle_final_verification(src, dst)
-            elif merge_preflight is not None or (
-                    directory_merge.safe_existing_directory(src) and directory_merge.safe_existing_directory(dst)):
-                if isinstance(automatic_move_boundary, _ManualRetryMove):
-                    # The accepted route owns an absent destination. Leave a
-                    # newly appeared tree for normal collision admission.
-                    return Controller.MoveFromStagingResult.DEFERRED
+            if native_scope is not None and native_directory is not None and \
+                    not move.admit_native_directory(native_children, native_scope, native_directory):
+                return MoveFromStagingResult.DEFERRED
+
+            def merge() -> directory_merge.DirectoryMerge:
                 receipt = retired_collision.merge_receipt if retired_collision is not None else None
-                merged = self.__directory_merge(
-                    path_pair_id, mutation_tracker, automatic_move_boundary,
-                    required_sources=required_collision_sources, retry_first_claim=retry_first_claim,
+                return self.__directory_merge(
+                    path_pair_id, tracker, automatic_move_boundary, required_sources=required_collision_sources,
+                    retry_first_claim=retry_first_claim,
                     defer_sync=retired_collision is not None and publication.invalidation is not None,
                     resume=dict(receipt.remaining_children) if receipt is not None else None,
-                ).run(src, dst, flat=merge_preflight)
-                if merged is directory_merge.MergeResult.DEFERRED:
-                    return Controller.MoveFromStagingResult.DEFERRED
-                if merged is directory_merge.MergeResult.CONFLICT:
-                    return Controller.MoveFromStagingResult.CONFLICT
-                if isinstance(merged, placement_publication.MergedDirectorySync):
-                    assert retired_collision is not None and publication.invalidation is not None
-                    scope = RetryCollisionSettlement(
-                        root=publication.root, pair_id=retired_collision.authority.target.pair_id,
-                        scanner=self.__local_scan_process, invalidation=publication.invalidation[1],
-                        tracker=mutation_tracker, command=None, retired=retired_collision, merge_sync=merged,
-                    )
-                    if not self.__start_collision_terminal(retired_collision.claim, scope):
-                        raise OSError(errno.EAGAIN, "could not settle retry merge durability")
-                    publication.take_invalidation()
-                    return Controller.MoveFromStagingResult.DEFERRED
-            elif require_collision_proof and equivalent_leaf(
-                    os.lstat(src), os.lstat(dst),
-            ):
-                cached_outcome = self._collisions.cached_outcome(src, dst)
-                if cached_outcome is not None:
-                    return Controller.MoveFromStagingResult.CONFLICT
-                outcome = self._collisions.compare_leaf(
-                    src, dst, path_pair_id, mutation_tracker,
                 )
-                if outcome == "pending":
-                    return Controller.MoveFromStagingResult.DEFERRED
-                return Controller.MoveFromStagingResult.FAILED
-            else:
-                self.__publish_staging_no_replace(
-                    src, dst, mutation_tracker, automatic_move_boundary,
-                    retirement=retirement,
-                    **({"native_directory": native_owner} if native_directory is not None else {}),
+
+            result = move.publish(retirement, getattr(self.__local_scan_process, "generation", None), self._collisions,
+                                  collision_proof=require_collision_proof, merge=merge, flat=merge_preflight)
+            if isinstance(result, placement_publication.MergedDirectorySync):
+                assert retired_collision is not None
+                return self.__schedule_stage_merge(
+                    move, move.merge_settlement(retired_collision, self.__local_scan_process, result),
                 )
-                # The production primitive marks at each physical mutation;
-                # retaining this successful-return mark keeps lightweight
-                # adapters/mocks equally conservative.
-                mutation_tracker.mutated()
-            publication.completed(mutation_tracker, dst)
+            if result is not MoveFromStagingResult.COMPLETED:
+                return result
             scan_deferred = isinstance(automatic_move_boundary, _ChildPublicationBoundary) and \
                 automatic_move_boundary.defer_completed_scan()
             report.moved(self.__record_breadcrumb, scan_deferred)
@@ -4850,46 +4745,14 @@ class Controller:
                 else:
                     force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="final_move")
             return Controller.MoveFromStagingResult.COMPLETED
-        except placement_publication.NativeDirectorySettlementDeferred as continuation:
-            assert manual_move is not None
-            manual_move.directory_settlement_pending = True
-            if continuation.used_owned_reservation:
-                directory_admission_current = manual_move.native_directory_admission_current
-            return Controller.MoveFromStagingResult.DEFERRED
-        except placement_publication.NativeDirectoryFallbackDeferred:
-            assert manual_move is not None
-            manual_move.waiting_for_copy = True
-            return Controller.MoveFromStagingResult.DEFERRED
-        except placement_publication.NativeChildMoveDeferred as continuation:
-            assert isinstance(automatic_move_boundary, _ChildPublicationBoundary)
-            automatic_move_boundary.native_continuation = continuation.with_traceback(None)
-            if continuation.step in (placement_publication.NativeChildPublishStep.RENAME,
-                                      placement_publication.NativeChildPublishStep.SETTLE):
-                if (invalidation := publication.take_invalidation()) is not None:
-                    automatic_move_boundary.native_sync_invalidation = invalidation[1]
-            return Controller.MoveFromStagingResult.DEFERRED
-        except _MovePublicationDeferred:
-            if manual_move is not None and manual_move.pending_final_verification is not None:
-                manual_move.pending_final_verification.invalidation = publication.take_invalidation()
-            report.result("deferred_before_publication")
-            return Controller.MoveFromStagingResult.DEFERRED
+        except _MovePublicationDeferred as error:
+            return move.defer(error)
         except OSError as error:
             report.rejected(error)
             return (Controller.MoveFromStagingResult.CONFLICT if isinstance(error, FileExistsError)
                     else Controller.MoveFromStagingResult.FAILED)
         finally:
-            if manual_move is not None and manual_move.directory_settlement_pending:
-                assert native_owner is not None and native_scope is not None
-                attempt = native_children.find(native_scope.file_id)
-                assert attempt is not None and attempt.placement is native_owner
-                native_owner.mark_directory_renamed()
-                attempt.directory_command = manual_move.command
-                attempt.directory_admission_current = directory_admission_current
-                scanner = self.__local_scan_process
-                if publication.invalidation is not None and isinstance(scanner, ScannerProcess):
-                    attempt.fence = NativeChildScanFence(scanner, scanner.session_token, publication.invalidation[1])
-                    publication.take_invalidation()
-            publication.finish_unsettled(mutation_tracker.outcome)
+            move.finish(native_children, self.__local_scan_process)
 
     def __retirement_config_path(self) -> Optional[str]:
         return getattr(self.__context.config, "file_path", None)
@@ -5910,54 +5773,13 @@ class Controller:
         owner.future.add_done_callback(lambda _: self.wake_process())
         return True
 
-    def __start_retired_empty_retry_merge(
-            self, src: str, dst: str, tracker: _MoveMutationTracker, retired: RetiredRetryCollision,
-    ) -> bool:
-        scanner, target = self.__local_scan_process, retired.authority.target
-        if retired.required_sources or retired.merge_fallback or not isinstance(scanner, ScannerProcess) or \
-                not self._collisions.idle() or self._collisions.settlement is not None:
-            return False
-        snapshot = scanner.root_scan_authority_snapshot(target.pair_id)
-        if snapshot is None:
-            return False
-
-        receipt, claim = retired.merge_receipt, retired.claim
-        previous_stage = receipt.source if receipt is not None else claim.original
-        previous_final = receipt.final if receipt is not None else claim.destination
-        stage_directory, final_directory = os.path.dirname(previous_stage), os.path.dirname(previous_final)
-        resume = receipt.remaining_children if receipt is not None else ()
-        remaining = dict(resume).get(stage_directory)
-        if remaining:
-            stage_directory = os.path.join(stage_directory, remaining[0])
-            final_directory = os.path.join(final_directory, remaining[0])
-        if receipt is None and stage_directory == src:
-            return False
-        empty_merge = placement_publication.EmptyDirectoryMerge.bind(
-            src, dst, stage_directory, final_directory, self._FINALIZED_RETRY_MAX_DEPTH,
-            resume=resume, artifacts=StagingArtifactScope(target.staging_root, src, target.remote),
-        )
-        if empty_merge is None:
-            return False
-        invalidate = getattr(getattr(self, "_Controller__updater", None), "begin_final_move_local_root_invalidation", None)
-        if not callable(invalidate):
-            return False
-        invalidation = invalidate(target.name, target.pair_id, scanner.generation)
-        if not isinstance(invalidation, int):
-            return False
-        scope = RetryCollisionSettlement(
-            root=target.name, pair_id=target.pair_id, scanner=scanner, invalidation=invalidation,
-            tracker=tracker, command=None, retired=retired, merge_sync=empty_merge.receipt,
-            empty_merge=empty_merge, empty_merge_floor=snapshot[2],
-        )
-        started = False
-        try:
-            started = self.__start_collision_terminal(claim, scope)
-            if not started:
-                raise OSError(errno.EAGAIN, "could not settle retry merge durability")
-            return True
-        finally:
-            if not started:
-                self.__updater.finish_final_move_local_root_invalidation(target.name, target.pair_id, invalidation, False)
+    def __schedule_stage_merge(
+            self, move: stage_publication.StagePublication, settlement: RetryCollisionSettlement,
+    ) -> MoveFromStagingResult:
+        if not self.__start_collision_terminal(settlement.retired.claim, settlement):
+            raise OSError(errno.EAGAIN, "could not settle retry merge durability")
+        move.scan_fence.take_invalidation()
+        return MoveFromStagingResult.DEFERRED
 
     def __start_collision_terminal(self, claim: CollisionClaim, scope: collision_claim.CollisionTerminalFence) -> bool:
         return self._collisions.start_terminal(
@@ -6263,29 +6085,6 @@ class Controller:
     @staticmethod
     def __linux_mountinfo_roots() -> list[tuple[str, str, str]]:
         return linux_mountinfo_roots()
-
-    @staticmethod
-    def __publish_staging_no_replace(
-            src: str, dst: str,
-            mutation_tracker: Optional[_MoveMutationTracker] = None,
-            automatic_move_boundary: placement_publication.PublicationFence | None = None,
-            *, retirement: placement_publication.RetirementBinding | None = None,
-            native_directory: NativeChildPlacement | None = None,
-    ) -> None:
-        child = automatic_move_boundary if isinstance(automatic_move_boundary, _ChildPublicationBoundary) else None
-        manual = child if isinstance(child, _ManualRetryMove) else None
-        native = child.native_placement if child is not None else None
-        return placement_publication.publish_staging_no_replace(
-            src, dst, mutation_tracker, automatic_move_boundary, retirement=retirement,
-            copy_placement=(automatic_move_boundary.copy_placement
-                            if isinstance(automatic_move_boundary, _AutomaticMoveBoundary) else None),
-            final_verifier=manual, native_retirement=child.native_retirement if child is not None else None,
-            prepared_native=native.prepared if native is not None else None,
-            rejected_native=native.fallback if native is not None and native_directory is None else None,
-            submit_native_rename=child.submit_native_rename if child is not None else None,
-            captured_stage=manual.captured_stage_placement(src, dst) if manual is not None else None,
-            native_directory=native_directory,
-        )
 
     @staticmethod
     def __retry_move_scope(owner: object) -> Optional[RootProofAuthority]:
@@ -6963,7 +6762,7 @@ class Controller:
 
     def __retry_move_collision(self, file: ModelFile, fallback: bool) -> RetryMoveCollision:
         prior_claim = self._collisions.claim
-        owned_claim = self.__completed_collision_claim(file.file_id, manual=True)
+        owned_claim = self.__completed_manual_claim(file.file_id)
         paths = None
         if owned_claim is not None and file.is_dir:
             pair = self.__get_path_pair(file.path_pair_id) if not fallback else None
@@ -7152,7 +6951,7 @@ class Controller:
             if resolved is None:
                 return False
             _, _, src, dst = resolved
-            held = self.__completed_collision_claim(file.file_id, manual=True)
+            held = self.__completed_manual_claim(file.file_id)
             sources = collision_sources(src, self.__collision_move_relative_paths(file.file_id), held)
             if held is not claim or sources is None or claim.original not in sources or \
                     not collision_sources_match(src, dst, sources, held):

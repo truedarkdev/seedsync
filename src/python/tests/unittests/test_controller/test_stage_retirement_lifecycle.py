@@ -1,13 +1,18 @@
 import errno
 from hashlib import sha256
+from logging import getLogger
 from pathlib import Path
 import os
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
-from controller import Controller, placement_publication, retirement_journal
+from controller import Controller, placement_publication, retirement_journal, stage_publication
+from controller.archive_trace import MoveReport
+from controller.collision_work import CollisionWork
+from controller.native_child_placement import NativeChildRecovery
+from controller.placement_boundary import ChildPublicationBoundary
 from controller.model_updater import _AutomaticMoveBoundary, _ModelUpdateTimedModelLock
 from controller.placement_observation import LocalMovePublication, _MoveMutationOutcome, _MoveMutationTracker
 from controller.scan.progressive import _ProgressiveScanAccumulator
@@ -255,3 +260,65 @@ def test_optional_recovery_failure_cancels_only_its_pending_scan_token(tmp_path,
     publication.recovered(tracker, str(destination), 5)
     assert tracker.published_regular_stat is not None and publication.invalidation is None
     assert accumulator.has_root_move_invalidation("pair", "root") is (failure == "after_commit")
+
+
+@pytest.mark.parametrize("step,transfers", [(placement_publication.NativeChildPublishStep.PREPARE, False),
+                                           (placement_publication.NativeChildPublishStep.RENAME, True),
+                                           (placement_publication.NativeChildPublishStep.SETTLE, True)])
+def test_stage_publication_transfers_only_the_admitted_native_child_fence(step, transfers):
+    accumulator = _ProgressiveScanAccumulator()
+    scan = _publication(accumulator)
+    child = Mock(spec=ChildPublicationBoundary)
+    child.native_placement = None
+    move = stage_publication.StagePublication(
+        "pair", "/stage/root/leaf", "/final/root/leaf", child, scan, _MoveMutationTracker(), Mock(spec=MoveReport),
+    )
+    scan.begin(5)
+    root, token = scan.invalidation
+    error = placement_publication.NativeChildMoveDeferred(step)
+
+    assert move.defer(error) is Controller.MoveFromStagingResult.DEFERRED
+    move.finish(NativeChildRecovery(), Mock())
+    assert child.native_continuation is error
+    assert accumulator.has_pending_root_move("pair", root, token) is transfers
+    if transfers:
+        assert child.native_sync_invalidation == token
+    assert scan.invalidation is None
+
+
+@requires_native_retirement
+@pytest.mark.parametrize("change", ["other_pair", "replaced_final", "unchanged"])
+def test_missing_stage_settles_only_its_exact_completed_comparison(tmp_path, change):
+    source, final = tmp_path / "stage" / "leaf", tmp_path / "final" / "leaf"
+    for path in (source, final):
+        path.parent.mkdir()
+        path.write_bytes(b"identical")
+        os.utime(path, (1000, 1000))
+    file_id = ModelFile.build_file_id("leaf", "pair")
+    collisions = CollisionWork(lambda: None, getLogger(__name__))
+    try:
+        collisions.compare_leaf(str(source), str(final), "pair", _MoveMutationTracker(file_id))
+        collisions.comparison.result(timeout=3)
+        claim = collisions.claim
+        assert claim is not None and not source.exists()
+        if change == "replaced_final":
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(b"identical")
+            os.utime(replacement, (1000, 1000))
+            replacement.replace(final)
+        pair = "other" if change == "other_pair" else "pair"
+        move = stage_publication.StagePublication(
+            pair, str(source), str(final), None, _publication(_ProgressiveScanAccumulator()),
+            _MoveMutationTracker(ModelFile.build_file_id("leaf", pair)), Mock(spec=MoveReport),
+        )
+        result = move.missing_source(None, collisions, collision_proof=True, retired=None)
+        if change == "unchanged":
+            assert result is Controller.MoveFromStagingResult.ALREADY_COMPLETED
+            assert collisions.claim is None
+        else:
+            assert result is Controller.MoveFromStagingResult.DEFERRED
+            assert collisions.claim is claim
+            assert Path(claim.private).read_bytes() == b"identical"
+        assert final.read_bytes() == b"identical"
+    finally:
+        collisions.shutdown()

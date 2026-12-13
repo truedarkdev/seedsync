@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import os
 import time
 from threading import Event, Lock
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Literal, Optional
 
 from . import collision_claim, directory_merge
 from .collision_claim import CollisionClaim
@@ -161,13 +161,19 @@ class CollisionWork:
             return self.terminal_outcome
         return None
 
+    def completed_claim(self, file_id: str) -> CollisionClaim | None:
+        claim, future = self.claim, self.comparison
+        if claim is not None and claim.file_id == file_id and future is not None and future.done() and self.settlement is None:
+            return claim
+        return None
+
     def compare_leaf(
             self, source: str, destination: str, path_pair_id: Optional[str] = None,
             mutation_tracker: Optional[_MoveMutationTracker] = None,
             *, expected_source_signature: Optional[tuple] = None,
             expected_destination_signature: Optional[tuple] = None,
             claim_diagnostic: Optional[Callable[..., None]] = None,
-    ) -> str:
+    ) -> Literal["pending"]:
         def mark(value: str, error: Optional[Exception] = None, **outcomes) -> None:
             try:
                 if claim_diagnostic is not None:

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from controller import directory_merge, placement_publication
+from controller import directory_merge, placement_publication, stage_publication
 from controller import retirement_journal
 from controller import Controller, ControllerPersist
 from tests.unittests.test_controller import test_controller as controller_tests
@@ -336,7 +336,7 @@ class TestRetirementRecovery(unittest.TestCase):
                 with patch.object(os, "scandir", side_effect=lambda path: observe_stage(path)
                                   if path == str(source) else native_scandir(path)):
                     merge = self.controller._Controller__directory_merge(None, None)
-                    self.assertIs(directory_merge.MergeResult.COMPLETED, merge.run(str(source), str(destination)))
+                    self.assertIs(directory_merge.MoveFromStagingResult.COMPLETED, merge.run(str(source), str(destination)))
                 self.assertEqual(3 if late_entry else 2, stage_reads)
                 self.assertFalse(source.exists())
                 self.assertEqual(b"first staged bytes", (destination / "first").read_bytes())
@@ -492,7 +492,7 @@ class TestRetirementRecovery(unittest.TestCase):
                                  side_effect=AssertionError("symlink journal lookup")), \
                     patch.object(retirement_journal, "read",
                                  side_effect=AssertionError("symlink journal read")):
-                Controller._Controller__publish_staging_no_replace(
+                stage_publication.publish_bound_stage(
                     str(source), str(destination), retirement=placement_publication.RetirementBinding(
                         None, None, (str(source.parent), str(destination.parent)),
                     ),
@@ -622,7 +622,7 @@ class TestRetirementRecovery(unittest.TestCase):
                         settle.assert_not_called()
                     else:
                         merge = self.controller._Controller__directory_merge(None, tracker)
-                        self.assertIs(directory_merge.MergeResult.COMPLETED, merge.run(str(source), str(destination)))
+                        self.assertIs(directory_merge.MoveFromStagingResult.COMPLETED, merge.run(str(source), str(destination)))
                         settle.assert_not_called()
                     self.assertEqual(2, copy.call_count)
                 self.assertFalse(source.exists())
@@ -710,7 +710,7 @@ class TestRetirementRecovery(unittest.TestCase):
                                      side_effect=AssertionError("implicit journal lookup")), \
                         patch.object(retirement_journal, "write",
                                      side_effect=AssertionError("implicit journal creation")):
-                    Controller._Controller__publish_staging_no_replace(str(source), str(destination), tracker)
+                    stage_publication.publish_bound_stage(str(source), str(destination), tracker)
                 self.assertEqual(b"payload", destination.read_bytes())
                 self.assertFalse(source.exists())
                 self.assertEqual(b"preserve", record.read_bytes())
@@ -806,7 +806,7 @@ class TestRetirementRecovery(unittest.TestCase):
                 supplied = None if roots is None else (str(Path(root, roots[0])), str(destination.parent))
                 with patch.object(placement_publication, "rename_no_replace") as rename:
                     with self.assertRaises(OSError):
-                        Controller._Controller__publish_staging_no_replace(
+                        stage_publication.publish_bound_stage(
                             str(source), str(destination),
                             retirement=placement_publication.RetirementBinding(None, None, supplied),
                         )
@@ -998,7 +998,7 @@ class TestRegularLinkRecovery(unittest.TestCase):
         self.journal = root / "journal.json"
         self.roots = (str(self.staging), str(self.final))
         self.context = ["test"]
-        self.publish = Controller._Controller__publish_staging_no_replace
+        self.publish = stage_publication.publish_bound_stage
         self.recover = placement_publication.settle_retirement_journal
         from controller.controller import _MoveMutationTracker
         self.tracker = _MoveMutationTracker("test", None)

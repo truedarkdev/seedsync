@@ -5,6 +5,7 @@ from logging import getLogger
 import pytest
 
 from controller import directory_merge, placement_publication
+from controller.collision_work import CollisionWork
 from controller.placement_artifacts import StagingArtifactBlocked, StagingArtifactScope
 from system import SystemFile
 
@@ -83,14 +84,10 @@ def test_flat_merge_checks_temporary_stage_names_and_preserves_real_lftp_payload
 
 
 def _merge(*, defer_sync=False, resume=None, compare=None, required=None):
-    def unexpected_collision(*args):
-        pytest.fail("unexpected collision claim")
-
+    collisions = CollisionWork(lambda: None, getLogger(__name__))
     return directory_merge.DirectoryMerge(
-        "pair", None, getLogger(__name__), placement_publication.publish_staging_no_replace,
-        directory_merge.MergeCollisions(lambda: None, lambda *_: directory_merge.ClaimSettlement(None),
-                                        compare or unexpected_collision, lambda: True, lambda: True),
-        required_sources=required, defer_sync=defer_sync, resume=resume, claim_limit=128,
+        "pair", None, getLogger(__name__), placement_publication.publish_staging_no_replace, collisions,
+        claim_leaf=compare, required_sources=required, defer_sync=defer_sync, resume=resume, claim_limit=128,
     )
 
 
@@ -103,7 +100,7 @@ def test_nested_merge_preserves_collision_and_publishes_missing_leaf(flat_merge)
     (source / "nested" / "missing").write_bytes(b"new leaf")
     identity = (source / "nested" / "missing").stat().st_ino
 
-    assert _merge().run(str(source), str(final)) is directory_merge.MergeResult.CONFLICT
+    assert _merge().run(str(source), str(final)) is directory_merge.MoveFromStagingResult.CONFLICT
     assert (source / "nested" / "blocked").read_bytes() == b"stage"
     assert (final / "nested" / "blocked").read_bytes() == b"existing Final bytes"
     published = final / "nested" / "missing"
@@ -129,7 +126,7 @@ def test_nested_durability_returns_exact_resume_suffix(flat_merge):
     pending.sync()
 
     resumed = _merge(resume=dict(pending.remaining_children)).run(str(source), str(final))
-    assert resumed is directory_merge.MergeResult.COMPLETED
+    assert resumed is directory_merge.MoveFromStagingResult.COMPLETED
     assert not source.exists()
     assert (final / "selected.bin").read_bytes() == b"selected"
 
@@ -146,9 +143,9 @@ def test_required_collision_cannot_complete_after_leaf_disappears(flat_merge):
     def parked(src, dst, source_info, final_info):
         assert (src, dst) == (str(staged), str(conflicting))
         assert (source_info.st_ino, final_info.st_ino) == (saved.st_ino, conflicting.stat().st_ino)
-        return directory_merge.CollisionAction.PARKED
+        return True
 
-    assert _merge(compare=parked, required=required).run(str(source), str(final)) is directory_merge.MergeResult.DEFERRED
+    assert _merge(compare=parked, required=required).run(str(source), str(final)) is directory_merge.MoveFromStagingResult.DEFERRED
     staged.unlink()
-    assert _merge(required=required).run(str(source), str(final)) is directory_merge.MergeResult.CONFLICT
+    assert _merge(required=required).run(str(source), str(final)) is directory_merge.MoveFromStagingResult.CONFLICT
     assert source.is_dir() and conflicting.read_bytes() == b"selected"

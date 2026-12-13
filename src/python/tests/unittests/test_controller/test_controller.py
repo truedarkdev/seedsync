@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pexpect
 
-from controller import child_placement, collision_claim, directory_merge, path_pair_runtime, placement_publication
+from controller import child_placement, collision_claim, directory_merge, path_pair_runtime, placement_publication, stage_publication
 from controller.archive_trace import ArchiveTrace
 from controller.collision_work import PendingSettlement
 from controller.child_placement_retries import ChildPlacementRetries
@@ -15161,7 +15161,7 @@ class TestController(unittest.TestCase):
             path_pair_runtime.pair_staging_path(pair, "/custom/staging"),
         )
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     @patch("controller.controller.os.path.exists", return_value=True)
     def test_move_from_staging_uses_single_path_roots(self, _, move):
         result = self.controller._Controller__move_from_staging("movie.mkv")
@@ -15173,7 +15173,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
         self.controller._Controller__local_scan_process.force_scan.assert_called_once_with()
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     @patch("controller.controller.os.path.exists", return_value=True)
     def test_move_from_staging_uses_path_pair_roots(self, _, move):
         self.controller._Controller__path_pairs_by_id = {
@@ -15223,7 +15223,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(staged.read_bytes(), b"complete payload")
             self.assertEqual(list(final_root.iterdir()), [staging_root])
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_move_from_staging_invalidates_current_generation_before_rescan(self, move):
         with tempfile.TemporaryDirectory() as temp_dir:
             staging_root = os.path.join(temp_dir, "incomplete")
@@ -15257,7 +15257,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(("nested", None, 17, True), finish_args[:4])
             self.assertIsInstance(finish_args[4], datetime)
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace", side_effect=OSError("denied"))
+    @patch.object(stage_publication, "publish_bound_stage", side_effect=OSError("denied"))
     @patch("controller.controller.os.path.exists", return_value=True)
     def test_move_from_staging_cancels_local_invalidation_after_failure(self, _, move):
         self.controller._Controller__local_scan_process.generation = 58
@@ -15284,7 +15284,7 @@ class TestController(unittest.TestCase):
             with patch.object(placement_publication, "sync_directory_if_supported",
                               side_effect=OSError(errno.EIO, "sync failed")):
                 with self.assertRaises(OSError):
-                    Controller._Controller__publish_staging_no_replace(source, destination, tracker)
+                    stage_publication.publish_bound_stage(source, destination, tracker)
 
             self.assertEqual(_MoveMutationOutcome.MUTATED, tracker.outcome)
             self.assertTrue(os.path.exists(destination))
@@ -15301,7 +15301,7 @@ class TestController(unittest.TestCase):
                     patch.object(placement_publication, "copy_to_publish_temporary",
                                  side_effect=OSError(errno.ENOSPC, "full")):
                 with self.assertRaises(OSError):
-                    Controller._Controller__publish_staging_no_replace(source, destination, tracker)
+                    stage_publication.publish_bound_stage(source, destination, tracker)
 
             self.assertEqual(_MoveMutationOutcome.UNCERTAIN, tracker.outcome)
 
@@ -15585,8 +15585,9 @@ class TestController(unittest.TestCase):
                     try:
                         with work_state_lock:
                             with timed_lock:
-                                Controller._Controller__publish_staging_no_replace(
+                                stage_publication.publish_bound_stage(
                                     source, destination, automatic_move_boundary=boundary,
+                                    copy_placement=boundary.copy_placement,
                                 )
                                 results.append("published")
                     except BaseException as error:
@@ -16108,7 +16109,7 @@ class TestController(unittest.TestCase):
         def partial_merge(owner, src, dst, *, flat=None):
             self.assertIsNone(flat)
             owner._tracker.mutated()
-            return directory_merge.MergeResult.CONFLICT
+            return directory_merge.MoveFromStagingResult.CONFLICT
 
         with patch.object(self.controller, "_Controller__directory_merge",
                           wraps=self.controller._Controller__directory_merge) as factory, \
@@ -16124,7 +16125,7 @@ class TestController(unittest.TestCase):
             "directory", None, 17, True,
         )
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_move_from_staging_moves_single_file_named_lftp(self, move):
         with tempfile.TemporaryDirectory() as temp_dir:
             staging_root = os.path.join(temp_dir, "incomplete")
@@ -16141,14 +16142,14 @@ class TestController(unittest.TestCase):
             result = self.controller._Controller__move_from_staging("notes.lftp")
 
         destination = os.path.join(final_root, "notes.lftp")
-        move.assert_called_once_with(source_file, destination, ANY, None, retirement=_entry_retirement(
+        move.assert_called_once_with(source_file, destination, ANY, None, copy_placement=None, native_directory=None, retirement=_entry_retirement(
             self.controller, source_file, destination, (staging_root, final_root),
         ))
         self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
         self.controller.logger.warning.assert_not_called()
         self.controller._Controller__local_scan_process.force_scan.assert_called_once_with()
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_move_from_staging_ignores_unrelated_lftp_sibling_for_single_file_source(self, move):
         with tempfile.TemporaryDirectory() as temp_dir:
             staging_root = os.path.join(temp_dir, "incomplete")
@@ -16167,14 +16168,14 @@ class TestController(unittest.TestCase):
             result = self.controller._Controller__move_from_staging("movie.mkv")
 
         destination = os.path.join(final_root, "movie.mkv")
-        move.assert_called_once_with(source_file, destination, ANY, None, retirement=_entry_retirement(
+        move.assert_called_once_with(source_file, destination, ANY, None, copy_placement=None, native_directory=None, retirement=_entry_retirement(
             self.controller, source_file, destination, (staging_root, final_root),
         ))
         self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
         self.controller.logger.warning.assert_not_called()
         self.controller._Controller__local_scan_process.force_scan.assert_called_once_with()
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_move_from_staging_same_path_wins_over_lftp_temp_deferral(self, move):
         with tempfile.TemporaryDirectory() as temp_dir:
             source_tree = os.path.join(temp_dir, "movie.mkv")
@@ -16194,7 +16195,7 @@ class TestController(unittest.TestCase):
         self.controller.logger.warning.assert_not_called()
         self.controller._Controller__local_scan_process.force_scan.assert_not_called()
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_move_from_staging_defers_directory_with_nested_lftp_payload(self, move):
         with tempfile.TemporaryDirectory() as temp_dir:
             staging_root = os.path.join(temp_dir, "incomplete")
@@ -17111,7 +17112,7 @@ class TestController(unittest.TestCase):
         self.assertFalse(retries.blocked(child_id))
         self.assertTrue(retries.blocked(peer_id))
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_move_from_staging_allows_directory_with_remote_lftp_payload_name(self, move):
         with tempfile.TemporaryDirectory() as temp_dir:
             staging_root = os.path.join(temp_dir, "incomplete")
@@ -17129,12 +17130,12 @@ class TestController(unittest.TestCase):
             result = self.controller._Controller__move_from_staging("movie")
 
         destination = os.path.join(final_root, "movie")
-        move.assert_called_once_with(source_tree, destination, ANY, None, retirement=_entry_retirement(
+        move.assert_called_once_with(source_tree, destination, ANY, None, copy_placement=None, native_directory=None, retirement=_entry_retirement(
             self.controller, source_tree, destination, (staging_root, final_root),
         ))
         self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_move_from_staging_defers_directory_with_nested_lftp_status_sidecar(self, move):
         with tempfile.TemporaryDirectory() as temp_dir:
             staging_root = os.path.join(temp_dir, "incomplete")
@@ -17172,7 +17173,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
             self.controller._Controller__local_scan_process.force_scan.assert_called_once_with()
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     @patch("controller.controller.os.path.exists", return_value=True)
     def test_unavailable_warning_sink_preserves_publication_error(self, _, publish):
         self.controller.logger.warning.side_effect = RuntimeError("log unavailable")
@@ -22800,7 +22801,7 @@ class TestController(unittest.TestCase):
                     with patch.object(
                             placement_publication, "rename_no_replace",
                             side_effect=OSError(errno.EINVAL, "unsupported")):
-                        Controller._Controller__publish_staging_no_replace(source, destination, tracker)
+                        stage_publication.publish_bound_stage(source, destination, tracker)
 
                 entries = trace.query_events(
                     corr_id=opaque_trace_correlation(name),
@@ -25287,7 +25288,7 @@ class TestController(unittest.TestCase):
             callback.on_success.assert_not_called()
         callbacks[-1].on_failure.assert_not_called()
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_move_from_staging_defers_when_lftp_temp_artifact_matches_path_pair_source(self, move):
         with tempfile.TemporaryDirectory() as temp_dir:
             final_root = os.path.join(temp_dir, "movies")
@@ -25345,7 +25346,7 @@ class TestController(unittest.TestCase):
             self.assertFalse(source.exists())
             self.assertEqual(b"finished now", (final / source.name).read_bytes())
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_move_from_staging_does_not_walk_symlink_source_tree(self, move):
         with tempfile.TemporaryDirectory() as temp_dir:
             staging_root = os.path.join(temp_dir, "incomplete")
@@ -25379,7 +25380,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(Controller.MoveFromStagingResult.FAILED, result)
         self.controller._Controller__local_scan_process.force_scan.assert_not_called()
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_move_from_staging_rejects_absolute_and_parent_traversal(self, move):
         for unsafe_name in ("/etc/passwd", "C:\\Windows\\system.ini", "\\\\server\\share\\file", "../escape", "nested/../../escape"):
             with self.subTest(name=unsafe_name):
@@ -25387,7 +25388,7 @@ class TestController(unittest.TestCase):
                 self.assertEqual(Controller.MoveFromStagingResult.FAILED, result)
         move.assert_not_called()
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_move_from_staging_accepts_contained_nested_relative_path(self, move):
         with tempfile.TemporaryDirectory() as temp_dir:
             staging_root = os.path.join(temp_dir, "incomplete")
@@ -25401,12 +25402,12 @@ class TestController(unittest.TestCase):
 
             result = self.controller._Controller__move_from_staging("nested/movie.mkv")
 
-        move.assert_called_once_with(source, destination, ANY, None, retirement=_entry_retirement(
+        move.assert_called_once_with(source, destination, ANY, None, copy_placement=None, native_directory=None, retirement=_entry_retirement(
             self.controller, source, destination, (staging_root, final_root),
         ))
         self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_move_from_staging_rejects_source_destination_and_parent_symlinks(self, move):
         with tempfile.TemporaryDirectory() as temp_dir:
             staging_root = os.path.join(temp_dir, "incomplete")
@@ -25494,7 +25495,7 @@ class TestController(unittest.TestCase):
         self.assertEqual([Controller.MoveFromStagingResult.COMPLETED] * 5, results)
         reset_private_capture()
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_archive_log_failure_cannot_change_final_publication(self, publish):
         self.controller._Controller__archive_trace.selector = "selected.bin"
         logger = self.controller._Controller__archive_trace.logger
@@ -25505,7 +25506,7 @@ class TestController(unittest.TestCase):
         publish.assert_called_once()
         self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_move_from_staging_logs_target_archive_trace(self, move):
         self.controller._Controller__archive_trace.selector = "movie.mkv"
         trace_logger = self.controller._Controller__archive_trace.logger
@@ -25516,7 +25517,7 @@ class TestController(unittest.TestCase):
 
         roots = os.path.normpath("/local/incomplete"), os.path.normpath("/local")
         source, destination = (os.path.join(root, "movie.mkv") for root in roots)
-        move.assert_called_once_with(source, destination, ANY, None, retirement=_entry_retirement(
+        move.assert_called_once_with(source, destination, ANY, None, copy_placement=None, native_directory=None, retirement=_entry_retirement(
             self.controller, source, destination, roots,
         ))
         self.assertEqual(2, trace_info.call_count)
@@ -25525,14 +25526,14 @@ class TestController(unittest.TestCase):
         self.assertEqual("move_from_staging_attempt", attempt_payload["event"])
         self.assertEqual("moved", result_payload["result"])
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace", side_effect=OSError("permission denied"))
+    @patch.object(stage_publication, "publish_bound_stage", side_effect=OSError("permission denied"))
     @patch("controller.controller.os.path.exists", return_value=True)
     def test_move_from_staging_reports_move_failure_without_forcing_scan(self, _, move):
         result = self.controller._Controller__move_from_staging("movie.mkv")
 
         roots = os.path.normpath("/local/incomplete"), os.path.normpath("/local")
         source, destination = (os.path.join(root, "movie.mkv") for root in roots)
-        move.assert_called_once_with(source, destination, ANY, None, retirement=_entry_retirement(
+        move.assert_called_once_with(source, destination, ANY, None, copy_placement=None, native_directory=None, retirement=_entry_retirement(
             self.controller, source, destination, roots,
         ))
         self.assertEqual(Controller.MoveFromStagingResult.FAILED, result)
@@ -25545,7 +25546,7 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__local_scan_process.force_scan.assert_not_called()
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     @patch("controller.controller.os.path.exists", side_effect=[False, False])
     def test_move_from_staging_reports_missing_source_without_destination_as_failure(self, _, move):
         result = self.controller._Controller__move_from_staging("movie.mkv")
@@ -25560,7 +25561,7 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__local_scan_process.force_scan.assert_not_called()
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     @patch("controller.controller.os.path.exists", side_effect=[False, True])
     def test_move_from_staging_treats_missing_source_with_destination_as_settled(self, _, move):
         result = self.controller._Controller__move_from_staging("movie.mkv")
@@ -25570,7 +25571,7 @@ class TestController(unittest.TestCase):
         self.controller.logger.warning.assert_not_called()
         self.controller._Controller__local_scan_process.force_scan.assert_not_called()
 
-    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch.object(stage_publication, "publish_bound_stage")
     def test_move_from_staging_reports_missing_move_root_as_failure(self, move):
         self.controller._Controller__staging_path = ""
 
@@ -29056,7 +29057,7 @@ class TestController(unittest.TestCase):
                         patch("controller.placement_publication.shutil.copytree", side_effect=AssertionError("unexpected payload copy")), \
                         patch.object(trace, "record", side_effect=RuntimeError("sink")) if mode == "throwing" else patch.object(trace, "record", wraps=trace.record), \
                         patch("controller.controller.time.perf_counter_ns", side_effect=RuntimeError("clock")) if mode == "clock" else patch("controller.controller.time.perf_counter_ns", wraps=time.perf_counter_ns):
-                    Controller._Controller__publish_staging_no_replace(str(source), str(destination), tracker)
+                    stage_publication.publish_bound_stage(str(source), str(destination), tracker)
                 self.assertFalse(source.exists())
                 self.assertTrue(os.path.samestat(source_identity, os.lstat(destination)))
                 self.assertEqual(b"payload" * 4096, (destination / "payload.bin").read_bytes())
@@ -29100,13 +29101,13 @@ class TestController(unittest.TestCase):
                             patch.object(placement_publication, "copy_to_publish_temporary", side_effect=AssertionError("unexpected copy")), \
                             patch.object(placement_publication, "rename_owned_directory", wraps=placement_publication.rename_owned_directory) as alternate:
                         if target == "absent":
-                            Controller._Controller__publish_staging_no_replace(str(source), str(destination))
+                            stage_publication.publish_bound_stage(str(source), str(destination))
                             self.assertFalse(source.exists())
                             self.assertEqual(b"source", (destination / "payload").read_bytes())
                             self.assertEqual(int(unsupported), alternate.call_count)
                         else:
                             with self.assertRaises(OSError) as caught:
-                                Controller._Controller__publish_staging_no_replace(str(source), str(destination))
+                                stage_publication.publish_bound_stage(str(source), str(destination))
                             self.assertEqual(errno.EEXIST, caught.exception.errno)
                             self.assertTrue(os.path.samestat(before, os.lstat(destination)))
                             self.assertEqual(b"source", (source / "payload").read_bytes())
@@ -29152,7 +29153,7 @@ class TestController(unittest.TestCase):
                         patch.object(retirement_journal, "source_tree_snapshot", side_effect=snapshot_then_race), \
                         patch.object(placement_publication, "copy_to_publish_temporary", side_effect=AssertionError("unexpected copy")):
                     with self.assertRaises((OSError, CancelledError)):
-                        Controller._Controller__publish_staging_no_replace(str(source), str(destination), tracker)
+                        stage_publication.publish_bound_stage(str(source), str(destination), tracker)
                 self.assertEqual("mutated", tracker.outcome.value)
                 self.assertTrue(source.is_dir())
                 if race == "replacement":
@@ -29185,7 +29186,7 @@ class TestController(unittest.TestCase):
                     patch("controller.controller.os.stat", side_effect=fail_first_reservation_stat), \
                     patch.object(placement_publication, "copy_to_publish_temporary", side_effect=AssertionError("unknown reservation copied")):
                 with self.assertRaises(OSError) as caught:
-                    Controller._Controller__publish_staging_no_replace(str(source), str(destination), tracker)
+                    stage_publication.publish_bound_stage(str(source), str(destination), tracker)
             self.assertEqual(errno.EAGAIN, caught.exception.errno)
             self.assertEqual("mutated", tracker.outcome.value)
             self.assertEqual(b"source", (source / "payload").read_bytes())
@@ -29216,7 +29217,7 @@ class TestController(unittest.TestCase):
                     patch.object(placement_publication, "copy_to_publish_temporary",
                                  wraps=placement_publication.copy_to_publish_temporary) as copy:
                 with self.assertRaises(OSError) as caught:
-                    Controller._Controller__publish_staging_no_replace(str(source), str(destination))
+                    stage_publication.publish_bound_stage(str(source), str(destination))
             self.assertIs(failure, caught.exception)
             copy.assert_not_called()
             self.assertEqual(b"fixture", (source / "payload").read_bytes())
@@ -29251,13 +29252,13 @@ class TestController(unittest.TestCase):
                     if race == "empty_directory":
                         # Accepted residual: a foreign EMPTY directory swapped
                         # after our last check loses only its directory metadata.
-                        Controller._Controller__publish_staging_no_replace(str(source), str(destination))
+                        stage_publication.publish_bound_stage(str(source), str(destination))
                         self.assertFalse(source.exists())
                         self.assertFalse(os.path.samestat(foreign_identity, os.lstat(destination)))
                         self.assertEqual(b"source", (destination / "payload").read_bytes())
                     else:
                         with self.assertRaises(OSError):
-                            Controller._Controller__publish_staging_no_replace(str(source), str(destination))
+                            stage_publication.publish_bound_stage(str(source), str(destination))
                         self.assertTrue(os.path.samestat(foreign_identity, os.lstat(destination)))
                         self.assertEqual(b"source", (source / "payload").read_bytes())
                         self.assertEqual(b"foreign", destination.read_bytes() if race == "file" else (destination / "foreign").read_bytes())
@@ -29286,13 +29287,13 @@ class TestController(unittest.TestCase):
                         patch("controller.controller.os.rename", side_effect=fail_directory_rename), \
                         patch("controller.placement_publication.shutil.copyfile", wraps=original_copy) as copy:
                     if error_number in (errno.EXDEV, errno.EINVAL):
-                        Controller._Controller__publish_staging_no_replace(str(source), str(destination), tracker)
+                        stage_publication.publish_bound_stage(str(source), str(destination), tracker)
                         self.assertFalse(source.exists())
                         self.assertEqual(b"source" * 4096, (destination / "payload").read_bytes())
                         self.assertEqual(1, copy.call_count)
                     else:
                         with self.assertRaises(OSError) as caught:
-                            Controller._Controller__publish_staging_no_replace(str(source), str(destination), tracker)
+                            stage_publication.publish_bound_stage(str(source), str(destination), tracker)
                         self.assertEqual(error_number, caught.exception.errno)
                         self.assertEqual(0, copy.call_count)
                         self.assertEqual(b"source" * 4096, (source / "payload").read_bytes())
@@ -29315,14 +29316,14 @@ class TestController(unittest.TestCase):
             boundary = SimpleNamespace(publish_no_replace=MagicMock(return_value=False))
             with patch.object(placement_publication, "rename_owned_directory", side_effect=AssertionError("gate bypassed")):
                 with self.assertRaises(Exception):
-                    Controller._Controller__publish_staging_no_replace(str(source), str(destination), automatic_move_boundary=boundary)
+                    stage_publication.publish_bound_stage(str(source), str(destination), automatic_move_boundary=boundary)
             self.assertTrue(source.exists())
             self.assertFalse(destination.exists())
             alias = Path(root, "alias")
             os.symlink(source, alias)
             with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported")), \
                     patch.object(placement_publication, "rename_owned_directory", side_effect=AssertionError("symlink selected")):
-                Controller._Controller__publish_staging_no_replace(str(alias), str(destination))
+                stage_publication.publish_bound_stage(str(alias), str(destination))
             self.assertTrue(destination.is_symlink())
             self.assertTrue(source.exists())
             self.assertFalse(os.path.lexists(alias))
@@ -29344,7 +29345,7 @@ class TestController(unittest.TestCase):
                 return original(src, dst)
 
             with patch.object(placement_publication, "rename_no_replace", side_effect=rename_side_effect):
-                Controller._Controller__publish_staging_no_replace(source, destination)
+                stage_publication.publish_bound_stage(source, destination)
             self.assertFalse(os.path.exists(source))
             self.assertEqual(b"payload", Path(destination).read_bytes())
             self.assertEqual(2, len(calls))
@@ -29368,7 +29369,7 @@ class TestController(unittest.TestCase):
 
             with patch.object(placement_publication, "rename_no_replace", side_effect=rename_side_effect):
                 with self.assertRaises(FileExistsError):
-                    Controller._Controller__publish_staging_no_replace(source, destination)
+                    stage_publication.publish_bound_stage(source, destination)
             self.assertEqual(b"source", Path(source).read_bytes())
             self.assertEqual(b"existing", Path(destination).read_bytes())
             self.assertEqual([], [p for p in os.listdir(destination_parent) if p.startswith(".seedsync-publish-")])
@@ -29387,7 +29388,7 @@ class TestController(unittest.TestCase):
                 raise OSError(errno.EINVAL, "rename flags unsupported", dst)
 
             with patch.object(placement_publication, "rename_no_replace", side_effect=unsupported_no_replace):
-                Controller._Controller__publish_staging_no_replace(source, destination)
+                stage_publication.publish_bound_stage(source, destination)
 
             self.assertEqual(2, len(calls))
             self.assertFalse(os.path.exists(source))
@@ -29412,7 +29413,7 @@ class TestController(unittest.TestCase):
 
             with patch.object(placement_publication, "rename_no_replace", side_effect=rename_side_effect), \
                     patch("controller.controller.os.link", side_effect=OSError(errno.ENOTSUP, "no hardlinks")):
-                Controller._Controller__publish_staging_no_replace(source, destination)
+                stage_publication.publish_bound_stage(source, destination)
 
             self.assertEqual(2, calls)
             self.assertFalse(os.path.exists(source))
@@ -29436,7 +29437,7 @@ class TestController(unittest.TestCase):
                     patch("controller.controller.os.link", side_effect=OSError(errno.ENOTSUP, "no hardlinks")), \
                     patch("controller.placement_publication.shutil.copyfileobj", side_effect=OSError(errno.ENOSPC, "full")):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__publish_staging_no_replace(source, destination)
+                    stage_publication.publish_bound_stage(source, destination)
 
             self.assertEqual(errno.ENOSPC, error.exception.errno)
             self.assertEqual(b"payload", Path(source).read_bytes())
@@ -29458,7 +29459,7 @@ class TestController(unittest.TestCase):
                 "rename_no_replace",
                 side_effect=OSError(errno.EINVAL, "rename flags unsupported", destination),
             ):
-                Controller._Controller__publish_staging_no_replace(source, destination)
+                stage_publication.publish_bound_stage(source, destination)
 
             self.assertFalse(os.path.exists(source))
             self.assertEqual(b"payload", Path(destination).read_bytes())
@@ -29481,7 +29482,7 @@ class TestController(unittest.TestCase):
             with patch.object(
                     placement_publication, "rename_no_replace",
                     side_effect=OSError(errno.EINVAL, "unsupported")):
-                Controller._Controller__publish_staging_no_replace(source, destination, tracker)
+                stage_publication.publish_bound_stage(source, destination, tracker)
 
             entries = trace.query_events(
                 category="final_move.publication", order="asc",
@@ -29553,7 +29554,7 @@ class TestController(unittest.TestCase):
                     side_effect=OSError(errno.EINVAL, "unsupported")), \
                     patch("controller.placement_publication.shutil.rmtree", side_effect=fail_claim_delete):
                 with self.assertRaises(OSError):
-                    Controller._Controller__publish_staging_no_replace(source, destination, tracker)
+                    stage_publication.publish_bound_stage(source, destination, tracker)
 
             self.assertFalse(os.path.lexists(source))
             self.assertTrue(os.path.exists(destination))
@@ -29629,12 +29630,12 @@ class TestController(unittest.TestCase):
                             patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EACCES, "private")) if outcome == "permission" else patch.object(placement_publication, "rename_no_replace", wraps=placement_publication.rename_no_replace), \
                             patch.object(placement_publication, "copy_to_publish_temporary", side_effect=AssertionError("unexpected fallback")):
                         if outcome == "success":
-                            Controller._Controller__publish_staging_no_replace(str(source), str(destination), _MoveMutationTracker("private", trace))
+                            stage_publication.publish_bound_stage(str(source), str(destination), _MoveMutationTracker("private", trace))
                             self.assertFalse(source.exists())
                             self.assertEqual(b"source", destination.read_bytes())
                         else:
                             with self.assertRaises(OSError) as caught:
-                                Controller._Controller__publish_staging_no_replace(str(source), str(destination), _MoveMutationTracker("private", trace))
+                                stage_publication.publish_bound_stage(str(source), str(destination), _MoveMutationTracker("private", trace))
                             self.assertEqual(errno.EEXIST if outcome == "collision" else errno.EACCES, caught.exception.errno)
                             self.assertEqual(b"source", source.read_bytes())
                             if outcome == "collision":
@@ -29653,7 +29654,7 @@ class TestController(unittest.TestCase):
                     patch.object(placement_publication, "rename_no_replace") as rename, \
                     patch.object(placement_publication, "copy_to_publish_temporary") as copy:
                 with self.assertRaises(OSError) as caught:
-                    Controller._Controller__publish_staging_no_replace(str(source), str(destination))
+                    stage_publication.publish_bound_stage(str(source), str(destination))
             self.assertIs(failure, caught.exception)
             rename.assert_not_called()
             copy.assert_not_called()
@@ -29681,7 +29682,7 @@ class TestController(unittest.TestCase):
                 with patch.object(placement_publication, "rename_no_replace",
                                   side_effect=OSError(errno.EXDEV, "different device")) as rename:
                     with self.assertRaises(OSError) as caught:
-                        Controller._Controller__publish_staging_no_replace(
+                        stage_publication.publish_bound_stage(
                             str(source), str(destination), automatic_move_boundary=boundary,
                         )
                 self.assertIs(failure, caught.exception)
@@ -29715,7 +29716,7 @@ class TestController(unittest.TestCase):
                     patch.object(placement_publication, "rename_owned_directory",
                                  return_value=OSError(errno.EXDEV, "different device")):
                 with self.assertRaises(OSError) as caught:
-                    Controller._Controller__publish_staging_no_replace(
+                    stage_publication.publish_bound_stage(
                         str(source), str(destination), automatic_move_boundary=boundary,
                     )
             self.assertIs(failure, caught.exception)
@@ -29784,7 +29785,7 @@ class TestController(unittest.TestCase):
                         patch("controller.controller.time.perf_counter_ns", side_effect=RuntimeError("clock")) if mode == "clock" else patch("controller.controller.time.perf_counter_ns", wraps=time.perf_counter_ns), \
                         patch.object(_MoveMutationTracker, "retirement_residue", side_effect=RuntimeError("probe")) if mode in ("off", "probe") else patch.object(_MoveMutationTracker, "retirement_residue", wraps=_MoveMutationTracker.retirement_residue) as probe:
                     with self.assertRaises(OSError) as caught:
-                        Controller._Controller__publish_staging_no_replace(
+                        stage_publication.publish_bound_stage(
                             str(source), str(destination), _MoveMutationTracker("private", trace),
                             retirement=placement_publication.RetirementBinding(
                                 None, None, (str(source.parent), str(destination.parent)),
@@ -29828,7 +29829,7 @@ class TestController(unittest.TestCase):
                             placement_publication, "rename_no_replace",
                             side_effect=OSError(errno.EINVAL, "unsupported")), target_patch:
                         with self.assertRaises(OSError):
-                            Controller._Controller__publish_staging_no_replace(source, destination, tracker)
+                            stage_publication.publish_bound_stage(source, destination, tracker)
                     failures = [entry for entry in trace.snapshot()["entries"]
                                 if entry["details"]["phase"] == "copy_failure"]
                     self.assertEqual(1, len(failures))
@@ -29875,7 +29876,7 @@ class TestController(unittest.TestCase):
                        side_effect=AssertionError("disabled copy measured")) as clock, \
                     patch.object(placement_publication, "rename_no_replace",
                                  side_effect=OSError(errno.EINVAL, "unsupported")):
-                Controller._Controller__publish_staging_no_replace(
+                stage_publication.publish_bound_stage(
                     source, destination, _MoveMutationTracker("sample.bin", disabled),
                 )
             clock.assert_not_called()
@@ -29894,7 +29895,7 @@ class TestController(unittest.TestCase):
                        side_effect=AssertionError("failed gate reached clock")) as clock, \
                     patch.object(placement_publication, "rename_no_replace",
                                  side_effect=OSError(errno.EINVAL, "unsupported")):
-                Controller._Controller__publish_staging_no_replace(
+                stage_publication.publish_bound_stage(
                     source, destination, _MoveMutationTracker("sample.bin", gate),
                 )
             clock.assert_not_called()
@@ -29911,7 +29912,7 @@ class TestController(unittest.TestCase):
                        side_effect=RuntimeError("clock")), \
                     patch.object(placement_publication, "rename_no_replace",
                                  side_effect=OSError(errno.EINVAL, "unsupported")):
-                Controller._Controller__publish_staging_no_replace(
+                stage_publication.publish_bound_stage(
                     source, destination, _MoveMutationTracker("sample.bin", clock_failure),
                 )
             self.assertEqual(b"payload", Path(destination).read_bytes())
@@ -29941,7 +29942,7 @@ class TestController(unittest.TestCase):
                        side_effect=[0, 9_223_372_036_854_775_808]), \
                     patch.object(placement_publication, "rename_no_replace",
                                  side_effect=OSError(errno.EINVAL, "unsupported")):
-                Controller._Controller__publish_staging_no_replace(
+                stage_publication.publish_bound_stage(
                     source, destination, _MoveMutationTracker("sample.bin", bounded_clock),
                 )
             bounded_event = next(
@@ -29963,7 +29964,7 @@ class TestController(unittest.TestCase):
             with patch.object(sink_failure, "record", side_effect=RuntimeError("sink")), \
                     patch.object(placement_publication, "rename_no_replace",
                                  side_effect=OSError(errno.EINVAL, "unsupported")):
-                Controller._Controller__publish_staging_no_replace(
+                stage_publication.publish_bound_stage(
                     source, destination, _MoveMutationTracker("sample.bin", sink_failure),
                 )
             self.assertEqual(b"payload", Path(destination).read_bytes())
@@ -30031,7 +30032,7 @@ class TestController(unittest.TestCase):
                 "rename_no_replace",
                 side_effect=OSError(errno.EINVAL, "rename flags unsupported", destination),
             ):
-                Controller._Controller__publish_staging_no_replace(source, destination)
+                stage_publication.publish_bound_stage(source, destination)
 
             self.assertFalse(os.path.exists(source))
             self.assertTrue(os.path.islink(os.path.join(destination, "movie.link")))
@@ -30059,7 +30060,7 @@ class TestController(unittest.TestCase):
                 return original(src, dst)
 
             with patch.object(placement_publication, "rename_no_replace", side_effect=rename_side_effect):
-                Controller._Controller__publish_staging_no_replace(source, destination)
+                stage_publication.publish_bound_stage(source, destination)
 
             self.assertFalse(os.path.exists(source))
             self.assertEqual(b"payload", Path(os.path.join(destination, "nested", "movie.mkv")).read_bytes())
@@ -30079,7 +30080,7 @@ class TestController(unittest.TestCase):
                 side_effect=OSError(errno.EACCES, "permission denied", destination),
             ):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__publish_staging_no_replace(source, destination)
+                    stage_publication.publish_bound_stage(source, destination)
 
             self.assertEqual(errno.EACCES, error.exception.errno)
             self.assertEqual(b"payload", Path(source).read_bytes())
@@ -30105,7 +30106,7 @@ class TestController(unittest.TestCase):
 
             with patch.object(placement_publication, "rename_no_replace", side_effect=rename_side_effect):
                 with self.assertRaises(FileExistsError):
-                    Controller._Controller__publish_staging_no_replace(source, destination)
+                    stage_publication.publish_bound_stage(source, destination)
 
             self.assertEqual(b"source", Path(source).read_bytes())
             self.assertEqual(b"racer", Path(destination).read_bytes())
@@ -30126,7 +30127,7 @@ class TestController(unittest.TestCase):
                 side_effect=OSError(errno.EXDEV, "cross-device", destination),
             ), patch("controller.placement_publication.shutil.copytree", side_effect=OSError(errno.ENOSPC, "full")):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__publish_staging_no_replace(source, destination)
+                    stage_publication.publish_bound_stage(source, destination)
 
             self.assertEqual(errno.ENOSPC, error.exception.errno)
             self.assertTrue(os.path.isdir(source))
@@ -30153,7 +30154,7 @@ class TestController(unittest.TestCase):
                 side_effect=OSError(errno.EINVAL, "rename flags unsupported", destination),
             ), patch("controller.placement_publication.shutil.copyfile", side_effect=copy_then_change):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__publish_staging_no_replace(source, destination)
+                    stage_publication.publish_bound_stage(source, destination)
 
             self.assertEqual(errno.EAGAIN, error.exception.errno)
             self.assertEqual(b"changed", Path(source).read_bytes())
@@ -30188,7 +30189,7 @@ class TestController(unittest.TestCase):
                 side_effect=OSError(errno.EINVAL, "rename flags unsupported", destination),
             ), patch.object(retirement_journal, "source_tree_snapshot", side_effect=snapshot_then_replace):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__publish_staging_no_replace(source, destination)
+                    stage_publication.publish_bound_stage(source, destination)
 
             self.assertTrue(replaced)
             self.assertEqual(errno.EAGAIN, error.exception.errno)
@@ -30222,7 +30223,7 @@ class TestController(unittest.TestCase):
                 side_effect=OSError(errno.EINVAL, "rename flags unsupported", destination),
             ), patch.object(placement_publication, "same_path_identity", side_effect=swap_after_cleanup_check):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__publish_staging_no_replace(source, destination)
+                    stage_publication.publish_bound_stage(source, destination)
 
             self.assertEqual(errno.EAGAIN, error.exception.errno)
             claims = [entry for entry in os.listdir(os.path.dirname(source)) if entry.startswith(".seedsync-retire-")]
@@ -30292,7 +30293,7 @@ class TestController(unittest.TestCase):
                 side_effect=replace_destination_after_symlink_publish,
             ):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__publish_staging_no_replace(source, destination)
+                    stage_publication.publish_bound_stage(source, destination)
 
             self.assertEqual(errno.EAGAIN, error.exception.errno)
             self.assertTrue(os.path.islink(os.path.join(source, "movie.link")))
@@ -30326,7 +30327,7 @@ class TestController(unittest.TestCase):
                 "rename_no_replace",
                 side_effect=OSError(errno.EINVAL, "rename flags unsupported", destination),
             ), patch("controller.placement_publication.shutil.copytree", wraps=original_copytree) as copytree:
-                Controller._Controller__publish_staging_no_replace(source, destination)
+                stage_publication.publish_bound_stage(source, destination)
 
             # copytree recursively calls itself once for the source's nested
             # directory.  No call may use a destination-side private child as
@@ -30442,7 +30443,7 @@ class TestController(unittest.TestCase):
 
             with patch.object(placement_publication, "sync_directory_if_supported", side_effect=mutate_native_after_sync):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__publish_staging_no_replace(source, destination)
+                    stage_publication.publish_bound_stage(source, destination)
 
             self.assertEqual(errno.EAGAIN, error.exception.errno)
             self.assertEqual(b"racer!!", Path(destination).read_bytes())
@@ -30480,7 +30481,7 @@ class TestController(unittest.TestCase):
 
             with patch.object(placement_publication, "sync_directory_if_supported", side_effect=replace_native_after_sync):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__publish_staging_no_replace(source, destination)
+                    stage_publication.publish_bound_stage(source, destination)
 
             self.assertEqual(errno.EAGAIN, error.exception.errno)
             self.assertEqual(b"source", Path(moved).read_bytes())
@@ -30509,7 +30510,7 @@ class TestController(unittest.TestCase):
             with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported", destination)), \
                     patch("controller.controller.os.path.ismount", side_effect=lambda path: path == nested):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__publish_staging_no_replace(source, destination)
+                    stage_publication.publish_bound_stage(source, destination)
 
             self.assertEqual(errno.EXDEV, error.exception.errno)
             self.assertTrue(os.path.isdir(source))
@@ -30625,7 +30626,7 @@ class TestController(unittest.TestCase):
             with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EINVAL, "unsupported", destination)), \
                     patch("controller.placement_publication.shutil.copyfile", side_effect=copy_then_restore_mtime):
                 with self.assertRaises(OSError) as error:
-                    Controller._Controller__publish_staging_no_replace(source, destination)
+                    stage_publication.publish_bound_stage(source, destination)
 
             self.assertEqual(errno.EAGAIN, error.exception.errno)
             self.assertEqual(b"change", Path(source).read_bytes())
@@ -30655,7 +30656,7 @@ class TestController(unittest.TestCase):
             with patch.object(placement_publication, "rename_no_replace", side_effect=rename_then_conflict), \
                     patch("controller.controller.os.unlink", side_effect=fail_private_cleanup):
                 with self.assertRaises(FileExistsError):
-                    Controller._Controller__publish_staging_no_replace(source, destination)
+                    stage_publication.publish_bound_stage(source, destination)
 
             self.assertEqual(b"source", Path(source).read_bytes())
             self.assertTrue(any(entry.startswith(".seedsync-publish-") for entry in os.listdir(destination_parent)))

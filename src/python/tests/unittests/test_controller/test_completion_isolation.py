@@ -10,7 +10,7 @@ from lftp import LftpJobStatus
 from datetime import datetime
 from unittest.mock import patch
 from common.path_pair import PathPair
-from controller import placement_completion, placement_publication
+from controller import placement_completion, placement_publication, stage_publication
 from controller.controller import Controller, _MoveMutationTracker
 import controller.model_updater as updater_module
 from controller.model_updater import ModelUpdater, _AutomaticMoveBoundary
@@ -54,7 +54,7 @@ def test_verified_folder_move_supplies_local_source_before_the_next_scan(tmp_pat
     native_rename = placement_publication.rename_staging_no_replace
     with patch.object(placement_publication, "rename_staging_no_replace",
                       side_effect=lambda *args: OSError(errno.EXDEV, "copy required") if copied else native_rename(*args)):
-        Controller._Controller__publish_staging_no_replace(
+        stage_publication.publish_bound_stage(
             str(staged_folder), str(final_folder), tracker,
             SimpleNamespace(publish_no_replace=publish, copy_private=lambda operation: operation()),
         )
@@ -787,7 +787,7 @@ def test_regular_link_journal_recovery_retains_verified_destination_metadata(tmp
     with patch.object(placement_publication, "rename_no_replace", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")), \
             patch.object(os, "unlink", side_effect=fail_first_claim):
         with pytest.raises(OSError):
-            Controller._Controller__publish_staging_no_replace(
+            stage_publication.publish_bound_stage(
                 str(source), str(destination), tracker,
                 retirement=placement_publication.RetirementBinding(None, None, (str(staging), str(final))))
     assert rejected and destination.read_bytes() == b"payload"

@@ -7,9 +7,8 @@ import os
 import stat
 import sys
 from dataclasses import dataclass, replace
-from enum import Enum, auto
 from logging import Logger
-from typing import Callable, Mapping
+from typing import TYPE_CHECKING, Callable, Mapping
 
 from system import SystemFile
 
@@ -19,7 +18,12 @@ from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope
 from .placement_namespace import PRIVATE_COLLISION_ARTIFACT, file_stamp
 from .placement_observation import _MoveMutationTracker
 from .retry_collision_admission import equivalent_leaf
+from .retry_move import MoveFromStagingResult
 from .storage_geometry import linux_mountinfo_roots, path_is_within, retry_root_layout_is_disjoint
+
+
+if TYPE_CHECKING:
+    from .collision_work import CollisionWork
 
 
 _MAX_REUSED_NAMES = 1024
@@ -165,35 +169,6 @@ def prepare_flat_merge(
         raise
 
 
-class MergeResult(Enum):
-    COMPLETED = auto()
-    CONFLICT = auto()
-    DEFERRED = auto()
-
-
-class CollisionAction(Enum):
-    CACHED = auto()
-    COMPARE = auto()
-    PARKED = auto()
-
-
-@dataclass(frozen=True)
-class ClaimSettlement:
-    disposition: str | None
-    held_for_retry: bool = False
-
-
-@dataclass(frozen=True)
-class MergeCollisions:
-    """The collision owner supplies custody decisions for one merge."""
-
-    active: Callable[[], collision_claim.CollisionClaim | None]
-    settle: Callable[[str, str, collision_claim.CollisionClaim | None], ClaimSettlement]
-    compare: Callable[[str, str, os.stat_result, os.stat_result], CollisionAction]
-    can_bind_sync: Callable[[], bool]
-    can_defer_sync: Callable[[], bool]
-
-
 @dataclass(frozen=True)
 class FlatMergeCommit:
     proof: FlatMergePreflight
@@ -206,8 +181,10 @@ class DirectoryMerge:
 
     def __init__(
         self, pair_id: str | None, tracker: _MoveMutationTracker | None, logger: Logger,
-        publish_leaf: Callable[[str, str], None], collisions: MergeCollisions,
-        *, scratch_directory: Callable[[], str | None] | None = None,
+        publish_leaf: Callable[[str, str], None], collisions: CollisionWork,
+        *, claim_leaf: Callable[[str, str, os.stat_result, os.stat_result], bool] | None = None,
+        held_claim: Callable[[], collision_claim.CollisionClaim | None] | None = None,
+        scratch_directory: Callable[[], str | None] | None = None,
         required_sources: set[str] | None = None, defer_sync: bool = False,
         resume: Mapping[str, tuple[str, ...]] | None = None,
         claim_limit: int,
@@ -217,6 +194,8 @@ class DirectoryMerge:
         self._logger = logger
         self._publish_leaf = publish_leaf
         self._collisions = collisions
+        self._claim_leaf = claim_leaf
+        self._held_claim = held_claim
         self._scratch_directory = scratch_directory
         self._required = required_sources
         self._defer_sync = defer_sync
@@ -226,14 +205,14 @@ class DirectoryMerge:
 
     def run(
         self, source: str, final: str, *, flat: FlatMergeCommit | None = None,
-    ) -> MergeResult | placement_publication.MergedDirectorySync:
+    ) -> MoveFromStagingResult | placement_publication.MergedDirectorySync:
         self._pending_collision = False
         merged = self._merge(source, final, flat)
         if isinstance(merged, placement_publication.MergedDirectorySync):
             return merged
         if merged:
-            return MergeResult.COMPLETED
-        return MergeResult.DEFERRED if self._pending_collision else MergeResult.CONFLICT
+            return MoveFromStagingResult.COMPLETED
+        return MoveFromStagingResult.DEFERRED if self._pending_collision else MoveFromStagingResult.CONFLICT
 
     def _legacy_children(self, source: str, final: str) -> tuple[str, ...] | None:
         placement_publication.reject_nested_mounts_or_reparse_points(source)
@@ -241,14 +220,14 @@ class DirectoryMerge:
         placement_publication.reject_nested_mounts_or_reparse_points(
             final, ignored_private_directory=scratch if isinstance(scratch, str) else None,
         )
-        claim = self._collisions.active()
-        settlement = self._collisions.settle(source, final, claim)
-        disposition = settlement.disposition
+        claim = self._collisions.claim
+        disposition = self._collisions.settle_for_tree(source, final, self._tracker)
         if disposition == "equal" and self._required is not None and claim is not None:
             self._required.discard(claim.original)
         if disposition in ("pending", "retry"):
             self._pending_collision = True
-        if disposition == "retry" or settlement.held_for_retry:
+        if disposition == "retry" or (disposition == "terminal" and self._held_claim is not None
+                                       and claim is self._held_claim()):
             return None
         if disposition == "failed":
             raise OSError(errno.EAGAIN, "collision claim could not be safely restored")
@@ -258,7 +237,7 @@ class DirectoryMerge:
         if children is not None:
             return children
         return recover_and_list_children(
-            source, self._pair, self._collisions.active(), self._tracker, self._logger, claim_limit=self._claim_limit,
+            source, self._pair, self._collisions.claim, self._tracker, self._logger, claim_limit=self._claim_limit,
         )
 
     def _merge(
@@ -269,7 +248,7 @@ class DirectoryMerge:
         if flat is None:
             if not safe_existing_directory(source) or not safe_existing_directory(final):
                 raise OSError(errno.ELOOP, "directory merge encountered unsafe path")
-            if self._defer_sync and self._collisions.can_bind_sync():
+            if self._defer_sync and self._collisions.idle() and self._collisions.settlement is None:
                 sync = placement_publication.MergedDirectorySync.bind(source, final)
             children = self._legacy_children(source, final)
             if children is None:
@@ -289,7 +268,7 @@ class DirectoryMerge:
                 if flat is not None:
                     raise placement_publication.MovePublicationDeferred()
                 raise OSError(errno.ELOOP, "directory merge child escapes root", name)
-            active = self._collisions.active()
+            active = self._collisions.claim
             if active is not None and os.path.normcase(os.path.abspath(staged)) == \
                     os.path.normcase(os.path.abspath(active.private)):
                 continue
@@ -317,17 +296,16 @@ class DirectoryMerge:
                     return replace(nested, remaining_children=(*nested.remaining_children, (source, children[resume_at:])))
                 if not nested and has_required_source(self._required, staged):
                     return False
-            elif equivalent_leaf(staged_info, placed_info):
-                action = self._collisions.compare(staged, placed, staged_info, placed_info)
-                if action is not CollisionAction.CACHED:
-                    self._pending_collision = True
-                if action is CollisionAction.PARKED:
+            elif (equivalent_leaf(staged_info, placed_info) and self._collisions.cached_outcome(staged, placed) is None):
+                self._pending_collision = True
+                if self._claim_leaf is not None and self._claim_leaf(staged, placed, staged_info, placed_info):
                     return False
+                self._collisions.compare_leaf(staged, placed, self._pair, self._tracker)
 
         # A required collision stays authoritative even if its Stage name disappears.
         if has_required_source(self._required, source) or not self._remove_stage(source, flat):
             return False
-        if sync is not None and self._collisions.can_defer_sync():
+        if sync is not None and self._collisions.idle():
             return sync
         placement_publication.sync_directory_if_supported(os.path.dirname(source))
         placement_publication.sync_directory_if_supported(final)
