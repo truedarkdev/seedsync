@@ -105,7 +105,7 @@ from .queue_dispatch import (
 )
 from .queue_status_reconciliation import QueueDisposition
 from .queue_trace import (
-    QUEUE_LIFECYCLE_CATEGORY, bind_lifecycle_recorder, dispatch_fields, queue_operation_flow_id,
+    QUEUE_LIFECYCLE_CATEGORY, bind_lifecycle_recorder, dispatch_fields,
     queue_submission_fields,
     readiness_fields, record_queue_trace, startup_dispatch_trace, status_membership_fields,
 )
@@ -152,7 +152,7 @@ from .startup_resume import (
     eligible_saved_folder, file_resume_permission, index_startup_sources,
     plan_startup_checkpoints, safe_recovery_staging_entry,
 )
-from . import command_trace
+from . import command_trace, executor_trace
 from .archive_trace import ArchiveTrace, MoveReport
 from .command import Command as ControllerCommand
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses
@@ -160,8 +160,8 @@ from .command_drain import CommandDrain
 from .command_targets import CommandTargets, EMPTY_TARGETS
 from .command_reply import CommandReply, command_dequeued_details
 from .lftp_operation_owner import (
-    LftpAction, LftpCommand, LftpExecutionTrace, LftpOperationOwner, LftpQueueEvents,
-    complete_membership_states, lftp_executor_exception_family, poll_lftp_status,
+    LftpAction, LftpCommand, LftpOperationOwner,
+    complete_membership_states, poll_lftp_status,
 )
 from .lftp_operation_settlement import (
     LftpCompletion, LftpOperation as _LftpOperation, LftpSettlementActions,
@@ -229,12 +229,6 @@ from scan_fs import stream_root_fingerprint
 
 
 _DELETE_READY_STATES = (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED)
-_QUEUE_EXECUTOR_INFO_SCHEMA = "queue.executor_info.v1"
-_QUEUE_EXECUTOR_INFO_PHASES = frozenset({"submit", "worker_start", "worker_terminal"})
-_QUEUE_EXECUTOR_INFO_OUTCOMES = frozenset({
-    "accepted", "rejected", "started", "returned", "error", "cancelled",
-})
-
 
 _AUTHORITY_HANDOFF_MAX_INTENTS = 16
 
@@ -399,62 +393,6 @@ def _folder_write_failure(result: FolderWriteResult, launch: _FolderWriteCommand
 
 
 _LFTP_STATUS_AUTHORITY_COUNT_LIMIT = 32
-
-_LFTP_EXECUTOR_TRACE_CATEGORY = "transfer.lftp.executor"
-_LFTP_EXECUTOR_TRACE_SCHEMA = "lftp.executor.v1"
-_LFTP_EXECUTOR_ACTIONS = frozenset({"queue", "stop", "status", "reconfigure", "unknown"})
-_LFTP_EXECUTOR_OUTCOMES = frozenset({
-    "attempted", "enqueued", "failed", "running", "returned", "exception",
-    "accepted", "rejected", "error", "cancelled", "unknown",
-})
-_LFTP_EXECUTOR_EXCEPTION_FAMILIES = frozenset({
-    "timeout", "os_error", "eof", "parser", "runtime", "cancelled", "unknown",
-})
-_LFTP_EXECUTOR_PHASES = frozenset({
-    "enqueue_attempt", "enqueue_returned", "enqueue_failed", "worker_enter",
-    "worker_return", "worker_exception", "harvest",
-})
-
-
-def _lftp_executor_trace_enabled(trace: object, level: Optional[str] = None) -> bool:
-    """Use existing explicit policy controls for detailed executor records.
-
-    The detailed executor stream remains controlled by its existing category
-    and level policy. Queue lifecycle info/warning observations are emitted by
-    the ordinary flow recorder and do not require this detailed stream.
-    """
-    try:
-        explicitly_configured = getattr(trace, "is_explicitly_configured", None)
-        if not callable(explicitly_configured) or explicitly_configured(
-                _LFTP_EXECUTOR_TRACE_CATEGORY
-        ) is not True:
-            return False
-        if level is not None:
-            return _breadcrumb_effectively_enabled(trace, _LFTP_EXECUTOR_TRACE_CATEGORY, level)
-        return any(
-            _breadcrumb_effectively_enabled(trace, _LFTP_EXECUTOR_TRACE_CATEGORY, candidate)
-            for candidate in ("debug", "info", "warning")
-        )
-    except Exception:
-        return False
-
-
-def _lftp_executor_action(value: object) -> str:
-    return value if isinstance(value, str) and value in _LFTP_EXECUTOR_ACTIONS else "unknown"
-
-
-def _lftp_executor_outcome(value: object) -> str:
-    return value if isinstance(value, str) and value in _LFTP_EXECUTOR_OUTCOMES else "unknown"
-
-
-def _lftp_executor_correlation(value: object) -> Optional[str]:
-    prefix = "lftp-executor:"
-    if not isinstance(value, str) or not value.startswith(prefix):
-        return None
-    suffix = value[len(prefix):]
-    if len(suffix) != 16 or any(character not in "0123456789abcdef" for character in suffix):
-        return None
-    return value
 
 _QUEUE_LIFECYCLE_RESET_TRACE_SCHEMA = "fractional_mtime_redownload.queue_lifecycle_reset.v1"
 _QUEUE_TRACE_MAX_EPOCH = 2_147_483_647
@@ -809,11 +747,7 @@ class Controller:
             self.__temp_diag_file_id = None
         self.__temp_diag_last_signature = None
         trace = getattr(self.__context, "breadcrumb_trace", None)
-        create_emitter = getattr(trace, "create_emitter", None)
-        try:
-            self.__queue_executor_info_emitter = create_emitter() if callable(create_emitter) else None
-        except Exception:
-            self.__queue_executor_info_emitter = None
+        self.__queue_executor_info_emitter = executor_trace.emitter_for(trace)
 
         # The command queue
         self.__command_queue = Queue()
@@ -1102,101 +1036,6 @@ class Controller:
         backend_name = getattr(self.__lftp, "backend_name", None)
         return isinstance(self.__lftp, Lftp) or backend_name == "lftp"
 
-    def __record_lftp_executor_observation(
-            self,
-            correlation: object,
-            action: object,
-            phase: object,
-            outcome: object,
-            *,
-            error: object = None,
-            exception_family: Optional[str] = None,
-            flow_id: Optional[str] = None,
-    ) -> None:
-        """Record executor lifecycle without carrying transfer identities."""
-        safe_correlation = _lftp_executor_correlation(correlation)
-        if safe_correlation is None or phase not in _LFTP_EXECUTOR_PHASES:
-            return
-        level = "warning" if phase in {"enqueue_failed", "worker_exception"} else "debug"
-        context = getattr(self, "_Controller__context", None)
-        breadcrumb_trace = getattr(context, "breadcrumb_trace", None)
-        if not _lftp_executor_trace_enabled(breadcrumb_trace, level):
-            return
-        try:
-            if error is not None or exception_family is not None:
-                exception_family = exception_family or lftp_executor_exception_family(error)
-                if exception_family not in _LFTP_EXECUTOR_EXCEPTION_FAMILIES:
-                    exception_family = "unknown"
-            recorder = getattr(breadcrumb_trace, "record", None)
-            if not callable(recorder):
-                return
-            details = {
-                "schema": _LFTP_EXECUTOR_TRACE_SCHEMA,
-                "phase": phase,
-                "action": _lftp_executor_action(action),
-                "outcome": _lftp_executor_outcome(outcome),
-            }
-            if exception_family is not None:
-                details["exception_family"] = exception_family
-            recorder(
-                "controller",
-                "lftp_executor_observation",
-                details,
-                stage="lftp_executor",
-                event_type="failure" if level == "warning" else "diagnostic",
-                category=_LFTP_EXECUTOR_TRACE_CATEGORY,
-                level=level,
-                corr_id=safe_correlation,
-                flow_id=flow_id,
-                trace_scope="flow",
-            )
-        except Exception:
-            # Executor diagnostics must never affect PTY ownership or transfer state.
-            return
-
-    def __record_queue_executor_info(
-            self, flow_id: Optional[str], phase: str, outcome: str,
-            *, monotonic_ns: Optional[int] = None,
-            submit_return_monotonic_ns: Optional[int] = None,
-            exception_family: Optional[str] = None,
-    ) -> None:
-        """Record one bounded Queue executor edge through the owned emitter."""
-        if not isinstance(flow_id, str) or not flow_id:
-            return
-        if phase not in _QUEUE_EXECUTOR_INFO_PHASES or outcome not in _QUEUE_EXECUTOR_INFO_OUTCOMES:
-            return
-        try:
-            source_monotonic_ns = time.monotonic_ns() if monotonic_ns is None else monotonic_ns
-            if type(source_monotonic_ns) is not int or source_monotonic_ns < 0:
-                return
-            emitter = getattr(self, "_Controller__queue_executor_info_emitter", None)
-            level = "warning" if outcome in {"rejected", "error", "cancelled"} else "info"
-            if not _breadcrumb_effectively_enabled(emitter, QUEUE_LIFECYCLE_CATEGORY, level):
-                return
-            details: dict[str, object] = {
-                "schema": _QUEUE_EXECUTOR_INFO_SCHEMA,
-                "phase": phase,
-                "outcome": outcome,
-                "monotonic_ns": source_monotonic_ns,
-            }
-            if phase == "submit":
-                if type(submit_return_monotonic_ns) is not int or submit_return_monotonic_ns < source_monotonic_ns:
-                    return
-                details["submit_return_monotonic_ns"] = submit_return_monotonic_ns
-            if exception_family is not None:
-                details["exception_family"] = (
-                    exception_family if exception_family in _LFTP_EXECUTOR_EXCEPTION_FAMILIES else "unknown"
-                )
-            emitter.record(
-                "controller", "queue_executor_edge", details,
-                stage="queue_executor", event_type="failure" if level == "warning" else "state_transition",
-                category=QUEUE_LIFECYCLE_CATEGORY, level=level,
-                corr_id=flow_id, flow_id=flow_id, trace_scope="flow",
-            )
-        except Exception:
-            # Queue diagnostics cannot affect executor admission or ownership.
-            return
-
     def __submit_lftp_operation(
             self,
             action: LftpAction,
@@ -1227,10 +1066,9 @@ class Controller:
                     }, flow_id=queue_flow_id,
                 )
 
-        events = LftpQueueEvents(
-            partial(self.__record_queue_executor_info, queue_flow_id) if queue_flow_id is not None else None,
-            diagnostic_recorder,
-        ) if queue_flow_id is not None or diagnostic_recorder is not None else None
+        events = executor_trace.queue_events(
+            getattr(self, "_Controller__queue_executor_info_emitter", None), queue_flow_id, diagnostic_recorder,
+        )
         owner = self.__lftp_owner
         if not self.__uses_async_lftp_owner() or owner.closing:
             if events is not None:
@@ -1248,29 +1086,14 @@ class Controller:
             )
 
         context = getattr(self, "_Controller__context", None)
-        observer = None
-        correlation = None
-        if _lftp_executor_trace_enabled(getattr(context, "breadcrumb_trace", None)):
-            try:
-                correlation = "lftp-executor:{}".format(secrets.token_hex(8))
-            except Exception:
-                pass
-            else:
-                observer = partial(
-                    self.__record_lftp_executor_observation, correlation, action,
-                    flow_id=stop_poll_correlation if action == "stop" else queue_flow_id,
-                )
-
         accepted = owner.submit(
             LftpCommand(
                 action, submitted_operation, file_id=file_id, sequence=operation_sequence,
                 dispatch=pending_dispatch, stop=stop,
                 can_retry=isinstance(guard, StagingQueueGuard),
             ),
-            LftpExecutionTrace(
-                correlation, observer, events.submitted if events is not None else None,
-                partial(events.worker_terminal, "cancelled") if events is not None and action == "queue" else None,
-            ),
+            executor_trace.bind(getattr(context, "breadcrumb_trace", None), action,
+                                stop_poll_correlation if action == "stop" else queue_flow_id, events),
             status_binding=status_binding,
         )
         if accepted and action == "queue":
@@ -1759,9 +1582,10 @@ class Controller:
             self.logger.info("Folder Queue declined before download: %s", authority.value)
         flow_id = _fractional_queue_flow_id(self, file_id, operation.operation_sequence) \
             if action == "queue" and isinstance(file_id, str) else None
-        self.__record_lftp_executor_observation(
+        executor_trace.observe(
+            getattr(getattr(self, "_Controller__context", None), "breadcrumb_trace", None),
             getattr(operation, "executor_correlation", None), action, "harvest", completion.outcome,
-            error=completion.error, exception_family=None, flow_id=flow_id,
+            error=completion.error, flow_id=flow_id,
         )
         if file_id is None or action not in ("queue", "stop"):
             return
@@ -4145,60 +3969,8 @@ class Controller:
         breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
         return _breadcrumb_effectively_enabled(breadcrumb_trace, "queue.exclusion", "info")
 
-    def __lftp_command_trace_is_enabled(self) -> bool:
-        """Require an explicit command-boundary rule before forwarding Queue flow metadata."""
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        explicitly_configured = getattr(breadcrumb_trace, "is_explicitly_configured", None)
-        if not callable(explicitly_configured):
-            return False
-        try:
-            if explicitly_configured("transfer.lftp.command") is not True:
-                return False
-        except Exception:
-            return False
-        return (
-            _breadcrumb_effectively_enabled(breadcrumb_trace, "transfer.lftp.command", "debug") or
-            _breadcrumb_effectively_enabled(breadcrumb_trace, "transfer.lftp.command", "warning")
-        )
-
-    def __queue_correlation_trace_is_enabled(self) -> bool:
-        """Check ordinary Queue-flow consumers before deriving a flow token."""
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        return any(
-            _breadcrumb_effectively_enabled(breadcrumb_trace, category, level)
-            for category, level in (
-                (QUEUE_LIFECYCLE_CATEGORY, "info"),
-                (QUEUE_LIFECYCLE_CATEGORY, "warning"),
-                (QUEUE_LIFECYCLE_CATEGORY, "debug"),
-                ("queue.readiness", "info"),
-                ("lftp.sidecar", "info"),
-                ("lftp.sidecar", "warning"),
-                ("transfer.lftp.executor", "info"),
-                ("transfer.lftp.executor", "warning"),
-                ("transfer.lftp.membership", "info"),
-                ("transfer.lftp.membership", "warning"),
-                ("model.update", "info"),
-            )
-        )
-
-    def __lftp_queue_flow_trace_is_enabled(self) -> bool:
-        """Forward Queue flow metadata only to an enabled LFTP consumer."""
-        breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-        return self.__lftp_command_trace_is_enabled() or any(
-            _breadcrumb_effectively_enabled(breadcrumb_trace, "lftp.sidecar", level)
-            for level in ("info", "warning")
-        )
-
-    def __fractional_queue_flow_id(self, file_id: str, operation_sequence: object) -> Optional[str]:
-        if type(operation_sequence) is not int or operation_sequence < 1:
-            return None
-        legacy_trace_enabled = (
-            self.__fractional_queue_trace_is_enabled() or
-            self.__lftp_command_trace_is_enabled()
-        )
-        if not legacy_trace_enabled and not self.__queue_correlation_trace_is_enabled():
-            return None
-        return queue_operation_flow_id(file_id, operation_sequence)
+    def __fractional_queue_flow_id(self, file_id: str, operation_sequence: object) -> str | None:
+        return executor_trace.queue_flow(getattr(self.__context, "breadcrumb_trace", None), file_id, operation_sequence)
 
     def __command_state_lock(self):
         lock = getattr(self, "_Controller__command_flow_lock", None)
@@ -9598,7 +9370,8 @@ class Controller:
         transport_flow_id = queue_diagnostic_recorder = None
         if asynchronous:
             with suppress(Exception):
-                if queue_trace_flow_id is not None and self.__lftp_queue_flow_trace_is_enabled():
+                if queue_trace_flow_id is not None and executor_trace.forward_queue_flow(
+                        getattr(self.__context, "breadcrumb_trace", None)):
                     transport_flow_id = queue_trace_flow_id
             with suppress(Exception):
                 queue_diagnostic_recorder = self.__incoming_recovery_flow_recorder(file.file_id, operation_sequence)

@@ -76,8 +76,8 @@ from controller.controller import (
     _FolderStop, _LftpOperation, _StagingQueueScanWait,
     _MoveMutationOutcome, _MoveMutationTracker,
     _COLLISION_CLAIM_SCAN_LIMIT,
-    _lftp_executor_trace_enabled,
 )
+from controller import executor_trace
 from controller.controller_persist import FolderIntentWrite
 from controller.folder_write_lifecycle import FolderWrites
 from controller.download_start_lifecycle import (
@@ -760,28 +760,6 @@ class TestController(unittest.TestCase):
             ["info", "warning"],
             [entry["level"] for entry in trace.snapshot()["entries"]],
         )
-
-    def test_lftp_executor_policy_matrix_requires_explicit_category_and_preserves_warning(self):
-        for policy_level, expected in (
-                ("off", False), ("info", True), ("debug", True), ("warning", True),
-        ):
-            with self.subTest(policy_level=policy_level):
-                trace = BreadcrumbTraceCollector(
-                    lambda: True,
-                    policy={"default": "off", "rules": {
-                        "transfer.lftp.executor": policy_level,
-                    }},
-                    max_entries=8,
-                )
-                self.assertEqual(expected, _lftp_executor_trace_enabled(trace))
-                self.assertEqual(
-                    expected and policy_level in {"info", "debug", "warning"},
-                    _lftp_executor_trace_enabled(trace, "warning"),
-                )
-                self.assertEqual(policy_level == "debug", _lftp_executor_trace_enabled(trace, "debug"))
-
-        default_trace = BreadcrumbTraceCollector(lambda: True, max_entries=8)
-        self.assertFalse(_lftp_executor_trace_enabled(default_trace))
 
     def test_owned_incomplete_transfer_requires_pending_directory_lineage(self):
         partial_root = ModelFile("sample", True)
@@ -10555,7 +10533,7 @@ class TestController(unittest.TestCase):
         )
         queue_kwargs = self.controller._Controller__lftp.queue.call_args.kwargs
         self.assertEqual(expected_flow, queue_kwargs["trace_flow_id"])
-        self.assertFalse(self.controller._Controller__lftp_command_trace_is_enabled())
+        self.assertFalse(executor_trace.command_enabled(trace))
         self.assertNotIn("private-sidecar.bin", repr(queue_kwargs))
 
     def test_queue_disables_resume_for_same_size_mtime_drift(self):
