@@ -212,7 +212,9 @@ class TestControllerMultiPath(unittest.TestCase):
         selected = ModelFile.build_file_id(name, self.tv_pair_id)
         selected_final = Path(self.local_tv, name, leaf)
         first_queue_entered, release_first_queue = Event(), Event()
-        selected_queued, empty_seen, release_empty = Event(), Event(), Event()
+        selected_queued, selected_running = Event(), Event()
+        empty_seen, release_empty = Event(), Event()
+        final_ready, poll_timed_out = Event(), Event()
         native_queue = Lftp.queue
         native_snapshot = Lftp._status_with_private_census
 
@@ -223,13 +225,23 @@ class TestControllerMultiPath(unittest.TestCase):
             return native_queue(backend, target, is_dir, **kwargs)
 
         def held_snapshot(backend, *args, **kwargs):
+            # Exercise a folder that finishes between polls. Once Queued was
+            # observed, let the real transfer and scans run before polling again.
+            # A RUNNING observation would transfer ownership to another path.
+            if selected_queued.is_set() and not final_ready.wait(7):
+                poll_timed_out.set()
             statuses, healthy, census = native_snapshot(backend, *args, **kwargs)
             if healthy and census:
-                if any(row.file_id == selected and row.state == LftpJobStatus.State.QUEUED for row in statuses):
-                    selected_queued.set()
+                for row in statuses:
+                    if row.file_id == selected:
+                        if row.state is LftpJobStatus.State.QUEUED:
+                            selected_queued.set()
+                        elif row.state is LftpJobStatus.State.RUNNING:
+                            selected_running.set()
                 if not statuses and selected_queued.is_set() and not empty_seen.is_set():
                     empty_seen.set()
-                    self.assertTrue(release_empty.wait(7))
+                    if not release_empty.wait(7):
+                        poll_timed_out.set()
             return statuses, healthy, census
 
         self._start_controller()
@@ -252,11 +264,16 @@ class TestControllerMultiPath(unittest.TestCase):
                                         "The exact Queue did not acknowledge")
                     self.assertEqual(200, response.result().status_int)
                 release_first_queue.set()
-                self._process_until(lambda: empty_seen.is_set() and selected_final.is_file() and
+                self._process_until(lambda: selected_queued.is_set() and selected_final.is_file() and
                                     owner._Controller__model_builder.has_verified_final_folder_identity(selected),
-                                    "The selected Final scan did not settle during the held native poll")
+                                    "The selected Final scan did not settle between polls")
+                final_ready.set()
+                self._process_until(empty_seen.is_set, "No authoritative empty poll after Queued")
+                self.assertFalse(poll_timed_out.is_set())
                 self.assertIn(selected, owner._Controller__pending_queue_dispatches)
                 self.assertEqual(ModelFile.State.QUEUED, owner._Controller__model.published_file(selected).state)
+                self.assertFalse(selected_running.is_set())
+                self.assertEqual(bytes([255]) * targets[1][3], selected_final.read_bytes())
                 release_empty.set()
                 for pair, _, local, size in targets:
                     file_id = ModelFile.build_file_id(name, pair)
@@ -268,7 +285,73 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertNotIn((name, self.tv_pair_id, "TV"), owner._Controller__pending_completion_file_names)
             finally:
                 release_first_queue.set()
+                final_ready.set()
                 release_empty.set()
+
+    def test_expired_queue_keeps_its_held_native_dispatch_and_allows_the_peer(self):
+        name, leaf = "held-queue-folder", "part.bin"
+        targets = (
+            (self.movies_pair_id, self.remote_movies, self.local_movies, 1024 * 1024),
+            (self.tv_pair_id, self.remote_tv, self.local_tv, 1536 * 1024),
+        )
+        for _, remote, _, size in targets:
+            folder = os.path.join(remote, name)
+            os.mkdir(folder)
+            self._write_file(folder, leaf, size)
+            self._allow_group_access(remote)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self._start_controller()
+        controller = self.controller
+        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair, *_ in targets),
+                            "Both Queue scopes must have current source and local scans")
+        self.context.args.html_path = self.temp_dir
+        store = ApiKeyStore(file_path=os.path.join(self.work_dir, "held-queue-api-keys.json"))
+        key = store.create_api_key("held-queue", ["admin"])
+        app = WebTestApp(WebAppBuilder(self.context, controller, AutoQueuePersist(), store).build(),
+                         extra_environ={"HTTP_AUTHORIZATION": "Bearer " + key["secret"]})
+        entered, release = Event(), Event()
+        native_queue = Lftp.queue
+        dispatched = []
+
+        def held_queue(backend, target, is_dir, **kwargs):
+            if target == name:
+                remote = kwargs["remote_base_dir_path"]
+                dispatched.append(remote)
+                self.assertTrue(is_dir)
+                if remote == self.remote_movies:
+                    entered.set()
+                    self.assertTrue(release.wait(10))
+            return native_queue(backend, target, is_dir, **kwargs)
+
+        with ThreadPoolExecutor(max_workers=1) as http, patch.object(Lftp, "queue", held_queue):
+            try:
+                for pair, *_ in targets:
+                    file_id = ModelFile.build_file_id(name, pair)
+                    query = urlencode({"file_id": file_id, "path_pair_id": pair})
+                    request = http.submit(app.post, f"/server/command/queue/{name}?{query}", expect_errors=True)
+                    self._process_until(lambda: entered.is_set() and request.done(),
+                                        "Authenticated folder Queue did not acknowledge during the held native call")
+                    self.assertEqual(200, request.result().status_int)
+                    dispatch = controller._Controller__pending_queue_dispatches[file_id]
+                    self.assertEqual((1, pair), (dispatch.operation_sequence, dispatch.path_pair_id))
+                    if pair == self.movies_pair_id:
+                        dispatch.accepted_at_monotonic -= controller._Controller__lftp_status_cache_max_age_seconds + 1
+                        duplicate = http.submit(app.post, f"/server/command/queue/{name}?{query}", expect_errors=True)
+                        self._process_until(duplicate.done, "Expired Queue did not respond during its held native call")
+                        self.assertEqual(200, duplicate.result().status_int)
+                        self.assertIs(dispatch, controller._Controller__pending_queue_dispatches[file_id])
+                self.assertEqual([self.remote_movies], dispatched)
+            finally:
+                release.set()
+
+            for pair, _, local, size in targets:
+                file_id = ModelFile.build_file_id(name, pair)
+                self._process_until(lambda: controller._Controller__model.published_file(file_id).state ==
+                                    ModelFile.State.DOWNLOADED, "Admitted folder did not settle to Final")
+                with open(os.path.join(local, name, leaf), "rb") as payload:
+                    self.assertEqual(bytes([255]) * size, payload.read())
+        self.assertEqual([self.remote_movies, self.remote_tv], dispatched)
 
     def _process_until(self, predicate, message: str):
         for _ in range(400):
@@ -367,6 +450,9 @@ class TestControllerMultiPath(unittest.TestCase):
 
         held_result = HeldResult()
         wrapper.delete_local_result_queue = held_result
+        # Keep the synthetic result pending through peer startup. The unit test
+        # exercises the real 500 ms expiry with a controlled clock.
+        wrapper.result_deadline = time.monotonic() + 10
         overlapping = Controller.Command(Controller.Command.Action.QUEUE, selected.file_id)
         overlapping_callback = MagicMock()
         overlapping.add_callback(overlapping_callback)

@@ -16373,6 +16373,12 @@ class Controller:
                 )
                 retry_after_ambiguity = not startup_recovery_owns_request and pending_dispatch is not None and (
                     time.monotonic() - pending_dispatch.accepted_at_monotonic >= pending_timeout
+                    and not any(
+                        operation.action == "queue" and operation.file_id == file.file_id
+                        and operation.operation_sequence == pending_dispatch.operation_sequence
+                        and operation.pending_dispatch is pending_dispatch
+                        for operation in getattr(self, "_Controller__lftp_operations", ())
+                    )
                 )
                 already_dispatched = (startup_recovery_owns_request and not stop_boundary) or (
                     pending_dispatch is not None and not retry_after_ambiguity
