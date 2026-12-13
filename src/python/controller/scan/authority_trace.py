@@ -19,7 +19,7 @@ from .authority import (
 from .publication import SettledScanPublication, scan_authority_identity, scan_generation
 
 if TYPE_CHECKING:
-    from ..controller import DeferredQueueIntent
+    from ..queue_retry import DeferredQueueIntent
     from .scanner_process import ScannerResult
 
 

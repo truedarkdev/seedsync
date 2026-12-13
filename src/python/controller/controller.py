@@ -27,8 +27,9 @@ from dataclasses import dataclass, field, replace
 
 # my libs
 from .scan.scanner_process import force_scan_with_caller
+from .scan import root_proof
 from .scan.authority import (
-    ScanAuthorityIntake, ScanSide, external_scan_failure_reason, generation_order, read_scan_token, scan_baseline,
+    ScanAuthorityIntake, ScanSide, external_scan_failure_reason, read_scan_token,
 )
 from .scan.authority_trace import record_scan_handoff, record_scan_readiness
 from .scan.intake import current_pair_scan_cohort, scan_session_token
@@ -3640,152 +3641,14 @@ class Controller:
             self, file: ModelFile, diagnostic: Optional[dict[str, object]] = None, *,
             allow_reconciled: bool = False,
     ) -> Optional[tuple[SystemFile, str, int]]:
-        """Return exact current root proof only above its pair/full work floor."""
-        def record_diagnostic(**facts: object) -> None:
-            if diagnostic is None:
-                return
-            try:
-                diagnostic.update(facts)
-            except Exception:
-                # Optional observation must never change the authority result.
-                pass
-
-        def reject(reason: str, result: str = "rejected") -> None:
-            record_diagnostic(result=result, reason=reason)
-
-        if not file.is_dir or file.full_path != file.name:
-            reject("root_shape")
-            return None
-        remote_reconciled = getattr(self, "_Controller__reconciled_remote_path_pair_ids", set())
-        remote_ready = isinstance(remote_reconciled, set) and file.path_pair_id in remote_reconciled
-        record_diagnostic(remote_ready=remote_ready)
-        if not remote_ready:
-            reject("remote_not_ready")
-            return None
-        builder = getattr(self, "_Controller__model_builder", None)
-        unknown_snapshotter = getattr(builder, "unknown_local_path_pair_ids_snapshot", None)
-        checker = getattr(builder, "has_current_local_root_scan_proof", None)
-        if not callable(unknown_snapshotter) or not callable(checker):
-            reject("builder_reader_unavailable", "unknown")
-            return None
-        try:
-            unknown_pairs = unknown_snapshotter()
-            if not isinstance(unknown_pairs, (set, frozenset, list, tuple)):
-                reject("overlay_unknown_unavailable", "unknown")
-                return None
-            overlay_unknown = file.path_pair_id in unknown_pairs
-            record_diagnostic(overlay_unknown=overlay_unknown)
-            if not overlay_unknown and not (allow_reconciled and
-                    file.path_pair_id in self.__reconciled_local_path_pair_ids):
-                reject("overlay_not_unknown")
-                return None
-            process = getattr(self, "_Controller__local_scan_process", None)
-            snapshotter = getattr(process, "root_scan_authority_snapshot", None)
-            accumulator = getattr(self, "_Controller__progressive_local_scan_state", None)
-            source_reader = getattr(accumulator, "current_root_scan_source_with_proof", None)
-            if not callable(snapshotter) or not callable(source_reader):
-                reject("scan_reader_unavailable", "unknown")
-                return None
-            snapshot = snapshotter(file.path_pair_id)
-            snapshot_valid = isinstance(snapshot, tuple) and len(snapshot) == 3 and \
-                type(snapshot[0]) is str and bool(snapshot[0]) and \
-                type(snapshot[1]) is int and snapshot[1] >= 0 and \
-                type(snapshot[2]) is int and snapshot[2] >= 0
-            if snapshot_valid and diagnostic is not None:
-                record_diagnostic(
-                    process_generation=snapshot[1] if snapshot[1] <= 2**63 - 1 else None,
-                    effective_work_floor=snapshot[2] if snapshot[2] <= 2**63 - 1 else None,
-                )
-            source = source_reader(file.path_pair_id, file.name)
-            if diagnostic is not None:
-                try:
-                    diagnostic_reader = getattr(
-                        type(accumulator), "current_root_scan_source_with_proof_diagnostic", None,
-                    )
-                    if callable(diagnostic_reader):
-                        _, companion_diagnostic = diagnostic_reader(
-                            accumulator, file.path_pair_id, file.name,
-                        )
-                        if isinstance(companion_diagnostic, dict):
-                            root_proof_gate = companion_diagnostic.get("root_proof_gate")
-                            if isinstance(root_proof_gate, dict):
-                                record_diagnostic(root_proof_gate=root_proof_gate)
-                except Exception:
-                    # Optional proof-gate detail cannot change source authority.
-                    pass
-            if not snapshot_valid:
-                reject("scan_snapshot_unknown", "unknown")
-                return None
-            if source is None:
-                record_diagnostic(source_present=False)
-                reject("source_absent")
-                return None
-            if not isinstance(source, tuple) or len(source) != 3:
-                reject("source_shape_unknown", "unknown")
-                return None
-            root, root_session, root_generation = source
-            if not isinstance(root, SystemFile):
-                reject("source_shape_unknown", "unknown")
-                return None
-            run_mismatch = root_session != snapshot[0]
-            if run_mismatch:
-                if diagnostic is not None:
-                    valid_generation = type(root_generation) is int and 0 <= root_generation <= 2**63 - 1
-                    record_diagnostic(
-                        source_present=True,
-                        run_matches_current=False,
-                        root_generation=root_generation if valid_generation else None,
-                        root_vs_work_floor=(
-                            "at_or_above" if root_generation >= snapshot[2] else "below"
-                        ) if valid_generation and snapshot[2] <= 2**63 - 1 else "unknown",
-                        root_vs_process_generation=(
-                            "at_or_below" if root_generation <= snapshot[1] else "ahead"
-                        ) if valid_generation and snapshot[1] <= 2**63 - 1 else "unknown",
-                    )
-                reject("run_mismatch")
-                return None
-            if type(root_generation) is not int:
-                if diagnostic is not None:
-                    record_diagnostic(
-                        source_present=True,
-                        run_matches_current=True,
-                        root_generation=None,
-                        root_vs_work_floor="unknown",
-                        root_vs_process_generation="unknown",
-                    )
-                reject("source_shape_unknown", "unknown")
-                return None
-            if diagnostic is not None:
-                record_diagnostic(
-                    source_present=True,
-                    run_matches_current=True,
-                    root_generation=root_generation if 0 <= root_generation <= 2**63 - 1 else None,
-                    root_vs_work_floor=(
-                        "at_or_above" if root_generation >= snapshot[2] else "below"
-                    ) if 0 <= root_generation <= 2**63 - 1 and snapshot[2] <= 2**63 - 1 else "unknown",
-                    root_vs_process_generation=(
-                        "at_or_below" if root_generation <= snapshot[1] else "ahead"
-                    ) if 0 <= root_generation <= 2**63 - 1 and snapshot[1] <= 2**63 - 1 else "unknown",
-                )
-            if root_generation < snapshot[2]:
-                reject("below_work_floor")
-                return None
-            if root_generation > snapshot[1]:
-                reject("ahead_of_process")
-                return None
-            builder_matches = checker(
-                file.file_id, root_session, root_generation, expected_source=root,
-            ) is True
-            record_diagnostic(builder_proof_matches_source=builder_matches)
-            if not builder_matches:
-                reject("builder_proof_mismatch")
-                return None
-            record_diagnostic(result="accepted", reason="accepted")
-            return root, root_session, root_generation
-        except Exception:
-            # Queue authority is fail-closed if optional proof inspection fails.
-            reject("inspection_error", "unknown")
-            return None
+        return root_proof.current(
+            file, getattr(self, "_Controller__model_builder", None),
+            getattr(self, "_Controller__local_scan_process", None),
+            getattr(self, "_Controller__progressive_local_scan_state", None),
+            remote_pairs=getattr(self, "_Controller__reconciled_remote_path_pair_ids", None),
+            local_pairs=getattr(self, "_Controller__reconciled_local_path_pair_ids", ()) if allow_reconciled else (),
+            diagnostic=diagnostic,
+        )
 
     def __has_current_local_root_scan_proof(self, file: ModelFile) -> bool:
         """Whether this exact directory root has current local and remote evidence."""
@@ -3810,7 +3673,7 @@ class Controller:
         scanner = getattr(self, "_Controller__local_scan_process", None)
         read_scope = getattr(scanner, "root_scan_authority_snapshot", None)
         scope = read_scope(pair_id) if callable(read_scope) else None
-        if not isinstance(scope, tuple) or len(scope) != 3:
+        if not root_proof.valid_snapshot(scope):
             return None
         # Use the current scanner identity to fence admission. Only the
         # no-follow filesystem checks below prove absence for the selected root.
@@ -3847,57 +3710,10 @@ class Controller:
             self, file: ModelFile, intent: DeferredQueueIntent,
             diagnostic: Optional[dict[str, object]] = None,
     ) -> bool:
-        """Whether the selected directory root was proved after this rescan began."""
-        def record_diagnostic(**facts: object) -> None:
-            if diagnostic is None:
-                return
-            try:
-                diagnostic.update(facts)
-            except Exception:
-                # Optional observation must never change the authority result.
-                pass
-
-        def reject(reason: str) -> bool:
-            record_diagnostic(result="rejected", reason=reason)
-            return False
-
-        if not isinstance(file, ModelFile) or file.file_id != intent.file_id or \
-                file.path_pair_id != intent.path_pair_id or not file.is_dir or file.full_path != file.name:
-            record_diagnostic(root_shape_ok=False)
-            return reject("root_shape")
-        record_diagnostic(root_shape_ok=True)
-        baseline = read_scan_token(scan_baseline(intent.rescan_generations, "local"))
-        if baseline is None or baseline[1] < 0:
-            return reject("baseline_unavailable")
-        baseline_session, baseline_generation = baseline
-        proof = self.__current_local_root_scan_proof(file, diagnostic)
-        inspect_absence = proof is None and intent.phase == "initial_rescan"
-        token = proof[1:] if proof is not None else None
-        if inspect_absence:
-            token = self.__queue_missing_root_token(file, probe=True)
-        if token is None:
-            return False
-        run_matches = token[0] == baseline_session
-        if diagnostic is not None:
-            record_diagnostic(
-                run_matches_baseline=run_matches,
-                generation_vs_baseline=(
-                    generation_order(token[1], baseline_generation)
-                ) if 0 <= token[1] <= 2**63 - 1 and 0 <= baseline_generation <= 2**63 - 1 else "unknown",
-            )
-        if not run_matches:
-            return reject("baseline_run_mismatch")
-        if token[1] <= baseline_generation:
-            # A new no-follow check of both namespaces can prove absence
-            # before the Local successor publishes. Use it only on the
-            # unreconciled path, which repeats the check at dispatch.
-            if (not inspect_absence or token[1] != baseline_generation or intent.joined_rescan_tokens or
-                    intent.rescan_failure_reason is not None or
-                    self.is_path_pair_reconciled(file.path_pair_id) or
-                    token != self.__queue_missing_root_token(file, probe=False)):
-                return reject("baseline_not_newer")
-        record_diagnostic(result="accepted", reason="accepted")
-        return True
+        return root_proof.fresh(
+            file, intent, self.__current_local_root_scan_proof, self.__queue_missing_root_token,
+            self.is_path_pair_reconciled, diagnostic,
+        )
 
     def is_remote_delete_eligible(self, file: ModelFile) -> bool:
         """Require final publication proof before deleting staged remote data."""
