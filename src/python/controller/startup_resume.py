@@ -320,15 +320,16 @@ class SavedFolderSource:
             roots.append((os.path.abspath(root), os.path.realpath(root), info.st_dev, info.st_ino))
         return tuple(roots)
 
-    def identity(self, roots: tuple[tuple[str, str, int, int], ...]) -> tuple[str, str]:
+    def identity(self, roots: tuple[tuple[str, str, int, int], ...], *,
+                 source_digest: str | None = None) -> tuple[str, str]:
         # Keep the existing persisted format portable across process and mounts.
         binding = (self.file_id, *self.endpoint[:-1], self.remote_path, self.endpoint[-1], self.excludes,
                    [root[:2] for root in roots])
-        return stream_root_fingerprint(self.source), hashlib.sha256(json.dumps(binding).encode("utf-8")).hexdigest()
+        return source_digest or stream_root_fingerprint(self.source), hashlib.sha256(json.dumps(binding).encode("utf-8")).hexdigest()
 
-    def identity_for_current_roots(self) -> tuple[str, str] | None:
+    def identity_for_current_roots(self, *, source_digest: str | None = None) -> tuple[str, str] | None:
         roots = self.root_identities() if self.paths() is not None else None
-        return self.identity(roots) if roots is not None else None
+        return self.identity(roots, source_digest=source_digest) if roots is not None else None
 
 
 @dataclass(frozen=True)

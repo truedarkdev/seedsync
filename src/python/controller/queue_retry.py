@@ -12,10 +12,9 @@ import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from system import SystemFile
     from .collision_claim import CollisionClaim
-    from .queue_staging import QueueStagingLeaf
     from .queue_collision import CollisionLeafTrace, QueueCollisionBatch
+    from .queue_dispatch import QueueStagingPlan
     from .stop_settlement import StopSettlement
 
 from .command import Command
@@ -105,10 +104,9 @@ class DeferredQueueRetirement(Enum):
 
 @dataclass(frozen=True)
 class StagingQueueScanWait:
-    source: SystemFile
+    plan: QueueStagingPlan
     paths: tuple[str, str, str | None]
     endpoint: tuple[object, ...]
-    leaves: tuple[QueueStagingLeaf, ...]
     scan_floor: tuple[str, int]
 
 
@@ -316,6 +314,17 @@ class DeferredQueueOwner(Mapping[str, DeferredQueueIntent]):
             return False
         del self._intents[intent.file_id]
         return True
+
+    def record_direct_failure(self, file_id: str, command: Command, *,
+                              target_resolved: bool) -> DeferredQueueIntent | None:
+        """Prevent later restoration from replying again. Stage waits also need immediate retirement."""
+        intent = self._intents.get(file_id)
+        if intent is None or intent.command is not command:
+            return None
+        staged = intent.staging_scan_wait is not None
+        if target_resolved or staged:
+            intent.reserve_failure_delivery()
+        return intent if staged else None
 
     def retire(self, intent: DeferredQueueIntent, reason: str, error_code: int,
                restore: Callable[[DeferredQueueIntent], DeferredQueueRetirement]) -> DeferredQueueRetirement:

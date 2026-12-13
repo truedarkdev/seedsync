@@ -7,8 +7,8 @@ from controller.command_reply import CommandReply, command_dequeued_details
 from model import ModelFile
 
 
-@pytest.mark.parametrize("error,status", [(None, 0), ("target unavailable", 409)])
-def test_dispatch_orders_reply_and_breadcrumb_with_duplicate_waiters(error, status):
+@pytest.mark.parametrize("error,status,guarded", [(None, 0, False), (None, 0, True), ("target unavailable", 409, False)])
+def test_dispatch_orders_reply_and_breadcrumb_with_duplicate_waiters(error, status, guarded):
     file = ModelFile("same-name", False)
     file.path_pair_id = "pair-b"
     command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
@@ -25,12 +25,15 @@ def test_dispatch_orders_reply_and_breadcrumb_with_duplicate_waiters(error, stat
                                on_failure=lambda *args: calls.append(("failure", *args)))
     command.callbacks.extend((callback, callback))
     reply = CommandReply(error, status)
-    reply.publish_dispatch(command, file, record, trace, retry_move_reason="busy" if error else None)
+    reply.publish_dispatch(command, file, record, trace, retry_move_reason="busy" if error else None,
+                           record_before_reply=guarded)
 
     if error is None:
         details = (("command", "QUEUE"), ("lifecycle_phase", "dispatch"), ("completion", "accepted"))
-        assert calls == [("trace", 0, "success", 0), ("success",), ("trace", 1, "success", 0), ("success",),
-                         ("breadcrumb", "command_finished", details, command, file, "state_transition")]
+        expected = [("trace", 0, "success", 0), ("success",), ("trace", 1, "success", 0), ("success",)]
+        expected.insert(0 if guarded else len(expected),
+                        ("breadcrumb", "command_finished", details, command, file, "state_transition"))
+        assert calls == expected
     else:
         details = (("command", "QUEUE"), ("message", error), ("error_code", status), ("file_name", file.name),
                    ("lifecycle_phase", "dispatch"), ("retry_move_admission_reason", "busy"))

@@ -60,6 +60,21 @@ def _count(value, maximum=2**31 - 1, default=None):
     return value if type(value) is int and 0 <= value <= maximum else default
 
 
+def initial_wait_fields(local_reconciled: bool, remote_reconciled: bool, local_root_proven: bool,
+                        unknown_overlay: bool | None, configured: bool, authority: object,
+                        model_version: object) -> dict[str, object]:
+    versions = authority if isinstance(authority, dict) else {}
+    version = _count(versions.get("model_version"))
+    return dict(
+        schema="queue_readiness.v2", phase="final_decision", decision_boundary="scan_authority", origin="manual",
+        outcome="deferred", decision="defer", reason="initial_scan_authority_pending", dispatch_attempted=False,
+        local_reconciled=local_reconciled, remote_reconciled=remote_reconciled,
+        local_root_scan_proof_current=local_root_proven, unknown_local_overlay=unknown_overlay,
+        path_pair_scope_configured=configured, publication_id=_count(versions.get("publication_id")),
+        model_version=version if version is not None else _count(model_version),
+    )
+
+
 def record_authority(trace: object, logger: Logger | None, file_id: object, *, event: str, side: str,
                      outcome: str, fresh: object, covered: object, scan_facts: Mapping[str, object] | None) -> bool:
     try:

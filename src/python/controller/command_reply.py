@@ -51,12 +51,16 @@ class CommandReply:
             record: CommandRecorder, trace: Callable[[Command, int, str, int], None], *,
             retry_move_reason: str | None = None,
             callback_failed: Callable[[], None] | None = None,
+            record_before_reply: bool = False,
     ) -> None:
         if self.error is None:
-            self.notify(command, trace, callback_failed=callback_failed)
+            if not record_before_reply:
+                self.notify(command, trace, callback_failed=callback_failed)
             record(command=command, message="command_finished", file=file,
                    details={"command": getattr(command.action, "name", str(command.action)),
                             "lifecycle_phase": "dispatch", "completion": "accepted"})
+            if record_before_reply:
+                self.notify(command, trace, callback_failed=callback_failed)
             return
         details: dict[str, object] = {
             "command": getattr(command.action, "name", str(command.action)),

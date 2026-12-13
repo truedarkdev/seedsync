@@ -1,12 +1,15 @@
 from dataclasses import replace
+from datetime import datetime
 from unittest.mock import Mock
 
 from common.exclude_patterns import ExactPathExclusion
 from controller.command import Command
 from controller.final_leaf_inventory import FinalLeafInventory
 from controller.queue_admission import QueueCollisionObservation, QueueSubmission, StagingQueueGuard
-from controller.queue_dispatch import QueueLaunch, QueueReservation
+from controller.queue_dispatch import QueueLaunch, QueueReservation, QueueStageRoute, QueueStagingPlan, QueueTransportAdmission
 from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
+from controller.queue_retry import DeferredQueueIntent, StagingQueueScanWait
+from controller.queue_staging import QueueStagingLeaf
 from controller.startup_resume import FolderStageProof, SavedFolderProof, SavedFolderRequest, SavedFolderSource
 from model import ModelFile
 from system import SystemFile
@@ -18,6 +21,32 @@ def _launch(registry, *, invoke, asynchronous=False):
     command = Command(Command.Action.QUEUE, file.file_id)
     dispatch = PendingQueueDispatch(0.0, operation_sequence=registry.next_sequence(file.file_id))
     return QueueLaunch(command, file, dispatch, invoke, asynchronous, False, True, None, QueueCollisionObservation(), [])
+
+
+def test_staging_wait_requires_the_same_admitted_inventory_and_retains_its_original_deadline():
+    source = SystemFile("folder", 8, True)
+    selected = (QueueStagingLeaf("leaf.bin", 8, 1, 1, datetime(2026, 1, 1)),)
+    ready = QueueStagingPlan(source, selected, "admitted-inventory")
+    previous = StagingQueueScanWait(ready, ("/remote", "/final", "/stage"), (), ("scan", 1))
+    command = Command(Command.Action.QUEUE, "folder")
+    intent = DeferredQueueIntent(command, "folder", "pair", previous)
+    admission = QueueTransportAdmission(None, True, True, QueueCollisionObservation(), intent)
+    read = Mock(return_value=replace(previous, scan_floor=("scan", 2)))
+    assert admission.staging_plan(eligible=True, read=read) is QueueStageRoute.WAITING
+    read.assert_called_once_with(True)
+    assert intent.staging_scan_wait is previous
+
+    replacement = SystemFile("folder", 8, True)
+    equivalent = ready._replace(source=replacement)
+    for candidate in (ready, equivalent):
+        assert admission.staging_plan(eligible=True, read=Mock(return_value=candidate)) is candidate
+    for candidate in (equivalent._replace(fingerprint=None), equivalent._replace(fingerprint="changed"),
+                      ready._replace(leaves=()), QueueStageRoute.UNGUARDED):
+        assert admission.staging_plan(eligible=True, read=Mock(return_value=candidate)) is QueueStageRoute.REFUSED
+    read.reset_mock()
+    assert admission.staging_plan(eligible=False, read=read) is QueueStageRoute.REFUSED
+    assert replace(admission, deferred_intent=None).staging_plan(eligible=False, read=read) is QueueStageRoute.UNGUARDED
+    read.assert_not_called()
 
 
 def test_queue_reservation_stays_inside_fence_and_a_stale_parked_launch_cannot_submit():
@@ -95,7 +124,8 @@ def test_saved_folder_coverage_is_bound_before_submission_and_counts_only_admitt
 def test_executor_refusal_distinguishes_guarded_stage_from_an_unwritten_launch():
     pending = QueueDispatchRegistry()
     launch = _launch(pending, invoke=Mock(return_value=False), asynchronous=True)
-    launch.dispatch.queue_guard = StagingQueueGuard(launch.command, launch.file, False, True, (), None, 1, None, "/final")
+    plan = QueueStagingPlan(SystemFile("folder", 0, True), (), None)
+    launch.dispatch.queue_guard = StagingQueueGuard(launch.command, launch.file, False, True, plan, 1, None, "/final")
     assert launch.reserve(pending) is QueueReservation.RESERVED
     submission, error = launch.submit(pending, Mock())
     assert submission is QueueSubmission.EXECUTOR_UNAVAILABLE and error is None

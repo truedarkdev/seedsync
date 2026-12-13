@@ -42,18 +42,19 @@ def test_queue_collision_observation_distinguishes_authority_from_diagnostics(
 
 def test_plan_queue_uses_captured_authority_in_route_order():
     ownership = QueueOwnership(already_active=True, already_dispatched=True, stop_boundary=True, retry_after_ambiguity=True)
-    facts = dict(remote_available=False, remote_transferable=False, is_dir=True, root_directory=False, directory_ready=False)
+    facts = dict(remote_available=False, remote_transferable=False, is_dir=True)
     assert ownership.plan(**facts) is QueueRoute.ALREADY_ACCEPTED
     ownership = replace(ownership, already_dispatched=False)
     assert ownership.plan(**facts) is QueueRoute.REMOTE_MISSING
     facts.update(remote_available=True)
     assert ownership.plan(**facts) is QueueRoute.REMOTE_EMPTY
     facts.update(remote_transferable=True)
-    assert ownership.plan(**facts) is QueueRoute.NEEDS_SCAN
-    facts.update(directory_ready=True)
-    assert ownership.plan(**facts) is QueueRoute.NESTED_DIRECTORY
-    facts.update(root_directory=True)
-    assert ownership.plan(**facts) is QueueRoute.COLLISION_PREFLIGHT
+    route = ownership.plan(**facts)
+    assert route is QueueRoute.NEEDS_SCAN
+    assert route.with_directory_readiness(False, root=False) is QueueRoute.NEEDS_SCAN
+    assert route.with_directory_readiness(True, root=False) is QueueRoute.NESTED_DIRECTORY
+    assert route.with_directory_readiness(True, root=True) is QueueRoute.COLLISION_PREFLIGHT
+    assert QueueRoute.ALREADY_ACCEPTED.with_directory_readiness(True, root=True) is QueueRoute.ALREADY_ACCEPTED
 
 
 def test_queue_ownership_separates_exact_attempt_age_startup_and_stop(monkeypatch):

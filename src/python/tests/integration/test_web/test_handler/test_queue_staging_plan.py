@@ -1,5 +1,6 @@
 """Exercise native folder Queue when a completed staging leaf moves to Final."""
 
+from copy import deepcopy
 from datetime import datetime
 import os
 from pathlib import Path
@@ -15,17 +16,21 @@ import pytest
 from controller import Controller, queue_staging
 from controller.controller import PendingQueueDispatch, _ChildPublicationBoundary
 from controller.lftp_operation_owner import LftpStatusPoll
+from controller.model_updater import _pop_scan_updates
 from controller.placement_commands import PlacementCommandScope
 from controller.queue_admission import StagingQueueGuard
+from controller.queue_dispatch import QueueStageRoute
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
 from lftp import Lftp, LftpError
 from model import Model, ModelFile
+from system import SystemFile
 from tests.integration.test_web.test_handler import test_controller as controller_tests
 
 
 @pytest.mark.skipif(os.name != "posix" or shutil.which("lftp") is None, reason="needs native Linux LFTP")
 @pytest.mark.parametrize("case", [
-    "pending-poll", "pending-poll-stop",
+    "pending-poll", "pending-poll-stop", "pending-poll-final-stop", "pending-poll-source-change",
+    "pending-poll-equivalent-scan",
     "placement", "backend-failure", "removed-stage-parent", "wait-floor", "peer-scan", "no-proof", "stopped-leaf", "active-leaf", "collision",
     "checkpoint", "late-collision", "replaced-stage", "symlink-parent", "late-stop", "retry-work-lock",
     "retry-work-lock-bulk", "retry-late-stop", "retry-replaced-stage", "retry-source-change", "retry-expired",
@@ -145,9 +150,9 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             controller._Controller__pending_queues._pending[child_id] = PendingQueueDispatch(0, child_name, pair)
 
         if case in ("no-proof", "stopped-leaf", "active-leaf"):
-            assert controller._Controller__queue_staging_plan(selected) is None
+            assert controller._Controller__queue_staging_plan(selected) is QueueStageRoute.REFUSED
             return
-        assert [leaf.relative_path for leaf in controller._Controller__queue_staging_plan(selected)] == [completed]
+        assert [leaf.relative_path for leaf in controller._Controller__queue_staging_plan(selected).leaves] == [completed]
 
         native_results = []
 
@@ -164,8 +169,10 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
         release_verifier = Event()
         persisted = Mock()
         controller._Controller__persist_controller_state = persisted
-        callback = Mock()
+        callback, attached = Mock(), Mock()
         results, custody_checks = [], []
+        awaiting_status = []
+        exclusions = Mock(wraps=controller._Controller__transfer_exclude_patterns)
         retry = case.startswith("retry-")
 
         def drain(command):
@@ -182,8 +189,17 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                 assert intent.staging_scan_wait.scan_floor == proof[1:]
                 controller._Controller__process_commands()
                 assert not native_results and file_id not in controller._Controller__pending_queues
+                awaiting_status.append((controller._Controller__pending_queues.sequence(file_id), exclusions.call_count))
                 callback.on_failure.assert_not_called()
                 callback.on_success.assert_not_called()
+                if case == "pending-poll-final-stop":
+                    duplicate = Controller.Command(Controller.Command.Action.QUEUE, file_id)
+                    duplicate.add_callback(attached)
+                    enqueue(duplicate)
+                    controller._Controller__process_commands()
+                    assert intent.command.callbacks[-1] is attached
+                    attached.on_failure.assert_not_called()
+                    attached.on_success.assert_not_called()
                 if case == "pending-poll-stop":
                     controller._Controller__persist.stopped_file_names.add(child_id)
                 poll.result(timeout=3)
@@ -192,8 +208,61 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                 assert snapshot is not None and snapshot[1]
                 controller._lftp_status.rows = snapshot[0]
                 assert controller._Controller__has_current_lftp_ownership_census()
-                controller._Controller__process_commands()
-                if case == "pending-poll-stop":
+                if case == "pending-poll-final-stop":
+                    read_stop = controller._Controller__queue_stop_state
+
+                    def publish_stop_at_final_gate(*args, **kwargs):
+                        if kwargs.get("final"):
+                            controller._Controller__persist.stopped_file_names.add(file_id)
+                        return read_stop(*args, **kwargs)
+
+                    with patch.object(controller, "_Controller__queue_stop_state", side_effect=publish_stop_at_final_gate):
+                        controller._Controller__process_commands()
+                    assert file_id in controller._Controller__persist.stopped_file_names
+                    controller._Controller__process_commands()
+                    return
+                if case == "pending-poll-equivalent-scan":
+                    previous = intent.staging_scan_wait.plan
+                    assert previous.fingerprint is not None
+                    assert builder.get_remote_source_root(file_id) is previous.source
+                    leaves = builder.get_queue_staging_leaves(file_id)
+                    (remote / "other-root.bin").write_bytes(b"separate remote root")
+                    successor = scanner(LocalScanner(str(remote), path_pair_id=pair, use_temp_file=False))
+                    controller._Controller__remote_scan_process = successor
+                    successor.run_loop()
+                    accepted = _pop_scan_updates(controller, "remote", successor)
+                    assert accepted is not None and accepted.is_scan_final and not accepted.failed
+                    builder.set_remote_files(accepted.files)
+                    authority = controller._Controller__progressive_remote_scan_state
+                    current, fingerprint = authority.accepted_root_source(pair, name)
+                    assert current is builder.get_remote_source_root(file_id) and current is not previous.source
+                    assert previous.fingerprint == fingerprint
+                    assert builder.get_queue_staging_leaves(file_id) == leaves
+                    controller._Controller__process_commands()
+                    if file_id not in controller._Controller__pending_queues:
+                        return
+                elif case == "pending-poll-source-change":
+                    dispatch = controller._Controller__dispatch_queue_command
+
+                    def replace_remote_at_dispatch(*args):
+                        current = builder.get_remote_source_root(file_id)
+                        assert current is intent.staging_scan_wait.plan.source
+                        leaves = builder.get_queue_staging_leaves(file_id)
+                        replacement = deepcopy(current)
+                        data = b"new remote sibling"
+                        (remote / name / "added.bin").write_bytes(data)
+                        os.utime(remote / name / "added.bin", ns=(stamp, stamp))
+                        replacement.add_child(SystemFile("added.bin", len(data), False, mtime_ns=stamp))
+                        builder.set_remote_files([replacement])
+                        assert builder.get_remote_source_root(file_id) is replacement
+                        assert builder.get_queue_staging_leaves(file_id) == leaves
+                        return dispatch(*args)
+
+                    with patch.object(controller, "_Controller__dispatch_queue_command", side_effect=replace_remote_at_dispatch):
+                        controller._Controller__process_commands()
+                else:
+                    controller._Controller__process_commands()
+                if case == "pending-poll-stop" or (case == "pending-poll-source-change" and file_id not in controller._Controller__pending_queues):
                     return
             operation, = (op for op in controller._Controller__lftp_owner._operations if op.action == "queue")
             guard = operation.pending_dispatch.queue_guard
@@ -280,6 +349,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             return get_remote_root(identifier)
 
         with patch.object(queue_staging, "has_custody", side_effect=publish_before_mirror), \
+                patch.object(controller, "_Controller__transfer_exclude_patterns", exclusions), \
                 patch.object(builder, "get_remote_source_root", side_effect=remote_root):
             if case == "retry-work-lock-bulk":
                 response = app.post_json("/server/command/bulk/queue", {
@@ -288,6 +358,10 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             else:
                 response = app.post("/server/command/queue/Queue%20root?" + urlencode({"file_id": file_id}),
                                     expect_errors=True)
+        if case == "pending-poll":
+            assert awaiting_status == [(0, 0)]
+        if case == "pending-poll-equivalent-scan":
+            assert response.status_code == 200, response.text
         if case == "backend-failure":
             assert response.status_code == 500
             assert response.text == "Queue preflight cancelled: the transfer backend rejected the folder Queue"
@@ -301,12 +375,15 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             persisted.assert_not_called()
             return
         assert response.status_code != 500, response.text
-        if case == "pending-poll-stop":
+        if case in ("pending-poll-stop", "pending-poll-final-stop", "pending-poll-source-change"):
             assert response.status_code == 409 and not native_results
             assert file_id not in controller._Controller__deferred_queue_intents
             assert stage_leaf.stat().st_ino == stage_inode and not final_leaf.exists()
             callback.on_failure.assert_called_once()
             callback.on_success.assert_not_called()
+            if case == "pending-poll-final-stop":
+                attached.on_failure.assert_called_once_with(response.text, 409)
+                attached.on_success.assert_not_called()
             return
         assert len(results) == len(custody_checks) == (2 if retry and case != "retry-expired" else 1)
         result = results[-1]

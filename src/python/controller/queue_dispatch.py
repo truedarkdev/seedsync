@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
 import time
-from typing import TYPE_CHECKING, Callable, Iterable, TypedDict
+from typing import TYPE_CHECKING, Callable, Iterable, Literal, NamedTuple, TypedDict
 
 from common.exclude_patterns import ExactPathExclusion, parse_exclude_patterns, partition_transfer_exclusions
 
@@ -42,6 +42,20 @@ class QueueTransportAdmission:
     collision: QueueCollisionObservation
     deferred_intent: DeferredQueueIntent | None
 
+    def staging_plan(self, *, eligible: bool, read: Callable[[bool], StagingPlan]) -> StagingPlan:
+        intent = self.deferred_intent
+        previous = intent.staging_scan_wait if intent is not None else None
+        if not eligible:
+            return QueueStageRoute.REFUSED if previous is not None else QueueStageRoute.UNGUARDED
+        result = read(intent is None or previous is not None)
+        if previous is None:
+            return result
+        plan = result.plan if isinstance(result, StagingQueueScanWait) else result
+        if not isinstance(plan, QueueStagingPlan) or plan.leaves != previous.plan.leaves or \
+                not previous.plan.covers_source(plan.source, plan.fingerprint):
+            return QueueStageRoute.REFUSED
+        return QueueStageRoute.WAITING if isinstance(result, StagingQueueScanWait) else result
+
 
 @dataclass(frozen=True)
 class FolderQueueAuthority:
@@ -52,15 +66,33 @@ class FolderQueueAuthority:
     check_staging: bool
 
 
-StagingPlan = tuple["QueueStagingLeaf", ...] | StagingQueueScanWait | None
+class QueueStagingPlan(NamedTuple):
+    source: SystemFile
+    leaves: tuple[QueueStagingLeaf, ...]
+    fingerprint: str | None
+
+    def covers_source(self, source: SystemFile | None, fingerprint: str | None) -> bool:
+        return source is not None and (source is self.source or
+                                       self.fingerprint is not None and self.fingerprint == fingerprint)
 
 
-def recheck_staging_plan(plan: StagingPlan, previous: StagingQueueScanWait | None) -> StagingPlan:
-    if previous is None:
-        return plan
-    if isinstance(plan, StagingQueueScanWait):
-        return previous if plan.leaves == previous.leaves and plan.source is previous.source else None
-    return plan if plan == previous.leaves else None
+class QueueStageRoute(Enum):
+    UNGUARDED = auto()
+    REFUSED = auto()
+    WAITING = auto()
+
+
+StagingPlan = QueueStagingPlan | StagingQueueScanWait | QueueStageRoute
+
+
+def staging_wait_floor(proof: tuple[SystemFile, str, int] | None, floor: tuple[str, int] | None,
+                       *, census_current: bool, can_wait: bool) -> tuple[str, int] | Literal[QueueStageRoute.REFUSED] | None:
+    """Return no wait when Local proof and the native census agree."""
+    if proof is not None and census_current:
+        return None
+    if proof is not None:
+        floor = proof[1:]
+    return floor if can_wait and floor is not None else QueueStageRoute.REFUSED
 
 
 def exclude_staging_leaves(
@@ -212,6 +244,23 @@ class QueueLaunch:
     collision: QueueCollisionObservation
     exclude_patterns: str | Iterable[str | ExactPathExclusion]
     startup_final: FinalLeafInventory | None = None
+
+    @property
+    def trace_origin(self) -> str:
+        return "auto_queue" if self.command.origin == "auto_queue" else "manual"
+
+    def dispatch_trace(self) -> dict[str, object]:
+        return {
+            "schema": "queue_readiness.v1",
+            "phase": "dispatch_boundary",
+            "origin": self.trace_origin,
+            "dispatch_attempted": True,
+            "dispatch_mode": "async" if self.asynchronous else "sync",
+            "operation_sequence_present": type(self.dispatch.operation_sequence) is int,
+            "explicit_stop": self.stopped_marked,
+            **self.collision.trace_fields(),
+            "exclusions_present": bool(self.exclude_patterns),
+        }
 
     def reserve(
             self, dispatches: QueueDispatchRegistry,

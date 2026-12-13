@@ -12,12 +12,11 @@ from transfer import RcloneTransferError
 
 if TYPE_CHECKING:
     from model import ModelFile
-    from system import SystemFile
 
     from .command import Command
     from .model_builder import ModelBuilder
     from .queue_dispatch_registry import PendingQueueDispatch
-    from .queue_staging import QueueStagingLeaf
+    from .queue_dispatch import QueueStagingPlan
     from .placement_boundary import ChildPublicationBoundary
 
 
@@ -37,8 +36,7 @@ class ChildQueueGuard(_QueueGuard):
 
 @dataclass(frozen=True)
 class StagingQueueGuard(_QueueGuard):
-    leaves: tuple[QueueStagingLeaf, ...]
-    remote_root: SystemFile | None
+    plan: QueueStagingPlan
     refresh_generation: int
     deadline: float | None
     final_path: str | None
@@ -67,19 +65,6 @@ class LftpQueueResult:
     staging_authority: QueueStagingAuthority | None = None
 
 
-class QueueRoute(Enum):
-    ALREADY_ACCEPTED = auto()
-    REMOTE_MISSING = auto()
-    REMOTE_EMPTY = auto()
-    NEEDS_SCAN = auto()
-    NESTED_DIRECTORY = auto()
-    COLLISION_PREFLIGHT = auto()
-
-    @property
-    def refusal(self) -> QueueRouteRefusal | None:
-        return _QUEUE_ROUTE_REFUSALS.get(self)
-
-
 class QueueRouteRefusal(NamedTuple):
     reason: str
     message: str
@@ -87,17 +72,33 @@ class QueueRouteRefusal(NamedTuple):
     transport_reason: str | None = None
 
 
-_QUEUE_ROUTE_REFUSALS = {
-    QueueRoute.REMOTE_MISSING: QueueRouteRefusal(
+STAGING_PLAN_UNAVAILABLE = QueueRouteRefusal(
+    "staging_plan_unavailable", "Current staging custody is unavailable; Queue was rejected", 409,
+)
+
+
+class QueueRoute(Enum):
+    ALREADY_ACCEPTED = "already_accepted"
+    NEEDS_SCAN = "needs_scan"
+    COLLISION_PREFLIGHT = "collision_preflight"
+    REMOTE_MISSING = QueueRouteRefusal(
         "remote_unavailable", "File '{}' does not exist remotely", 404, "remote_unavailable",
-    ),
-    QueueRoute.REMOTE_EMPTY: QueueRouteRefusal(
+    )
+    REMOTE_EMPTY = QueueRouteRefusal(
         "remote_content_unavailable", "File '{}' has no transferable remote content", 409, "remote_has_no_transferable_content",
-    ),
-    QueueRoute.NESTED_DIRECTORY: QueueRouteRefusal(
+    )
+    NESTED_DIRECTORY = QueueRouteRefusal(
         "directory_root_invalid", "Queue supports directory roots only; queue the containing directory", 409,
-    ),
-}
+    )
+
+    def with_directory_readiness(self, ready: bool, *, root: bool) -> QueueRoute:
+        if self is not self.NEEDS_SCAN or not ready:
+            return self
+        return self.COLLISION_PREFLIGHT if root else self.NESTED_DIRECTORY
+
+    @property
+    def refusal(self) -> QueueRouteRefusal | None:
+        return self.value if isinstance(self.value, QueueRouteRefusal) else None
 
 
 @dataclass(frozen=True)
@@ -114,20 +115,17 @@ class QueueOwnership:
         retry = not recovering and pending is not None and time.monotonic() - pending.accepted_at_monotonic >= pending_timeout
         return cls(active, (recovering and not stop_boundary) or (pending is not None and not retry), stop_boundary, retry)
 
-    def plan(self, *, remote_available: bool, remote_transferable: bool,
-             is_dir: bool, root_directory: bool, directory_ready: bool) -> QueueRoute:
+    def plan(self, *, remote_available: bool, remote_transferable: bool, is_dir: bool) -> QueueRoute:
         if self.already_dispatched or (self.already_active and not self.stop_boundary and not self.retry_after_ambiguity):
             return QueueRoute.ALREADY_ACCEPTED
         if not remote_available:
             return QueueRoute.REMOTE_MISSING
         if not remote_transferable:
             return QueueRoute.REMOTE_EMPTY
-        if is_dir:
-            if not directory_ready:
-                return QueueRoute.NEEDS_SCAN
-            if not root_directory:
-                return QueueRoute.NESTED_DIRECTORY
-        return QueueRoute.COLLISION_PREFLIGHT
+        return QueueRoute.NEEDS_SCAN if is_dir else QueueRoute.COLLISION_PREFLIGHT
+
+    def allows_staging_wait(self, route: QueueRoute, collision: QueueCollisionObservation) -> bool:
+        return route is QueueRoute.COLLISION_PREFLIGHT and not self.stop_boundary and collision.state == "absent"
 
     def starts_lifecycle(self, *, saved_folder_resume: bool) -> bool:
         return not saved_folder_resume and (self.stop_boundary or not self.already_active)
@@ -138,6 +136,12 @@ class QueueCollisionObservation(NamedTuple):
     unresolved: bool = False
     terminalizable: bool = False
     verified_file_id: str | None = None
+
+    def trace_fields(self, *, unknown_is_null: bool = False) -> dict[str, object]:
+        known = not unknown_is_null or self.state != "unknown"
+        return {"collision_observation": self.state,
+                "collision_unresolved": self.unresolved if known else None,
+                "collision_terminalizable": self.terminalizable if known else None}
 
 
 def observe_queue_collision(

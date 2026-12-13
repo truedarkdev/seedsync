@@ -740,7 +740,8 @@ class TestControllerMultiPath(unittest.TestCase):
                 file = controller._Controller__model.get_file(selected_id)
             except ModelError:
                 return False
-            return [entry.relative_path for entry in controller._Controller__queue_staging_plan(file) or ()] == [complete]
+            plan = controller._Controller__queue_staging_plan(file)
+            return bool(plan) and [entry.relative_path for entry in plan.leaves] == [complete]
 
         self._process_until(custody, "Native scan did not activate exact guarded Stage custody")
         app = self._authenticated_delete_app()
@@ -773,7 +774,7 @@ class TestControllerMultiPath(unittest.TestCase):
                 guard, source = dispatch.queue_guard, dispatch.folder_restart_source
                 self.assertIsInstance(guard, StagingQueueGuard)
                 self.assertIsNotNone(source)
-                self.assertIs(guard.remote_root, source.source)
+                self.assertIs(guard.plan.source, source.source)
                 self.assertEqual(selected_id, source.file_id)
                 roots = source.root_identities()
                 self.assertIsNotNone(roots)

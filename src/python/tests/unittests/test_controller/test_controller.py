@@ -53,6 +53,7 @@ from controller.queue_dispatch_registry import (
 )
 from controller.scan.queue_rescan import QueueScanBlocked, ScopedQueueScan
 from controller.queue_retry import DeferredQueueOwner, DeferredQueueRetirement, InitialScanWait
+from controller.queue_dispatch import QueueStagingPlan
 from controller.startup_resume import (
     FileResumePermission, FolderResumeProgress, StartupCheckpoint, StartupRecoveryOwners, verify_folder_stage,
 )
@@ -9813,6 +9814,27 @@ class TestController(unittest.TestCase):
 
         self.assertEqual(2, self.controller._Controller__lftp.queue.call_count)
 
+    def test_acknowledged_folder_queue_does_not_probe_for_missing_local_root(self):
+        controller = self.controller
+        file = ModelFile("pending-folder", True)
+        file.path_pair_id = "pair-a"
+        file.remote_size = 10
+        controller._Controller__model.get_file.return_value = file
+        controller._Controller__pending_queues.admit(
+            file.file_id, PendingQueueDispatch(time.monotonic(), file.name, file.path_pair_id, True),
+        )
+        command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        callback = MagicMock()
+        command.add_callback(callback)
+        controller.queue_command(command)
+
+        with patch.object(controller, "_Controller__queue_missing_root_token", return_value=None) as missing:
+            controller._Controller__process_commands()
+
+        missing.assert_not_called()
+        callback.on_success.assert_called_once_with()
+        controller._Controller__lftp.queue.assert_not_called()
+
     def test_nested_queue_dispatch_retains_exact_model_identity_until_running(self):
         model = Model()
         root = ModelFile("root", True)
@@ -19013,7 +19035,7 @@ class TestController(unittest.TestCase):
                 controller._Controller__persist = persist
                 controller._Controller__persist_controller_state = MagicMock()
                 controller._Controller__saved_folder_source = MagicMock(
-                    return_value=SimpleNamespace(identity_for_current_roots=lambda: identity),
+                    return_value=SimpleNamespace(identity_for_current_roots=lambda **_: identity),
                 )
                 backend = controller._Controller__lftp
                 backend.queue.return_value = False
@@ -19483,7 +19505,8 @@ class TestController(unittest.TestCase):
         peer = ModelFile(file.name, True)
         peer.path_pair_id = "pair-b"
         frozen = Controller.Command(Controller.Command.Action.QUEUE, peer.file_id, origin="auto_queue")
-        wait = _StagingQueueScanWait(SystemFile(file.name, 0, True), ("/other", "/final", "/stage"), (), (), ("scan", 1))
+        plan = QueueStagingPlan(SystemFile(file.name, 0, True), (), None)
+        wait = _StagingQueueScanWait(plan, ("/other", "/final", "/stage"), (), ("scan", 1))
         controller._Controller__defer_staging_queue_scan(frozen, peer, wait)
         controller._Controller__model.get_file.side_effect = {file.file_id: file, peer.file_id: peer}.__getitem__
 
@@ -19729,7 +19752,8 @@ class TestController(unittest.TestCase):
         peer.add_callback(peer_callback)
         owner_callback.on_failure.side_effect = lambda *_: controller.queue_command(later)
         command.queue_deadline_monotonic = 0.0
-        wait = _StagingQueueScanWait(SystemFile(file.name, 0, True), ("/remote", "/final", "/stage"), (), (), ("scan", 1))
+        plan = QueueStagingPlan(SystemFile(file.name, 0, True), (), None)
+        wait = _StagingQueueScanWait(plan, ("/remote", "/final", "/stage"), (), ("scan", 1))
         controller._Controller__defer_staging_queue_scan(command, file, wait)
         for queued in (command, waiter, peer, waiter):
             controller.queue_command(queued)
