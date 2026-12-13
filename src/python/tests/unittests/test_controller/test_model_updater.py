@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
+from controller.child_resume import ChildResumeOwner
 from controller import placement_publication
 from controller import retirement_journal
 from controller.download_start_lifecycle import DownloadStartLifecycle
@@ -161,6 +162,7 @@ class _SynchronousStatusController(SimpleNamespace):
     def __init__(self, **attributes):
         super().__init__(**attributes)
         self._download_starts = DownloadStartLifecycle()
+        self._Controller__child_resumes = ChildResumeOwner()
 
     def _get_lftp_status_snapshot(self):
         backend = self._Controller__lftp
@@ -2392,6 +2394,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__model=SimpleNamespace(clear_active_progress_overlays=MagicMock()),
             _Controller__progress_publication_epoch=0,
             _Controller__transfer_lifecycle_epochs={},
+            _Controller__child_resumes=ChildResumeOwner(),
             _Controller__child_final_move_failure_counts={},
             _Controller__child_final_move_retry_due={},
             _Controller__retire_lftp_status_future_locked=lambda: None,
@@ -2410,6 +2413,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__model=SimpleNamespace(clear_active_progress_overlays=MagicMock()),
             _Controller__progress_publication_epoch=0,
             _Controller__transfer_lifecycle_epochs={},
+            _Controller__child_resumes=ChildResumeOwner(),
             _Controller__child_final_move_failure_counts={},
             _Controller__child_final_move_retry_due={},
             _Controller__retire_lftp_status_future_locked=lambda: None,
@@ -9533,7 +9537,7 @@ class TestModelUpdater(unittest.TestCase):
             queued_child_id = ModelFile.build_file_id("queued/payload", pair_id)
             controller._Controller__path_pair_busy_file_ids_locked = lambda _: {queued_child_id}
             controller._Controller__deferred_queue_intents = {}
-            controller._Controller__accepted_child_resumes = {}
+            controller._Controller__child_resumes = ChildResumeOwner()
             controller._Controller__lftp_owner.discard_status()
             controller._Controller__lftp_owner._operations = []
             controller._Controller__file_id_targets_path_pair = Controller._Controller__file_id_targets_path_pair
@@ -16862,7 +16866,7 @@ class TestModelUpdater(unittest.TestCase):
                     Controller._Controller__uses_async_lftp_owner.__get__(controller, Controller)
                 )
                 controller._Controller__settle_stops_from_snapshot = MagicMock()
-                controller._Controller__observe_child_resume_census = MagicMock()
+                controller._Controller__child_resumes = ChildResumeOwner()
                 controller._get_lftp_status_snapshot = Controller._get_lftp_status_snapshot.__get__(
                     controller, Controller,
                 )

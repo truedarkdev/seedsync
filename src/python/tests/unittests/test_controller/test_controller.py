@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import pexpect
 
 from controller import collision_claim, directory_merge, placement_publication
+from controller.child_resume import ChildResumeOwner
 from controller.command_cleanup import CommandProcesses
 from controller.delete import DeleteLocalProcess
 from controller.delete.delete_plan import LocalDeleteMode, LocalDeleteScope
@@ -40,7 +41,7 @@ from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
 from controller.queue_admission import QueueCollisionObservation
 from controller.queue_dispatch_registry import (
-    PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows, revoke_child_resume_receipts,
+    PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows,
 )
 from controller.queue_retry import DeferredQueueRetirement, InitialScanHandoff, InitialScanWait
 from controller.startup_resume import FolderResumeProgress, StartupCheckpoint, verify_folder_stage
@@ -116,12 +117,16 @@ def _entry_retirement(controller, source, destination, roots):
     return placement_publication.RetirementBinding(path, context, roots, replay_at_entry=True)
 
 
+from tests.unittests.test_controller.test_child_resume_owner import accept_child, child_job, observe
+
+
 class TestController(unittest.TestCase):
     def setUp(self):
         controller = self.controller = Controller.__new__(Controller)
         self.controller.logger = MagicMock()
         self.controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
         self.controller._Controller__pending_queues = QueueDispatchRegistry()
+        self.controller._Controller__child_resumes = ChildResumeOwner()
         self.controller._Controller__retry_moves = self.controller._Controller__make_retry_moves()
         self.controller._Controller__command_queue = Queue()
         self.controller._Controller__deferred_queue_intents = {}
@@ -10868,7 +10873,7 @@ class TestController(unittest.TestCase):
         controller._Controller__lftp = MagicMock(spec=Lftp)
         controller._Controller__lftp.last_status_poll_healthy = True
         controller._Controller__lftp_owner._operations = []
-        controller._Controller__accepted_child_resumes = {}
+        controller._Controller__child_resumes = ChildResumeOwner()
         epoch = 5
         poll = "lftp-poll:" + "a" * 16
         peer = LftpJobStatus(2, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "peer.bin", "",
@@ -15947,26 +15952,27 @@ class TestController(unittest.TestCase):
                 local.run_loop()
                 self.assertGreater(local.generation, 0)
                 local_token, remote_token = (local.session_token, local.generation), ("remote-session", 2)
-                dispatch = PendingQueueDispatch(
-                    time.monotonic(), name=child, path_pair_id=pair_id, operation_sequence=1,
-                    child_resume_parent=parent, child_resume_parent_epoch=0, child_resume_refresh_generation=0,
-                    child_resume_source_identity=source_identity,
-                    child_resume_scan_tokens=((local.session_token, local.generation - 1), remote_token),
-                    child_resume_phase="retired", child_resume_retired_at=now - timedelta(seconds=2),
-                )
-                controller._Controller__accepted_child_resumes = {child_id: dispatch}
-                controller._Controller__pending_queues._revisions = {child_id: dispatch.operation_sequence}
-                controller._Controller__pending_queues._pending = {}
+                owner = controller._Controller__child_resumes
+                registry = controller._Controller__pending_queues
+                roots = {pair_id: (str(remote), str(staging))}
+                accepted_id, resume = accept_child(owner, registry, parent, child, pair_id, source=source_identity,
+                                                   floor=(local.session_token, local.generation - 1), remote=remote_token)
+                self.assertEqual(child_id, accepted_id)
+                observe(owner, registry, [child_job(roots, child, pair_id)], roots)
+                statuses = []
+                census = observe(owner, registry, statuses, roots)
+                scan_started = datetime.now()
                 controller._Controller__deferred_queue_intents = {}
                 controller._Controller__reconciled_local_path_pair_ids = {pair_id}
                 controller._Controller__reconciled_remote_path_pair_ids = {pair_id}
                 controller._Controller__scan_authority_tokens = {"local": {pair_id: local_token}, "remote": {pair_id: remote_token}}
                 controller._Controller__lftp.last_status_poll_healthy = True
-                controller._Controller__progress_publication_epoch = 0
-                controller._Controller__private_status_census_snapshot = ((), True, True, 0, None)
+                controller._Controller__progress_publication_epoch = census[3]
+                controller._Controller__private_status_census_snapshot = census
+                controller._Controller__last_lftp_statuses = statuses
                 controller._Controller__lftp_status_cache_expires_at = now + timedelta(seconds=10)
                 controller._Controller__progressive_local_scan_state = SimpleNamespace(
-                    current_root_scan_source_with_started_at=lambda *_: ("local-proof", now - timedelta(seconds=1)),
+                    current_root_scan_source_with_started_at=lambda *_: ("local-proof", scan_started),
                     set_session_token=lambda _: None,
                 )
                 builder = controller._Controller__model_builder
@@ -15999,7 +16005,7 @@ class TestController(unittest.TestCase):
                     self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, result)
                     self.assertEqual(b"complete fixture", retained.read_bytes())
                     self.assertFalse((final / child).exists())
-                    self.assertIs(dispatch, controller._Controller__accepted_child_resumes[child_id])
+                    self.assertIs(resume, owner.get(child_id))
                     self.assertNotIn(child_id, controller._Controller__persist.downloaded_file_names)
                     self.assertEqual({parent_id}, controller._Controller__persist.stopped_file_names)
                     terminal.assert_not_called()
@@ -16009,7 +16015,7 @@ class TestController(unittest.TestCase):
                 self.assertEqual("_finalize_staging_child", move_begin["owner"])
                 self.assertFalse(source.exists())
                 self.assertEqual(b"complete fixture", (final / child).read_bytes())
-                self.assertNotIn(child_id, controller._Controller__accepted_child_resumes)
+                self.assertNotIn(child_id, owner)
                 self.assertIn(child_id, controller._Controller__persist.downloaded_file_names)
                 self.assertNotIn(parent_id, controller._Controller__persist.downloaded_file_names)
                 self.assertEqual({parent_id}, controller._Controller__persist.stopped_file_names)
@@ -16242,12 +16248,12 @@ class TestController(unittest.TestCase):
                         elif interrupt == "retired_child":
                             child_name = root + "/b.bin"
                             controller._Controller__persist.stopped_file_names.add(ModelFile.build_file_id(root, pair_id))
-                            controller._Controller__accepted_child_resumes = {
-                                ModelFile.build_file_id(child_name, pair_id): PendingQueueDispatch(
-                                    time.monotonic(), child_name, pair_id,
-                                    child_resume_parent=root, child_resume_phase="retired",
-                                ),
-                            }
+                            owner = controller._Controller__child_resumes
+                            roots = {pair_id: (str(remote), str(stage))}
+                            pending = controller._Controller__pending_queues
+                            accept_child(owner, pending, root, child_name, pair_id)
+                            observe(owner, pending, [child_job(roots, child_name, pair_id)], roots)
+                            observe(owner, pending, [], roots)
                             self.assertTrue(controller._has_retired_child_resume_route(root, child_name, pair_id))
                             with local.root_scan_admission_lock:
                                 generation = local._ScannerProcess__admit_scan_generation_locked({pair_id})
@@ -26467,12 +26473,12 @@ class TestController(unittest.TestCase):
         alias = ModelFile.build_file_id("alias", file.path_pair_id)
         for case in ("missing", "resolve_error", "bind_refused", "bind_error", "log_error"):
             with self.subTest(case=case), ExitStack() as stack:
-                lexical = PendingQueueDispatch(0, "alias/child", "pair-a", child_resume_parent="alias")
-                canonical = PendingQueueDispatch(0, "canonical/child", "pair-a", child_resume_parent="canonical")
-                peer = PendingQueueDispatch(0, "alias/child", "pair-b", child_resume_parent="alias")
-                receipts = controller._Controller__accepted_child_resumes = {
-                    "lexical": lexical, "canonical": canonical, "peer": peer,
-                }
+                owner = ChildResumeOwner()
+                controller._Controller__child_resumes = owner
+                registry = controller._Controller__pending_queues
+                lexical_id, lexical = accept_child(owner, registry, "alias", "alias/child", "pair-a")
+                canonical_id, canonical = accept_child(owner, registry, "canonical", "canonical/child", "pair-a")
+                peer_id, peer = accept_child(owner, registry, "alias", "alias/child", "pair-b")
                 is_delete = case.startswith("bind")
                 action = Controller.Command.Action.DELETE_LOCAL if is_delete else Controller.Command.Action.STOP
                 command = Controller.Command(action, alias)
@@ -26497,10 +26503,11 @@ class TestController(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, str(error)) if case.endswith("_error") else nullcontext():
                     controller._Controller__process_commands()
 
-                self.assertEqual({"canonical": canonical, "peer": peer}, receipts)
-                self.assertIsNone(lexical.child_resume_parent)
-                self.assertEqual("canonical", canonical.child_resume_parent)
-                self.assertEqual("alias", peer.child_resume_parent)
+                self.assertEqual({canonical_id, peer_id}, set(owner))
+                self.assertIsNone(owner.get(lexical_id))
+                self.assertIsNone(lexical.dispatch.child_resume_parent)
+                self.assertEqual("canonical", canonical.dispatch.child_resume_parent)
+                self.assertEqual("alias", peer.dispatch.child_resume_parent)
                 if case == "missing":
                     callback.on_failure.assert_called_once_with(f"File '{alias}' not found", 404)
                 if case == "bind_refused":
@@ -26517,18 +26524,24 @@ class TestController(unittest.TestCase):
         self.controller._Controller__reconciled_local_path_pair_ids.add(file.path_pair_id)
         self.controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = set()
-        self.controller._Controller__accepted_child_resumes = {child_id: object()}
+        owner = self.controller._Controller__child_resumes
+        pending = self.controller._Controller__pending_queues
+        admitted_id, admitted = accept_child(owner, pending, "folder", "folder/media.bin", file.path_pair_id)
+        self.assertEqual(child_id, admitted_id)
+        peer_id, peer = accept_child(owner, pending, "folder", "folder/media.bin", "pair-b")
+        stale_id, _ = accept_child(owner, pending, "unrelated", "unrelated/old.bin", file.path_pair_id)
+        pending.next_sequence(stale_id)
+        observe(owner, pending, [], {file.path_pair_id: ("/remote/a", "/stage/a"), "pair-b": ("/remote/b", "/stage/b")})
         self.controller.queue_command(Controller.Command(
             Controller.Command.Action.QUEUE, file.file_id, origin="startup_recovery",
         ))
 
-        with patch("controller.controller.revoke_child_resume_receipts", wraps=revoke_child_resume_receipts) as revoke:
-            self.controller._Controller__process_commands()
+        self.controller._Controller__process_commands()
 
-        revoke.assert_called_once()
-        self.assertIsNone(revoke.call_args.args[3])
         self.controller._Controller__lftp.queue.assert_not_called()
-        self.assertIn(child_id, self.controller._Controller__accepted_child_resumes)
+        self.assertIs(admitted, owner.get(child_id))
+        self.assertIs(peer, owner.get(peer_id))
+        self.assertIsNone(owner.get(stale_id))
         self.assertIn(file.file_id, persist.folder_resume_intents)
 
     def test_startup_folder_restart_requires_full_payload_length_for_base_segment_overrun(self):

@@ -273,14 +273,16 @@ def test_real_parser_and_status_gate_stop_membership(frame, settles, outcome):
         assert controller._get_lftp_status_snapshot() is None
         controller._Controller__lftp_owner.status_future.result(timeout=2)
         with patch.object(
-            controller, '_Controller__observe_child_resume_census',
-            wraps=controller._Controller__observe_child_resume_census,
+            controller._Controller__child_resumes, 'observe_census',
+            wraps=controller._Controller__child_resumes.observe_census,
         ) as child_observer:
             snapshot = controller._get_lftp_status_snapshot()
         assert snapshot is not None
         census = controller._Controller__private_status_census_snapshot
-        child_observer.assert_called_once_with(snapshot[0], snapshot[1], census[2])
+        child_observer.assert_called_once()
         assert child_observer.call_args.args[0] is snapshot[0]
+        assert child_observer.call_args.args[1] is census
+        assert census[1] is snapshot[1]
         if settles:
             assert census[2] is True
         assert backend.last_status_parse_outcome == outcome

@@ -88,8 +88,12 @@ from .queue_retry import (
     StagingQueueScanWait as _StagingQueueScanWait, decide_scoped_rescan,
     is_recoverable_initial_local_failure, read_rescan_baselines, scoped_rescan_ack,
 )
+from .child_resume import (
+    CensusRoots, ChildResume, ChildResumeControls, ChildResumeEvidence, ChildResumeOwner, ScanToken,
+    child_census_inventory, child_census_matches,
+)
 from .queue_dispatch_registry import (
-    PendingFinalFolderQueue, PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows, revoke_child_resume_receipts,
+    PendingFinalFolderQueue, PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows,
 )
 from .queue_status_reconciliation import QueueDisposition
 from .queue_trace import (
@@ -438,60 +442,10 @@ class _PathPairTransferBackend(Protocol):
     def set_path_pairs(self, path_pairs: list[PathPair]) -> None: ...
 
 
-def _child_census_inventory(statuses: object, roots: dict) -> Optional[dict]:
-    """Index a complete raw census; unknown path ownership is not absence."""
-    if not isinstance(statuses, list) or not isinstance(roots, dict):
-        return None
-    inventory: dict[tuple[Optional[str], str], list] = {}
-    for status in statuses:
-        if not isinstance(status, LftpJobStatus) or type(status.id) is not int or status.id < 0 or \
-                status.type not in (LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET, LftpJobStatus.Type.MIRROR) or \
-                status.state not in (LftpJobStatus.State.RUNNING, LftpJobStatus.State.QUEUED):
-            return None
-        remote, local = status.remote_path, status.local_path
-        if not isinstance(remote, str) or not posixpath.isabs(remote) or \
-                not isinstance(local, str) or not posixpath.isabs(local):
-            return None
-        remote, local = posixpath.normpath(remote), posixpath.normpath(local)
-        try:
-            owners = [key for key, (rr, _) in roots.items()
-                      if posixpath.commonpath((remote, rr)) == rr]
-            if len(owners) != 1 or owners[0] != status.path_pair_id:
-                return None
-            rr, sr = roots[owners[0]]
-            local_owners = [key for key, (_, staging) in roots.items()
-                            if posixpath.commonpath((local, staging)) == staging]
-            if local_owners != owners or posixpath.commonpath((local, sr)) != sr:
-                return None
-            relative = posixpath.relpath(remote, rr)
-        except (TypeError, ValueError):
-            return None
-        if status.file_id != ModelFile.build_file_id(relative, owners[0]):
-            return None
-        inventory.setdefault((owners[0], relative), []).append(status)
-    return inventory
-
-
-def _child_census_matches_from_inventory(inventory: dict, child: str, pair_id: Optional[str]) -> list:
-    matches = list(inventory.get((pair_id, child), ()))
-    parts = child.split("/")
-    for index in range(1, len(parts)):
-        matches.extend(status for status in inventory.get((pair_id, "/".join(parts[:index])), ())
-                       if status.type == LftpJobStatus.Type.MIRROR)
-    return matches
-
-
-def _child_census_matches(statuses: object, roots: dict, child: str, pair_id: Optional[str]) -> Optional[list]:
-    if pair_id not in roots:
-        return None
-    inventory = _child_census_inventory(statuses, roots)
-    return None if inventory is None else _child_census_matches_from_inventory(inventory, child, pair_id)
-
-
 @dataclass(frozen=True)
 class _NativeChildAuthority:
     boundary: _ChildPublicationBoundary
-    child_resume: PendingQueueDispatch | None = None
+    child_resume: ChildResume | None = None
 
 
 class _PathPairRuntimeRestoreError(ControllerError):
@@ -1104,7 +1058,7 @@ class Controller:
         overlaps = ScopedOwnerOverlap(pair_id, (name,), include_unscoped=True)
         owner_ids = set(self.__deferred_queue_intents) | self.__pending_command_dispatch_file_ids
         owner_ids.discard(file_id)
-        owner_ids.update(self.__pending_queues, self.__accepted_child_resumes)
+        owner_ids.update(self.__pending_queues, self.__child_resumes)
         if own_dispatch:
             owner_ids.discard(file_id)
         with self.__command_queue.mutex:
@@ -1415,6 +1369,7 @@ class Controller:
         self.__command_processes = CommandProcesses(self.wake_process, self._MAX_CONCURRENT_COMMAND_PROCESSES)
         self.__lftp_owner = LftpOperationOwner(lambda: self.wake_process())
         self.__pending_queues = QueueDispatchRegistry()
+        self.__transfer_lifecycle_epochs: dict[str, int] = {}
         self.__native_child_recovery = NativeChildRecovery[_NativeChildAuthority](self.wake_process)
         self.__target_archive_trace_logger = self.logger.getChild("TargetArchiveTrace")
         self.__target_archive_trace_file_id = os.environ.get("SEEDSYNC_TARGET_ARCHIVE_TRACE_FILE_ID")
@@ -1658,7 +1613,7 @@ class Controller:
         # Diagnostic-only lineage for the current PTY status poll.  It is
         # intentionally ephemeral and never participates in transfer state.
         self.__lftp_status_poll_correlation = None
-        self.__accepted_child_resumes: dict[str, PendingQueueDispatch] = {}
+        self.__child_resumes = ChildResumeOwner()
 
         # Keep track of active command processes
         self.__startup_recovery_done = False
@@ -1912,7 +1867,7 @@ class Controller:
                 if child_context is not None and isinstance(self.__lftp, Lftp):
                     try:
                         statuses, healthy, complete = self.__lftp._status_with_private_census()
-                        matches = _child_census_matches(statuses, *child_context)
+                        matches = child_census_matches(statuses, *child_context)
                         pre_census_clear = healthy is True and complete is True and matches == []
                     except Exception:
                         pass
@@ -2021,7 +1976,7 @@ class Controller:
             self.__pending_queues.sequence(operation.file_id) == operation.operation_sequence
         )
 
-    def __child_census_roots(self) -> dict:
+    def __child_census_roots(self) -> CensusRoots:
         pairs = self.__path_pairs_by_id
         roots = {key: (getattr(pair, "remote_path", None), self.__get_staging_path(key))
                  for key, pair in pairs.items()}
@@ -2034,91 +1989,57 @@ class Controller:
         return {key: (posixpath.normpath(remote), posixpath.normpath(staging))
                 for key, (remote, staging) in roots.items()}
 
-    def __observe_child_resume_census(self, statuses: object, healthy: object, complete: object) -> None:
-        """Advance only receipts with an attributable running job then complete absence."""
-        intents = getattr(self, "_Controller__accepted_child_resumes", None)
-        if not isinstance(intents, dict) or not intents:
-            return
-        try:
-            roots = self.__child_census_roots()
-        except Exception:
-            intents.clear()
-            return
-        inventory = _child_census_inventory(statuses, roots) if healthy is True and complete is True else None
-        for file_id, dispatch in tuple(intents.items()):
-            matches = _child_census_matches_from_inventory(inventory, dispatch.name, dispatch.path_pair_id) \
-                if inventory is not None and dispatch.path_pair_id in roots else None
-            if matches is None or self.__pending_queues.sequence(file_id) != dispatch.operation_sequence or \
-                    time.monotonic() - dispatch.accepted_at_monotonic > 3600:
-                intents.pop(file_id, None)
-                continue
-            if dispatch.child_resume_phase == "admitted":
-                if len(matches) == 1 and matches[0].type in (LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET):
-                    identity = (matches[0].id, matches[0].type.value)
-                    if dispatch.child_resume_job is not None and dispatch.child_resume_job != identity:
-                        intents.pop(file_id, None)
-                        continue
-                    dispatch.child_resume_job = identity
-                    if matches[0].state == LftpJobStatus.State.RUNNING:
-                        dispatch.child_resume_phase = "running"
-                elif matches:
-                    intents.pop(file_id, None)
-            elif dispatch.child_resume_phase == "running":
-                if not matches:
-                    dispatch.child_resume_phase = "retired"
-                    dispatch.child_resume_retired_at = datetime.now()
-                elif len(matches) != 1 or matches[0].state != LftpJobStatus.State.RUNNING or \
-                        (matches[0].id, matches[0].type.value) != dispatch.child_resume_job:
-                    intents.pop(file_id, None)
-            elif matches:
-                intents.pop(file_id, None)
+    def __child_resume_controls(self, scope: PlacementCommandScope, file_id: str) -> ChildResumeControls:
+        return ChildResumeControls(
+            self.__pending_queues.sequence(file_id),
+            self.__transfer_lifecycle_epochs.get(ModelFile.build_file_id(scope.root, scope.pair_id), 0),
+            self.__path_pair_refresh_generation,
+            self.__is_explicitly_stopped(scope.root, scope.pair_id),
+            self.__is_explicitly_stopped(scope.child, scope.pair_id),
+            file_id in self.__pending_queues or file_id in self.__deferred_queue_intents or
+            file_id in self.__pending_command_dispatch_file_ids,
+        )
 
-    def __accept_child_resume(self, file_id: str, dispatch: Optional[PendingQueueDispatch]) -> None:
-        """Retain only an accepted, still-current explicit child Queue in memory."""
-        if not isinstance(dispatch, PendingQueueDispatch) or dispatch.child_resume_parent is None or \
-                type(dispatch.child_resume_parent_epoch) is not int or \
-                dispatch.child_resume_source_identity is None:
-            return
-        epochs = getattr(self, "_Controller__transfer_lifecycle_epochs", {})
-        parent_id = ModelFile.build_file_id(dispatch.child_resume_parent, dispatch.path_pair_id)
-        if (not self.__pending_queues.owns(file_id, dispatch) or
-                epochs.get(parent_id, 0) != dispatch.child_resume_parent_epoch or
-                getattr(self, "_Controller__path_pair_refresh_generation", None) != dispatch.child_resume_refresh_generation or
-                not self.__is_explicitly_stopped(dispatch.child_resume_parent, dispatch.path_pair_id)):
-            return
-        tokens = getattr(self, "_Controller__scan_authority_tokens", {})
-        local_tokens = tokens.get("local") if isinstance(tokens, dict) else None
-        remote_tokens = tokens.get("remote") if isinstance(tokens, dict) else None
-        local = local_tokens.get(dispatch.path_pair_id) if isinstance(local_tokens, dict) else None
-        remote = remote_tokens.get(dispatch.path_pair_id) if isinstance(remote_tokens, dict) else None
-        if local is None:
-            # A sibling scan error at startup can leave the pair without an
-            # acknowledgement. An exact parent proof supplies the generation
-            # floor. Finalization still requires a newer, post-retirement scan.
-            try:
-                root = self.__model.get_file(parent_id)
-            except ModelError:
-                return
-            root_proof = self.__current_local_root_scan_proof(root)
-            if root_proof is None:
-                return
-            local = root_proof[1:]
-        if not all(isinstance(token, tuple) and len(token) == 2 and type(token[0]) is str and
-                   bool(token[0]) and type(token[1]) is int for token in (local, remote)):
-            return
-        dispatch.child_resume_scan_tokens = (local, remote)
-        dispatch.child_resume_accepted_at = datetime.now()
-        intents = getattr(self, "_Controller__accepted_child_resumes", None)
-        if not isinstance(intents, dict):
-            intents = {}
-            self.__accepted_child_resumes = intents
-        now = time.monotonic()
-        for old_id, old in tuple(intents.items()):
-            if now - old.accepted_at_monotonic > 3600:
-                intents.pop(old_id, None)
-        if len(intents) >= 1024 and file_id not in intents:
-            intents.pop(min(intents, key=lambda key: intents[key].accepted_at_monotonic), None)
-        intents[file_id] = dispatch
+    def __child_resume_evidence(self, scope: PlacementCommandScope, file_id: str) -> ChildResumeEvidence:
+        pair = scope.pair_id
+        tokens = self.__scan_authority_tokens
+        scanner = self.__local_scan_process
+        return ChildResumeEvidence(
+            self.__child_resume_controls(scope, file_id), self.__last_lftp_statuses, self.__private_status_census_snapshot,
+            self.__lftp_status_cache_expires_at, self.__progress_publication_epoch,
+            getattr(self.__lftp, "last_status_poll_healthy", False) is True and not self.__lftp_status_poll_retry_active,
+            pair in self.__reconciled_local_path_pair_ids, pair in self.__reconciled_remote_path_pair_ids,
+            tokens["local"].get(pair), tokens["remote"].get(pair), (scanner.session_token, scanner.generation),
+        )
+
+    def __child_resume_origin(self, scope: PlacementCommandScope) -> tuple[SystemFile, str, int] | None:
+        try:
+            parent = self.__model.get_file(ModelFile.build_file_id(scope.root, scope.pair_id))
+        except ModelError:
+            return None
+        return self.__current_local_root_scan_proof(parent)
+
+    def __child_resume_baseline(self, scope: PlacementCommandScope) -> ScanToken | None:
+        origin = self.__child_resume_origin(scope)
+        return origin[1:] if origin is not None else None
+
+    def __read_child_resume_scan(
+            self, scope: PlacementCommandScope, token: ScanToken, root_mode: bool,
+    ) -> tuple[object, datetime] | None:
+        proof = self.__child_resume_origin(scope) if root_mode else None
+        if root_mode and (proof is None or proof[1:] != token):
+            return None
+        source = self.__progressive_local_scan_state.current_root_scan_source_with_started_at(
+            scope.pair_id, scope.root, *token,
+        )
+        if not isinstance(source, tuple) or len(source) != 2:
+            return None
+        if proof is not None:
+            return source if source[0] is proof[0] else None
+        parent_id = ModelFile.build_file_id(scope.root, scope.pair_id)
+        return source if self.__model_builder.has_current_local_root_scan_proof(
+            parent_id, *token, expected_source=source[0],
+        ) is True else None
 
     def _observe_automatic_placement(
             self, file: ModelFile, regular_proof: dict[str, object] | None,
@@ -2181,185 +2102,10 @@ class Controller:
             yield _PlacementControls(self.__command_queue.queue, processes, processes.admissions.parked_commands(),
                                      self.__is_explicitly_stopped)
 
-    def __child_resume_root_proof(
-            self, root: str, pair_id: Optional[str], dispatch: PendingQueueDispatch,
-    ) -> Optional[tuple[SystemFile, str, int, datetime]]:
-        """Return the exact post-retirement root witness for a stopped child receipt."""
-        baseline = dispatch.child_resume_scan_tokens
-        retired = dispatch.child_resume_retired_at
-        if (not isinstance(baseline, tuple) or len(baseline) != 2 or
-                not isinstance(baseline[0], tuple) or len(baseline[0]) != 2 or
-                not isinstance(retired, datetime)):
-            return None
-        try:
-            parent_id = ModelFile.build_file_id(root, pair_id)
-            parent = self.__model.get_file(parent_id)
-            proof = self.__current_local_root_scan_proof(parent)
-            if not isinstance(proof, tuple) or len(proof) != 3:
-                return None
-            source, session, generation = proof
-            scanner = self.__local_scan_process
-            if (session != baseline[0][0] or type(generation) is not int or
-                    type(baseline[0][1]) is not int or generation <= baseline[0][1] or
-                    scanner.session_token != session or scanner.generation != generation):
-                return None
-            current = self.__progressive_local_scan_state.current_root_scan_source_with_started_at(
-                pair_id, root, session, generation,
-            )
-            if (not isinstance(current, tuple) or len(current) != 2 or current[0] is not source or
-                    not isinstance(current[1], datetime) or current[1].tzinfo is not None or
-                    current[1] > datetime.now() or current[1] <= retired):
-                return None
-            return source, session, generation, current[1]
-        except Exception:
-            return None
-
-    def _has_retired_child_resume_route(
-            self, root: str, child: str, pair_id: Optional[str],
-    ) -> bool:
-        """Route only an exact retired manual child receipt to the guarded finalizer."""
-        dispatch = getattr(self, "_Controller__accepted_child_resumes", {}).get(
-            ModelFile.build_file_id(child, pair_id),
-        )
-        return (isinstance(dispatch, PendingQueueDispatch) and
-                dispatch.child_resume_parent == root and dispatch.name == child and
-                dispatch.path_pair_id == pair_id and dispatch.child_resume_phase == "retired" and
+    def _has_retired_child_resume_route(self, root: str, child: str, pair_id: str | None) -> bool:
+        return (self.__child_resumes.retired(ModelFile.build_file_id(child, pair_id),
+                                            PlacementCommandScope(root, child, pair_id)) and
                 self.__is_explicitly_stopped(root, pair_id))
-
-    def __child_resume_current(
-            self, root: str, child: str, pair_id: Optional[str], dispatch: PendingQueueDispatch,
-            *, require_candidate: bool,
-    ) -> bool:
-        """Fail closed unless accepted child ownership and source proof remain current."""
-        file_id = ModelFile.build_file_id(child, pair_id)
-        parent_id = ModelFile.build_file_id(root, pair_id)
-        intents = getattr(self, "_Controller__accepted_child_resumes", {})
-        epochs = getattr(self, "_Controller__transfer_lifecycle_epochs", {})
-        pending = self.__pending_queues
-        deferred = getattr(self, "_Controller__deferred_queue_intents", {})
-        command_pending = getattr(self, "_Controller__pending_command_dispatch_file_ids", set())
-        statuses = getattr(self, "_Controller__last_lftp_statuses", None)
-        census = getattr(self, "_Controller__private_status_census_snapshot", None)
-        expires = getattr(self, "_Controller__lftp_status_cache_expires_at", None)
-        if (not isinstance(intents, dict) or intents.get(file_id) is not dispatch or
-                dispatch.child_resume_parent != root or dispatch.name != child or dispatch.path_pair_id != pair_id or
-                self.__pending_queues.sequence(file_id) != dispatch.operation_sequence or
-                epochs.get(parent_id, 0) != dispatch.child_resume_parent_epoch or
-                getattr(self, "_Controller__path_pair_refresh_generation", None) != dispatch.child_resume_refresh_generation or
-                not self.__is_explicitly_stopped(root, pair_id) or self.__is_explicitly_stopped(child, pair_id) or
-                file_id in pending or
-                not isinstance(deferred, dict) or file_id in deferred or
-                not isinstance(command_pending, set) or file_id in command_pending or statuses is None or
-                pair_id not in self.__reconciled_remote_path_pair_ids or
-                getattr(self.__lftp, "last_status_poll_healthy", False) is not True or
-                getattr(self, "_Controller__lftp_status_poll_retry_active", False) or
-                not isinstance(census, tuple) or len(census) != 5 or not isinstance(census[0], tuple) or
-                census[1] is not True or census[2] is not True or
-                census[3] != getattr(self, "_Controller__progress_publication_epoch", 0) or
-                not isinstance(expires, datetime) or datetime.now() > expires):
-            return False
-        baseline = dispatch.child_resume_scan_tokens
-        tokens = getattr(self, "_Controller__scan_authority_tokens", {})
-        if not isinstance(baseline, tuple) or len(baseline) != 2 or not isinstance(tokens, dict):
-            return False
-        local = tokens.get("local", {}).get(pair_id)
-        remote = tokens.get("remote", {}).get(pair_id)
-        previous = baseline[0]
-        pair_local = pair_id in self.__reconciled_local_path_pair_ids
-        root_proof = None if pair_local else self.__child_resume_root_proof(root, pair_id, dispatch)
-        if ((pair_local and (not isinstance(local, tuple) or len(local) != 2 or
-                             local[0] != previous[0] or type(local[1]) is not int or
-                             local[1] <= previous[1])) or
-                (not pair_local and root_proof is None) or
-                not isinstance(remote, tuple) or len(remote) != 2 or not isinstance(remote[0], str) or
-                not remote[0] or type(remote[1]) is not int or
-                dispatch.child_resume_phase != "retired" or
-                not isinstance(dispatch.child_resume_retired_at, datetime) or
-                time.monotonic() - dispatch.accepted_at_monotonic > 3600):
-            return False
-        matches = _child_census_matches(statuses, self.__child_census_roots(), child, pair_id)
-        if matches != [] or self.__model_builder.get_remote_resume_source_identity(child, pair_id) != \
-                dispatch.child_resume_source_identity:
-            return False
-        builder = self.__model_builder
-        local_scanner = getattr(self, "_Controller__local_scan_process", None)
-        session = getattr(local_scanner, "session_token", None)
-        generation = getattr(local_scanner, "generation", None)
-        accumulator = getattr(self, "_Controller__progressive_local_scan_state", None)
-        read_source = getattr(accumulator, "current_root_scan_source_with_started_at", None)
-        if (type(session) is not str or not session or type(generation) is not int or
-                (pair_local and local != (session, generation)) or not callable(read_source)):
-            return False
-        source = read_source(pair_id, root, session, generation)
-        if (not isinstance(source, tuple) or len(source) != 2 or
-                not isinstance(source[1], datetime) or source[1].tzinfo is not None or
-                source[1] > datetime.now() or source[1] <= dispatch.child_resume_retired_at or
-                builder.has_current_local_root_scan_proof(parent_id, session, generation,
-                                                          expected_source=source[0]) is not True):
-            return False
-        if require_candidate:
-            relative = child[len(root) + 1:]
-            if builder.get_finalizable_staging_leaf_candidate_reason(parent_id, relative) != "match":
-                return False
-        return True
-
-    def __child_resume_receipt(self, child: str, pair_id: Optional[str], dispatch: PendingQueueDispatch) -> tuple:
-        """Snapshot already-validated ownership and scan witnesses before copy."""
-        tokens = self.__scan_authority_tokens
-        scanner = self.__local_scan_process
-        return (
-            self.__private_status_census_snapshot, self.__last_lftp_statuses,
-            self.__lftp_status_cache_expires_at, self.__progress_publication_epoch,
-            tokens["local"].get(pair_id), tokens["remote"][pair_id],
-            scanner.session_token, scanner.generation, dispatch.child_resume_retired_at,
-            pair_id not in self.__reconciled_local_path_pair_ids,
-            None if pair_id in self.__reconciled_local_path_pair_ids else
-            self.__child_resume_root_proof(dispatch.child_resume_parent, pair_id, dispatch),
-        )
-
-    def __child_resume_receipt_current(
-            self, root: str, child: str, pair_id: Optional[str],
-            dispatch: PendingQueueDispatch, receipt: tuple,
-    ) -> bool:
-        """Recheck bounded identities under the publication lock without a census walk."""
-        file_id = ModelFile.build_file_id(child, pair_id)
-        parent_id = ModelFile.build_file_id(root, pair_id)
-        (census, statuses, expires, epoch, local_token, remote_token,
-         session, generation, retired_at, root_mode, root_proof) = receipt
-        tokens = self.__scan_authority_tokens
-        scanner = self.__local_scan_process
-        if (self.__accepted_child_resumes.get(file_id) is not dispatch or
-                self.__pending_queues.sequence(file_id) != dispatch.operation_sequence or
-                self.__transfer_lifecycle_epochs.get(parent_id, 0) != dispatch.child_resume_parent_epoch or
-                self.__path_pair_refresh_generation != dispatch.child_resume_refresh_generation or
-                self.__private_status_census_snapshot is not census or self.__last_lftp_statuses is not statuses or
-                self.__lftp_status_cache_expires_at != expires or datetime.now() > expires or
-                self.__progress_publication_epoch != epoch or
-                tokens["local"].get(pair_id) != local_token or tokens["remote"].get(pair_id) != remote_token or
-                dispatch.child_resume_phase != "retired" or dispatch.child_resume_retired_at != retired_at or
-                time.monotonic() - dispatch.accepted_at_monotonic > 3600 or
-                scanner.session_token != session or scanner.generation != generation or
-                file_id in self.__pending_queues or file_id in self.__deferred_queue_intents or
-                file_id in self.__pending_command_dispatch_file_ids or
-                pair_id not in self.__reconciled_remote_path_pair_ids or
-                getattr(self.__lftp, "last_status_poll_healthy", False) is not True or
-                getattr(self, "_Controller__lftp_status_poll_retry_active", False)):
-            return False
-        if root_mode:
-            current_proof = self.__child_resume_root_proof(root, pair_id, dispatch)
-            if (root_proof is None or current_proof is None or current_proof[0] is not root_proof[0] or
-                    current_proof[1:] != root_proof[1:]):
-                return False
-        elif pair_id not in self.__reconciled_local_path_pair_ids:
-            return False
-        source = self.__progressive_local_scan_state.current_root_scan_source_with_started_at(
-            pair_id, root, session, generation,
-        )
-        return (isinstance(source, tuple) and len(source) == 2 and
-                isinstance(source[1], datetime) and source[1] > retired_at and
-                self.__model_builder.has_current_local_root_scan_proof(
-                    parent_id, session, generation, expected_source=source[0],
-                ) is True)
 
     def __clear_accepted_queue_stop(
             self, file: ModelFile, stopped_marked: bool, *, operation_sequence: int | None = None,
@@ -2811,7 +2557,14 @@ class Controller:
 
     def __retain_lftp_child_resume(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
         try:
-            self.__accept_child_resume(file_id, dispatch)
+            if dispatch.child_resume_parent is not None:
+                scope = PlacementCommandScope(dispatch.child_resume_parent, dispatch.name, dispatch.path_pair_id)
+                tokens = self.__scan_authority_tokens
+                self.__child_resumes.accept(
+                    file_id, scope, dispatch, self.__pending_queues, self.__child_resume_controls(scope, file_id),
+                    tokens["local"].get(scope.pair_id), tokens["remote"].get(scope.pair_id),
+                    partial(self.__child_resume_baseline, scope),
+                )
         except Exception:
             self.logger.warning("Unable to retain child resume authority", exc_info=True)
 
@@ -3042,12 +2795,13 @@ class Controller:
                 if result.healthy is True and result.positive is True else None
             )
             try:
-                self.__observe_child_resume_census(result.statuses, result.healthy, result.complete)
+                self.__child_resumes.observe_census(
+                    result.statuses, self.__private_status_census_snapshot,
+                    self.__child_census_roots, self.__pending_queues.sequence,
+                )
             except Exception:
                 # Receipt bookkeeping is optional and must not suppress Stop settlement.
-                intents = getattr(self, "_Controller__accepted_child_resumes", None)
-                if isinstance(intents, dict):
-                    intents.clear()
+                self.__child_resumes.clear()
                 self.logger.warning("Unable to update child receipt from status census", exc_info=True)
             try:
                 self.__settle_stops_from_snapshot(census, result.healthy, epoch, result.complete)
@@ -3063,9 +2817,7 @@ class Controller:
     def __clear_lftp_status_authority(self) -> None:
         self.__private_status_census_snapshot = None
         self.__positive_status_rows = None
-        intents = getattr(self, "_Controller__accepted_child_resumes", None)
-        if isinstance(intents, dict):
-            intents.clear()
+        self.__child_resumes.clear()
 
     def _lftp_status_future_state(self) -> str:
         return self.__lftp_owner.status_state()
@@ -3879,8 +3631,6 @@ class Controller:
                 self.__model.clear_active_progress_overlays()
             self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
             self.__retire_lftp_status_future_locked()
-        if not hasattr(self, "_Controller__transfer_lifecycle_epochs"):
-            self.__transfer_lifecycle_epochs = {}
         self.__transfer_lifecycle_epochs[file_id] = self.__transfer_lifecycle_epochs.get(file_id, 0) + 1
         def belongs(child_id: str) -> bool:
             if child_id.startswith(file_id + "/"):
@@ -3893,11 +3643,7 @@ class Controller:
             return isinstance(root, list) and isinstance(child, list) and len(root) == len(child) == 2 and \
                 root[0] == child[0] and isinstance(root[1], str) and isinstance(child[1], str) and \
                 child[1].startswith(root[1] + "/")
-        intents = getattr(self, "_Controller__accepted_child_resumes", {})
-        if isinstance(intents, dict):
-            for child_id in tuple(intents):
-                if child_id == file_id or belongs(child_id):
-                    intents.pop(child_id, None)
+        self.__child_resumes.invalidate_lifecycle(lambda child_id: child_id == file_id or belongs(child_id))
         counts = getattr(self, "_Controller__child_final_move_failure_counts", {})
         due = getattr(self, "_Controller__child_final_move_retry_due", {})
         if not isinstance(counts, dict) or not isinstance(due, dict):
@@ -4586,7 +4332,7 @@ class Controller:
         self.logger.debug("Starting controller")
         # A restarted controller must not reuse scan authority from an earlier
         # process generation.
-        self.__accepted_child_resumes = {}
+        self.__child_resumes.clear()
         self.__reconciled_local_path_pair_ids = set()
         self.__reconciled_remote_path_pair_ids = set()
         self.__current_process_final_publication_file_ids = set()
@@ -8055,9 +7801,8 @@ class Controller:
             attempt.scope.child, attempt.scope.pair_id, result, request_active_scan=request_active_scan,
         )
         child_resume = attempt.authority.child_resume if attempt.authority is not None else None
-        if (result is MoveFromStagingResult.COMPLETED and child_resume is not None
-                and self.__accepted_child_resumes.get(file_id) is child_resume):
-            self.__accepted_child_resumes.pop(file_id)
+        if result is MoveFromStagingResult.COMPLETED and child_resume is not None:
+            self.__child_resumes.consume(file_id, child_resume)
 
     def __reset_settled_retirement(self, name: str, path_pair_id: Optional[str]) -> None:
         resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
@@ -9210,26 +8955,31 @@ class Controller:
         if type(max_failures) is not int:
             max_failures = 4
         parent_stopped = self.__is_explicitly_stopped(root_name, path_pair_id)
-        child_resumes = getattr(self, "_Controller__accepted_child_resumes", {})
-        child_resume = child_resumes.get(child_file_id) if isinstance(child_resumes, dict) else None
+        scope = PlacementCommandScope(root_name, child_name, path_pair_id)
+        child_resume = self.__child_resumes.get(child_file_id)
+        resume_receipt = None
         authority_unknown = False
-        try:
-            resume_authorized = parent_stopped and isinstance(child_resume, PendingQueueDispatch) and \
-                self.__child_resume_current(root_name, child_name, path_pair_id, child_resume, require_candidate=True)
-            resume_receipt = self.__child_resume_receipt(child_name, path_pair_id, child_resume) if resume_authorized else None
-        except Exception:
-            resume_authorized = False
-            resume_receipt = None
-            authority_unknown = True
+        read_scan = partial(self.__read_child_resume_scan, scope)
+        if parent_stopped and child_resume is not None:
+            try:
+                builder = self.__model_builder
+                resume_receipt = self.__child_resumes.authorize(
+                    child_file_id, scope, self.__child_resume_evidence(scope, child_file_id), read_scan,
+                    lambda: builder.get_remote_resume_source_identity(child_name, path_pair_id),
+                    lambda: builder.get_finalizable_staging_leaf_candidate_reason(
+                        ModelFile.build_file_id(root_name, path_pair_id), relative_path,
+                    ) == "match",
+                )
+            except Exception:
+                authority_unknown = True
+        resume_authorized = resume_receipt is not None
         # Diagnostic only: expose the receipt already consulted above; never
         # repeat the authority check or let tracing alter the decision.
         if parent_stopped:
             try:
                 trace = getattr(self.__context, "breadcrumb_trace", None)
                 if _breadcrumb_effectively_enabled(trace, "finalization.child", "info"):
-                    phase = getattr(child_resume, "child_resume_phase", None)
-                    phase = phase if phase in ("admitted", "running", "retired") else (
-                        "missing" if child_resume is None else "unknown")
+                    phase = child_resume.phase if child_resume is not None else "missing"
                     correlation = "child:" + opaque_trace_correlation(child_file_id)
                     self.__record_breadcrumb(
                         stage="finalization_child", message="child_resume_authority",
@@ -9315,7 +9065,7 @@ class Controller:
                 )
 
             def resume_still_authorized() -> bool:
-                if not resume_authorized or child_resume is None or resume_receipt is None:
+                if resume_receipt is None:
                     return False
                 try:
                     current = os.lstat(anchored_source)
@@ -9327,17 +9077,16 @@ class Controller:
                             continue
                         return False
                     return (self.__child_copy_source_identity(current) == source_identity and
-                            (current.st_size, current.st_mtime_ns // 1_000_000_000) == child_resume.child_resume_source_identity and
-                            self.__child_resume_receipt_current(root_name, child_name, path_pair_id,
-                                                                child_resume, resume_receipt))
+                            (current.st_size, current.st_mtime_ns // 1_000_000_000) == resume_receipt.resume.source_identity and
+                            self.__child_resumes.current(child_file_id, resume_receipt,
+                                                         self.__child_resume_evidence(scope, child_file_id), read_scan))
                 except Exception:
                     return False
 
             return (
                 (staging_root, final_root, anchored_source, anchored_destination),
                 _ChildPublicationBoundary(
-                    self._placement_fence(PlacementCommandScope(root_name, child_name, path_pair_id),
-                                          expected_stage_source),
+                    self._placement_fence(scope, expected_stage_source),
                     stopped_parent_authorized=resume_still_authorized if resume_authorized else None,
                     copy_preparation=self.__copy_ownership.child_attempt(
                         path_pair_id, root_name, child_file_id,
@@ -9389,9 +9138,8 @@ class Controller:
                                 handed_off = True
                                 self.wake_process()
                             return result
-                        if (resume_authorized and result == Controller.MoveFromStagingResult.COMPLETED and
-                                child_resumes.get(child_file_id) is child_resume):
-                            child_resumes.pop(child_file_id, None)
+                        if resume_receipt is not None and result == Controller.MoveFromStagingResult.COMPLETED:
+                            self.__child_resumes.consume(child_file_id, resume_receipt.resume)
             except Exception:
                 result = Controller.MoveFromStagingResult.FAILED
             self.__record_staging_child_result(child_name, path_pair_id, result, max_failures=max_failures)
@@ -9677,7 +9425,7 @@ class Controller:
         ) for file_id in busy):
             return False
         if any(overlaps_or_unknown(file_id) for file_id in self.__deferred_queue_intents) or \
-                any(overlaps_or_unknown(file_id) for file_id in self.__accepted_child_resumes):
+                any(overlaps_or_unknown(file_id) for file_id in self.__child_resumes):
             return False
         if any(map(overlaps_or_unknown, self.__lftp_owner.non_status_file_ids())):
             return False
@@ -9689,7 +9437,7 @@ class Controller:
             return False
         try:
             roots = self.__child_census_roots()
-            inventory = _child_census_inventory(self.__last_lftp_statuses, roots)
+            inventory = child_census_inventory(self.__last_lftp_statuses, roots)
             if inventory is None:
                 return False
             mounts = self.__linux_mountinfo_roots()
@@ -9721,7 +9469,7 @@ class Controller:
             return None
         busy = self.__path_pair_busy_file_ids_locked(pair_id)
         final_sources = getattr(self, "_final_presentation_sources", None)
-        for file_ids in (self.__deferred_queue_intents, self.__accepted_child_resumes,
+        for file_ids in (self.__deferred_queue_intents, self.__child_resumes,
                          final_sources.file_ids() if final_sources else (), self.__move_retry_due):
             busy.update(file_id for file_id in file_ids if self.__file_id_targets_path_pair(file_id, pair_id))
         for file_id in self.__lftp_owner.non_status_file_ids():
@@ -9754,7 +9502,7 @@ class Controller:
             publication_controls=publication_controls,
         )
         busy.update(self.__deferred_queue_intents)
-        busy.update(self.__accepted_child_resumes)
+        busy.update(self.__child_resumes)
         if any(map(overlaps, busy)):
             return True
         return any(file_id is None or overlaps(file_id) for file_id in self.__lftp_owner.non_status_file_ids())
@@ -10508,7 +10256,7 @@ class Controller:
             # The named-pair snapshot already includes matching pending dispatches.
             busy_ids.update(self.__pending_queues)
         busy_ids.update(self.__deferred_queue_intents)
-        busy_ids.update(getattr(self, "_Controller__accepted_child_resumes", {}))
+        busy_ids.update(self.__child_resumes)
         busy_ids.update(file_id for file_id in self.__lftp_owner.non_status_file_ids() if file_id is not None)
         return startup_recovery_paths(busy_ids, path_pair_id)
 
@@ -13608,8 +13356,9 @@ class Controller:
                     self.record_queue_ingress_phase(getattr(command, "queue_ingress_token", None), "dequeued")
                 except BaseException:
                     pass
+            startup_queue = command.action == Controller.Command.Action.QUEUE and command.origin == "startup_recovery"
             ingress = (command.action.name, command.filename, command.delete_identity) \
-                if command_affects_transfer_paths(command) else None
+                if command_affects_transfer_paths(command) and not startup_queue else None
             resolved = None
             bound = True
             try:
@@ -13624,13 +13373,12 @@ class Controller:
                         bound = self.__command_processes.admissions.bind_file(command, file.file_id)
                 if bound:
                     command_trace.stamp(timing, "model_resolved_ns")
-                    if ingress is not None and file is not None and command.origin != "startup_recovery":
+                    if ingress is not None and file is not None:
                         resolved = file.full_path, file.path_pair_id
             finally:
                 # The captured ingress aliases still revoke when resolution or Delete binding fails.
                 if ingress is not None:
-                    revoke_child_resume_receipts(getattr(self, "_Controller__accepted_child_resumes", {}),
-                                                 pending_queue_dispatches, ingress, resolved)
+                    self.__child_resumes.revoke(pending_queue_dispatches, ingress, resolved)
             if not bound:
                 _notify_failure(command, "Controller is busy", 503, file)
                 continue
