@@ -4693,13 +4693,13 @@ class Controller:
                     return tuple(root for key, pair in self.__path_pairs_by_id.items() if key != path_pair_id and pair.enabled
                                  for root in (self.__get_staging_path(key), pair.local_path))
 
-                proof = directory_merge.prepare_flat_merge(
+                proof = directory_merge.prepare_merge(
                     name, src, dst, staging_path, final_path, peer_roots,
                     lambda: self.__model_builder.get_remote_source_root(trace_file_id), automatic.copy_placement,
                     self._collisions.claim,
                 )
                 if proof is not None:
-                    merge_preflight = directory_merge.FlatMergeCommit(
+                    merge_preflight = directory_merge.MergeCommit(
                         proof, automatic.bind_merge_namespace, automatic.publish_no_replace,
                     )
             # The publisher rechecks captured Stage evidence before mutation.
@@ -4725,7 +4725,7 @@ class Controller:
                 )
 
             result = move.publish(retirement, getattr(self.__local_scan_process, "generation", None), self._collisions,
-                                  collision_proof=require_collision_proof, merge=merge, flat=merge_preflight)
+                                  collision_proof=require_collision_proof, merge=merge, planned=merge_preflight)
             if isinstance(result, placement_publication.MergedDirectorySync):
                 assert retired_collision is not None
                 return self.__schedule_stage_merge(

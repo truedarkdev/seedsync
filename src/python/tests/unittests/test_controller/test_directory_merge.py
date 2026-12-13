@@ -20,7 +20,7 @@ def flat_merge(tmp_path):
     final.mkdir(parents=True)
     (source / "selected.bin").write_bytes(b"selected")
     (final / "already.bin").write_bytes(b"existing")
-    scope = directory_merge.FlatMergeScope(str(source), str(final), str(source.parent), str(final.parent), ())
+    scope = directory_merge.MergeScope(str(source), str(final), str(source.parent), str(final.parent), ())
     remote = SystemFile("split", 16, True)
     remote.add_child(SystemFile("selected.bin", 8))
     remote.add_child(SystemFile("already.bin", 8))
@@ -30,14 +30,14 @@ def flat_merge(tmp_path):
 @pytest.mark.parametrize("change", ["stage", "final", "stage-leaf", "final-leaf", "mount"])
 def test_flat_merge_preflight_rejects_late_namespace_changes(flat_merge, monkeypatch, change):
     source, final, scope, artifacts = flat_merge
-    witness = directory_merge.read_flat_merge_preflight(scope, artifacts, lambda: False)
+    witness = directory_merge.read_merge_preflight(scope, artifacts, lambda: False)
     assert witness is not None and witness.is_current()
-    assert witness.children == ("selected.bin",)
+    assert tuple(entry.name for entry in witness.root.children) == ("selected.bin",)
     if change in ("stage", "final"):
         root = source if change == "stage" else final
         root.rename(root.with_name("old-split"))
         root.mkdir()
-        assert not witness.parents_are_current()
+        assert not witness.root.same_directories()
     elif change == "stage-leaf":
         replacement = source.parent / "replacement"
         replacement.write_bytes(b"replacement")
@@ -69,7 +69,7 @@ def test_flat_merge_preflight_leaves_other_shapes_to_existing_route(flat_merge, 
     elif kind == "limit":
         monkeypatch.setattr(directory_merge, "_MAX_REUSED_NAMES", 1)
         (source / "another.bin").touch()
-    assert directory_merge.read_flat_merge_preflight(scope, artifacts, lambda: False) is None
+    assert directory_merge.read_merge_preflight(scope, artifacts, lambda: False) is None
 
 
 def test_flat_merge_checks_temporary_stage_names_and_preserves_real_lftp_payload(flat_merge):
@@ -77,16 +77,16 @@ def test_flat_merge_checks_temporary_stage_names_and_preserves_real_lftp_payload
     temporary = source / "selected.bin.lftp"
     temporary.write_bytes(b"bytes")
     with pytest.raises(StagingArtifactBlocked):
-        directory_merge.read_flat_merge_preflight(scope, artifacts, lambda: False)
+        directory_merge.read_merge_preflight(scope, artifacts, lambda: False)
     artifacts.remote.add_child(SystemFile(temporary.name, 5))
-    witness = directory_merge.read_flat_merge_preflight(scope, artifacts, lambda: False)
-    assert witness is not None and witness.children == ("selected.bin", temporary.name)
+    witness = directory_merge.read_merge_preflight(scope, artifacts, lambda: False)
+    assert witness is not None and tuple(entry.name for entry in witness.root.children) == ("selected.bin", temporary.name)
 
 
-def _merge(*, defer_sync=False, resume=None, compare=None, required=None):
+def _merge(*, defer_sync=False, resume=None, compare=None, required=None, publish_leaf=placement_publication.publish_staging_no_replace):
     collisions = CollisionWork(lambda: None, getLogger(__name__))
     return directory_merge.DirectoryMerge(
-        "pair", None, getLogger(__name__), placement_publication.publish_staging_no_replace, collisions,
+        "pair", None, getLogger(__name__), publish_leaf, collisions,
         claim_leaf=compare, required_sources=required, defer_sync=defer_sync, resume=resume, claim_limit=128,
     )
 
@@ -149,3 +149,88 @@ def test_required_collision_cannot_complete_after_leaf_disappears(flat_merge):
     staged.unlink()
     assert _merge(required=required).run(str(source), str(final)) is directory_merge.MoveFromStagingResult.CONFLICT
     assert source.is_dir() and conflicting.read_bytes() == b"selected"
+
+
+def _planned_merge(scope, artifacts):
+    proof = directory_merge.read_merge_preflight(scope, artifacts, lambda: False)
+    assert proof is not None
+    namespace = None
+
+    def bind(current):
+        nonlocal namespace
+        namespace = current
+
+    def publish(operation):
+        if namespace is None or not namespace():
+            return False
+        operation()
+        return True
+
+    class Boundary:
+        publish_no_replace = staticmethod(publish)
+
+    def publish_leaf(source, final):
+        placement_publication.publish_staging_no_replace(source, final, automatic_move_boundary=Boundary())
+
+    return _merge(publish_leaf=publish_leaf), directory_merge.MergeCommit(proof, bind, publish)
+
+
+def test_planned_nested_merge_partially_commits_and_replans_after_late_in_place_change(flat_merge, monkeypatch):
+    source, final, scope, artifacts = flat_merge
+    for root in (source, final):
+        (root / "z-nested").mkdir()
+    sibling = source / "selected.bin"
+    nested = source / "z-nested" / "payload"
+    nested.write_bytes(b"first staged content")
+    sibling_identity, nested_identity = sibling.stat(), nested.stat()
+
+    merge, preflight = _planned_merge(scope, artifacts)
+    nested.write_bytes(b"later staged content")
+    os.utime(nested, ns=(nested_identity.st_atime_ns, nested_identity.st_mtime_ns))
+    assert preflight.proof.is_current()
+
+    def forbid_read(*args, **kwargs):
+        pytest.fail("planned publication repeated a recursive namespace read")
+
+    with monkeypatch.context() as context:
+        context.setattr(os, "scandir", forbid_read)
+        with pytest.raises(placement_publication.MovePublicationDeferred):
+            merge.run(str(source), str(final), planned=preflight)
+    assert not sibling.exists() and os.path.samestat((final / sibling.name).stat(), sibling_identity)
+    assert os.path.samestat(nested.stat(), nested_identity)
+    assert not (final / "z-nested" / "payload").exists()
+
+    merge, preflight = _planned_merge(scope, artifacts)
+    with monkeypatch.context() as context:
+        context.setattr(os, "scandir", forbid_read)
+        assert merge.run(str(source), str(final), planned=preflight) is directory_merge.MoveFromStagingResult.COMPLETED
+    assert not source.exists()
+    published = final / "z-nested" / "payload"
+    assert published.read_bytes() == b"later staged content" and os.path.samestat(published.stat(), nested_identity)
+
+
+def test_planned_merge_keeps_an_lftp_suffixed_payload_beside_its_plain_name(flat_merge):
+    source, final, scope, artifacts = flat_merge
+    payload = source / "selected.bin.lftp"
+    payload.write_bytes(b"real remote payload")
+    artifacts.remote.add_child(SystemFile(payload.name, payload.stat().st_size))
+    merge, preflight = _planned_merge(scope, artifacts)
+
+    assert merge.run(str(source), str(final), planned=preflight) is directory_merge.MoveFromStagingResult.COMPLETED
+    assert (final / "selected.bin").read_bytes() == b"selected"
+    assert (final / payload.name).read_bytes() == b"real remote payload"
+
+
+def test_changed_lftp_payload_does_not_authorize_its_plain_sibling(flat_merge):
+    source, final, scope, artifacts = flat_merge
+    payload = source / "selected.bin.lftp"
+    payload.write_bytes(b"known")
+    artifacts.remote.add_child(SystemFile(payload.name, payload.stat().st_size))
+    merge, preflight = _planned_merge(scope, artifacts)
+    payload.write_bytes(b"new transfer")
+    assert preflight.proof.is_current()
+    with pytest.raises(placement_publication.MovePublicationDeferred):
+        merge.run(str(source), str(final), planned=preflight)
+    assert (source / "selected.bin").read_bytes() == b"selected"
+    assert not (final / "selected.bin").exists()
+    assert payload.read_bytes() == b"new transfer"

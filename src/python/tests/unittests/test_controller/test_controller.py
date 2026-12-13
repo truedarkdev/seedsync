@@ -16136,8 +16136,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__local_scan_process.generation = 58
         self.controller._Controller__updater.begin_final_move_local_root_invalidation.return_value = 17
 
-        def partial_merge(owner, src, dst, *, flat=None):
-            self.assertIsNone(flat)
+        def partial_merge(owner, src, dst, *, planned=None):
+            self.assertIsNone(planned)
             owner._tracker.mutated()
             return directory_merge.MoveFromStagingResult.CONFLICT
 
@@ -26938,9 +26938,9 @@ class TestController(unittest.TestCase):
             merge_paths = []
             original_merge = directory_merge.DirectoryMerge._merge
 
-            def record_merge(owner, source, final, flat=None):
+            def record_merge(owner, source, final):
                 merge_paths.append(os.path.normpath(source))
-                return original_merge(owner, source, final, flat)
+                return original_merge(owner, source, final)
 
             with patch.object(
                     directory_merge.DirectoryMerge, "_merge", autospec=True, side_effect=record_merge,

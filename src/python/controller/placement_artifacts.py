@@ -16,12 +16,19 @@ STAGING_SIDECARS = (Constants.LFTP_TEMP_FILE_SUFFIX, ".lftp-pget-status",
                     Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status")
 
 
-def staging_artifacts_present(source: str, *, include_source: bool = False) -> bool:
-    """A missing file is the only evidence that a transfer companion is absent."""
+def staging_artifacts_present(
+        source: str, *, include_source: bool = False, lftp_payload_stamp: tuple[int, ...] | None = None,
+) -> bool:
+    """Only exempt a planned .lftp payload while its exact evidence still matches."""
     for suffix in (("", *STAGING_SIDECARS) if include_source else STAGING_SIDECARS):
+        expected = lftp_payload_stamp if suffix == Constants.LFTP_TEMP_FILE_SUFFIX else None
         try:
-            os.lstat(source + suffix)
+            info = os.lstat(source + suffix)
+            if expected is not None and file_stamp(info) == expected:
+                continue
         except FileNotFoundError:
+            if expected is not None:
+                return True
             continue
         except OSError:
             return True

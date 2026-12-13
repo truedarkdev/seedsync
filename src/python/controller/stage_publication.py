@@ -136,7 +136,7 @@ class StagePublication:
 
     def publish(
             self, retirement: publication.RetirementBinding | None, generation: object, collisions: CollisionWork, *,
-            collision_proof: bool, merge: Callable[[], directory_merge.DirectoryMerge], flat: directory_merge.FlatMergeCommit | None,
+            collision_proof: bool, merge: Callable[[], directory_merge.DirectoryMerge], planned: directory_merge.MergeCommit | None,
     ) -> MoveFromStagingResult | publication.MergedDirectorySync:
         src, dst = self.source, self.final
         if self.pending_final is None:
@@ -147,11 +147,11 @@ class StagePublication:
         if self.pending_final is not None:
             assert self.manual is not None
             self.manual.settle_final_verification(src, dst)
-        elif flat is not None or self.directory_merge():
+        elif planned is not None or self.directory_merge():
             if self.manual is not None:
                 # The manual route owns an absent destination. A new tree needs collision admission.
                 return MoveFromStagingResult.DEFERRED
-            result = merge().run(src, dst, flat=flat)
+            result = merge().run(src, dst, planned=planned)
             if result is not MoveFromStagingResult.COMPLETED:
                 return result
         elif collision_proof and equivalent_leaf(os.lstat(src), os.lstat(dst)):
