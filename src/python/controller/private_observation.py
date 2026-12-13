@@ -514,14 +514,14 @@ class ScopedMoveObservation:
 
     @classmethod
     def start(cls, name: str, pair: Optional[str], *,
-              automatic: bool, collision_proof: bool) -> ScopedMoveObservation | None:
+              automatic: bool, collision_proof: bool, owner: str | None = None) -> ScopedMoveObservation | None:
         selected = _select_for_phase("terminal_move_begin")
         if selected is None or (selected[1], selected[2]) != (pair, name):
             return None
         with observe_phase(selected[0], "terminal_move_begin"):
             observation = cls(selected[0])
-            # start() is called by the staging move wrapper.
-            caller = sys._getframe(2).f_code.co_name
+            # Most callers are known by their staging wrapper caller frame.
+            caller = owner if owner is not None else sys._getframe(2).f_code.co_name
             observation._emit("move_begin", owner=caller if caller in _MOVE_CALLERS else "other",
                               automatic_boundary=automatic, collision_proof=collision_proof)
             return observation

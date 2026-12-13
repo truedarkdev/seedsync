@@ -177,7 +177,8 @@ class ChildPublicationBoundary:
                  defer_completed_scan: Optional[Callable[[], bool]] = None,
                  batch_authority_current: Optional[Callable[[], bool]] = None,
                  native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
-                 native_peer_roots: tuple[str | None, ...] | None = None) -> None:
+                 native_peer_roots: tuple[str | None, ...] | None = None,
+                 inline_native_rename: bool = False) -> None:
         self._fence = fence
         self._stopped_parent_authorized = stopped_parent_authorized
         self._expected_child_stop = expected_child_stop
@@ -194,6 +195,14 @@ class ChildPublicationBoundary:
         self.native_continuation: NativeChildMoveDeferred | None = None
         self.native_placement: NativeChildPlacement | None = None
         self._native_peer_roots = native_peer_roots
+        self._inline_native_rename = inline_native_rename
+        self._inline_stop_aliases: tuple[str, ...] = ()
+        if inline_native_rename and native_retirement is not None:
+            _, *aliases = retry_root_logical_scopes(fence.scope.child, *native_retirement[0].roots)
+            self._inline_stop_aliases = tuple(
+                "/".join(parts[:end]) for alias in aliases for parts in (alias.split("/"),)
+                for end in range(1, len(parts) + 1)
+            )
 
     def defer_completed_scan(self) -> bool:
         return self._defer_completed_scan is not None and self._defer_completed_scan()
@@ -253,16 +262,20 @@ class ChildPublicationBoundary:
             self._copy.discard()
 
     def publish_no_replace(self, operation: Callable[[], object]) -> bool:
-        return self.run_if_scope_current(operation)
+        retirement = self.native_retirement
+        aliases = self._native_alias_scope(retirement[0]) if self._inline_native_rename and retirement is not None else None
+        return self.run_if_scope_current(operation, additional_scope=aliases)
+
+    def _native_alias_scope(self, binding: retirement_journal.NativeRenameBinding) -> PlacementCommandScope:
+        scope = self._fence.scope
+        return PlacementCommandScope.retry(scope.child, scope.pair_id, retry_root_logical_scopes(scope.child, *binding.roots))
 
     def submit_native_rename(self, operation: Callable[[], OSError | None]) -> NativeChildPublishStep | None:
         move, peer_roots = self.native_placement, self._native_peer_roots
-        if move is None or peer_roots is None or not move.permits_detached_rename():
+        if self._inline_native_rename or move is None or peer_roots is None or not move.permits_detached_rename():
             return None
         scope = self._fence.scope
-        aliases = PlacementCommandScope.retry(
-            scope.child, scope.pair_id, retry_root_logical_scopes(scope.child, *move.binding.roots),
-        )
+        aliases = self._native_alias_scope(move.binding)
         submitted = False
 
         def reserve() -> None:
@@ -285,8 +298,10 @@ class ChildPublicationBoundary:
     def native_completion_is_current(self, controls: PlacementControls) -> bool:
         # A strict rename has no private copy source to prove. Never invoke
         # a copy filesystem callback while adopting an already moved inode.
+        retirement = self.native_retirement
+        aliases = self._native_alias_scope(retirement[0]) if self._inline_native_rename and retirement is not None else None
         return (self._prepared_source_current is None
-                and self._controls_allow_publication(controls, native_already_renamed=True))
+                and self._controls_allow_publication(controls, native_already_renamed=True, additional_scope=aliases))
 
     def prepared_retirement_is_current(self, controls: PlacementControls) -> bool:
         return (self._prepared_source_current is not None
@@ -303,6 +318,7 @@ class ChildPublicationBoundary:
                      or (self._stopped_parent_authorized is not None
                          and (native_already_renamed or self._stopped_parent_authorized())))
                 and controls.stopped(scope.child, scope.pair_id) == self._expected_child_stop
+                and not any(controls.stopped(alias, scope.pair_id) for alias in self._inline_stop_aliases)
                 and not controls.overlaps(scope)
                 and (additional_scope is None or not controls.overlaps(additional_scope))
                 and (self._prepared_source_current is None or self._prepared_source_current()))

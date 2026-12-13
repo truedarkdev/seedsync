@@ -77,10 +77,12 @@ NativeChildRenameSubmission = Callable[[Callable[[], OSError | None]], NativeChi
 
 
 class NativeChildMoveDeferred(MovePublicationDeferred):
-    def __init__(self, step: NativeChildPublishStep, unavailable: OSError | None = None):
+    def __init__(self, step: NativeChildPublishStep, unavailable: OSError | None = None, *,
+                 destination_conflict: bool = False) -> None:
         super().__init__(step)
         self.step = step
         self.unavailable = unavailable
+        self.destination_conflict = destination_conflict
 
 
 @dataclass(frozen=True)
@@ -453,8 +455,11 @@ class MergedDirectorySync:
             return None
         return cls(source, final, stage_parent, final_identity)
 
-    def sync(self) -> None:
+    def sync_stage_parent(self) -> None:
         sync_directory_if_supported(os.path.dirname(self.source), identity=self.stage_parent_identity)
+
+    def sync(self) -> None:
+        self.sync_stage_parent()
         sync_directory_if_supported(self.final, identity=self.final_identity)
 
     def is_current(self) -> bool:
@@ -1443,7 +1448,9 @@ def _try_publish_native_stage(
                     raise NativeChildMoveDeferred(step)
             try:
                 unavailable = _attempt_no_replace(rename, boundary)
-            except (MovePublicationDeferred, FileExistsError):
+            except FileExistsError as error:
+                raise NativeChildMoveDeferred(NativeChildPublishStep.REJECTED, destination_conflict=True) from error
+            except MovePublicationDeferred:
                 raise NativeChildMoveDeferred(NativeChildPublishStep.REJECTED)
             if unavailable is not None:
                 raise NativeChildMoveDeferred(NativeChildPublishStep.REJECTED, unavailable)

@@ -1,10 +1,12 @@
+import errno
 import os
 from contextlib import ExitStack
 from unittest.mock import patch
 
 import pytest
 
-from controller.child_placement import AnchoredChild, ChildPlacementSource, open_parent, prepare
+from controller.child_placement import AnchoredChild, ChildPlacementSource, _sync_stage_after_settlement, open_parent, prepare
+from controller.placement_publication import MergedDirectorySync
 from controller.retry_move import MoveFromStagingResult
 
 
@@ -79,3 +81,24 @@ def test_offer_remains_bound_across_replacement_with_same_remote_metadata(tmp_pa
     for descriptor in anchor.parents:
         with pytest.raises(OSError):
             os.fstat(descriptor)
+
+
+@pytest.mark.parametrize("code", [errno.EIO, errno.ESTALE])
+def test_settled_merge_cleanup_distinguishes_retry_from_an_obsolete_parent(monkeypatch, code):
+    receipt = MergedDirectorySync("/stage/root", "/final/root", (1, 2), (1, 3))
+    seen = []
+    errors = [code]
+
+    def sync(bound):
+        assert bound is receipt
+        if errors:
+            raise OSError(errors.pop(), "test cleanup error")
+
+    monkeypatch.setattr(MergedDirectorySync, "sync_stage_parent", sync)
+    wake = lambda: seen.append("scan")
+    if code == errno.EIO:
+        with pytest.raises(OSError, match="test cleanup error"):
+            _sync_stage_after_settlement(receipt, wake)
+        assert not seen
+    _sync_stage_after_settlement(receipt, wake)
+    assert seen == ["scan"]

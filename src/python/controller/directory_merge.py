@@ -20,7 +20,7 @@ from .placement_namespace import PRIVATE_COLLISION_ARTIFACT, file_stamp
 from .placement_observation import _MoveMutationTracker
 from .retry_collision_admission import equivalent_leaf
 from .retry_move import MoveFromStagingResult
-from .storage_geometry import linux_mountinfo_roots, path_is_within, retry_root_layout_is_disjoint
+from .storage_geometry import linux_mountinfo_roots, path_is_within, retry_root_layout_is_disjoint, retry_root_logical_scopes
 
 
 if TYPE_CHECKING:
@@ -80,10 +80,19 @@ class MergeScope:
         ) and not any(path_is_within(point, target) for _, _, point in mounts for target in (self.source, self.final)))
 
 
+    def leaf_is_stopped(self, source: str, stopped: Callable[[str], bool]) -> bool:
+        name = os.path.relpath(source, self.staging_root).replace(os.sep, "/")
+        for path in retry_root_logical_scopes(name, self.staging_root, self.final_root):
+            parts = path.split("/")
+            if any(stopped("/".join(parts[:end])) for end in range(1, len(parts) + 1)):
+                return True
+        return False
+
+
 @dataclass(frozen=True)
 class PlannedLeaf:
     name: str
-    stage_stamp: tuple[int, ...]
+    stage_stamp: tuple[int, int, int, int, int, int]
     lftp_payload_stamp: tuple[int, ...] | None
 
 
@@ -110,6 +119,92 @@ class MergePreflight:
 
     def is_current(self) -> bool:
         return self.scope.layout_is_disjoint() and self.root.is_current()
+
+
+    def native_plan(self, current: Callable[[], bool]) -> NativeMergePlan | None:
+        """Retain the bounded receipt while its native leaf handoffs settle."""
+        leaves: dict[str, PlannedNativeLeaf] = {}
+
+        def visit(directory: PlannedDirectory, ancestors: tuple[PlannedDirectory, ...]) -> bool:
+            lineage = (*ancestors, directory)
+            for child in directory.children:
+                if isinstance(child, PlannedDirectory):
+                    if not visit(child, lineage):
+                        return False
+                else:
+                    if child.lftp_payload_stamp is not None:
+                        return False
+                    leaf = PlannedNativeLeaf(self.scope, lineage, child)
+                    leaves[leaf.relative] = leaf
+            return True
+
+        if not visit(self.root, ()) or not leaves:
+            return None
+        if not self.is_current():
+            raise placement_publication.MovePublicationDeferred()
+        return NativeMergePlan(self.scope, current, leaves)
+
+
+@dataclass
+class NativeMergePlan:
+    scope: MergeScope
+    is_current: Callable[[], bool]
+    remaining: dict[str, PlannedNativeLeaf]
+
+    @property
+    def root(self) -> str:
+        return os.path.basename(self.scope.source)
+
+
+@dataclass(frozen=True)
+class PlannedNativeLeaf:
+    scope: MergeScope
+    lineage: tuple[PlannedDirectory, ...]
+    leaf: PlannedLeaf
+
+    @property
+    def source(self) -> str:
+        return os.path.join(self.lineage[-1].source, self.leaf.name)
+
+    @property
+    def relative(self) -> str:
+        return os.path.relpath(self.source, self.scope.source)
+
+    def anchors_are_current(self, anchors: tuple[int, int]) -> bool:
+        parent = self.lineage[-1]
+        stage, final = (os.fstat(fd) for fd in anchors)
+        return ((stage.st_dev, stage.st_ino) == parent.source_stamp[:2]
+                and (final.st_dev, final.st_ino) == parent.final_stamp[:2])
+
+    def can_rename(self) -> bool:
+        try:
+            return (self.scope.layout_is_disjoint() and all(parent.same_directories() for parent in self.lineage)
+                    and file_stamp(os.lstat(self.source)) == self.leaf.stage_stamp
+                    and not staging_artifacts_present(self.source))
+        except OSError:
+            return False
+
+
+    def remove_empty_stage_parents(
+            self, other_custody: Callable[[str, str], bool],
+    ) -> placement_publication.MergedDirectorySync | None:
+        """Retire the unchanged empty lineage while its leaf is already durable."""
+        sync = None
+        for index in reversed(range(len(self.lineage))):
+            parent = self.lineage[index]
+            if (other_custody(parent.source, parent.final)
+                    or not all(ancestor.same_directories() for ancestor in self.lineage[:index + 1])):
+                break
+            try:
+                candidate = placement_publication.MergedDirectorySync.bind(parent.source, parent.final)
+                if candidate is None or not remove_empty_stage(parent.source, None):
+                    break
+            except OSError:
+                if sync is None:
+                    raise
+                break  # Keep the durability receipt for the directory already removed.
+            sync = candidate
+        return sync
 
 
 def read_merge_preflight(
@@ -224,6 +319,7 @@ class MergeCommit:
     proof: MergePreflight
     bind_namespace: Callable[[Callable[[], bool]], None]
     publish: Callable[[Callable[[], object]], bool]
+    stopped: Callable[[str], bool] | None = None
 
     def bind_parents(
             self, parents: tuple[PlannedDirectory, ...], *, leaf: PlannedLeaf | None = None,
@@ -234,6 +330,8 @@ class MergeCommit:
             if leaf is None:
                 return True
             source = os.path.join(parents[-1].source, leaf.name)
+            if self.stopped is not None and self.proof.scope.leaf_is_stopped(source, self.stopped):
+                return False
             try:
                 return (file_stamp(os.lstat(source)) == leaf.stage_stamp and
                         not staging_artifacts_present(source, lftp_payload_stamp=leaf.lftp_payload_stamp))

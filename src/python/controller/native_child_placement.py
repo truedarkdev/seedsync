@@ -17,18 +17,20 @@ from model import ModelFile
 
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAttempt
+from .placement_commands import PlacementCommandScope
 from .retirement_journal import (
     NativeMarkerSyncError, NativeRenameBinding, NativeRenameReceipt, PendingNativeMarkerSync, PreparedNativeRename,
 )
 from .scan.scanner_process import ScannerProcess, force_scan_with_caller
 from .storage_geometry import (
     backing_directory, linux_mountinfo_roots, local_path_pairs_overlap, move_path_parts, retry_root_layout_is_disjoint,
-    placement_path_parts, resolve_placement_paths,
+    placement_path_parts, resolve_placement_paths, retry_root_logical_scopes,
 )
 
 
 if TYPE_CHECKING:
     from .command import Command
+    from .directory_merge import NativeMergePlan
 
 
 class NativeChildStep(Enum):
@@ -630,6 +632,7 @@ class NativeChildRecovery(Generic[_Authority]):
     def __init__(self, wake: Callable[[], None] = lambda: None) -> None:
         self._wake = wake
         self._attempts: dict[str, NativeChildAttempt[_Authority]] = {}
+        self._merge_plans: dict[str, NativeMergePlan] = {}
         self._inventory: _InventoryRead | None = None
         self._config_path: str | None = None
         self._configured_roots: _ConfiguredRoots = ()
@@ -656,6 +659,45 @@ class NativeChildRecovery(Generic[_Authority]):
     def find(self, file_id: str) -> NativeChildAttempt[_Authority] | None:
         return self._attempts.get(file_id)
 
+    def merge_plan(self, pair: str, root: str) -> NativeMergePlan | None:
+        plan = self._merge_plans.get(pair)
+        if plan is not None and not plan.is_current():
+            self.finish_merge_plan(pair, plan)
+            return None
+        return plan if plan is not None and plan.root == root else None
+
+    def admit_merge_plan(self, pair: str, plan: NativeMergePlan) -> bool:
+        prior = self._merge_plans.get(pair)
+        if self._closed or (prior is not None and prior.is_current()):
+            return False
+        self._merge_plans[pair] = plan
+        return True
+
+    def finish_merge_plan(self, pair: str, plan: NativeMergePlan, *, durable_leaf: str | None = None) -> None:
+        if self._merge_plans.get(pair) is not plan:
+            return
+        if durable_leaf is not None:
+            plan.remaining.pop(durable_leaf, None)
+            if plan.remaining:
+                return
+        del self._merge_plans[pair]
+
+    def owns_merge_plan(self, pair: str, plan: NativeMergePlan) -> bool:
+        return self._merge_plans.get(pair) is plan and plan.is_current()
+
+    def revoke_merge_plans(self, file_id: str) -> None:
+        for pair, plan in tuple(self._merge_plans.items()):
+            paths = retry_root_logical_scopes(plan.root, plan.scope.staging_root, plan.scope.final_root)
+            if PlacementCommandScope.retry(plan.root, pair, paths).overlaps_path(file_id):
+                self.finish_merge_plan(pair, plan)
+
+    def retain_merge_plans(self, pending: set[str]) -> None:
+        for pair, plan in tuple(self._merge_plans.items()):
+            if (not plan.is_current() or (ModelFile.build_file_id(plan.root, pair) not in pending and not any(
+                    attempt.scope.pair_id == pair and attempt.scope.root == plan.root for attempt in self._attempts.values()
+            ))):
+                self.finish_merge_plan(pair, plan)
+
     def live_child_settlements(self, pair_id: str, root_name: str) -> Iterator[NativeChildAttempt[_Authority]]:
         if not self._closed:
             for attempt in self._attempts.values():
@@ -677,6 +719,7 @@ class NativeChildRecovery(Generic[_Authority]):
 
     def close(self) -> None:
         self.stop_admitting()
+        self._merge_plans.clear()
         if self._inventory is not None:
             self._inventory.cancelled.set()
         for attempt in self._attempts.values():
