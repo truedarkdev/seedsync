@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 import errno
@@ -227,9 +228,61 @@ class StartupCheckpoint:
     source_size: int | None
     source_identity: tuple[int, int] | None
 
+    def disposition(
+            self, final_root: str, stopped: AbstractSet[str], owned: AbstractSet[str], *, downloaded: bool,
+    ) -> StartupCheckpointDecision:
+        if downloaded:
+            return StartupCheckpointDecision.SKIP
+        if any(self.target == path or self.target.startswith(path + "/") or
+               (self.is_dir and path.startswith(self.target + "/")) for path in stopped):
+            return StartupCheckpointDecision.STOPPED
+        if any(retry_paths_overlap(path, self.target) for path in owned):
+            return StartupCheckpointDecision.OWNED
+        # A completed Final file wins over stale Stage artifacts.
+        if not self.is_dir:
+            with suppress(OSError):
+                info = os.stat(os.path.join(final_root, self.target))
+                if stat.S_ISREG(info.st_mode) and info.st_size == self.source_size:
+                    return StartupCheckpointDecision.SKIP
+        return StartupCheckpointDecision.ADMIT
+
 
 class StartupCheckpointDecision(Enum):
     REFRESH_NESTED_STAGE = auto()
+    SKIP = auto()
+    STOPPED = auto()
+    OWNED = auto()
+    ADMIT = auto()
+
+
+class StartupRecoveryOwners:
+    """Retain an admitted startup owner from Queue through status handoff."""
+
+    def __init__(self) -> None:
+        self._claims: dict[str, tuple[str, PairId]] = {}
+
+    def __contains__(self, file_id: str) -> bool:
+        return file_id in self._claims
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._claims)
+
+    def __bool__(self) -> bool:
+        return bool(self._claims)
+
+    def admit(self, file_id: str, name: str, pair_id: PairId) -> None:
+        self._claims[file_id] = (name, pair_id)
+
+    def release(self, file_id: str) -> None:
+        self._claims.pop(file_id, None)
+
+    def retain(self, observed: AbstractSet[str]) -> None:
+        for file_id in self._claims.keys() - observed:
+            del self._claims[file_id]
+
+    def conflicts(self, file_id: str, name: str, pair_id: PairId) -> bool:
+        return any(scope == pair_id and claimed_id != file_id and retry_paths_overlap(claimed_name, name)
+                   for claimed_id, (claimed_name, scope) in self._claims.items())
 
 
 @dataclass(frozen=True)

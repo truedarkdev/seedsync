@@ -38,6 +38,7 @@ from controller.extract import ExtractCompletedResult
 from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll, LftpStatusResult
 from controller.local_library_inventory import count_regular_files
 from controller.queue_dispatch_registry import QueueDispatchRegistry
+from controller.startup_resume import StartupRecoveryOwners
 from controller.model_builder import _RecentLiveTransferSnapshot
 from controller.model_query import ModelReads
 from controller.persist_keys import KEY_SEP, stale_marker_ids
@@ -6814,7 +6815,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__trace_corr_id_from_files=MagicMock(return_value="progressive-test"),
             _Controller__startup_recovery_done=True,
             _Controller__startup_recovered_path_pair_ids=set(),
-            _Controller__startup_recovery_owners={},
+            _Controller__startup_recovery_owners=StartupRecoveryOwners(),
             _Controller__pending_completion_progress=new_completion_progress(),
             _Controller__pending_completion_file_names=set(),
             _Controller__prev_downloading_file_names=set(),

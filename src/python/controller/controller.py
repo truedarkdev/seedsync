@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from functools import cached_property, partial
 from types import MappingProxyType
@@ -140,7 +141,8 @@ from .startup_config import (
 from .persist_keys import discard_stopped_subtree, has_persist_marker, marker_paths_for_pair
 from .startup_resume import (
     FileResumePermission, SavedFolderProof, SavedFolderRequest,
-    SavedFolderQueueStatus, SavedFolderSource, StartupCheckpoint, StartupCheckpointDecision, StartupStageListing,
+    SavedFolderQueueStatus, SavedFolderSource, StartupCheckpoint, StartupCheckpointDecision, StartupRecoveryOwners,
+    StartupStageListing,
     VerifiedSavedFolderProgress,
     eligible_saved_folder, file_resume_permission, index_startup_sources,
     plan_startup_checkpoints, safe_recovery_staging_entry,
@@ -970,7 +972,7 @@ class Controller:
         self.__child_resumes = ChildResumeOwner()
         self.__startup_recovery_done = False
         self.__startup_recovered_path_pair_ids = set()
-        self.__startup_recovery_owners: dict[str, tuple[str, Optional[str]]] = {}
+        self.__startup_recovery_owners = StartupRecoveryOwners()
         self.__memory_monitor = ControllerMemoryMonitor(self.logger.getChild("MemoryMonitor"))
 
         config = self.__context.config
@@ -1906,7 +1908,7 @@ class Controller:
                 ):
                     # The saved Queue did not send a PTY command.
                     # A new current scan can retry without reusing the old proof.
-                    self.__startup_recovery_owners.pop(file_id, None)
+                    self.__startup_recovery_owners.release(file_id)
                     self.__retry_startup_recovery_scope(dispatch.path_pair_id)
         elif operation.action == "stop" and file_id is not None and stop is not None:
             restore_attempted = False
@@ -3907,11 +3909,6 @@ class Controller:
         return file_resume_permission(
             file_id, is_dir, source_identity, self.__persist.resume_source_identities,
         ) is FileResumePermission.SOURCE_BOUND
-
-    def __allow_legacy_file_resume(
-            self, file_id: str, is_dir: bool, source_identity: Optional[tuple[int, int]],
-    ) -> bool:
-        return self.__file_resume_permission(file_id, is_dir, source_identity) is FileResumePermission.LEGACY_GET
 
     def get_model_files_and_add_listener(self, listener: IModelListener) -> list[ModelFile]:
         self.__count_model_read("model_full_snapshot_listener_registrations")
@@ -7296,9 +7293,8 @@ class Controller:
         if path_pair_id is None:
             # The named-pair snapshot already includes matching pending dispatches.
             busy_ids.update(self.__pending_queues)
-        busy_ids.update(self.__deferred_queue_intents)
-        busy_ids.update(self.__child_resumes)
-        busy_ids.update(file_id for file_id in self.__lftp_owner.non_status_file_ids() if file_id is not None)
+        busy_ids.update(self.__deferred_queue_intents, self.__child_resumes,
+                        (file_id for file_id in self.__lftp_owner.non_status_file_ids() if file_id is not None))
         return marker_paths_for_pair(busy_ids, path_pair_id)
 
     def __write_folder_resume_intent(
@@ -7460,8 +7456,7 @@ class Controller:
         if dispatch is not None and not submission.submitted:
             self.__pending_queues.retire(file_id, dispatch)
         if submission is QueueSubmission.EXECUTOR_UNAVAILABLE:
-            self.logger.warning("Failed to recover interrupted download '%s' from '%s': "
-                                "transfer backend is shutting down", name, staging_path)
+            error_text = "transfer backend is shutting down"
         _record_fractional_queue_trace(self, file_id, "startup_recovery_queue_dispatch",
                                        lambda: startup_dispatch_trace(submission))
         if not submission.submitted:
@@ -7469,7 +7464,7 @@ class Controller:
                 self.logger.warning("Failed to recover interrupted download '%s' from '%s': %s",
                                     name, staging_path, error_text)
             return False
-        self.__startup_recovery_owners[file_id] = (name, pair_id)
+        self.__startup_recovery_owners.admit(file_id, name, pair_id)
         self.__next_lftp_status_poll_at = None
         self.__lftp_idle_status_authoritative = False
         self.logger.info("Recovered interrupted download '%s' from '%s'", name, staging_path)
@@ -7480,13 +7475,14 @@ class Controller:
             stage_listings: Optional[Mapping[Optional[str], StartupStageListing | OSError]] = None,
     ) -> None:
         enabled_scopes: set[Optional[str]] = set(self.__path_pairs_by_id) or {None}
-        requested_scopes = enabled_scopes if path_pair_ids is None else path_pair_ids & enabled_scopes
-        scopes = requested_scopes - self.__startup_recovered_path_pair_ids
+        scopes = enabled_scopes - self.__startup_recovered_path_pair_ids
+        if path_pair_ids is not None:
+            scopes.intersection_update(path_pair_ids)
         if not scopes:
             self.__startup_recovery_done = enabled_scopes.issubset(self.__startup_recovered_path_pair_ids)
             return
         retry_scopes: set[Optional[str]] = set()
-        dispatched = stopped = owned = 0
+        counts: Counter[StartupCheckpointDecision] = Counter()
         saved_folders = {pair_id: self._startup_recovery_saved_folders(pair_id) for pair_id in scopes}
         remote_files_by_pair = index_startup_sources(remote_files, saved_folders)
 
@@ -7499,19 +7495,14 @@ class Controller:
             staging_path = self._startup_recovery_stage_path(path_pair_id)
             if staging_path is None:
                 continue
-            nested_candidates = None
+            listing = stage_listings.get(path_pair_id) if stage_listings is not None else None
+            if stage_listings is not None and listing is None:
+                retry_scopes.add(path_pair_id)
+                continue
             try:
-                if stage_listings is None:
-                    staging_entries = os.listdir(staging_path)
-                else:
-                    listing = stage_listings.get(path_pair_id)
-                    if listing is None:
-                        retry_scopes.add(path_pair_id)
-                        continue
-                    if isinstance(listing, OSError):
-                        raise listing
-                    staging_entries = listing.current_entries(staging_path)
-                    nested_candidates = listing.nested_candidates
+                if isinstance(listing, OSError):
+                    raise listing
+                staging_entries = os.listdir(staging_path) if listing is None else listing.current_entries(staging_path)
             except OSError as error:
                 self.logger.warning("Failed to inspect staging path '%s': %s", staging_path, error)
                 retry_scopes.add(path_pair_id)
@@ -7520,11 +7511,14 @@ class Controller:
             stopped_paths = marker_paths_for_pair(self.__persist.stopped_file_names, path_pair_id)
 
             def permits_legacy(name: str, identity: tuple[int, int]) -> bool:
-                return self.__allow_legacy_file_resume(ModelFile.build_file_id(name, path_pair_id), False, identity)
+                return self.__file_resume_permission(
+                    ModelFile.build_file_id(name, path_pair_id), False, identity,
+                ) is FileResumePermission.LEGACY_GET
 
             checkpoints = plan_startup_checkpoints(
                 staging_path, staging_entries, remote_files_for_pair, folder_intents,
-                self.__safe_recovery_staging_entry, permits_legacy, nested_candidates=nested_candidates,
+                self.__safe_recovery_staging_entry, permits_legacy,
+                nested_candidates=listing.nested_candidates if listing is not None else None,
             )
 
             blocked_folders = owned_paths | stopped_paths
@@ -7538,44 +7532,30 @@ class Controller:
                     origin="startup_recovery",
                 ))
 
+            path_pair = self.__get_path_pair(path_pair_id)
+            final_root = path_pair.local_path if path_pair is not None else self.__legacy_local_path
+            remote_path = path_pair.remote_path if path_pair is not None else None
             for checkpoint in checkpoints:
                 if checkpoint is StartupCheckpointDecision.REFRESH_NESTED_STAGE:
                     retry_scopes.add(path_pair_id)
-                    continue
-                if checkpoint is None:
-                    continue
-                file_name, is_dir = checkpoint.target, checkpoint.is_dir
-                if self.__is_previously_downloaded(file_name, path_pair_id):
-                    continue
-                if any(file_name == path or file_name.startswith(path + "/") or
-                       (is_dir and path.startswith(file_name + "/")) for path in stopped_paths):
-                    stopped += 1
-                    continue
-                if any(self.__pending_completion_overlaps_scope(path, file_name) for path in owned_paths):
-                    owned += 1
-                    continue
-
-                path_pair = self.__get_path_pair(path_pair_id)
-                final_root = path_pair.local_path if path_pair is not None else self.__legacy_local_path
-                final_path = os.path.join(final_root, file_name)
-                try:
-                    if not is_dir and os.path.isfile(final_path) and os.path.getsize(final_path) == checkpoint.source_size:
-                        # A completed final target wins over stale staging
-                        # artifacts left by an interrupted previous process.
-                        continue
-                except OSError:
-                    pass
-                if self.__dispatch_startup_checkpoint(checkpoint, path_pair_id, staging_path,
-                                                      path_pair.remote_path if path_pair is not None else None):
-                    owned_paths.add(file_name)
-                    dispatched += 1
+                elif isinstance(checkpoint, StartupCheckpoint):
+                    decision = checkpoint.disposition(
+                        final_root, stopped_paths, owned_paths,
+                        downloaded=self.__is_previously_downloaded(checkpoint.target, path_pair_id),
+                    )
+                    if decision is not StartupCheckpointDecision.ADMIT:
+                        counts[decision] += 1
+                    elif self.__dispatch_startup_checkpoint(checkpoint, path_pair_id, staging_path, remote_path):
+                        owned_paths.add(checkpoint.target)
+                        counts[decision] += 1
         self.__startup_recovered_path_pair_ids.update(scopes - retry_scopes)
-        self.__startup_recovery_done = enabled_scopes.issubset(self.__startup_recovered_path_pair_ids)
+        remaining = enabled_scopes - self.__startup_recovered_path_pair_ids
+        self.__startup_recovery_done = not remaining
         self.logger.info(
             "Startup recovery attempted %d scope(s), submitted %d checkpoint(s), "
             "skipped %d stopped and %d owned candidate(s); %d scope(s) await reconciliation",
-            len(scopes), dispatched, stopped, owned,
-            len(enabled_scopes - self.__startup_recovered_path_pair_ids),
+            len(scopes), counts[StartupCheckpointDecision.ADMIT], counts[StartupCheckpointDecision.STOPPED],
+            counts[StartupCheckpointDecision.OWNED], len(remaining),
         )
 
     def _pending_queue_attempts(self) -> Mapping[str, PendingQueueDispatch]:
@@ -7730,8 +7710,7 @@ class Controller:
                               retired_without_running)
                 for name, pair_id, _ in names
             )
-            for file_id in recovery_owners.keys() - owned_ids:
-                del recovery_owners[file_id]
+            recovery_owners.retain(owned_ids)
         return retired_without_running
 
     def __record_queue_rescan_request(
@@ -9324,7 +9303,7 @@ class Controller:
         if not guarded:
             stopped_queue_ids.discard(file.file_id)
             if launch.folder_resume_progress is not None:
-                self.__startup_recovery_owners[file.file_id] = (file.full_path, file.path_pair_id)
+                self.__startup_recovery_owners.admit(file.file_id, file.full_path, file.path_pair_id)
                 if not launch.asynchronous and (progress := dispatch.startup_folder_progress) is not None:
                     self.__model_builder.set_startup_folder_progress(
                         file.file_id, progress.source, progress.fingerprint, progress.stage_bytes,
@@ -9601,11 +9580,7 @@ class Controller:
             collision = QueueCollisionObservation("absent", verified_file_id=file.file_id)
 
         startup_recovery_owns_request = file.file_id in self.__startup_recovery_owners
-        if any(
-                pair_id == file.path_pair_id and recovered_id != file.file_id
-                and self.__pending_completion_overlaps_scope(name, file.full_path)
-                for recovered_id, (name, pair_id) in self.__startup_recovery_owners.items()
-        ):
+        if self.__startup_recovery_owners.conflicts(file.file_id, file.full_path, file.path_pair_id):
             fail(command, "Transfer is still pending or active; Queue was rejected", 409, file)
             return None
 

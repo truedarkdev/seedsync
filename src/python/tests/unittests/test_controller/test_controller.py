@@ -51,7 +51,9 @@ from controller.queue_dispatch_registry import (
 )
 from controller.scan.queue_rescan import QueueScanBlocked, ScopedQueueScan
 from controller.queue_retry import DeferredQueueOwner, DeferredQueueRetirement, InitialScanWait
-from controller.startup_resume import FolderResumeProgress, StartupCheckpoint, verify_folder_stage
+from controller.startup_resume import (
+    FileResumePermission, FolderResumeProgress, StartupCheckpoint, StartupRecoveryOwners, verify_folder_stage,
+)
 from controller.stop_settlement import StopAdmission, StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
@@ -258,7 +260,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp_status_cache_max_age_seconds = 3
         self.controller._Controller__startup_recovery_done = False
         self.controller._Controller__startup_recovered_path_pair_ids = set()
-        self.controller._Controller__startup_recovery_owners = {}
+        self.controller._Controller__startup_recovery_owners = StartupRecoveryOwners()
         self.controller._Controller__memory_monitor = MagicMock()
         self.controller._Controller__started = False
         self.controller._Controller__startup_failed = False
@@ -1057,7 +1059,7 @@ class TestController(unittest.TestCase):
         for boundary in ("accepted", "refused", "incomplete", "unrelated", "duplicate_receipt", "duplicate_status"):
             with self.subTest(boundary=boundary):
                 controller._Controller__pending_queues = registry = QueueDispatchRegistry()
-                controller._Controller__startup_recovery_owners = {file_id: (name, pair_id)}
+                controller._Controller__startup_recovery_owners.admit(file_id, name, pair_id)
                 source = SystemFile(name, 100, True)
                 builder = controller._Controller__model_builder
                 builder.reset_mock()
@@ -10523,11 +10525,11 @@ class TestController(unittest.TestCase):
         self.controller._Controller__persist.resume_source_identities = {}
         self.controller._Controller__persist.downloaded_timestamps = {file_id: 1700000000.0}
 
-        self.assertFalse(self.controller._Controller__allow_legacy_file_resume(
+        self.assertIs(FileResumePermission.NONE, self.controller._Controller__file_resume_permission(
             file_id, False, (100, 1700000001),
         ))
         self.controller._Controller__persist.downloaded_timestamps[file_id] = float("nan")
-        self.assertFalse(self.controller._Controller__allow_legacy_file_resume(
+        self.assertIs(FileResumePermission.NONE, self.controller._Controller__file_resume_permission(
             file_id, False, (100, 1700000000),
         ))
 
@@ -27979,7 +27981,7 @@ class TestController(unittest.TestCase):
             controller._reconcile_pending_queue_dispatches_from_fresh_status([])
             demand_ancestor()
             controller._reconcile_pending_queue_dispatches_from_fresh_status([], diagnostic_statuses=[])
-            self.assertEqual({}, controller._Controller__startup_recovery_owners)
+            self.assertFalse(controller._Controller__startup_recovery_owners)
             self.assertEqual(b"abcd", partial.read_bytes())
 
     def test_recover_interrupted_downloads_requeues_nested_pget_partial(self):

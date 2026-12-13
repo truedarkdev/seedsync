@@ -779,7 +779,6 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertIsNotNone(roots)
                 self.assertEqual(dispatch.folder_resume_intent, source.identity(roots))
                 submitted.append((dispatch, guard, dispatch.folder_resume_intent))
-                controller._release_move_attempt(child_id, reservation)
                 if destination.exists():
                     self.assertNotIn(selected_id, ControllerPersist.from_file(destination).folder_resume_intents)
             return submit(verb, run, file_id, *args, **kwargs)
@@ -794,6 +793,7 @@ class TestControllerMultiPath(unittest.TestCase):
         def queue_backend(*args, **kwargs):
             result = backend_queue(*args, **kwargs)
             if kwargs.get("remote_base_dir_path") == self.remote_movies and result is not False:
+                controller._release_move_attempt(child_id, reservation)
                 native_accepted.set()
             return result
 

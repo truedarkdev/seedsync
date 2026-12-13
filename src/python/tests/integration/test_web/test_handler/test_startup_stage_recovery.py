@@ -20,7 +20,8 @@ from controller.queue_trace import startup_dispatch_trace
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
 from controller.scan.intake import current_pair_scan_cohort
 from controller.startup_resume import (
-    SavedFolderReadResult, SavedFolderRequest, SavedFolderSource, StartupCheckpoint, classify_startup_checkpoint,
+    SavedFolderReadResult, SavedFolderRequest, SavedFolderSource, StartupCheckpoint, StartupCheckpointDecision,
+    StartupRecoveryOwners, classify_startup_checkpoint,
     eligible_saved_folder,
     index_startup_sources,
     plan_startup_checkpoints, start_startup_stage_listing, verify_folder_stage,
@@ -107,6 +108,37 @@ def test_saved_folder_scan_loss_keeps_binding_but_cannot_authorize_resume():
         failed.proof_for(admitted)
 
 
+def test_recovery_checkpoint_applies_stop_and_exact_final_before_admission(tmp_path):
+    source = StartupCheckpoint("folder/part.bin", "folder/part.bin", False, 4, (4, 1))
+    folder = StartupCheckpoint("folder", "folder", True, 4, None)
+    assert source.disposition(str(tmp_path), {"folder"}, {source.target}, downloaded=False) is StartupCheckpointDecision.STOPPED
+    assert folder.disposition(str(tmp_path), {source.target}, set(), downloaded=False) is StartupCheckpointDecision.STOPPED
+    assert source.disposition(str(tmp_path), {"folder/part.bin/child"}, set(), downloaded=False) is StartupCheckpointDecision.ADMIT
+    assert source.disposition(str(tmp_path), set(), {"folder"}, downloaded=False) is StartupCheckpointDecision.OWNED
+    final = tmp_path / source.target
+    final.parent.mkdir()
+    final.write_bytes(b"abc")
+    assert source.disposition(str(tmp_path), set(), set(), downloaded=False) is StartupCheckpointDecision.ADMIT
+    final.write_bytes(b"abcd")
+    assert source.disposition(str(tmp_path), set(), set(), downloaded=False) is StartupCheckpointDecision.SKIP
+
+
+def test_recovery_owner_keeps_exact_pair_and_ignores_its_own_queue():
+    owners = StartupRecoveryOwners()
+    selected = ModelFile.build_file_id("folder/leaf.bin", "pair-a")
+    other = ModelFile.build_file_id("folder/leaf.bin", "pair-b")
+    root = ModelFile.build_file_id("folder", "pair-a")
+    owners.admit(selected, "folder/leaf.bin", "pair-a")
+    assert owners.conflicts(root, "folder", "pair-a")
+    assert not owners.conflicts(selected, "folder/leaf.bin", "pair-a")
+    assert not owners.conflicts(other, "folder/leaf.bin", "pair-b")
+    owners.admit(other, "folder/leaf.bin", "pair-b")
+    owners.retain({selected})
+    assert set(owners) == {selected}
+    owners.release(selected)
+    assert not owners
+
+
 def test_saved_folder_stage_proof_rejects_late_in_place_checkpoint_change(tmp_path):
     stage = tmp_path / "saved"
     nested = stage / "nested"
@@ -156,7 +188,7 @@ def test_startup_dispatch_trace_preserves_its_distinct_recovery_payload(submissi
 
 
 @pytest.mark.parametrize("control", [
-    "resume", "newer_scan", "read_failure", "user_queue", "nested_resume", "local_unknown",
+    "resume", "newer_scan", "changed_remote", "read_failure", "user_queue", "nested_resume", "local_unknown",
 ])
 def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, control):
     pair, peer = "pair-a", "pair-b"
@@ -204,7 +236,7 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
                 assert release.wait(5)
                 if control == "read_failure":
                     raise OSError(errno.EIO, "fixture Stage listing failed")
-            elif control == "newer_scan":
+            elif control in ("newer_scan", "changed_remote"):
                 rereading.set()
                 assert release_reread.wait(5)
         return read(path)
@@ -252,12 +284,15 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
                     show_peer_bytes(60)
                     assert pair not in recovered and a_queue_count() == 0
                     assert os.path.samestat(original, checkpoint.stat())
-                    if control == "newer_scan":
+                    if control in ("newer_scan", "changed_remote"):
+                        if control == "changed_remote":
+                            (remote / name).rename(remote / "different.bin")
                         selected_scan(pair, scanners[2])
                         controller.process()
                         release.set()
-                        drive_until(rereading.is_set)
-                        assert pair not in recovered and a_queue_count() == 0
+                        if control == "newer_scan":
+                            drive_until(rereading.is_set)
+                            assert pair not in recovered and a_queue_count() == 0
                     elif control == "read_failure":
                         release.set()
                         drive_until(lambda: any("Failed to inspect staging path" in str(call.args[0])
@@ -290,9 +325,11 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
                     release.set()
                     release_reread.set()
                 drive_until(lambda: pair in recovered)
-                assert a_queue_count() == 1
-                assert (recovery_id in controller._Controller__startup_recovery_owners) is (control != "user_queue")
-                assert selected_reads == (2 if control in ("newer_scan", "read_failure") else 1)
+                assert a_queue_count() == (0 if control == "changed_remote" else 1)
+                assert (recovery_id in controller._Controller__startup_recovery_owners) is (
+                    control not in ("user_queue", "changed_remote")
+                )
+                assert selected_reads == (2 if control in ("newer_scan", "changed_remote", "read_failure") else 1)
                 assert os.path.samestat(original, checkpoint.stat()) and not (final / name).exists()
     finally:
         controller.exit()
