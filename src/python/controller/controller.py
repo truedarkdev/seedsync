@@ -116,6 +116,7 @@ from .retry_collision_admission import (
     collision_sources_match, equivalent_leaf,
 )
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock, defer_lock_observations
+from .pair_work import PairWork, pair_path, scoped_id
 from .path_pair_runtime import (
     ActiveScannerRuntime, LocalScannerRuntime, PathPairProgressHandoff, PathPairRelocation, PathPairRuntime,
     PathPairRuntimePaths, RemoteScannerRuntime, RetiredPathPairScanners, fallback_runtime_paths,
@@ -187,7 +188,7 @@ from .ownership_census import (
 )
 from common import (
     AppProcess, Args, Constants, Context,
-    Localization, MultiprocessingLogger, PathPair, PathPairError,
+    Localization, MultiprocessingLogger, PathPair,
 )
 from common.performance_diagnostics import (
     DURATION_CONTROLLER_AUXILIARY_REAP,
@@ -710,7 +711,7 @@ class Controller:
             *, own_dispatch: bool = False, coalescing: bool = False,
     ) -> bool:
         overlaps = ScopedOwnerOverlap(pair_id, (name,), include_unscoped=True)
-        owner_ids = set(self.__deferred_queue_intents) | self.__pending_command_dispatch_file_ids
+        owner_ids = set(self.__deferred_queue_intents) | self._pair_work.dispatching
         owner_ids.discard(file_id)
         owner_ids.update(self.__pending_queues, self.__child_resumes)
         if own_dispatch:
@@ -829,16 +830,11 @@ class Controller:
         # generation-fenced scoped rescan.  The map is bounded by file id and
         # is never persisted as transfer intent.
         self.__deferred_queue_intents = DeferredQueueOwner()
-        # A dequeued command remains reserved until its drain finishes or
-        # releases its parked proof, start, or folder write.
-        self.__pending_command_dispatch_file_ids: set[str] = set()
+        self._pair_work = PairWork()
         self.__auxiliary_starts = PendingAuxiliaryStarts[Controller.Command]()
-        self.__pending_extract_file_ids: set[str] = set()
-        self.__pending_validation_file_ids: set[str] = set()
         self.__work_state_lock = ObservedLock("work_state", self.logger, reentrant=True)
         self.__retry_move_incarnation = secrets.token_hex(16)
         self.__retry_moves = self.__make_retry_moves()
-        self.__path_pair_relocation_reservations: dict[str, PathPairRelocation] = {}
 
         # The model
         self.__model = Model(self.__persist.folder_resume_intents)
@@ -1062,8 +1058,8 @@ class Controller:
     def __reap_idle_auxiliary_workers(self) -> None:
         now = time.monotonic()
         with self.__work_state_lock:
-            extract_pending = bool(self.__pending_extract_file_ids)
-            validate_pending = bool(self.__pending_validation_file_ids)
+            extract_pending = bool(self._pair_work.extracting)
+            validate_pending = bool(self._pair_work.validating)
         grace = self.__AUXILIARY_WORKER_IDLE_GRACE_IN_SECS
         self.__extract_worker.reap(extract_pending, now, grace)
         self.__validate_worker.reap(validate_pending, now, grace)
@@ -1353,7 +1349,7 @@ class Controller:
             self.__is_explicitly_stopped(scope.root, scope.pair_id),
             self.__is_explicitly_stopped(scope.child, scope.pair_id),
             file_id in self.__pending_queues or file_id in self.__deferred_queue_intents or
-            file_id in self.__pending_command_dispatch_file_ids,
+            file_id in self._pair_work.dispatching,
         )
 
     def __child_resume_evidence(self, scope: PlacementCommandScope, file_id: str) -> ChildResumeEvidence:
@@ -2192,7 +2188,7 @@ class Controller:
         )
         if self.__started:
             # Never create or probe directories through a repointed reserved alias.
-            self.__validate_reserved_relocation_identities(paths.path_pairs)
+            self._pair_work.verify(paths.path_pairs)
             paths.preflight(config.controller)
 
         previous = self.__capture_path_pair_runtime()
@@ -2202,7 +2198,7 @@ class Controller:
                     paths, self.__context, self.__ssh_password, getattr(self, "_Controller__remote_scan_lease", None),
                     self.wake_process, retirement=retirement,
             ) as replacement:
-                self.__validate_reserved_relocation_identities(paths.path_pairs)
+                self._pair_work.verify(paths.path_pairs)
                 configuring = True
                 self.__configure_path_pair_runtime_paths(paths)
                 self.__publish_path_pair_runtime_references(replacement)
@@ -2652,41 +2648,18 @@ class Controller:
         """Preflight an enabled-pair alias switch without moving user data."""
         if PathPairRelocation.prove(existing, updated) is not None:
             with self.__work_state_lock:
-                self.__require_idle_relocation_pair(existing)
+                self._pair_work.require_idle(existing, self.__path_pair_busy_file_ids_locked(existing.id))
 
     def reserve_path_pair_relocation(self, existing: PathPair, updated: PathPair) -> None:
-        """Prove aliases outside shared state, then reserve the exact idle pair."""
         proof = PathPairRelocation.prove(existing, updated)
-        if proof is None:
-            return
-        with self.__work_state_lock:
-            self.__require_idle_relocation_pair(existing)
-            reservations = self.__path_pair_relocation_reservations
-            if existing.id in reservations:
-                raise PathPairError("Path pair '{}' is already being relocated".format(existing.name))
-            current = self.__path_pairs_by_id.get(existing.id)
-            if current is None or not current.enabled or current.local_path != proof.old_path:
-                raise PathPairError("Enabled path pair relocation directory identity changed during preflight")
-            self.__path_pair_relocation_reservations = {**reservations, existing.id: proof}
+        if proof is not None:
+            with self.__work_state_lock:
+                self._pair_work.reserve(existing, self.__path_pairs_by_id.get(existing.id), proof,
+                                        self.__path_pair_busy_file_ids_locked(existing.id))
 
     def release_path_pair_relocation(self, pair_id: str) -> None:
         with self.__work_state_lock:
-            remaining = dict(self.__path_pair_relocation_reservations)
-            remaining.pop(pair_id, None)
-            self.__path_pair_relocation_reservations = remaining
-
-    def __validate_reserved_relocation_identities(self, path_pairs_by_id: Dict[str, PathPair]) -> None:
-        for pair_id, proof in self.__path_pair_relocation_reservations.items():
-            proof.verify_activation(path_pairs_by_id.get(pair_id))
-
-    def __path_pair_relocation_reserved(self, path_pair_id: Optional[str]) -> bool:
-        # Admission reads the copy-on-write reservation snapshot. Dispatch
-        # checks again atomically with work registration.
-        return path_pair_id is not None and path_pair_id in self.__path_pair_relocation_reservations
-
-    def __require_idle_relocation_pair(self, pair: PathPair) -> None:
-        if self.__path_pair_busy_file_ids_locked(pair.id):
-            raise PathPairError("Path pair '{}' is busy; wait for active work to finish before relocating".format(pair.name))
+            self._pair_work.release(pair_id)
 
     __pending_completion_overlaps_scope = staticmethod(retry_paths_overlap)
 
@@ -2712,13 +2685,8 @@ class Controller:
                 file_id = ModelFile.build_file_id(name, entry_pair_id)
                 if file_id != ignored_pending_completion_file_id:
                     file_ids.add(file_id)
-        file_ids.update(file_id for file_id in self.__pending_queues if self.__file_id_targets_path_pair(file_id, pair_id))
-        file_ids.update(
-            file_id for file_id in getattr(self, "_Controller__pending_command_dispatch_file_ids", set())
-            if file_id != ignored_dispatch_file_id and self.__file_id_targets_path_pair(file_id, pair_id)
-        )
-        file_ids.update(file_id for file_id in getattr(self, "_Controller__pending_extract_file_ids", set()) if self.__file_id_targets_path_pair(file_id, pair_id))
-        file_ids.update(file_id for file_id in getattr(self, "_Controller__pending_validation_file_ids", set()) if self.__file_id_targets_path_pair(file_id, pair_id))
+        file_ids.update(key for key in chain(self.__pending_queues, self._pair_work.owners(ignored_dispatch_file_id))
+                        if pair_path(key, pair_id) is not None)
         # A detached publication has already acquired these locks together.
         with self.__move_attempt_lock if publication_controls is None else nullcontext():
             pending_ids = {file_id for file_id, owner in self.__move_attempt_reservations.items()
@@ -2726,14 +2694,14 @@ class Controller:
             pending_ids.update(file_id for file_id in self._root_retries.deferred
                                if file_id != ignored_deferred_move_file_id)
             pending_ids.update(self.__pending_auto_purge_file_ids)
-        file_ids.update(file_id for file_id in pending_ids if self.__file_id_targets_path_pair(file_id, pair_id))
+        file_ids.update(file_id for file_id in pending_ids if pair_path(file_id, pair_id) is not None)
         for status in self._lftp_status.rows or []:
             if getattr(status, "path_pair_id", None) == pair_id and getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
                 file_ids.add(status.file_id)
         with self.__command_state_lock() if publication_controls is None else nullcontext():
             processes = self.__command_processes
             for wrapper in processes:
-                if getattr(wrapper.event_file, "path_pair_id", None) == pair_id or self.__file_id_targets_path_pair(wrapper.file_id, pair_id):
+                if getattr(wrapper.event_file, "path_pair_id", None) == pair_id or pair_path(wrapper.file_id, pair_id) is not None:
                     file_ids.add(wrapper.file_id)
             if publication_controls is None:
                 with self.__command_queue.mutex:
@@ -2749,35 +2717,16 @@ class Controller:
 
     def _record_worker_terminal_ids(self, extract_ids: set[str], validation_ids: set[str]) -> None:
         with self.__work_state_lock:
-            self.__pending_extract_file_ids.difference_update(extract_ids)
-            self.__pending_validation_file_ids.difference_update(validation_ids)
-
-    def __begin_command_dispatch(self, file_id: str, path_pair_id: Optional[str], drain_ids: set[str]) -> bool:
-        """Admit a dequeued command while the drain holds the work lock."""
-        if path_pair_id is not None and path_pair_id in self.__path_pair_relocation_reservations:
-            return False
-        self.__pending_command_dispatch_file_ids.add(file_id)
-        drain_ids.add(file_id)
-        return True
+            self._pair_work.finish_workers(extract_ids, validation_ids)
 
     def __command_targets_path_pair(self, target: str, pair_id: Optional[str]) -> bool:
-        if self.__file_id_targets_path_pair(target, pair_id):
+        if pair_path(target, pair_id) is not None:
             return True
         try:
             file = self.__model.get_file(target)
         except Exception:
             return False
         return getattr(file, "path_pair_id", None) == pair_id
-
-    @staticmethod
-    def __file_id_targets_path_pair(file_id: object, pair_id: Optional[str]) -> bool:
-        if not isinstance(file_id, str):
-            return False
-        try:
-            decoded = json.loads(file_id)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return False
-        return isinstance(decoded, list) and len(decoded) == 2 and decoded[0] == pair_id
 
     def refresh_path_pairs(self, wait: bool = False, timeout_secs: Optional[float] = None):
         startup_validation_error = getattr(self, "_Controller__startup_validation_error", None)
@@ -2920,8 +2869,7 @@ class Controller:
         try:
             if busy(self.__work_state_lock, lambda: (
                     self.__pending_completion_file_names or self.__pending_queues or
-                    self.__pending_command_dispatch_file_ids or self.__pending_extract_file_ids or
-                    self.__pending_validation_file_ids or self.__move_attempt_reservations)):
+                    self._pair_work.pending() or self.__move_attempt_reservations)):
                 return True
             if (self.__active_downloading_file_names or self.__active_extracting_file_names
                     or self.__command_processes or queue_busy(self.__command_queue)):
@@ -3442,7 +3390,7 @@ class Controller:
                         retry_commands.append(command)
                         if isinstance(receipt, RetiredRetryCollision):
                             self._release_move_attempt(receipt.authority.target.file_id, receipt.authority)
-            starting = self.__auxiliary_starts.take_all(self.__pending_command_dispatch_file_ids)
+            starting = self.__auxiliary_starts.take_all(self._pair_work.dispatching)
         for command in retry_commands:
             for callback in command.callbacks:
                 self.__best_effort_teardown(
@@ -3896,28 +3844,21 @@ class Controller:
             command.flow_id = self.__next_command_flow_id(command)
             if command.flow_id is None:
                 return
-        path_pair_id: Optional[str] = None
-        if isinstance(command.filename, str):
-            try:
-                decoded = json.loads(command.filename)
-                if isinstance(decoded, list) and len(decoded) == 2 and isinstance(decoded[0], str):
-                    path_pair_id = decoded[0]
-            except (TypeError, ValueError, json.JSONDecodeError):
-                pass
-        if self.__path_pair_relocation_reserved(path_pair_id):
+        identity = self.__canonical_delete_command_identity(command) if command.action in DELETE_ACTIONS else command.filename
+        scoped = scoped_id(identity)
+        if scoped is not None and self._pair_work.reserved(scoped[0]):
             CommandReply("Path pair relocation is in progress", 409).notify(command, self.__record_queue_callback_trace)
             return
         admission = None
         queue_size = None
         if command.action in DELETE_ACTIONS:
-            delete_identity = self.__canonical_delete_command_identity(command)
             command_trace.stamp(timing, "flow_lock_attempt_ns")
             with self.__command_admission_lock(command) as admitted:
                 if not admitted:
                     return
                 command_trace.stamp(timing, "flow_lock_acquired_ns")
                 admission = self.__command_processes.admissions.admit(
-                    command, delete_identity,
+                    command, identity,
                     waiter_limit=self._MAX_DUPLICATE_DELETE_WAITERS, backlog_limit=self._MAX_PENDING_DELETE_COMMANDS,
                 )
                 if admission.kind is DeleteAdmissionKind.ENQUEUE:
@@ -4821,7 +4762,7 @@ class Controller:
         """Commit the exact no-payload result. The ordinary Controller turn projects it."""
         file_id, scope, persist = fence.child_id, fence.scope, self.__persist
         if ((saved_intent is None) != (revoke is None)
-                or scope.pair_id in self.__path_pair_relocation_reservations
+                or self._pair_work.reserved(scope.pair_id)
                 or not self.__copy_recovery_resume_is_current(scope, file_id, saved_intent)
                 or self.__native_children.unresolved_root(scope.pair_id, scope.root)
                 or self.__native_children.overlaps_bound_paths(paths.source, paths.final)
@@ -6050,9 +5991,9 @@ class Controller:
 
     def __retry_root_overlaps(self, authority: RootProofAuthority, file_id: str) -> bool:
         target = authority.target
-        if not self.__file_id_targets_path_pair(file_id, target.pair_id):
+        path = pair_path(file_id, target.pair_id)
+        if path is None:
             return False
-        path = json.loads(file_id)[1]
         return any(self.__pending_completion_overlaps_scope(path, name) for name in target.logical_scopes)
 
     def __move_scope_overlaps(self, owner: object, file_id: str) -> bool:
@@ -6420,7 +6361,7 @@ class Controller:
         """Use the updater's work-state transaction to disprove overlapping work."""
         pair_id = file.path_pair_id
         if (file.is_dir or file.full_path != file.name or pair_id is None or pair_id not in self.__path_pairs_by_id or
-                self.__path_pair_refresh_requested or pair_id in self.__path_pair_relocation_reservations or
+                self.__path_pair_refresh_requested or self._pair_work.reserved(pair_id) or
                 not isinstance(self.__lftp, Lftp) or not self.__has_current_lftp_ownership_census()):
             return False
 
@@ -6440,7 +6381,7 @@ class Controller:
         # A queued command may still carry a relative alias instead of a
         # canonical ID. The pair-specific busy snapshot resolved its scope.
         if any(self.__pending_completion_overlaps_scope(
-                json.loads(file_id)[1] if self.__file_id_targets_path_pair(file_id, pair_id) else file_id,
+                path if (path := pair_path(file_id, pair_id)) is not None else file_id,
                 file.name,
         ) for file_id in busy):
             return False
@@ -6484,26 +6425,24 @@ class Controller:
 
     def _partial_local_scan_protected_roots(self, pair_id: Optional[str]) -> Optional[set[str]]:
         """Read exact root owners while the updater holds the work-state lock."""
-        if self.__path_pair_refresh_requested or pair_id in self.__path_pair_relocation_reservations or \
+        if self.__path_pair_refresh_requested or self._pair_work.reserved(pair_id) or \
                 not self.__has_current_lftp_ownership_census():
             return None
         busy = self.__path_pair_busy_file_ids_locked(pair_id)
         final_sources = getattr(self, "_final_presentation_sources", None)
         for file_ids in (self.__deferred_queue_intents, self.__child_resumes,
                          final_sources.file_ids() if final_sources else (), self._root_retries.due):
-            busy.update(file_id for file_id in file_ids if self.__file_id_targets_path_pair(file_id, pair_id))
+            busy.update(file_id for file_id in file_ids if pair_path(file_id, pair_id) is not None)
         for file_id in self.__lftp_owner.non_status_file_ids():
             if file_id is None:
                 return None
-            if self.__file_id_targets_path_pair(file_id, pair_id):
+            if pair_path(file_id, pair_id) is not None:
                 busy.add(file_id)
 
         protected = set()
         for file_id in busy:
-            if not self.__file_id_targets_path_pair(file_id, pair_id):
-                return None
-            path = json.loads(file_id)[1]
-            if not isinstance(path, str) or not path:
+            path = pair_path(file_id, pair_id)
+            if not path:
                 return None
             protected.add(path.replace("\\", "/").split("/", 1)[0])
         return protected
@@ -6765,10 +6704,7 @@ class Controller:
         ))
         active.update(process.file_id for process in self.__command_processes
                       if isinstance(getattr(process, "file_id", None), str))
-        active.update(file_id for file_id in getattr(self, "_Controller__pending_command_dispatch_file_ids", set())
-                      if isinstance(file_id, str) and file_id != file.file_id)
-        for attribute in ("_Controller__pending_extract_file_ids", "_Controller__pending_validation_file_ids"):
-            active.update(file_id for file_id in getattr(self, attribute, ()) if isinstance(file_id, str))
+        active.update(self._pair_work.owners(file.file_id))
         active.update(self.__pending_queues)
         pending_intents = getattr(self, "_Controller__deferred_queue_intents", None)
         if isinstance(pending_intents, Mapping):
@@ -7210,7 +7146,7 @@ class Controller:
     def __cancel_local_delete_proofs(self) -> None:
         with self.__command_state_lock():
             proofs = self.__command_processes.admissions.take_proofs(resume=False)
-            self.__pending_command_dispatch_file_ids.difference_update(proof.file_id for _, proof in proofs)
+            self._pair_work.dispatching.difference_update(proof.file_id for _, proof in proofs)
         for command, _ in proofs:
             CommandProcess.notify_unstarted(tuple(command.callbacks))
 
@@ -8651,7 +8587,7 @@ class Controller:
         busy = file_id in owned_ids or self.__has_queued_queue_command(file_id)
         completion = not busy and self.__has_pending_completion_transaction(file_id)
         if auto_purge is not None and not busy:
-            busy = (completion or file_id in self.__pending_extract_file_ids or file_id in self.__pending_validation_file_ids
+            busy = (completion or file_id in self._pair_work.extracting or file_id in self._pair_work.validating
                     or any(self.__pending_completion_overlaps_scope(path, file.full_path)
                            for path in marker_paths_for_pair(owned_ids, file.path_pair_id)))
         if busy:
@@ -8768,7 +8704,7 @@ class Controller:
                         self.__command_queue.put(command)
                 self.__process_commands_impl(drain, work_lock_attempt_ns, work_lock_acquired_ns)
             finally:
-                drain.finish(self.__pending_command_dispatch_file_ids, getattr(self, "_Controller__folder_writes", ()))
+                drain.finish(self._pair_work.dispatching, getattr(self, "_Controller__folder_writes", ()))
 
     @staticmethod
     def __auxiliary_unavailable(command: Command) -> str:
@@ -8813,12 +8749,12 @@ class Controller:
                 fail(command, f"Path pair '{file.path_pair_id}' is unavailable for extraction", 404, file)
                 return False
             outcome = self.__auxiliary_starts.offer(
-                command, file, self.__extract_worker, self.__pending_extract_file_ids,
+                command, file, self.__extract_worker, self._pair_work.extracting,
                 lambda process: process.extract(request, flow_id=command.flow_id), timeout=timeout,
             )
         else:
             outcome = self.__auxiliary_starts.offer(
-                command, file, self.__validate_worker, self.__pending_validation_file_ids,
+                command, file, self.__validate_worker, self._pair_work.validating,
                 lambda process: process.validate(file), timeout=timeout,
             )
 
@@ -8990,7 +8926,7 @@ class Controller:
                 launch, target, edit, kind=kind, command=getattr(launch, "command", None), custody=custody, can_publish=can_publish,
         ):
             return False
-        self.__pending_command_dispatch_file_ids.add(edit.file_id)
+        self._pair_work.dispatching.add(edit.file_id)
         return True
 
     def __park_native_folder_retirement(self, attempt: NativeChildAttempt[_NativeChildAuthority]) -> bool:
@@ -9183,7 +9119,7 @@ class Controller:
             writes.begin_shutdown()
         completed_writes = writes.shutdown(self.__folder_write_current, self.__retire_startup_folder_presentation)
         with self.__work_state_lock:
-            self.__pending_command_dispatch_file_ids.difference_update(write.file_id for write in completed_writes)
+            self._pair_work.dispatching.difference_update(write.file_id for write in completed_writes)
         reply = CommandReply("Command outcome unavailable during shutdown", 503)
         for completed in completed_writes:
             self.__bind_folder_write_receipt(completed)
@@ -9971,7 +9907,7 @@ class Controller:
                          self.__retry_root_overlaps(move.authority, file.file_id) for move in self.__manual_retry_moves())):
                 _notify_failure(command, "A child move is awaiting durable settlement", 409, file)
                 continue
-            if not self.__begin_command_dispatch(file.file_id, file.path_pair_id, drain.file_ids):
+            if not self._pair_work.begin_dispatch(file.file_id, file.path_pair_id, drain.file_ids):
                 _notify_failure(command, "Path pair relocation is in progress", 409, file)
                 continue
             preparation = self._collisions.preparation
@@ -10077,11 +10013,11 @@ class Controller:
         def summarize(ids: set[str]) -> dict[str, int | bool]:
             same_pair = subtree = 0
             for candidate in ids:
-                if not self.__file_id_targets_path_pair(candidate, pair_id):
+                path = pair_path(candidate, pair_id)
+                if path is None:
                     continue
                 same_pair += 1
-                path = json.loads(candidate)[1]
-                if isinstance(path, str) and path.startswith(prefix):
+                if path.startswith(prefix):
                     subtree += 1
             return {"total": len(ids), "same_pair": same_pair, "below_target": subtree, "exact": file_id in ids}
 
@@ -10110,8 +10046,8 @@ class Controller:
             "deferred_move": summarize(deferred_moves),
             "reserved_move": summarize(move_reservations),
             "pending_auto_purge": summarize(pending_auto_purge),
-            "pending_extract": summarize(set(self.__pending_extract_file_ids)),
-            "pending_validation": summarize(set(self.__pending_validation_file_ids)),
+            "pending_extract": summarize(set(self._pair_work.extracting)),
+            "pending_validation": summarize(set(self._pair_work.validating)),
             "non_status_lftp_operation": any(operation.action != "status" for operation in self.__lftp_owner.operations()),
             "poll_requested": renewal is not None,
             "poll_inflight": evidence.poll_pending,
@@ -10157,7 +10093,7 @@ class Controller:
     def get_performance_diagnostic_runtime_counts(self) -> dict[str, object]:
         def dispatch() -> tuple[int, ...] | str:
             intents = getattr(self, "_Controller__deferred_queue_intents", None)
-            commands = getattr(self, "_Controller__pending_command_dispatch_file_ids", None)
+            commands = self._pair_work.dispatching
             if not isinstance(intents, Mapping) or not isinstance(commands, set):
                 return "dispatch_state_unavailable"
             return len(self.__pending_queues), len(intents), len(commands)
@@ -10240,8 +10176,8 @@ class Controller:
                     snapshot_container("controller_active_extracts", getattr(self, "_Controller__active_extracting_file_names", None)),
                     snapshot_container("controller_pending_completion", getattr(self, "_Controller__pending_completion_file_names", None)),
                     snapshot_container("controller_pending_completion_authority_rebuild", getattr(self, "_Controller__pending_completion_authority_rebuild_ids", None)),
-                    snapshot_container("controller_pending_extract", getattr(self, "_Controller__pending_extract_file_ids", None)),
-                    snapshot_container("controller_pending_validation", getattr(self, "_Controller__pending_validation_file_ids", None)),
+                    snapshot_container("controller_pending_extract", self._pair_work.extracting),
+                    snapshot_container("controller_pending_validation", self._pair_work.validating),
                     snapshot_container("controller_move_retries", self._root_retries.due),
                     snapshot_container("controller_deferred_moves", self._root_retries.deferred),
                     snapshot_container("controller_malformed_status_only", getattr(self, "_Controller__malformed_status_only_file_ids", None)),

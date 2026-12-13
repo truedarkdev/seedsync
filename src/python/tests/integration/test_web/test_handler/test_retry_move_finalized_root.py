@@ -450,7 +450,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             controller._Controller__private_status_census_snapshot = None
         elif case in ("pending-child", "unrelated-owner"):
             work = child_id if case == "pending-child" else ModelFile.build_file_id("Another root", pair)
-            controller._Controller__pending_validation_file_ids.add(work)
+            controller._pair_work.validating.add(work)
         elif case == "staged-payload":
             (stage / "volume" / "new.bin").write_bytes(b"preserve staging")
         elif case == "mismatched-staged":
@@ -628,7 +628,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             def inspect_and_add_owner(*args, **kwargs):
                 proved = verify(*args, **kwargs)
                 assert proved
-                controller._Controller__pending_validation_file_ids.add(child_id)
+                controller._pair_work.validating.add(child_id)
                 return proved
 
             inspect_hook = patch.object(controller_module, "inspect_completed_root", inspect_and_add_owner)

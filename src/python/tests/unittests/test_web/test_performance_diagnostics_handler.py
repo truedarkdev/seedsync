@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 from common import BreadcrumbTraceCollector, Config, PerformanceDiagnosticsCollector
 from common.breadcrumb_trace import BreadcrumbDurableSpool
+from controller.pair_work import PairWork
 from controller.command_cleanup import CommandProcesses
 from controller import Controller
 from controller.controller_persist import ControllerPersist
@@ -31,12 +32,11 @@ def _controller() -> Controller:
     controller._Controller__command_queue = Queue()
     controller._Controller__context = SimpleNamespace(breadcrumb_trace=None)
     controller._Controller__path_pair_runtime_error = None
-    controller._Controller__path_pair_relocation_reservations = {}
+    controller._pair_work = PairWork()
     controller._process_wake = ProcessWake()
     controller._Controller__work_state_lock = RLock()
     controller._Controller__pending_queues = QueueDispatchRegistry()
     controller._Controller__deferred_queue_intents = {}
-    controller._Controller__pending_command_dispatch_file_ids = set()
     controller._Controller__command_flow_lock = Lock()
     controller._Controller__command_processes = CommandProcesses(controller.wake_process, 1)
     controller._poll_trace = PollTrace()
@@ -92,13 +92,13 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         self.assertIs(command, dequeued)
         drain_ids = set()
         with controller._Controller__work_state_lock:
-            self.assertTrue(controller._Controller__begin_command_dispatch(command.filename, None, drain_ids))
+            self.assertTrue(controller._pair_work.begin_dispatch(command.filename, None, drain_ids))
         drained = controller.get_performance_diagnostic_runtime_counts()
         self.assertEqual(0, drained["command_queue"]["queued"])
         self.assertEqual(1, drained["dispatch"]["pending_queue_dispatches"])
         self.assertEqual(1, drained["dispatch"]["pending_command_dispatches"])
         with controller._Controller__work_state_lock:
-            controller._Controller__pending_command_dispatch_file_ids.difference_update(drain_ids)
+            controller._pair_work.dispatching.difference_update(drain_ids)
         self.assertEqual(0, controller.get_performance_diagnostic_runtime_counts()["dispatch"]["pending_command_dispatches"])
 
     def test_busy_component_locks_return_unknown_without_waiting(self):

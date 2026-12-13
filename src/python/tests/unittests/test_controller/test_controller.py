@@ -4,6 +4,7 @@ import errno
 import os
 import json
 import logging
+from controller.pair_work import PairWork
 from controller.root_move_retries import RootMoveRetries
 from controller.model_query import ModelReads
 from controller.queue_admission import ChildQueueGuard, LftpQueueResult
@@ -213,12 +214,9 @@ class TestController(unittest.TestCase):
         self.controller._Controller__path_pair_refresh_generation = 0
         self.controller._Controller__path_pair_refresh_completed_generation = 0
         self.controller._Controller__transfer_lifecycle_epochs = {}
-        self.controller._Controller__pending_extract_file_ids = set()
-        self.controller._Controller__pending_validation_file_ids = set()
-        self.controller._Controller__pending_command_dispatch_file_ids = set()
+        self.controller._pair_work = PairWork()
         self.controller._Controller__auxiliary_starts = PendingAuxiliaryStarts()
         self.controller._Controller__work_state_lock = threading.RLock()
-        self.controller._Controller__path_pair_relocation_reservations = {}
         self.controller._Controller__current_process_final_publication_file_ids = set()
         self.controller._Controller__reconciled_local_path_pair_ids = set()
         self.controller._Controller__reconciled_remote_path_pair_ids = set()
@@ -3500,7 +3498,7 @@ class TestController(unittest.TestCase):
                 patch.object(path_pair_runtime, "build_active_scanner", return_value=MagicMock()), \
                 patch.object(path_pair_runtime, "build_local_scanner", return_value=MagicMock()), \
                 patch.object(path_pair_runtime, "build_remote_scanner", return_value=MagicMock()), \
-                patch.object(self.controller, "_Controller__validate_reserved_relocation_identities"):
+                patch.object(self.controller._pair_work, "verify"):
             self.controller._Controller__refresh_path_pair_runtime_state(path_pairs)
 
     def _set_configured_runtime_fallback(self):
@@ -3564,7 +3562,7 @@ class TestController(unittest.TestCase):
                 patch.object(path_pair_runtime, "build_active_scanner", return_value=MagicMock()), \
                 patch.object(path_pair_runtime, "build_local_scanner", return_value=MagicMock()), \
                 patch.object(path_pair_runtime, "build_remote_scanner", return_value=MagicMock()), \
-                patch.object(self.controller, "_Controller__validate_reserved_relocation_identities"), \
+                patch.object(self.controller._pair_work, "verify"), \
                 patch.object(
                     self.controller,
                     "_Controller__set_transfer_path_pairs",
@@ -3718,7 +3716,7 @@ class TestController(unittest.TestCase):
                         patch.object(path_pair_runtime, "build_active_scanner", return_value=scanner), \
                         patch.object(path_pair_runtime, "build_local_scanner", return_value=MagicMock()), \
                         patch.object(path_pair_runtime, "build_remote_scanner", return_value=MagicMock()), \
-                        patch.object(controller, "_Controller__validate_reserved_relocation_identities",
+                        patch.object(controller._pair_work, "verify",
                                      side_effect=reserve_error), \
                         patch.object(controller, "_Controller__begin_local_inventory_runtime_generation",
                                      side_effect=inventory_error), \
@@ -6350,7 +6348,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.kill.assert_not_called()
         self.assertEqual({file.file_id: identity, peer_id: identity}, persist.folder_resume_intents)
         self.assertEqual(set(), persist.stopped_file_names)
-        self.assertEqual(set(), self.controller._Controller__pending_command_dispatch_file_ids)
+        self.assertEqual(set(), self.controller._pair_work.dispatching)
 
         writer.side_effect = None
         self.controller._Controller__lftp.kill.return_value = False
@@ -6362,7 +6360,7 @@ class TestController(unittest.TestCase):
         stop().on_success.assert_called_once_with()
         self.assertEqual({peer_id: identity}, persist.folder_resume_intents)
         self.assertEqual({file.file_id}, persist.stopped_file_names)
-        self.assertEqual(set(), self.controller._Controller__pending_command_dispatch_file_ids)
+        self.assertEqual(set(), self.controller._pair_work.dispatching)
 
     def test_stop_checks_transfer_path_before_admitting_folder_write(self):
         file = ModelFile(r"bad\..\leaf", True)
@@ -6589,7 +6587,7 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(duplicate)
         self.assertIs(queued.callbacks[-1], waiter)
         self.assertEqual([queued], list(self.controller._Controller__command_queue.queue))
-        self.assertFalse(self.controller._Controller__pending_command_dispatch_file_ids)
+        self.assertFalse(self.controller._pair_work.dispatching)
 
     def test_unavailable_log_sink_does_not_consume_queue_failure(self):
         self.controller._Controller__model.get_file.side_effect = ModelError("missing")
@@ -9124,7 +9122,7 @@ class TestController(unittest.TestCase):
         callback.on_failure.assert_called_once_with("File 'same-name' not found", 404)
         callback.on_success.assert_not_called()
         controller._Controller__lftp.queue.assert_not_called()
-        self.assertEqual(set(), controller._Controller__pending_command_dispatch_file_ids)
+        self.assertEqual(set(), controller._pair_work.dispatching)
 
     def test_process_commands_queue_deduplicates_pending_commands_by_file_id(self):
         file = ModelFile("duplicate", False)
@@ -11209,7 +11207,7 @@ class TestController(unittest.TestCase):
                                            remote_path="/remote/peer/peer.bin", local_path=str(first_stage))
                     unbound.path_pair_id = "peer-pair"
                     statuses[0] = unbound
-                controller._Controller__pending_command_dispatch_file_ids = {
+                controller._pair_work.dispatching = {
                     file.file_id if case == "scheduled_dispatch" else
                     ModelFile.build_file_id(file.name + "/child", file.path_pair_id)
                 } if case in {"scheduled_dispatch", "descendant_dispatch"} else set()
@@ -14558,7 +14556,7 @@ class TestController(unittest.TestCase):
 
         validate_process.start.assert_called_once_with()
         self.assertEqual(2, validate_process.validate.call_count)
-        self.assertEqual({file.file_id}, self.controller._Controller__pending_validation_file_ids)
+        self.assertEqual({file.file_id}, self.controller._pair_work.validating)
 
     def test_dormant_auxiliary_workers_accept_clear_and_path_refresh_without_start(self):
         self.controller._Controller__context.config.controller = SimpleNamespace(
@@ -14588,7 +14586,7 @@ class TestController(unittest.TestCase):
         validate_process = controller.validate_process
         validate_process.pid = 123
         validate_process.is_alive.return_value = False
-        controller._Controller__pending_validation_file_ids.add(file.file_id)
+        controller._pair_work.validating.add(file.file_id)
         controller._Controller__validate_worker.observe()
         command = Controller.Command(Controller.Command.Action.VALIDATE, file.file_id)
         callback = MagicMock()
@@ -14600,7 +14598,7 @@ class TestController(unittest.TestCase):
         validate_process.validate.assert_not_called()
         callback.on_success.assert_not_called()
         callback.on_failure.assert_called_once_with("Validate worker unavailable", 500)
-        self.assertEqual({file.file_id}, controller._Controller__pending_validation_file_ids)
+        self.assertEqual({file.file_id}, controller._pair_work.validating)
 
     def test_held_validate_start_preserves_reservation_and_peer_queue_acknowledgment(self):
         controller = self.controller
@@ -14662,7 +14660,7 @@ class TestController(unittest.TestCase):
             tick = executor.submit(drive_controller)
             try:
                 self.assertTrue(entered_start.wait(2))
-                self.assertIn(selected.file_id, controller._Controller__pending_command_dispatch_file_ids)
+                self.assertIn(selected.file_id, controller._pair_work.dispatching)
                 existing = controller._Controller__path_pairs_by_id["selected"]
                 updated = PathPair("/remote/selected", "/local/selected-alias", id="selected")
                 with patch("controller.path_pair_runtime.relocation_directory_identity", return_value=(1, 2)):
@@ -14678,7 +14676,7 @@ class TestController(unittest.TestCase):
                     [peer.file_id, later.file_id],
                     [arguments.args[0] for arguments in validate_process.clear.call_args_list],
                 )
-                self.assertIn(selected.file_id, controller._Controller__pending_command_dispatch_file_ids)
+                self.assertIn(selected.file_id, controller._pair_work.dispatching)
                 release_start.set()
                 self.assertTrue(validation_ack.wait(1))
             finally:
@@ -14694,8 +14692,8 @@ class TestController(unittest.TestCase):
         download_callback.on_failure.assert_not_called()
         second_callback.on_success.assert_called_once_with()
         second_callback.on_failure.assert_not_called()
-        self.assertIn(selected.file_id, controller._Controller__pending_validation_file_ids)
-        self.assertNotIn(selected.file_id, controller._Controller__pending_command_dispatch_file_ids)
+        self.assertIn(selected.file_id, controller._pair_work.validating)
+        self.assertNotIn(selected.file_id, controller._pair_work.dispatching)
 
     def test_stop_deadline_and_failure_retire_waiting_commands(self):
         for cancel in ("stop", "stop-with-ready-receipt", "deadline", "start-error"):
@@ -14729,7 +14727,7 @@ class TestController(unittest.TestCase):
                     self.assertTrue(entered.wait(1))
                     receipt = worker._start
                     if cancel != "deadline":
-                        self.assertIn(file.file_id, controller._Controller__pending_command_dispatch_file_ids)
+                        self.assertIn(file.file_id, controller._pair_work.dispatching)
                     if cancel.startswith("stop"):
                         controller.queue_command(Controller.Command(Controller.Command.Action.STOP, file.file_id))
                     if cancel in ("stop-with-ready-receipt", "start-error"):
@@ -14738,7 +14736,7 @@ class TestController(unittest.TestCase):
                         worker.observe()
                     controller._Controller__process_commands()
                     callback.on_failure.assert_called_once_with("Validate worker unavailable", 503)
-                    self.assertNotIn(file.file_id, controller._Controller__pending_command_dispatch_file_ids)
+                    self.assertNotIn(file.file_id, controller._pair_work.dispatching)
                 finally:
                     release.set()
                 self.assertEqual(cancel != "start-error", receipt.finished.result(timeout=2))
@@ -14779,8 +14777,8 @@ class TestController(unittest.TestCase):
             callback.on_failure.assert_called_once_with("Controller is busy", 503)
             callback.on_success.assert_not_called()
             worker.process.validate.assert_not_called()
-            self.assertFalse(controller._Controller__pending_validation_file_ids)
-            self.assertFalse(controller._Controller__pending_command_dispatch_file_ids)
+            self.assertFalse(controller._pair_work.validating)
+            self.assertFalse(controller._pair_work.dispatching)
         finally:
             worker.close()
 
@@ -14829,7 +14827,7 @@ class TestController(unittest.TestCase):
                 work_lock = controller._Controller__work_state_lock
                 self.assertTrue(work_lock.acquire(blocking=False))
                 try:
-                    self.assertNotIn(file.file_id, controller._Controller__pending_command_dispatch_file_ids)
+                    self.assertNotIn(file.file_id, controller._pair_work.dispatching)
                 finally:
                     work_lock.release()
             finally:
@@ -25316,7 +25314,7 @@ class TestController(unittest.TestCase):
                     patch("controller.command_cleanup.DeleteLocalProcess") as worker:
                 self.controller.queue_command(command)
                 self.controller._Controller__process_commands()
-                self.assertIn(file.file_id, self.controller._Controller__pending_command_dispatch_file_ids)
+                self.assertIn(file.file_id, self.controller._pair_work.dispatching)
                 self.controller._Controller__path_pairs_by_id["movies"] = SimpleNamespace(local_path=str(replacement))
                 future.set_result(scope.prepare())
                 self.controller._Controller__process_commands()
@@ -25324,7 +25322,7 @@ class TestController(unittest.TestCase):
             worker.assert_not_called()
             callback.on_failure.assert_called_once_with("Delete Local target could not be verified", 409)
             callback.on_success.assert_not_called()
-            self.assertNotIn(file.file_id, self.controller._Controller__pending_command_dispatch_file_ids)
+            self.assertNotIn(file.file_id, self.controller._pair_work.dispatching)
             self.assertEqual(b"selected", (final / "release").read_bytes())
             self.assertEqual(b"other owner", (replacement / "release").read_bytes())
 
@@ -28579,21 +28577,21 @@ class TestController(unittest.TestCase):
             self.controller._Controller__path_pairs_by_id = {existing.id: existing}
             self.controller.reserve_path_pair_relocation(existing, updated)
             # Compensation persists the old pair while retaining the fence.
-            self.controller._Controller__validate_reserved_relocation_identities({"movies": existing})
+            self.controller._pair_work.verify({"movies": existing})
             # A broken new alias must not prevent rollback to the unchanged
             # old root while the reservation remains held.
             os.unlink(alias)
             os.symlink(replacement, alias, target_is_directory=True)
             with self.assertRaisesRegex(PathPairError, "changed before activation"):
-                self.controller._Controller__validate_reserved_relocation_identities({"movies": updated})
-            self.controller._Controller__validate_reserved_relocation_identities({"movies": existing})
+                self.controller._pair_work.verify({"movies": updated})
+            self.controller._pair_work.verify({"movies": existing})
             # Swap the old configured path after reservation; a compensating
             # old-path activation must reject it rather than restoring onto a
             # replacement directory.
             os.rename(original, os.path.join(root, "moved-original"))
             os.mkdir(original)
             with self.assertRaises(PathPairError):
-                self.controller._Controller__validate_reserved_relocation_identities({"movies": existing})
+                self.controller._pair_work.verify({"movies": existing})
             self.controller.release_path_pair_relocation("movies")
 
     def test_enabled_path_pair_relocation_rejects_active_work(self):
@@ -28613,7 +28611,7 @@ class TestController(unittest.TestCase):
             existing = PathPair(id="movies", name="Movies", remote_path="/remote", local_path=local_path)
             updated = PathPair(id="movies", name="Movies", remote_path="/remote", local_path=local_path + os.sep + ".")
             file_id = ModelFile.build_file_id("Release", "movies")
-            self.controller._Controller__pending_extract_file_ids = {file_id}
+            self.controller._pair_work.extracting = {file_id}
             with self.assertRaises(PathPairError):
                 self.controller.validate_path_pair_relocation(existing, updated)
 
@@ -28627,16 +28625,16 @@ class TestController(unittest.TestCase):
             controller = self.controller
             drain_ids = set()
             with controller._Controller__work_state_lock:
-                self.assertTrue(controller._Controller__begin_command_dispatch(file_id, "movies", drain_ids))
+                self.assertTrue(controller._pair_work.begin_dispatch(file_id, "movies", drain_ids))
             self.assertEqual({file_id}, drain_ids)
             with self.assertRaises(PathPairError):
                 controller.reserve_path_pair_relocation(existing, updated)
             with controller._Controller__work_state_lock:
-                controller._Controller__pending_command_dispatch_file_ids.difference_update(drain_ids)
+                controller._pair_work.dispatching.difference_update(drain_ids)
 
             controller.reserve_path_pair_relocation(existing, updated)
             with controller._Controller__work_state_lock:
-                self.assertFalse(controller._Controller__begin_command_dispatch(file_id, "movies", set()))
+                self.assertFalse(controller._pair_work.begin_dispatch(file_id, "movies", set()))
             controller.release_path_pair_relocation("movies")
 
     def test_relocation_admission_rechecks_selected_runtime_and_busy_state_after_held_stat(self):
@@ -28664,7 +28662,7 @@ class TestController(unittest.TestCase):
                         self.assertTrue(sampled.wait(2))
                         if changed == "new_work":
                             with controller._Controller__work_state_lock:
-                                self.assertTrue(controller._Controller__begin_command_dispatch(file_id, existing.id, set()))
+                                self.assertTrue(controller._pair_work.begin_dispatch(file_id, existing.id, set()))
                         else:
                             controller._Controller__path_pairs_by_id = {existing.id: updated}
                     finally:
@@ -28674,8 +28672,8 @@ class TestController(unittest.TestCase):
                             reservation.result(timeout=2)
                     finally:
                         with controller._Controller__work_state_lock:
-                            controller._Controller__pending_command_dispatch_file_ids.discard(file_id)
-                self.assertFalse(controller._Controller__path_pair_relocation_reserved(existing.id))
+                            controller._pair_work.dispatching.discard(file_id)
+                self.assertFalse(controller._pair_work.reserved(existing.id))
 
     def test_dequeued_delete_local_and_queue_are_fenced_against_relocation_in_both_orders(self):
         with tempfile.TemporaryDirectory() as local_path:

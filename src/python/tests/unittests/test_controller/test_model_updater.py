@@ -4,6 +4,7 @@ import builtins
 import importlib.util
 import unittest
 import logging
+from controller.pair_work import PairWork
 from controller.root_move_retries import RootMoveRetries
 from controller import private_observation, private_status_writer
 import json
@@ -9494,7 +9495,7 @@ class TestModelUpdater(unittest.TestCase):
                 Controller._Controller__has_current_lftp_ownership_census.__get__(controller, Controller)
             )
             controller._Controller__path_pair_refresh_requested = False
-            controller._Controller__path_pair_relocation_reservations = {}
+            controller._pair_work = PairWork()
             queued_child_id = ModelFile.build_file_id("queued/payload", pair_id)
             controller._Controller__path_pair_busy_file_ids_locked = lambda _: {queued_child_id}
             controller._Controller__deferred_queue_intents = {}
@@ -9502,7 +9503,6 @@ class TestModelUpdater(unittest.TestCase):
             controller._Controller__child_retries = ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS)
             controller._Controller__lftp_owner.discard_status()
             controller._Controller__lftp_owner._operations = []
-            controller._Controller__file_id_targets_path_pair = Controller._Controller__file_id_targets_path_pair
             controller._Controller__local_scan_process = local
             controller._Controller__remote_scan_process = self._progressive_process("remote-session", [
                 [remote_result(1, sorted(names)), remote_result(1, ("absent",), "pair-b")],

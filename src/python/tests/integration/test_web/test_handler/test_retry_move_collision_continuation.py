@@ -534,7 +534,7 @@ def _exercise_expired_idle_retry(
             elif scenario == 'renew-stop':
                 controller._Controller__persist.stopped_file_names.add(file_id)
             elif scenario == 'renew-peer':
-                controller._Controller__pending_validation_file_ids.add(ModelFile.build_file_id('peer', 'pair-a'))
+                controller._pair_work.validating.add(ModelFile.build_file_id('peer', 'pair-a'))
             if comparison_before is not None and scenario.startswith('renew-guard-held-late-'):
                 late_local_transition()
                 assert controller._collisions.claim is comparison_before

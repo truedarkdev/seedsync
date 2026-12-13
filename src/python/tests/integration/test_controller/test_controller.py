@@ -1670,7 +1670,7 @@ class TestController(unittest.TestCase):
                     timeout_seconds=3, sleep_seconds=0.02,
                 )
                 self.assertIsNone(process.pid)
-                self.assertIn(selected.file_id, self.controller._Controller__pending_command_dispatch_file_ids)
+                self.assertIn(selected.file_id, self.controller._pair_work.dispatching)
                 queue = Controller.Command(Controller.Command.Action.QUEUE, "rb")
                 queue_callback = MagicMock()
                 queue.add_callback(queue_callback)
@@ -1728,7 +1728,7 @@ class TestController(unittest.TestCase):
             self.assertIsNotNone(process.pid)
             self.__wait_for_model_file(
                 "rc", lambda file: file.state == ModelFile.State.VALIDATED and
-                downloaded.file_id not in self.controller._Controller__pending_validation_file_ids,
+                downloaded.file_id not in self.controller._pair_work.validating,
                 "Real local and remote hashes did not settle to Validated",
                 timeout_seconds=4, sleep_seconds=0.02,
             )
@@ -1756,7 +1756,7 @@ class TestController(unittest.TestCase):
                             "Validate worker unavailable", 503,
                         )
                         retry_callback.on_success.assert_not_called()
-                        self.assertNotIn(downloaded.file_id, self.controller._Controller__pending_validation_file_ids)
+                        self.assertNotIn(downloaded.file_id, self.controller._pair_work.validating)
 
                         peer = Controller.Command(Controller.Command.Action.QUEUE, "rb")
                         peer_callback = MagicMock()
@@ -1815,7 +1815,7 @@ class TestController(unittest.TestCase):
                 process.kill()
             process.join(2)
         self.assertFalse(process.is_alive())
-        self.assertIn(active.file_id, self.controller._Controller__pending_validation_file_ids)
+        self.assertIn(active.file_id, self.controller._pair_work.validating)
 
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, "rb"))
         self.__wait_for_model_file(
@@ -1823,7 +1823,7 @@ class TestController(unittest.TestCase):
             "Independent Queue did not complete after Validate died", timeout_seconds=6, sleep_seconds=0.02,
         )
         self.assertIs(self.controller.validate_process, process)
-        self.assertEqual({active.file_id}, self.controller._Controller__pending_validation_file_ids)
+        self.assertEqual({active.file_id}, self.controller._pair_work.validating)
         self.assertEqual(ModelFile.State.DOWNLOADED, self.__get_model_file("rc").state)
 
     def test_command_extract_after_downloading_remote_directory(self):
