@@ -9449,12 +9449,15 @@ class ModelUpdater(_ControllerCoreAccess):
                     def apply_replacement_roots() -> None:
                         for old_file, new_file in replacement_roots:
                             annotate_folder_move(new_file, old_file)
+                            # An active scan can touch a retired mirror while a peer still
+                            # transfers. Apply only retained evidence, just as on a scan delta.
+                            floor_disposition, _ = apply_candidate_completion_floor(new_file)
                             if old_file != new_file:
                                 structural_identity = structural_identity_for(new_file)
                                 publication.update(
                                     old_file, new_file, structural_identity,
                                     publication_route_floor_context(
-                                        new_file, "active_delta", structural_identity,
+                                        new_file, "active_delta", structural_identity, floor_disposition,
                                     ),
                                 )
 

@@ -20214,6 +20214,82 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual([latest_bytes], witnessed)
         self.assertEqual(latest_bytes, model.published_file(file_id).transferred_size)
 
+    def test_active_delta_preserves_retired_mirror_while_peer_continues(self):
+        size = 62_924_288
+
+        def root(pair, length):
+            folder = SystemFile("folder", length, True)
+            folder.path_pair_id = pair
+            folder.add_child(SystemFile("retained.bin", 9_728, False))
+            if length > 9_728:
+                folder.add_child(SystemFile("payload.bin", length - 9_728, False))
+            return folder
+
+        def running(job, pair, count):
+            status = LftpJobStatus(job, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "folder", "")
+            status.path_pair_id = pair
+            status.total_transfer_state = LftpJobStatus.TransferState(count, size, round(count * 100 / size), 100, None)
+            return status
+
+        pairs = ("pair-a", "pair-b")
+        first, peer = (ModelFile.build_file_id("folder", pair) for pair in pairs)
+        builder = ModelBuilder()
+        builder.set_remote_files([root(pair, size) for pair in pairs])
+        builder.set_local_files([root(pair, 9_728) for pair in pairs])
+        model = builder.build_model()
+        controller, _ = self._make_progressive_update_controller(None, model_builder=builder, model=model)
+        controller._Controller__path_pairs_by_id = {pair: MagicMock() for pair in pairs}
+        controller._Controller__progress_publication_epoch = 1
+        controller._Controller__transfer_lifecycle_epochs = {first: 7, peer: 5}
+        controller._get_lftp_status_snapshot = MagicMock(side_effect=[
+            ([running(41, pairs[0], size), running(42, pairs[1], 40_000_000)], True),
+            ([running(42, pairs[1], 50_000_000)], True),
+            ([running(42, pairs[1], 50_000_000)], True),
+            ([running(42, pairs[1], 55_000_000)], True),
+        ])
+        builder.set_active_files([root(pairs[0], 9_728)])
+        updater = ModelUpdater(controller)
+        updater.update()
+        self.assertEqual((41, "mirror"), model.published_file_with_job_identity(first)[1])
+        self.assertEqual(size, model.published_file(first).transferred_size)
+        controller._Controller__next_lftp_status_poll_at = None
+        updater.update()
+        self.assertEqual(size, model.published_file(first).transferred_size)
+        self.assertIsNotNone(controller._Controller__pending_completion_progress.record(first).publication)
+        controller._Controller__next_lftp_status_poll_at = None
+        # The retired job no longer owns the active scan. A fresh peer poll
+        # can publish that scan as a delta before the next complete local scan.
+        witnessed = []
+        listener = MagicMock()
+
+        def capture(_scope, _global, _pair, published):
+            if published == first:
+                witnessed.append(model.published_file(first).transferred_size)
+
+        listener.model_version_published.side_effect = capture
+        model.add_listener(listener)
+        builder.set_active_files([])
+        with patch.object(builder, "adopt_active_transfer_delta", wraps=builder.adopt_active_transfer_delta) as adopt:
+            updater.update()
+        self.assertTrue(adopt.called, builder.active_transfer_delta_diagnostics())
+        self.assertIn(first, adopt.call_args.args[1])
+        self.assertEqual(50_000_000, model.published_file(peer).transferred_size)
+        receipt = controller._Controller__pending_completion_progress.record(first).publication
+        self.assertIsNotNone(receipt)
+        self.assertEqual((41, "mirror"), receipt.job_identity)
+        row = model.published_file(first)
+        self.assertEqual((ModelFile.State.DOWNLOADING, size, 100, 9_728, False, None),
+                         (row.state, row.transferred_size, row.download_progress, row.local_size,
+                          row.complete_local_coverage, row.downloading_speed))
+        self.assertTrue(all(value == size for value in witnessed), witnessed)
+        controller._Controller__persist.stopped_file_names.add(first)
+        controller._Controller__is_explicitly_stopped = lambda path, scope: (path, scope) == ("folder", pairs[0])
+        controller._Controller__next_lftp_status_poll_at = None
+        updater.update()
+        self.assertTrue(model.published_file(first).explicitly_stopped)
+        self.assertIsNone(controller._Controller__pending_completion_progress.record(first).publication)
+        self.assertEqual(55_000_000, model.published_file(peer).transferred_size)
+
     def test_scoped_cached_mirror_retains_only_committed_terminal_owner(self):
         name, pair = "active-folder", "pair-a"
         file_id = ModelFile.build_file_id(name, pair)
