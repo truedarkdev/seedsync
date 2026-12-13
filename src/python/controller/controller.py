@@ -124,6 +124,10 @@ from .storage_geometry import (
 )
 from .stop_command import StopRefusal, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
 from .stop_settlement import StopAdmission, StopCallback, StopCensus, StopSettlement
+from .startup_config import (
+    missing_startup_fields, require_runtime_bool, require_runtime_int, require_runtime_path, runtime_bool_or_default,
+    runtime_int_or_default, runtime_str_or_default, startup_passwords,
+)
 from .startup_resume import (
     FileResumePermission, FolderResumeProgress, SavedFolderProof, SavedFolderRequest,
     SavedFolderQueueStatus, SavedFolderSource, StartupCheckpoint, StartupCheckpointDecision, StartupStageListing,
@@ -162,8 +166,8 @@ from .ownership_census import (
     unavailable_ownership_census,
 )
 from common import (
-    AppProcess, Args, Config, Constants, Context,
-    Localization, MultiprocessingLogger, PathPair, PathPairManager, PathPairError,
+    AppProcess, Args, Constants, Context,
+    Localization, MultiprocessingLogger, PathPair, PathPairError,
 )
 from common.performance_diagnostics import (
     DURATION_CONTROLLER_AUXILIARY_REAP,
@@ -907,42 +911,6 @@ class Controller:
         lftp_status_cache_max_age_seconds = max(3, lftp_status_poll_retry_seconds * 3)
         return lftp_status_poll_retry_seconds, lftp_status_cache_max_age_seconds
 
-    @staticmethod
-    def _is_missing_startup_value(value: object) -> bool:
-        return value is None or (
-            isinstance(value, str) and (value.strip() == "" or value == "<replace me>")
-        )
-
-    @staticmethod
-    def __require_runtime_path(value: object, field_name: str) -> str:
-        if not isinstance(value, str) or not value:
-            raise ControllerError("Missing validated runtime path: {}".format(field_name))
-        return value
-
-    @staticmethod
-    def __require_runtime_int(value: object, field_name: str) -> int:
-        if type(value) is not int:
-            raise ControllerError("Missing validated runtime integer: {}".format(field_name))
-        return value
-
-    @staticmethod
-    def __require_runtime_bool(value: object, field_name: str) -> bool:
-        if type(value) is not bool:
-            raise ControllerError("Missing validated runtime boolean: {}".format(field_name))
-        return value
-
-    @staticmethod
-    def __runtime_int_or_default(value: object, default: int) -> int:
-        return value if type(value) is int else default
-
-    @staticmethod
-    def __runtime_bool_or_default(value: object, default: bool) -> bool:
-        return value if type(value) is bool else default
-
-    @staticmethod
-    def __runtime_str_or_default(value: object, default: str) -> str:
-        return value if isinstance(value, str) else default
-
     def __set_transfer_path_pairs(self, path_pairs: list[PathPair]) -> None:
         backend = cast(_PathPairTransferBackend, self.__lftp)
         backend.set_path_pairs(path_pairs)
@@ -1110,173 +1078,31 @@ class Controller:
         finally:
             lock.release()
 
-    @staticmethod
-    def collect_missing_startup_fields(
-        config: Config,
-        args: Optional[Args] = None,
-        path_pair_manager: Optional[PathPairManager] = None,
-    ) -> List[str]:
-        def _append_missing(section_name: str, field_name: str, value: object) -> None:
-            if Controller._is_missing_startup_value(value):
-                missing_fields.append("{}.{}".format(section_name, field_name))
+    @property
+    def missing_startup_fields(self) -> tuple[str, ...]:
+        """The fields that prevented this Controller instance from starting."""
+        return self.__missing_startup_fields
 
-        missing_fields: List[str] = []
-        enabled_path_pairs = []
-        if path_pair_manager is not None:
-            try:
-                enabled_path_pairs = list(path_pair_manager.get_enabled_pairs() or [])
-            except Exception:
-                enabled_path_pairs = []
-        require_legacy_paths = len(enabled_path_pairs) == 0
-
-        lftp_cfg = getattr(config, "lftp", None)
-        controller_cfg = getattr(config, "controller", None)
-        general_cfg = getattr(config, "general", None)
-        autoqueue_cfg = getattr(config, "autoqueue", None)
-
-        transfer_backend = getattr(lftp_cfg, "transfer_backend", "lftp")
-        # The controller always starts Lftp, so the username remains required
-        # even when key-based auth is enabled. Password auth is conditional.
-        _append_missing("Lftp", "remote_address", getattr(lftp_cfg, "remote_address", None))
-        _append_missing("Lftp", "remote_username", getattr(lftp_cfg, "remote_username", None))
-        transfer_protocol = getattr(lftp_cfg, "protocol", "sftp")
-        _append_missing("Lftp", "protocol", transfer_protocol)
-        if getattr(lftp_cfg, "use_ssh_key", None) is False or (
-            transfer_backend == "lftp" and transfer_protocol == "ftps"
-        ):
-            _append_missing("Lftp", "remote_password", getattr(lftp_cfg, "remote_password", None))
-        if transfer_backend == "lftp" and transfer_protocol == "ftps":
-            _append_missing("Lftp", "remote_ftp_port", getattr(lftp_cfg, "remote_ftp_port", None))
-        for field_name in (
-            "remote_port",
-            "remote_path_to_scan_script",
-            "use_ssh_key",
-            "use_temp_file",
-            "num_max_parallel_downloads",
-            "num_max_parallel_files_per_download",
-            "num_max_connections_per_root_file",
-            "num_max_connections_per_dir_file",
-            "num_max_total_connections",
-        ):
-            _append_missing("Lftp", field_name, getattr(lftp_cfg, field_name, None))
-
-        if require_legacy_paths:
-            for field_name in ("remote_path", "local_path"):
-                _append_missing("Lftp", field_name, getattr(lftp_cfg, field_name, None))
-
-        for field_name in (
-            "interval_ms_remote_scan",
-            "interval_ms_local_scan",
-            "interval_ms_downloading_scan",
-        ):
-            _append_missing("Controller", field_name, getattr(controller_cfg, field_name, None))
-
-        controller_use_local_path_as_extract_path = getattr(
-            controller_cfg,
-            "use_local_path_as_extract_path",
-            None,
-        )
-        _append_missing(
-            "Controller",
-            "use_local_path_as_extract_path",
-            controller_use_local_path_as_extract_path,
-        )
-        if controller_use_local_path_as_extract_path is False:
-            _append_missing("Controller", "extract_path", getattr(controller_cfg, "extract_path", None))
-
-        _append_missing("General", "verbose", getattr(general_cfg, "verbose", None))
-        _append_missing("AutoQueue", "auto_delete_remote", getattr(autoqueue_cfg, "auto_delete_remote", None))
-
-        if args is not None:
-            _append_missing("Args", "local_path_to_scanfs", getattr(args, "local_path_to_scanfs", None))
-
-        return missing_fields
-
-    def __initialize_startup_validation_failure(self, missing_fields: List[str]) -> None:
-        error_message = Localization.Error.SETTINGS_INCOMPLETE_FIELDS.format(", ".join(missing_fields))
-        self.__initialize_startup_failure(error_message)
-
-    def __initialize_startup_failure(self, error_message: str) -> None:
+    def __record_startup_failure(self, error_message: str) -> None:
         self.__startup_validation_error = error_message
         self.__context.status.server.up = False
         self.__context.status.server.error_msg = error_message
         self.logger.error(error_message)
-        self.__password = None
-        self.__ssh_password = None
-        self.__transfer_password = None
+        self.__ssh_password = self.__transfer_password = None
         self.__staging_path = ""
         self.__explicit_staging_path_configured = False
-        # These attributes are unavailable only in the explicit failed-startup
-        # state. Keep that exceptional runtime representation out of their
-        # normal operational types; public lifecycle methods gate this state.
-        failed_startup_attributes = (
-            "__lftp",
-            "__legacy_local_path",
-            "__legacy_remote_path",
-            "__active_scanner",
-            "__local_scanner",
-            "__remote_scanner",
-            "__active_scan_process",
-            "__local_scan_process",
-            "__remote_scan_process",
-            "__remote_scan_lease",
-            "__extract_worker",
-            "__validate_worker",
-            "__mp_logger",
-        )
-        for attribute_name in failed_startup_attributes:
-            object.__setattr__(self, "_Controller{}".format(attribute_name), None)
-        self.__active_downloading_file_names = []
-        self.__active_extracting_file_names = []
-        self.__deferred_queue_intents = {}
-        self.__scan_authority_tokens = {"local": {}, "remote": {}}
-        self.__active_scan_force_file_ids = set()
-        self.__active_scan_ready_file_ids = set()
-        self.__next_active_scan_force_at = None
-        self.__prev_downloading_file_names = set()
-        self.__pending_completion_file_names = set()
-        self.__pending_completion_authority_rebuild_ids = set()
-        self.__active_scan_lftp_roots_awaiting = set()
-        self.__active_scan_lftp_roots_seen = set()
-        self.__pending_completion_progress = PendingCompletionProgress()
-        self.__collision_compare_lock = Lock()
-        self.__collision_compare_executor = None
-        self.__collision_compare_future = None
-        self.__collision_compare_key = None
-        self.__collision_compare_result = None
-        self.__collision_compare_claim = None
-        self.__collision_compare_cancel_event = None
-        self.__collision_preparation: _CollisionPreparation | None = None
-        self.__collision_settlement: _CollisionSettlement | None = None
-        self.__collision_compare_epoch = 0
-        self.__move_retry_due = {}
-        self.__child_final_move_retry_due = {}
-        self.__child_final_move_failure_counts = {}
-        self.__move_attempt_reservations = {}
-        self.__move_attempt_lock = Lock()
-        self.__deferred_move_file_ids = set()
-        self.__malformed_status_only_file_ids = set()
-        self.__pending_auto_purge_file_ids = set()
         self.__exclude_patterns = ""
-        self.__last_lftp_statuses = []
-        self.__status_diagnostic_cache = None
-        self.__status_diagnostic_snapshot = None
-        self.__next_lftp_status_poll_at = None
-        self.__lftp_idle_status_authoritative = False
-        self.__lftp_status_poll_retry_seconds = 1
-        self.__lftp_status_cache_expires_at = None
-        self.__lftp_status_poll_retry_active = False
-        # Diagnostic-only lineage for the current PTY status poll.  It is
-        # intentionally ephemeral and never participates in transfer state.
-        self.__lftp_status_poll_correlation = None
-        self.__startup_recovery_done = False
-        self.__startup_recovered_path_pair_ids = set()
-        self.__startup_recovery_owners: dict[str, tuple[str, Optional[str]]] = {}
-        self.__memory_monitor = ControllerMemoryMonitor(self.logger.getChild("MemoryMonitor"))
-        self.__started = False
-        self.__startup_failed = False
-        self.__lftp_reconfigure_lock = Lock()
-        self.__lftp_reconfigure_requested = False
+        # Lifecycle entry points reject this state before using config-bound resources.
+        self.__lftp = cast(Lftp | RcloneTransferBackend, None)
+        self.__legacy_local_path = self.__legacy_remote_path = cast(str, None)
+        self.__remote_scan_lease = None
+        self.__active_scanner = cast(ActiveScannerRuntime, None)
+        self.__local_scanner = cast(LocalScannerRuntime, None)
+        self.__remote_scanner = cast(RemoteScannerRuntime, None)
+        self.__active_scan_process = self.__local_scan_process = self.__remote_scan_process = cast(ScannerProcess, None)
+        self.__extract_worker = cast(AuxiliaryProcess[ExtractProcess], None)
+        self.__validate_worker = cast(AuxiliaryProcess[ValidateProcess], None)
+        self.__mp_logger = cast(MultiprocessingLogger, None)
 
     def __init__(self,
                  context: Context,
@@ -1413,31 +1239,64 @@ class Controller:
         self.__path_pairs_by_id: Dict[str, PathPair] = {}
         self.__path_pair_staging_paths: Dict[str, str] = {}
 
-        config = self.__context.config
-        self.__exclude_patterns = Controller.__get_exclude_patterns(config)
-        startup_args = getattr(self.__context, "args", None)
-        if startup_args is None:
-            startup_args = Args()
-        missing_startup_fields = Controller.collect_missing_startup_fields(
-            config,
-            startup_args,
-            getattr(self.__context, "path_pair_manager", None),
-        )
+        # Initialize cold lifecycle state before configuration can refuse startup.
+        self.__started = self.__startup_failed = False
         self.__startup_validation_error = None
-        if missing_startup_fields:
-            self.__initialize_startup_validation_failure(missing_startup_fields)
+        self.__active_downloading_file_names = []
+        self.__active_extracting_file_names = []
+        self.__active_scan_force_file_ids = set()
+        self.__active_scan_ready_file_ids = set()
+        self.__active_scan_lftp_roots_awaiting = set()
+        self.__active_scan_lftp_roots_seen = set()
+        self.__next_active_scan_force_at = None
+        # Keep completed transfers visible until the model reaches a terminal state.
+        self.__prev_downloading_file_names = set()
+        self.__pending_completion_file_names = set()
+        self.__pending_completion_authority_rebuild_ids = set()
+        self.__pending_completion_progress = PendingCompletionProgress()
+        self.__collision_compare_lock = Lock()
+        self.__collision_compare_executor = None
+        self.__collision_compare_epoch = 0
+        self.__collision_preparation: _CollisionPreparation | None = None
+        self.__clear_collision_comparison()
+        self.__move_retry_due = {}
+        self.__child_final_move_retry_due = {}
+        self.__child_final_move_failure_counts = {}
+        self.__move_attempt_reservations = {}
+        self.__move_attempt_lock = Lock()
+        self.__deferred_move_file_ids = set()
+        self.__malformed_status_only_file_ids = set()
+        self.__pending_auto_purge_file_ids = set()
+        self.__last_lftp_statuses = []
+        self.__status_diagnostic_cache = None
+        self.__status_diagnostic_snapshot = None
+        self.__next_lftp_status_poll_at = None
+        self.__lftp_idle_status_authoritative = False
+        self.__lftp_status_poll_retry_seconds = 1
+        self.__lftp_status_cache_expires_at = None
+        self.__lftp_status_poll_retry_active = False
+        # Diagnostic-only lineage for the current PTY status poll.
+        self.__lftp_status_poll_correlation = None
+        self.__child_resumes = ChildResumeOwner()
+        self.__startup_recovery_done = False
+        self.__startup_recovered_path_pair_ids = set()
+        self.__startup_recovery_owners: dict[str, tuple[str, Optional[str]]] = {}
+        self.__memory_monitor = ControllerMemoryMonitor(self.logger.getChild("MemoryMonitor"))
+
+        config = self.__context.config
+        startup_args = getattr(context, "args", None)
+        self.__missing_startup_fields = missing_startup_fields(
+            config, Args() if startup_args is None else startup_args, getattr(context, "path_pair_manager", None),
+        )
+        if self.__missing_startup_fields:
+            self.__record_startup_failure(
+                Localization.Error.SETTINGS_INCOMPLETE_FIELDS.format(", ".join(self.__missing_startup_fields))
+            )
             return
 
-        # Decide the password here
+        self.__exclude_patterns = Controller.__get_exclude_patterns(config)
         lftp_cfg = config.lftp
-        controller_cfg = config.controller
-        self.__ssh_password = lftp_cfg.remote_password if not lftp_cfg.use_ssh_key else None
-        self.__transfer_password = (
-            lftp_cfg.remote_password if lftp_cfg.transfer_backend == "lftp" and lftp_cfg.protocol == "ftps"
-            else self.__ssh_password
-        )
-        self.__password = self.__ssh_password
-
+        self.__ssh_password, self.__transfer_password = startup_passwords(lftp_cfg)
         self.__remote_scan_lease = RemoteScanLease.create()
 
         # Preserve the configured legacy roots independently from the runtime
@@ -1468,7 +1327,7 @@ class Controller:
             self.__lftp.set_base_local_dir_path(self.__staging_path)
             self.__configure_lftp()
         except (LftpError, RcloneTransferError) as exc:
-            self.__initialize_startup_failure(str(exc))
+            self.__record_startup_failure(str(exc))
             return
 
         try:
@@ -1495,64 +1354,18 @@ class Controller:
             self.wake_process,
         )
 
-        # Keep track of active files
-        self.__active_downloading_file_names = []
-        self.__active_extracting_file_names = []
-        self.__active_scan_force_file_ids = set()
-        self.__active_scan_ready_file_ids = set()
-        self.__next_active_scan_force_at = None
-        # Path-pair aware completion tracking so a finished download stays
-        # visible until the model reaches a terminal state.
-        self.__prev_downloading_file_names = set()
-        self.__pending_completion_file_names = set()
-        self.__pending_completion_authority_rebuild_ids = set()
-        self.__pending_completion_progress = PendingCompletionProgress()
-        self.__shutdown_collision_compare_worker()
-        self.__collision_compare_epoch = getattr(self, "_Controller__collision_compare_epoch", 0) + 1
-        self.__collision_compare_lock = Lock()
-        self.__collision_compare_executor = None
-        self.__clear_collision_comparison()
-        self.__move_retry_due = {}
-        self.__child_final_move_retry_due = {}
-        self.__child_final_move_failure_counts = {}
-        self.__move_attempt_reservations = {}
-        self.__move_attempt_lock = Lock()
-        self.__deferred_move_file_ids = set()
-        self.__malformed_status_only_file_ids = set()
-        self.__pending_auto_purge_file_ids = set()
-        self.__last_lftp_statuses = []
-        self.__status_diagnostic_cache = None
-        self.__status_diagnostic_snapshot = None
-        self.__next_lftp_status_poll_at = None
-        self.__lftp_idle_status_authoritative = False
-        (
-            self.__lftp_status_poll_retry_seconds,
-            self.__lftp_status_cache_max_age_seconds
-        ) = Controller.__lftp_status_refresh_timing(Controller.__require_runtime_int(
-            controller_cfg.interval_ms_downloading_scan, "Controller.interval_ms_downloading_scan"
-        ))
-        self.__lftp_status_cache_expires_at = None
-        self.__lftp_status_poll_retry_active = False
-        # Diagnostic-only lineage for the current PTY status poll.  It is
-        # intentionally ephemeral and never participates in transfer state.
-        self.__lftp_status_poll_correlation = None
-        self.__child_resumes = ChildResumeOwner()
-
-        # Keep track of active command processes
-        self.__startup_recovery_done = False
-        self.__startup_recovered_path_pair_ids = set()
-        self.__startup_recovery_owners = {}
-        self.__memory_monitor = ControllerMemoryMonitor(self.logger.getChild("MemoryMonitor"))
+        self.__collision_compare_epoch += 1
+        self.__lftp_status_poll_retry_seconds, self.__lftp_status_cache_max_age_seconds = \
+            Controller.__lftp_status_refresh_timing(require_runtime_int(
+                config.controller.interval_ms_downloading_scan, "Controller.interval_ms_downloading_scan"
+            ))
         self.__updater = ModelUpdater(self, archive_trace=self.__archive_trace)
         self.__updater.sync_persist_to_all_builders()
-
-        self.__started = False
-        self.__startup_failed = False
 
     def __build_extract_process(self) -> ExtractProcess:
         controller_cfg = self.__context.config.controller
         out_dir_path = self.__legacy_local_path if controller_cfg.use_local_path_as_extract_path else \
-            Controller.__require_runtime_path(controller_cfg.extract_path, "Controller.extract_path")
+            require_runtime_path(controller_cfg.extract_path, "Controller.extract_path")
         return ExtractProcess(
             out_dir_path=out_dir_path,
             local_path=self.__legacy_local_path,
@@ -1564,10 +1377,10 @@ class Controller:
     def __build_validate_process(self) -> ValidateProcess:
         lftp_cfg = self.__context.config.lftp
         return ValidateProcess(
-            remote_address=Controller.__require_runtime_path(lftp_cfg.remote_address, "Lftp.remote_address"),
-            remote_username=Controller.__require_runtime_path(lftp_cfg.remote_username, "Lftp.remote_username"),
+            remote_address=require_runtime_path(lftp_cfg.remote_address, "Lftp.remote_address"),
+            remote_username=require_runtime_path(lftp_cfg.remote_username, "Lftp.remote_username"),
             remote_password=self.__ssh_password,
-            remote_port=Controller.__require_runtime_int(lftp_cfg.remote_port, "Lftp.remote_port"),
+            remote_port=require_runtime_int(lftp_cfg.remote_port, "Lftp.remote_port"),
             local_path=self.__legacy_local_path,
             remote_path=self.__legacy_remote_path,
             path_pairs_by_id=dict(self.__path_pairs_by_id),
@@ -1597,26 +1410,26 @@ class Controller:
         lftp_cfg = config.lftp
         validate_cfg = getattr(config, "validate", None)
         general_cfg = config.general
-        self.__lftp.num_parallel_jobs = Controller.__runtime_int_or_default(
+        self.__lftp.num_parallel_jobs = runtime_int_or_default(
             lftp_cfg.num_max_parallel_downloads, 1
         )
-        self.__lftp.num_parallel_files = Controller.__runtime_int_or_default(
+        self.__lftp.num_parallel_files = runtime_int_or_default(
             lftp_cfg.num_max_parallel_files_per_download, 1
         )
-        self.__lftp.num_connections_per_root_file = Controller.__runtime_int_or_default(
+        self.__lftp.num_connections_per_root_file = runtime_int_or_default(
             lftp_cfg.num_max_connections_per_root_file, 1
         )
-        self.__lftp.num_connections_per_dir_file = Controller.__runtime_int_or_default(
+        self.__lftp.num_connections_per_dir_file = runtime_int_or_default(
             lftp_cfg.num_max_connections_per_dir_file, 1
         )
-        self.__lftp.num_max_total_connections = Controller.__runtime_int_or_default(
+        self.__lftp.num_max_total_connections = runtime_int_or_default(
             lftp_cfg.num_max_total_connections, 0
         )
         if not runtime_reconfigure:
             # Scanners capture this setting when they are built.  It is
             # restart-required, so a runtime reconfigure must not make the
             # transfer backend disagree with the existing scanners.
-            self.__lftp.use_temp_file = Controller.__runtime_bool_or_default(lftp_cfg.use_temp_file, False)
+            self.__lftp.use_temp_file = runtime_bool_or_default(lftp_cfg.use_temp_file, False)
         rate_limit = lftp_cfg.rate_limit
         self.__lftp.rate_limit = 0 if rate_limit in (None, "") else rate_limit
         net_socket_buffer = lftp_cfg.net_socket_buffer
@@ -1628,7 +1441,7 @@ class Controller:
                 self.__lftp.xfer_verify_command = ValidateProcess.HASH_COMMAND
             else:
                 self.__lftp.xfer_verify = False
-        self.__lftp.set_verbose_logging(Controller.__runtime_bool_or_default(general_cfg.verbose, False))
+        self.__lftp.set_verbose_logging(runtime_bool_or_default(general_cfg.verbose, False))
 
     def __uses_async_lftp_owner(self) -> bool:
         """Only the real LFTP backend owns its PTY through this executor."""
@@ -2871,8 +2684,8 @@ class Controller:
         local_path = first_path_pair.local_path if first_path_pair is not None else self.__configured_legacy_local_path
         remote_path = first_path_pair.remote_path if first_path_pair is not None else self.__configured_legacy_remote_path
         return (
-            Controller.__require_runtime_path(local_path, "Lftp.local_path"),
-            Controller.__require_runtime_path(remote_path, "Lftp.remote_path"),
+            require_runtime_path(local_path, "Lftp.local_path"),
+            require_runtime_path(remote_path, "Lftp.remote_path"),
         )
 
     def __apply_runtime_fallback_paths(self,
@@ -2890,7 +2703,7 @@ class Controller:
         if extract_worker is not None:
             controller_cfg = self.__context.config.controller
             extract_out_dir = local_path if getattr(controller_cfg, "use_local_path_as_extract_path", True) else \
-                Controller.__require_runtime_path(controller_cfg.extract_path, "Controller.extract_path")
+                require_runtime_path(controller_cfg.extract_path, "Controller.extract_path")
             extract_worker.configure("paths", lambda worker: worker.set_base_paths(
                 out_dir_path=extract_out_dir, local_path=local_path, local_path_fallback=staging_path,
             ))
@@ -2930,7 +2743,7 @@ class Controller:
             ))
 
         if controller_cfg.use_local_path_as_extract_path is False:
-            extract_path = Controller.__require_runtime_path(
+            extract_path = require_runtime_path(
                 controller_cfg.extract_path,
                 "Controller.extract_path",
             )
@@ -3026,8 +2839,7 @@ class Controller:
         ) -> ScannerProcess:
             process = ScannerProcess(
                 scanner=scanner,
-                interval_in_ms=Controller.__require_runtime_int(getattr(controller_cfg, interval_attr),
-                                                               f"Controller.{interval_attr}"),
+                interval_in_ms=require_runtime_int(getattr(controller_cfg, interval_attr), f"Controller.{interval_attr}"),
                 breadcrumb_trace=self.__context.breadcrumb_trace.create_emitter(),
                 recycle_scan_worker=recycle,
                 result_available_callback=self.wake_process,
@@ -3192,10 +3004,10 @@ class Controller:
         if enabled_path_pairs:
             return MultiPathActiveScanner({
                 pair.id: path_pair_staging_paths[pair.id] for pair in enabled_path_pairs
-            }, use_temp_file=Controller.__require_runtime_bool(config.lftp.use_temp_file, "Lftp.use_temp_file"))
+            }, use_temp_file=require_runtime_bool(config.lftp.use_temp_file, "Lftp.use_temp_file"))
         return ActiveScanner(
             fallback_staging_path or self.__staging_path,
-            use_temp_file=Controller.__require_runtime_bool(config.lftp.use_temp_file, "Lftp.use_temp_file")
+            use_temp_file=require_runtime_bool(config.lftp.use_temp_file, "Lftp.use_temp_file")
         )
 
     def __build_local_scanner(
@@ -3211,9 +3023,9 @@ class Controller:
             return MultiPathLocalScanner([
                 LocalScanner(
                     local_path=pair.local_path,
-                    use_temp_file=Controller.__require_runtime_bool(config.lftp.use_temp_file, "Lftp.use_temp_file"),
+                    use_temp_file=require_runtime_bool(config.lftp.use_temp_file, "Lftp.use_temp_file"),
                     staging_path=path_pair_staging_paths[pair.id],
-                    managed_extract_folders_enabled=Controller.__require_runtime_bool(
+                    managed_extract_folders_enabled=require_runtime_bool(
                         config.controller.managed_extract_folders_enabled,
                         "Controller.managed_extract_folders_enabled",
                     ),
@@ -3224,9 +3036,9 @@ class Controller:
             ], performance_diagnostics=performance_diagnostics)
         return LocalScanner(
             local_path=fallback_local_path or self.__legacy_local_path,
-            use_temp_file=Controller.__require_runtime_bool(config.lftp.use_temp_file, "Lftp.use_temp_file"),
+            use_temp_file=require_runtime_bool(config.lftp.use_temp_file, "Lftp.use_temp_file"),
             staging_path=fallback_staging_path or self.__staging_path,
-            managed_extract_folders_enabled=Controller.__require_runtime_bool(
+            managed_extract_folders_enabled=require_runtime_bool(
                 config.controller.managed_extract_folders_enabled,
                 "Controller.managed_extract_folders_enabled",
             ),
@@ -3249,15 +3061,15 @@ class Controller:
         if enabled_path_pairs:
             return MultiPathRemoteScanner([
                 RemoteScanner(
-                    remote_address=Controller.__require_runtime_path(config.lftp.remote_address, "Lftp.remote_address"),
-                    remote_username=Controller.__require_runtime_path(config.lftp.remote_username, "Lftp.remote_username"),
+                    remote_address=require_runtime_path(config.lftp.remote_address, "Lftp.remote_address"),
+                    remote_username=require_runtime_path(config.lftp.remote_username, "Lftp.remote_username"),
                     remote_password=self.__ssh_password,
-                    remote_port=Controller.__require_runtime_int(config.lftp.remote_port, "Lftp.remote_port"),
+                    remote_port=require_runtime_int(config.lftp.remote_port, "Lftp.remote_port"),
                     remote_path_to_scan=pair.remote_path,
-                    local_path_to_scan_script=Controller.__require_runtime_path(
+                    local_path_to_scan_script=require_runtime_path(
                         self.__context.args.local_path_to_scanfs, "Args.local_path_to_scanfs"
                     ),
-                    remote_path_to_scan_script=Controller.__require_runtime_path(
+                    remote_path_to_scan_script=require_runtime_path(
                         config.lftp.remote_path_to_scan_script, "Lftp.remote_path_to_scan_script"
                     ),
                     remote_python_path=remote_python_path,
@@ -3268,15 +3080,15 @@ class Controller:
                 ) for pair in enabled_path_pairs
             ], performance_diagnostics=performance_diagnostics)
         return RemoteScanner(
-            remote_address=Controller.__require_runtime_path(config.lftp.remote_address, "Lftp.remote_address"),
-            remote_username=Controller.__require_runtime_path(config.lftp.remote_username, "Lftp.remote_username"),
+            remote_address=require_runtime_path(config.lftp.remote_address, "Lftp.remote_address"),
+            remote_username=require_runtime_path(config.lftp.remote_username, "Lftp.remote_username"),
             remote_password=self.__ssh_password,
-            remote_port=Controller.__require_runtime_int(config.lftp.remote_port, "Lftp.remote_port"),
+            remote_port=require_runtime_int(config.lftp.remote_port, "Lftp.remote_port"),
             remote_path_to_scan=fallback_remote_path or self.__legacy_remote_path,
-            local_path_to_scan_script=Controller.__require_runtime_path(
+            local_path_to_scan_script=require_runtime_path(
                 self.__context.args.local_path_to_scanfs, "Args.local_path_to_scanfs"
             ),
-            remote_path_to_scan_script=Controller.__require_runtime_path(
+            remote_path_to_scan_script=require_runtime_path(
                 config.lftp.remote_path_to_scan_script, "Lftp.remote_path_to_scan_script"
             ),
             remote_python_path=remote_python_path,
@@ -5653,7 +5465,7 @@ class Controller:
             "extract_path",
             final_local_path,
         )
-        extract_out_dir = Controller.__require_runtime_path(extract_out_dir, "Controller.extract_path")
+        extract_out_dir = require_runtime_path(extract_out_dir, "Controller.extract_path")
         local_path_fallback = final_local_path if os.path.normcase(os.path.abspath(final_local_path)) != os.path.normcase(os.path.abspath(staging_path)) else None
         out_dir_path_fallback = extract_out_dir if os.path.normcase(os.path.abspath(extract_out_dir)) != os.path.normcase(os.path.abspath(staging_path)) else None
         return ExtractRequest(
@@ -11544,10 +11356,10 @@ class Controller:
             config = self.__context.config.lftp
             target = partial(
                 DeleteRemoteProcess,
-                remote_address=Controller.__runtime_str_or_default(config.remote_address, ""),
-                remote_username=Controller.__runtime_str_or_default(config.remote_username, ""),
+                remote_address=runtime_str_or_default(config.remote_address, ""),
+                remote_username=runtime_str_or_default(config.remote_username, ""),
                 remote_password=self.__ssh_password,
-                remote_port=Controller.__runtime_int_or_default(config.remote_port, 22),
+                remote_port=runtime_int_or_default(config.remote_port, 22),
                 remote_path=pair.remote_path if (pair := self.__get_path_pair(file.path_pair_id)) else self.__legacy_remote_path,
                 file_name=self.__canonical_relative_transfer_path(file),
             )

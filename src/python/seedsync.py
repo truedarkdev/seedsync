@@ -20,7 +20,7 @@ from typing import Callable, NoReturn, Sequence
 # my libs
 from common import ServiceExit, Context, Constants, Config, Args
 from common import ServiceRestart
-from common import Localization, Status, ConfigError, Persist, PersistError
+from common import Status, ConfigError, Persist, PersistError
 from common import PathPairManager, legacy_default_path_pair_id
 from common.json_formatter import JsonFormatter
 from controller import Controller, ControllerJob, ControllerPersist, AutoQueue, AutoQueuePersist
@@ -422,19 +422,10 @@ class Seedsync:
         controller.add_remote_delete_success_listener(notifier.remote_delete_completed)
         notifier.start()
 
-        do_start_controller = True
-
-        # Initial checks to see if we should bother starting the controller
-        path_pair_manager = self.context.path_pair_manager
-        assert path_pair_manager is not None
-        incomplete_fields = Seedsync._detect_incomplete_config(self.context.config, path_pair_manager, self.context.args)
+        incomplete_fields = controller.missing_startup_fields
+        do_start_controller = not incomplete_fields
         if incomplete_fields:
-            do_start_controller = False
             self.context.logger.error("Config is incomplete: %s", ", ".join(incomplete_fields))
-            self.context.status.server.up = False
-            self.context.status.server.error_msg = Localization.Error.SETTINGS_INCOMPLETE_FIELDS.format(
-                ", ".join(incomplete_fields)
-            )
 
         controller_start_failed, controller_start_isolated = self.__start_jobs(
             self.context,
@@ -836,14 +827,6 @@ class Seedsync:
     @staticmethod
     def _resolve_normal_web_bind_host(web_bind_host: Optional[str]) -> str:
         return web_bind_host or "0.0.0.0"
-
-    @staticmethod
-    def _detect_incomplete_config(
-        config: Config,
-        path_pair_manager: PathPairManager | None = None,
-        args: Args | None = None
-    ) -> list[str]:
-        return Controller.collect_missing_startup_fields(config, args=args, path_pair_manager=path_pair_manager)
 
     @staticmethod
     def _is_blank_config_value(value: object) -> bool:

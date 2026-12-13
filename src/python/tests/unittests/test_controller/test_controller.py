@@ -154,7 +154,6 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.path_pair_manager = None
         self.controller._Controller__context.config.lftp.local_path = "/local"
         self.controller._Controller__context.config.lftp.net_socket_buffer = ""
-        self.controller._Controller__password = None
         self.controller._Controller__ssh_password = None
         self.controller._Controller__transfer_password = None
         self.controller._Controller__legacy_local_path = "/local"
@@ -2951,21 +2950,30 @@ class TestController(unittest.TestCase):
         self.assertEqual((6, "pget"), model.published_file_job_identity(file_id))
         trace.close()
 
-    def test_constructor_reports_missing_startup_fields_in_aggregate(self):
+    @patch("controller.controller.create_transfer_backend")
+    def test_constructor_reports_missing_startup_fields_in_aggregate(self, mock_create_transfer_backend):
         context = self._make_startup_context(local_path=None)
-
         controller = Controller(context, ControllerPersist())
 
-        self.assertFalse(controller._Controller__started)
-        self.assertIsNotNone(controller._Controller__startup_validation_error)
-        self.assertIn("Lftp.local_path", controller._Controller__startup_validation_error)
-        self.assertEqual(controller._Controller__startup_validation_error, context.status.server.error_msg)
+        self.assertEqual(("Lftp.local_path",), controller.missing_startup_fields)
+        message = controller._Controller__startup_validation_error
+        self.assertFalse(context.status.server.up)
+        self.assertEqual(message, context.status.server.error_msg)
         self.assertEqual([], controller.get_model_files())
 
-        with self.assertRaises(ControllerError) as error:
-            controller.start()
+        for method in (controller.start, controller.process, controller.refresh_path_pairs):
+            with self.assertRaises(ControllerError) as error:
+                method()
+            self.assertEqual(message, str(error.exception))
 
-        self.assertIn("Lftp.local_path", str(error.exception))
+        command = Controller.Command(Controller.Command.Action.QUEUE, "untouched")
+        callback = MagicMock()
+        command.add_callback(callback)
+        controller.queue_command(command)
+        callback.on_failure.assert_called_once_with(message, 400)
+        callback.on_success.assert_not_called()
+        controller.exit()
+        mock_create_transfer_backend.assert_not_called()
 
     def test_constructor_reports_missing_use_local_path_as_extract_path_in_aggregate(self):
         context = self._make_startup_context(
@@ -3109,6 +3117,10 @@ class TestController(unittest.TestCase):
         self.assertEqual("rclone missing from PATH", controller._Controller__startup_validation_error)
         self.assertFalse(context.status.server.up)
         self.assertEqual("rclone missing from PATH", context.status.server.error_msg)
+        self.assertEqual((), controller.missing_startup_fields)
+        with self.assertRaisesRegex(ControllerError, "^rclone missing from PATH$"):
+            controller.start()
+        controller.exit()
 
     def test_constructor_passes_ftps_transfer_password_without_forcing_ssh_password(self):
         context = self._make_startup_context(

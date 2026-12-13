@@ -7,11 +7,10 @@ import tempfile
 import os
 import io
 import json
-import shutil
 from unittest.mock import MagicMock, call, patch
 from types import SimpleNamespace
 
-from common import overrides, Config, PathPairManager, PathPair, Constants, ServiceExit, ServiceRestart, AppError
+from common import overrides, Config, Constants, ServiceExit, ServiceRestart, AppError
 from controller import AutoQueuePattern, AutoQueuePersist
 from migration import MigrationDecision, MigrationState
 from seedsync import (
@@ -520,169 +519,6 @@ class TestSeedsync(unittest.TestCase):
         self.assertEqual(config_dict, config2_dict)
         self.assertEqual("", config.general.allowed_hostname)
 
-    def test_detect_incomplete_config(self):
-        # Test a complete config
-        config = Seedsync._create_default_config()
-        incomplete_value = config.lftp.remote_address
-        config.lftp.remote_address = "value"
-        config.lftp.remote_password = "value"
-        config.lftp.remote_username = "value"
-        config.lftp.remote_path = "value"
-        config.lftp.local_path = "value"
-        config.lftp.remote_path_to_scan_script = "value"
-        self.assertEqual([], Seedsync._detect_incomplete_config(config))
-
-        # Test incomplete configs
-        config.lftp.remote_address = incomplete_value
-        self.assertEqual(["Lftp.remote_address"], Seedsync._detect_incomplete_config(config))
-        config.lftp.remote_address = "value"
-
-        config.lftp.remote_password = incomplete_value
-        self.assertEqual(["Lftp.remote_password"], Seedsync._detect_incomplete_config(config))
-        config.lftp.remote_password = "value"
-
-        config.lftp.use_ssh_key = True
-        config.lftp.remote_password = incomplete_value
-        self.assertEqual([], Seedsync._detect_incomplete_config(config))
-        config.lftp.remote_password = "value"
-        config.lftp.use_ssh_key = False
-
-        config.lftp.remote_username = incomplete_value
-        self.assertEqual(["Lftp.remote_username"], Seedsync._detect_incomplete_config(config))
-        config.lftp.remote_username = "value"
-
-        config.lftp.remote_path = incomplete_value
-        self.assertEqual(["Lftp.remote_path"], Seedsync._detect_incomplete_config(config))
-        config.lftp.remote_path = "value"
-
-        config.lftp.local_path = incomplete_value
-        self.assertEqual(["Lftp.local_path"], Seedsync._detect_incomplete_config(config))
-        config.lftp.local_path = "value"
-
-        config.lftp.remote_path_to_scan_script = incomplete_value
-        self.assertEqual(["Lftp.remote_path_to_scan_script"], Seedsync._detect_incomplete_config(config))
-        config.lftp.remote_path_to_scan_script = "value"
-
-    def test_detect_incomplete_config_reports_missing_startup_fields_and_args(self):
-        config = SimpleNamespace(
-            lftp=SimpleNamespace(
-                remote_address="remote.server.com",
-                remote_username="remote-user",
-                remote_password="password",
-                remote_port=22,
-                remote_path="/remote/path",
-                local_path="/local/path",
-                remote_path_to_scan_script="/scanfs",
-                use_ssh_key=False,
-                num_max_parallel_downloads=1,
-                num_max_parallel_files_per_download=1,
-                num_max_connections_per_root_file=1,
-                num_max_connections_per_dir_file=1,
-                num_max_total_connections=1,
-                use_temp_file=False,
-                protocol="sftp",
-                remote_ftp_port=21,
-                ftp_ssl_verify_certificate=True,
-            ),
-            controller=SimpleNamespace(
-                interval_ms_remote_scan=1000,
-                interval_ms_local_scan=1000,
-                interval_ms_downloading_scan=1000,
-                use_local_path_as_extract_path=True,
-            ),
-            general=SimpleNamespace(verbose=False),
-            autoqueue=SimpleNamespace(auto_delete_remote=False),
-        )
-        args = SimpleNamespace(local_path_to_scanfs="/scanfs")
-
-        self.assertEqual([], Seedsync._detect_incomplete_config(config, args=args))
-
-        config.lftp.local_path = None
-        self.assertEqual(["Lftp.local_path"], Seedsync._detect_incomplete_config(config, args=args))
-        config.lftp.local_path = "/local/path"
-
-        config.lftp.remote_address = None
-        config.controller.interval_ms_remote_scan = None
-        config.general.verbose = None
-        config.autoqueue.auto_delete_remote = None
-        args.local_path_to_scanfs = None
-        self.assertEqual(
-            [
-                "Lftp.remote_address",
-                "Controller.interval_ms_remote_scan",
-                "General.verbose",
-                "AutoQueue.auto_delete_remote",
-                "Args.local_path_to_scanfs",
-            ],
-            Seedsync._detect_incomplete_config(config, args=args)
-        )
-
-    def test_detect_incomplete_config_requires_remote_username_even_with_ssh_key(self):
-        config = SimpleNamespace(
-            lftp=SimpleNamespace(
-                remote_address="remote.server.com",
-                remote_username=None,
-                remote_password=None,
-                remote_port=22,
-                remote_path="/remote/path",
-                local_path="/local/path",
-                remote_path_to_scan_script="/scanfs",
-                use_ssh_key=True,
-                num_max_parallel_downloads=1,
-                num_max_parallel_files_per_download=1,
-                num_max_connections_per_root_file=1,
-                num_max_connections_per_dir_file=1,
-                num_max_total_connections=1,
-                use_temp_file=False,
-            ),
-            controller=SimpleNamespace(
-                interval_ms_remote_scan=1000,
-                interval_ms_local_scan=1000,
-                interval_ms_downloading_scan=1000,
-                use_local_path_as_extract_path=True,
-            ),
-            general=SimpleNamespace(verbose=False),
-            autoqueue=SimpleNamespace(auto_delete_remote=False),
-        )
-        args = SimpleNamespace(local_path_to_scanfs="/scanfs")
-
-        self.assertEqual(["Lftp.remote_username"], Seedsync._detect_incomplete_config(config, args=args))
-
-    def test_detect_incomplete_config_skips_legacy_paths_when_path_pairs_exist(self):
-        config = Seedsync._create_default_config()
-        config.lftp.remote_address = "value"
-        config.lftp.remote_password = "value"
-        config.lftp.remote_username = "value"
-        config.lftp.remote_path_to_scan_script = "value"
-
-        manager = PathPairManager(tempfile.mkdtemp(prefix="test_path_pairs"))
-        try:
-            manager.load()
-            manager.add_pair(PathPair(name="Movies", remote_path="/remote/movies", local_path="/downloads/movies", enabled=True))
-
-            self.assertEqual([], Seedsync._detect_incomplete_config(config, manager))
-        finally:
-            shutil.rmtree(manager._config_dir)
-
-    def test_detect_incomplete_config_does_not_skip_legacy_paths_for_disabled_path_pairs(self):
-        config = Seedsync._create_default_config()
-        config.lftp.remote_address = "value"
-        config.lftp.remote_password = "value"
-        config.lftp.remote_username = "value"
-        config.lftp.remote_path_to_scan_script = "value"
-
-        manager = PathPairManager(tempfile.mkdtemp(prefix="test_path_pairs"))
-        try:
-            manager.load()
-            manager.add_pair(PathPair(name="Movies", remote_path="/remote/movies", local_path="/downloads/movies", enabled=False))
-
-            self.assertEqual(
-                ["Lftp.remote_path", "Lftp.local_path"],
-                Seedsync._detect_incomplete_config(config, manager)
-            )
-        finally:
-            shutil.rmtree(manager._config_dir)
-
     def test_start_jobs_waits_for_controller_setup_before_webapp_start(self):
         context = SimpleNamespace(
             logger=MagicMock(),
@@ -986,6 +822,24 @@ class TestSeedsync(unittest.TestCase):
         self.assertTrue(any("0.0.0.0" in message for message in warning_messages))
         self.assertEqual(2, logger.warning.call_count)
 
+    def test_startup_checks_real_defaults_and_requires_scan_identity_even_with_key(self):
+        from controller.startup_config import missing_startup_fields
+
+        config = Seedsync._create_default_config()
+        fields = ("remote_address", "remote_username", "remote_password", "remote_path",
+                  "local_path", "remote_path_to_scan_script")
+        for field in fields:
+            setattr(config.lftp, field, "configured")
+        self.assertEqual((), missing_startup_fields(config))
+        for field in fields:
+            with self.subTest(field=field):
+                setattr(config.lftp, field, "<replace me>")
+                self.assertEqual(("Lftp." + field,), missing_startup_fields(config))
+                setattr(config.lftp, field, "configured")
+        config.lftp.use_ssh_key = True
+        config.lftp.remote_username = config.lftp.remote_password = "<replace me>"
+        self.assertEqual(("Lftp.remote_username",), missing_startup_fields(config))
+
     def test_run_exits_early_in_bootstrap_mode(self):
         seedsync = Seedsync.__new__(Seedsync)
         seedsync.context = SimpleNamespace(
@@ -1005,37 +859,6 @@ class TestSeedsync(unittest.TestCase):
              self.assertRaises(ServiceExit):
             seedsync.run()
 
-        mock_controller.assert_not_called()
-        mock_auto_queue.assert_not_called()
-        mock_web_app_builder.assert_not_called()
-        mock_controller_job.assert_not_called()
-        mock_webapp_job.assert_not_called()
-        seedsync.persist.assert_called_once_with()
-        seedsync.context.logger.info.assert_any_call(
-            "Bootstrap mode requested; persisting defaults and exiting before startup"
-        )
-
-    def test_run_bootstrap_mode_skips_incomplete_config_validation(self):
-        seedsync = Seedsync.__new__(Seedsync)
-        seedsync.context = SimpleNamespace(
-            logger=MagicMock(),
-            config=SimpleNamespace(),
-            args=SimpleNamespace(exit=True, web_bind_host=None),
-        )
-        seedsync.api_key_store = MagicMock()
-        seedsync.persist = MagicMock()
-
-        with patch("seedsync.Seedsync._emit_startup_warnings"), \
-             patch("seedsync.Seedsync._detect_incomplete_config") as mock_detect_incomplete_config, \
-             patch("seedsync.Controller") as mock_controller, \
-             patch("seedsync.AutoQueue") as mock_auto_queue, \
-             patch("seedsync.WebAppBuilder") as mock_web_app_builder, \
-             patch("seedsync.ControllerJob") as mock_controller_job, \
-             patch("seedsync.WebAppJob") as mock_webapp_job, \
-             self.assertRaises(ServiceExit):
-            seedsync.run()
-
-        mock_detect_incomplete_config.assert_not_called()
         mock_controller.assert_not_called()
         mock_auto_queue.assert_not_called()
         mock_web_app_builder.assert_not_called()
@@ -1086,7 +909,7 @@ class TestSeedsync(unittest.TestCase):
         seedsync.auto_queue_persist = MagicMock()
         seedsync.persist = MagicMock()
 
-        controller = MagicMock()
+        controller = MagicMock(missing_startup_fields=())
         auto_queue = MagicMock()
         web_app = MagicMock()
         web_app_builder = MagicMock()
@@ -1099,7 +922,6 @@ class TestSeedsync(unittest.TestCase):
         webapp_job = MagicMock()
 
         with patch("seedsync.Seedsync._emit_startup_warnings"), \
-             patch("seedsync.Seedsync._detect_incomplete_config", return_value=[]), \
              patch("seedsync.Controller", return_value=controller), \
              patch("seedsync.AutoQueue", return_value=auto_queue), \
              patch("seedsync.WebAppBuilder", return_value=web_app_builder), \
@@ -1156,7 +978,7 @@ class TestSeedsync(unittest.TestCase):
         seedsync.auto_queue_persist = MagicMock()
         seedsync.persist = MagicMock()
 
-        controller = MagicMock()
+        controller = MagicMock(missing_startup_fields=())
         auto_queue = MagicMock()
         web_app = MagicMock()
         web_app_builder = MagicMock()
@@ -1170,7 +992,6 @@ class TestSeedsync(unittest.TestCase):
         webapp_job = MagicMock()
 
         with patch("seedsync.Seedsync._emit_startup_warnings"), \
-             patch("seedsync.Seedsync._detect_incomplete_config", return_value=[]), \
              patch("seedsync.Controller", return_value=controller), \
              patch("seedsync.AutoQueue", return_value=auto_queue), \
              patch("seedsync.WebAppBuilder", return_value=web_app_builder), \
@@ -1233,7 +1054,7 @@ class TestSeedsync(unittest.TestCase):
         seedsync.auto_queue_persist = MagicMock()
         seedsync.persist = MagicMock()
 
-        controller = MagicMock()
+        controller = MagicMock(missing_startup_fields=())
         auto_queue = MagicMock()
         web_app = MagicMock()
         web_app_builder = MagicMock()
@@ -1246,7 +1067,6 @@ class TestSeedsync(unittest.TestCase):
         webapp_job = MagicMock()
 
         with patch("seedsync.Seedsync._emit_startup_warnings"), \
-             patch("seedsync.Seedsync._detect_incomplete_config", return_value=[]), \
              patch("seedsync.Controller", return_value=controller), \
              patch("seedsync.AutoQueue", return_value=auto_queue), \
              patch("seedsync.WebAppBuilder", return_value=web_app_builder), \
