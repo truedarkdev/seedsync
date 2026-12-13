@@ -27,6 +27,7 @@ from controller import controller as controller_module
 from controller.controller_persist import ControllerPersist
 from controller.model_updater import _PendingCompletionPublication
 from controller.move_copy_ownership import MoveCopyAttempt
+from controller import native_child_placement
 from controller.native_child_placement import NativeChildStep
 from controller.scan import LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess
 from lftp import Lftp, LftpJobStatus
@@ -916,14 +917,14 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert release.wait(5), "native directory intent write barrier expired"
                     return fsync(descriptor)
 
-                def held_recovery_binding(path, *args, **kwargs):
-                    if path == str(final) and not entered.is_set() and not stage.exists():
-                        frame = sys._getframe(1)
-                        if (frame.f_code.co_name == "safe_local_candidate" and
-                                frame.f_globals.get("__name__") == "controller.storage_geometry"):
-                            entered.set()
-                            assert release.wait(5), "native directory binding barrier expired"
-                    return lstat(path, *args, **kwargs)
+                resolve_recovery = native_child_placement.resolve_placement_paths
+
+                def held_recovery_binding(staging_root, final_root, child):
+                    if (Path(final_root, child) == final and Path(staging_root, child) == stage
+                            and not stage.exists() and not entered.is_set()):
+                        entered.set()
+                        assert release.wait(5), "native directory binding barrier expired"
+                    return resolve_recovery(staging_root, final_root, child)
 
                 prepare_state = persist._prepare_file
                 scan_mutex_held = False
@@ -1259,7 +1260,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 elif resume_retirement:
                     hold_native = patch.object(persist, "_prepare_file", held_resume_retirement)
                 elif directory_recovery_binding:
-                    hold_native = patch.object(os, "lstat", held_recovery_binding)
+                    hold_native = patch.object(native_child_placement, "resolve_placement_paths", held_recovery_binding)
                 elif directory_intent_sync:
                     hold_native = patch.object(os, "fsync", held_directory_intent_sync)
                 elif held_final_sync or fallback_final_sync:
