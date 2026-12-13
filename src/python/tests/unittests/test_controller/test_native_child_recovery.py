@@ -6,6 +6,7 @@ import logging
 import os
 import stat
 import sys
+from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import replace
 from threading import Event
@@ -82,7 +83,7 @@ def test_rejected_native_intent_needs_its_own_checked_unlink(tmp_path, case):
     lane = MoveCopyAttempt(owner, scope.file_id, lambda: True)
     try:
         with ExitStack() as anchors:
-            assert move.prepare(lane, original, paths, anchors)
+            assert move.prepare(lane, lambda: move.binding.prepare(original), anchored=(paths, anchors))
         assert ready.wait(2)
         assert move.poll() is NativeChildStep.PREPARED
         record = retirement_journal.read(binding.path)
@@ -550,11 +551,32 @@ def _recovery_attempt(tmp_path, pair="pair-a"):
     return NativeChildAttempt(scope, NativeChildPlacement(binding))
 
 
+def test_native_receipt_recheck_retains_the_unharvested_worker(tmp_path):
+    scope = NativeChildScope("pair-a", "root/leaf.bin")
+    runtime = NativeChildRuntime(str(tmp_path / "settings.cfg"), "/remote", str(tmp_path / "stage"), str(tmp_path / "final"))
+    binding = runtime.binding(scope)
+    assert binding is not None
+    move = NativeChildPlacement(binding)
+    receipt, submitted = Future(), []
+
+    def submit(operation):
+        submitted.append(operation)
+        return receipt if len(submitted) == 1 else None
+
+    lane = SimpleNamespace(run_native_child=submit)
+    move.verify(lane, scope, runtime)
+    move.verify(lane, scope, runtime)
+    assert move.poll() is NativeChildStep.WAITING
+    assert len(submitted) == 1
+    receipt.set_result(submitted[0]())
+    assert move.poll() is NativeChildStep.UNTOUCHED
+
+
 @pytest.mark.parametrize("provisional,confirmed", [(True, False), (False, False), (True, True)])
 def test_native_settlement_rolls_back_only_the_exact_unconfirmed_handoff(tmp_path, provisional, confirmed):
     attempt, peer = _recovery_attempt(tmp_path), _recovery_attempt(tmp_path, "pair-b")
     selected, untouched = attempt.scope.file_id, peer.scope.file_id
-    attempt.publication_projection_due = True
+    attempt.pending_projection = lambda: True
     attempt.publication_confirmed = confirmed
     attempt.provisional_child_download = provisional
     attempt.reservation = object()

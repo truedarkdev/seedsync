@@ -391,7 +391,7 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
     def prepare_native_directory(self, move: NativeChildPlacement, stage: RetryStageRename) -> None:
         assert self._copy is not None
         self.waiting_for_copy = True
-        if move.prepare_directory(self._copy, lambda: prepare_native_directory(move.binding, stage)):
+        if move.prepare(self._copy, lambda: prepare_native_directory(move.binding, stage)):
             self.native_placement = move
 
     def captured_stage_placement(self, source: str, dest: str) -> RetryStageCopy | RetryStageRename | None:

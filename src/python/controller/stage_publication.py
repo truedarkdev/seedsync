@@ -133,7 +133,7 @@ class StagePublication:
             return False
         if self.native.binding != binding:
             return False
-        step = self.native.poll_directory_admission()
+        step = self.native.poll()
         if step is NativeChildStep.WAITING:
             manual.waiting_for_copy = True
         return step in (NativeChildStep.PREPARED, NativeChildStep.FALLBACK)

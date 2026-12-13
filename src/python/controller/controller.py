@@ -4628,8 +4628,7 @@ class Controller:
                     attempt.provisional_child_download = file_id not in persist.downloaded_file_names
                     persist.downloaded_file_names.add(file_id)
                     persist.final_move_succeeded_file_names.add(file_id)
-                    attempt.publication_projection_due = True
-                    attempt.publication_commit_current = expected.fence.is_current
+                    attempt.pending_projection = expected.fence.is_current
                 return NativeChildStep.PUBLISHED
             if live_retry or file_id not in persist.final_move_succeeded_file_names:
                 if live_retry:
@@ -4641,8 +4640,7 @@ class Controller:
                 persist.final_move_succeeded_file_names.add(file_id)
             # A restart can already have the durable marker while the model
             # handoff and removal of the earlier failure are still pending.
-            attempt.publication_projection_due = True
-            attempt.publication_commit_current = expected.fence.is_current
+            attempt.pending_projection = expected.fence.is_current
             return NativeChildStep.PUBLISHED
 
     def __advance_native_child_rename(
@@ -4720,16 +4718,14 @@ class Controller:
     ) -> NativeChildStep:
         with self.__path_pair_refresh_lock:
             if not attempt.publication_confirmed:
-                current = attempt.publication_commit_current
-                if current is not None and not current():
+                if attempt.pending_projection is not None and not attempt.pending_projection():
                     return NativeChildStep.HANDOFF_SUPERSEDED
-                attempt.publication_commit_current = None
                 attempt.publication_confirmed = True
         effects = attempt.publication_effects
         if effects is None:
             if attempt.scope.directory:
                 effects = self.__project_native_directory_completion(attempt)
-            elif attempt.publication_projection_due:
+            elif attempt.pending_projection is not None:
                 merge = attempt.authority.merge if attempt.authority is not None else None
                 wake = partial(self.__wake_native_active_scan, self.__active_scan_process)
                 effects = wake
@@ -4739,7 +4735,7 @@ class Controller:
                 self.__record_native_child_result(
                     attempt, MoveFromStagingResult.COMPLETED, request_active_scan=False,
                 )
-                attempt.publication_projection_due = False
+                attempt.pending_projection = None
             else:
                 return NativeChildStep.COMPLETED
             attempt.publication_effects = effects
@@ -4750,7 +4746,7 @@ class Controller:
         scope = attempt.scope
         file_id = scope.file_id
         live_retry = attempt.directory_command is not None
-        project, attempt.publication_projection_due = attempt.publication_projection_due, False
+        project, attempt.pending_projection = attempt.pending_projection is not None, None
         root_file = None
         if project or live_retry:
             try:
@@ -4773,22 +4769,13 @@ class Controller:
 
     def __harvest_prepared_native_child(self, attempt: NativeChildAttempt[_NativeChildAuthority]) -> NativeChildStep:
         move = attempt.placement
-        with self.__path_pair_refresh_lock:
-            outcome = move.harvest_rename()
-        if outcome.layout_proven:
-            if outcome.unavailable is not None or isinstance(
-                    outcome.error, (FileExistsError, retirement_journal.NativeRenameHasMultipleLinks)):
-                # The exact untouched v4 intent must settle before a changed
-                # Stage inode can be admitted again through the synchronous path.
-                move.reject_rename(outcome.unavailable)
-            else:
-                # Even an uncertain native error leaves the v4 receipt
-                # authoritative until exact Stage/Final recovery succeeds.
-                if outcome.error is not None:
-                    self.logger.warning("Prepared native child rename could not be confirmed: %s", outcome.error)
-                    self.__record_native_child_result(attempt, MoveFromStagingResult.FAILED)
-                move.finish_rename()
-                return NativeChildStep.WAITING
+        retains_intent, error = move.harvest_rename(self.__path_pair_refresh_lock)
+        if retains_intent:
+            if error is not None:
+                self.logger.warning("Prepared native child rename could not be confirmed: %s", error)
+                self.__record_native_child_result(attempt, MoveFromStagingResult.FAILED)
+            move.finish_rename()
+            return NativeChildStep.WAITING
         if attempt.fence is not None and attempt.fence.token is not None:
             self.__updater.finish_final_move_local_root_invalidation(
                 attempt.scope.root, attempt.scope.pair_id, attempt.fence.token, False,

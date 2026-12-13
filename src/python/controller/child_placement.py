@@ -229,7 +229,7 @@ def settle_native_child(
             logger.warning("Automatic child retirement awaits verified custody")
         return None
     if (step in (NativeChildStep.HANDOFF_UNCONFIRMED, NativeChildStep.HANDOFF_SUPERSEDED)
-            and attempt.publication_projection_due and not attempt.publication_confirmed):
+            and attempt.pending_projection is not None and not attempt.publication_confirmed):
         persist.final_move_succeeded_file_names.discard(file_id)
         if attempt.provisional_child_download:
             persist.downloaded_file_names.discard(file_id)
@@ -346,7 +346,8 @@ class ChildPlacement:
                     child = NativeChildPlacement(binding)
                     lane = copies.child_attempt(scope.pair_id, scope.root, self.fence.child_id, native=True,
                                                 retained_preparations=recovery.retained_preparations(self.native.scope.pair_id))
-                    if lane is not None and child.prepare(lane, expected, anchor.paths, parents):
+                    if lane is not None and child.prepare(lane, partial(binding.prepare, expected),
+                                                          anchored=(anchor.paths, parents)):
                         boundary.native_placement = child
                         recovery.register(NativeChildAttempt(
                             self.native.scope, child, ChildPlacementAuthority(

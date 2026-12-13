@@ -1151,7 +1151,7 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
         result = try_commit(controller, attempt, expected)
         if phase == "after-native-commit" and attempt.scope == scope and result is NativeChildStep.PUBLISHED:
             persist = controller._Controller__persist
-            assert attempt.publication_projection_due and attempt.directory_command is not None
+            assert attempt.pending_projection is not None and attempt.directory_command is not None
             assert scope.file_id in persist.final_move_succeeded_file_names
             assert retirement_journal.read(str(marker))["phase"] == "settled"
             assert _inode_hash(final / "volume/one.bin") == observed["identity"]
