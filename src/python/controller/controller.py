@@ -202,6 +202,7 @@ from system import SystemFile
 from scan_fs import stream_root_fingerprint
 
 
+_DELETE_READY_STATES = (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED)
 _QUEUE_EXECUTOR_INFO_SCHEMA = "queue.executor_info.v1"
 _QUEUE_EXECUTOR_INFO_PHASES = frozenset({"submit", "worker_start", "worker_terminal"})
 _QUEUE_EXECUTOR_INFO_OUTCOMES = frozenset({
@@ -10140,19 +10141,6 @@ class Controller:
             proof.future.cancel()
             CommandProcess.notify_unstarted(tuple(command.callbacks))
 
-    def __defer_delete_worker(
-            self, command: Command, deferred_commands: list[Command], *, preparing: bool = False,
-            physical_file_id: str | None = None,
-    ) -> bool:
-        with self.__command_state_lock():
-            deferred, at_capacity = self.__command_processes.defer_delete_worker(
-                command, deferred_commands, preparing=preparing, physical_file_id=physical_file_id,
-            )
-        if at_capacity is not None:
-            self.logger.debug("Deferring %s for '%s': %d active processes at cap",
-                              command.action, command.filename, at_capacity)
-        return deferred
-
     def __should_auto_purge_local_file(self, file: ModelFile) -> bool:
         return self.__auto_purge_eligible(file) and not self.__has_pending_delete_local_command(file.file_id)
 
@@ -11788,21 +11776,6 @@ class Controller:
             self.__finish_stop_success(file_id, command.callbacks, (command, file))
 
 
-    def __admit_delete_worker(
-            self, command: Command, file: ModelFile, deferred_commands: list[Command],
-            fail: Callable[[Command, str, int, ModelFile], None],
-    ) -> bool:
-        if self.__defer_delete_worker(command, deferred_commands, physical_file_id=file.file_id):
-            return False
-        if command.auto_purge is not None:
-            return True
-        if not self.__cancel_folder_resume_for(file):
-            fail(command, "Folder restart intent could not be revoked", 503, file)
-            return False
-        # Reject later commands using authority from before this Delete.
-        self.__advance_transfer_lifecycle(file.file_id)
-        return True
-
     def __clear_cancelled_delete_stop(self, owner: CommandProcess) -> None:
         with self.__persist.state_transaction():
             with self.__command_state_lock():
@@ -11810,24 +11783,62 @@ class Controller:
                 if epoch is not None and self.__transfer_lifecycle_epochs.get(owner.file_id) == epoch:
                     self.__persist.stopped_file_names.discard(owner.file_id)
 
+    def __rescan_after_delete_local(self, pair_id: str | None) -> None:
+        if pair_id is None:
+            force_scan_with_caller(self.__local_scan_process, caller="delete_local")
+        else:
+            force_scan_with_caller(self.__local_scan_process, pair_id, caller="delete_local")
+
     def __launch_delete_worker(
-            self, command: Command, file: ModelFile, mode: str,
-            target: LocalDeleteProof | Callable[[], DeleteRemoteProcess], post_callback: Callable[[], None],
+            self, command: Command, file: ModelFile, deferred_commands: list[Command],
+            fail: Callable[[Command, str, int, ModelFile], None], proof: LocalDeleteProof | None,
     ) -> None:
-        local = command.action is Controller.Command.Action.DELETE_LOCAL
+        local = command.action == Controller.Command.Action.DELETE_LOCAL
+        if not (local or command.action == Controller.Command.Action.DELETE_REMOTE) or local != (proof is not None):
+            fail(command, "Delete target could not be verified", 409, file)
+            return
+        file_id, auto_purge = file.file_id, command.auto_purge
+        if self.__command_processes.defer_delete_worker(
+                command, deferred_commands, self.__command_state_lock(), logger=self.logger, physical_file_id=file_id,
+        ):
+            return
+        if auto_purge is None:
+            if not self.__cancel_folder_resume_for(file):
+                fail(command, "Folder restart intent could not be revoked", 503, file)
+                return
+            # Reject later commands using authority from before this Delete.
+            self.__advance_transfer_lifecycle(file_id)
+        if proof is not None:
+            target = proof
+            mode = proof.plan.mode.value
+            post_callback = (auto_purge.rescan if auto_purge is not None
+                             else partial(self.__rescan_after_delete_local, file.path_pair_id))
+        else:
+            config = self.__context.config.lftp
+            target = partial(
+                DeleteRemoteProcess,
+                remote_address=Controller.__runtime_str_or_default(config.remote_address, ""),
+                remote_username=Controller.__runtime_str_or_default(config.remote_username, ""),
+                remote_password=self.__ssh_password,
+                remote_port=Controller.__runtime_int_or_default(config.remote_port, 22),
+                remote_path=pair.remote_path if (pair := self.__get_path_pair(file.path_pair_id)) else self.__legacy_remote_path,
+                file_name=self.__canonical_relative_transfer_path(file),
+            )
+            mode, post_callback = "delete_remote_process", self.__remote_scan_process.force_scan
+        mark_stopped = local and auto_purge is None
         stop_epoch = None
-        if local and command.auto_purge is None and file.file_id not in self.__persist.stopped_file_names:
-            stop_epoch = self.__transfer_lifecycle_epochs.get(file.file_id)
+        if mark_stopped and file_id not in self.__persist.stopped_file_names:
+            stop_epoch = self.__transfer_lifecycle_epochs.get(file_id)
         owner = self.__command_processes.launch(
             command, file, target, post_callback, self.__mp_logger, self.__command_state_lock(),
             provisional_stop_epoch=stop_epoch,
         )
         if owner is None:
             return
-        if not local or command.auto_purge is None:
-            if local:
-                self.__persist.stopped_file_names.add(file.file_id)
-            self.__validate_worker.control_process.clear(file.file_id)
+        if mark_stopped:
+            self.__persist.stopped_file_names.add(file_id)
+        if mark_stopped or not local:
+            self.__validate_worker.control_process.clear(file_id)
         details: dict[str, object] = {"command": command.action.name, "mode": mode, "await_completion": local}
         details.update(owner.result_fields())
         self.__record_command_breadcrumb(command=command, message="command_dispatched", details=details, file=file)
@@ -11840,89 +11851,70 @@ class Controller:
         auto_purge = command.auto_purge
         if auto_purge is not None:
             pair = self.__get_path_pair(file.path_pair_id)
+            if (not self.__auto_purge_eligible(file) or file.local_modified_timestamp != auto_purge.modified_at
+                    or self.__path_pair_refresh_requested or command.lifecycle_token != self.remote_delete_lifecycle_token(file)
+                    or (file.path_pair_id is not None and (pair is None or not getattr(pair, "enabled", True)))):
+                fail(command, "Auto-purge no longer has current local and remote authority", 409, file)
+                return
             remote_covered = (
                 self.__last_remote_reconciliation_healthy if file.path_pair_id is None
                 else file.path_pair_id in self.__reconciled_remote_path_pair_ids
             )
-            if (not self.__auto_purge_eligible(file) or file.local_modified_timestamp != auto_purge.modified_at
-                    or self.__path_pair_refresh_requested
-                    or command.lifecycle_token != self.remote_delete_lifecycle_token(file)
-                    or (file.path_pair_id is not None and (pair is None or not getattr(pair, "enabled", True)))):
-                fail(command, "Auto-purge no longer has current local and remote authority", 409, file)
-                return
             if not remote_covered:
                 self.__pending_auto_purge_file_ids.add(file_id)
                 fail(command, "Auto-purge is waiting for remote reconciliation", 409, file)
                 return
-        active_ids = {
-            ModelFile.build_file_id(name, pair) for name, pair, _ in self.__active_downloading_file_names
-        }
-        active_ids.update(
+        owned_ids = self.__pending_queues.keys() | self.__deferred_queue_intents.keys()
+        owned_ids.update(ModelFile.build_file_id(name, pair) for name, pair, _ in self.__active_downloading_file_names)
+        owned_ids.update(
             status.file_id for status in (self.__last_lftp_statuses or ())
             if getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
         )
-        deferred = self.__deferred_queue_intents
-        transfer_busy = (file_id in self.__pending_queues or file_id in deferred
-                         or self.__has_queued_queue_command(file_id) or file_id in active_ids)
-        if auto_purge is not None and not transfer_busy:
-            owned_paths = startup_recovery_paths(
-                active_ids | self.__pending_queues.keys() | deferred.keys(), file.path_pair_id,
-            )
-            transfer_busy = (self.__has_pending_completion_transaction(file_id)
-                             or file_id in self.__pending_extract_file_ids or file_id in self.__pending_validation_file_ids
-                             or any(self.__pending_completion_overlaps_scope(path, file.full_path) for path in owned_paths))
-        if transfer_busy:
+        busy = file_id in owned_ids or self.__has_queued_queue_command(file_id)
+        completion = not busy and self.__has_pending_completion_transaction(file_id)
+        if auto_purge is not None and not busy:
+            busy = (completion or file_id in self.__pending_extract_file_ids or file_id in self.__pending_validation_file_ids
+                    or any(self.__pending_completion_overlaps_scope(path, file.full_path)
+                           for path in startup_recovery_paths(owned_ids, file.path_pair_id)))
+        if busy:
             fail(command, "Transfer is still pending or active; Delete Local was rejected", 409, file)
             return
-        if not self.__has_pending_completion_transaction(file_id) and file.state not in (
-                ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED,
-                ModelFile.State.EXTRACTED, ModelFile.State.MOVE_FAILED,
-        ):
-            fail(command, "Local file '{}' cannot be deleted in state {}".format(command.filename, file.state),
-                 409, file)
+        if not completion and file.state not in (*_DELETE_READY_STATES, ModelFile.State.MOVE_FAILED):
+            fail(command, f"Local file '{command.filename}' cannot be deleted in state {file.state}", 409, file)
             return
         if self._has_active_command_for_file(file_id, command.action):
             self.__defer_delete_command(command, deferred_commands)
             return
 
-        # A selected collision claim can own Stage under its private name.
-        # Settle it before observing the exact public paths for deletion.
+        # A collision claim can own Stage under its private name until cleanup settles.
         try:
-            if (self._has_active_collision_comparison(file.full_path, file.path_pair_id)
-                    and (auto_purge is not None or not self.__cancel_and_settle_collision_claim_for_refresh())):
+            blocked = (self._has_active_collision_comparison(file.full_path, file.path_pair_id)
+                       and (auto_purge is not None or not self.__cancel_and_settle_collision_claim_for_refresh()))
+            if blocked:
                 cancellation = getattr(self, "_Controller__collision_settlement", None)
                 comparison = getattr(self, "_Controller__collision_compare_future", None)
-                if cancellation is not None and (comparison is None or comparison.done()) and \
-                        cancellation.attempt is not None and not cancellation.attempt.done():
-                    self.__defer_delete_command(command, deferred_commands)
-                    return
-                fail(command, "Local file is still being compared; Delete Local was rejected", 409, file)
-                return
+                cleanup_pending = (cancellation is not None and (comparison is None or comparison.done())
+                                   and cancellation.attempt is not None and not cancellation.attempt.done())
         except (LftpError, OSError) as error:
             fail(command, str(error), 409, file)
+            return
+        if blocked:
+            if cleanup_pending:
+                self.__defer_delete_command(command, deferred_commands)
+            else:
+                fail(command, "Local file is still being compared; Delete Local was rejected", 409, file)
             return
 
         try:
             scope = self.__local_delete_scope(file)
-            lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0)
-            preparation = command.local_delete_preparation
-            if preparation is not None:
-                if (preparation.file_id, preparation.scope, preparation.lifecycle) != (file_id, scope, lifecycle):
-                    fail(command, "Delete Local target could not be verified", 409, file)
-                    return
-                plan = preparation.future.result()
-            elif scope.move_failed and not scope.modeled_local:
-                # Metadata-only repair requires immediate physical absence
-                # alongside the existing current scan/status authority.
+            if command.local_delete_preparation is None and scope.move_failed and not scope.modeled_local:
+                # Metadata-only repair commits only with immediate exact physical absence.
                 plan = scope.prepare()
             else:
-                if self.__defer_delete_worker(command, deferred_commands, preparing=True):
-                    return
                 plan = self.__command_processes.prepare_local_delete(
-                    command, file_id, scope, lifecycle, self.__command_state_lock(),
+                    command, file_id, self.__command_state_lock(), deferred_commands, scope,
+                    getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0), logger=self.logger,
                 )
-                if plan is None:
-                    return
         except CancelledError:
             CommandProcess.notify_unstarted(tuple(command.callbacks))
             return
@@ -11930,14 +11922,14 @@ class Controller:
             fail(command, str(error), 409, file)
             return
 
-        if plan.mode is LocalDeleteMode.MISSING:
-            fail(command, "File '{}' does not exist locally".format(command.filename), 404, file)
+        if plan is None:
             return
-        if plan.requires_absence_proof:
-            blocker = self.__absent_move_failure_repair_blocker(file)
-            if blocker is not None:
-                fail(command, blocker, 409, file)
-                return
+        if plan.mode is LocalDeleteMode.MISSING:
+            fail(command, f"File '{command.filename}' does not exist locally", 404, file)
+            return
+        if plan.requires_absence_proof and (blocker := self.__absent_move_failure_repair_blocker(file)) is not None:
+            fail(command, blocker, 409, file)
+            return
         if plan.mode is LocalDeleteMode.METADATA_REPAIR:
             if not self.__cancel_folder_resume_for(file):
                 fail(command, "Folder restart intent could not be revoked", 503, file)
@@ -11956,16 +11948,7 @@ class Controller:
             )
             return
 
-        if not self.__admit_delete_worker(command, file, deferred_commands, fail):
-            return
-        self.__launch_delete_worker(
-            command, file, plan.mode.value, LocalDeleteProof(scope, plan),
-            auto_purge.rescan if auto_purge is not None else lambda path_pair_id=file.path_pair_id: (
-                force_scan_with_caller(self.__local_scan_process, caller="delete_local")
-                if path_pair_id is None
-                else force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="delete_local")
-            ),
-        )
+        self.__launch_delete_worker(command, file, deferred_commands, fail, LocalDeleteProof(scope, plan))
 
     def __process_delete_remote(
             self, command: Command, file: ModelFile, deferred_commands: list[Command],
@@ -11984,29 +11967,14 @@ class Controller:
             if refused:
                 fail(command, "Auto-queue remote delete no longer has current lifecycle authority", 409, file)
                 return
-        if file.state not in (
-                ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED, ModelFile.State.DELETED,
-        ):
-            fail(command, "Remote file '{}' cannot be deleted in state {}".format(command.filename, file.state),
-                 409, file)
+        if file.state not in (*_DELETE_READY_STATES, ModelFile.State.DELETED):
+            fail(command, f"Remote file '{command.filename}' cannot be deleted in state {file.state}", 409, file)
             return
         if file.remote_size is None:
-            fail(command, "File '{}' does not exist remotely".format(command.filename), 404, file)
-            return
-        if not self.__admit_delete_worker(command, file, deferred_commands, fail):
+            fail(command, f"File '{command.filename}' does not exist remotely", 404, file)
             return
 
-        config = self.__context.config
-        target = partial(
-            DeleteRemoteProcess,
-            remote_address=Controller.__runtime_str_or_default(config.lftp.remote_address, ""),
-            remote_username=Controller.__runtime_str_or_default(config.lftp.remote_username, ""),
-            remote_password=self.__ssh_password,
-            remote_port=Controller.__runtime_int_or_default(config.lftp.remote_port, 22),
-            remote_path=pair.remote_path if (pair := self.__get_path_pair(file.path_pair_id)) else self.__legacy_remote_path,
-            file_name=self.__canonical_relative_transfer_path(file),
-        )
-        self.__launch_delete_worker(command, file, "delete_remote_process", target, self.__remote_scan_process.force_scan)
+        self.__launch_delete_worker(command, file, deferred_commands, fail, proof=None)
 
 
     def __process_commands(self):

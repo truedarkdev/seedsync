@@ -14,6 +14,7 @@ from controller import Controller
 from controller.command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses
 from controller.delete_ingress import AutoPurgeRequest, DeleteAdmissionKind
 from controller.delete.delete_process import DeleteLocalProcess
+from lftp import LftpError
 from ssh import RemoteRemovePermissionError
 
 
@@ -100,18 +101,50 @@ def test_superseded_delete_proof_still_preserves_one_native_worker_slot():
             admit(selected)
             admit(peer)
         with patch.object(owner, "submit", return_value=receipt):
-            assert owner.prepare_local_delete(stale, "target", Mock(), 4, lock) is None
+            assert owner.prepare_local_delete(stale, "target", lock, [], Mock(), 4) is None
         deferred = []
         with lock:
             assert not owner.admissions.owns(stale)
             assert owner.admissions.owns(selected)
             assert owner.admissions.parked_commands() == ()
-            assert owner.defer_delete_worker(selected, deferred, physical_file_id="target") == (False, None)
-            assert owner.defer_delete_worker(peer, deferred, preparing=True) == (True, 1)
+            assert not owner.defer_delete_worker(selected, deferred, lock, physical_file_id="target")
+            assert owner.defer_delete_worker(peer, deferred, lock, preparing=True)
             assert deferred == [peer]
             owner.admissions.release(peer)
             receipt.set_result(None)
-            assert owner.defer_delete_worker(selected, deferred, preparing=True) == (False, None)
+            assert not owner.defer_delete_worker(selected, deferred, lock, preparing=True)
+    finally:
+        owner.close(_teardown, lock)
+
+
+def test_unfinished_local_proof_keeps_the_same_parked_lease_and_reader():
+    lock = RLock()
+    owner = CommandProcesses(lambda: None, 2)
+    command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, "target")
+    receipt = Future()
+    scope, plan = Mock(), Mock()
+    try:
+        with lock:
+            assert owner.admissions.admit(
+                command, "target", remote=False, waiter_limit=2, backlog_limit=4,
+            ).kind is DeleteAdmissionKind.ENQUEUE
+            assert owner.admissions.claim(command)
+        with patch.object(owner, "submit", return_value=receipt) as submit, \
+                patch.object(receipt, "result", side_effect=AssertionError("unfinished proof was read")):
+            assert owner.prepare_local_delete(command, "target", lock, [], scope, 4) is None
+            assert owner.prepare_local_delete(command, "target", lock, [], scope, 4) is None
+            submit.assert_called_once_with(scope.prepare)
+        assert owner.admissions.parked_commands() == (command,)
+        receipt.set_result(plan)
+        with lock:
+            assert owner.admissions.take_proofs(resume=True) == ((command, command.local_delete_preparation),)
+            assert owner.admissions.claim(command)
+        with patch.object(receipt, "result", side_effect=AssertionError("stale proof was read")):
+            for binding in (("other", scope, 4), ("target", Mock(), 4), ("target", scope, 5)):
+                file_id, selected_scope, lifecycle = binding
+                with pytest.raises(LftpError, match="Delete Local target could not be verified"):
+                    owner.prepare_local_delete(command, file_id, lock, [], selected_scope, lifecycle)
+        assert owner.prepare_local_delete(command, "target", lock, [], scope, 4) is plan
     finally:
         owner.close(_teardown, lock)
 

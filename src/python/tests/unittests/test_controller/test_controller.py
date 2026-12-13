@@ -13251,7 +13251,9 @@ class TestController(unittest.TestCase):
         self.assertTrue(controller._Controller__command_processes.admissions.claim(later))
         deferred = []
         fail = MagicMock()
-        self.assertFalse(controller._Controller__admit_delete_worker(later, file, deferred, fail))
+        with patch.object(controller._Controller__command_processes, "launch") as launch:
+            controller._Controller__launch_delete_worker(later, file, deferred, fail, proof=MagicMock())
+        launch.assert_not_called()
         self.assertEqual([later], deferred)
         fail.assert_not_called()
         controller._Controller__cleanup_commands()
@@ -13643,6 +13645,44 @@ class TestController(unittest.TestCase):
         self.assertEqual("fresh_after_delete", self.controller._download_starts._entries[file.file_id].state)
         self.controller._Controller__model_builder.set_move_failed_files.assert_called_with(set())
         self.controller._Controller__model_builder.has_unresolved_staging_collision.assert_not_called()
+
+    def test_delete_worker_rejects_mismatched_target_before_admission(self):
+        controller, file = self.controller, self._prepare_absent_terminal_move_delete()
+        with patch.object(controller._Controller__command_processes, "launch") as launch, \
+                patch.object(controller, "_Controller__cancel_folder_resume_for") as revoke:
+            for action, proof in ((Controller.Command.Action.DELETE_LOCAL, None),
+                                  (Controller.Command.Action.DELETE_REMOTE, MagicMock()),
+                                  (Controller.Command.Action.QUEUE, None)):
+                command = Controller.Command(action, file.file_id)
+                fail = MagicMock()
+                controller._Controller__launch_delete_worker(command, file, [], fail, proof)
+                fail.assert_called_once_with(command, "Delete target could not be verified", 409, file)
+            launch.assert_not_called()
+            revoke.assert_not_called()
+
+    @patch("controller.command_cleanup.DeleteLocalProcess")
+    def test_delete_local_metadata_repair_refuses_a_late_stage_entry(self, delete_local_process):
+        file = self._prepare_absent_terminal_move_delete()
+        callback = MagicMock()
+        command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
+        command.add_callback(callback)
+        with tempfile.TemporaryDirectory() as root:
+            final, stage = Path(root, "final"), Path(root, "stage")
+            final.mkdir()
+            stage.mkdir()
+            self.controller._Controller__path_pairs_by_id[file.path_pair_id].local_path = str(final)
+            self.controller._Controller__path_pair_staging_paths[file.path_pair_id] = str(stage)
+            self.controller.queue_command(command)
+            late_stage = stage / file.name
+            late_stage.write_bytes(b"arrived after modeled absence")
+
+            self.controller._Controller__process_commands()
+
+            callback.on_success.assert_not_called()
+            callback.on_failure.assert_called_once_with("Delete Local target type or root is unsafe", 409)
+            delete_local_process.assert_not_called()
+            self.assertEqual(b"arrived after modeled absence", late_stage.read_bytes())
+            self.assertEqual(4, self.controller._Controller__persist.move_failure_counts[file.file_id])
 
     @patch("controller.command_cleanup.DeleteLocalProcess")
     def test_delete_local_absent_terminal_move_failure_repair_fails_closed(self, delete_local_process):

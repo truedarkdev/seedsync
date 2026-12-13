@@ -19,6 +19,7 @@ from common.performance_diagnostics import (
     DURATION_CONTROLLER_CLEANUP_PROCESS_PROPAGATION,
     PerformanceDiagnosticsCollector,
 )
+from lftp import LftpError
 from model import ModelFile
 from ssh import RemoteRemovePermissionError
 
@@ -164,30 +165,41 @@ class CommandProcesses:
         self.admissions.bind_process(owner)
 
     def defer_delete_worker(
-            self, command: Command, deferred_commands: list[Command], *,
-            preparing: bool = False, physical_file_id: str | None = None,
-    ) -> tuple[bool, int | None]:
-        """Park a blocked attempt under the command lock and return any capacity count for logging."""
-        preparations = self.admissions.proof_count()
-        active = len(self) + preparations
-        # Leave one executor thread available to collect or dispose a native Delete.
-        at_capacity = active >= self._limit or (preparing and preparations >= self._limit - 1)
-        if not at_capacity and (physical_file_id is None or
-                                not self.admissions.native_for(physical_file_id, command.action)):
-            return False, None
-        if self.admissions.park(command):
-            deferred_commands.append(command)
-        return True, active if at_capacity else None
+            self, command: Command, deferred_commands: list[Command],
+            command_lock: ContextManager[object], *, logger: Logger | None = None, preparing: bool = False,
+            physical_file_id: str | None = None,
+    ) -> bool:
+        """Park an exact request behind worker capacity or an existing native owner."""
+        with command_lock:
+            preparations = self.admissions.proof_count()
+            active = len(self) + preparations
+            # Leave one executor thread available to collect or dispose a native Delete.
+            at_capacity = active >= self._limit or (preparing and preparations >= self._limit - 1)
+            if not at_capacity and (physical_file_id is None or
+                                    not self.admissions.native_for(physical_file_id, command.action)):
+                return False
+            if self.admissions.park(command):
+                deferred_commands.append(command)
+        if at_capacity and logger is not None:
+            logger.debug("Deferring %s for '%s': %d active processes at cap", command.action, command.filename, active)
+        return True
 
     def prepare_local_delete(
-            self, command: Command, file_id: str, scope: LocalDeleteScope, lifecycle: int,
-            command_lock: ContextManager[object],
+            self, command: Command, file_id: str, command_lock: ContextManager[object],
+            deferred_commands: list[Command], scope: LocalDeleteScope, lifecycle: int, *,
+            logger: Logger | None = None,
     ) -> LocalDeletePlan | None:
-        prepare = scope.prepare if command.auto_purge is None else lambda: scope.prepare(auto_purge=True)
-        receipt = self.submit(prepare)
-        preparation = command.local_delete_preparation = LocalDeletePreparation(file_id, scope, lifecycle, receipt)
-        if receipt.done():
-            return receipt.result()
+        preparation = command.local_delete_preparation
+        if preparation is None:
+            if self.defer_delete_worker(command, deferred_commands, command_lock, logger=logger, preparing=True):
+                return None
+            prepare = scope.prepare if command.auto_purge is None else lambda: scope.prepare(auto_purge=True)
+            preparation = LocalDeletePreparation(file_id, scope, lifecycle, self.submit(prepare))
+            command.local_delete_preparation = preparation
+        if (preparation.file_id, preparation.scope, preparation.lifecycle) != (file_id, scope, lifecycle):
+            raise LftpError("Delete Local target could not be verified")
+        if preparation.future.done():
+            return preparation.future.result()
         with command_lock:
             if not self.admissions.park(command):
                 self.admissions.cancel_proof(preparation)
@@ -509,9 +521,10 @@ class CommandProcessCleanup:
                 message = f"Failed to delete local file '{owner.file_name}'"
         else:
             self._logger.warning("Command process failed: %s", owner.process.name, exc_info=True)
-            message = f"Failed to delete remote file '{owner.file_name}'"
             if owner.command.action.name == "DELETE_REMOTE" and isinstance(error, RemoteRemovePermissionError):
                 message = "Failed to delete remote file: permission denied on the remote server."
+            else:
+                message = f"Failed to delete remote file '{owner.file_name}'"
         breadcrumb = "Delete Local failed" if self._is_multi_location_delete(owner) else str(error)
         return breadcrumb, message, code
 
