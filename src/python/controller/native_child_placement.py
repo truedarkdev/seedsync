@@ -632,7 +632,7 @@ class NativeChildRecovery(Generic[_Authority]):
     def __init__(self, wake: Callable[[], None] = lambda: None) -> None:
         self._wake = wake
         self._attempts: dict[str, NativeChildAttempt[_Authority]] = {}
-        self._merge_plans: dict[str, NativeMergePlan] = {}
+        self._merge_plans: dict[tuple[str, str], NativeMergePlan] = {}
         self._inventory: _InventoryRead | None = None
         self._config_path: str | None = None
         self._configured_roots: _ConfiguredRoots = ()
@@ -660,42 +660,42 @@ class NativeChildRecovery(Generic[_Authority]):
         return self._attempts.get(file_id)
 
     def merge_plan(self, pair: str, root: str) -> NativeMergePlan | None:
-        plan = self._merge_plans.get(pair)
+        plan = self._merge_plans.get((pair, root))
         if plan is not None and not plan.is_current():
             self.finish_merge_plan(pair, plan)
             return None
-        return plan if plan is not None and plan.root == root else None
+        return plan
 
     def admit_merge_plan(self, pair: str, plan: NativeMergePlan) -> bool:
-        prior = self._merge_plans.get(pair)
-        if self._closed or (prior is not None and prior.is_current()):
+        if self._closed or self.merge_plan(pair, plan.root) is not None:
             return False
-        self._merge_plans[pair] = plan
+        self._merge_plans[pair, plan.root] = plan
         return True
 
     def finish_merge_plan(self, pair: str, plan: NativeMergePlan, *, durable_leaf: str | None = None) -> None:
-        if self._merge_plans.get(pair) is not plan:
+        if self._merge_plans.get((pair, plan.root)) is not plan:
             return
         if durable_leaf is not None:
             plan.remaining.pop(durable_leaf, None)
             if plan.remaining:
                 return
-        del self._merge_plans[pair]
+        del self._merge_plans[pair, plan.root]
 
     def owns_merge_plan(self, pair: str, plan: NativeMergePlan) -> bool:
-        return self._merge_plans.get(pair) is plan and plan.is_current()
+        return self._merge_plans.get((pair, plan.root)) is plan and plan.is_current()
 
     def revoke_merge_plans(self, file_id: str) -> None:
-        for pair, plan in tuple(self._merge_plans.items()):
+        for (pair, _), plan in tuple(self._merge_plans.items()):
             paths = retry_root_logical_scopes(plan.root, plan.scope.staging_root, plan.scope.final_root)
             if PlacementCommandScope.retry(plan.root, pair, paths).overlaps_path(file_id):
                 self.finish_merge_plan(pair, plan)
 
     def retain_merge_plans(self, pending: set[str]) -> None:
-        for pair, plan in tuple(self._merge_plans.items()):
-            if (not plan.is_current() or (ModelFile.build_file_id(plan.root, pair) not in pending and not any(
-                    attempt.scope.pair_id == pair and attempt.scope.root == plan.root for attempt in self._attempts.values()
-            ))):
+        if not self._merge_plans:
+            return
+        busy = {(attempt.scope.pair_id, attempt.scope.root) for attempt in self._attempts.values()}
+        for (pair, root), plan in tuple(self._merge_plans.items()):
+            if not plan.is_current() or ((pair, root) not in busy and ModelFile.build_file_id(root, pair) not in pending):
                 self.finish_merge_plan(pair, plan)
 
     def live_child_settlements(self, pair_id: str, root_name: str) -> Iterator[NativeChildAttempt[_Authority]]:
