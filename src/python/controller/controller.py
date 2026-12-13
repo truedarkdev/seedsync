@@ -147,7 +147,7 @@ from .startup_resume import (
     plan_startup_checkpoints, safe_recovery_staging_entry,
 )
 from . import command_trace
-from .archive_trace import ArchiveTrace
+from .archive_trace import ArchiveTrace, MoveReport
 from .command import Command as ControllerCommand
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses
 from .command_drain import CommandDrain
@@ -5650,6 +5650,7 @@ class Controller:
             observation.observe_paths(src, dst)
 
         trace_file_id = ModelFile.build_file_id(name, path_pair_id)
+        report = MoveReport(self.logger, self.__archive_trace, name, path_pair_id, staging_path, final_path, trace_file_id)
         required_collision_sources = None
         if require_collision_proof:
             held = None
@@ -5666,24 +5667,9 @@ class Controller:
                     return Controller.MoveFromStagingResult.DEFERRED
                 required_collision_sources = set(retired_collision.required_sources)
             if required_collision_sources is None or not collision_sources_match(src, dst, required_collision_sources, held):
-                self.logger.warning(
-                    "Deferring collision retry of '%s': physical staging collision proof is unavailable",
-                    name,
-                )
+                report.warn("Deferring collision retry of '%s': physical staging collision proof is unavailable")
                 return Controller.MoveFromStagingResult.DEFERRED
-        should_trace = self.__archive_trace.matches(name, trace_file_id) and self.__archive_trace.enabled()
-        if should_trace:
-            self.__archive_trace.emit("move_from_staging_attempt", lambda: {
-                "file_id": trace_file_id,
-                "file_name": name,
-                "path_pair_id": path_pair_id,
-                "staging_path": staging_path,
-                "final_path": final_path,
-                "source_path": src,
-                "destination_path": dst,
-                "source_exists": os.path.exists(src),
-                "same_path": os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)),
-            })
+        report.attempt(src, dst)
         manual_move = automatic_move_boundary if isinstance(automatic_move_boundary, _ManualRetryMove) else None
         pending_final = manual_move.pending_final_verification if manual_move is not None else None
         captured_stage = manual_move.captured_stage_placement(src, dst) if manual_move is not None else None
@@ -5764,19 +5750,12 @@ class Controller:
                 return Controller.MoveFromStagingResult.DEFERRED
             destination_exists = os.path.exists(dst)
             if not destination_exists:
-                self.logger.warning(
-                    "Failed to move '%s' from staging '%s' to '%s': source does not exist",
-                    name,
-                    staging_path,
-                    final_path,
-                )
-            if should_trace:
-                self.__archive_trace.move_result(trace_file_id, name, "missing_source", destination_exists=destination_exists)
+                report.warn("Failed to move '%s' from staging '%s' to '%s': source does not exist", staging_path, final_path)
+            report.result("missing_source", destination_exists=destination_exists)
             return Controller.MoveFromStagingResult.ALREADY_COMPLETED if destination_exists \
                 else Controller.MoveFromStagingResult.FAILED
         if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
-            if should_trace:
-                self.__archive_trace.move_result(trace_file_id, name, "same_path")
+            report.result("same_path")
             return Controller.MoveFromStagingResult.NO_MOVE_APPLICABLE
         directory_admission_current = None
         try:
@@ -5815,12 +5794,9 @@ class Controller:
             # The publisher rechecks captured Stage evidence before mutation.
             if (merge_preflight is None and pending_final is None and captured_stage is None
                     and self.__source_has_lftp_temp_artifact(staging_path, src, trace_file_id)):
-                self.logger.warning(
-                    "Deferring move of '%s' from staging '%s' to '%s': staging source still has an lftp temp artifact",
-                    name, staging_path, final_path,
-                )
-                if should_trace:
-                    self.__archive_trace.move_result(trace_file_id, name, "deferred_temp_files")
+                report.warn("Deferring move of '%s' from staging '%s' to '%s': staging source still has an lftp temp artifact",
+                            staging_path, final_path)
+                report.result("deferred_temp_files")
                 return Controller.MoveFromStagingResult.DEFERRED
             if anchored_paths is None and not ensure_placement_parent(final_path, name):
                 return Controller.MoveFromStagingResult.FAILED
@@ -5902,28 +5878,7 @@ class Controller:
             publication.completed(mutation_tracker, dst)
             scan_deferred = isinstance(automatic_move_boundary, _ChildPublicationBoundary) and \
                 automatic_move_boundary.defer_completed_scan()
-            self.logger.info("Moved '%s' from staging '%s' to '%s'", name, staging_path, final_path)
-            breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
-            trace_enabled = _breadcrumb_effectively_enabled(breadcrumb_trace, "controller", "info")
-            if trace_enabled:
-                try:
-                    self.__record_breadcrumb(
-                        stage="lifecycle",
-                        message="final_move_before_local_scan",
-                        details={
-                            "scanner_side": "local",
-                            "targeted": path_pair_id is not None,
-                            "scan_deferred": scan_deferred,
-                            "monotonic_ms": int(time.monotonic_ns() / 1_000_000),
-                        },
-                        event_type="diagnostic",
-                        corr_id=opaque_trace_correlation(trace_file_id),
-                        trace_scope="flow",
-                    )
-                except Exception:
-                    self.logger.debug("Ignoring final-move lifecycle breadcrumb failure", exc_info=True)
-            if should_trace:
-                self.__archive_trace.move_result(trace_file_id, name, "moved")
+            report.moved(self.__record_breadcrumb, scan_deferred)
             if not scan_deferred:
                 if path_pair_id is None:
                     force_scan_with_caller(self.__local_scan_process, caller="final_move")
@@ -5951,29 +5906,12 @@ class Controller:
         except _MovePublicationDeferred:
             if manual_move is not None and manual_move.pending_final_verification is not None:
                 manual_move.pending_final_verification.invalidation = publication.take_invalidation()
-            if should_trace:
-                self.__archive_trace.move_result(trace_file_id, name, "deferred_before_publication")
+            report.result("deferred_before_publication")
             return Controller.MoveFromStagingResult.DEFERRED
-        except FileExistsError as error:
-            self.logger.warning(
-                "Refusing to overwrite existing final target for '%s': %s",
-                name,
-                error,
-            )
-            if should_trace:
-                self.__archive_trace.move_result(trace_file_id, name, "destination_conflict", error=error)
-            return Controller.MoveFromStagingResult.CONFLICT
         except OSError as error:
-            self.logger.warning(
-                "Failed to move '%s' from staging '%s' to '%s': %s",
-                name,
-                staging_path,
-                final_path,
-                error
-            )
-            if should_trace:
-                self.__archive_trace.move_result(trace_file_id, name, "failed", error=error)
-            return Controller.MoveFromStagingResult.FAILED
+            report.rejected(error)
+            return (Controller.MoveFromStagingResult.CONFLICT if isinstance(error, FileExistsError)
+                    else Controller.MoveFromStagingResult.FAILED)
         finally:
             if manual_move is not None and manual_move.directory_settlement_pending:
                 assert native_owner is not None and native_scope is not None

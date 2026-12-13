@@ -17003,6 +17003,35 @@ class TestController(unittest.TestCase):
         self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, result)
         self.controller._Controller__local_scan_process.force_scan.assert_not_called()
 
+    def test_completed_publication_survives_unavailable_log_and_still_requests_scan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stage, final = Path(directory) / "stage", Path(directory) / "final"
+            stage.mkdir()
+            final.mkdir()
+            (stage / "sample").write_bytes(b"payload")
+            self.controller._Controller__staging_path = str(stage)
+            self.controller._Controller__legacy_local_path = str(final)
+            self.controller.logger.info.side_effect = OSError("log unavailable")
+
+            with patch.object(self.controller._Controller__archive_trace, "matches", side_effect=ValueError()):
+                result = self.controller._Controller__move_from_staging("sample")
+
+            self.assertEqual(b"payload", (final / "sample").read_bytes())
+            self.assertFalse((stage / "sample").exists())
+            self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
+            self.controller._Controller__local_scan_process.force_scan.assert_called_once_with()
+
+    @patch.object(Controller, "_Controller__publish_staging_no_replace")
+    @patch("controller.controller.os.path.exists", return_value=True)
+    def test_unavailable_warning_sink_preserves_publication_error(self, _, publish):
+        self.controller.logger.warning.side_effect = RuntimeError("log unavailable")
+        for error, expected in ((FileExistsError(), Controller.MoveFromStagingResult.CONFLICT),
+                                (OSError(), Controller.MoveFromStagingResult.FAILED)):
+            with self.subTest(expected=expected):
+                publish.side_effect = error
+                self.assertEqual(expected, self.controller._Controller__move_from_staging("sample"))
+        self.controller._Controller__local_scan_process.force_scan.assert_not_called()
+
     def test_move_from_staging_merges_missing_descendants_and_retains_collision_residue(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             staging_root = os.path.join(temp_dir, "incomplete")

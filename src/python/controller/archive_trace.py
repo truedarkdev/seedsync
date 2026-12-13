@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 import json
 from logging import Logger
 import os
+import time
 from typing import Callable, Iterable
 
-from common.breadcrumb_trace import breadcrumb_effectively_enabled
+from common.breadcrumb_trace import breadcrumb_effectively_enabled, opaque_trace_correlation
 from model import Model, ModelFile
 
 
@@ -62,12 +64,6 @@ class ArchiveTrace:
             # Even an I/O failure in the logger must not look like a failed file move.
             return
 
-    def move_result(self, file_id: str, name: str, result: str, *, error: OSError | None = None, **facts: object) -> None:
-        self.emit("move_from_staging_result", lambda: {
-            "file_id": file_id, "file_name": name, "result": result,
-            **({"error": str(error)} if error is not None else {}), **facts,
-        })
-
     def file_event(self, event: str, file: ModelFile, **facts: object) -> None:
         if self.matches(file.name, file.file_id):
             self.emit(event, lambda: {"file": {
@@ -98,3 +94,55 @@ class ArchiveTrace:
             for name in names:
                 if self.matches(name, name):
                     self.emit(event, {"file_name": name, "file_id": ModelFile.build_file_id(name, None)})
+
+
+class MoveReport:
+    """Observe a single placement without deciding its outcome or scheduling scans."""
+
+    def __init__(self, logger: Logger, archive: ArchiveTrace, name: str, pair: str | None,
+                 staging: str, final: str, file_id: str):
+        self.logger, self.name, self.pair = logger, name, pair
+        self.roots = staging, final
+        self.file_id = file_id
+        self.archive = None
+        with suppress(Exception):
+            if archive.matches(name, file_id) and archive.enabled():
+                self.archive = archive
+
+    def attempt(self, source: str, destination: str) -> None:
+        if self.archive:
+            self.archive.emit("move_from_staging_attempt", lambda: {
+                "file_id": self.file_id, "file_name": self.name, "path_pair_id": self.pair,
+                "staging_path": self.roots[0], "final_path": self.roots[1],
+                "source_path": source, "destination_path": destination, "source_exists": os.path.exists(source),
+                "same_path": os.path.normcase(os.path.abspath(source)) == os.path.normcase(os.path.abspath(destination)),
+            })
+
+    def result(self, result: str, *, error: OSError | None = None, **facts: object) -> None:
+        if self.archive:
+            self.archive.emit("move_from_staging_result", lambda: {
+                "file_id": self.file_id, "file_name": self.name, "result": result,
+                **({"error": str(error)} if error is not None else {}), **facts,
+            })
+
+    def warn(self, message: str, *args: object) -> None:
+        with suppress(Exception):
+            self.logger.warning(message, self.name, *args)
+
+    def rejected(self, error: OSError) -> None:
+        if isinstance(error, FileExistsError):
+            self.warn("Refusing to overwrite existing final target for '%s': %s", error)
+            self.result("destination_conflict", error=error)
+        else:
+            self.warn("Failed to move '%s' from staging '%s' to '%s': %s", *self.roots, error)
+            self.result("failed", error=error)
+
+    def moved(self, record: Callable[..., None], scan_deferred: bool) -> None:
+        with suppress(Exception):
+            self.logger.info("Moved '%s' from staging '%s' to '%s'", self.name, *self.roots)
+        with suppress(Exception):
+            record(stage="lifecycle", message="final_move_before_local_scan", details=lambda: {
+                "scanner_side": "local", "targeted": self.pair is not None, "scan_deferred": scan_deferred,
+                "monotonic_ms": time.monotonic_ns() // 1_000_000,
+            }, corr_id=opaque_trace_correlation(self.file_id))
+        self.result("moved")
