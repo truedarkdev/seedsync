@@ -1,25 +1,19 @@
 from concurrent.futures import Future
-from enum import Enum
 from types import SimpleNamespace
 
+import pytest
+
+from controller.command import Command
 from controller.delete_ingress import DeleteAdmissionKind, DeleteAdmissions
 
 
-class Action(Enum):
-    LOCAL = 1
-    REMOTE = 2
-
-
-def _command(file_id, action=Action.LOCAL, origin="manual"):
-    return SimpleNamespace(
-        action=action, delete_identity=file_id, origin=origin, callbacks=[],
-        duplicate_waiter_count=0, lifecycle_token=None, local_delete_preparation=None, auto_purge=None,
-    )
+def _command(file_id, action=Command.Action.DELETE_LOCAL, origin="manual"):
+    return Command(action, file_id, origin=origin)
 
 
 def _admit(owner, command, backlog=16):
     return owner.admit(
-        command, command.delete_identity, remote=command.action is Action.REMOTE,
+        command, command.delete_identity,
         waiter_limit=2, backlog_limit=backlog,
     ).kind
 
@@ -28,7 +22,7 @@ def test_dispatch_retains_exact_waiters_without_charging_the_fifo_backlog():
     owner = DeleteAdmissions()
     current = _command('["left","same"]')
     peer = _command('["right","same"]')
-    alternate = _command(current.delete_identity, Action.REMOTE)
+    alternate = _command(current.delete_identity, Command.Action.DELETE_REMOTE)
     duplicate = _command(current.delete_identity)
     duplicate.callbacks.append(object())
     assert _admit(owner, current, backlog=1) is DeleteAdmissionKind.ENQUEUE
@@ -56,22 +50,26 @@ def test_terminal_physical_owner_fences_until_disposal_without_stealing_a_new_wa
     assert _admit(owner, duplicate) is DeleteAdmissionKind.COALESCE
     assert follower.callbacks == duplicate.callbacks
     assert selected.callbacks == []
-    assert owner.native_for("selected", Action.LOCAL) == (process,)
+    assert owner.native_for("selected", Command.Action.DELETE_LOCAL) == (process,)
     owner.retire_process(process)
     owner.release(selected)
-    assert owner.pending("selected", Action.LOCAL)
+    assert owner.pending("selected", Command.Action.DELETE_LOCAL)
     assert owner.claim(follower)
     owner.release(follower)
-    assert not owner.pending("selected", Action.LOCAL)
+    assert not owner.pending("selected", Command.Action.DELETE_LOCAL)
 
 
-def test_proof_ready_and_cancelled_leases_keep_retry_order_and_exact_ownership():
+@pytest.mark.parametrize("running", [False, True])
+def test_proof_ready_and_cancelled_leases_keep_retry_order_and_exact_ownership(running):
     owner = DeleteAdmissions()
     first, second = _command("first"), _command("second")
     for command in (first, second):
         assert _admit(owner, command) is DeleteAdmissionKind.ENQUEUE
         assert owner.claim(command)
         command.local_delete_preparation = SimpleNamespace(future=Future(), file_id=command.delete_identity)
+    pending = first.local_delete_preparation.future
+    if running:
+        assert pending.set_running_or_notify_cancel()
     owner.park(second)
     owner.park(first)
     assert owner.parked_commands() == (second, first)
@@ -79,10 +77,15 @@ def test_proof_ready_and_cancelled_leases_keep_retry_order_and_exact_ownership()
     assert [command for command, _ in owner.take_proofs(resume=True)] == [second]
     assert owner.claim(second)
     assert [command for command, _ in owner.take_proofs(resume=False)] == [first]
-    first.local_delete_preparation.future.set_result(None)
+    if running:
+        assert owner.proof_count() == 1
+        pending.set_result(None)
+    else:
+        assert pending.cancelled()
+    assert owner.proof_count() == 0
     assert owner.take_proofs(resume=True) == ()
     assert not owner.claim(first)
-    assert owner.pending("second", Action.LOCAL)
+    assert owner.pending("second", Command.Action.DELETE_LOCAL)
 
 
 def test_late_identity_binding_keeps_current_canonical_lease():
@@ -95,10 +98,10 @@ def test_late_identity_binding_keeps_current_canonical_lease():
     assert not owner.bind_file(alias, current.delete_identity)
     owner.release(current)
     assert owner.bind_file(alias, current.delete_identity)
-    assert not owner.pending("selected", Action.LOCAL)
-    assert owner.pending(current.delete_identity, Action.LOCAL)
+    assert not owner.pending("selected", Command.Action.DELETE_LOCAL)
+    assert owner.pending(current.delete_identity, Command.Action.DELETE_LOCAL)
     owner.release_dispatches()
-    assert not owner.pending(current.delete_identity, Action.LOCAL)
+    assert not owner.pending(current.delete_identity, Command.Action.DELETE_LOCAL)
 
 
 def test_manual_delete_supersedes_waiting_auto_purge_but_retains_a_running_proof_slot():
@@ -136,6 +139,21 @@ def test_manual_delete_waits_for_native_auto_purge_without_coalescing_its_callba
     manual.callbacks.append(object())
     assert _admit(admissions, manual) is DeleteAdmissionKind.ENQUEUE
     assert not automatic.callbacks
-    assert admissions.native_for("selected", Action.LOCAL) == (process,)
+    assert admissions.native_for("selected", Command.Action.DELETE_LOCAL) == (process,)
     admissions.retire_process(process)
     assert admissions.claim(manual)
+
+
+def test_manual_delete_promotes_only_an_automatic_remote_request():
+    for action in (Command.Action.DELETE_REMOTE, Command.Action.DELETE_LOCAL):
+        owner = DeleteAdmissions()
+        automatic = _command("selected", action, origin="auto_queue")
+        token = automatic.lifecycle_token = object()
+        assert _admit(owner, automatic) is DeleteAdmissionKind.ENQUEUE
+        assert _admit(owner, _command("selected", action)) is DeleteAdmissionKind.COALESCE
+        if action is Command.Action.DELETE_REMOTE:
+            assert automatic.origin == "manual"
+            assert automatic.lifecycle_token is None
+        else:
+            assert automatic.origin == "auto_queue"
+            assert automatic.lifecycle_token is token
