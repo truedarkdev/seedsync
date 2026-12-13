@@ -13,7 +13,6 @@ import shlex
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from contextlib import contextmanager
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from multiprocessing.process import BaseProcess
@@ -226,6 +225,9 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_queue_collision_mount_walk_rejoins_for_one_native_send(self):
         self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete")
 
+    def test_duplicate_queue_joins_held_collision_mount_walk_for_one_native_send(self):
+        self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete", duplicate=True)
+
     def test_queue_child_collision_mount_walk_rejoins_for_one_native_send(self):
         self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete", child=True)
 
@@ -254,7 +256,7 @@ class TestControllerMultiPath(unittest.TestCase):
             self._exercise_queue_collision_mount_walk(self.tv_pair_id, "complete", cross_device=True)
 
     def _exercise_queue_collision_mount_walk(self, peer_pair, outcome, *, cross_device=False, child=False,
-                                             terminalizable=False, name="collision-root"):
+                                             terminalizable=False, name="collision-root", duplicate=False):
         pair, peer_name = self.movies_pair_id if peer_pair is not None else None, "independent-root"
         leaf_name = "retained.bin"
         selected = f"{name}/{leaf_name}" if child else name
@@ -383,21 +385,25 @@ class TestControllerMultiPath(unittest.TestCase):
                                      owner._Controller__scan_authority_tokens["remote"].get(pair)))
             return record_readiness(file_id, event, details)
 
+        ingress_queue = owner._Controller__command_queue
         with patch.object(placement_publication, "reject_nested_mounts_or_reparse_points", hold_mount), \
                 patch.object(QueueCollisionBatch, "select", hold_rejoin), \
                 patch.object(QueueCollisionBatch, "prove_successor", observe_successor), \
                 patch.object(collision_claim, "begin_comparison", wraps=claim) as claimed, \
                 patch.object(collision_claim, "write_sidecar", wraps=sidecar) as sidecars, \
                 patch.object(owner, "queue_command", side_effect=observe_ingress), \
+                patch.object(ingress_queue, "put", wraps=ingress_queue.put) as enqueued, \
                 patch.object(owner, "_Controller__record_queue_readiness_trace", side_effect=observe_readiness), \
                 patch.object(owner._Controller__lftp, "queue", wraps=native) as sent, \
                 ThreadPoolExecutor(max_workers=2) as requests, ThreadPoolExecutor(max_workers=1) as processing:
             target = requests.submit(action, "queue", leaf_name if child else name, selected_id)
             turn = processing.submit(self._process_until, held.is_set, "Selected Queue missed its mount walk")
+            attached = None
             try:
                 self.assertTrue(held.wait(5))
                 turn.result(timeout=0.75)
                 preparation = owner._collisions.preparation
+                enqueued.reset_mock()
                 self.assertEqual(tuple(str(path if child else path.parent) for path in (stage, final)),
                                  preparation.queue_mount_roots)
                 self.assertFalse(target.done())
@@ -417,6 +423,13 @@ class TestControllerMultiPath(unittest.TestCase):
 
                     self._process_until(peer_progress, "Peer native progress did not advance under the held walk")
                 self.assertFalse(release.is_set())
+                if duplicate:
+                    attached = requests.submit(action, "queue", name, selected_id)
+                    self._process_until(lambda: len(preparation.intent.command.callbacks) == 2,
+                                        "Second authenticated Queue did not join the retained caller")
+                    self.assertFalse(attached.done())
+                self.assertFalse(any(call.args[0] is preparation.intent.command for call in enqueued.call_args_list),
+                                 "Held preparation must keep its carrier out of the command drain")
                 stop = None
                 renewed_token, fingerprint = preparation.scan_token, None
                 if success or stop_at_rejoin or outcome == "stale-final":
@@ -469,6 +482,8 @@ class TestControllerMultiPath(unittest.TestCase):
                              "Queue restarted preflight while its preparation was still running")
             self.assertEqual(200 if success else 409, target.result().status_int,
                              (target.result().text, refusals))
+            if attached is not None:
+                self.assertEqual(200, attached.result(timeout=3).status_int)
             if success:
                 self.assertTrue(successors)
                 self.assertTrue(all(token[0] == renewed_token[0] and token[1] > renewed_token[1] and

@@ -844,7 +844,7 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
                 assert controller._collisions.comparison.done()
                 assert not entered.is_set()
             queue = _collision_command(Controller.Command.Action.QUEUE, target_id, queue_failures)
-            controller._Controller__deferred_queue_intents[target_id] = DeferredQueueIntent(queue, target_id, pair_id)
+            controller._Controller__deferred_queue_intents.retain(DeferredQueueIntent(queue, target_id, pair_id))
             controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
             with ThreadPoolExecutor(max_workers=1) as processing:
                 work = processing.submit(controller.process)
@@ -993,9 +993,10 @@ def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_que
                     assert lock.acquire(blocking=False), "held refresh restoration retained shared state"
                     lock.release()
                 pending = _collision_command(Controller.Command.Action.QUEUE, target_id, cancelled_queue)
-                controller._Controller__deferred_queue_intents[target_id] = intent = DeferredQueueIntent(
+                intent = DeferredQueueIntent(
                     pending, target_id, "pair-a",
                 )
+                controller._Controller__deferred_queue_intents.retain(intent)
                 controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
                 controller.process()
                 assert controller._collisions.settlement.claim is claim

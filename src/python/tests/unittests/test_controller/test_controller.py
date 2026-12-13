@@ -49,7 +49,7 @@ from controller.queue_dispatch_registry import (
     PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows,
 )
 from controller.scan.queue_rescan import QueueScanBlocked, ScopedQueueScan
-from controller.queue_retry import DeferredQueueRetirement, InitialScanWait
+from controller.queue_retry import DeferredQueueOwner, DeferredQueueRetirement, InitialScanWait
 from controller.startup_resume import FolderResumeProgress, StartupCheckpoint, verify_folder_stage
 from controller.stop_settlement import StopAdmission, StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
@@ -130,27 +130,27 @@ from tests.unittests.test_controller.test_child_resume_owner import accept_child
 
 
 class TestController(unittest.TestCase):
-    def _finish_boundary_samples(self):
-        # A previous test's asynchronous stat must not run inside another test's filesystem patch.
-        sampler = self.controller._stop_samples
-        sampler.close()
-        if (worker := sampler.worker) is not None and worker.ident is not None:
-            worker.join(2)
-            self.assertFalse(worker.is_alive(), "boundary sampler outlived its test")
-
     def setUp(self):
         controller = self.controller = Controller.__new__(Controller)
         self.controller._Controller__model_reads = ModelReads()
         self.controller.logger = MagicMock()
-        self.controller._stop_samples = stop_trace.BoundarySampler()
-        self.addCleanup(self._finish_boundary_samples)
+        sampler = controller._stop_samples = stop_trace.BoundarySampler()
+
+        def finish_boundary_samples():
+            # No asynchronous stat may enter the next test's filesystem patch.
+            sampler.close()
+            if (worker := sampler.worker) is not None and worker.ident is not None:
+                worker.join(2)
+                self.assertFalse(worker.is_alive(), "boundary sampler outlived its test")
+
+        self.addCleanup(finish_boundary_samples)
         self.controller._poll_trace = PollTrace()
         self.controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
         self.controller._Controller__pending_queues = QueueDispatchRegistry()
         self.controller._Controller__child_resumes = ChildResumeOwner()
         self.controller._Controller__retry_moves = self.controller._Controller__make_retry_moves()
         self.controller._Controller__command_queue = Queue()
-        self.controller._Controller__deferred_queue_intents = {}
+        self.controller._Controller__deferred_queue_intents = DeferredQueueOwner()
         self.controller._Controller__command_flow_lock = Lock()
         self.controller._process_wake = ProcessWake()
         self._set_command_processes([])
@@ -8921,7 +8921,7 @@ class TestController(unittest.TestCase):
         temp_dir, file, _, original, claimed, sidecar = self._seed_active_deferred_collision_claim()
         file.state = ModelFile.State.QUEUED
         self.controller._Controller__persist.stopped_file_names.add(file.file_id)
-        self.controller._Controller__deferred_queue_intents.clear()
+        self.controller._Controller__deferred_queue_intents = DeferredQueueOwner()
         self.controller._Controller__pending_queues._pending = {
             file.file_id: PendingQueueDispatch(
                 time.monotonic(), file.full_path, file.path_pair_id, file.is_dir, 1,
@@ -12533,7 +12533,7 @@ class TestController(unittest.TestCase):
         temp_dir, file, staging, original, claimed, sidecar = self._seed_active_deferred_collision_claim()
         file.local_size = None
         file.state = ModelFile.State.MOVE_FAILED
-        self.controller._Controller__deferred_queue_intents.clear()
+        self.controller._Controller__deferred_queue_intents = DeferredQueueOwner()
         order = []
         settle = self.controller._collisions.cancel_for_refresh
         plan = LocalDeleteScope.prepare
@@ -12591,7 +12591,7 @@ class TestController(unittest.TestCase):
         )
         file.local_size = None
         file.state = ModelFile.State.MOVE_FAILED
-        self.controller._Controller__deferred_queue_intents.clear()
+        self.controller._Controller__deferred_queue_intents = DeferredQueueOwner()
         callback = MagicMock()
         future = self.controller._collisions.comparison
         self.controller._Controller__command_processes.launch = MagicMock()
@@ -12623,7 +12623,7 @@ class TestController(unittest.TestCase):
     def test_delete_local_does_not_settle_unrelated_collision_claim(self):
         temp_dir, _claimed_file, _staging, original, claimed, sidecar = \
             self._seed_active_deferred_collision_claim()
-        self.controller._Controller__deferred_queue_intents.clear()
+        self.controller._Controller__deferred_queue_intents = DeferredQueueOwner()
         final_root = os.path.join(temp_dir.name, "other-final")
         staging_root = os.path.join(temp_dir.name, "other-staging")
         os.makedirs(final_root)
@@ -13589,7 +13589,7 @@ class TestController(unittest.TestCase):
 
         intent = DeferredQueueIntent(Controller.Command(Controller.Command.Action.QUEUE, deferred.file_id),
                                      deferred.file_id, deferred.path_pair_id)
-        controller._Controller__deferred_queue_intents[deferred.file_id] = intent
+        controller._Controller__deferred_queue_intents.retain(intent)
         controller._Controller__lftp.kill.return_value = True
         transfer_stopped, deferred_stopped = MagicMock(), MagicMock()
         with patch.object(controller, "_Controller__prepare_deferred_queue_retries", return_value={}):
@@ -16296,7 +16296,7 @@ class TestController(unittest.TestCase):
                 statuses = []
                 census = observe(owner, registry, statuses, roots)
                 scan_started = datetime.now()
-                controller._Controller__deferred_queue_intents = {}
+                controller._Controller__deferred_queue_intents = DeferredQueueOwner()
                 controller._Controller__reconciled_local_path_pair_ids = {pair_id}
                 controller._Controller__reconciled_remote_path_pair_ids = {pair_id}
                 controller._Controller__scan_authority_tokens = {"local": {pair_id: local_token}, "remote": {pair_id: remote_token}}
@@ -18450,7 +18450,7 @@ class TestController(unittest.TestCase):
         intent = DeferredQueueIntent(
             command, root.file_id, "fixture-pair", phase="rescan", scoped_rescan_attempts=1,
         )
-        self.controller._Controller__deferred_queue_intents[root.file_id] = intent
+        self.controller._Controller__deferred_queue_intents.retain(intent)
         self.controller._Controller__queue_collision_preflight = lambda _file, _command, current, **_: (
             "reject", "collision_not_terminalizable", current,
             QueueCollisionObservation("present", True, False, root.file_id),
@@ -18541,7 +18541,7 @@ class TestController(unittest.TestCase):
                 intent = DeferredQueueIntent(
                     command, root.file_id, "fixture-pair", phase="rescan", scoped_rescan_attempts=1,
                 )
-                self.controller._Controller__deferred_queue_intents[root.file_id] = intent
+                self.controller._Controller__deferred_queue_intents.retain(intent)
                 self.controller._Controller__queue_collision_preflight = lambda _file, _command, current, **_: (
                     "reject", "collision_not_terminalizable", current,
                     QueueCollisionObservation("present", True, False, root.file_id),
@@ -19648,7 +19648,7 @@ class TestController(unittest.TestCase):
         retained.add_callback(retained_callback)
         intents = self.controller._Controller__deferred_queue_intents
         for command in (settled, retained):
-            intents[command.filename] = DeferredQueueIntent(command, command.filename, None)
+            intents.retain(DeferredQueueIntent(command, command.filename, None))
         queued = self.controller._Controller__command_queue
         for command in (settled, waiting, retained, peer_stop, settled):
             queued.put(command)
@@ -19674,7 +19674,7 @@ class TestController(unittest.TestCase):
             stop_callback.on_failure.side_effect = lambda *_, name=name: delivered.append((name, "stop"))
             queue_command.add_callback(queue_callback)
             intent = DeferredQueueIntent(queue_command, name, None, stop_settlement=StopSettlement([stop_callback]))
-            intents[name] = intent
+            intents.retain(intent)
             self.controller._Controller__command_queue.put(queue_command)
 
         with patch.object(self.controller, "_Controller__cancel_matching_deferred_collision_claim",
@@ -19693,7 +19693,7 @@ class TestController(unittest.TestCase):
         first_callback, second_callback = MagicMock(), MagicMock()
         for command, callback in ((first, first_callback), (second, second_callback)):
             command.add_callback(callback)
-            intents[command.filename] = DeferredQueueIntent(command, command.filename, None)
+            intents.retain(DeferredQueueIntent(command, command.filename, None))
             queued.put(command)
 
         with patch.object(self.controller, "_Controller__cancel_matching_deferred_collision_claim",
@@ -20182,7 +20182,7 @@ class TestController(unittest.TestCase):
                 ("remote-test-session", 0),
             ),
         )
-        self.controller._Controller__deferred_queue_intents[file.file_id] = initial_intent
+        self.controller._Controller__deferred_queue_intents.retain(initial_intent)
 
         self.controller._Controller__process_commands()
 
@@ -20740,13 +20740,13 @@ class TestController(unittest.TestCase):
         callback = MagicMock()
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         command.add_callback(callback)
-        self.controller._Controller__deferred_queue_intents[file.file_id] = DeferredQueueIntent(
+        self.controller._Controller__deferred_queue_intents.retain(DeferredQueueIntent(
             command, file.file_id, pair_id, phase="rescan", rescan_requested=True,
             rescan_generations=(
                 (local_process.session_token, 0),
                 (remote_process.session_token, 0),
             ),
-        )
+        ))
 
         self.controller._Controller__process_commands()
 
@@ -20792,9 +20792,7 @@ class TestController(unittest.TestCase):
                 (remote_process.session_token, 6),
             ),
         )
-        self.controller._Controller__deferred_queue_intents = {
-            unrelated_intent.file_id: unrelated_intent,
-        }
+        self.controller._Controller__deferred_queue_intents.retain(unrelated_intent)
 
         selected_root = SystemFile("selected", 10, True)
         selected_root.path_pair_id = pair_id
@@ -21192,7 +21190,7 @@ class TestController(unittest.TestCase):
                 ("remote-mixed-generation-session", 1),
             ),
         )
-        self.controller._Controller__deferred_queue_intents[file.file_id] = intent
+        self.controller._Controller__deferred_queue_intents.retain(intent)
 
         self.assertFalse(self.controller._Controller__queue_scoped_rescan_handoff(intent))
         self.controller._Controller__process_commands()
@@ -21222,12 +21220,12 @@ class TestController(unittest.TestCase):
         callback = MagicMock()
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         command.add_callback(callback)
-        self.controller._Controller__deferred_queue_intents[file.file_id] = DeferredQueueIntent(
+        self.controller._Controller__deferred_queue_intents.retain(DeferredQueueIntent(
             command, file.file_id, file.path_pair_id, phase="rescan", rescan_requested=True,
             rescan_generations=(
                 ("local-test-session", 0), ("remote-test-session", 0),
             ),
-        )
+        ))
 
         self.controller._Controller__process_commands()
 
@@ -21258,12 +21256,12 @@ class TestController(unittest.TestCase):
         self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = False
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
-        self.controller._Controller__deferred_queue_intents[file.file_id] = DeferredQueueIntent(
+        self.controller._Controller__deferred_queue_intents.retain(DeferredQueueIntent(
             command, file.file_id, file.path_pair_id, phase="rescan", rescan_requested=True,
             rescan_generations=(
                 ("local-test-session", 4), ("remote-test-session", 7),
             ),
-        )
+        ))
         # These are authoritative sets but only acknowledge a scan that began
         # before the cleanup request.  They must not satisfy this intent.
         self.controller._Controller__scan_authority_tokens = {
@@ -21437,7 +21435,7 @@ class TestController(unittest.TestCase):
         root = model.get_file(ModelFile.build_file_id("release", "pair-a"))
         intent = DeferredQueueIntent(Controller.Command(Controller.Command.Action.QUEUE, root.file_id),
                                      root.file_id, "pair-a", scoped_rescan_attempts=1)
-        self.controller._Controller__deferred_queue_intents[root.file_id] = intent
+        self.controller._Controller__deferred_queue_intents.retain(intent)
         self.controller._Controller__local_scan_process.generation = 0
         self.controller._Controller__updater.begin_final_move_local_root_invalidation.return_value = 1
         self.addCleanup(self.controller._collisions.shutdown)
@@ -21487,7 +21485,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(root.file_id, self.controller._collisions.claim[6])
         self.controller._Controller__lftp.queue.assert_not_called()
         self.controller._collisions.comparison.result(timeout=5)
-        self.controller._Controller__deferred_queue_intents[root.file_id] = intent
+        self.controller._Controller__deferred_queue_intents.retain(intent)
         self.controller._Controller__retire_deferred_queue_intent(root.file_id, "stop")
         self._wait_for_collision_restoration()
         self.assertEqual(b"complete", Path(staging, "release", "legacy", "extra.bin").read_bytes())
@@ -21573,7 +21571,7 @@ class TestController(unittest.TestCase):
             rebuilt, intent.command, intent)[0])
         self.controller._Controller__model = builder.build_model()
         self.controller._Controller__lftp.queue.return_value = True
-        self.controller._Controller__deferred_queue_intents[root.file_id] = intent
+        self.controller._Controller__deferred_queue_intents.retain(intent)
         callback = MagicMock()
         intent.command.add_callback(callback)
         self.controller.queue_command(intent.command)
@@ -21799,7 +21797,7 @@ class TestController(unittest.TestCase):
         wrong_intent = DeferredQueueIntent(intent.command, root.file_id, "pair-b")
         self.assertFalse(self.controller._Controller__deferred_collision_claim_match(wrong_intent))
         self.controller._collisions.comparison.result(timeout=5)
-        self.controller._Controller__deferred_queue_intents[root.file_id] = intent
+        self.controller._Controller__deferred_queue_intents.retain(intent)
         self.controller._Controller__retire_deferred_queue_intent(root.file_id, "stop")
         self._wait_for_collision_restoration()
         self.controller._Controller__process_commands()
@@ -22013,7 +22011,7 @@ class TestController(unittest.TestCase):
         )
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         intent = DeferredQueueIntent(command, file.file_id, pair.id)
-        self.controller._Controller__deferred_queue_intents[file.file_id] = intent
+        self.controller._Controller__deferred_queue_intents.retain(intent)
         return temp_dir, file, staging, original, claimed, sidecar
 
     def test_queue_autoqueue_clear_builder_defers_for_active_matching_claim(self):
@@ -22022,7 +22020,7 @@ class TestController(unittest.TestCase):
         )
         try:
             self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = False
-            self.controller._Controller__deferred_queue_intents.clear()
+            self.controller._Controller__deferred_queue_intents = DeferredQueueOwner()
             command = Controller.Command(
                 Controller.Command.Action.QUEUE, file.file_id, origin="auto_queue",
             )
@@ -22062,7 +22060,7 @@ class TestController(unittest.TestCase):
     def test_queue_fresh_stop_state_unknown_settles_active_claim_without_intent(self):
         temp_dir, file, _, original, claimed, sidecar = self._seed_active_deferred_collision_claim()
         callback = MagicMock()
-        self.controller._Controller__deferred_queue_intents.clear()
+        self.controller._Controller__deferred_queue_intents = DeferredQueueOwner()
         self.controller._Controller__is_explicitly_stopped = MagicMock(
             side_effect=RuntimeError("stop state unavailable"),
         )
@@ -22265,7 +22263,7 @@ class TestController(unittest.TestCase):
     def test_queue_preflight_active_claim_stop_state_unknown_rejects_once(self):
         temp_dir, file, _, original, claimed, sidecar = self._seed_active_deferred_collision_claim()
         callback = MagicMock()
-        self.controller._Controller__deferred_queue_intents.clear()
+        self.controller._Controller__deferred_queue_intents = DeferredQueueOwner()
         self.controller._Controller__is_explicitly_stopped = MagicMock(
             side_effect=[False, RuntimeError("preflight stop state unavailable")],
         )
@@ -22332,9 +22330,9 @@ class TestController(unittest.TestCase):
             command = Controller.Command(
                 Controller.Command.Action.QUEUE, pair_file.file_id,
             )
-            self.controller._Controller__deferred_queue_intents[pair_file.file_id] = DeferredQueueIntent(
+            self.controller._Controller__deferred_queue_intents.retain(DeferredQueueIntent(
                 command, pair_file.file_id, pair_file.path_pair_id,
-            )
+            ))
             self.controller._collisions.claim = collision_claim.CollisionClaim(
                 legacy_original, legacy_claimed, legacy_destination,
                 None, None, None, None,
@@ -22558,7 +22556,7 @@ class TestController(unittest.TestCase):
                 else:
                     private.replace(retained)
                     original.write_bytes(b"foreign staged replacement")
-                controller._Controller__deferred_queue_intents[root.file_id] = intent
+                controller._Controller__deferred_queue_intents.retain(intent)
                 stop = Controller.Command(Controller.Command.Action.STOP, root.file_id)
                 callback = MagicMock()
                 stop.add_callback(callback)
@@ -22591,7 +22589,7 @@ class TestController(unittest.TestCase):
                 # The ambiguous fixture remains quarantined; it belongs to
                 # this subtest and must not become the next fixture's claim.
                 del controller._collisions
-                controller._Controller__deferred_queue_intents.pop(root.file_id, None)
+                controller._Controller__deferred_queue_intents.discard(intent)
                 controller._Controller__persist.stopped_file_names.discard(root.file_id)
 
 
@@ -24546,7 +24544,7 @@ class TestController(unittest.TestCase):
             rescan_requested=True,
             rescan_generations=(("local-session", 0), ("remote-session", 0)),
         )
-        self.controller._Controller__deferred_queue_intents[file_id] = intent
+        self.controller._Controller__deferred_queue_intents.retain(intent)
         self.controller._record_path_pair_scan_tokens(
             ScannerResult(
                 datetime.now(), [], scanned_path_pair_ids={pair_id}, failed=True,
@@ -24654,7 +24652,7 @@ class TestController(unittest.TestCase):
                 rescan_generations=(("local-test-session", 0), ("remote-test-session", 0)),
             )
             self.controller._Controller__context.breadcrumb_trace = trace
-            self.controller._Controller__deferred_queue_intents = {file_id: intent}
+            self.controller._Controller__deferred_queue_intents = DeferredQueueOwner((intent,))
             self.controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
             raw_result = ScannerResult(
                 datetime.now(), [], scanned_path_pair_ids={pair_id}, failed=True,
@@ -24732,7 +24730,7 @@ class TestController(unittest.TestCase):
                 rescan_generations=(("local-session", 3), ("remote-session", 4)),
             )
             self.controller._Controller__context.breadcrumb_trace = trace
-            self.controller._Controller__deferred_queue_intents = {file_id: intent}
+            self.controller._Controller__deferred_queue_intents = DeferredQueueOwner((intent,))
             self.controller._Controller__command_queue = Queue()
             self.controller._Controller__model = SimpleNamespace(get_file=lambda _file_id: model_file)
             self.controller._Controller__persist.stopped_file_names = set()
@@ -24788,7 +24786,7 @@ class TestController(unittest.TestCase):
             phase="initial_rescan", rescan_requested=True,
             rescan_generations=(("local-session", 12), ("remote-session", 0)),
         )
-        self.controller._Controller__deferred_queue_intents[file_id] = intent
+        self.controller._Controller__deferred_queue_intents.retain(intent)
 
         accumulator = _ProgressiveScanAccumulator()
         root_a = SystemFile("root-a", 5)
@@ -24990,7 +24988,7 @@ class TestController(unittest.TestCase):
             rescan_generations=(("local-session", 3), ("remote-session", 4)),
             rescan_failure_reason="initial_local_scan_recoverable_failed",
         )
-        self.controller._Controller__deferred_queue_intents[file_id] = intent
+        self.controller._Controller__deferred_queue_intents.retain(intent)
         self.controller._Controller__local_scan_process = SimpleNamespace(
             session_token="local-session", generation=5,
         )
@@ -25018,7 +25016,7 @@ class TestController(unittest.TestCase):
             return False
 
         self.controller._Controller__has_fresh_local_root_scan_proof = reject_proof
-        self.controller._Controller__retire_deferred_queue_intent = lambda *_args, **_kwargs: True
+        self.controller._Controller__retire_deferred_queue_intent = lambda *_args, **_kwargs: DeferredQueueRetirement.RETIRED
         self.controller._Controller__notify_deferred_queue_failure = lambda *_args: None
 
         self.controller._Controller__prepare_deferred_queue_retries()
@@ -27364,18 +27362,21 @@ class TestController(unittest.TestCase):
                     self.assertNotIn(file_id, controller._Controller__pending_queues)
                     self.assertNotIn(file_id, controller._Controller__startup_recovery_owners)
 
+    def _recover_staged_temp_file(self, remote_file):
+        # The executor rechecks the artifact after the controller call returns.
+        stage = tempfile.TemporaryDirectory()
+        self.addCleanup(stage.cleanup)
+        Path(stage.name, remote_file.name + ".lftp").write_bytes(b"partial")
+        self.controller._Controller__staging_path = stage.name
+        self.controller._Controller__recover_interrupted_downloads([remote_file])
+
     def test_recovery_queue_trace_correlates_serialization_dispatch_future_and_status(self):
         self.controller._Controller__persist.downloaded_file_names = set()
         self.controller._Controller__lftp.backend_name = "lftp"
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
         self.controller._Controller__context.breadcrumb_trace = trace
         remote_file = SimpleNamespace(name="movie.mkv", path_pair_id=None, is_dir=False)
-        with patch("controller.controller.os.listdir", return_value=["movie.mkv.lftp"]), \
-                patch.object(
-                    Controller, "_Controller__safe_recovery_staging_entry",
-                    side_effect=lambda root, name, _is_dir: os.path.join(root, name),
-                ):
-            self.controller._Controller__recover_interrupted_downloads([remote_file])
+        self._recover_staged_temp_file(remote_file)
 
         deadline = time.monotonic() + 1
         while self.controller._Controller__lftp_owner._operations and time.monotonic() < deadline:
@@ -27397,7 +27398,7 @@ class TestController(unittest.TestCase):
             "movie.mkv",
             False,
             remote_base_dir_path=None,
-            local_base_dir_path="/local/incomplete",
+            local_base_dir_path=self.controller._Controller__staging_path,
             allow_resume=False,
         )
         self.assertEqual(
@@ -27425,6 +27426,11 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__persist.downloaded_file_names = set()
         self.controller._Controller__lftp.backend_name = "lftp"
+        executor = ThreadPoolExecutor(max_workers=1)
+        self.controller._Controller__lftp_owner._executor = executor
+        self.addCleanup(executor.shutdown)
+        start = threading.Event()
+        executor.submit(start.wait, 3)
         stale_status = TrackingFuture()
         stale_status.set_result(([], True))
         self.controller._Controller__lftp_owner._status = LftpStatusPoll(stale_status)
@@ -27440,10 +27446,9 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.queue.side_effect = blocking_queue
         self.controller._Controller__lftp.status.return_value = []
         remote_file = SimpleNamespace(name="movie.mkv", path_pair_id=None, is_dir=False)
-        with patch("controller.controller.os.listdir", return_value=["movie.mkv.lftp"]), \
-                patch.object(Controller, "_Controller__safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
-            self.controller._Controller__recover_interrupted_downloads([remote_file])
+        self._recover_staged_temp_file(remote_file)
 
+        start.set()
         self.assertTrue(queued.wait(1))
         self.assertIsNone(self.controller._Controller__lftp_owner.status_future)
         self.assertIsNone(self.controller._Controller__next_lftp_status_poll_at)
@@ -27460,7 +27465,6 @@ class TestController(unittest.TestCase):
         self.assertEqual(([], True), snapshot)
         self.assertEqual(1, self.controller._Controller__lftp.status.call_count)
         self.assertEqual(0, stale_status.result_calls)
-        self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
     def test_recover_interrupted_downloads_bootstraps_legacy_sidecarless_partial(self):
         self.controller._Controller__persist.downloaded_file_names = set()
@@ -27470,9 +27474,7 @@ class TestController(unittest.TestCase):
             ModelFile.build_file_id(remote_file.name, remote_file.path_pair_id): 1700000001.0,
         }
 
-        with patch("controller.controller.os.listdir", return_value=["movie.mkv.lftp"]), \
-                patch.object(Controller, "_Controller__safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
-            self.controller._Controller__recover_interrupted_downloads([remote_file])
+        self._recover_staged_temp_file(remote_file)
         self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
         queue_kwargs = self.controller._Controller__lftp.queue.call_args.kwargs
@@ -30670,7 +30672,7 @@ class TestController(unittest.TestCase):
                 ("remote-session", 2),
             ),
         )
-        self.controller._Controller__deferred_queue_intents = {file_id: intent}
+        self.controller._Controller__deferred_queue_intents = DeferredQueueOwner((intent,))
 
         self.controller._record_path_pair_scan_tokens(
             SimpleNamespace(
@@ -30754,7 +30756,7 @@ class TestController(unittest.TestCase):
                 ("remote-session", 4),
             ),
         )
-        self.controller._Controller__deferred_queue_intents = {file_id: intent}
+        self.controller._Controller__deferred_queue_intents = DeferredQueueOwner((intent,))
         self.controller._record_path_pair_scan_tokens(
             SimpleNamespace(
                 failed=False,
@@ -30820,7 +30822,7 @@ class TestController(unittest.TestCase):
                     file_id, pair_id, phase="initial_rescan",
                     rescan_generations=(("local-session", 3), ("remote-session", 7)),
                 )
-                self.controller._Controller__deferred_queue_intents = {file_id: intent}
+                self.controller._Controller__deferred_queue_intents = DeferredQueueOwner((intent,))
                 self.controller._Controller__scan_authority_tokens = {
                     "local": {pair_id: ("local-session", 4)}, "remote": {},
                 }

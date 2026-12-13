@@ -2,22 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator, Mapping, ValuesView
 from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum, auto
 import math
+from queue import Queue
 import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from system import SystemFile
     from .collision_claim import CollisionClaim
-    from .command import Command
     from .queue_staging import QueueStagingLeaf
     from .queue_collision import CollisionLeafTrace, QueueCollisionBatch
     from .stop_settlement import StopSettlement
 
+from .command import Command
 from .scan.authority import ScanToken
 from .scan.queue_rescan import (
     InitialScanHandoff, InitialScanWait, is_recoverable_initial_local_failure, read_rescan_baselines,
@@ -102,10 +103,23 @@ class DeferredQueueRetirement(Enum):
     BLOCKED = auto()
 
 
-@dataclass(kw_only=True)
-class DeferredQueueState:
-    """One attempt's transitions without scanners, callbacks or physical claims."""
+@dataclass(frozen=True)
+class StagingQueueScanWait:
+    source: SystemFile
+    paths: tuple[str, str, str | None]
+    endpoint: tuple[object, ...]
+    leaves: tuple[QueueStagingLeaf, ...]
+    scan_floor: tuple[str, int]
 
+
+@dataclass(kw_only=True)
+class DeferredQueueIntent:
+    """A selected Queue attempt with its scanner fences and ordered waiters."""
+
+    command: Command = field(kw_only=False)
+    file_id: str = field(kw_only=False)
+    path_pair_id: str | None = field(kw_only=False)
+    staging_scan_wait: StagingQueueScanWait | None = field(default=None, kw_only=False)
     phase: str = "collision"
     rescan_requested: bool = False
     # A successor must publish exact authority beyond these per-side baselines.
@@ -118,6 +132,18 @@ class DeferredQueueState:
     terminal_failure: tuple[str, int] | None = None
     failure_notified: bool = False
     tracks_waiter_deadlines: bool = field(default=False, init=False, repr=False, compare=False)
+    # Each caller owns a contiguous range in the carrier's callback list.
+    _waiters: list[tuple[int, float | None]] = field(init=False, repr=False, compare=False)
+    joined_waiter_deadline: float | None = field(default=None, init=False, repr=False, compare=False)
+    collision_leaf_batch: QueueCollisionBatch | None = None
+    collision_claim_failure: CollisionLeafTrace | None = None
+    prepared_collision_claim: CollisionClaim | None = field(default=None, repr=False, compare=False)
+    collision_terminal_reason: str | None = None
+    stop_marker_at_defer: bool = False
+    stop_settlement: StopSettlement | None = None
+    # Diagnostic-only rate limits never select authority or survive persistence.
+    diagnostic_last_wait_monotonic: float | None = field(default=None, repr=False, compare=False)
+    diagnostic_last_scan_record: object = field(default=None, repr=False, compare=False)
 
     def begin_retirement(self, reason: str) -> None:
         if reason in ("stopped", "file_missing", "stop_state_unknown"):
@@ -137,14 +163,6 @@ class DeferredQueueState:
             return False
         self.failure_notified = True
         return True
-
-    def waiter_decision(self, *, owns_intent: bool) -> DeferredQueueWaiter:
-        if owns_intent:
-            return DeferredQueueWaiter.OWNER
-        return DeferredQueueWaiter.ALREADY_REJECTED if self.failure_notified else DeferredQueueWaiter.ATTACH
-
-    def can_settle_initial_deadline(self, current: DeferredQueueState | None) -> bool:
-        return current is self and not self.stop_requested and not self.failure_notified
 
     def accept_scan_request(self, phase: str, initial_timeout: float, *, hard_at: float | None = None) -> None:
         self.phase = phase
@@ -201,55 +219,26 @@ class DeferredQueueState:
         self.reset_for_collision(clear_deadline=not handoff.pair_fallback)
         return False
 
-
-@dataclass(frozen=True)
-class StagingQueueScanWait:
-    source: SystemFile
-    paths: tuple[str, str, str | None]
-    endpoint: tuple[object, ...]
-    leaves: tuple[QueueStagingLeaf, ...]
-    scan_floor: tuple[str, int]
-
-
-@dataclass
-class DeferredQueueIntent(DeferredQueueState):
-    """Queue intent while scan or collision work settles."""
-
-    command: Command
-    file_id: str
-    path_pair_id: str | None
-    staging_scan_wait: StagingQueueScanWait | None = None
-    # Each caller owns a contiguous range in the carrier's callback list.
-    # Record the ranges before a scan joins, when the caller deadlines still differ.
-    _waiters: list[tuple[int, float | None]] = field(init=False, repr=False, compare=False)
-    joined_waiter_deadline: float | None = field(default=None, init=False, repr=False, compare=False)
-    # Runtime-only, root-owned comparison batch. Each entry retains the
-    # independent physical twins and source authority before any claim.
-    collision_leaf_batch: QueueCollisionBatch | None = None
-    collision_claim_failure: CollisionLeafTrace | None = None
-    prepared_collision_claim: CollisionClaim | None = field(default=None, repr=False, compare=False)
-    collision_terminal_reason: str | None = None
-    stop_marker_at_defer: bool = False
-    stop_settlement: StopSettlement | None = None
-    # Diagnostic-only rate limit for retained Queue wait snapshots. It never
-    # participates in retry/admission decisions and is not persisted.
-    diagnostic_last_wait_monotonic: float | None = field(default=None, repr=False, compare=False)
-    # Diagnostic-only deduplication/throttle for scan-result intake. These
-    # values never participate in Queue authority or survive persistence.
-    diagnostic_last_scan_record: object = field(default=None, repr=False, compare=False)
-
     def __post_init__(self) -> None:
         self._waiters = [(len(self.command.callbacks), _finite_time(self.command.queue_deadline_monotonic))]
 
-    def join_waiter(self, command: Command) -> DeferredQueueWaiter:
-        decision = self.waiter_decision(owns_intent=command is self.command)
-        if decision is DeferredQueueWaiter.ATTACH:
-            deadline = _finite_time(command.queue_deadline_monotonic)
-            self._waiters.append((len(command.callbacks), deadline))
-            if self.tracks_waiter_deadlines:
-                self._include_waiter_deadline(deadline)
-            self.command.callbacks.extend(command.callbacks)
-        return decision
+    @property
+    def trace_origin(self) -> str:
+        return "auto_queue" if getattr(self.command, "origin", "manual") == "auto_queue" else "manual"
+
+    def join_waiter(self, command: Command, *, promote_manual: bool = False) -> DeferredQueueWaiter:
+        if command is self.command:
+            return DeferredQueueWaiter.OWNER
+        if promote_manual and self.staging_scan_wait is None and command.origin != "auto_queue":
+            self.command.origin = command.origin
+        if self.failure_notified:
+            return DeferredQueueWaiter.ALREADY_REJECTED
+        deadline = _finite_time(command.queue_deadline_monotonic)
+        self._waiters.append((len(command.callbacks), deadline))
+        if self.tracks_waiter_deadlines:
+            self._include_waiter_deadline(deadline)
+        self.command.callbacks.extend(command.callbacks)
+        return DeferredQueueWaiter.ATTACH
 
     def _include_waiter_deadline(self, deadline: float | None) -> None:
         earliest = self.joined_waiter_deadline
@@ -296,3 +285,104 @@ class DeferredQueueIntent(DeferredQueueState):
             return False
         self.diagnostic_last_wait_monotonic = now
         return True
+
+
+class DeferredQueueOwner(Mapping[str, DeferredQueueIntent]):
+    """Controller-turn ownership of deferred requests and their ingress waiters."""
+
+    def __init__(self, intents: Iterable[DeferredQueueIntent] = ()) -> None:
+        self._intents = {intent.file_id: intent for intent in intents}
+
+    def __getitem__(self, file_id: str) -> DeferredQueueIntent:
+        return self._intents[file_id]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._intents)
+
+    def __len__(self) -> int:
+        return len(self._intents)
+
+    def values(self) -> ValuesView[DeferredQueueIntent]:
+        return self._intents.values()
+
+    def retain(self, intent: DeferredQueueIntent) -> None:
+        self._intents[intent.file_id] = intent
+
+    def claim(self, intent: DeferredQueueIntent) -> bool:
+        return self._intents.setdefault(intent.file_id, intent) is intent
+
+    def discard(self, intent: DeferredQueueIntent) -> bool:
+        if self._intents.get(intent.file_id) is not intent:
+            return False
+        del self._intents[intent.file_id]
+        return True
+
+    def retire(self, intent: DeferredQueueIntent, reason: str, error_code: int,
+               restore: Callable[[DeferredQueueIntent], DeferredQueueRetirement]) -> DeferredQueueRetirement:
+        if self._intents.get(intent.file_id) is not intent:
+            return DeferredQueueRetirement.BLOCKED
+        intent.begin_retirement(reason)
+        result = restore(intent)
+        if self._intents.get(intent.file_id) is not intent:
+            return DeferredQueueRetirement.BLOCKED
+        if result is DeferredQueueRetirement.RETIRED:
+            del self._intents[intent.file_id]
+        else:
+            intent.retain_failure_for_restore(reason, error_code)
+        return result
+
+    def refresh_groups(self) -> Iterable[tuple[DeferredQueueIntent, ...]]:
+        owned = tuple(self._intents.values())
+        # A superseded Stop must be delivered before its Queue rejection.
+        return ((intent,) for intent in owned) if any(intent.stop_settlement is not None for intent in owned) else (owned,)
+
+    def start_deadline_settlement(self, intent: DeferredQueueIntent, wait: InitialScanWait, interval: float) -> bool:
+        if self._intents.get(intent.file_id) is not intent or intent.stop_requested or intent.failure_notified:
+            return False
+        if wait is InitialScanWait.GRACE:
+            # A scanner result arriving after the command turn needs one publication turn.
+            intent.initial_scan_deadline.grant_grace(interval)
+        return True
+
+    @staticmethod
+    def retry_snapshot(ingress: Queue[Command]) -> tuple[set[str], set[int]]:
+        stops, queued = set(), set()
+        with ingress.mutex:
+            for command in ingress.queue:
+                queued.add(id(command))
+                if command.action is Command.Action.STOP:
+                    stops.add(command.filename)
+        return stops, queued
+
+    @staticmethod
+    def take_replies(ingress: Queue[Command], intents: Iterable[DeferredQueueIntent], *,
+                     waiters: tuple[Command, ...] | None = None) -> tuple[Command, ...]:
+        commands = tuple(intent.command for intent in intents if intent.reserve_failure_delivery())
+        if not commands:
+            return ()
+        if waiters is None:
+            DeferredQueueOwner._detach(ingress, {id(command) for command in commands})
+        return commands + (waiters or ())
+
+    @staticmethod
+    def detach_expired(ingress: Queue[Command], intent: DeferredQueueIntent, cutoff: float | None) -> tuple[Command, ...]:
+        return DeferredQueueOwner._detach(ingress, {id(intent.command)}, intent.file_id, cutoff)
+
+    @staticmethod
+    def _detach(ingress: Queue[Command], owners: set[int], file_id: str | None = None,
+                cutoff: float | None = None) -> tuple[Command, ...]:
+        waiters = {}
+        with ingress.mutex:
+            remaining = []
+            for command in ingress.queue:
+                if id(command) in owners:
+                    continue
+                if (file_id is not None and command.action is Command.Action.QUEUE and command.filename == file_id and
+                        (cutoff is None or command.queue_deadline_monotonic is not None and command.queue_deadline_monotonic <= cutoff)):
+                    waiters[id(command)] = command
+                else:
+                    remaining.append(command)
+            if len(remaining) != len(ingress.queue):
+                ingress.queue.clear()
+                ingress.queue.extend(remaining)
+        return tuple(waiters.values())

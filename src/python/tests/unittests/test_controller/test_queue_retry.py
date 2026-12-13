@@ -1,14 +1,21 @@
+from queue import Queue
 from unittest.mock import Mock
 
 from controller import queue_retry
 from controller.command import Command
 from controller.queue_retry import (
-    DeferredQueueIntent, DeferredQueueState, DeferredQueueWaiter, InitialScanDeadline, InitialScanHandoff, InitialScanWait,
+    DeferredQueueIntent, DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueWaiter,
+    InitialScanDeadline, InitialScanHandoff, InitialScanWait,
     is_recoverable_initial_local_failure,
 )
+from controller.stop_settlement import StopSettlement
 from controller.scan.queue_rescan import (
     RescanRefusal, ScopedRescanDecision, classify_rescan_ack, decide_scoped_rescan, read_rescan_baselines, scoped_rescan_ack,
 )
+
+
+def _intent(**state):
+    return DeferredQueueIntent(Command(Command.Action.QUEUE, "selected"), "selected", None, **state)
 
 
 def test_callers_attached_before_scan_join_keep_their_own_deadlines():
@@ -106,7 +113,7 @@ def test_rescan_fence_retains_legacy_tokens_and_rejects_malformed_receipts():
 def test_initial_scan_turn_preserves_preferred_and_fallback_deadline_priority(monkeypatch):
     now = 15.0
     monkeypatch.setattr(queue_retry.time, "monotonic", lambda: now)
-    attempt = DeferredQueueState()
+    attempt = _intent()
     attempt.initial_scan_deadline.start(2.0, hard_at=17.1)
     fallback = InitialScanHandoff(False, pair_fallback=True)
     preferred = InitialScanHandoff(True)
@@ -123,7 +130,7 @@ def test_initial_scan_turn_preserves_preferred_and_fallback_deadline_priority(mo
 
 def test_initial_rescan_failure_checks_current_sessions_and_joined_generation():
     recoverable = "initial_local_scan_recoverable_failed"
-    attempt = DeferredQueueState(
+    attempt = _intent(
         rescan_generations=(("local", 4), ("remote", 7)),
         joined_rescan_tokens={"local": ("local", 6)},
         rescan_failure_reason=recoverable,
@@ -195,11 +202,14 @@ def test_current_scan_proof_wins_over_soft_deadline_but_cannot_extend_http_cutof
 
 
 def test_deferred_terminal_state_keeps_first_failure_and_reserves_one_delivery():
-    original, replacement = DeferredQueueState(), DeferredQueueState()
-    assert original.can_settle_initial_deadline(original)
-    assert original.waiter_decision(owns_intent=False) is DeferredQueueWaiter.ATTACH
-    assert original.waiter_decision(owns_intent=True) is DeferredQueueWaiter.OWNER
-    assert not original.can_settle_initial_deadline(replacement)
+    original, replacement = _intent(), _intent()
+    owner = DeferredQueueOwner((original,))
+    ingress = Queue()
+    waiter = Command(Command.Action.QUEUE, original.file_id)
+    assert owner.start_deadline_settlement(original, InitialScanWait.EXPIRED, 1)
+    assert original.join_waiter(waiter) is DeferredQueueWaiter.ATTACH
+    assert original.join_waiter(original.command) is DeferredQueueWaiter.OWNER
+    assert not owner.start_deadline_settlement(replacement, InitialScanWait.EXPIRED, 1)
     assert original.queue_failure == ("stopped", 409)
 
     original.begin_retirement("path_pair_refresh")
@@ -208,11 +218,12 @@ def test_deferred_terminal_state_keeps_first_failure_and_reserves_one_delivery()
     original.retain_failure_for_restore("stopped", 409)
     assert original.stop_requested
     assert original.queue_failure == ("file_missing", 404)
-    assert not original.can_settle_initial_deadline(original)
-    assert original.reserve_failure_delivery()
-    assert original.waiter_decision(owns_intent=False) is DeferredQueueWaiter.ALREADY_REJECTED
-    assert not original.reserve_failure_delivery()
-    assert replacement.can_settle_initial_deadline(replacement)
+    assert not owner.start_deadline_settlement(original, InitialScanWait.EXPIRED, 1)
+    assert owner.take_replies(ingress, (original,)) == (original.command,)
+    assert original.join_waiter(waiter) is DeferredQueueWaiter.ALREADY_REJECTED
+    assert owner.take_replies(ingress, (original,)) == ()
+    owner.retain(replacement)
+    assert owner.start_deadline_settlement(replacement, InitialScanWait.EXPIRED, 1)
 
     replacement.begin_retirement("stop_state_unknown")
     assert replacement.stop_requested
@@ -222,7 +233,7 @@ def test_deferred_terminal_state_keeps_first_failure_and_reserves_one_delivery()
 def test_initial_handoff_retains_only_the_required_scan_state(monkeypatch):
     monkeypatch.setattr(queue_retry.time, "monotonic", lambda: 10.0)
     baselines = (("local", 2), ("remote", 4))
-    joined = DeferredQueueState(rescan_generations=baselines, joined_rescan_tokens={"local": ("local", 3)})
+    joined = _intent(rescan_generations=baselines, joined_rescan_tokens={"local": ("local", 3)})
     joined.accept_scan_request("initial_rescan", 120.0)
     assert joined.accept_initial_handoff(InitialScanHandoff(True))
     assert joined.rescan_requested and joined.rescan_generations == baselines
@@ -234,7 +245,7 @@ def test_initial_handoff_retains_only_the_required_scan_state(monkeypatch):
     assert not joined.joined_rescan_tokens and joined.initial_scan_deadline.at is None
 
     for fallback in (False, True):
-        scoped = DeferredQueueState(rescan_generations=baselines)
+        scoped = _intent(rescan_generations=baselines)
         scoped.accept_scan_request("initial_rescan", 120.0)
         assert scoped.scoped_rescan_attempts == 0
         assert not scoped.accept_initial_handoff(InitialScanHandoff(False, pair_fallback=fallback))
@@ -243,3 +254,61 @@ def test_initial_handoff_retains_only_the_required_scan_state(monkeypatch):
         assert scoped.initial_scan_deadline.at == (130.0 if fallback else None)
         scoped.accept_scan_request("rescan", 0.0)
         assert scoped.phase == "rescan" and scoped.scoped_rescan_attempts == 1
+
+
+def test_deferred_owner_keeps_stopped_custody_and_rejects_stale_retirement():
+    command = Command(Command.Action.QUEUE, "selected")
+    intent = DeferredQueueIntent(command, command.filename, None)
+    owner = DeferredQueueOwner((intent,))
+    restore = Mock(return_value=DeferredQueueRetirement.RESTORING)
+    assert owner.retire(intent, "stopped", 409, restore) is DeferredQueueRetirement.RESTORING
+    restore.assert_called_once_with(intent)
+    assert owner[intent.file_id] is intent and intent.stop_requested
+    assert not owner.start_deadline_settlement(intent, InitialScanWait.EXPIRED, 1)
+
+    replacement = DeferredQueueIntent(Command(Command.Action.QUEUE, intent.file_id), intent.file_id, None)
+    assert not owner.claim(replacement)
+
+    def finished(selected):
+        assert selected is intent
+        owner.retain(replacement)
+        return DeferredQueueRetirement.RETIRED
+
+    assert owner.retire(intent, "stopped", 409, finished) is DeferredQueueRetirement.BLOCKED
+    assert not owner.discard(intent)
+    assert owner[intent.file_id] is replacement and not replacement.stop_requested
+
+
+def test_deferred_owner_expires_only_elapsed_ingress_and_reserves_replies_once():
+    selected, peer = '["one","selected"]', '["two","selected"]'
+    command = Command(Command.Action.QUEUE, selected)
+    intent = DeferredQueueIntent(command, selected, "one")
+    owner = DeferredQueueOwner((intent,))
+    fresh = Command(Command.Action.QUEUE, selected)
+    expired = Command(Command.Action.QUEUE, selected)
+    expired.queue_deadline_monotonic = 10
+    stale_peer = Command(Command.Action.QUEUE, peer)
+    stale_peer.queue_deadline_monotonic = 10
+    stop = Command(Command.Action.STOP, selected)
+    ingress = Queue()
+    for item in (command, expired, stop, stale_peer, expired, fresh):
+        ingress.put(item)
+
+    stops, queued = owner.retry_snapshot(ingress)
+    assert stops == {selected} and queued == {id(item) for item in (command, expired, stop, stale_peer, fresh)}
+    assert owner.start_deadline_settlement(intent, InitialScanWait.EXPIRED, 1)
+    waiters = owner.detach_expired(ingress, intent, 10)
+    assert waiters == (expired,)
+    assert owner.take_replies(ingress, (intent,), waiters=waiters) == (command, expired)
+    assert owner.take_replies(ingress, (intent,)) == ()
+    assert not owner.start_deadline_settlement(intent, InitialScanWait.EXPIRED, 1)
+    assert tuple(ingress.queue) == (stop, stale_peer, fresh)
+
+
+def test_deferred_owner_batches_refresh_until_stop_reply_order_matters():
+    first = DeferredQueueIntent(Command(Command.Action.QUEUE, "first"), "first", None)
+    second = DeferredQueueIntent(Command(Command.Action.QUEUE, "second"), "second", None)
+    owner = DeferredQueueOwner((first, second))
+    assert tuple(owner.refresh_groups()) == ((first, second),)
+    second.stop_settlement = StopSettlement([Mock()])
+    assert tuple(owner.refresh_groups()) == ((first,), (second,))
