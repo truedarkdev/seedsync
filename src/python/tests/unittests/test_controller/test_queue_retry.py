@@ -1,11 +1,46 @@
+from unittest.mock import Mock
+
 from controller import queue_retry
+from controller.command import Command
 from controller.queue_retry import (
-    DeferredQueueState, DeferredQueueWaiter, InitialScanDeadline, InitialScanHandoff, InitialScanWait,
+    DeferredQueueIntent, DeferredQueueState, DeferredQueueWaiter, InitialScanDeadline, InitialScanHandoff, InitialScanWait,
     is_recoverable_initial_local_failure,
 )
 from controller.scan.queue_rescan import (
     RescanRefusal, ScopedRescanDecision, classify_rescan_ack, decide_scoped_rescan, read_rescan_baselines, scoped_rescan_ack,
 )
+
+
+def test_callers_attached_before_scan_join_keep_their_own_deadlines():
+    original = Command(Command.Action.QUEUE, "folder")
+    original.queue_deadline_monotonic = 10.0
+    old_callback = Mock()
+    original.add_callback(old_callback)
+    intent = DeferredQueueIntent(original, "folder", "pair")
+    fresh = Command(Command.Action.QUEUE, "folder")
+    fresh.queue_deadline_monotonic = 20.0
+    fresh_callbacks = [Mock(), Mock()]
+    for callback in fresh_callbacks:
+        fresh.add_callback(callback)
+    assert intent.join_waiter(fresh) is DeferredQueueWaiter.ATTACH
+    assert original.queue_deadline_monotonic == 10.0
+
+    intent.track_joined_waiters()
+    assert original.queue_deadline_monotonic == 20.0
+    live, expired = intent.expire_joined_waiters(10.0)
+    assert live and expired.callbacks == [old_callback]
+    assert original.callbacks == fresh_callbacks
+    assert intent.joined_waiter_deadline == 20.0
+
+    # Callbackless internal callers still supply unbounded demand after retry.
+    unbounded = Command(Command.Action.QUEUE, "folder")
+    assert intent.join_waiter(unbounded) is DeferredQueueWaiter.ATTACH
+    intent.track_joined_waiters()
+    assert original.queue_deadline_monotonic is None
+    live, expired = intent.expire_joined_waiters(20.0)
+    assert live and expired.callbacks == fresh_callbacks
+    assert original.callbacks == []
+    assert intent.expire_joined_waiters(100.0) == (True, None)
 
 
 def test_rescan_ack_preserves_ordinary_pair_order_and_legacy_token_shapes():

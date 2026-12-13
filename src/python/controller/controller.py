@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from copy import copy
 from functools import partial
 from types import MappingProxyType
 from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
@@ -86,7 +85,7 @@ from .queue_admission import (
 )
 from . import queue_scan_trace
 from .queue_retry import (
-    DeferredQueueIntent, DeferredQueueRetirement, DeferredQueueWaiter, InitialScanHandoff, InitialScanWait, JoinedScanWaiter,
+    DeferredQueueIntent, DeferredQueueRetirement, DeferredQueueWaiter, InitialScanHandoff, InitialScanWait,
     StagingQueueScanWait as _StagingQueueScanWait, is_recoverable_initial_local_failure,
 )
 from .child_resume import (
@@ -4068,7 +4067,7 @@ class Controller:
                 )
                 if wait is not None:
                     delays.append(wait)
-                if (deadline := intent.joined_waiter_deadline()) is not None:
+                if (deadline := intent.joined_waiter_deadline) is not None:
                     delays.append(max(0.0, deadline - now_monotonic))
         return min(delays)
 
@@ -10786,33 +10785,17 @@ class Controller:
             partial(self.__has_fresh_local_root_scan_proof, file, intent) if prove else None,
             (lambda: self.__queue_missing_root_token(file, probe=False) is not None) if initial and prove else None,
         )
-        expired: list[JoinedScanWaiter] = []
-        expired_at = None
-
-        def have_waiters() -> bool:
-            nonlocal expired_at
-            now = time.monotonic()
-            live, elapsed = intent.remove_expired_joined_waiters(now)
-            expired.extend(elapsed)
-            if not live:
-                expired_at = now
-            return live
-
-        def reserve() -> bool:
-            if not have_waiters():
-                return False
-            assert dispatch_reservation is not None
-            self.__pending_queues.admit(intent.file_id, dispatch_reservation)
-            return True
-
-        if have_waiters():
-            result = self.__queue_scanners(intent.path_pair_id).handoff(
-                intent, evidence, initial_timeout=self._initial_rescan_timeout_seconds() if initial else None,
-                reserve=reserve if dispatch_reservation is not None else None,
-            )
-        else:
-            result = QueueScanBlocked("initial_scan_authority_deadline", wait=InitialScanWait.EXPIRED)
-        if isinstance(result, QueueScanFailed):
+        reserve = partial(self.__pending_queues.admit, intent.file_id, dispatch_reservation) \
+            if dispatch_reservation is not None else None
+        result = self.__queue_scanners(intent.path_pair_id).handoff(
+            intent, evidence, initial_timeout=self._initial_rescan_timeout_seconds() if initial else None, reserve=reserve,
+        )
+        now = time.monotonic()
+        live, expired = (True, None) if reserve is not None and isinstance(result, InitialScanHandoff) \
+            else intent.expire_joined_waiters(now)
+        if not live:
+            self.__settle_initial_rescan_deadline(intent, InitialScanWait.EXPIRED, expired_waiter_cutoff=now)
+        elif isinstance(result, QueueScanFailed):
             if result.retry and self.__queue_scoped_rescan(intent, phase="initial_rescan", join_active=False):
                 intent.rescan_failure_reason = None
             else:
@@ -10827,18 +10810,18 @@ class Controller:
                                 pass
                         queue_scan_trace.record_rejection(self.logger, intent, result.reason, proof)
                     self.__notify_deferred_queue_failure(intent, reason)
-        elif isinstance(result, QueueScanBlocked) and (advance or expired_at is not None):
+        elif isinstance(result, QueueScanBlocked) and advance:
             if result.wait is not InitialScanWait.PENDING:
-                self.__settle_initial_rescan_deadline(intent, result.wait, expired_waiter_cutoff=expired_at)
+                self.__settle_initial_rescan_deadline(intent, result.wait)
             else:
                 proof_file = file if intent.phase == "rescan" or is_recoverable_initial_local_failure(intent.rescan_failure_reason) else None
                 self.__record_deferred_queue_wait(intent, result, file=proof_file)
-        for waiter in expired:
-            reply = copy(waiter.command)
-            reply.callbacks = list(waiter.callbacks)
-            reply.queue_deadline_monotonic = waiter.deadline
-            self.__notify_queue_failure_callbacks(reply, "initial_scan_authority_deadline")
-        if isinstance(result, InitialScanHandoff):
+        if expired is not None:
+            self.__notify_queue_failure_callbacks(expired, "initial_scan_authority_deadline")
+            # A callback may enqueue Stop or a fresh Queue before the next admission.
+            self.wake_process()
+            return None
+        if live and isinstance(result, InitialScanHandoff):
             self.__record_queue_rescan_ready(intent, selected_root=result.selected_root)
             return result
         return None
@@ -13179,16 +13162,17 @@ class Controller:
                     # Queue preflight can outlive a scanner generation.
                     # Reserve only while the same selected authority is
                     # current, then release before persistence or LFTP.
+                    self.__deferred_queue_intents[file.file_id] = joined_intent
                     if self.__queue_scoped_rescan_handoff(
                             joined_intent, file,
                             allow_recoverable_local_root_proof=allow_local_root_proof,
                             dispatch_reservation=dispatch,
                     ) is None:
-                        self.__deferred_queue_intents[file.file_id] = joined_intent
                         self.__trace_queue_admission(
                             file, "manual", "deferred", "joined_scan_authority_changed_before_dispatch",
                         )
                         continue
+                    del self.__deferred_queue_intents[file.file_id]
                 elif root_proof_needed:
                     process = getattr(self, "_Controller__local_scan_process", None)
                     admission_lock = getattr(process, "root_scan_admission_lock", None)

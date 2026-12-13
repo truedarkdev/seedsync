@@ -19989,6 +19989,15 @@ class TestController(unittest.TestCase):
     def test_initial_joined_queue_deadline_is_rechecked_under_dispatch_locks(self):
         self._exercise_initial_queue_scan_join("deadline_during_reservation")
 
+    def test_initial_joined_queue_retries_reservation_for_a_surviving_waiter(self):
+        self._exercise_initial_queue_scan_join("deadline_during_reservation_with_duplicate")
+
+    def test_expired_joined_queue_waiter_can_queue_a_fresh_attempt_from_its_callback(self):
+        self._exercise_initial_queue_scan_join("reentrant_duplicate")
+
+    def test_joined_queue_expiry_reentry_yields_to_stop_before_dispatch(self):
+        self._exercise_initial_queue_scan_join("stop_on_reentrant_expiry")
+
     def test_initial_manual_queue_stop_preempts_a_joined_handoff(self):
         self._exercise_initial_queue_scan_join("stop_on_handoff")
 
@@ -20053,9 +20062,14 @@ class TestController(unittest.TestCase):
             command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
             command.add_callback(callback)
             unbounded_duplicate = interrupt == "expired_joined_waiter_with_unbounded_duplicate"
-            attached_duplicate = unbounded_duplicate or interrupt == "expired_joined_waiter_with_fresh_duplicate"
+            attached_duplicate = unbounded_duplicate or interrupt in (
+                "expired_joined_waiter_with_fresh_duplicate", "stop_on_reentrant_expiry",
+                "deadline_during_reservation_with_duplicate", "failed_local_scan",
+            )
             queued_duplicate = interrupt == "expired_joined_waiter_with_queued_duplicate"
-            expiring = attached_duplicate or queued_duplicate or interrupt == "deadline_during_reservation"
+            reentrant_duplicate = interrupt == "reentrant_duplicate"
+            expire_at_reservation = interrupt in ("deadline_during_reservation", "deadline_during_reservation_with_duplicate")
+            expiring = attached_duplicate or queued_duplicate or reentrant_duplicate or expire_at_reservation
             if expiring:
                 command.queue_deadline_monotonic = time.monotonic() + 60.0
             scans = [executor.submit(process.run_loop) for process in (scanners[:1] if start_remote_late else scanners)]
@@ -20072,27 +20086,36 @@ class TestController(unittest.TestCase):
                 self.assertIsNone(local.current_targeted_scan_token("another-pair"))
                 original_intent = controller._Controller__deferred_queue_intents[file.file_id]
                 original_deadline = original_intent.initial_scan_deadline.at
-                if attached_duplicate or queued_duplicate:
+                if attached_duplicate or queued_duplicate or reentrant_duplicate:
                     duplicate = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
                     original_http_deadline = command.queue_deadline_monotonic
                     duplicate.queue_deadline_monotonic = None if unbounded_duplicate else original_http_deadline + 55.0
                     duplicate_callback = MagicMock()
                     duplicate.add_callback(duplicate_callback)
-                    controller.queue_command(duplicate)
+                    if reentrant_duplicate:
+                        def retry_on_expiry(*_args):
+                            self.assertNotIn(file.file_id, controller._Controller__deferred_queue_intents)
+                            controller.queue_command(duplicate)
+
+                        callback.on_failure.side_effect = retry_on_expiry
+                    else:
+                        controller.queue_command(duplicate)
                     if attached_duplicate:
                         controller._Controller__process_commands()
                         self.assertEqual([callback, duplicate_callback], command.callbacks)
                         self.assertEqual(duplicate.queue_deadline_monotonic, command.queue_deadline_monotonic)
-                    with patch("controller.controller.time.monotonic", return_value=original_http_deadline):
-                        controller._Controller__process_commands()
-                    callback.on_failure.assert_called_once_with("Queue preflight cancelled: initial_scan_authority_deadline", 409)
+                    if interrupt not in ("failed_local_scan", "stop_on_reentrant_expiry", "deadline_during_reservation_with_duplicate"):
+                        with patch("controller.controller.time.monotonic", return_value=original_http_deadline):
+                            controller._Controller__process_commands()
+                        callback.on_failure.assert_called_once_with("Queue preflight cancelled: initial_scan_authority_deadline", 409)
                     duplicate_callback.on_failure.assert_not_called()
                     duplicate_callback.on_success.assert_not_called()
                     retained = controller._Controller__deferred_queue_intents[file.file_id]
                     if attached_duplicate:
-                        self.assertEqual([duplicate_callback], command.callbacks)
                         self.assertIs(original_intent, retained)
                         self.assertEqual(original_deadline, retained.initial_scan_deadline.at)
+                        if callback.on_failure.called:
+                            self.assertEqual([duplicate_callback], command.callbacks)
                     else:
                         self.assertIs(duplicate, retained.command)
                         self.assertEqual(original_intent.joined_rescan_tokens, retained.joined_rescan_tokens)
@@ -20213,6 +20236,11 @@ class TestController(unittest.TestCase):
                 self.assertEqual(original_deadline, retained.initial_scan_deadline.at)
                 self.assertEqual("queued", local.priority_state(pair_id))
                 self.assertEqual("queued", remote.priority_state(pair_id))
+                with patch("controller.controller.time.monotonic", return_value=original_http_deadline):
+                    controller._Controller__process_commands()
+                callback.on_failure.assert_called_once_with("Queue preflight cancelled: initial_scan_authority_deadline", 409)
+                duplicate_callback.on_failure.assert_not_called()
+                self.assertEqual([duplicate_callback], command.callbacks)
                 local.run_loop()
                 remote.run_loop()
                 updater.update()
@@ -20223,7 +20251,34 @@ class TestController(unittest.TestCase):
             source = controller._Controller__current_local_root_scan_proof(accepted, allow_reconciled=True)
             self.assertIsNotNone(source)
             self.assertEqual((local.session_token, expected_local_generation), source[1:])
-            if interrupt == "deadline_during_reservation":
+            if interrupt == "stop_on_reentrant_expiry":
+                stop = Controller.Command(Controller.Command.Action.STOP, file.file_id)
+                stop_callback = MagicMock()
+                stop.add_callback(stop_callback)
+                delivered = []
+                stop_callback.on_success.side_effect = lambda: delivered.append("stop")
+                duplicate_callback.on_failure.side_effect = lambda *_: delivered.append("queue")
+                callback.on_failure.side_effect = lambda *_: controller.queue_command(stop)
+                clock = [time.monotonic()]
+                handoff = controller._Controller__queue_scoped_rescan_handoff
+
+                def expire_when_carrier_reenters(*args, **kwargs):
+                    if not kwargs.get("advance"):
+                        clock[0] = original_http_deadline
+                    return handoff(*args, **kwargs)
+
+                with patch.object(controller, "_Controller__queue_scoped_rescan_handoff",
+                                  side_effect=expire_when_carrier_reenters), \
+                        patch("controller.controller.time.monotonic", side_effect=lambda: clock[0]):
+                    controller._Controller__process_commands()
+                controller._Controller__lftp.queue.assert_not_called()
+                callback.on_failure.assert_called_once_with("Queue preflight cancelled: initial_scan_authority_deadline", 409)
+                stop_callback.on_success.assert_called_once_with()
+                duplicate_callback.on_failure.assert_called_once_with("Queue preflight cancelled: stopped", 409)
+                self.assertEqual(delivered, ["queue", "stop"])
+                self.assertIn(file.file_id, controller._Controller__persist.stopped_file_names)
+                return
+            if expire_at_reservation:
                 clock = [time.monotonic()]
                 proof = controller._Controller__current_local_root_scan_proof
                 handoff = controller._Controller__queue_scoped_rescan_handoff
@@ -20241,23 +20296,30 @@ class TestController(unittest.TestCase):
                     if reserving:
                         self.assertTrue(local.root_scan_admission_lock._is_owned())
                         self.assertTrue(remote.root_scan_admission_lock._is_owned())
-                        clock[0] = command.queue_deadline_monotonic
+                        clock[0] = original_http_deadline if attached_duplicate else command.queue_deadline_monotonic
                     return proof(*args, **kwargs)
+
+                expire = original_intent.expire_joined_waiters
+
+                def expire_outside_scan_locks(now):
+                    self.assertFalse(local.root_scan_admission_lock._is_owned())
+                    self.assertFalse(remote.root_scan_admission_lock._is_owned())
+                    return expire(now)
 
                 with patch.object(controller, "_Controller__queue_scoped_rescan_handoff", side_effect=observe_handoff), \
                         patch.object(controller, "_Controller__current_local_root_scan_proof", side_effect=cross_deadline), \
+                        patch.object(original_intent, "expire_joined_waiters", side_effect=expire_outside_scan_locks), \
                         patch("controller.controller.time.monotonic", side_effect=lambda: clock[0]):
                     controller._Controller__process_commands()
-                    controller._Controller__process_commands()
-                self.assertEqual(command.queue_deadline_monotonic, clock[0])
                 controller._Controller__lftp.queue.assert_not_called()
                 callback.on_failure.assert_called_once_with("Queue preflight cancelled: initial_scan_authority_deadline", 409)
                 callback.on_success.assert_not_called()
-                self.assertNotIn(file.file_id, controller._Controller__deferred_queue_intents)
-                return
+                if not attached_duplicate:
+                    self.assertNotIn(file.file_id, controller._Controller__deferred_queue_intents)
+                    return
             self.controller._Controller__process_commands()
             self.controller._Controller__lftp.queue.assert_called_once()
-            if attached_duplicate or queued_duplicate:
+            if attached_duplicate or queued_duplicate or reentrant_duplicate:
                 callback.on_success.assert_not_called()
                 callback.on_failure.assert_called_once()
                 duplicate_callback.on_success.assert_called_once_with()

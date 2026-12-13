@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from enum import Enum, auto
+import time
 from typing import TYPE_CHECKING
 
 from model import ModelFile
@@ -179,14 +180,15 @@ class ScopedQueueScan:
 
     def handoff(
         self, intent: DeferredQueueIntent, evidence: QueueScanEvidence, *,
-        initial_timeout: float | None = None, reserve: Callable[[], bool] | None = None,
+        initial_timeout: float | None = None, reserve: Callable[[], None] | None = None,
     ) -> InitialScanHandoff | QueueScanBlocked | QueueScanFailed:
         """Decide readiness and initial retry progression before returning effects to the caller."""
         file, joined = evidence.file, intent.joined_rescan_tokens
         if (intent.path_pair_id != self.pair_id or (file is not None and
-                (file.file_id != intent.file_id or file.path_pair_id != self.pair_id)) or (joined and file is None)):
+                (file.file_id != intent.file_id or file.path_pair_id != self.pair_id)) or
+                (file is None and (joined or reserve is not None))):
             result = QueueScanBlocked("joined_file_identity_unproven", pair_ready=evidence.pair_ready)
-        elif reserve is not None and not joined:
+        elif reserve is not None and not (joined or intent.tracks_waiter_deadlines):
             result = QueueScanBlocked("joined_scan_reservation_unavailable")
         else:
             selected = False
@@ -199,7 +201,7 @@ class ScopedQueueScan:
                         return QueueScanFailed(failure, intent.retry_failed_joined_scan(failure, initial_timeout))
                 elif evidence.absent_candidate is None or not evidence.absent_candidate():
                     read_fresh = None
-            fallback = initial_timeout is not None and read_fresh is not None and not joined
+            fallback = initial_timeout is not None and read_fresh is not None and not joined and reserve is None
             result = self._handoff(intent, evidence, read_fresh, selected, fallback, reserve)
         if initial_timeout is None:
             return result
@@ -211,7 +213,7 @@ class ScopedQueueScan:
 
     def _handoff(
         self, intent: DeferredQueueIntent, evidence: QueueScanEvidence, fresh_root: Callable[[], bool] | None,
-        selected: bool, fallback: bool, reserve: Callable[[], bool] | None,
+        selected: bool, fallback: bool, reserve: Callable[[], None] | None,
     ) -> InitialScanHandoff | QueueScanBlocked:
         if not intent.rescan_requested:
             return QueueScanBlocked("not_requested")
@@ -238,7 +240,7 @@ class ScopedQueueScan:
             if fallback and decision.pair_refusal is not None:
                 return QueueScanBlocked(decision.pair_refusal.reason, decision.pair_refusal, proof)
             return QueueScanBlocked("pair_unreconciled", proof=proof, pair_ready=False)
-        if intent.joined_rescan_tokens:
+        if intent.joined_rescan_tokens or reserve is not None:
             file = evidence.file
             with ExitStack() as locks:
                 # Take Local then Remote in one short, nonblocking admission turn.
@@ -263,6 +265,9 @@ class ScopedQueueScan:
                     root = root if root is not None else evidence.current_root(file, allow_reconciled=True)
                     if root is None or root[1:] != receipts[0]:
                         return QueueScanBlocked("joined_local_root_unproven", proof=proof, pair_ready=True)
-                if reserve is not None and not reserve():
-                    return QueueScanBlocked("initial_scan_authority_deadline", wait=InitialScanWait.EXPIRED)
+                if reserve is not None:
+                    deadline = intent.joined_waiter_deadline
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return QueueScanBlocked("initial_scan_waiter_elapsed")
+                    reserve()
         return InitialScanHandoff(fresh_root is not None, selected_root=selected)

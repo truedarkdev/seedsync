@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum, auto
 import math
@@ -116,6 +117,7 @@ class DeferredQueueState:
     stop_requested: bool = False
     terminal_failure: tuple[str, int] | None = None
     failure_notified: bool = False
+    tracks_waiter_deadlines: bool = field(default=False, init=False, repr=False, compare=False)
 
     def begin_retirement(self, reason: str) -> None:
         if reason in ("stopped", "file_missing", "stop_state_unknown"):
@@ -194,7 +196,7 @@ class DeferredQueueState:
 
     def accept_initial_handoff(self, handoff: InitialScanHandoff) -> bool:
         """Return whether dispatch still needs the exact joined scanner fence."""
-        if self.joined_rescan_tokens:
+        if self.joined_rescan_tokens or self.tracks_waiter_deadlines:
             return True
         self.reset_for_collision(clear_deadline=not handoff.pair_fallback)
         return False
@@ -209,17 +211,6 @@ class StagingQueueScanWait:
     scan_floor: tuple[str, int]
 
 
-@dataclass(frozen=True)
-class JoinedScanWaiter:
-    command: Command
-    callbacks: tuple[Command.ICallback, ...]
-    deadline: float | None
-
-    @classmethod
-    def capture(cls, command: Command) -> JoinedScanWaiter:
-        return cls(command, tuple(command.callbacks), _finite_time(getattr(command, "queue_deadline_monotonic", None)))
-
-
 @dataclass
 class DeferredQueueIntent(DeferredQueueState):
     """Queue intent while scan or collision work settles."""
@@ -228,8 +219,10 @@ class DeferredQueueIntent(DeferredQueueState):
     file_id: str
     path_pair_id: str | None
     staging_scan_wait: StagingQueueScanWait | None = None
-    _joined_waiters: list[JoinedScanWaiter] | None = field(default=None, init=False, repr=False, compare=False)
-    _next_joined_deadline: float | None = field(default=None, init=False, repr=False, compare=False)
+    # Each caller owns a contiguous range in the carrier's callback list.
+    # Record the ranges before a scan joins, when the caller deadlines still differ.
+    _waiters: list[tuple[int, float | None]] = field(init=False, repr=False, compare=False)
+    joined_waiter_deadline: float | None = field(default=None, init=False, repr=False, compare=False)
     # Runtime-only, root-owned comparison batch. Each entry retains the
     # independent physical twins and source authority before any claim.
     collision_leaf_batch: QueueCollisionBatch | None = None
@@ -246,42 +239,56 @@ class DeferredQueueIntent(DeferredQueueState):
     # values never participate in Queue authority or survive persistence.
     diagnostic_last_scan_record: object = field(default=None, repr=False, compare=False)
 
+    def __post_init__(self) -> None:
+        self._waiters = [(len(self.command.callbacks), _finite_time(self.command.queue_deadline_monotonic))]
+
     def join_waiter(self, command: Command) -> DeferredQueueWaiter:
         decision = self.waiter_decision(owns_intent=command is self.command)
         if decision is DeferredQueueWaiter.ATTACH:
-            if self._joined_waiters is not None:
-                waiter = JoinedScanWaiter.capture(command)
-                self._joined_waiters.append(waiter)
-                if waiter.deadline is not None and (self._next_joined_deadline is None or waiter.deadline < self._next_joined_deadline):
-                    self._next_joined_deadline = waiter.deadline
-                # Downstream transfer guards own the attempt, not its first caller.
-                previous = _finite_time(self.command.queue_deadline_monotonic)
-                self.command.queue_deadline_monotonic = (
-                    max(previous, waiter.deadline) if previous is not None and waiter.deadline is not None else None
-                )
+            deadline = _finite_time(command.queue_deadline_monotonic)
+            self._waiters.append((len(command.callbacks), deadline))
+            if self.tracks_waiter_deadlines:
+                self._include_waiter_deadline(deadline)
             self.command.callbacks.extend(command.callbacks)
         return decision
 
+    def _include_waiter_deadline(self, deadline: float | None) -> None:
+        earliest = self.joined_waiter_deadline
+        if deadline is not None and (earliest is None or deadline < earliest):
+            self.joined_waiter_deadline = deadline
+        # A downstream transfer guard uses the last remaining caller's budget.
+        latest = self.command.queue_deadline_monotonic
+        self.command.queue_deadline_monotonic = max(latest, deadline) if latest is not None and deadline is not None else None
+
     def track_joined_waiters(self) -> None:
-        if self._joined_waiters is None:
-            self._joined_waiters = [JoinedScanWaiter.capture(self.command)]
-            self._next_joined_deadline = self._joined_waiters[0].deadline
+        if not self.tracks_waiter_deadlines:
+            self.tracks_waiter_deadlines = True
+            self.command.queue_deadline_monotonic = self._waiters[0][1]
+            for _, deadline in self._waiters:
+                self._include_waiter_deadline(deadline)
 
-    def joined_waiter_deadline(self) -> float | None:
-        return self._next_joined_deadline
-
-    def remove_expired_joined_waiters(self, now: float) -> tuple[bool, list[JoinedScanWaiter]]:
-        if self._joined_waiters is None:
-            return True, []
-        if self._next_joined_deadline is None or now < self._next_joined_deadline:
-            return bool(self._joined_waiters), []
-        live, expired = [], []
-        for waiter in self._joined_waiters:
-            (expired if waiter.deadline is not None and waiter.deadline <= now else live).append(waiter)
-        self._joined_waiters = live
-        self._next_joined_deadline = min((waiter.deadline for waiter in live if waiter.deadline is not None), default=None)
-        self.command.callbacks[:] = [callback for waiter in live for callback in waiter.callbacks]
-        return bool(live), expired
+    def expire_joined_waiters(self, now: float) -> tuple[bool, Command | None]:
+        """Release elapsed demand and return its detached failure delivery."""
+        if self.joined_waiter_deadline is None or now < self.joined_waiter_deadline:
+            return not self.tracks_waiter_deadlines or bool(self._waiters), None
+        live, callbacks, expired = [], [], []
+        cursor = 0
+        for size, deadline in self._waiters:
+            end = cursor + size
+            if deadline is not None and deadline <= now:
+                expired.extend(self.command.callbacks[cursor:end])
+            else:
+                live.append((size, deadline))
+                callbacks.extend(self.command.callbacks[cursor:end])
+            cursor = end
+        self._waiters = live
+        self.joined_waiter_deadline = min((deadline for _, deadline in live if deadline is not None), default=None)
+        self.command.callbacks[:] = callbacks
+        if not expired:
+            return bool(live), None
+        reply = copy(self.command)
+        reply.callbacks = expired
+        return bool(live), reply
 
     def due_for_wait_trace(self) -> bool:
         now = _finite_time(time.monotonic())
