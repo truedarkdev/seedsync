@@ -9,6 +9,7 @@ import os
 from typing import TYPE_CHECKING, Callable, NamedTuple
 
 from . import collision_claim
+from .retirement_journal import path_exists
 from .collision_claim import CollisionClaim, Comparison
 
 if TYPE_CHECKING:
@@ -28,7 +29,7 @@ class _ClaimRead(NamedTuple):
         if outcome in ("mismatch", "changed", "error", "over_budget"):
             return outcome
         claim = self.claim
-        if outcome != "equal" or os.path.lexists(claim.original) or claim.sidecar is None or (
+        if outcome != "equal" or path_exists(claim.original) or claim.sidecar is None or (
                 collision_claim.read_sidecar(claim.sidecar) != (os.path.basename(claim.original), claim.pair_id)):
             return "unknown"
         private = collision_claim.path_signature(claim.private)

@@ -5,6 +5,7 @@ import os
 import stat
 
 from . import collision_claim
+from .retirement_journal import path_exists
 from .collision_claim import CollisionClaim, Signature
 from .storage_geometry import path_is_within, placement_path_parts, resolve_placement_paths, safe_local_candidate
 
@@ -114,11 +115,8 @@ class RetryCollisionPaths:
         ) or safe_local_candidate(self.source, private) != claim.private:
             return None
         try:
-            try:
-                os.lstat(claim.original)
+            if path_exists(claim.original):
                 return None
-            except FileNotFoundError:
-                pass
             stamp = collision_claim.path_signature(claim.private)
             if stamp[:2] == claim.source_signature[:2] and collision_claim.read_sidecar(claim.sidecar) == (
                     os.path.basename(claim.original), claim.pair_id):

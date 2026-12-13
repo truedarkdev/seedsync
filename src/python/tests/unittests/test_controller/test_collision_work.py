@@ -86,6 +86,18 @@ def test_retry_observation_rechecks_owner_after_unlocked_disk_read(tmp_path, cha
             retries.collision_claim = claim
         callback()
         assert owner.comparison.result(timeout=3)[0] == "equal"
+        if change == "none":
+            lstat = collision_claim.os.lstat
+
+            def denied(path, *args, **kwargs):
+                if path == claim.original:
+                    raise PermissionError
+                return lstat(path, *args, **kwargs)
+
+            with patch.object(collision_claim.os, "lstat", denied):
+                observed = controller.get_retry_move_claim_observation(subject)
+            assert observed["state"] == "unknown"
+            assert observed["claim_token"] is None
         with ThreadPoolExecutor(1) as pool, patch.object(collision_claim, "read_sidecar", hold):
             pending = pool.submit(controller.get_retry_move_claim_observation, subject)
             try:
