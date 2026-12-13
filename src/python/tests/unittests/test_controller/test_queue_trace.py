@@ -3,12 +3,10 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from controller.queue_admission import QueueSubmission, submit_queue
+from controller.queue_admission import QueueSubmission
 from controller.queue_trace import (
     dispatch_fields, queue_submission_fields, queue_trace_correlation, readiness_fields, record_queue_trace,
 )
-from lftp import LftpError
-from transfer import RcloneTransferError
 
 
 def test_queue_dispatch_shapes_keep_field_order_and_false_exclusion():
@@ -41,39 +39,6 @@ def test_queue_dispatch_shapes_keep_field_order_and_false_exclusion():
 def test_submission_dispatch_fields_preserve_order(submission, mode, future, ack, result, outcome, reason):
     expected = dispatch_fields(mode, future, ack, result, outcome=outcome, exclusions=False, reason=reason)
     assert tuple(queue_submission_fields(submission, False).items()) == tuple(expected.items())
-
-
-def test_submission_touches_only_one_backend_boundary():
-    run = Mock(return_value=False)
-    submit = Mock(side_effect=[False, True])
-    assert submit_queue(run, submit) == (QueueSubmission.EXECUTOR_UNAVAILABLE, None)
-    assert submit_queue(run, submit) == (QueueSubmission.ASYNC_SUBMITTED, None)
-    run.assert_not_called()
-    assert submit.call_args_list == [call(), call()]
-
-    assert submit_queue(run, None) == (QueueSubmission.INLINE_REJECTED, None)
-    run.return_value = 0
-    assert submit_queue(run, None) == (QueueSubmission.INLINE_SUBMITTED, None)
-    error = OSError('backend raised')
-    run.side_effect = error
-    with pytest.raises(OSError) as exc:
-        submit_queue(run, None)
-    assert exc.value is error
-
-
-@pytest.mark.parametrize(("asynchronous", "error", "outcome"), [
-    (True, LftpError("async transport failed"), QueueSubmission.ASYNC_ERROR),
-    (False, RcloneTransferError("inline transport failed"), QueueSubmission.INLINE_ERROR),
-])
-def test_submission_preserves_expected_backend_error(asynchronous, error, outcome):
-    backend = Mock(side_effect=error)
-    if asynchronous:
-        untouched = Mock()
-        assert submit_queue(untouched, backend) == (outcome, str(error))
-        untouched.assert_not_called()
-    else:
-        assert submit_queue(backend, None) == (outcome, str(error))
-    backend.assert_called_once_with()
 
 
 def test_queue_producer_preserves_stage_category_and_failure_classification():

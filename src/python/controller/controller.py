@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from functools import partial
 from types import MappingProxyType
 from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
@@ -79,8 +79,8 @@ from .placement_observation import (
 )
 from .queue_admission import (
     ChildQueueGuard, LftpQueueResult as _LftpQueueResult, QueueCollisionObservation, QueueGuard, QueueRoute,
-    QueueStagingAuthority as _QueueStagingAuthority, QueueSubmission, StagingQueueGuard, invoke_queue,
-    observe_queue_collision, plan_queue, queue_transport_refusal, submit_queue,
+    QueueStagingAuthority as _QueueStagingAuthority, QueueSubmission, StagingQueueGuard, bind_queue_transport,
+    invoke_queue, observe_queue_collision, plan_queue,
 )
 from . import queue_scan_trace
 from .queue_retry import (
@@ -122,7 +122,7 @@ from .startup_resume import (
     FileResumePermission, FolderResumeProgress, SavedFolderProof, SavedFolderRequest,
     SavedFolderQueueStatus, SavedFolderSource, StartupCheckpoint, StartupCheckpointDecision, StartupStageListing,
     VerifiedSavedFolderProgress,
-    eligible_saved_folder, file_resume_permission, file_resume_queue_options, index_startup_sources,
+    eligible_saved_folder, file_resume_permission, index_startup_sources,
     plan_startup_checkpoints, safe_recovery_staging_entry, startup_recovery_paths,
 )
 from . import command_trace
@@ -10643,20 +10643,18 @@ class Controller:
             self.__log_stop_resume_trace(
                 "recover_interrupted_download", file_id, name, pair_id, is_dir, None, remote_path, staging_path, False,
             )
-            options: dict[str, object] = {}
             exclusions = self.__transfer_exclude_patterns(file_id, is_dir, None, path_pair_id=pair_id)
-            if exclusions:
-                options["exclude_patterns"] = exclusions
-            if asynchronous and not is_dir:
-                options.update(file_resume_queue_options(identity, permission))
 
-            def queue_lftp() -> object:
+            def check_staged() -> _QueueStagingAuthority:
                 if self.__safe_recovery_staging_entry(staging_path, checkpoint.entry, is_dir) is None:
                     raise LftpError("Interrupted recovery staging artifact is unsafe")
-                return self.__lftp.queue(name, is_dir, remote_base_dir_path=remote_path,
-                                         local_base_dir_path=staging_path, **options)
+                return _QueueStagingAuthority.CURRENT
 
-            submit = None
+            queue_lftp = bind_queue_transport(
+                self.__lftp, name, is_dir, remote_path, staging_path, exclusions,
+                asynchronous=asynchronous, source_identity=identity, permission=permission, check_staged=check_staged,
+            )
+            invoke = queue_lftp
             if asynchronous:
                 dispatch = PendingQueueDispatch(
                     time.monotonic(), name, pair_id, is_dir, sequence,
@@ -10665,12 +10663,12 @@ class Controller:
                 self.__pending_queues.admit(file_id, dispatch)
                 # Recovery keeps its own diagnostic lifecycle. Suppress the
                 # ordinary Queue recorder fallback for this submission.
-                submit = partial(self.__submit_lftp_operation, "queue", queue_lftp, file_id, sequence,
+                invoke = partial(self.__submit_lftp_operation, "queue", queue_lftp, file_id, sequence,
                                  pending_dispatch=dispatch, diagnostic_admission_attempted=True)
         except (LftpError, RcloneTransferError) as error:
             submission, error_text = QueueSubmission.error_for(asynchronous), str(error)
         else:
-            submission, error_text = submit_queue(queue_lftp, submit)
+            submission, error_text = invoke_queue(invoke, asynchronous=asynchronous)
         if dispatch is not None and not submission.submitted:
             self.__pending_queues.retire(file_id, dispatch)
         if submission is QueueSubmission.EXECUTOR_UNAVAILABLE:
@@ -12837,7 +12835,11 @@ class Controller:
             return False
         return not authority.check_staging or self.__queue_staging_plan(file) == ()
 
-    def __native_folder_queue_authority(self, authority: _FolderQueueAuthority) -> _QueueStagingAuthority:
+    def __native_folder_queue_authority(self, dispatch: PendingQueueDispatch) -> _QueueStagingAuthority:
+        # A parked durable write may have bound this authority after the transport was prepared.
+        authority = dispatch.folder_queue_authority
+        if authority is None:
+            return _QueueStagingAuthority.CURRENT
         lock = self.__work_state_lock
         if not lock.acquire(timeout=HOLD_LIMIT_NS / 1_000_000_000):
             return _QueueStagingAuthority.WORK_LOCK_BUSY
@@ -13747,7 +13749,6 @@ class Controller:
                     local_base_dir_path,
                     stopped_marked
                 )
-                queue_kwargs: dict[str, object] = {}
                 # Allocate the operation identity before exclusion
                 # serialization so its causal evidence joins the
                 # eventual manual Queue dispatch/future/status flow.
@@ -13833,8 +13834,6 @@ class Controller:
                             else exclude_patterns
                         exclude_patterns = [*configured, *(ExactPathExclusion(leaf.relative_path)
                                                            for leaf in staging_plan)]
-                if exclude_patterns:
-                    queue_kwargs["exclude_patterns"] = exclude_patterns
                 source_identity = self.__model_builder.get_remote_resume_source_identity(
                     file.full_path, file.path_pair_id,
                 )
@@ -13843,16 +13842,13 @@ class Controller:
                     source_identity = None
                 permission = self.__file_resume_permission(file.file_id, file.is_dir, source_identity)
                 allow_resume = permission is FileResumePermission.SOURCE_BOUND
-                if asynchronous and not file.is_dir:
-                    queue_kwargs.update(file_resume_queue_options(source_identity, permission))
-                if asynchronous and queue_trace_flow_id is not None and \
-                        self.__lftp_queue_flow_trace_is_enabled():
-                    queue_kwargs["trace_flow_id"] = queue_trace_flow_id
-                queue_diagnostic_recorder = self.__incoming_recovery_flow_recorder(
-                    file.file_id, operation_sequence,
-                ) if asynchronous else None
-                if queue_diagnostic_recorder is not None:
-                    queue_kwargs["diagnostic_recorder"] = queue_diagnostic_recorder
+                transport_flow_id = queue_diagnostic_recorder = None
+                if asynchronous:
+                    with suppress(Exception):
+                        if queue_trace_flow_id is not None and self.__lftp_queue_flow_trace_is_enabled():
+                            transport_flow_id = queue_trace_flow_id
+                    with suppress(Exception):
+                        queue_diagnostic_recorder = self.__incoming_recovery_flow_recorder(file.file_id, operation_sequence)
                 download_start_before = self._download_starts.snapshot(file.file_id)
                 dispatch = PendingQueueDispatch(
                     time.monotonic(), file.full_path, file.path_pair_id, file.is_dir, operation_sequence,
@@ -13957,32 +13953,18 @@ class Controller:
                 if asynchronous and (saved_proof := transport.folder_resume_progress) is not None:
                     check_staged = partial(self.__native_saved_folder_authority, file, dispatch, saved_proof)
 
-                def queue_lftp(
-                        file_name: str = relative_path,
-                        remote_base_dir_path: Optional[str] = path_pair.remote_path if path_pair else None,
-                        local_base_dir_path: Optional[str] = local_base_dir_path,
-                        queue_kwargs: dict[str, object] = queue_kwargs,
-                        pending: PendingQueueDispatch = dispatch,
-                        check_staged: Callable[[], _QueueStagingAuthority] | None = check_staged,
-                ) -> object:
-                    refusal = queue_transport_refusal(
-                        pending.folder_queue_authority, self.__native_folder_queue_authority, check_staged,
-                    )
-                    if refusal is not None:
-                        return refusal
-                    return self.__lftp.queue(
-                        file_name,
-                        pending.is_dir,
-                        remote_base_dir_path=remote_base_dir_path,
-                        local_base_dir_path=local_base_dir_path,
-                        **queue_kwargs,
-                    )
-                submit = partial(
+                queue_lftp = bind_queue_transport(
+                    self.__lftp, relative_path, file.is_dir, path_pair.remote_path if path_pair else None,
+                    local_base_dir_path, exclude_patterns,
+                    asynchronous=asynchronous, source_identity=source_identity, permission=permission,
+                    trace_flow_id=transport_flow_id, diagnostic_recorder=queue_diagnostic_recorder,
+                    check_parked=partial(self.__native_folder_queue_authority, dispatch), check_staged=check_staged,
+                )
+                invoke = partial(
                     self.__submit_lftp_operation, "queue", queue_lftp, file.file_id, operation_sequence,
                     pending_dispatch=dispatch,
                     diagnostic_recorder=queue_diagnostic_recorder, diagnostic_admission_attempted=True,
-                ) if asynchronous else None
-                invoke = queue_lftp if submit is None else submit
+                ) if asynchronous else queue_lftp
                 launch = _QueueLaunch(command, file, dispatch, invoke, asynchronous, stopped_marked,
                                       is_new_transfer_lifecycle, transport.folder_resume_progress,
                                       transport.collision, exclude_patterns, startup_final)

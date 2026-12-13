@@ -58,17 +58,6 @@ def file_resume_permission(
     return FileResumePermission.NONE
 
 
-def file_resume_queue_options(
-        source_identity: tuple[int, int] | None, permission: FileResumePermission,
-) -> dict[str, object]:
-    options: dict[str, object] = {"allow_resume": permission is FileResumePermission.SOURCE_BOUND}
-    if source_identity is not None:
-        options["expected_size"] = source_identity[0]
-    if permission is FileResumePermission.LEGACY_GET:
-        options["allow_legacy_get_resume"] = True
-    return options
-
-
 _TEMP_SUFFIX = Constants.LFTP_TEMP_FILE_SUFFIX
 _STATUS_SUFFIX = ".lftp-pget-status"
 SafeStageEntry = Callable[[str, str, bool], str | None]

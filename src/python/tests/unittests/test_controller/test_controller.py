@@ -26662,17 +26662,40 @@ class TestController(unittest.TestCase):
         checkpoint = StartupCheckpoint("movie.bin.lftp", "movie.bin", False, 8, (16, 1))
         file_id = ModelFile.build_file_id(checkpoint.target, None)
         launch = controller._Controller__dispatch_startup_checkpoint
-        with patch.object(controller, "_Controller__submit_lftp_operation",
-                          side_effect=LftpError("startup submission failed")):
-            self.assertFalse(launch(checkpoint, None, "/stage", None))
-        self.assertNotIn(file_id, registry)
-        self.assertNotIn(file_id, controller._Controller__startup_recovery_owners)
+        for error in (None, LftpError("startup submission failed")):
+            with self.subTest(error=error), patch.object(
+                    controller, "_Controller__submit_lftp_operation", return_value=False, side_effect=error,
+            ) as submit:
+                self.assertFalse(launch(checkpoint, None, "/stage", None))
+                submit.assert_called_once()
+                controller._Controller__lftp.queue.assert_not_called()
+                self.assertNotIn(file_id, registry)
+                self.assertNotIn(file_id, controller._Controller__startup_recovery_owners)
 
         with patch.object(controller, "_Controller__submit_lftp_operation", return_value=True) as submit:
             self.assertTrue(launch(checkpoint, None, "/stage", None))
         self.assertIs(submit.call_args.kwargs["pending_dispatch"], registry[file_id])
-        self.assertEqual(2, registry[file_id].operation_sequence)
+        self.assertEqual(3, registry[file_id].operation_sequence)
+        controller._Controller__lftp.queue.assert_not_called()
         self.assertIn(file_id, controller._Controller__startup_recovery_owners)
+
+    def test_inline_startup_rejection_does_not_submit_or_claim_checkpoint(self):
+        controller = self.controller
+        checkpoint = StartupCheckpoint("movie.bin.lftp", "movie.bin", False, 8, (16, 1))
+        file_id = ModelFile.build_file_id(checkpoint.target, None)
+        queue = controller._Controller__lftp.queue
+        queue.return_value = False
+        with patch.object(controller, "_Controller__safe_recovery_staging_entry", return_value="/stage/movie.bin.lftp"), \
+                patch.object(controller, "_Controller__submit_lftp_operation") as submit:
+            for error in (None, RcloneTransferError("inline startup rejected")):
+                with self.subTest(error=error):
+                    queue.reset_mock()
+                    queue.side_effect = error
+                    self.assertFalse(controller._Controller__dispatch_startup_checkpoint(checkpoint, None, "/stage", None))
+                    queue.assert_called_once_with("movie.bin", False, remote_base_dir_path=None, local_base_dir_path="/stage")
+                    submit.assert_not_called()
+                    self.assertNotIn(file_id, controller._Controller__pending_queues)
+                    self.assertNotIn(file_id, controller._Controller__startup_recovery_owners)
 
     def test_recovery_queue_trace_correlates_serialization_dispatch_future_and_status(self):
         self.controller._Controller__persist.downloaded_file_names = set()
