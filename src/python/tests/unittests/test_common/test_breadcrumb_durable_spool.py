@@ -1012,6 +1012,52 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
             self.assertLess(elapsed, 0.8)
             self.assertFalse(health.get("thread_alive", True))
 
+    def test_reserved_worker_put_does_not_drop_direct_records_or_escape_close(self):
+        with tempfile.TemporaryDirectory() as path:
+            collector = BreadcrumbTraceCollector(lambda: True, durable_enabled=True, durable_path=path)
+            emitter = collector.create_emitter()
+            lane = emitter._BreadcrumbTraceEmitter__record_queue
+            put = lane.put_nowait
+            entered, release = threading.Event(), threading.Event()
+            result = []
+
+            def held(item):
+                entered.set()
+                if not release.wait(5):
+                    raise queue.Full
+                put(item)
+
+            sender = threading.Thread(target=lambda: result.append(emitter.record("worker", "reserved")))
+            closed = {}
+            closer = threading.Thread(target=lambda: closed.update(collector.close(timeout=3)))
+            try:
+                with patch.object(lane, "put_nowait", held):
+                    sender.start()
+                    self.assertTrue(entered.wait(2))
+                    self.assertEqual("retained", collector.record("parent", "independent"))
+                    self.assertFalse(collector.flush_durable(0.02))
+                    closer.start()
+                    deadline = time.monotonic() + 1
+                    gate = collector._BreadcrumbTraceCollector__ingress_closed_gate
+                    while gate.value != _BREADCRUMB_LIFECYCLE_CLOSING and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                    self.assertEqual(_BREADCRUMB_LIFECYCLE_CLOSING, gate.value)
+                    self.assertEqual("disabled", collector.record("parent", "late"))
+                    self.assertTrue(closer.is_alive())
+                    release.set()
+                    sender.join(2)
+                    closer.join(4)
+                self.assertEqual(["enqueued"], result)
+                self.assertFalse(closed["incomplete"])
+                self.assertEqual(0, closed["upstream_collector_rejected"])
+                self.assertEqual(2, closed["written"])
+            finally:
+                release.set()
+                sender.join(2)
+                if closer.ident is not None:
+                    closer.join(4)
+                collector.close(timeout=2)
+
     def test_open_admission_lock_miss_is_accounted_without_waiting(self):
         collector = BreadcrumbTraceCollector(lambda: True, durable_enabled=False)
         emitter = collector.create_emitter()

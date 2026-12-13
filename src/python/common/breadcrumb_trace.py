@@ -1839,6 +1839,11 @@ class BreadcrumbTraceEmitter:
                         metadata.get("category", source), metadata.get("_root_progress"),
                     )
                     return "dropped"
+            # The reservation now keeps shutdown draining this lane. A slow
+            # feeder startup must not exclude unrelated producers from admission.
+            if acquired and reservation_held:
+                admission_lock.release()
+                acquired = False
             try:
                 (self.__critical_record_queue if critical else self.__record_queue).put_nowait(record)
             except (queue.Full, OSError, ValueError):
@@ -3910,19 +3915,18 @@ class BreadcrumbTraceCollector:
         critical, normal = self.__ingress_queues()
         if critical is None and normal is None:
             return 0
-        return (
-            max(
-                0,
-                self.__shared_counter_value(self.__critical_ingress_enqueued_count)
-                - self.__shared_counter_value(self.__critical_ingress_ack_count),
-            )
-            + self.__shared_counter_value(self.__critical_ingress_reservation_count)
-            + max(
-                0,
-                self.__shared_counter_value(self.__normal_ingress_enqueued_count)
-                - self.__shared_counter_value(self.__normal_ingress_ack_count),
-            )
-            + self.__shared_counter_value(self.__normal_ingress_reservation_count)
+        # Producers increment enqueued before releasing their reservation.
+        # Read in the opposite order so a handoff cannot appear as zero work.
+        def pending(reserved, enqueued, ack):
+            read = self.__shared_counter_value
+            return read(reserved) + max(0, read(enqueued) - read(ack))
+
+        return pending(
+            self.__critical_ingress_reservation_count, self.__critical_ingress_enqueued_count,
+            self.__critical_ingress_ack_count,
+        ) + pending(
+            self.__normal_ingress_reservation_count, self.__normal_ingress_enqueued_count,
+            self.__normal_ingress_ack_count,
         )
 
     def __ingress_has_records(self) -> bool:
