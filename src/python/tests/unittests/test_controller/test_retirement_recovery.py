@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from controller import placement_publication
+from controller import directory_merge, placement_publication
 from controller import retirement_journal
 from controller import Controller, ControllerPersist
 from tests.unittests.test_controller import test_controller as controller_tests
@@ -335,9 +335,8 @@ class TestRetirementRecovery(unittest.TestCase):
 
                 with patch.object(os, "scandir", side_effect=lambda path: observe_stage(path)
                                   if path == str(source) else native_scandir(path)):
-                    self.assertTrue(self.controller._Controller__merge_staging_directory_no_replace(
-                        str(source), str(destination),
-                    ))
+                    merge = self.controller._Controller__directory_merge(None, None)
+                    self.assertIs(directory_merge.MergeResult.COMPLETED, merge.run(str(source), str(destination)))
                 self.assertEqual(3 if late_entry else 2, stage_reads)
                 self.assertFalse(source.exists())
                 self.assertEqual(b"first staged bytes", (destination / "first").read_bytes())
@@ -621,9 +620,8 @@ class TestRetirementRecovery(unittest.TestCase):
                                          self.controller._Controller__move_from_staging("item"))
                         settle.assert_not_called()
                     else:
-                        self.assertTrue(self.controller._Controller__merge_staging_directory_no_replace(
-                            str(source), str(destination), mutation_tracker=tracker,
-                        ))
+                        merge = self.controller._Controller__directory_merge(None, tracker)
+                        self.assertIs(directory_merge.MergeResult.COMPLETED, merge.run(str(source), str(destination)))
                         settle.assert_not_called()
                     self.assertEqual(2, copy.call_count)
                 self.assertFalse(source.exists())

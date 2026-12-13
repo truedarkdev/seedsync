@@ -15734,19 +15734,20 @@ class TestController(unittest.TestCase):
         self.controller._Controller__updater.begin_final_move_local_root_invalidation.return_value = 17
         self.controller._Controller__safe_existing_directory = MagicMock(return_value=True)
 
-        def partial_merge(src, dst, path_pair_id=None, required_collision_sources=None,
-                          mutation_tracker=None, *, automatic_move_boundary=None, retry_first_claim=None,
-                          defer_merge_sync=False, merge_resume=None):
-            self.assertIsNone(retry_first_claim)
-            self.assertFalse(defer_merge_sync)
-            self.assertIsNone(merge_resume)
-            mutation_tracker.mutated()
-            return False
+        def partial_merge(owner, src, dst, *, flat=None):
+            self.assertIsNone(flat)
+            owner._tracker.mutated()
+            return directory_merge.MergeResult.CONFLICT
 
-        self.controller._Controller__merge_staging_directory_no_replace = MagicMock(side_effect=partial_merge)
-
-        self.assertEqual(Controller.MoveFromStagingResult.CONFLICT,
-                         self.controller._Controller__move_from_staging("directory"))
+        with patch.object(self.controller, "_Controller__directory_merge",
+                          wraps=self.controller._Controller__directory_merge) as factory, \
+                patch.object(directory_merge.DirectoryMerge, "run", autospec=True, side_effect=partial_merge):
+            self.assertEqual(Controller.MoveFromStagingResult.CONFLICT,
+                             self.controller._Controller__move_from_staging("directory"))
+        factory.assert_called_once()
+        self.assertIsNone(factory.call_args.kwargs["retry_first_claim"])
+        self.assertFalse(factory.call_args.kwargs["defer_sync"])
+        self.assertIsNone(factory.call_args.kwargs["resume"])
         self.controller._Controller__updater.finish_final_move_local_root_invalidation.assert_called_once_with(
             "directory", None, 17, True,
         )
@@ -26183,16 +26184,14 @@ class TestController(unittest.TestCase):
             self.controller._Controller__legacy_local_path = final_root
 
             merge_paths = []
-            original_merge = self.controller._Controller__merge_staging_directory_no_replace
+            original_merge = directory_merge.DirectoryMerge._merge
 
-            def record_merge(*args, **kwargs):
-                merge_paths.append(os.path.normpath(args[0]))
-                return original_merge(*args, **kwargs)
+            def record_merge(owner, source, final, flat=None):
+                merge_paths.append(os.path.normpath(source))
+                return original_merge(owner, source, final, flat)
 
             with patch.object(
-                    self.controller,
-                    "_Controller__merge_staging_directory_no_replace",
-                    side_effect=record_merge,
+                    directory_merge.DirectoryMerge, "_merge", autospec=True, side_effect=record_merge,
             ):
                 self.controller.queue_command(command)
                 self.controller._Controller__process_commands()
@@ -26213,9 +26212,7 @@ class TestController(unittest.TestCase):
             retry_command = Controller.Command(Controller.Command.Action.RETRY_MOVE, release.file_id)
             retry_command.add_callback(retry_callback)
             with patch.object(
-                    self.controller,
-                    "_Controller__merge_staging_directory_no_replace",
-                    side_effect=record_merge,
+                    directory_merge.DirectoryMerge, "_merge", autospec=True, side_effect=record_merge,
             ):
                 self.controller.queue_command(retry_command)
                 self.controller._Controller__process_commands()

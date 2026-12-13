@@ -404,7 +404,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         if first_walk_rename and "begin_comparison" not in frames:
                             return native_scandir(path)
                         if not artifact_walk:
-                            assert {"__merge_staging_directory_no_replace", "remove_and_sync", "verify"} & set(frames)
+                            assert {"_merge", "remove_and_sync", "verify"} & set(frames)
                         print(f"Held placement scan frames={frames[:14]}")
                         hold()
                 return native_scandir(path)
