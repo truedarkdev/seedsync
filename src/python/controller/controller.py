@@ -162,6 +162,7 @@ from .lftp_operation_owner import (
 from .lftp_operation_settlement import (
     LftpCompletion, LftpOperation as _LftpOperation, LftpSettlementActions,
 )
+from .lftp_status_intake import LftpStatusState
 from .validate import ValidateProcess
 from .bounded_render import OrdinaryStopPeerProgress, _PositiveStatusRows
 from . import private_observation
@@ -536,10 +537,7 @@ class Controller:
     __move_attempt_reservations: dict[str, object]
     __malformed_status_only_file_ids: set[str]
     __pending_auto_purge_file_ids: set[str]
-    __last_lftp_statuses: Optional[list[LftpJobStatus]]
-    __next_lftp_status_poll_at: Optional[datetime]
-    __lftp_idle_status_authoritative: bool
-    __lftp_status_cache_expires_at: Optional[datetime]
+    _lftp_status: LftpStatusState
     __command_processes: CommandProcesses
     _download_starts: DownloadStartLifecycle
     __startup_validation_error: Optional[str]
@@ -571,12 +569,6 @@ class Controller:
     _Controller__move_attempt_reservations: dict[str, object]
     _Controller__malformed_status_only_file_ids: set[str]
     _Controller__pending_auto_purge_file_ids: set[str]
-    _Controller__last_lftp_statuses: Optional[list[LftpJobStatus]]
-    _Controller__next_lftp_status_poll_at: Optional[datetime]
-    _Controller__lftp_status_poll_retry_seconds: int
-    _Controller__lftp_status_cache_expires_at: Optional[datetime]
-    _Controller__lftp_status_cache_max_age_seconds: int
-    _Controller__lftp_status_poll_retry_active: bool
     _Controller__startup_recovery_done: bool
     _Controller__startup_recovered_path_pair_ids: set[Optional[str]]
     _Controller__exclude_patterns: str
@@ -591,15 +583,6 @@ class Controller:
     _MAX_PENDING_DELETE_COMMANDS = _MAX_CONCURRENT_COMMAND_PROCESSES * 2
     _MAX_DUPLICATE_DELETE_WAITERS = _MAX_CONCURRENT_COMMAND_PROCESSES
     _DELETE_COMMAND_STALE_TIMEOUT_IN_SECS = 10 * 60
-
-    @staticmethod
-    def __lftp_status_refresh_timing(interval_ms_downloading_scan: int) -> tuple[int, int]:
-        # Keep the unhealthy retry window close to the downloading scan
-        # cadence so a brief lftp hiccup does not pin a finished transfer in
-        # a stale state.
-        lftp_status_poll_retry_seconds = max(1, int(interval_ms_downloading_scan / 1000))
-        lftp_status_cache_max_age_seconds = max(3, lftp_status_poll_retry_seconds * 3)
-        return lftp_status_poll_retry_seconds, lftp_status_cache_max_age_seconds
 
     def __set_transfer_path_pairs(self, path_pairs: list[PathPair]) -> None:
         backend = cast(_PathPairTransferBackend, self.__lftp)
@@ -705,8 +688,8 @@ class Controller:
             # Submitting a normal poll retires the last census. Preserve the
             # request under its original deadline, never dispatch on stale rows.
             if (not wait_for_local_scan or self.__lftp_owner.status_future is None
-                    or self.__lftp_status_poll_retry_active or self.__lftp.last_status_poll_healthy is not True
-                    or not isinstance(self.__last_lftp_statuses, list)):
+                    or self._lftp_status.retry_active or self.__lftp.last_status_poll_healthy is not True
+                    or not isinstance(self._lftp_status.rows, list)):
                 return None
             if check.proof is not None:
                 floor = check.proof[1:]
@@ -738,7 +721,7 @@ class Controller:
                     owner_ids.add(command.filename)
         owner_ids.update(wrapper.file_id for wrapper in self.__command_processes)
         native_ids = self.__lftp_owner.non_status_file_ids(except_queue=file_id if own_dispatch else None)
-        if any(map(overlaps, owner_ids)) or any(overlaps(status.file_id) for status in self.__last_lftp_statuses) or \
+        if any(map(overlaps, owner_ids)) or any(overlaps(status.file_id) for status in self._lftp_status.rows) or \
                 any(native_id is None or overlaps(native_id) for native_id in native_ids):
             return False
         return not self.__is_explicitly_stopped(name, pair_id) and not any(
@@ -821,6 +804,7 @@ class Controller:
         self._process_wake = ProcessWake()
         self.__command_processes = CommandProcesses(self.wake_process, self._MAX_CONCURRENT_COMMAND_PROCESSES)
         self.__lftp_owner = LftpOperationOwner(lambda: self.wake_process())
+        self._lftp_status = self.__lftp_owner.status
         self.__pending_queues = QueueDispatchRegistry()
         self.__transfer_lifecycle_epochs: dict[str, int] = {}
         self.__native_child_recovery = NativeChildRecovery[_NativeChildAuthority](self.wake_process)
@@ -956,14 +940,8 @@ class Controller:
         self.__move_attempt_lock = Lock()
         self.__malformed_status_only_file_ids = set()
         self.__pending_auto_purge_file_ids = set()
-        self.__last_lftp_statuses = []
         self.__status_diagnostic_cache = None
         self.__status_diagnostic_snapshot = None
-        self.__next_lftp_status_poll_at = None
-        self.__lftp_idle_status_authoritative = False
-        self.__lftp_status_poll_retry_seconds = 1
-        self.__lftp_status_cache_expires_at = None
-        self.__lftp_status_poll_retry_active = False
         # Diagnostic-only lineage for the current PTY status poll.
         self._poll_trace = PollTrace()
         self.__child_resumes = ChildResumeOwner()
@@ -1042,10 +1020,9 @@ class Controller:
         )
 
         self._collisions.epoch += 1
-        self.__lftp_status_poll_retry_seconds, self.__lftp_status_cache_max_age_seconds = \
-            Controller.__lftp_status_refresh_timing(require_runtime_int(
-                config.controller.interval_ms_downloading_scan, "Controller.interval_ms_downloading_scan"
-            ))
+        self._lftp_status.configure(require_runtime_int(
+            config.controller.interval_ms_downloading_scan, "Controller.interval_ms_downloading_scan",
+        ))
         self.__updater = ModelUpdater(self, archive_trace=self.__archive_trace)
         self.__updater.sync_persist_to_all_builders()
 
@@ -1313,10 +1290,8 @@ class Controller:
     def __invalidate_lftp_status_for_queue(self) -> None:
         # Let any old poll finish in PTY order, but use a poll submitted behind
         # this Queue to observe its lifecycle.
-        self.__lftp_owner.discard_status()
+        self.__lftp_owner.discard_status(refresh=True)
         self._poll_trace.correlation = None
-        self.__next_lftp_status_poll_at = None
-        self.__lftp_idle_status_authoritative = False
 
     def __incoming_recovery_flow_recorder(
             self, file_id: object, operation_sequence: object,
@@ -1385,9 +1360,9 @@ class Controller:
         tokens = self.__scan_authority_tokens
         scanner = self.__local_scan_process
         return ChildResumeEvidence(
-            self.__child_resume_controls(scope, file_id), self.__last_lftp_statuses, self.__private_status_census_snapshot,
-            self.__lftp_status_cache_expires_at, self.__progress_publication_epoch,
-            getattr(self.__lftp, "last_status_poll_healthy", False) is True and not self.__lftp_status_poll_retry_active,
+            self.__child_resume_controls(scope, file_id), self._lftp_status.rows, self.__private_status_census_snapshot,
+            self._lftp_status.expires_at, self.__progress_publication_epoch,
+            getattr(self.__lftp, "last_status_poll_healthy", False) is True and not self._lftp_status.retry_active,
             pair in self.__reconciled_local_path_pair_ids, pair in self.__reconciled_remote_path_pair_ids,
             tokens["local"].get(pair), tokens["remote"].get(pair), (scanner.session_token, scanner.generation),
         )
@@ -1522,8 +1497,7 @@ class Controller:
         # when the previous idle poll is still within its
         # cooldown.  Retire that cached deadline so the next
         # model update observes the new LFTP state promptly.
-        self.__next_lftp_status_poll_at = None
-        self.__lftp_idle_status_authoritative = False
+        self._lftp_status.refresh_at()
         # If the prior acknowledgement was never observable,
         # this successful explicit retry resets the bounded
         # ambiguity window. Beyond that window Queue is
@@ -1867,9 +1841,9 @@ class Controller:
             self.logger.warning("Unable to retain child resume authority", exc_info=True)
 
     def __schedule_lftp_stop_poll(self, stop: StopSettlement) -> None:
-        self.__next_lftp_status_poll_at = stop.observation_retry_at(
-            self.__next_lftp_status_poll_at, self.__lftp_owner.status_future is not None,
-            getattr(self, "_Controller__lftp_status_poll_retry_seconds", 1), datetime.now(),
+        self._lftp_status.next_poll_at = stop.observation_retry_at(
+            self._lftp_status.next_poll_at, self.__lftp_owner.status_future is not None,
+            self._lftp_status.retry_seconds, datetime.now(),
         )
 
     def __begin_lftp_stop_poll(self, stop: StopSettlement) -> None:
@@ -1878,8 +1852,7 @@ class Controller:
             self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
             self.__retire_lftp_status_future_locked()
             stop.begin_observing(self.__progress_publication_epoch, now)
-        self.__next_lftp_status_poll_at = None
-        self.__lftp_idle_status_authoritative = False
+        self._lftp_status.refresh_at()
 
     def __rollback_lftp_operation(self, operation: _LftpOperation, completion: LftpCompletion,
                                   predecessor_failed: bool) -> None:
@@ -1924,9 +1897,8 @@ class Controller:
             self.__restore_lftp_reconfigure_request()
         if stop is not None and stop.callbacks is not None and not restore_pending:
             self.__settle_stop_callbacks(operation, False, *completion.stop_failure(operation.future.cancelled()))
-        self.__next_lftp_status_poll_at = None
+        self._lftp_status.refresh_at()
         self._poll_trace.correlation = None
-        self.__lftp_idle_status_authoritative = False
 
     def _take_lftp_status_poll_correlation(self) -> Optional[str]:
         return self._poll_trace.take()
@@ -2016,7 +1988,7 @@ class Controller:
             self.__clear_lftp_status_authority()
             # The updater applies its normal bounded retry cadence to worker failure.
             self.logger.warning("Asynchronous lftp status poll failed: %s", exc)
-            return list(getattr(self, "_Controller__last_lftp_statuses", None) or []), False
+            return list(self._lftp_status.rows or []), False
 
     def __clear_lftp_status_authority(self) -> None:
         self.__private_status_census_snapshot = None
@@ -2242,9 +2214,8 @@ class Controller:
                         replacement.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
                         replacement.start()
                         replacement.prime(active_files)
-                        self.__next_lftp_status_poll_at = None
+                        self._lftp_status.refresh_at()
                         self._poll_trace.correlation = None
-                        self.__lftp_idle_status_authoritative = False
         except Exception:
             if configuring:
                 # Marker replay uses Controller pair IDs and must see the previous mapping.
@@ -2755,7 +2726,7 @@ class Controller:
                                if file_id != ignored_deferred_move_file_id)
             pending_ids.update(self.__pending_auto_purge_file_ids)
         file_ids.update(file_id for file_id in pending_ids if self.__file_id_targets_path_pair(file_id, pair_id))
-        for status in self.__last_lftp_statuses or []:
+        for status in self._lftp_status.rows or []:
             if getattr(status, "path_pair_id", None) == pair_id and getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
                 file_ids.add(status.file_id)
         with self.__command_state_lock() if publication_controls is None else nullcontext():
@@ -2879,8 +2850,7 @@ class Controller:
         with self.__lftp_reconfigure_lock:
             self.__lftp_reconfigure_requested = True
         self._poll_trace.correlation = None
-        self.__lftp_idle_status_authoritative = False
-        self.__next_lftp_status_poll_at = None
+        self._lftp_status.refresh_at()
         self.wake_process()
 
     def wake_process(self) -> None:
@@ -2962,7 +2932,7 @@ class Controller:
                 if callable(pending) and pending() is True:
                     return True
             if any(status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
-                   for status in self.__last_lftp_statuses or ()):
+                   for status in self._lftp_status.rows or ()):
                 return True
             return (self.__lftp_owner.has_pending_work() or self._collisions.has_pending_work()
                     or busy(self.__path_pair_refresh_lock, lambda: self.__path_pair_refresh_requested)
@@ -2983,9 +2953,9 @@ class Controller:
             )
             if deadline is not None:
                 delay = min(delay, max(0.0, deadline - time.monotonic()))
-            next_lftp_poll = self.__next_lftp_status_poll_at
-            if next_lftp_poll is not None and not self.__lftp_idle_status_authoritative and \
-                    not self.__lftp_status_poll_retry_active and not self.__lftp_reconfigure_requested and \
+            next_lftp_poll = self._lftp_status.next_poll_at
+            if next_lftp_poll is not None and not self._lftp_status.idle_authoritative and \
+                    not self._lftp_status.retry_active and not self.__lftp_reconfigure_requested and \
                     self.__lftp_owner.status_future is None and self.__uses_async_lftp_owner():
                 # Another active wake can arrive just before a healthy poll is
                 # due. Wait only for the remaining time without spinning on
@@ -2997,9 +2967,9 @@ class Controller:
         now = datetime.now()
         now_monotonic = time.monotonic()
         delays = [self._IDLE_HEALTH_INTERVAL_SECONDS]
-        next_lftp_poll = self.__next_lftp_status_poll_at
+        next_lftp_poll = self._lftp_status.next_poll_at
         if next_lftp_poll is None:
-            if not self.__lftp_idle_status_authoritative:
+            if not self._lftp_status.idle_authoritative:
                 delays.append(0.0)
         else:
             delays.append(max(0.0, (next_lftp_poll - now).total_seconds()))
@@ -3113,7 +3083,7 @@ class Controller:
             return {}
         lifecycle_epochs = getattr(self, "_Controller__transfer_lifecycle_epochs", {})
         candidates = handoff.current_owners(
-            self.__model, self.__last_lftp_statuses, self.__progress_publication_epoch,
+            self.__model, self._lftp_status.rows, self.__progress_publication_epoch,
             time.monotonic_ns(), lambda file_id: lifecycle_epochs.get(file_id, 0),
         )
         owners = {}
@@ -3141,9 +3111,9 @@ class Controller:
             # Compare the paths actually installed before carrying any published owner.
             with self.__model_lock:
                 if isinstance(previous, PathPairRuntime) and isinstance(evidence, _PositiveStatusRows) and \
-                        evidence.publication_epoch == previous_epoch and evidence.statuses is self.__last_lftp_statuses:
+                        evidence.publication_epoch == previous_epoch and evidence.statuses is self._lftp_status.rows:
                     self.__path_pair_progress_handoff = PathPairProgressHandoff.capture(
-                        evidence, evidence.accepted_ns + self.__lftp_status_cache_max_age_seconds * 1_000_000_000,
+                        evidence, evidence.accepted_ns + self._lftp_status.max_age_seconds * 1_000_000_000,
                         self.__model, previous.paths, self.__capture_path_pair_runtime().paths,
                     )
                 owners = self._path_pair_refresh_display_owners()
@@ -4764,7 +4734,7 @@ class Controller:
         scope = PlacementCommandScope.retry(name, pair_id, retry_root_logical_scopes(name, *paths.roots))
         fence = self._placement_fence(scope)
         file_id = fence.child_id
-        idle_statuses = self.__last_lftp_statuses
+        idle_statuses = self._lftp_status.rows
         scanner = self.__local_scan_process
         scanner_session = scanner.session_token
         peers = tuple(root for key, pair in self.__path_pairs_by_id.items() if key != pair_id and pair.enabled
@@ -4789,7 +4759,7 @@ class Controller:
                 raise retirement_journal.CopyRecoveryPermitUnavailable(errno.EAGAIN, "copy recovery permit busy")
             return (len(controls.queued) <= 64 and fence.is_current()
                     and not controls.stopped(name, pair_id) and not controls.overlaps(scope)
-                    and self.__lftp_idle_status_authoritative and self.__last_lftp_statuses is idle_statuses
+                    and self._lftp_status.idle_authoritative and self._lftp_status.rows is idle_statuses
                     and self.__local_scan_process is scanner and scanner.session_token == scanner_session)
 
         def accept(proof: retirement_journal.PreparedCopyRecovery) -> bool:
@@ -5566,10 +5536,10 @@ class Controller:
         command = intent.command
         if command is None:
             return False
-        expires = getattr(self, "_Controller__lftp_status_cache_expires_at", None)
-        statuses = getattr(self, "_Controller__last_lftp_statuses", None)
+        expires = getattr(getattr(self, "_lftp_status", None), "expires_at", None)
+        statuses = getattr(getattr(self, "_lftp_status", None), "rows", None)
         healthy = getattr(self.__lftp, "last_status_poll_healthy", False) is True and \
-            not self.__lftp_status_poll_retry_active
+            not self._lftp_status.retry_active
         requires_idle = command.retry_move_guard is not None or command.retry_move_census is not None
         native_owner = self.__uses_async_lftp_owner()
         new_view = (statuses is not intent.admitted_statuses or
@@ -6416,12 +6386,12 @@ class Controller:
                 not self.is_path_pair_reconciled(file.path_pair_id):
             return "Final move reset requires current local and remote scans"
 
-        status_cache_expires_at = getattr(self, "_Controller__lftp_status_cache_expires_at", None)
-        current_status_authority = bool(getattr(self, "_Controller__lftp_idle_status_authoritative", False)) or (
+        status_cache_expires_at = getattr(getattr(self, "_lftp_status", None), "expires_at", None)
+        current_status_authority = bool(getattr(getattr(self, "_lftp_status", None), "idle_authoritative", False)) or (
             isinstance(status_cache_expires_at, datetime) and datetime.now() <= status_cache_expires_at
         )
         if getattr(self.__lftp, "last_status_poll_healthy", False) is not True or \
-                bool(getattr(self, "_Controller__lftp_status_poll_retry_active", False)) or \
+                bool(getattr(getattr(self, "_lftp_status", None), "retry_active", False)) or \
                 not current_status_authority:
             return "Final move reset requires current transfer status"
         if file.file_id in self.__model_builder.get_unresolved_staging_collision_file_ids() or \
@@ -6435,14 +6405,14 @@ class Controller:
         return None
 
     def __has_current_lftp_ownership_census(self) -> bool:
-        statuses = self.__last_lftp_statuses
-        expiry = self.__lftp_status_cache_expires_at
+        statuses = self._lftp_status.rows
+        expiry = self._lftp_status.expires_at
         current = isinstance(expiry, datetime) and datetime.now() <= expiry
         # An empty same-epoch census remains authoritative while the single
         # backend owner is idle. Dispatch and lifecycle advance retire it.
-        idle = self.__lftp_idle_status_authoritative and statuses == []
+        idle = self._lftp_status.idle_authoritative and statuses == []
         return (isinstance(statuses, list) and (current or idle) and
-                getattr(self.__lftp, "last_status_poll_healthy", False) is True and not self.__lftp_status_poll_retry_active and
+                getattr(self.__lftp, "last_status_poll_healthy", False) is True and not self._lftp_status.retry_active and
                 self.__lftp_owner.status_future is None and
                 (not isinstance(self.__lftp, Lftp) or self._has_current_complete_lftp_membership(statuses)) and
                 all(status.path_pair_id in self.__path_pairs_by_id for status in statuses))
@@ -6488,7 +6458,7 @@ class Controller:
             return False
         try:
             roots = self.__child_census_roots()
-            inventory = child_census_inventory(self.__last_lftp_statuses, roots)
+            inventory = child_census_inventory(self._lftp_status.rows, roots)
             if inventory is None:
                 return False
             mounts = self.__linux_mountinfo_roots()
@@ -6786,7 +6756,7 @@ class Controller:
             subject = hashlib.sha256(file.file_id.encode("utf-8")).hexdigest()
             held_scan = self.get_retry_move_claim_observation(subject)["state"] == "equal"
 
-        statuses = getattr(self, "_Controller__last_lftp_statuses", None)
+        statuses = getattr(getattr(self, "_lftp_status", None), "rows", None)
         active = {
             ModelFile.build_file_id(name, pair) for name, pair, _ in
             (*self.__active_downloading_file_names, *self.__active_extracting_file_names)
@@ -6818,14 +6788,14 @@ class Controller:
         elif self.__is_explicitly_stopped(file.full_path, file.path_pair_id):
             refusal = "target_stopped"
 
-        expires_at = getattr(self, "_Controller__lftp_status_cache_expires_at", None)
+        expires_at = getattr(getattr(self, "_lftp_status", None), "expires_at", None)
         return RetryMoveCollisionEvidence(
             held_scan, refusal, active, statuses,
             self.__lftp_owner.status_future is not None,
             getattr(self.__lftp, "last_status_poll_healthy", False) is True and
-            not bool(getattr(self, "_Controller__lftp_status_poll_retry_active", False)),
+            not bool(getattr(getattr(self, "_lftp_status", None), "retry_active", False)),
             not isinstance(expires_at, datetime) or datetime.now() > expires_at,
-            getattr(self, "_Controller__lftp_idle_status_authoritative", False) is True,
+            getattr(getattr(self, "_lftp_status", None), "idle_authoritative", False) is True,
             self.__uses_async_lftp_owner(), self.remote_delete_lifecycle_token(file),
             getattr(self, "_Controller__progress_publication_epoch", 0),
             getattr(self, "_Controller__status_diagnostic_snapshot", None),
@@ -6838,7 +6808,7 @@ class Controller:
         ) and not any(operation.action != "status" for operation in self.__lftp_owner.operations())
 
     def __request_retry_move_status_poll(self, now: datetime) -> None:
-        self.__next_lftp_status_poll_at = now
+        self._lftp_status.next_poll_at = now
 
     def __capture_retry_collision_target(
             self, file: ModelFile, scanner: ScannerProcess, pair: PathPair, staging: str,
@@ -6872,7 +6842,7 @@ class Controller:
         with scanner.root_scan_admission_lock:
             target = self.__capture_retry_collision_target(file, scanner, pair, staging)
         return RetryFirstClaim(
-            command, target, scanner, self.__last_lftp_statuses, self.__progress_publication_epoch,
+            command, target, scanner, self._lftp_status.rows, self.__progress_publication_epoch,
         ) if target is not None else None
 
     def __prepare_retry_first_claim(
@@ -7043,7 +7013,7 @@ class Controller:
         if command.retry_move_guard is not None:
             self.__retry_moves.arm_guarded_poll(
                 claim, self._collisions.comparison, self.__retry_move_incarnation,
-                self.__lftp_status_cache_expires_at, self.__lftp_status_poll_retry_seconds,
+                self._lftp_status.expires_at, self._lftp_status.retry_seconds,
             )
         if claim.pair_id is not None:
             try:
@@ -7444,8 +7414,7 @@ class Controller:
                                     name, staging_path, error_text)
             return False
         self.__startup_recovery_owners.admit(file_id, name, pair_id)
-        self.__next_lftp_status_poll_at = None
-        self.__lftp_idle_status_authoritative = False
+        self._lftp_status.refresh_at()
         self.logger.info("Recovered interrupted download '%s' from '%s'", name, staging_path)
         return True
 
@@ -8359,7 +8328,7 @@ class Controller:
         return idle_stop_confirmed(
             getattr(self, "_Controller__private_status_census_snapshot", None),
             getattr(self, "_Controller__progress_publication_epoch", 0),
-            getattr(self, "_Controller__lftp_idle_status_authoritative", False),
+            getattr(getattr(self, "_lftp_status", None), "idle_authoritative", False),
         )
 
     def __has_pending_saved_folder_stop(self, file_id: str, folder: tuple[str, tuple[str, str]] | None) -> bool:
@@ -8378,7 +8347,7 @@ class Controller:
                               for command in self.__command_queue.queue)
         return pending and not any(
             status.file_id == file_id and status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
-            for status in self.__last_lftp_statuses or ()
+            for status in self._lftp_status.rows or ()
         )
 
     def __process_stop_command(
@@ -8509,8 +8478,7 @@ class Controller:
         else:
             self.__consume_pending_completion_transaction(file_id)
             self.__advance_transfer_lifecycle(file_id)
-            self.__next_lftp_status_poll_at = None
-            self.__lftp_idle_status_authoritative = False
+            self._lftp_status.refresh_at()
             stop_trace.transition(self.__context,
                 file_id, source="stop", marker_before=admission.marker_before, marker_after=True,
                 backend_outcome="success", marker_observed=True, rejection_reason="none",
@@ -8572,8 +8540,7 @@ class Controller:
             )
             # Require the next status publication to observe this exact Stop.
             self.__advance_transfer_lifecycle(file_id, explicit_stop=True)
-            self.__next_lftp_status_poll_at = None
-            self.__lftp_idle_status_authoritative = False
+            self._lftp_status.refresh_at()
             self.__record_command_breadcrumb(
                 command=command, message="command_dispatched",
                 details={"command": "STOP", "mode": StopRoute.TRANSFER.value}, file=file,
@@ -8677,7 +8644,7 @@ class Controller:
         owned_ids = self.__pending_queues.keys() | self.__deferred_queue_intents.keys()
         owned_ids.update(ModelFile.build_file_id(name, pair) for name, pair, _ in self.__active_downloading_file_names)
         owned_ids.update(
-            status.file_id for status in (self.__last_lftp_statuses or ())
+            status.file_id for status in (self._lftp_status.rows or ())
             if getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
         )
         busy = file_id in owned_ids or self.__has_queued_queue_command(file_id)
@@ -9601,7 +9568,7 @@ class Controller:
         ownership = QueueOwnership.capture(
             file, self.__pending_queues.get(file.file_id), recovering=startup_recovery_owns_request,
             stop_boundary=stop_boundary, pending_completion=pending_completion_recovery,
-            pending_timeout=max(1, getattr(self, "_Controller__lftp_status_cache_max_age_seconds", 3)),
+            pending_timeout=max(1, getattr(getattr(self, "_lftp_status", None), "max_age_seconds", 3)),
         )
         staging_owner = deferred_queue_intent if deferred_queue_intent is not None and \
             deferred_queue_intent.staging_scan_wait is not None else None
@@ -10193,10 +10160,10 @@ class Controller:
         def status() -> tuple[int, ...] | str:
             lftp = getattr(self, "_Controller__lftp", None)
             return status_counts(
-                getattr(self, "_Controller__last_lftp_statuses", None), getattr(self, "_Controller__lftp_status_cache_expires_at", None),
+                self._lftp_status.rows, self._lftp_status.expires_at,
                 getattr(lftp, "last_status_poll_healthy", False) is True and
-                getattr(self, "_Controller__lftp_status_poll_retry_active", None) is False,
-                getattr(self, "_Controller__lftp_idle_status_authoritative", None) is True,
+                self._lftp_status.retry_active is False,
+                self._lftp_status.idle_authoritative is True,
                 self.__lftp_owner.status_future is not None, self.__complete_lftp_membership_states,
             )
 

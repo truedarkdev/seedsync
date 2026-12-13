@@ -16,6 +16,7 @@ class TestBreadcrumbTraceHandler(BaseTestWebApp):
     def _make_move_probe(self):
         controller = Controller.__new__(Controller)
         controller._Controller__context = self.context
+        controller._Controller__local_scan_process = None
         controller._Controller__archive_trace = ArchiveTrace(self.context.logger, "controller")
         controller._Controller__archive_trace.selector = None
         controller.logger = self.context.logger

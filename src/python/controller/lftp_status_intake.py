@@ -1,5 +1,6 @@
 """Decide which LFTP status observation an updater tick can use."""
 
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Callable, Literal, NamedTuple, Sequence
 
@@ -29,29 +30,17 @@ class LftpStatusPollRequest(NamedTuple):
     reason: _PollReason
 
 
-def select_status_poll_request(
-        now: datetime, *, manual_refresh: bool, scan_wake: bool, idle_authoritative: bool,
-        next_poll_at: datetime | None, has_cached_rows: bool, backend_healthy: bool, retry_active: bool,
-) -> LftpStatusPollRequest:
-    if manual_refresh:
-        return LftpStatusPollRequest(True, "manual_retry_claim")
-    if scan_wake:
-        return LftpStatusPollRequest(True, "active_scan_lftp_transition")
-    if next_poll_at is None and not idle_authoritative:
-        return LftpStatusPollRequest(True, "no_idle_authority")
-    if next_poll_at is not None and now >= next_poll_at:
-        return LftpStatusPollRequest(True, "cadence_due")
-    return LftpStatusPollRequest(
-        has_cached_rows and not backend_healthy and not retry_active, "unhealthy_cached_status",
-    )
-
-
 class LftpStatusObservation(NamedTuple):
     kind: _ObservationKind
     polled_rows: list[LftpJobStatus] | None = None
     completed: bool = False
     finished_at: datetime | None = None
     error: Exception | None = None
+
+    @property
+    def settled(self) -> bool:
+        # A failed read can schedule a retry without returning a snapshot.
+        return self.completed or self.error is not None
 
 
 def observe_status_poll(
@@ -79,29 +68,12 @@ def observe_status_poll(
         return LftpStatusObservation("error", rows, snapshot is not None, error=error)
 
 
-class LftpStatusCachePolicy(NamedTuple):
-    rows: list[LftpJobStatus] | None
-    idle_authoritative: bool
-    retry_active: bool
-    expires_at: datetime | None
-    max_age_seconds: int
-    retry_seconds: int
-    repeat_from_healthy_cache: bool
-
-
-class LftpStatusCacheUpdate(NamedTuple):
-    idle_authoritative: bool
-    retry_active: bool | None
-    next_poll_at: datetime | None
-    expires_at: datetime | None = None
-    retry_delay: timedelta | None = None
-
-
 class LftpStatusIntake(NamedTuple):
     source: LftpStatusSource
     rows: list[LftpJobStatus]
     observation: LftpStatusObservation
-    cache_update: LftpStatusCacheUpdate | None = None
+    retry_delay: timedelta | None = None
+    recovered: bool = False
 
     @property
     def fresh(self) -> bool:
@@ -120,51 +92,88 @@ class LftpStatusIntake(NamedTuple):
         return self.observation.completed and self.fresh_healthy
 
 
-def select_status_intake(
-        observation: LftpStatusObservation, cache: LftpStatusCachePolicy,
-        *, is_stopped: Callable[[str, str | None], bool] | None = None,
-) -> LftpStatusIntake:
-    kind = observation.kind
-    cached = cache.rows
-    rows = observation.polled_rows if observation.polled_rows is not None else []
-    if kind == "not_due":
-        source = "cached_retry" if cached else "cached_idle" if cache.idle_authoritative else "retry_empty"
-        return LftpStatusIntake(source, cached or [], observation)
-    if kind == "inflight":
-        # A filtered cache cannot establish absence or change its provenance.
-        source = "cached_inflight" if cached else "inflight_empty"
-        rows = [row for row in cached if not is_stopped(row.name, row.path_pair_id)] \
-            if cached and callable(is_stopped) else list(cached or ())
-        return LftpStatusIntake(
-            source, rows, observation, LftpStatusCacheUpdate(False, None, None),
-        )
-    if kind == "legacy_stop":
-        return LftpStatusIntake("fresh_healthy", rows, observation)
+@dataclass
+class LftpStatusState:
+    """Keep poll deadlines and adopted status together on the Controller turn."""
 
-    finished_at = observation.finished_at
-    assert finished_at is not None
-    if kind == "healthy":
-        return LftpStatusIntake(
-            "fresh_healthy", rows, observation,
-            LftpStatusCacheUpdate(not rows, False, accepted_status_poll_deadline(finished_at, rows),
-                                  finished_at + timedelta(seconds=cache.max_age_seconds)),
+    rows: list[LftpJobStatus] | None = field(default_factory=list)
+    idle_authoritative: bool = False
+    next_poll_at: datetime | None = None
+    expires_at: datetime | None = None
+    retry_active: bool = False
+    retry_seconds: int = 1
+    max_age_seconds: int = 3
+    healthy_lease: tuple[datetime | None, int] | None = None
+
+    def configure(self, interval_ms: int) -> None:
+        self.retry_seconds = max(1, int(interval_ms / 1000))
+        self.max_age_seconds = self.retry_seconds * 3
+
+    def refresh_at(self, deadline: datetime | None = None) -> None:
+        self.idle_authoritative = False
+        self.next_poll_at = deadline
+
+    def request(self, now: datetime, *, manual_refresh: bool, scan_wake: bool,
+                backend_healthy: bool) -> LftpStatusPollRequest:
+        if manual_refresh:
+            return LftpStatusPollRequest(True, "manual_retry_claim")
+        if scan_wake:
+            return LftpStatusPollRequest(True, "active_scan_lftp_transition")
+        if self.next_poll_at is None and not self.idle_authoritative:
+            return LftpStatusPollRequest(True, "no_idle_authority")
+        if self.next_poll_at is not None and now >= self.next_poll_at:
+            return LftpStatusPollRequest(True, "cadence_due")
+        return LftpStatusPollRequest(
+            bool(self.rows) and not backend_healthy and not self.retry_active, "unhealthy_cached_status",
         )
 
-    if kind == "error":
-        source, rows = ("cached_error" if cached else "error_empty"), cached or []
-    else:
-        source = "cached_unhealthy" if cached else "fresh_unhealthy" if rows else "unhealthy_empty"
-        rows = cached or rows
-    retry = status_retry_delay(
-        finished_at, cache.retry_seconds,
-        alive_until=cache.expires_at if kind != "error" else None,
-        cached=cached or (), retry_active=cache.retry_active,
-        repeat_from_healthy_cache=cache.repeat_from_healthy_cache,
-    )
-    expires_at = finished_at + timedelta(seconds=cache.max_age_seconds) if source == "fresh_unhealthy" else None
-    return LftpStatusIntake(
-        source, rows, observation, LftpStatusCacheUpdate(False, True, finished_at + retry, expires_at, retry),
-    )
+    def consume(self, observation: LftpStatusObservation, epoch: int, *, current_epoch: int,
+                is_stopped: Callable[[str, str | None], bool] | None = None) -> LftpStatusIntake:
+        if observation.settled and epoch != current_epoch:
+            observation = LftpStatusObservation("inflight")
+        kind = observation.kind
+        cached = self.rows
+        rows = observation.polled_rows if observation.polled_rows is not None else []
+        if kind == "not_due":
+            source = "cached_retry" if cached else "cached_idle" if self.idle_authoritative else "retry_empty"
+            return LftpStatusIntake(source, cached or [], observation)
+        if kind == "inflight":
+            # A filtered cache cannot establish absence or change its provenance.
+            source = "cached_inflight" if cached else "inflight_empty"
+            rows = [row for row in cached if not is_stopped(row.name, row.path_pair_id)] \
+                if cached and callable(is_stopped) else list(cached or ())
+            self.refresh_at()
+            return LftpStatusIntake(source, rows, observation)
+        if kind == "legacy_stop":
+            return LftpStatusIntake("fresh_healthy", rows, observation)
+
+        finished_at = observation.finished_at
+        assert finished_at is not None
+        expiry = finished_at + timedelta(seconds=self.max_age_seconds)
+        if kind == "healthy":
+            recovered = self.retry_active
+            self.rows, self.expires_at = rows, expiry
+            self.healthy_lease = (expiry, epoch)
+            self.idle_authoritative = not rows
+            self.retry_active = False
+            self.next_poll_at = accepted_status_poll_deadline(finished_at, rows)
+            return LftpStatusIntake("fresh_healthy", rows, observation, recovered=recovered)
+
+        if kind == "error":
+            source, rows = ("cached_error" if cached else "error_empty"), cached or []
+        else:
+            source = "cached_unhealthy" if cached else "fresh_unhealthy" if rows else "unhealthy_empty"
+            rows = cached or rows
+        retry = status_retry_delay(
+            finished_at, self.retry_seconds, alive_until=self.expires_at if kind != "error" else None,
+            cached=cached or (), retry_active=self.retry_active,
+            repeat_from_healthy_cache=self.healthy_lease == (self.expires_at, current_epoch),
+        )
+        if source == "fresh_unhealthy":
+            self.rows, self.expires_at = rows, expiry
+        self.retry_active = True
+        self.refresh_at(finished_at + retry)
+        return LftpStatusIntake(source, rows, observation, retry_delay=retry)
 
 
 def accepted_status_poll_deadline(finished_at: datetime, rows: Sequence[LftpJobStatus]) -> datetime | None:

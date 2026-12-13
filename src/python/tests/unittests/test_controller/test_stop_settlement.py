@@ -104,7 +104,7 @@ def test_stop_handler_waits_for_backend_and_exact_post_stop_status(outcome, expe
                 # considers whether to consume this completed status future.
                 with persist.state_transaction():
                     controller._Controller__drain_lftp_operations()
-                assert controller._Controller__next_lftp_status_poll_at is None
+                assert controller._lftp_status.next_poll_at is None
                 assert controller._get_lftp_status_snapshot()[1] is True
             thread.join(1)
             assert not thread.is_alive()
@@ -196,11 +196,11 @@ def test_unknown_status_can_retry_and_settle_exactly_once():
                             remote_path='/unknown/target.bin', local_path='/stage/a')
     _settle(controller, [unknown], True, 3, 'complete_success', True)
     assert received == []
-    controller._Controller__next_lftp_status_poll_at = None
-    controller._Controller__lftp_idle_status_authoritative = True
+    controller._lftp_status.next_poll_at = None
+    controller._lftp_status.idle_authoritative = True
     controller._Controller__drain_lftp_operations()
-    assert controller._Controller__next_lftp_status_poll_at is not None
-    assert controller._Controller__lftp_idle_status_authoritative is True
+    assert controller._lftp_status.next_poll_at is not None
+    assert controller._lftp_status.idle_authoritative is True
     _settle(controller, [], True, 3, 'blank_empty', True)
     _settle(controller, [], True, 3, 'blank_empty', True)
     controller._Controller__drain_lftp_operations()
@@ -664,7 +664,7 @@ def test_actual_stop_pending_completion_requires_current_idle_census(proof, expe
     controller._Controller__lftp.backend_name = 'lftp'
     controller._Controller__lftp.kill.return_value = False
     controller._Controller__progress_publication_epoch = 4
-    controller._Controller__lftp_idle_status_authoritative = proof
+    controller._lftp_status.idle_authoritative = proof
     controller._Controller__private_status_census_snapshot = ((), True, True, 4 if proof else 3, None)
     app = WebAppBuilder(ht.context, controller, ht.auto_queue_persist, ht.auth_store).build()
     client = _WebTestApp(app, extra_environ={'HTTP_AUTHORIZATION': 'Bearer ' + ht.integration_admin_secret})

@@ -114,7 +114,7 @@ def test_fresh_download_start_copy_and_lifecycle_lock(tmp_path, monkeypatch, lis
             staged.parent.mkdir(parents=True, exist_ok=True)
             staged.write_bytes(b"abc")
             controller._Controller__lftp.status.return_value = [status]
-            controller._Controller__next_lftp_status_poll_at = None
+            controller._lftp_status.next_poll_at = None
             with monkeypatch.context() as patch:
                 patch.setattr(ModelFile, "detached_snapshot", observe_copy)
                 patch.setattr(controller, "_confirm_fresh_healthy_download_starts", observe_confirmation)
@@ -144,7 +144,7 @@ def test_fresh_download_start_copy_and_lifecycle_lock(tmp_path, monkeypatch, lis
                 else:
                     assert _settle_request(threads.submit(queue, "peer", peer_id), controller.process).status_code == 200
                 timestamp = persist.downloaded_timestamps[file_id]
-                controller._Controller__next_lftp_status_poll_at = None
+                controller._lftp_status.next_poll_at = None
                 controller.process()
                 assert persist.downloaded_timestamps[file_id] == timestamp
             path = str(tmp_path / "controller.persist")
@@ -170,7 +170,7 @@ def test_fresh_download_start_copy_and_lifecycle_lock(tmp_path, monkeypatch, lis
             peer_stage.parent.mkdir(exist_ok=True)
             peer_stage.write_bytes(b"x" * 20)
             controller._Controller__lftp.status.return_value = [status, _status(2, peer_pair, 20)]
-            controller._Controller__next_lftp_status_poll_at = None
+            controller._lftp_status.next_poll_at = None
             controller.process()
             scope = app.get(f"/server/model/v1/pairs/{peer_pair}/roots").json
             peer, = (row for row in scope["records"] if row["file_id"] == peer_id)

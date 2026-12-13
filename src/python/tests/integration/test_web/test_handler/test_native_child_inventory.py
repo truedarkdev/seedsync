@@ -137,7 +137,7 @@ def test_held_native_inventory_read_does_not_block_independent_stage_growth(tmp_
                     observed = output.stat().st_size
                     assert observed == count
                     controller._Controller__lftp.status.return_value = [_status(2, peer_pair, observed)]
-                    controller._Controller__next_lftp_status_poll_at = None
+                    controller._lftp_status.next_poll_at = None
                     deadline = time.monotonic() + 1
                     while time.monotonic() < deadline:
                         controller.process()

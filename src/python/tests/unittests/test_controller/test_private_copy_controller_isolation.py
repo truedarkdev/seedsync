@@ -378,9 +378,9 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
     builder = controller._Controller__model_builder
     builder.set_move_failed_files({target_id})
     status_deadline = datetime.now() + timedelta(seconds=30)
-    controller._Controller__lftp_status_cache_expires_at = status_deadline
-    controller._Controller__next_lftp_status_poll_at = status_deadline
-    controller._Controller__last_lftp_statuses = []
+    controller._lftp_status.expires_at = status_deadline
+    controller._lftp_status.next_poll_at = status_deadline
+    controller._lftp_status.rows = []
 
     held, release = Event(), Event()
     first_results, retry_results, peer_results, stop_results, times = [], [], [], [], []
@@ -464,7 +464,7 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
                 versions = []
                 for transferred in (15, 35, 60):
                     controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
-                    controller._Controller__next_lftp_status_poll_at = None
+                    controller._lftp_status.next_poll_at = None
                     deadline = time.monotonic() + 1
                     while time.monotonic() < deadline:
                         controller.process()
@@ -653,7 +653,7 @@ def test_held_collision_admission_keeps_peer_queue_and_progress_live(tmp_path, p
                 versions = []
                 for transferred in (15, 35, 60):
                     controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
-                    controller._Controller__next_lftp_status_poll_at = None
+                    controller._lftp_status.next_poll_at = None
                     due = time.monotonic() + 1
                     while time.monotonic() < due:
                         controller.process()
@@ -663,7 +663,7 @@ def test_held_collision_admission_keeps_peer_queue_and_progress_live(tmp_path, p
                             break
                         time.sleep(0.01)
                     else:
-                        cached = controller._Controller__last_lftp_statuses or []
+                        cached = controller._lftp_status.rows or []
                         pytest.fail(f"peer progress {transferred} did not publish while admission held: "
                                     f"polls={controller._Controller__lftp.status.call_count}, "
                                     f"cached={[status.file_id for status in cached]}, "
@@ -1007,7 +1007,7 @@ def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_que
                 versions = []
                 for transferred in (15, 35, 60):
                     controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
-                    controller._Controller__next_lftp_status_poll_at = None
+                    controller._lftp_status.next_poll_at = None
                     deadline = time.monotonic() + 1
                     while time.monotonic() < deadline:
                         controller.process()
@@ -1197,7 +1197,7 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
                 versions = []
                 for transferred in (15, 35, 60):
                     controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
-                    controller._Controller__next_lftp_status_poll_at = None
+                    controller._lftp_status.next_poll_at = None
                     due = time.monotonic() + 1
                     while time.monotonic() < due:
                         controller.process()

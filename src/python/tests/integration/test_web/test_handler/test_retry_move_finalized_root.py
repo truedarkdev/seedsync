@@ -415,15 +415,15 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         backend.kill = Mock(return_value=True)
         backend.raise_pending_error = Mock()
         controller._Controller__lftp = backend
-        controller._Controller__next_lftp_status_poll_at = datetime.now()
+        controller._lftp_status.next_poll_at = datetime.now()
         source.run_loop()
         local.run_loop()
         updater.update()
         controller._Controller__lftp_owner.status_future.result(timeout=3)
         for _ in range(5):
             updater.update()
-        assert controller._has_current_complete_lftp_membership(controller._Controller__last_lftp_statuses)
-        assert controller._Controller__lftp_idle_status_authoritative
+        assert controller._has_current_complete_lftp_membership(controller._lftp_status.rows)
+        assert controller._lftp_status.idle_authoritative
         selected = controller._Controller__model.get_file(file_id)
         assert selected.state is ModelFile.State.MOVE_FAILED and selected.explicitly_stopped
         assert selected.complete_local_coverage and not builder.has_unresolved_staging_collision(file_id)
@@ -443,9 +443,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         controller._Controller__reconciled_local_path_pair_ids.discard(pair)
 
         if case in ("expired-idle", "expired-unknown", "lost-census"):
-            controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+            controller._lftp_status.expires_at = datetime.now() - timedelta(seconds=1)
         if case == "expired-unknown":
-            controller._Controller__lftp_idle_status_authoritative = False
+            controller._lftp_status.idle_authoritative = False
         elif case == "lost-census":
             controller._Controller__private_status_census_snapshot = None
         elif case in ("pending-child", "unrelated-owner"):
@@ -1530,7 +1530,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 produced = time.monotonic()
                                 while time.monotonic() < produced + 1:
                                     if controller._Controller__lftp_owner.status_future is None:
-                                        controller._Controller__next_lftp_status_poll_at = datetime.now()
+                                        controller._lftp_status.next_poll_at = datetime.now()
                                     controller.process()
                                     if held_copy_retirement:
                                         scoped = app.get(f"/server/model/v1/pairs/{progress_pair}/roots").json
@@ -1548,7 +1548,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                     pytest.fail(f"same-pair browser model never published {transferred} bytes: "
                                                 f"{row}, status polls "
                                                 f"{backend._status_with_private_census.call_count}, "
-                                                f"accepted {controller._Controller__last_lftp_statuses}")
+                                                f"accepted {controller._lftp_status.rows}")
                                 assert (terminal_scan or fallback_stage_proof or stop_at_copy_mount_guard or not retry.done())
                                 assert not release.is_set()
                             assert versions[0] < versions[1] < versions[2]
@@ -1562,7 +1562,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 controller.process()
                             assert owner.status_future is None
                             assert controller._Controller__has_current_lftp_ownership_census()
-                            assert [status.file_id for status in controller._Controller__last_lftp_statuses] == [peer_id]
+                            assert [status.file_id for status in controller._lftp_status.rows] == [peer_id]
                             inspections = controller._Controller__retry_moves._proofs._work
                             reservations = controller._Controller__move_attempt_reservations
                             proof_work = inspections[file_id]
@@ -1586,7 +1586,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
 
                             backend._status_with_private_census.side_effect = held_peer_poll
                             try:
-                                controller._Controller__next_lftp_status_poll_at = datetime.now()
+                                controller._lftp_status.next_poll_at = datetime.now()
                                 controller.process()
                                 assert poll_started.wait(1)
                                 pending_status = owner.status_future
@@ -1807,9 +1807,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         assert proof_work.command is None and file_id not in inspections
                         assert payload_outcomes == ([409] if fallback_status_rejected else [200])
                         if fallback_status_overlap:
-                            assert selected_job in controller._Controller__last_lftp_statuses
+                            assert selected_job in controller._lftp_status.rows
                         if fallback_status_failed:
-                            assert controller._Controller__lftp_status_poll_retry_active
+                            assert controller._lftp_status.retry_active
                     if copy_mount_guard:
                         assert copy_mount_locks == [(False, False, False)]
                     if stage_digest_busy:
@@ -2256,7 +2256,7 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
         backend._status_with_private_census = Mock(return_value=([], True, True))
         backend.queue = Mock()
         controller._Controller__lftp = backend
-        controller._Controller__next_lftp_status_poll_at = datetime.now()
+        controller._lftp_status.next_poll_at = datetime.now()
         remote_scan.run_loop()
         local.run_loop()
         updater.update()
@@ -2265,7 +2265,7 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
             updater.update()
         assert pair not in controller._Controller__reconciled_local_path_pair_ids
         assert pair in controller._Controller__reconciled_remote_path_pair_ids
-        assert controller._has_current_complete_lftp_membership(controller._Controller__last_lftp_statuses)
+        assert controller._has_current_complete_lftp_membership(controller._lftp_status.rows)
         selected = controller._Controller__model.get_file(file_id)
         assert selected.state is ModelFile.State.MOVE_FAILED and not selected.explicitly_stopped
         proof = controller._Controller__current_local_root_scan_proof(selected)

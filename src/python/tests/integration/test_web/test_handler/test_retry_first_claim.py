@@ -245,9 +245,9 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
     persist.move_failure_counts[target] = Controller._Controller__MAX_MOVE_FAILURES
     builder.set_move_failed_files({target})
     status_deadline = datetime.now() + timedelta(seconds=30)
-    controller._Controller__lftp_status_cache_expires_at = status_deadline
-    controller._Controller__next_lftp_status_poll_at = status_deadline
-    controller._Controller__last_lftp_statuses = []
+    controller._lftp_status.expires_at = status_deadline
+    controller._lftp_status.next_poll_at = status_deadline
+    controller._lftp_status.rows = []
     census_armed, census_entered, census_release = Event(), Event(), Event()
     if case in ("renew-census", "unscoped-owner"):
         backend = Lftp.__new__(Lftp)
@@ -530,7 +530,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                             peer_stage.parent.mkdir(exist_ok=True)
                             peer_stage.write_bytes(b"x" * transferred)
                         controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
-                        controller._Controller__next_lftp_status_poll_at = None
+                        controller._lftp_status.next_poll_at = None
                         deadline = time.monotonic() + 1
                         while time.monotonic() < deadline:
                             controller_turn()
@@ -699,16 +699,16 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         active = _status(3, None, 15)
                         active.name = "collision/child"
                         backend.status.return_value = [active]
-                        controller._Controller__next_lftp_status_poll_at = None
+                        controller._lftp_status.next_poll_at = None
                         deadline = time.monotonic() + 2
-                        while active not in controller._Controller__last_lftp_statuses and time.monotonic() < deadline:
+                        while active not in controller._lftp_status.rows and time.monotonic() < deadline:
                             controller_turn()
                             time.sleep(0.01)
-                        assert active in controller._Controller__last_lftp_statuses
-                        assert controller._has_current_complete_lftp_membership(controller._Controller__last_lftp_statuses)
+                        assert active in controller._lftp_status.rows
+                        assert controller._has_current_complete_lftp_membership(controller._lftp_status.rows)
                         assert source.stat().st_ino == original_ino
                     elif case == "renew-census":
-                        controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+                        controller._lftp_status.expires_at = datetime.now() - timedelta(seconds=1)
                         census_armed.set()
                         release.set()
                         deadline = time.monotonic() + 2
@@ -873,18 +873,18 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     assert not list(later_stage.glob(".seedsync-retire-*"))
                     return
                 controller._Controller__lftp.status.return_value = []
-                controller._Controller__next_lftp_status_poll_at = None
+                controller._lftp_status.next_poll_at = None
                 scans[1].run_loop()
                 controller_turn()
                 if case == "renew-census":
                     census_armed.clear()
                     deadline = time.monotonic() + 2
-                    while controller._Controller__last_lftp_statuses != [] and time.monotonic() < deadline:
+                    while controller._lftp_status.rows != [] and time.monotonic() < deadline:
                         controller_turn()
                         time.sleep(0.01)
-                    assert controller._Controller__last_lftp_statuses == []
-                    assert controller._has_current_complete_lftp_membership(controller._Controller__last_lftp_statuses)
-                    controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+                    assert controller._lftp_status.rows == []
+                    assert controller._has_current_complete_lftp_membership(controller._lftp_status.rows)
+                    controller._lftp_status.expires_at = datetime.now() - timedelta(seconds=1)
                     census_entered.clear()
                     census_release.clear()
                     census_armed.set()

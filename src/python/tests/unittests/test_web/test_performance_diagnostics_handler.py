@@ -39,11 +39,9 @@ def _controller() -> Controller:
     controller._Controller__pending_command_dispatch_file_ids = set()
     controller._Controller__command_flow_lock = Lock()
     controller._Controller__command_processes = CommandProcesses(controller.wake_process, 1)
-    controller._Controller__last_lftp_statuses = []
-    controller._Controller__lftp_status_cache_expires_at = None
-    controller._Controller__lftp_status_poll_retry_active = False
     controller._poll_trace = PollTrace()
     controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
+    controller._lftp_status = controller._Controller__lftp_owner.status
     controller._Controller__lftp_reconfigure_lock = Lock()
     controller._Controller__lftp_reconfigure_requested = False
     controller._Controller__started = True
@@ -162,12 +160,12 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
 
     def test_lftp_status_requires_fresh_healthy_cache_without_pending_status_future(self):
         controller = _controller()
-        controller._Controller__last_lftp_statuses = [
+        controller._lftp_status.rows = [
             LftpJobStatus(-1, LftpJobStatus.Type.PGET, LftpJobStatus.State.QUEUED, "private-name", ""),
             LftpJobStatus(-2, LftpJobStatus.Type.GET, LftpJobStatus.State.RUNNING, "another-private-name", ""),
         ]
-        controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=30)
-        controller._Controller__lftp_status_poll_retry_active = False
+        controller._lftp_status.expires_at = datetime.now() + timedelta(seconds=30)
+        controller._lftp_status.retry_active = False
         controller._Controller__lftp = SimpleNamespace(last_status_poll_healthy=False)
 
         unhealthy = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
@@ -180,7 +178,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         self.assertFalse(unproven["known"])
         self.assertEqual("status_membership_incomplete", unproven["reason"])
 
-        statuses = controller._Controller__last_lftp_statuses
+        statuses = controller._lftp_status.rows
         rows = tuple((status.file_id, status.path_pair_id, status.remote_path,
                       status.local_path, status.type, status.state, status.job_correlation)
                      for status in statuses)
@@ -197,13 +195,13 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         self.assertEqual(1, fresh["running"])
         self.assertNotIn("private-name", json.dumps(fresh))
 
-        controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
-        controller._Controller__lftp_idle_status_authoritative = True
+        controller._lftp_status.expires_at = datetime.now() - timedelta(seconds=1)
+        controller._lftp_status.idle_authoritative = True
         stale = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
         self.assertFalse(stale["known"])
         self.assertEqual("status_cache_expired_or_missing", stale["reason"])
 
-        controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=30)
+        controller._lftp_status.expires_at = datetime.now() + timedelta(seconds=30)
         controller._Controller__lftp_owner._status = LftpStatusPoll(Future())
         inflight = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
         self.assertFalse(inflight["known"])
@@ -212,9 +210,9 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
     def test_idle_status_keeps_only_the_current_complete_empty_census(self):
         controller = _controller()
         controller._Controller__lftp = SimpleNamespace(last_status_poll_healthy=True)
-        controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(minutes=5)
+        controller._lftp_status.expires_at = datetime.now() - timedelta(minutes=5)
         controller._Controller__progress_publication_epoch = 7
-        statuses = controller._Controller__last_lftp_statuses
+        statuses = controller._lftp_status.rows
         poll = "idle-poll"
         census = ((), True, True, 7, poll)
         controller._Controller__private_status_census_snapshot = census
@@ -226,7 +224,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
             return controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
 
         self.assertEqual("status_cache_expired_or_missing", status()["reason"])
-        controller._Controller__lftp_idle_status_authoritative = True
+        controller._lftp_status.idle_authoritative = True
         idle = status()
         self.assertTrue(idle["known"])
         self.assertEqual((0, 0), (idle["queued"], idle["running"]))
@@ -240,19 +238,19 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         controller._Controller__model = MagicMock()
         controller._Controller__model_lock = RLock()
         controller.request_lftp_reconfigure()
-        self.assertFalse(controller._Controller__lftp_idle_status_authoritative)
+        self.assertFalse(controller._lftp_status.idle_authoritative)
         self.assertEqual("status_cache_expired_or_missing", status()["reason"])
 
     def test_status_count_budget_does_not_limit_transfer_membership_authority(self):
         controller = _controller()
         controller._Controller__lftp = SimpleNamespace(last_status_poll_healthy=True)
-        controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=30)
+        controller._lftp_status.expires_at = datetime.now() + timedelta(seconds=30)
         statuses = [
             LftpJobStatus(index, LftpJobStatus.Type.PGET, LftpJobStatus.State.QUEUED, f"peer-{index}", "")
             for index in range(10_001)
         ]
         rows = tuple((status.file_id, None, None, None, status.type, status.state, None) for status in statuses)
-        controller._Controller__last_lftp_statuses = statuses
+        controller._lftp_status.rows = statuses
         controller._Controller__progress_publication_epoch = 4
         census = (rows, True, True, 4, "large-poll")
         controller._Controller__private_status_census_snapshot = census

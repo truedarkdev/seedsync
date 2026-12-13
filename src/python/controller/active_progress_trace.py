@@ -130,7 +130,7 @@ class ActiveProgressTrace:
         receipt = getattr(controller, "_Controller__status_diagnostic_cache", None)
         input_poll, age = None, None
         if isinstance(receipt, dict) and receipt.get("epoch") == epoch and \
-                receipt.get("statuses") is controller._Controller__last_lftp_statuses:
+                receipt.get("statuses") is controller._lftp_status.rows:
             input_poll = _poll(receipt.get("poll"))
             stamp = receipt.get("accepted_monotonic_ns")
             if input_poll is not None and type(stamp) is int and 0 <= stamp // 1_000_000 <= now:

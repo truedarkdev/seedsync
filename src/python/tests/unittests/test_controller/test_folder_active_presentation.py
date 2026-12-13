@@ -1,6 +1,7 @@
 import json
 import unittest
 
+from controller.lftp_status_intake import LftpStatusState
 from controller import ModelBuilder
 from system import SystemFile
 from lftp import LftpJobStatus
@@ -161,24 +162,24 @@ class NestedParentLeafState(unittest.TestCase):
                     [name for name, _pair, _pair_name in entries])
                 current = status(LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, LEAF_PATH, LIVE_BYTES)
                 controller._Controller__lftp.status.return_value = [current]
-                controller._Controller__lftp_status_cache_max_age_seconds = 30
+                controller._lftp_status.max_age_seconds = 30
                 updater = ModelUpdater(controller)
                 updater.update()
                 self.assertTrue(model.get_file(ROOT_ID).current_child_active)
                 from unittest.mock import patch
                 with patch.object(builder, "build_model", wraps=builder.build_model) as build:
-                    controller._Controller__next_lftp_status_poll_at = datetime.min
+                    controller._lftp_status.next_poll_at = datetime.min
                     updater.update()
                     self.assertEqual(0, build.call_count)
                 changed = status(LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, LEAF_PATH, 800)
                 controller._Controller__lftp.status.return_value = [changed]
                 with patch.object(builder, "build_model", wraps=builder.build_model) as build:
-                    controller._Controller__next_lftp_status_poll_at = datetime.min
+                    controller._lftp_status.next_poll_at = datetime.min
                     updater.update()
                     # Nested-status fallback predates this indicator.
                     self.assertEqual(1, build.call_count)
                 controller._get_lftp_status_snapshot = lambda: None
-                controller._Controller__next_lftp_status_poll_at = datetime.min
+                controller._lftp_status.next_poll_at = datetime.min
                 updater.update()
                 self.assertTrue(model.get_file(ROOT_ID).current_child_active)
                 controller._Controller__transfer_lifecycle_epochs = {current.file_id: 99}
@@ -186,7 +187,7 @@ class NestedParentLeafState(unittest.TestCase):
                 self.assertFalse(model.get_file(ROOT_ID).current_child_active)
                 controller._Controller__transfer_lifecycle_epochs = {}
                 controller._get_lftp_status_snapshot = lambda: ([current], True)
-                controller._Controller__next_lftp_status_poll_at = datetime.min
+                controller._lftp_status.next_poll_at = datetime.min
                 updater.update()
                 self.assertTrue(model.get_file(ROOT_ID).current_child_active)
                 controller._get_lftp_status_snapshot = lambda: None
@@ -194,24 +195,24 @@ class NestedParentLeafState(unittest.TestCase):
                 updater.update()
                 self.assertFalse(model.get_file(ROOT_ID).current_child_active)
                 controller._Controller__persist.stopped_file_names = set()
-                controller._Controller__next_lftp_status_poll_at = datetime.min
+                controller._lftp_status.next_poll_at = datetime.min
                 controller._get_lftp_status_snapshot = lambda: ([current], True)
                 updater.update()
                 self.assertTrue(model.get_file(ROOT_ID).current_child_active)
                 controller._get_lftp_status_snapshot = lambda: None
-                controller._Controller__lftp_status_cache_expires_at = datetime.min
+                controller._lftp_status.expires_at = datetime.min
                 updater.update()
                 self.assertFalse(model.get_file(ROOT_ID).current_child_active)
                 controller._get_lftp_status_snapshot = lambda: ([current], True)
-                controller._Controller__next_lftp_status_poll_at = datetime.min
+                controller._lftp_status.next_poll_at = datetime.min
                 updater.update()
                 self.assertTrue(model.get_file(ROOT_ID).current_child_active)
                 controller._get_lftp_status_snapshot = lambda: ([current], False)
-                controller._Controller__next_lftp_status_poll_at = datetime.min
+                controller._lftp_status.next_poll_at = datetime.min
                 updater.update()
                 self.assertFalse(model.get_file(ROOT_ID).current_child_active)
                 controller._get_lftp_status_snapshot = lambda: ([], True)
-                controller._Controller__next_lftp_status_poll_at = datetime.min
+                controller._lftp_status.next_poll_at = datetime.min
                 updater.update()
                 self.assertFalse(model.get_file(ROOT_ID).current_child_active)
             finally:
@@ -307,7 +308,7 @@ class NestedParentLeafState(unittest.TestCase):
                     [name for name, _pair, _pair_name in entries])
                 current = status(LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, LEAF_PATH, LIVE_BYTES)
                 controller._Controller__lftp.status.return_value = [current]
-                controller._Controller__lftp_status_cache_max_age_seconds = 30
+                controller._lftp_status.max_age_seconds = 30
                 updater = ModelUpdater(controller)
                 updater.update()
                 for process, root in ((local, tree(600)), (remote, tree(REMOTE_SIZE))):
@@ -318,13 +319,13 @@ class NestedParentLeafState(unittest.TestCase):
                         scanned_path_pair_ids={PAIR}, completed_path_pair_ids={PAIR},
                         is_scan_final=True, is_full_snapshot=True, full_snapshot_path_pair_ids={PAIR},
                         scan_started_at=datetime.now()))
-                controller._Controller__next_lftp_status_poll_at = datetime.min
+                controller._lftp_status.next_poll_at = datetime.min
                 updater.update()
-                controller._Controller__next_lftp_status_poll_at = datetime.min
+                controller._lftp_status.next_poll_at = datetime.min
                 updater.update()
                 self.assertTrue(model.get_file(ROOT_ID).current_child_active)
                 controller._Controller__lftp.status.return_value = []
-                controller._Controller__next_lftp_status_poll_at = datetime.min
+                controller._lftp_status.next_poll_at = datetime.min
                 updater.update()
                 self.assertFalse(model.get_file(ROOT_ID).current_child_active)
             finally:
@@ -359,7 +360,7 @@ class NestedParentLeafState(unittest.TestCase):
         row = status(LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, LEAF_PATH, LIVE_BYTES)
         controller = SimpleNamespace(_Controller__active_scan_process=SimpleNamespace(session_token="session"),
             _Controller__progress_publication_epoch=4, _Controller__transfer_lifecycle_epochs={row.file_id: 2},
-            _Controller__lftp_status_cache_expires_at=datetime.now() + timedelta(seconds=30),
+            _lftp_status=LftpStatusState(expires_at=datetime.now() + timedelta(seconds=30)),
             _Controller__prev_downloading_file_names={(row.name, PAIR, None)},
             _Controller__malformed_status_only_file_ids=set(),
             _Controller__is_explicitly_stopped=lambda *_: False)
@@ -368,8 +369,8 @@ class NestedParentLeafState(unittest.TestCase):
         controller._Controller__progress_publication_epoch = 5
         self.assertEqual({}, witnesses())
         controller._Controller__progress_publication_epoch = 4
-        controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+        controller._lftp_status.expires_at = datetime.now() - timedelta(seconds=1)
         self.assertEqual({}, witnesses())
-        controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=30)
+        controller._lftp_status.expires_at = datetime.now() + timedelta(seconds=30)
         controller._Controller__is_explicitly_stopped = lambda *_: True
         self.assertEqual({}, witnesses())

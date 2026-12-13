@@ -248,7 +248,7 @@ class TestRetirementRecovery(unittest.TestCase):
                             journal_parent_stat.st_dev, journal_parent_stat.st_ino):
                         raise OSError(errno.EINVAL, "directory sync unsupported")
                     return original_fsync(descriptor)
-                self.controller._Controller__next_lftp_status_poll_at = None
+                self.controller._lftp_status.next_poll_at = None
                 builder.request_rebuild()
                 with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]), \
                         patch("controller.controller.os.fsync", side_effect=unsupported_journal_sync):
@@ -256,7 +256,7 @@ class TestRetirementRecovery(unittest.TestCase):
                 self.assertNotIn("item", self.controller._Controller__persist.downloaded_file_names)
                 self.assertNotIn("item", self.controller._Controller__persist.final_move_succeeded_file_names)
                 self.assertTrue(claim.exists())
-                self.controller._Controller__next_lftp_status_poll_at = None
+                self.controller._lftp_status.next_poll_at = None
                 builder.request_rebuild()
                 with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
                     ModelUpdater(self.controller).update()

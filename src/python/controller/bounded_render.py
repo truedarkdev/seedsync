@@ -111,7 +111,7 @@ def _prepare_stop_peer(controller, model, builder, stopped_id, accepted, jobs, *
 
 def _current_stop_peer(controller, model, builder, witness, *, allow_counterless_base=False):
     """Validate the existing carry until a new status poll or a changed authority."""
-    if (witness is None or witness.accepted.rows is not controller._Controller__last_lftp_statuses
+    if (witness is None or witness.accepted.rows is not controller._lftp_status.rows
             or witness.command_sequence != controller._Controller__command_flow_sequence
             or witness.path_generation != controller._Controller__path_pair_refresh_generation
             or witness.collision_epoch != controller._collisions.epoch
@@ -148,7 +148,7 @@ class OrdinaryStopPeerProgress:
         controller = self._controller
         epoch = controller._Controller__progress_publication_epoch
         if (get_ident() != self._owner_thread or evidence is None or evidence.publication_epoch != epoch
-                or statuses is not evidence.statuses or statuses is not controller._Controller__last_lftp_statuses
+                or statuses is not evidence.statuses or statuses is not controller._lftp_status.rows
                 or not isinstance(statuses, list) or len(statuses) != 2
                 or len(evidence.identities) != 2):
             return
@@ -201,7 +201,7 @@ class OrdinaryStopPeerProgress:
         self._accepted = None
         controller = self._controller
         if (get_ident() != self._owner_thread or accepted is None
-                or accepted.rows is not controller._Controller__last_lftp_statuses
+                or accepted.rows is not controller._lftp_status.rows
                 or accepted.publication_epoch != controller._Controller__progress_publication_epoch
                 or not 0 <= monotonic_ns() - accepted.accepted_ns < 1_000_000_000
                 or not self._active_scan_current()):

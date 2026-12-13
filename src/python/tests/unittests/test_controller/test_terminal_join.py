@@ -216,13 +216,13 @@ def test_terminal_join_retains_fifteen_minutes_of_actual_status_ticks(tmp_path):
         # 9,000 real intake/update calls represent fifteen minutes at the
         # configured 100 ms active cadence, without waiting wall-clock time.
         for _ in range(9000):
-            controller._Controller__next_lftp_status_poll_at = datetime.min
+            controller._lftp_status.next_poll_at = datetime.min
             updater.update()
         late_start_sequence = private_capture_line_count(capture)
         late = tmp_path / "late"; late.mkdir()
         produce_regular_lineage(late)
         publish_scan()
-        controller._Controller__next_lftp_status_poll_at = datetime.min
+        controller._lftp_status.next_poll_at = datetime.min
         updater.update()
 
         move_fixture = _ControllerFixture()

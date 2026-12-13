@@ -46,9 +46,9 @@ def test_held_retry_collision_sidecar_read_keeps_peer_http_queue_and_progress_li
     persist.move_failure_counts[target] = Controller._Controller__MAX_MOVE_FAILURES
     builder.set_move_failed_files({target})
     status_deadline = datetime.now() + timedelta(seconds=30)
-    controller._Controller__lftp_status_cache_expires_at = status_deadline
-    controller._Controller__next_lftp_status_poll_at = status_deadline
-    controller._Controller__last_lftp_statuses = []
+    controller._lftp_status.expires_at = status_deadline
+    controller._lftp_status.next_poll_at = status_deadline
+    controller._lftp_status.rows = []
 
     web_fixture = web_fixtures.TestControllerHandler()
     web_fixture.setUp()
@@ -153,7 +153,7 @@ def test_held_retry_collision_sidecar_read_keeps_peer_http_queue_and_progress_li
                     versions = []
                     for transferred in (15, 35, 60):
                         controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
-                        controller._Controller__next_lftp_status_poll_at = None
+                        controller._lftp_status.next_poll_at = None
                         deadline = time.monotonic() + 1
                         while time.monotonic() < deadline:
                             controller_turn()

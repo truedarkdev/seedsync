@@ -96,7 +96,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
         backend._Lftp__net_socket_buffer = ""
         backend._status_with_private_census = Mock(return_value=([], True, True))
         controller._Controller__lftp = backend
-        controller._Controller__next_lftp_status_poll_at = datetime.now()
+        controller._lftp_status.next_poll_at = datetime.now()
         # A placement owner can still be preparing while Queue is requested.
         placement_token = controller._reserve_move_attempt(child_id)
         assert placement_token is not None
@@ -190,7 +190,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                 # Consume the real poll without also running the fixture's placement pass.
                 snapshot = controller._get_lftp_status_snapshot()
                 assert snapshot is not None and snapshot[1]
-                controller._Controller__last_lftp_statuses = snapshot[0]
+                controller._lftp_status.rows = snapshot[0]
                 assert controller._Controller__has_current_lftp_ownership_census()
                 controller._Controller__process_commands()
                 if case == "pending-poll-stop":

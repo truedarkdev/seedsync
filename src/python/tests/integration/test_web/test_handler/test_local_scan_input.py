@@ -114,7 +114,7 @@ def test_local_full_snapshot_admits_without_a_remote_tree_fingerprint(tmp_path, 
                 for count in (15, 35, 60):
                     output.write_bytes(b"x" * count)
                     controller._Controller__lftp.status.return_value = [_status(2, peer_pair, output.stat().st_size)]
-                    controller._Controller__next_lftp_status_poll_at = None
+                    controller._lftp_status.next_poll_at = None
                     deadline = time.monotonic() + 1
                     while time.monotonic() < deadline:
                         controller.process()

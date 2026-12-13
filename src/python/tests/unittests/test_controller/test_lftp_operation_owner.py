@@ -1,8 +1,11 @@
 import logging
+from datetime import datetime, timedelta
 from threading import Event, get_ident
 
 from controller.lftp_operation_owner import LftpCommand, LftpExecutionTrace, LftpOperationOwner
 from controller.lftp_operation_settlement import LftpCompletion, LftpQueueResult
+from controller.lftp_status_intake import LftpStatusObservation
+from lftp import LftpJobStatus
 
 
 def test_replacing_a_running_status_receipt_keeps_transport_order():
@@ -66,6 +69,30 @@ def test_completed_status_from_an_older_epoch_cannot_be_taken_again():
         assert owner.take_status(owner.completed_status(), 8) == "accepted"
     finally:
         owner.shutdown(lambda: None, None, 3, logging.getLogger(__name__))
+
+
+def test_status_owner_keeps_healthy_rows_and_renews_only_current_poll_authority():
+    owner = LftpOperationOwner(lambda: None)
+    state = owner.status
+    state.configure(10_000)
+    observed_at = datetime(2026, 1, 1)
+    running = [LftpJobStatus(1, LftpJobStatus.Type.GET, LftpJobStatus.State.RUNNING, "file", "")]
+    state.consume(LftpStatusObservation("healthy", running, True, observed_at), 1, current_epoch=1)
+    assert state.rows is running
+    assert state.next_poll_at == observed_at + timedelta(milliseconds=100)
+    assert state.healthy_lease == (observed_at + timedelta(seconds=30), 1)
+
+    owner.discard_status(refresh=True)
+    assert state.next_poll_at is None and not state.idle_authoritative
+    stale = state.consume(LftpStatusObservation("healthy", [], True, observed_at), 1, current_epoch=2)
+    assert stale.source == "cached_inflight" and state.rows is running
+
+    failed = state.consume(LftpStatusObservation("unhealthy", [], True, observed_at), 2, current_epoch=2)
+    assert failed.source == "cached_unhealthy" and failed.retry_delay == timedelta(seconds=5)
+    assert state.rows is running and state.retry_active
+    fresh = state.consume(LftpStatusObservation("healthy", [], True, observed_at), 2, current_epoch=2)
+    assert fresh.accepted_snapshot and fresh.recovered
+    assert state.idle_authoritative and not state.retry_active
 
 
 def test_native_owner_ids_ignore_only_the_requested_scope_queue():

@@ -433,7 +433,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 running.path_pair_id=pair
                 running.total_transfer_state=LftpJobStatus.TransferState(10,10,100,100,0)
                 controller._Controller__lftp.status.return_value=[running]
-                controller._Controller__next_lftp_status_poll_at=None
+                controller._lftp_status.next_poll_at=None
                 ModelUpdater(controller).update()
                 active_process._ScannerProcess__run_inline_scan()
                 ModelUpdater(controller).update()
@@ -447,7 +447,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                     assert builder.has_verified_complete_staging_remote_identity(file_id)
                     assert not getattr(controller, "_Controller__pending_regular_retirements", {}).get(file_id)
                 controller._Controller__lftp.status.return_value=[]
-                controller._Controller__next_lftp_status_poll_at=None
+                controller._lftp_status.next_poll_at=None
             retired = {} if case == "source_ordinary" else {file_id:(1,'pget')}
             ModelUpdater(controller)._handle_lftp_completion_detection([],True,retired_job_identities=retired,
                 lftp_status_poll_authoritative=True,lftp_status_snapshot_fresh=True,lftp_status_poll_healthy=True,

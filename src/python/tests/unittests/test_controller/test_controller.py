@@ -150,6 +150,7 @@ class TestController(unittest.TestCase):
         self.addCleanup(finish_boundary_samples)
         self.controller._poll_trace = PollTrace()
         self.controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
+        controller._lftp_status = controller._Controller__lftp_owner.status
         self.controller._Controller__pending_queues = QueueDispatchRegistry()
         self.controller._Controller__child_resumes = ChildResumeOwner()
         self.controller._Controller__child_retries = ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS)
@@ -251,13 +252,13 @@ class TestController(unittest.TestCase):
         self.controller._Controller__explicit_staging_path_configured = False
         self.controller._Controller__path_pairs_by_id = {}
         self.controller._Controller__path_pair_staging_paths = {}
-        self.controller._Controller__last_lftp_statuses = []
-        self.controller._Controller__next_lftp_status_poll_at = None
-        self.controller._Controller__lftp_idle_status_authoritative = False
-        self.controller._Controller__lftp_status_poll_retry_active = False
-        self.controller._Controller__lftp_status_poll_retry_seconds = 1
-        self.controller._Controller__lftp_status_cache_expires_at = None
-        self.controller._Controller__lftp_status_cache_max_age_seconds = 3
+        self.controller._lftp_status.rows = []
+        self.controller._lftp_status.next_poll_at = None
+        self.controller._lftp_status.idle_authoritative = False
+        self.controller._lftp_status.retry_active = False
+        self.controller._lftp_status.retry_seconds = 1
+        self.controller._lftp_status.expires_at = None
+        self.controller._lftp_status.max_age_seconds = 3
         self.controller._Controller__startup_recovery_done = False
         self.controller._Controller__startup_recovered_path_pair_ids = set()
         self.controller._Controller__startup_recovery_owners = StartupRecoveryOwners()
@@ -277,10 +278,10 @@ class TestController(unittest.TestCase):
         self.controller._Controller__reconciled_local_path_pair_ids.add(path_pair_id)
         self.controller._Controller__reconciled_remote_path_pair_ids.add(path_pair_id)
         self.controller._Controller__lftp.last_status_poll_healthy = True
-        self.controller._Controller__lftp_status_poll_retry_active = False
-        self.controller._Controller__lftp_idle_status_authoritative = True
-        self.controller._Controller__last_lftp_statuses = []
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=10)
+        self.controller._lftp_status.retry_active = False
+        self.controller._lftp_status.idle_authoritative = True
+        self.controller._lftp_status.rows = []
+        self.controller._lftp_status.next_poll_at = datetime.now() + timedelta(seconds=10)
         verified_identity = getattr(
             self.controller._Controller__model_builder,
             "has_verified_complete_staging_remote_identity",
@@ -854,7 +855,7 @@ class TestController(unittest.TestCase):
         controller = self.controller
         controller._Controller__pending_queues._pending = {}
         controller._collisions.comparison = None
-        controller._Controller__lftp_idle_status_authoritative = True
+        controller._lftp_status.idle_authoritative = True
         self.assertFalse(controller.has_active_runtime_work())
         with ThreadPoolExecutor(max_workers=1) as pool:
             scanner = ScannerProcess(scanner=SimpleNamespace(), interval_in_ms=0, verbose=False)
@@ -871,7 +872,7 @@ class TestController(unittest.TestCase):
     def test_idle_process_delay_uses_health_deadline_without_polling(self):
         self.controller._Controller__pending_queues._pending = {}
         self.controller._collisions.comparison = None
-        self.controller._Controller__lftp_idle_status_authoritative = True
+        self.controller._lftp_status.idle_authoritative = True
 
         self.assertFalse(self.controller.has_active_runtime_work())
         self.assertEqual(10.0, Controller._IDLE_HEALTH_INTERVAL_SECONDS)
@@ -903,10 +904,10 @@ class TestController(unittest.TestCase):
             wall_clock.now.return_value = anchor
             for name, remaining_ms, backend, future, retry, reconfigure, expected in cases:
                 with self.subTest(case=name):
-                    controller._Controller__next_lftp_status_poll_at = anchor + timedelta(milliseconds=remaining_ms)
+                    controller._lftp_status.next_poll_at = anchor + timedelta(milliseconds=remaining_ms)
                     controller._Controller__lftp.backend_name = backend
                     controller._Controller__lftp_owner._status = LftpStatusPoll(future)
-                    controller._Controller__lftp_status_poll_retry_active = retry
+                    controller._lftp_status.retry_active = retry
                     controller._Controller__lftp_reconfigure_requested = reconfigure
                     self.assertEqual(expected, controller.next_process_delay_seconds())
 
@@ -925,7 +926,7 @@ class TestController(unittest.TestCase):
         )
         process._ScannerProcess__publish_result(final)
         self.controller._Controller__active_scan_process = process
-        self.controller._Controller__lftp_idle_status_authoritative = True
+        self.controller._lftp_status.idle_authoritative = True
         self.controller._Controller__pending_queues._pending = {}
         self.controller._collisions.comparison = None
 
@@ -958,7 +959,7 @@ class TestController(unittest.TestCase):
             processes.append(process)
         self.controller._Controller__pending_queues._pending = {}
         self.controller._collisions.comparison = None
-        self.controller._Controller__lftp_idle_status_authoritative = True
+        self.controller._lftp_status.idle_authoritative = True
 
         self.assertTrue(self.controller.has_active_runtime_work())
         for index, process in enumerate(processes):
@@ -992,8 +993,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_downloading_file_names = []
         self.controller._Controller__active_extracting_file_names = []
         self.controller._Controller__lftp_owner.discard_status()
-        self.controller._Controller__lftp_idle_status_authoritative = False
-        self.controller._Controller__next_lftp_status_poll_at = None
+        self.controller._lftp_status.idle_authoritative = False
+        self.controller._lftp_status.next_poll_at = None
 
         for action in ("queue", "stop", "reconfigure"):
             with self.subTest(action=action):
@@ -3537,7 +3538,7 @@ class TestController(unittest.TestCase):
         controller._Controller__started = False
         controller._Controller__progress_publication_epoch = 4
         controller._Controller__transfer_lifecycle_epochs = {}
-        controller._Controller__lftp_status_cache_max_age_seconds = 3
+        controller._lftp_status.max_age_seconds = 3
         model = controller._Controller__model = Model()
         overlays, identities = {}, {}
 
@@ -3588,7 +3589,7 @@ class TestController(unittest.TestCase):
                 )
                 self.assertEqual(bound, keep in captured.overlays)
         evidence = accepted_status(f"{stage_a}/")
-        rows = controller._Controller__last_lftp_statuses = evidence.statuses
+        rows = controller._lftp_status.rows = evidence.statuses
         self.assertEqual([keep, changed], [row.file_id for row in rows])
         controller._Controller__positive_status_rows = evidence
         version_before = model.scope_version(pair_a.id)
@@ -3617,7 +3618,7 @@ class TestController(unittest.TestCase):
             with self.subTest(cause=cause):
                 after = time.monotonic_ns() + (4_000_000_000 if cause == "expiry" else 0)
                 with patch.object(controller, "_Controller__progress_publication_epoch", 6 if cause == "epoch" else 5), \
-                        patch.object(controller, "_Controller__last_lftp_statuses", list(rows) if cause == "replacement" else rows), \
+                        patch.object(controller._lftp_status, "rows", list(rows) if cause == "replacement" else rows), \
                         patch("controller.controller.time.monotonic_ns", return_value=after):
                     handoff = controller._Controller__path_pair_progress_handoff
                     self.assertEqual({}, controller._path_pair_refresh_display_owners())
@@ -4029,8 +4030,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model.get_file.return_value = file
         self.controller.add_download_start_listener(listener)
         self.controller._download_starts.arm(file.file_id)
-        self.controller._Controller__last_lftp_statuses = [status]
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=10)
+        self.controller._lftp_status.rows = [status]
+        self.controller._lftp_status.next_poll_at = datetime.now() + timedelta(seconds=10)
 
         self.controller._Controller__update_model()
 
@@ -4139,7 +4140,7 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__update_model()
 
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=10)
+        self.controller._lftp_status.next_poll_at = datetime.now() + timedelta(seconds=10)
         self.controller._Controller__lftp.status.side_effect = AssertionError("should not poll during cooldown without cache")
         self.controller._Controller__update_model()
 
@@ -4155,7 +4156,7 @@ class TestController(unittest.TestCase):
         )
 
     def test_update_model_skips_status_poll_during_retry_window_without_cache(self):
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=10)
+        self.controller._lftp_status.next_poll_at = datetime.now() + timedelta(seconds=10)
         self.controller._Controller__lftp.status.side_effect = AssertionError("should not poll during retry window without cache")
 
         self.controller._Controller__update_model()
@@ -4170,7 +4171,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.status.return_value = [status]
 
         self.controller._Controller__update_model()
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=10)
+        self.controller._lftp_status.next_poll_at = datetime.now() + timedelta(seconds=10)
         self.controller._Controller__lftp.status.side_effect = AssertionError("should not poll during healthy cooldown")
 
         self.controller._Controller__update_model()
@@ -4197,9 +4198,9 @@ class TestController(unittest.TestCase):
 
         self.assertEqual(
             now + timedelta(milliseconds=100),
-            self.controller._Controller__next_lftp_status_poll_at
+            self.controller._lftp_status.next_poll_at
         )
-        self.assertFalse(self.controller._Controller__lftp_status_poll_retry_active)
+        self.assertFalse(self.controller._lftp_status.retry_active)
 
     @patch("controller.model_updater.datetime")
     def test_update_model_disarms_poll_after_authoritative_idle_status_without_building(self, datetime_mock):
@@ -4212,8 +4213,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__update_model()
         self.controller._Controller__update_model()
 
-        self.assertIsNone(self.controller._Controller__next_lftp_status_poll_at)
-        self.assertTrue(self.controller._Controller__lftp_idle_status_authoritative)
+        self.assertIsNone(self.controller._lftp_status.next_poll_at)
+        self.assertTrue(self.controller._lftp_status.idle_authoritative)
         self.assertEqual(1, self.controller._Controller__lftp.status.call_count)
         self.assertEqual(
             "cached_idle",
@@ -4231,7 +4232,7 @@ class TestController(unittest.TestCase):
         model.set_base_logger(self.controller.logger)
         model.add_file(file)
         self.controller._Controller__model = model
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=1)
+        self.controller._lftp_status.next_poll_at = datetime.now() + timedelta(seconds=1)
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         wake_generation = self.controller.process_wake_generation()
 
@@ -4240,16 +4241,16 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands()
 
         self.assertIn(file.file_id, self.controller._Controller__pending_queues._pending)
-        self.assertIsNone(self.controller._Controller__next_lftp_status_poll_at)
-        self.assertFalse(self.controller._Controller__lftp_idle_status_authoritative)
+        self.assertIsNone(self.controller._lftp_status.next_poll_at)
+        self.assertFalse(self.controller._lftp_status.idle_authoritative)
 
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__model_builder.has_changes.return_value = False
         self.controller._Controller__update_model()
 
         self.controller._Controller__lftp.status.assert_called_once_with()
-        self.assertFalse(self.controller._Controller__lftp_idle_status_authoritative)
-        self.assertIsNotNone(self.controller._Controller__next_lftp_status_poll_at)
+        self.assertFalse(self.controller._lftp_status.idle_authoritative)
+        self.assertIsNotNone(self.controller._lftp_status.next_poll_at)
 
     def test_exit_ignores_lftp_teardown_failure_and_continues_shutdown(self):
         self.controller._Controller__started = True
@@ -4471,7 +4472,7 @@ class TestController(unittest.TestCase):
         controller._Controller__command_flow_sequence = 3
         controller._Controller__path_pair_refresh_generation = 2
         controller._collisions.epoch = 1
-        controller._Controller__lftp_status_cache_max_age_seconds = 3
+        controller._lftp_status.max_age_seconds = 3
         scan = {"floor": 2}
         local = SimpleNamespace(root_scan_admission_lock=RLock(),
                                 root_scan_authority_snapshot=lambda _pair: ("local", scan["floor"], scan["floor"]))
@@ -4512,7 +4513,7 @@ class TestController(unittest.TestCase):
             overlays[root.file_id] = ActiveProgressOverlay(70, 70, None, None)
             identities[root.file_id] = identity
         builder.set_active_files(active)
-        controller._Controller__last_lftp_statuses = statuses
+        controller._lftp_status.rows = statuses
         rows = tuple((status.file_id, status.path_pair_id, status.remote_path, status.local_path,
                       status.type, status.state, status.job_correlation) for status in statuses)
         lane.accept_status(statuses, None)
@@ -4587,7 +4588,7 @@ class TestController(unittest.TestCase):
             self.assertEqual({}, read_progress())
             active[1].active_stat_witness = (1, 2, 0o40755, 2, "named_ctime")
             lane._witness = witness
-            controller._Controller__last_lftp_statuses = [statuses[1]]
+            controller._lftp_status.rows = [statuses[1]]
             self.assertEqual({}, read_progress())
             reset = LftpJobStatus(2, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "folder", "")
             reset.path_pair_id = "second"
@@ -5259,8 +5260,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.last_status_poll_healthy = False
         self.controller._Controller__update_model()
 
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=10)
-        self.controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+        self.controller._lftp_status.next_poll_at = datetime.now() + timedelta(seconds=10)
+        self.controller._lftp_status.expires_at = datetime.now() - timedelta(seconds=1)
         self.controller._Controller__lftp.status.side_effect = AssertionError("should not poll once cache expires during cooldown")
         self.controller._Controller__update_model()
 
@@ -5280,14 +5281,14 @@ class TestController(unittest.TestCase):
         ]
 
         self.controller._Controller__update_model()
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+        self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
         self.controller._Controller__lftp.status.side_effect = LftpError("bad status")
         self.controller._Controller__update_model()
         self.controller._Controller__lftp.status.side_effect = AssertionError("should not poll during retry window")
         self.controller._Controller__update_model()
 
         self.assertEqual(2, self.controller._Controller__lftp.status.call_count)
-        self.assertIsNotNone(self.controller._Controller__next_lftp_status_poll_at)
+        self.assertIsNotNone(self.controller._lftp_status.next_poll_at)
         self.assertEqual(
             [[status], [status], [status]],
             [call.args[0] for call in self.controller._Controller__model_builder.set_lftp_statuses.call_args_list]
@@ -5897,10 +5898,10 @@ class TestController(unittest.TestCase):
         ]
 
         self.controller._Controller__update_model()
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+        self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
         self.controller._Controller__update_model()
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=10)
-        self.controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+        self.controller._lftp_status.next_poll_at = datetime.now() + timedelta(seconds=10)
+        self.controller._lftp_status.expires_at = datetime.now() - timedelta(seconds=1)
         self.controller._Controller__lftp.status.side_effect = AssertionError("should not poll once cache expires during cooldown")
         self.controller._Controller__update_model()
 
@@ -5923,9 +5924,9 @@ class TestController(unittest.TestCase):
         ]
 
         self.controller._Controller__update_model()
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+        self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
         self.controller._Controller__update_model()
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+        self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
         self.controller._Controller__update_model()
 
         self.assertEqual(3, self.controller._Controller__lftp.status.call_count)
@@ -5940,8 +5941,10 @@ class TestController(unittest.TestCase):
         )
 
     def test_lftp_status_refresh_timing_tracks_downloading_scan_interval(self):
-        self.assertEqual((1, 3), Controller._Controller__lftp_status_refresh_timing(100))
-        self.assertEqual((1, 3), Controller._Controller__lftp_status_refresh_timing(1000))
+        status = self.controller._lftp_status
+        for interval, expected in ((100, (1, 3)), (1000, (1, 3)), (5000, (5, 15))):
+            status.configure(interval)
+            self.assertEqual(expected, (status.retry_seconds, status.max_age_seconds))
 
     def test_temp_diag_dedupes_repeated_payloads(self):
         self.controller._Controller__temp_diag_file_id = "rf"
@@ -7015,8 +7018,8 @@ class TestController(unittest.TestCase):
         # The new scan runtime must not let a root retained by the old runtime
         # wake an otherwise authoritative idle poller.
         self.controller._Controller__lftp.status.reset_mock()
-        self.controller._Controller__lftp_idle_status_authoritative = True
-        self.controller._Controller__next_lftp_status_poll_at = None
+        self.controller._lftp_status.idle_authoritative = True
+        self.controller._lftp_status.next_poll_at = None
         self.controller._Controller__remote_scan_process.pop_latest_result.return_value = None
         self.controller._Controller__local_scan_process.pop_latest_result.return_value = None
         self.controller._Controller__active_scan_process.pop_latest_result.return_value = ScannerResult(
@@ -10571,7 +10574,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands()
         pending = self.controller._Controller__pending_queues._pending[file.file_id]
         pending.accepted_at_monotonic -= (
-            self.controller._Controller__lftp_status_cache_max_age_seconds + 1
+            self.controller._lftp_status.max_age_seconds + 1
         )
         # Even a stale active model cannot deny retry forever when no fresh
         # transport status ever reconciled the accepted command.
@@ -11139,12 +11142,12 @@ class TestController(unittest.TestCase):
                     "poll": poll,
                     "membership_census": census,
                 }
-                controller._Controller__last_lftp_statuses = statuses
+                controller._lftp_status.rows = statuses
                 controller._Controller__progress_publication_epoch = epoch + (case == "wrong_epoch")
-                controller._Controller__lftp_status_cache_expires_at = (
+                controller._lftp_status.expires_at = (
                     datetime.now() + timedelta(seconds=-1 if case == "expired" else 60)
                 )
-                controller._Controller__lftp_status_poll_retry_active = case == "retry"
+                controller._lftp_status.retry_active = case == "retry"
                 controller._Controller__lftp_owner._status = LftpStatusPoll(Future()) if case == "inflight" else None
                 controller._Controller__path_pair_refresh_requested = case == "scope_refresh"
                 controller._Controller__path_pairs_by_id["peer-pair"].local_path = str(
@@ -11181,7 +11184,7 @@ class TestController(unittest.TestCase):
         file.remote_size = 1000
         file.state = ModelFile.State.DOWNLOADING
         self._seed_pending_completion_command_recovery(file)
-        self.controller._Controller__lftp_idle_status_authoritative = True
+        self.controller._lftp_status.idle_authoritative = True
         self.controller._Controller__private_status_census_snapshot = (
             (), True, True, getattr(self.controller, "_Controller__progress_publication_epoch", 0), None,
         )
@@ -11566,7 +11569,7 @@ class TestController(unittest.TestCase):
         self.assertEqual([], list(self.controller._Controller__command_processes))
         self.assertIn(file.file_id, completion_progress_field(self.controller, 'publications'))
 
-        self.controller._Controller__lftp_idle_status_authoritative = True
+        self.controller._lftp_status.idle_authoritative = True
         self.controller._Controller__private_status_census_snapshot = (
             (), True, True, getattr(self.controller, "_Controller__progress_publication_epoch", 0), None,
         )
@@ -12738,7 +12741,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__path_pair_staging_paths = {
                 "movies": staging_root
             }
-            self.controller._Controller__last_lftp_statuses = [
+            self.controller._lftp_status.rows = [
                 SimpleNamespace(file_id=file.file_id, state=LftpJobStatus.State.RUNNING)
             ]
             callback = MagicMock()
@@ -13896,10 +13899,10 @@ class TestController(unittest.TestCase):
         self.controller._Controller__last_local_reconciliation_healthy = True
         self.controller._Controller__last_remote_reconciliation_healthy = True
         self.controller._Controller__lftp.last_status_poll_healthy = True
-        self.controller._Controller__lftp_status_poll_retry_active = False
-        self.controller._Controller__lftp_idle_status_authoritative = True
-        self.controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=30)
-        self.controller._Controller__last_lftp_statuses = []
+        self.controller._lftp_status.retry_active = False
+        self.controller._lftp_status.idle_authoritative = True
+        self.controller._lftp_status.expires_at = datetime.now() - timedelta(seconds=30)
+        self.controller._lftp_status.rows = []
         self.controller._Controller__pending_queues._pending = {}
         self.controller._Controller__model_builder.get_unresolved_staging_collision_file_ids.return_value = set()
         return file
@@ -13975,7 +13978,7 @@ class TestController(unittest.TestCase):
             ("collision", lambda file: self.controller._Controller__model_builder.get_unresolved_staging_collision_file_ids.configure_mock(
                 return_value={file.file_id}
             )),
-            ("active transfer", lambda file: self.controller._Controller__last_lftp_statuses.append(
+            ("active transfer", lambda file: self.controller._lftp_status.rows.append(
                 SimpleNamespace(
                     file_id=file.file_id,
                     path_pair_id=file.path_pair_id,
@@ -16356,8 +16359,8 @@ class TestController(unittest.TestCase):
                 controller._Controller__lftp.last_status_poll_healthy = True
                 controller._Controller__progress_publication_epoch = census[3]
                 controller._Controller__private_status_census_snapshot = census
-                controller._Controller__last_lftp_statuses = statuses
-                controller._Controller__lftp_status_cache_expires_at = now + timedelta(seconds=10)
+                controller._lftp_status.rows = statuses
+                controller._lftp_status.expires_at = now + timedelta(seconds=10)
                 controller._Controller__progressive_local_scan_state = SimpleNamespace(
                     current_root_scan_source_with_started_at=lambda *_: ("local-proof", scan_started),
                     set_session_token=lambda _: None,
@@ -23882,7 +23885,7 @@ class TestController(unittest.TestCase):
             mixed_cycle = next(item for item in cycle_observations if item["cycle"] == 2 and item["stage"] == "before")
             self.assertTrue(first_cycle["has_changes"])
             self.assertTrue(first_cycle["active_only_change"])
-            self.assertEqual([], controller._Controller__last_lftp_statuses)
+            self.assertEqual([], controller._lftp_status.rows)
             # New authoritative source data arrives during the tick. The
             # current builder is no longer active-only when publication is
             # decided, despite the pre-cycle dirty state above.
@@ -26056,8 +26059,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.last_status_poll_healthy = True
         self.controller._Controller__reconciled_local_path_pair_ids = {None}
         self.controller._Controller__reconciled_remote_path_pair_ids = {None}
-        self.controller._Controller__lftp_idle_status_authoritative = True
-        self.controller._Controller__lftp_status_poll_retry_active = False
+        self.controller._lftp_status.idle_authoritative = True
+        self.controller._lftp_status.retry_active = False
         pending_entry = ("release", None, None)
         release_id = ModelFile.build_file_id(*pending_entry[:2])
         self.controller._Controller__pending_completion_file_names = {pending_entry}
@@ -26138,7 +26141,7 @@ class TestController(unittest.TestCase):
         self.assertNotIn(release.file_id, self.controller._root_retries.due)
 
         self.controller._Controller__lftp.last_status_poll_healthy = True
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+        self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
         self.controller._has_active_collision_comparison = MagicMock(return_value=True)
         ModelUpdater(self.controller).update()
 
@@ -26147,7 +26150,7 @@ class TestController(unittest.TestCase):
         self.assertIn(pending_entry, self.controller._Controller__pending_completion_file_names)
 
         self.controller._has_active_collision_comparison.return_value = False
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+        self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
         ModelUpdater(self.controller).update()
 
         self.assertEqual(Controller._Controller__MAX_MOVE_FAILURES,
@@ -26211,7 +26214,7 @@ class TestController(unittest.TestCase):
         self.assertIn(pending_entry, self.controller._Controller__pending_completion_file_names)
 
         self.controller._Controller__lftp.last_status_poll_healthy = True
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+        self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
         ModelUpdater(self.controller).update()
 
         self.assertEqual(Controller._Controller__MAX_MOVE_FAILURES,
@@ -26263,7 +26266,7 @@ class TestController(unittest.TestCase):
         self.assertNotIn(release_id, self.controller._Controller__persist.move_failure_counts)
 
         self.controller._Controller__lftp.last_status_poll_healthy = True
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+        self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
         ModelUpdater(self.controller).update()
 
         terminal_release = self.controller._Controller__model.get_file("release")
@@ -26303,7 +26306,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.last_status_poll_healthy = True
         self.controller._Controller__successful_final_move_handoff_file_ids = set()
         seed_completion_progress(self.controller, counters={})
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+        self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
 
         with patch.object(builder, "build_model", wraps=builder.build_model) as build_model:
             ModelUpdater(self.controller).update()
@@ -26312,7 +26315,7 @@ class TestController(unittest.TestCase):
             self.assertEqual({"release"}, builder.get_terminalizable_staging_collision_file_ids())
             self.assertEqual(ModelFile.State.MOVE_FAILED, self.controller._Controller__model.get_file("release").state)
 
-            self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+            self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
             ModelUpdater(self.controller).update()
 
             terminal_release = self.controller._Controller__model.get_file("release")
@@ -26348,12 +26351,12 @@ class TestController(unittest.TestCase):
         self.controller.validate_process.pop_latest_statuses.return_value = None
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__lftp.last_status_poll_healthy = False
-        self.controller._Controller__next_lftp_status_poll_at = None
+        self.controller._lftp_status.next_poll_at = None
 
         with patch.object(builder, "build_model", wraps=builder.build_model) as build_model:
             ModelUpdater(self.controller).update()
             self.controller._Controller__lftp.last_status_poll_healthy = True
-            self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+            self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
             ModelUpdater(self.controller).update()
             self.assertEqual(set(), builder.get_terminalizable_staging_collision_file_ids())
             self.assertEqual(0, build_model.call_count)
@@ -26382,7 +26385,7 @@ class TestController(unittest.TestCase):
         self.controller.validate_process.pop_latest_statuses.return_value = None
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__lftp.last_status_poll_healthy = True
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=10)
+        self.controller._lftp_status.next_poll_at = datetime.now() + timedelta(seconds=10)
         self.controller._Controller__persist.move_failure_counts = {"retry": 1}
 
         with patch.object(builder, "build_model", wraps=builder.build_model) as build_model:
@@ -26422,9 +26425,9 @@ class TestController(unittest.TestCase):
                 self.controller._Controller__lftp.last_status_poll_healthy = False
                 self.controller._Controller__reconciled_local_path_pair_ids = {None}
                 self.controller._Controller__reconciled_remote_path_pair_ids = {None}
-                self.controller._Controller__lftp_idle_status_authoritative = True
-                self.controller._Controller__lftp_status_poll_retry_active = False
-                self.controller._Controller__next_lftp_status_poll_at = None
+                self.controller._lftp_status.idle_authoritative = True
+                self.controller._lftp_status.retry_active = False
+                self.controller._lftp_status.next_poll_at = None
                 pending_entry = ("release", None, None)
                 release_id = ModelFile.build_file_id(*pending_entry[:2])
                 self.controller._Controller__pending_completion_file_names = {pending_entry}
@@ -26451,8 +26454,8 @@ class TestController(unittest.TestCase):
                 self.assertIn(pending_entry, self.controller._Controller__pending_completion_file_names)
 
                 self.controller._Controller__lftp.last_status_poll_healthy = True
-                self.controller._Controller__lftp_status_poll_retry_active = True
-                self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+                self.controller._lftp_status.retry_active = True
+                self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
                 ModelUpdater(self.controller).update()
 
                 self.assertEqual(2, self.controller._Controller__move_from_staging.call_count)
@@ -26460,7 +26463,7 @@ class TestController(unittest.TestCase):
 
                 # A tick without a new retry or authority edge keeps the
                 # same deferred transaction pending.
-                self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=10)
+                self.controller._lftp_status.next_poll_at = datetime.now() + timedelta(seconds=10)
                 ModelUpdater(self.controller).update()
                 self.assertEqual(2, self.controller._Controller__move_from_staging.call_count)
 
@@ -26503,7 +26506,7 @@ class TestController(unittest.TestCase):
         builder.set_active_files([active_root])
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__lftp.last_status_poll_healthy = True
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+        self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
 
         with patch.object(builder, "build_model", wraps=builder.build_model) as build_model:
             ModelUpdater(self.controller).update()
@@ -26512,9 +26515,9 @@ class TestController(unittest.TestCase):
             self.assertEqual({"release"}, builder.get_unresolved_staging_collision_file_ids())
             self.assertEqual(set(), builder.get_terminalizable_staging_collision_file_ids())
 
-            self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+            self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
             ModelUpdater(self.controller).update()
-            self.controller._Controller__next_lftp_status_poll_at = datetime.now() - timedelta(seconds=1)
+            self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
             ModelUpdater(self.controller).update()
 
             self.assertEqual(1, build_model.call_count)
@@ -26652,8 +26655,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__reconciled_local_path_pair_ids = {None}
         self.controller._Controller__reconciled_remote_path_pair_ids = {None}
         self.controller._Controller__lftp.last_status_poll_healthy = True
-        self.controller._Controller__lftp_status_poll_retry_active = False
-        self.controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=30)
+        self.controller._lftp_status.retry_active = False
+        self.controller._lftp_status.expires_at = datetime.now() + timedelta(seconds=30)
         callback = MagicMock()
         command = Controller.Command(Controller.Command.Action.RETRY_MOVE, release.file_id)
         command.add_callback(callback)
@@ -26702,7 +26705,7 @@ class TestController(unittest.TestCase):
                         (release.name, release.path_pair_id, release.path_pair_name)
                     ]
                 elif case in ("queued", "running"):
-                    self.controller._Controller__last_lftp_statuses = [LftpJobStatus(
+                    self.controller._lftp_status.rows = [LftpJobStatus(
                         0,
                         LftpJobStatus.Type.MIRROR,
                         LftpJobStatus.State.QUEUED if case == "queued" else LftpJobStatus.State.RUNNING,
@@ -26711,9 +26714,9 @@ class TestController(unittest.TestCase):
                     )]
                 elif case == "stale_status":
                     self.controller._Controller__lftp.last_status_poll_healthy = False
-                    self.controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+                    self.controller._lftp_status.expires_at = datetime.now() - timedelta(seconds=1)
                 elif case == "retry_status":
-                    self.controller._Controller__lftp_status_poll_retry_active = True
+                    self.controller._lftp_status.retry_active = True
                 elif case == "active_command":
                     active = Controller.Command(Controller.Command.Action.DELETE_LOCAL, release.file_id)
                     self._set_command_processes([
@@ -26909,8 +26912,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__reconciled_local_path_pair_ids = {None}
         self.controller._Controller__reconciled_remote_path_pair_ids = {None}
         self.controller._Controller__lftp.last_status_poll_healthy = True
-        self.controller._Controller__lftp_status_poll_retry_active = False
-        self.controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=30)
+        self.controller._lftp_status.retry_active = False
+        self.controller._lftp_status.expires_at = datetime.now() + timedelta(seconds=30)
 
         callback = MagicMock()
         command = Controller.Command(Controller.Command.Action.RETRY_MOVE, release.file_id)
@@ -27006,8 +27009,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__reconciled_local_path_pair_ids = {None}
         self.controller._Controller__reconciled_remote_path_pair_ids = {None}
         self.controller._Controller__lftp.last_status_poll_healthy = True
-        self.controller._Controller__lftp_status_poll_retry_active = False
-        self.controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=30)
+        self.controller._lftp_status.retry_active = False
+        self.controller._lftp_status.expires_at = datetime.now() + timedelta(seconds=30)
         callback = MagicMock()
         command = Controller.Command(Controller.Command.Action.RETRY_MOVE, release.file_id)
         command.add_callback(callback)
@@ -27516,8 +27519,8 @@ class TestController(unittest.TestCase):
         stale_status = TrackingFuture()
         stale_status.set_result(([], True))
         self.controller._Controller__lftp_owner._status = LftpStatusPoll(stale_status)
-        self.controller._Controller__lftp_idle_status_authoritative = True
-        self.controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(minutes=1)
+        self.controller._lftp_status.idle_authoritative = True
+        self.controller._lftp_status.next_poll_at = datetime.now() + timedelta(minutes=1)
         queued = threading.Event()
         release = threading.Event()
 
@@ -27533,8 +27536,8 @@ class TestController(unittest.TestCase):
         start.set()
         self.assertTrue(queued.wait(1))
         self.assertIsNone(self.controller._Controller__lftp_owner.status_future)
-        self.assertIsNone(self.controller._Controller__next_lftp_status_poll_at)
-        self.assertFalse(self.controller._Controller__lftp_idle_status_authoritative)
+        self.assertIsNone(self.controller._lftp_status.next_poll_at)
+        self.assertFalse(self.controller._lftp_status.idle_authoritative)
         self.assertEqual(0, stale_status.result_calls)
         self.assertIsNone(self.controller._get_lftp_status_snapshot())
         release.set()

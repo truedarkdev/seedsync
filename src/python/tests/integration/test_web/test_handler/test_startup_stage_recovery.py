@@ -259,7 +259,7 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
 
     def show_peer_bytes(transferred):
         backend.status.return_value = [_status(2, peer, transferred)]
-        controller._Controller__next_lftp_status_poll_at = None
+        controller._lftp_status.next_poll_at = None
         drive_until(lambda: controller.get_model_root_updates(peer, [peer_id])["records"][0]["transferred_size"] == transferred)
 
     def a_queue_count():

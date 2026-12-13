@@ -196,7 +196,7 @@ def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer
     def publish_peer_bytes(size):
         peer_payload.write_bytes(b"x" * size)
         controller._Controller__lftp.status.return_value = [_status(2, peer_pair, size)]
-        controller._Controller__next_lftp_status_poll_at = None
+        controller._lftp_status.next_poll_at = None
 
     entered, release, queue_ingress, renamed = Event(), Event(), Event(), Event()
     late_link_refused = Event()
@@ -663,7 +663,7 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
                             partial.write_bytes(b"x" * transferred)
                             assert partial.stat().st_size == transferred
                         controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
-                        controller._Controller__next_lftp_status_poll_at = None
+                        controller._lftp_status.next_poll_at = None
                         deadline = time.monotonic() + 1
                         while time.monotonic() < deadline:
                             controller.process()
@@ -918,7 +918,7 @@ def test_held_child_settlement_cannot_replace_moving_with_stopped(tmp_path, remo
             scanners[1].run_loop()
             builder.request_rebuild()
             controller._Controller__lftp.status.return_value = [_status(2, "pair-b", 20)]
-            controller._Controller__next_lftp_status_poll_at = None
+            controller._lftp_status.next_poll_at = None
             process_until(lambda: view()["local"] == baseline.local_size,
                           "no raw incomplete full-diff row was published under held settlement")
             held = view()
@@ -2201,7 +2201,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                     peer_stage.write_bytes(b"x" * size)
                     assert peer_stage.stat().st_size == size
                     controller._Controller__lftp.status.return_value = [_status(2, peer_pair, size)]
-                    controller._Controller__next_lftp_status_poll_at = None
+                    controller._lftp_status.next_poll_at = None
                     deadline = time.monotonic() + (3 if over_budget else 1)
                     while time.monotonic() < deadline:
                         controller.process()
@@ -2251,7 +2251,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                     _settle_request(queue, controller.process)
             turn.result(timeout=2)
             controller._Controller__lftp.status.return_value = []
-            controller._Controller__next_lftp_status_poll_at = None
+            controller._lftp_status.next_poll_at = None
             if parent_sync:
                 deadline = time.monotonic() + 2
                 while (controller._Controller__path_pair_refresh_completed_generation != prior + 1

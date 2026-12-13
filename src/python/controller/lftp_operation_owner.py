@@ -14,6 +14,7 @@ from lftp import Lftp, LftpError, LftpJobStatus, LftpJobStatusParserError
 from lftp.job_status_parser import LftpRunningRowProvenance
 
 from .lftp_operation_settlement import LftpCompletion, LftpOperation, LftpSettlementActions, drain_lftp_operations
+from .lftp_status_intake import LftpStatusState
 
 if TYPE_CHECKING:
     from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
@@ -181,6 +182,7 @@ class LftpOperationOwner:
         self._shutdown_started = False
         self._operations: list[LftpOperation] = []
         self._status: LftpStatusPoll | None = None
+        self.status = LftpStatusState()
 
     @property
     def closing(self) -> bool:
@@ -283,8 +285,10 @@ class LftpOperationOwner:
             ))
         return True
 
-    def discard_status(self, *, cancel: bool = False) -> None:
+    def discard_status(self, *, cancel: bool = False, refresh: bool = False) -> None:
         poll, self._status = self._status, None
+        if refresh:
+            self.status.refresh_at()
         if cancel and poll is not None:
             poll.future.cancel()
 

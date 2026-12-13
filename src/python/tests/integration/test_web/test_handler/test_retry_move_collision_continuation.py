@@ -131,10 +131,10 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
         lftp = controller._Controller__lftp
         lftp.last_status_poll_healthy = True
         lftp.status.return_value = []
-        controller._Controller__last_lftp_statuses = []
-        controller._Controller__lftp_status_poll_retry_active = False
-        controller._Controller__lftp_status_cache_expires_at = datetime.now() + timedelta(seconds=30)
-        controller._Controller__next_lftp_status_poll_at = datetime.now() + timedelta(seconds=30)
+        controller._lftp_status.rows = []
+        controller._lftp_status.retry_active = False
+        controller._lftp_status.expires_at = datetime.now() + timedelta(seconds=30)
+        controller._lftp_status.next_poll_at = datetime.now() + timedelta(seconds=30)
 
         def local_tick(denied_path):
             if denied_path is None:
@@ -210,7 +210,7 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
             'model_cached': builder._ModelBuilder__cached_model is not None,
             'pending_invalidations': builder._ModelBuilder__pending_invalidation_tokens,
             'verified': builder.has_verified_staging_collision_remote_identity(file_id),
-            'fresh_status': datetime.now() <= controller._Controller__lftp_status_cache_expires_at,
+            'fresh_status': datetime.now() <= controller._lftp_status.expires_at,
             'remote_size': model.remote_size,
             'local_size': model.local_size,
         }
@@ -399,13 +399,13 @@ def _exercise_expired_idle_retry(
 
     backend._status_with_private_census = Mock(side_effect=poll)
     controller._Controller__lftp = backend
-    prior_statuses = controller._Controller__last_lftp_statuses
+    prior_statuses = controller._lftp_status.rows
     assert prior_statuses == []
-    controller._Controller__lftp_idle_status_authoritative = True
-    controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
-    controller._Controller__next_lftp_status_poll_at = None
+    controller._lftp_status.idle_authoritative = True
+    controller._lftp_status.expires_at = datetime.now() - timedelta(seconds=1)
+    controller._lftp_status.next_poll_at = None
     if scenario in ('renew-guard-delayed', 'renew-guard-multi'):
-        controller._Controller__lftp_status_cache_max_age_seconds = 180
+        controller._lftp_status.max_age_seconds = 180
     # An ordinary updater cycle deliberately leaves an already-known idle
     # inventory alone, even though its action-authority cache has expired.
     updater.update()
@@ -414,15 +414,15 @@ def _exercise_expired_idle_retry(
     if no_idle:
         # A healthy adapter with no current authoritative inventory exposes
         # the same expired cache reason as a previously confirmed idle one.
-        controller._Controller__lftp_idle_status_authoritative = False
-        controller._Controller__last_lftp_statuses = None
+        controller._lftp_status.idle_authoritative = False
+        controller._lftp_status.rows = None
     elif reuse_inflight:
-        controller._Controller__next_lftp_status_poll_at = datetime.now()
+        controller._lftp_status.next_poll_at = datetime.now()
         updater.update()
         assert entered.wait(1)
         existing_poll = controller._Controller__lftp_owner.status_future
         assert existing_poll is not None
-        assert not controller._Controller__lftp_idle_status_authoritative
+        assert not controller._lftp_status.idle_authoritative
     if no_idle or reuse_inflight:
         mirror = controller.get_performance_diagnostic_runtime_counts()
         assert mirror['lftp_status']['reason'] == 'status_cache_expired_or_missing'
@@ -465,7 +465,7 @@ def _exercise_expired_idle_retry(
         callback.on_success = Mock(wraps=callback.on_success)
         callback.on_failure = Mock(wraps=callback.on_failure)
         comparison_before = controller._collisions.claim
-        statuses_before = controller._Controller__last_lftp_statuses
+        statuses_before = controller._lftp_status.rows
         if comparison_before is not None and ordinary_held:
             late_local_transition()
             if scenario == 'renew-guard-held-late-incomplete-census':
@@ -509,8 +509,8 @@ def _exercise_expired_idle_retry(
                     if not accepted:
                         hold = controller._Controller__work_state_lock._hold
                         assert hold is not None and hold.thread_id == get_ident()
-                        assert controller._Controller__last_lftp_statuses is not statuses_before
-                        accepted.append(controller._Controller__lftp_status_cache_expires_at)
+                        assert controller._lftp_status.rows is not statuses_before
+                        accepted.append(controller._lftp_status.expires_at)
                         time.sleep(5.1)
                     return original_build(**kwargs)
 
@@ -525,8 +525,8 @@ def _exercise_expired_idle_retry(
             else:
                 updater.update()
             if not incomplete:
-                assert controller._Controller__last_lftp_statuses is not statuses_before
-                assert controller._has_current_complete_lftp_membership(controller._Controller__last_lftp_statuses)
+                assert controller._lftp_status.rows is not statuses_before
+                assert controller._has_current_complete_lftp_membership(controller._lftp_status.rows)
             if scenario == 'renew-stale':
                 controller._Controller__advance_transfer_lifecycle(file_id)
             elif scenario == 'renew-expired':
@@ -624,10 +624,10 @@ def _exercise_expired_idle_retry(
                 backend._status_with_private_census.reset_mock()
                 entered.clear()
                 release.clear()
-                assert controller._has_current_complete_lftp_membership(controller._Controller__last_lftp_statuses)
-                assert controller._Controller__lftp_idle_status_authoritative
+                assert controller._has_current_complete_lftp_membership(controller._lftp_status.rows)
+                assert controller._lftp_status.idle_authoritative
                 if not ordinary_held:
-                    controller._Controller__lftp_status_cache_expires_at = datetime.now() - timedelta(seconds=1)
+                    controller._lftp_status.expires_at = datetime.now() - timedelta(seconds=1)
             response = app.post(url, headers=headers(), expect_errors=True)
             assert callback_counts == [1, 1]
             if scenario in ('renew-guard-held-late-target-scan', 'renew-guard-held-late-stale-scan',
