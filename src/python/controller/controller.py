@@ -27,10 +27,8 @@ from dataclasses import dataclass, replace
 # my libs
 from .scan.scanner_process import force_scan_with_caller
 from .scan import dispatch as scan_dispatch, root_proof
-from .scan.authority import (
-    ScanAuthorityIntake, external_scan_failure_reason, read_scan_token,
-)
-from .scan.authority_trace import record_scan_handoff, record_scan_readiness
+from .scan.authority import external_scan_failure_reason, read_scan_token
+from .scan.queue_intake import admit_scan, handoff_sample
 from .scan.intake import scan_session_token
 from .scan.queue_rescan import QueueScanBlocked, QueueScanEvidence, QueueScanFailed, ScopedQueueScan, reserve_local_queue
 from .scan.progressive import _ProgressiveScanAccumulator
@@ -232,8 +230,6 @@ from scan_fs import stream_root_fingerprint
 
 
 _DELETE_READY_STATES = (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED)
-
-_AUTHORITY_HANDOFF_MAX_INTENTS = 16
 
 
 def _authority_handoff_trace_enabled(controller: object) -> bool:
@@ -2391,73 +2387,22 @@ class Controller:
     def _record_path_pair_scan_tokens(
             self, local_result: Optional[object], remote_result: Optional[object],
     ) -> None:
-        """Apply per-pair scan authority to the existing tokens and Queue intents."""
-        tokens = getattr(self, "_Controller__scan_authority_tokens", None)
-        if not isinstance(tokens, dict):
-            tokens = {"local": {}, "remote": {}}
-            self.__scan_authority_tokens = tokens
-
+        """Join scanner receipts and waiting Queue requests."""
+        if not isinstance(tokens := getattr(self, "_Controller__scan_authority_tokens", None), dict):
+            self.__scan_authority_tokens = tokens = {"local": {}, "remote": {}}
+        intents = getattr(self, "_Controller__deferred_queue_intents", {})
+        handoff = readiness = warning = None
+        with suppress(Exception):
+            if _authority_handoff_trace_enabled(self):
+                handoff = self._record_authority_handoff_breadcrumb
+        with suppress(Exception):
+            if self.queue_http_wait_trace_enabled():
+                readiness, warning = self.__record_queue_readiness_trace, self.logger.warning
         for side, result in (("local", local_result), ("remote", remote_result)):
-            if result is None:
-                continue
-            intake = ScanAuthorityIntake(side, result)
-            current = tokens.get(side, {})
-            if not isinstance(current, dict):
-                current = {}
-            if intake.updates is not None:
-                current.update(intake.updates)
-                tokens[side] = current
-
-            handoff = None
-            selected = {}
-            try:
-                if _authority_handoff_trace_enabled(self):
-                    handoff = getattr(self, "_record_authority_handoff_breadcrumb", None)
-                    intents = getattr(self, "_Controller__deferred_queue_intents", None)
-                    for index, intent in enumerate(intents.values() if isinstance(intents, Mapping) else ()):
-                        if index >= _AUTHORITY_HANDOFF_MAX_INTENTS:
-                            break
-                        if (isinstance(intent, DeferredQueueIntent) and type(intent.phase) is str and
-                                intent.phase in ("initial_rescan", "rescan") and type(intent.file_id) is str):
-                            selected[id(intent)] = intent
-            except Exception:
-                selected.clear()
-
-            read_trace = None
-            warning = None
-            if intake.may_fail_intents:
-                try:
-                    if self.queue_http_wait_trace_enabled():
-                        read_trace = self.__record_queue_readiness_trace
-                        warning = self.logger.warning
-                except Exception:
-                    pass
-                for intent in self.__deferred_queue_intents.values():
-                    decision = intake.decide(
-                        intent.path_pair_id, intent.phase, intent.rescan_generations,
-                        intent.rescan_failure_reason,
-                        current.get(intent.path_pair_id) if intake.missing and
-                        (intent.path_pair_id is None or type(intent.path_pair_id) is str) else None,
-                    )
-                    if decision.failure_reason is not None:
-                        intent.rescan_failure_reason = decision.failure_reason
-                    target = selected.pop(id(intent), None)
-                    if callable(read_trace) and (decision.failure_reason or decision.ignored_failure):
-                        record_scan_readiness(intake, intent, decision, read_trace, warning)
-                    if target is not None and callable(handoff):
-                        record_scan_handoff(intake, target, decision, handoff)
-
-            if callable(handoff):
-                for intent in selected.values():
-                    try:
-                        decision = intake.decide(
-                            intent.path_pair_id, intent.phase, intent.rescan_generations,
-                            intent.rescan_failure_reason, current.get(intent.path_pair_id),
-                        )
-                        record_scan_handoff(intake, intent, decision, handoff)
-                    except Exception:
-                        # Optional handoff evidence cannot affect token admission.
-                        pass
+            if result is not None:
+                if not isinstance(tokens.get(side), dict):
+                    tokens[side] = {}
+                admit_scan(side, result, tokens[side], intents, handoff=handoff, readiness=readiness, warning=warning)
 
     def validate_path_pair_relocation(self, existing: PathPair, updated: PathPair) -> None:
         """Preflight an enabled-pair alias switch without moving user data."""
@@ -3377,22 +3322,12 @@ class Controller:
             return
         if not isinstance(covered_path_pair_ids, (set, frozenset)):
             return
-        deferred_intents = getattr(self, "_Controller__deferred_queue_intents", None)
-        deferred_values = deferred_intents.values() if isinstance(deferred_intents, Mapping) else ()
-        for index, intent in enumerate(deferred_values):
-            if index >= _AUTHORITY_HANDOFF_MAX_INTENTS:
-                break
-            if not isinstance(intent, DeferredQueueIntent) or \
-                    type(intent.phase) is not str or intent.phase not in ("initial_rescan", "rescan") or \
-                    intent.path_pair_id not in covered_path_pair_ids:
-                continue
-            self._record_authority_handoff_breadcrumb(
-                intent.file_id,
-                event="publication",
-                side="both",
-                outcome="published",
-                covered=True,
-            )
+        intents = getattr(self, "_Controller__deferred_queue_intents", {})
+        for intent in handoff_sample(intents.values()):
+            if intent.path_pair_id in covered_path_pair_ids:
+                self._record_authority_handoff_breadcrumb(
+                    intent.file_id, event="publication", side="both", outcome="published", covered=True,
+                )
 
     def __model_summary_sources(self) -> ModelSummarySources:
         builder = getattr(self, "_Controller__model_builder", None)
