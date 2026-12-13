@@ -17,7 +17,8 @@ if TYPE_CHECKING:
     from system import SystemFile
 
     from .command import Command
-    from .model_builder import ModelBuilder, QueueStagingLeaf
+    from .model_builder import ModelBuilder
+    from .queue_staging import QueueStagingLeaf
     from .placement_boundary import ChildPublicationBoundary
 
 

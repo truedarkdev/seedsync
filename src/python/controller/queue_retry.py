@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from system import SystemFile
     from .collision_claim import CollisionClaim
     from .command import Command
-    from .model_builder import QueueStagingLeaf
+    from .queue_staging import QueueStagingLeaf
     from .queue_collision import CollisionLeafTrace, QueueCollisionBatch
     from .stop_settlement import StopSettlement
 

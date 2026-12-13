@@ -66,6 +66,7 @@ from .effective_local_source import (
     staged_source_covers_completion,
 )
 from .extract import ExtractStatus, Extract
+from .queue_staging import QueueStagingLeaf
 from .final_leaf_inventory import (
     FinalLeafInventory, QueueExclusionObservations, matches_portable_final_identity, portable_final_inventory,
 )
@@ -125,14 +126,6 @@ _LIFECYCLE_COMPLETION_OUTCOMES = frozenset({"completed", "already_completed"})
 _RETIREMENT_CLAIM_NAME = re.compile(r"\.seedsync-retire-[0-9a-f]{48}")
 _LocalScanScope = tuple[str, int, int]
 _LocalScanAuthority = tuple[str, int, frozenset[Optional[str]], dict[str, _LocalScanScope]]
-
-
-class QueueStagingLeaf(NamedTuple):
-    relative_path: str
-    size: int
-    remote_mtime_ns: int
-    staging_mtime_ns: int
-    staging_created_at: datetime
 
 
 def _breadcrumb_effectively_enabled(

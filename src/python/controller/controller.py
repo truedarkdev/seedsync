@@ -148,7 +148,9 @@ from .model_updater import (
 )
 from .active_progress_trace import CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
 from .final_leaf_inventory import FinalLeafInventory
-from .model_builder import ModelBuilder, QueueStagingLeaf
+from .model_builder import ModelBuilder
+from . import queue_staging
+from .queue_staging import QueueStagingLeaf
 from .pending_completion_floor import PendingCompletionProgress
 from .memory_monitor import ControllerMemoryMonitor
 from .ownership_census import (
@@ -1027,29 +1029,26 @@ class Controller:
             self, file: ModelFile, *, wait_for_local_scan: bool = False,
     ) -> tuple[QueueStagingLeaf, ...] | _StagingQueueScanWait | None:
         """Freeze complete leaves of this root before native mirror enumeration."""
-        proof = self.__current_local_root_scan_proof(file, allow_reconciled=True)
-        candidates = self.__model_builder.get_queue_staging_leaves(file.file_id, expected_source=proof[0] if proof else None)
+        check = self.__check_local_root(file, allow_reconciled=True)
+        candidates = self.__model_builder.get_queue_staging_leaves(
+            file.file_id, expected_source=check.proof[0] if check.proof else None,
+        )
         if candidates is None:
             return None
         if not isinstance(candidates, tuple) or not candidates:
             return ()
-        if (proof is None and not wait_for_local_scan) or not self.__has_current_lftp_ownership_census() or \
-                not self.__queue_staging_scope_clear(file.full_path, file.path_pair_id, file.file_id, candidates):
+        if check.proof is None and (not wait_for_local_scan or check.wait_floor is None):
             return None
-        if proof is not None:
+        if not self.__has_current_lftp_ownership_census() or not self.__queue_staging_scope_clear(
+                file.full_path, file.path_pair_id, file.file_id, candidates):
+            return None
+        if check.proof is not None:
             return candidates
-        observations: dict[str, object] = {}
-        self.__current_local_root_scan_proof(file, observations, allow_reconciled=True)
-        if observations.get("reason") != "below_work_floor":
-            return None
-        snapshot = self.__local_scan_process.root_scan_authority_snapshot(file.path_pair_id)
         source = self.__model_builder.get_remote_source_root(file.file_id)
         paths = self.__folder_queue_paths(file.path_pair_id)
-        if snapshot is None or paths is None or source is None:
+        if paths is None or source is None:
             return None
-        return _StagingQueueScanWait(
-            source, paths, self.__folder_queue_endpoint(), candidates, (snapshot[0], snapshot[2]),
-        )
+        return _StagingQueueScanWait(source, paths, self.__folder_queue_endpoint(), candidates, check.wait_floor)
 
     def __queue_staging_scope_clear(
             self, name: str, pair_id: Optional[str], file_id: str, leaves: tuple[QueueStagingLeaf, ...],
@@ -1082,7 +1081,7 @@ class Controller:
         deadline = guard.deadline
         if deadline is not None and time.monotonic() >= deadline:
             return _QueueStagingAuthority.EXPIRED
-        if staging_path is None or guard.final_path is None or not self.__queue_staging_plan_has_custody(
+        if staging_path is None or guard.final_path is None or not queue_staging.has_custody(
                 staging_path, guard.final_path, relative_path, guard.leaves,
         ):
             return _QueueStagingAuthority.CHANGED
@@ -1108,80 +1107,6 @@ class Controller:
             return _QueueStagingAuthority.CURRENT if current else _QueueStagingAuthority.CHANGED
         finally:
             lock.release()
-
-    def __queue_staging_plan_has_custody(
-            self, staging: str, final: str, name: str, leaves: tuple[QueueStagingLeaf, ...],
-    ) -> bool:
-        """Check only planned paths in the transfer worker using no-follow descriptors."""
-        if staging == final or os.name != "posix" or os.stat not in os.supports_dir_fd:
-            return False
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-
-        def stable_leaf(directory: str, parts: list[str], stage: bool) -> Optional[os.stat_result]:
-            parent = os.open(directory, flags)
-            leaf = parts[-1]
-            opened = directory
-            try:
-                for component in parts[:-1]:
-                    try:
-                        child = os.open(component, flags, dir_fd=parent)
-                    except FileNotFoundError:
-                        # Only absence under the still-named, anchored parent
-                        # is evidence that a placed child left this tree.
-                        if os.path.samestat(os.fstat(parent), os.lstat(opened)):
-                            return None
-                        raise OSError("Queue plan parent changed")
-                    os.close(parent)
-                    parent = child
-                    opened = os.path.join(opened, component)
-
-                def named(entry: str) -> Optional[os.stat_result]:
-                    try:
-                        return os.stat(entry, dir_fd=parent, follow_symlinks=False)
-                    except FileNotFoundError:
-                        return None
-
-                initial = named(leaf)
-                if stage and any(named(leaf + suffix) is not None for suffix in (
-                        Constants.LFTP_TEMP_FILE_SUFFIX, ".lftp-pget-status",
-                        Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status",
-                )):
-                    raise OSError("Queue plan staging checkpoint changed")
-                current = named(leaf)
-                if initial != current or (initial is not None and current is not None and (
-                        initial.st_mtime_ns != current.st_mtime_ns or initial.st_ctime_ns != current.st_ctime_ns
-                )):
-                    raise OSError("Queue plan leaf changed")
-                if not os.path.samestat(os.fstat(parent), os.lstat(opened)):
-                    raise OSError("Queue plan parent changed")
-                return current
-            finally:
-                os.close(parent)
-
-        try:
-            for leaf in leaves:
-                parts = [name, *leaf.relative_path.split("/")]
-                if any(part in ("", ".", "..") or "/" in part or "\\" in part or "\x00" in part
-                       for part in parts):
-                    return False
-                staged = stable_leaf(staging, parts, True)
-                placed = stable_leaf(final, parts, False)
-                if staged is not None:
-                    if placed is not None or not stat.S_ISREG(staged.st_mode) or \
-                            staged.st_nlink != 1 or staged.st_size != leaf.size or \
-                            staged.st_mtime_ns != leaf.staging_mtime_ns or \
-                            datetime.fromtimestamp(staged.st_ctime) != leaf.staging_created_at:
-                        return False
-                else:
-                    if placed is None or not stat.S_ISREG(placed.st_mode) or placed.st_size != leaf.size or \
-                            (placed.st_mtime_ns != leaf.remote_mtime_ns and (
-                                placed.st_mtime_ns % 1_000_000_000 != 0 or
-                                placed.st_mtime_ns // 1_000_000_000 != leaf.remote_mtime_ns // 1_000_000_000
-                            )):
-                        return False
-        except (OSError, ValueError, OverflowError):
-            return False
-        return True
 
     @staticmethod
     def collect_missing_startup_fields(
@@ -3389,11 +3314,11 @@ class Controller:
             unknown_path_pair_ids = unknown_snapshotter() if callable(unknown_snapshotter) else ()
             return path_pair_id not in unknown_path_pair_ids
 
-    def __current_local_root_scan_proof(
+    def __check_local_root(
             self, file: ModelFile, diagnostic: Optional[dict[str, object]] = None, *,
             allow_reconciled: bool = False,
-    ) -> Optional[tuple[SystemFile, str, int]]:
-        return root_proof.current(
+    ) -> root_proof.RootCheck:
+        return root_proof.assess(
             file, getattr(self, "_Controller__model_builder", None),
             getattr(self, "_Controller__local_scan_process", None),
             getattr(self, "_Controller__progressive_local_scan_state", None),
@@ -3401,6 +3326,12 @@ class Controller:
             local_pairs=getattr(self, "_Controller__reconciled_local_path_pair_ids", ()) if allow_reconciled else (),
             diagnostic=diagnostic,
         )
+
+    def __current_local_root_scan_proof(
+            self, file: ModelFile, diagnostic: Optional[dict[str, object]] = None, *,
+            allow_reconciled: bool = False,
+    ) -> Optional[tuple[SystemFile, str, int]]:
+        return self.__check_local_root(file, diagnostic, allow_reconciled=allow_reconciled).proof
 
     def __has_current_local_root_scan_proof(self, file: ModelFile) -> bool:
         """Whether this exact directory root has current local and remote evidence."""
@@ -3440,21 +3371,7 @@ class Controller:
             journal, _ = self.__retirement_binding(file.name, pair_id, staging, final, paths[:2])
             if retirement_journal.path_exists(journal):
                 return None
-            names = (file.name, file.name + Constants.LFTP_TEMP_FILE_SUFFIX,
-                     file.name + ".lftp-pget-status",
-                     file.name + Constants.LFTP_TEMP_FILE_SUFFIX + ".lftp-pget-status")
-            for root in (staging_root, final_root):
-                fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try:
-                    for name in names:
-                        try:
-                            os.stat(name, dir_fd=fd, follow_symlinks=False)
-                        except FileNotFoundError:
-                            continue
-                        return None
-                finally:
-                    os.close(fd)
-            return token
+            return token if queue_staging.roots_absent(staging_root, final_root, file.name) else None
         except OSError:
             return None
 
@@ -12538,7 +12455,7 @@ class Controller:
             return self.__schedule_folder_write(_StopRestore(operation, completion), target, edit)
 
     def __accepted_guarded_stage_has_custody(self, launch: _AcceptedGuardedFolderQueue) -> bool:
-        return self.__queue_staging_plan_has_custody(
+        return queue_staging.has_custody(
             launch.source.stage_root, launch.source.final_root, launch.file.name, launch.leaves,
         )
 

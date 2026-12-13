@@ -4,7 +4,7 @@ import pytest
 
 from controller.command import Command
 from controller.queue_retry import DeferredQueueIntent
-from controller.scan.root_proof import current, fresh, valid_snapshot
+from controller.scan.root_proof import assess, fresh, valid_snapshot
 from model import ModelFile
 from system import SystemFile
 
@@ -35,16 +35,17 @@ def test_proof_joins_run_floor_and_exact_source_even_if_optional_reader_fails(se
 
     for diagnostic in (None, {}):
         builder.reset_mock()
-        result = current(file, builder, scanner, Accumulator(), remote_pairs={None}, diagnostic=diagnostic)
+        result = assess(file, builder, scanner, Accumulator(), remote_pairs={None}, diagnostic=diagnostic)
         if diagnostic is not None:
             assert diagnostic["reason"] == reason
         if reason == "accepted":
-            assert result[0] is source
+            assert result.proof[0] is source and result.wait_floor is None
             builder.has_current_local_root_scan_proof.assert_called_once_with(
                 file.file_id, session, generation, expected_source=source,
             )
         else:
-            assert result is None
+            assert result.proof is None
+            assert result.wait_floor == (("s", 3) if reason == "below_work_floor" else None)
             builder.has_current_local_root_scan_proof.assert_not_called()
 
 

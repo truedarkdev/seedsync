@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from controller import Controller
+from controller import Controller, queue_staging
 from controller.controller import PendingQueueDispatch, _ChildPublicationBoundary
 from controller.lftp_operation_owner import LftpStatusPoll
 from controller.placement_commands import PlacementCommandScope
@@ -25,7 +25,7 @@ from tests.integration.test_web.test_handler import test_controller as controlle
 
 @pytest.mark.skipif(os.name != "posix" or shutil.which("lftp") is None, reason="needs native Linux LFTP")
 @pytest.mark.parametrize("case", [
-    "placement", "removed-stage-parent", "peer-scan", "no-proof", "stopped-leaf", "active-leaf", "collision",
+    "placement", "removed-stage-parent", "wait-floor", "peer-scan", "no-proof", "stopped-leaf", "active-leaf", "collision",
     "checkpoint", "late-collision", "replaced-stage", "symlink-parent", "late-stop", "retry-work-lock",
     "retry-work-lock-bulk", "retry-late-stop", "retry-replaced-stage", "retry-source-change", "retry-expired",
 ])
@@ -118,6 +118,17 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
         assert stage_leaf.is_file() and not final_leaf.exists()
         proof = controller._Controller__current_local_root_scan_proof(selected, allow_reconciled=True)
         assert proof is not None
+        if case == "wait-floor":
+            # Use a single scanner snapshot. Waiting must not depend on a diagnostic replay.
+            accumulator = controller._Controller__progressive_local_scan_state
+            scope = (proof[1], proof[2] + 1, proof[2] + 1)
+            with patch.object(local, "root_scan_authority_snapshot", return_value=scope) as snapshot, \
+                    patch.object(type(accumulator), "current_root_scan_source_with_proof_diagnostic") as detail:
+                wait = controller._Controller__queue_staging_plan(selected, wait_for_local_scan=True)
+            assert wait.scan_floor == (proof[1], proof[2] + 1)
+            snapshot.assert_called_once_with(pair)
+            detail.assert_not_called()
+            return
         if case == "peer-scan":
             local.prioritize_scan(peer)
             local.run_loop()
@@ -195,7 +206,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                 assert operation.pending_dispatch.queue_guard is None
 
         controller.queue_command = drain
-        verify = controller._Controller__queue_staging_plan_has_custody
+        verify = queue_staging.has_custody
 
         def publish_before_mirror(*args):
             assert file_id in controller._Controller__pending_queues._pending
@@ -237,7 +248,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                 return None
             return get_remote_root(identifier)
 
-        with patch.object(controller, "_Controller__queue_staging_plan_has_custody", side_effect=publish_before_mirror), \
+        with patch.object(queue_staging, "has_custody", side_effect=publish_before_mirror), \
                 patch.object(builder, "get_remote_source_root", side_effect=remote_root):
             if case == "retry-work-lock-bulk":
                 response = app.post_json("/server/command/bulk/queue", {

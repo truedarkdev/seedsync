@@ -13,8 +13,7 @@ class FinalLeafInventory(NamedTuple):
     byte_count: int
 
 
-def _mtime_category(remote: SystemFile, local: SystemFile) -> _MtimeCategory:
-    remote_ns, local_ns = remote.mtime_ns, local.mtime_ns
+def final_mtime_category(remote_ns: int | None, local_ns: int | None) -> _MtimeCategory:
     if type(remote_ns) is not int or type(local_ns) is not int:
         return "missing"
     if remote_ns == local_ns:
@@ -32,7 +31,7 @@ def _matches_final_leaf(remote: SystemFile, local: SystemFile, mtime: _MtimeCate
 
 def matches_portable_final_identity(remote: SystemFile, local: SystemFile) -> bool:
     """Accept exact mtimes or a Final mtime truncated by LFTP to whole seconds."""
-    return not remote.is_dir and not local.is_dir and _matches_final_leaf(remote, local, _mtime_category(remote, local))
+    return not remote.is_dir and not local.is_dir and _matches_final_leaf(remote, local, final_mtime_category(remote.mtime_ns, local.mtime_ns))
 
 
 _LeafObservation = (
@@ -153,7 +152,7 @@ def portable_final_inventory(
             return 0
         collision = collision or local.has_staging_collision
         if not remote.is_dir:
-            mtime = _mtime_category(remote, local)
+            mtime = final_mtime_category(remote.mtime_ns, local.mtime_ns)
             accepted = not collision and _matches_final_leaf(remote, local, mtime)
             if observations is not None:
                 observations.matched_leaf(remote, local, mtime=mtime, collision=collision, accepted=accepted)

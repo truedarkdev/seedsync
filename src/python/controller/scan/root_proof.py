@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from model import ModelFile
 from system import SystemFile
@@ -48,12 +48,18 @@ def _observe_source(diagnostic: Diagnostic, accumulator, file: ModelFile) -> Non
         pass
 
 
-def current(file: ModelFile, builder: ModelBuilder | None, scanner: ScannerProcess | None,
+class RootCheck(NamedTuple):
+    proof: Proof | None = None
+    wait_floor: ScanToken | None = None
+
+
+def assess(file: ModelFile, builder: ModelBuilder | None, scanner: ScannerProcess | None,
             accumulator: _ProgressiveScanAccumulator | None, *, remote_pairs: set[PairId] | None,
-            local_pairs: Collection[PairId] = (), diagnostic: Diagnostic = None) -> Proof | None:
+            local_pairs: Collection[PairId] = (), diagnostic: Diagnostic = None) -> RootCheck:
     """Accept only the builder's exact source from the current run and work interval."""
-    def reject(reason: str, result: str = "rejected") -> None:
+    def reject(reason: str, result: str = "rejected", *, wait_floor: ScanToken | None = None) -> RootCheck:
         _record(diagnostic, result=result, reason=reason)
+        return RootCheck(wait_floor=wait_floor)
 
     if not file.is_dir or file.full_path != file.name:
         return reject("root_shape")
@@ -107,7 +113,7 @@ def current(file: ModelFile, builder: ModelBuilder | None, scanner: ScannerProce
         if type(generation) is not int:
             return reject("source_shape_unknown", "unknown")
         if generation < floor:
-            return reject("below_work_floor")
+            return reject("below_work_floor", wait_floor=(run, floor))
         if generation > latest:
             return reject("ahead_of_process")
         matches = checker(file.file_id, session, generation, expected_source=root) is True
@@ -115,7 +121,7 @@ def current(file: ModelFile, builder: ModelBuilder | None, scanner: ScannerProce
         if not matches:
             return reject("builder_proof_mismatch")
         _record(diagnostic, result="accepted", reason="accepted")
-        return root, session, generation
+        return RootCheck(proof=(root, session, generation))
     except Exception:
         return reject("inspection_error", "unknown")
 
