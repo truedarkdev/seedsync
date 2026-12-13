@@ -125,7 +125,8 @@ from .startup_resume import (
     eligible_saved_folder, file_resume_permission, file_resume_queue_options, index_startup_sources,
     plan_startup_checkpoints, safe_recovery_staging_entry, startup_recovery_paths,
 )
-from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses, delete_local_timing_correlation
+from . import command_trace
+from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses
 from .command_reply import CommandReply, command_dequeued_details
 from .lftp_operation_owner import (
     LftpAction, LftpCommand, LftpExecutionTrace, LftpOperationOwner, LftpQueueEvents,
@@ -197,13 +198,6 @@ _QUEUE_EXECUTOR_INFO_PHASES = frozenset({"submit", "worker_start", "worker_termi
 _QUEUE_EXECUTOR_INFO_OUTCOMES = frozenset({
     "accepted", "rejected", "started", "returned", "error", "cancelled",
 })
-_COMMAND_ADMISSION_TIMING_FIELDS = (
-    "handler_entry_ns", "handler_resolved_ns", "admission_attempt_ns",
-    "flow_id_lock_attempt_ns", "flow_id_lock_acquired_ns",
-    "flow_lock_attempt_ns", "flow_lock_acquired_ns", "queue_put_start_ns", "queue_put_ns",
-    "admission_complete_ns", "work_lock_attempt_ns", "work_lock_acquired_ns",
-    "queue_get_ns", "model_resolved_ns", "previous_record_timing",
-)
 
 
 _AUTHORITY_HANDOFF_TRACE_CATEGORY = "queue.authority"
@@ -6068,14 +6062,7 @@ class Controller:
         return model_files
 
     def queue_command(self, command: Command):
-        admission_entry_ns = self.__command_monotonic_ns()
-        timing_enabled = self.command_timing_enabled()
-        timing = self.__command_timing_context(command, create=timing_enabled)
-        if timing is not None:
-            try:
-                timing["admission_attempt_ns"] = admission_entry_ns
-            except BaseException:
-                pass
+        timing = command_trace.begin_admission(command, self.command_timing_enabled)
         startup_validation_error = getattr(self, "_Controller__startup_validation_error", None)
         if startup_validation_error is not None:
             self.logger.warning("Rejecting command because controller startup config is incomplete: %s",
@@ -6111,11 +6098,11 @@ class Controller:
         queue_size = None
         if self.__is_delete_command_action(command.action):
             delete_identity = self.__canonical_delete_command_identity(command)
-            self.__command_timing_stamp(timing, "flow_lock_attempt_ns")
+            command_trace.stamp(timing, "flow_lock_attempt_ns")
             with self.__command_admission_lock(command) as admitted:
                 if not admitted:
                     return
-                self.__command_timing_stamp(timing, "flow_lock_acquired_ns")
+                command_trace.stamp(timing, "flow_lock_acquired_ns")
                 admission = self.__command_processes.admissions.admit(
                     command, delete_identity, remote=command.action == Controller.Command.Action.DELETE_REMOTE,
                     waiter_limit=self._MAX_DUPLICATE_DELETE_WAITERS, backlog_limit=self._MAX_PENDING_DELETE_COMMANDS,
@@ -6125,7 +6112,7 @@ class Controller:
         else:
             queue_size = self.__put_ingress_command(command, timing)
 
-        self.__command_timing_stamp(timing, "admission_complete_ns")
+        command_trace.stamp(timing, "admission_complete_ns")
         if admission is not None and admission.kind is not DeleteAdmissionKind.ENQUEUE:
             if command.auto_purge is not None and admission.kind is DeleteAdmissionKind.BACKLOG_FULL:
                 # The next healthy scan may retry this background candidate.
@@ -6150,26 +6137,22 @@ class Controller:
         if command.action is Controller.Command.Action.STOP:
             # Automatic placement checks this immutable command identity under Queue.mutex.
             _ = command.placement_command
-        self.__command_timing_stamp(timing, "queue_put_start_ns")
+        command_trace.stamp(timing, "queue_put_start_ns")
         self.__command_queue.put(command)
         if command.action == Controller.Command.Action.QUEUE:
             try:
                 self.record_queue_ingress_phase(getattr(command, "queue_ingress_token", None), "queue_put")
             except BaseException:
                 pass
-        self.__command_timing_stamp(timing, "queue_put_ns")
+        command_trace.stamp(timing, "queue_put_ns")
         queue_size = self.__safe_command_queue_size()
         if command.action == Controller.Command.Action.QUEUE:
-            readiness_started_ns = self.__command_monotonic_ns() if timing is not None else None
-            self.__command_timing_recording_started(timing, "queue_readiness", readiness_started_ns)
-            try:
+            with command_trace.recording(timing, "queue_readiness"):
                 self.__record_queue_readiness_trace(command.filename, "queue_admission", readiness_fields(
                     "admission", origin="auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
                     accepted=True, queue_depth=queue_size if type(queue_size) is int else 0,
                     queue_depth_known=type(queue_size) is int,
                 ))
-            finally:
-                self.__command_timing_recorded(timing, "queue_readiness", readiness_started_ns)
         return queue_size
 
     def __publish_delete_ingress_decision(self, command: Command, admission: DeleteAdmission) -> None:
@@ -7046,64 +7029,22 @@ class Controller:
             lock.release()
 
     def __next_command_flow_id(self, command: "Controller.Command") -> Optional[str]:
-        timing = self.__command_timing_context(command)
-        self.__command_timing_stamp(timing, "flow_id_lock_attempt_ns")
+        timing = command_trace.timing_for(command)
+        command_trace.stamp(timing, "flow_id_lock_attempt_ns")
         with self.__command_admission_lock(command) as admitted:
             if not admitted:
                 return None
-            self.__command_timing_stamp(timing, "flow_id_lock_acquired_ns")
+            command_trace.stamp(timing, "flow_id_lock_acquired_ns")
             sequence = getattr(self, "_Controller__command_flow_sequence", 0) + 1
             self.__command_flow_sequence = sequence
         action_name = getattr(command.action, "name", str(command.action)).lower()
         return "cmd:{}:{}:{}".format(action_name, command.filename, sequence)
 
-    @staticmethod
-    def __command_corr_id(command: "Controller.Command", file: Optional[ModelFile] = None):
-        if file is not None:
-            return file.path_pair_id or file.file_id or command.filename
-        return command.filename
+    def begin_queue_ingress_trace(self) -> str | None:
+        return command_trace.begin_ingress(getattr(self.__context, "breadcrumb_trace", None))
 
-    def begin_queue_ingress_trace(self) -> Optional[str]:
-        """Start an explicitly enabled, request-local diagnostic join."""
-        try:
-            trace = getattr(self.__context, "breadcrumb_trace", None)
-            explicit = getattr(trace, "is_explicitly_configured", None)
-            if not callable(explicit) or explicit("queue.admission") is not True or \
-                    not _breadcrumb_effectively_enabled(trace, "queue.admission", "info"):
-                return None
-            token = secrets.token_hex(16)
-            self.record_queue_ingress_phase(token, "handler_enter")
-            return token
-        except BaseException:
-            return None
-
-    def record_queue_ingress_phase(self, token: object, phase: str, *, outcome: Optional[str] = None) -> None:
-        """Record one bounded ingress boundary without exposing request identity."""
-        try:
-            if type(token) is not str or re.fullmatch(r"[0-9a-f]{32}", token) is None or \
-                    phase not in {"handler_enter", "queue_put", "before_wait", "dequeued", "callback", "wait_return"}:
-                return
-            if phase == "callback" and outcome not in {"success", "failure"} or \
-                    phase == "wait_return" and outcome not in {"success", "failure", "timeout", "unknown"}:
-                return
-            trace = getattr(self.__context, "breadcrumb_trace", None)
-            explicit = getattr(trace, "is_explicitly_configured", None)
-            if not callable(explicit) or explicit("queue.admission") is not True or \
-                    not _breadcrumb_effectively_enabled(trace, "queue.admission", "info"):
-                return
-            now = time.monotonic_ns()
-            if type(now) is not int or now < 0:
-                return
-            details = {
-                "schema": "queue_ingress.v1", "phase": phase, "monotonic_ns": now,
-            }
-            if phase in {"callback", "wait_return"}:
-                details["outcome"] = outcome
-            trace.record("controller", "queue_ingress", details,
-                stage="queue_ingress", category="queue.admission", level="info",
-                event_type="diagnostic", corr_id="queue-ingress:" + token, trace_scope="flow")
-        except BaseException:
-            pass
+    def record_queue_ingress_phase(self, token: object, phase: str, *, outcome: str | None = None) -> None:
+        command_trace.record_ingress(getattr(self.__context, "breadcrumb_trace", None), token, phase, outcome)
 
     def command_timing_enabled(self) -> bool:
         """Return the existing INFO gate used for command timing breadcrumbs."""
@@ -7111,122 +7052,18 @@ class Controller:
             getattr(self.__context, "breadcrumb_trace", None), "controller", "info",
         )
 
-    @staticmethod
-    def __command_timing_context(
-            command: "Controller.Command", *, create: bool = False,
-    ) -> Optional[dict[str, object]]:
-        try:
-            timing = getattr(command, "diagnostic_timing", None)
-            if timing is None and create:
-                timing = {key: None for key in _COMMAND_ADMISSION_TIMING_FIELDS}
-                command.diagnostic_timing = timing
-            elif create and isinstance(timing, dict) and set(timing) == {"handler_entry_ns", "handler_resolved_ns"}:
-                supplied = timing
-                timing = {key: None for key in _COMMAND_ADMISSION_TIMING_FIELDS}
-                timing.update({
-                    key: value if type(value) is int and value >= 0 else None
-                    for key, value in supplied.items()
-                })
-                command.diagnostic_timing = timing
-            if not isinstance(timing, dict) or len(timing) != len(_COMMAND_ADMISSION_TIMING_FIELDS) or \
-                    any(key not in timing for key in _COMMAND_ADMISSION_TIMING_FIELDS):
-                return None
-            return timing
-        except Exception:
-            return None
-
-    @staticmethod
-    def __command_timing_stamp(
-            timing: Optional[dict[str, object]], field_name: str,
-    ) -> None:
-        if timing is None:
-            return
-        try:
-            timing[field_name] = Controller.__command_monotonic_ns()
-        except BaseException:
-            timing[field_name] = None
-
-    @staticmethod
-    def __command_monotonic_ns() -> Optional[int]:
-        try:
-            return time.monotonic_ns()
-        except BaseException:
-            return None
-
-    @staticmethod
-    def __command_timing_recorded(
-            timing: Optional[dict[str, object]], message: str,
-            started_ns: Optional[int],
-    ) -> None:
-        if timing is None:
-            return
-        try:
-            completed_ns = Controller.__command_monotonic_ns()
-            if started_ns is None or completed_ns is None:
-                timing["previous_record_timing"] = ("unknown", None, None, None)
-            else:
-                timing["previous_record_timing"] = (
-                    message, started_ns, completed_ns, max(0, completed_ns - started_ns),
-                )
-        except BaseException:
-            try:
-                timing["previous_record_timing"] = ("unknown", None, None, None)
-            except BaseException:
-                pass
-
-    @staticmethod
-    def __command_timing_recording_started(
-            timing: Optional[dict[str, object]], message: str,
-            started_ns: Optional[int],
-    ) -> None:
-        if timing is None:
-            return
-        try:
-            timing["previous_record_timing"] = (
-                message if started_ns is not None else "unknown", started_ns, None, None,
-            )
-        except BaseException:
-            pass
-
     def __record_command_breadcrumb(self,
                                     command: "Controller.Command",
                                     message: str,
                                     details: dict[str, object],
                                     event_type: str = "state_transition",
                                     file: Optional[ModelFile] = None) -> None:
-        timing = self.__command_timing_context(command)
-        timing_correlation = (
-            opaque_trace_correlation(command.flow_id)
-            if timing is not None and isinstance(getattr(command, "flow_id", None), str)
-            else delete_local_timing_correlation(command)
+        timing = command_trace.timing_for(command)
+        flow_id = getattr(command, "flow_id", None)
+        details = command_trace.event_details(
+            details, timing, message, flow_id, command.action.name, getattr(command, "queue_trace_flow_id", None),
         )
-        record_started_ns = None
-        if timing is not None:
-            try:
-                details = dict(details)
-                details["admission_timing"] = {
-                    "schema": "command_admission_timing.v1",
-                    "correlation": timing_correlation,
-                    **dict(timing),
-                }
-            except Exception:
-                record_started_ns = None
-        if timing_correlation is not None and message in {"command_dispatched", "command_finished"}:
-            details = dict(details)
-            details["timing_correlation"] = timing_correlation
-        queue_operation_flow = getattr(command, "queue_trace_flow_id", None)
-        if (
-            message in {"command_dispatched", "command_finished"}
-            and getattr(command, "action", None) == self.Command.Action.QUEUE
-            and isinstance(queue_operation_flow, str)
-            and re.fullmatch(r"fractional-queue:[0-9a-f]{16}", queue_operation_flow)
-        ):
-            details = dict(details)
-            details["queue_operation_flow"] = queue_operation_flow
-        try:
-            if timing is not None:
-                record_started_ns = self.__command_monotonic_ns()
-            self.__command_timing_recording_started(timing, message, record_started_ns)
+        with command_trace.recording(timing, message):
             self.__record_breadcrumb(
                 stage="command",
                 message=message,
@@ -7235,11 +7072,9 @@ class Controller:
                 file_id=file.file_id if file is not None else None,
                 path_pair_id=file.path_pair_id if file is not None else None,
                 path_pair_name=file.path_pair_name if file is not None else None,
-                corr_id=self.__command_corr_id(command, file),
-                flow_id=getattr(command, "flow_id", None),
+                corr_id=(file.path_pair_id or file.file_id or command.filename) if file is not None else command.filename,
+                flow_id=flow_id,
             )
-        finally:
-            self.__command_timing_recorded(timing, message, record_started_ns)
 
     def __safe_command_queue_size(self):
         try:
@@ -13380,11 +13215,11 @@ class Controller:
     def __process_commands(self):
         """Fence every dequeued command until this drain has finished."""
         drain_file_ids: set[str] = set()
-        work_lock_attempt_ns = self.__command_monotonic_ns()
+        work_lock_attempt_ns = command_trace.now_ns()
         # The relocation barrier sees either a parked owner or the completed
         # drain, including its reservation cleanup.
         with self.__work_state_lock:
-            work_lock_acquired_ns = self.__command_monotonic_ns()
+            work_lock_acquired_ns = command_trace.now_ns()
             try:
                 self.__settle_collision_preparation()
                 self.__harvest_collision_settlement()
@@ -14565,14 +14400,7 @@ class Controller:
             resolved = None
             bound = True
             try:
-                timing = self.__command_timing_context(command)
-                if timing is not None:
-                    try:
-                        timing["work_lock_attempt_ns"] = work_lock_attempt_ns
-                        timing["work_lock_acquired_ns"] = work_lock_acquired_ns
-                        timing["queue_get_ns"] = self.__command_monotonic_ns()
-                    except Exception:
-                        pass
+                timing = command_trace.dequeue(command, work_lock_attempt_ns, work_lock_acquired_ns)
                 self.logger.info("Received command {} for file {}".format(str(command.action), command.filename))
                 if not checked_overlap or target_generation != self.__model.structure_generation:
                     target_generation = self.__model.structure_generation
@@ -14582,7 +14410,7 @@ class Controller:
                     with self.__command_state_lock():
                         bound = self.__command_processes.admissions.bind_file(command, file.file_id)
                 if bound:
-                    self.__command_timing_stamp(timing, "model_resolved_ns")
+                    command_trace.stamp(timing, "model_resolved_ns")
                     if ingress is not None and file is not None and command.origin != "startup_recovery":
                         resolved = file.full_path, file.path_pair_id
             finally:

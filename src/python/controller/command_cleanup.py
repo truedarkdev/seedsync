@@ -12,7 +12,6 @@ from time import monotonic
 from typing import TYPE_CHECKING, Callable, ContextManager, Iterator, TypeVar
 
 from common import AppOneShotProcess
-from common.breadcrumb_trace import opaque_trace_correlation
 from common.performance_diagnostics import (
     DURATION_CONTROLLER_CLEANUP_CALLBACKS,
     DURATION_CONTROLLER_CLEANUP_DELETE_LIFECYCLE,
@@ -23,6 +22,7 @@ from common.performance_diagnostics import (
 from model import ModelFile
 from ssh import RemoteRemovePermissionError
 
+from .command_trace import timing_correlation
 from .delete.delete_plan import LocalDeleteProof
 from .delete.delete_process import DeleteLocalProcess, DeleteProcess
 from .delete_ingress import DeleteAdmissions, LocalDeletePreparation
@@ -35,13 +35,6 @@ if TYPE_CHECKING:
 
 _RESULT_TIMEOUT_SECONDS = 0.5
 _Receipt = TypeVar("_Receipt")
-
-
-def delete_local_timing_correlation(command: Controller.Command) -> str | None:
-    flow_id = getattr(command, "flow_id", None)
-    if command.action.name == "DELETE_LOCAL" and isinstance(flow_id, str):
-        return opaque_trace_correlation(flow_id)
-    return None
 
 
 @dataclass
@@ -585,7 +578,7 @@ class CommandProcessCleanup:
 
     def _timing(self, owner: CommandProcess, phase: str, outcome: str) -> None:
         try:
-            correlation = delete_local_timing_correlation(owner.command)
+            correlation = timing_correlation(owner.command.action.name, getattr(owner.command, "flow_id", None))
             if correlation is None:
                 return
             started = owner.started_at_monotonic
