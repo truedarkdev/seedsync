@@ -11,17 +11,17 @@ import os
 import posixpath
 import stat
 from threading import Event, Lock, Thread
-from typing import TYPE_CHECKING, Callable, ContextManager, Generic, Iterable, Iterator, Literal, TypeVar
+from typing import TYPE_CHECKING, Callable, ContextManager, Generic, Iterator, Literal, TypeVar
 
 from model import ModelFile
 
 from . import retirement_journal
-from .move_copy_ownership import MoveCopyAttempt
+from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
 from .placement_commands import PlacementCommandScope
 from .retirement_journal import (
     NativeMarkerSyncError, NativeRenameBinding, NativeRenameReceipt, PendingNativeMarkerSync, PreparedNativeRename,
 )
-from .scan.scanner_process import ScannerProcess, force_scan_with_caller
+from .scan.scanner_process import ScannerProcess, ScannerResult, force_scan_with_caller
 from .storage_geometry import (
     backing_directory, linux_mountinfo_roots, local_path_pairs_overlap, move_path_parts, retry_root_layout_is_disjoint,
     placement_path_parts, resolve_placement_paths, retry_root_logical_scopes,
@@ -465,6 +465,12 @@ class NativeChildScanFence:
 _Authority = TypeVar("_Authority")
 
 
+@dataclass(frozen=True)
+class VerifiedChildWork:
+    lane: MoveCopyAttempt
+    handed_off: bool
+
+
 @dataclass
 class NativeChildAttempt(Generic[_Authority]):
     scope: NativeChildScope
@@ -524,6 +530,28 @@ class NativeChildAttempt(Generic[_Authority]):
             if rejected is not None:
                 return rejected
         return step
+
+    def route_recovery(
+            self, runtime: NativeChildRuntime, copies: MoveCopyOwnership | None,
+            reserve: Callable[[str], object | None], *, refreshing: bool,
+    ) -> NativeChildStep | VerifiedChildWork:
+        step = self.recovery_step(runtime, refreshing=refreshing)
+        if step not in (NativeChildStep.IDLE, NativeChildStep.VERIFIED, NativeChildStep.PUBLISHED, NativeChildStep.HANDED_OFF):
+            return step
+        file_id = self.scope.file_id
+        if self.reservation is None:
+            self.reservation = reserve(file_id)
+        lane = (copies.child_attempt(self.scope.pair_id, self.scope.root, file_id, native=True)
+                if self.reservation is not None and copies is not None else None)
+        if lane is None:
+            return NativeChildStep.WAITING if self.directory_command is not None else NativeChildStep.RETRY
+        if step is NativeChildStep.IDLE:
+            self.placement.verify(lane, self.scope, runtime)
+        elif step is NativeChildStep.PUBLISHED:
+            self.placement.handoff(lane)
+        else:
+            return VerifiedChildWork(lane, step is NativeChildStep.HANDED_OFF)
+        return NativeChildStep.WAITING
 
 
 class NativeChildInventoryChange(Enum):
@@ -639,6 +667,16 @@ class NativeChildRecovery(Generic[_Authority]):
 
     def snapshot(self) -> tuple[NativeChildAttempt[_Authority], ...]:
         return tuple(self._attempts.values())
+
+    def take_directory_commands(self) -> Iterator[Command]:
+        for attempt in self.snapshot():
+            if (command := attempt.take_directory_command()) is not None:
+                yield command
+
+    def recoverable_attempts(self) -> Iterator[NativeChildAttempt[_Authority]]:
+        for attempt in self.snapshot():
+            if self.is_current(attempt) and not attempt.placement.directory_admitting:
+                yield attempt
 
     def find(self, file_id: str) -> NativeChildAttempt[_Authority] | None:
         return self._attempts.get(file_id)
@@ -917,9 +955,6 @@ class NativeChildRecovery(Generic[_Authority]):
             receipt.set_exception(error)
         return True
 
-    def has_damage_fences(self) -> bool:
-        return bool(self._damage_fences or self._unresolved_roots())
-
     def _needs_inventory(
             self, root: DamagedNativeRoot, unresolved: frozenset[str], parts: tuple[str, ...] | None = None,
     ) -> bool:
@@ -947,21 +982,26 @@ class NativeChildRecovery(Generic[_Authority]):
                             return True
         return False
 
-    def expired_damage_fences(self, scanner: object, session: str) -> Iterable[tuple[DamagedNativeRoot, int]]:
+    def guard_local_scan(
+            self, scanner: ScannerProcess, events: list[ScannerResult],
+            begin: Callable[[str, str | None, int], int | None], finish: Callable[[str, str | None, int, bool], None],
+    ) -> list[ScannerResult]:
+        if self.withhold_local_scan():
+            return []
         unresolved = self._unresolved_roots()
+        session = scanner.session_token
         for root, fence in tuple(self._damage_fences.items()):
             same_session = fence.matches(scanner, session)
             if not self._needs_inventory(root, unresolved) or not same_session:
                 del self._damage_fences[root]
                 if same_session and fence.token is not None:
-                    yield root, fence.token
-
-    def unfenced_damage(self, roots: Iterable[DamagedNativeRoot]) -> Iterable[DamagedNativeRoot]:
-        unresolved = self._unresolved_roots()
+                    finish(root.name, root.pair_id, fence.token, False)
         if unresolved:
-            for root in roots:
-                if root not in self._damage_fences and self._needs_inventory(root, unresolved):
-                    yield root
-
-    def install_damage_fence(self, root: DamagedNativeRoot, fence: NativeChildScanFence) -> None:
-        self._damage_fences[root] = fence
+            for event in events:
+                for file in event.files:
+                    root = DamagedNativeRoot(file.path_pair_id, file.name)
+                    if root not in self._damage_fences and self._needs_inventory(root, unresolved):
+                        token = begin(root.name, root.pair_id, scanner.generation)
+                        if token is not None:
+                            self._damage_fences[root] = NativeChildScanFence(scanner, session, token)
+        return events

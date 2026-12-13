@@ -42,7 +42,7 @@ from .collision_work import (
 from .collision_claim import CollisionClaim
 from .retry_claim import observe_retry_claim
 from .scan import (
-    ScannerProcess,
+    ScannerProcess, ScannerResult,
     RemoteScanLease,
 )
 from .auxiliary_process import AuxiliaryDispatchStatus, AuxiliaryProcess, PendingAuxiliaryStarts, auxiliary_preflight
@@ -54,8 +54,8 @@ from .download_start_lifecycle import (
 from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
 from .native_child_placement import (
-    DamagedNativeRoot, NativeChildAttempt, NativeChildInventoryChange, NativeChildPlacement, NativeChildRecovery,
-    NativeChildRuntime, NativeChildScanFence, NativeChildScope, NativeChildStep,
+    NativeChildAttempt, NativeChildInventoryChange, NativeChildPlacement, NativeChildRecovery,
+    NativeChildRuntime, NativeChildScanFence, NativeChildScope, NativeChildStep, VerifiedChildWork,
 )
 from . import placement_publication, stage_publication
 from . import child_placement
@@ -160,7 +160,7 @@ from .command import Command as ControllerCommand
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses
 from .command_drain import CommandDrain
 from .command_targets import CommandTargets, EMPTY_TARGETS
-from .command_reply import CallbackObservation, CommandReply, command_dequeued_details
+from .command_reply import CallbackObservation, CommandReply, command_dequeued_details, terminal_replies
 from .lftp_operation_owner import (
     LftpAction, LftpCommand, LftpOperationOwner,
     complete_membership_states, poll_lftp_status,
@@ -2675,8 +2675,7 @@ class Controller:
     def process(self):
         with observe_cycle(self.__context, self._poll_trace.correlation) as timer:
             native_publications: list[Callable[[], None]] = []
-            delete_deliveries: list[Callable[[], None]] = []
-            try:
+            with terminal_replies(self.logger) as terminal_deliveries:
                 persist_wait_started = time.monotonic()
                 with self.__persist.state_transaction():
                     persist_wait_ms = int((time.monotonic() - persist_wait_started) * 1000)
@@ -2688,7 +2687,7 @@ class Controller:
                             event_type="diagnostic",
                             corr_id="controller-persist",
                         )
-                    self.__process_persist_transaction(native_publications, delete_deliveries)
+                    self.__process_persist_transaction(native_publications, terminal_deliveries)
                 # Reaping can join a worker. Neither that wait nor process sampling
                 # is part of the controller's atomic state change.
                 timer.switch(DURATION_CONTROLLER_AUXILIARY_REAP)
@@ -2696,17 +2695,11 @@ class Controller:
                 timer.switch(DURATION_CONTROLLER_DIAGNOSTICS)
                 self.__log_memory_usage()
                 timer.finish()
-            finally:
-                for deliver in delete_deliveries:
-                    try:
-                        deliver()
-                    except Exception:
-                        self.logger.warning("Delete terminal callback failed", exc_info=True)
             for submit in native_publications:
                 submit()
 
     def __process_persist_transaction(
-            self, native_publications: list[Callable[[], None]], delete_deliveries: list[Callable[[], None]],
+            self, native_publications: list[Callable[[], None]], terminal_deliveries: list[Callable[[], None]],
     ) -> None:
         """
         Advance the controller state
@@ -2727,9 +2720,9 @@ class Controller:
             self.__propagate_exceptions()
             self.__drain_lftp_operations()
             stage_timer.switch(DURATION_CONTROLLER_CLEANUP_COMMANDS)
-            self.__cleanup_commands(delete_deliveries)
+            self.__cleanup_commands(terminal_deliveries)
             stage_timer.switch(DURATION_CONTROLLER_PROCESS_COMMANDS)
-            self.__process_commands()
+            self.__process_commands(terminal_deliveries)
             stage_timer.switch(DURATION_CONTROLLER_CONFIGURATION)
             refresh_generation = self.__consume_path_pair_refresh_request()
             if refresh_generation is not None:
@@ -2751,7 +2744,7 @@ class Controller:
                     self.logger.exception("Ignoring lftp reconfigure failure")
             stage_timer.switch(DURATION_MODEL_UPDATE)
             self.__sync_private_move_copies()
-            self.__recover_native_child_renames(native_publications)
+            self.__recover_native_child_renames(native_publications, terminal_deliveries)
             self.__project_automatic_copy_recoveries(native_publications)
             trace = getattr(self.__context, "breadcrumb_trace", None)
             diagnostic_roots = (self.__incoming_recovery_downloading_roots()
@@ -2789,9 +2782,7 @@ class Controller:
             self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
             self.__retire_lftp_status_future_locked()
         with self.__work_state_lock:
-            for attempt in self.__native_children.snapshot():
-                if (command := attempt.take_directory_command()) is not None:
-                    retry_commands.append(command)
+            retry_commands.extend(self.__native_children.take_directory_commands())
             preparation = self._collisions.preparation
             if preparation is not None and isinstance(preparation.intent, RetryFirstClaim):
                 preparation.cancelled.set()
@@ -4117,23 +4108,16 @@ class Controller:
         paths = self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id)
         return paths is not None and owner.overlaps(paths[2], paths[3], ignore)
 
-    def _guard_native_child_local_scan(self, scanner: ScannerProcess, events: list) -> list:
-        owner = self.__native_children
-        if owner.withhold_local_scan():
-            return []
-        if not owner.has_damage_fences():
-            return events
-        session = scanner.session_token
-        for root, token in owner.expired_damage_fences(scanner, session):
-            self.__updater.finish_final_move_local_root_invalidation(root.name, root.pair_id, token, False)
-        roots = (DamagedNativeRoot(file.path_pair_id, file.name) for event in events for file in event.files)
-        for root in owner.unfenced_damage(roots):
-            token = self.__updater.begin_final_move_local_root_invalidation(root.name, root.pair_id, scanner.generation)
-            if token is not None:
-                owner.install_damage_fence(root, NativeChildScanFence(scanner, session, token))
-        return events
+    def _guard_native_child_local_scan(self, scanner: ScannerProcess, events: list[ScannerResult]) -> list[ScannerResult]:
+        return self.__native_children.guard_local_scan(
+            scanner, events, self.__updater.begin_final_move_local_root_invalidation,
+            self.__updater.finish_final_move_local_root_invalidation,
+        )
 
-    def __recover_native_child_renames(self, publications: list[Callable[[], None]] | None = None) -> None:
+    def __recover_native_child_renames(
+            self, publications: list[Callable[[], None]] | None = None,
+            terminal_deliveries: list[Callable[[], None]] | None = None,
+    ) -> None:
         owner = self.__native_children
         pairs = getattr(self, "_Controller__path_pairs_by_id", {})
         configured_roots = tuple((pair_id, self.__get_staging_path(pair_id), pair.local_path)
@@ -4150,62 +4134,38 @@ class Controller:
             self.logger.warning("Could not request the post-retirement child scan")
         if not owner.has_attempts():
             return
-        session = scanner.session_token
-        with self.__work_state_lock:
-            for attempt in owner.snapshot():
+        scan = child_placement.NativeChildScanPublication(scanner, scanner.session_token, self.__updater)
+        with terminal_replies(self.logger, terminal_deliveries) as deliveries, self.__work_state_lock:
+            reply = partial(self.__defer_native_directory_reply, deliveries)
+            for attempt in owner.recoverable_attempts():
                 scope = attempt.scope
-                if attempt.placement.directory_admitting or not owner.is_current(attempt):
-                    continue
                 if not attempt.preparing() and not getattr(self.__get_path_pair(scope.pair_id), "enabled", False):
-                    self.__reply_to_native_directory(attempt, child_placement.NATIVE_CHILD_UNAVAILABLE)
+                    reply(attempt, child_placement.NATIVE_CHILD_UNAVAILABLE)
                     continue
-                if attempt.needs_fence(scanner, session):
-                    if attempt.fence is not None and attempt.fence.token is not None:
-                        self.__updater.finish_final_move_local_root_invalidation(
-                            scope.root, scope.pair_id, attempt.fence.token, False,
-                        )
-                    accumulator = getattr(self, "_Controller__progressive_local_scan_state", None)
-                    if accumulator is not None:
-                        accumulator.set_session_token(session)
-                    token = self.__updater.begin_final_move_local_root_invalidation(scope.root, scope.pair_id, scanner.generation)
-                    attempt.fence = NativeChildScanFence(scanner, session, token)
-                    attempt.retry_at = 0.0
-                if time.monotonic() < attempt.retry_at:
+                if not scan.ready(attempt):
                     continue
                 try:
-                    result = self.__advance_native_child_rename(attempt, publications)
+                    result = self.__advance_native_child_rename(attempt, scan, publications)
                 except (OSError, ValueError, TypeError, KeyError):
                     result = NativeChildStep.RETRY
                 completed = child_placement.settle_native_child(
-                    owner, attempt, result, self.__persist, self.logger,
-                    self.__reply_to_native_directory, self._release_move_attempt,
+                    owner, attempt, result, self.__persist, self.logger, reply, self._release_move_attempt,
                 )
-                if completed is None:
-                    continue
-                fence = attempt.fence
-                if fence is not None and fence.token is not None:
-                    self.__updater.finish_final_move_local_root_invalidation(
-                        scope.root, scope.pair_id, fence.token, completed, datetime.now(),
-                    )
-                    guard = child_placement.confirmed_child_scan_guard(
-                        attempt, scanner, session, completed, self.__persist.final_move_succeeded_file_names,
-                    )
-                    if guard is not None:
-                        self.__updater.await_native_child_scan(
-                            scope.pair_id, scope.root, scope.child, session, fence.token, guard,
-                        )
-                # The invalidation may have hidden the only post-restart
-                # observation even when we proved that the native rename did not run.
-                owner.request_rescan(scope.pair_id)
+                if completed is not None:
+                    scan.completed(attempt, completed, self.__persist.final_move_succeeded_file_names)
+                    owner.request_rescan(scope.pair_id)
         if not owner.poll_rescan(scanner, time.monotonic()):
             self.logger.warning("Could not request the post-retirement child scan")
 
-    def __reply_to_native_directory(self, attempt: NativeChildAttempt, reply: CommandReply) -> None:
-        if (command := attempt.take_directory_command()) is not None:
-            reply.publish_dispatch(
-                command, self.__model.get_file(attempt.scope.file_id),
-                self.__record_command_breadcrumb, self.__record_queue_callback_trace,
-            )
+    def __defer_native_directory_reply(
+            self, deliveries: list[Callable[[], None]], attempt: NativeChildAttempt[_NativeChildAuthority], result: CommandReply,
+    ) -> None:
+        deliver = child_placement.native_directory_reply(
+            attempt, result, lambda file_id: self.__model.get_file(file_id), self.__record_command_breadcrumb,
+            self.__record_queue_callback_trace, self.logger,
+        )
+        if deliver is not None:
+            deliveries.append(deliver)
 
     def __wake_native_active_scan(self, scanner: ScannerProcess) -> None:
         # A replacement scanner already starts with a new active inventory.
@@ -4218,14 +4178,12 @@ class Controller:
     def __finish_native_directory_effects(
             self, attempt: NativeChildAttempt, scanner: ScannerProcess | None, file: ModelFile | None,
     ) -> None:
-        command = attempt.take_directory_command()
-        if command is not None:
-            try:
-                CommandReply().publish_dispatch(
-                    command, file, self.__record_command_breadcrumb, self.__record_queue_callback_trace,
-                )
-            except Exception:
-                self.logger.warning("Could not reply to completed native directory move", exc_info=True)
+        deliver = child_placement.native_directory_reply(
+            attempt, CommandReply(), lambda _: file, self.__record_command_breadcrumb,
+            self.__record_queue_callback_trace, self.logger,
+        )
+        if deliver is not None:
+            deliver()
         if scanner is not None:
             self.__wake_native_active_scan(scanner)
 
@@ -4295,7 +4253,7 @@ class Controller:
             return NativeChildStep.PUBLISHED
 
     def __advance_native_child_rename(
-            self, attempt: NativeChildAttempt[_NativeChildAuthority],
+            self, attempt: NativeChildAttempt[_NativeChildAuthority], scan: child_placement.NativeChildScanPublication,
             publications: list[Callable[[], None]] | None,
     ) -> NativeChildStep:
         move = attempt.placement
@@ -4304,35 +4262,31 @@ class Controller:
         pair = self.__get_path_pair(scope.pair_id)
         runtime = NativeChildRuntime(self.__retirement_config_path(), getattr(pair, "remote_path", None),
                                      self.__get_staging_path(scope.pair_id), getattr(pair, "local_path", None))
-        step = attempt.recovery_step(runtime, refreshing=self.__path_pair_refresh_requested)
-        if step is NativeChildStep.RENAME_READY:
-            return self.__harvest_prepared_native_child(attempt)
-        if step in (NativeChildStep.PREPARED, NativeChildStep.FALLBACK):
+        route = attempt.route_recovery(
+            runtime, self.__copy_ownership, self._reserve_move_attempt, refreshing=self.__path_pair_refresh_requested,
+        )
+        if route is NativeChildStep.RENAME_READY:
+            retains_intent, error = move.harvest_rename(self.__path_pair_refresh_lock)
+            if retains_intent:
+                if error is not None:
+                    self.logger.warning("Prepared native child rename could not be confirmed: %s", error)
+                    self.__record_native_child_result(attempt, MoveFromStagingResult.FAILED)
+                move.finish_rename()
+            else:
+                scan.cancel(attempt)
+            return NativeChildStep.WAITING
+        if route in (NativeChildStep.PREPARED, NativeChildStep.FALLBACK):
             step, result = child_placement.commit_prepared_child(
-                attempt, self.__local_scan_process, partial(self.__publish_anchored_child, scope),
+                attempt, scan.scanner, partial(self.__publish_anchored_child, scope),
             )
             if result is not None:
                 self.__record_native_child_result(attempt, result)
             return step
-        if step not in (NativeChildStep.IDLE, NativeChildStep.VERIFIED, NativeChildStep.PUBLISHED,
-                        NativeChildStep.HANDED_OFF):
-            return step
-        if attempt.reservation is None:
-            attempt.reservation = self._reserve_move_attempt(file_id)
-            if attempt.reservation is None:
-                return NativeChildStep.WAITING if attempt.directory_command is not None else NativeChildStep.RETRY
-        owner = self.__copy_ownership
-        lane = owner.child_attempt(scope.pair_id, scope.root, file_id, native=True) if owner is not None else None
-        if lane is None:
-            return NativeChildStep.WAITING if attempt.directory_command is not None else NativeChildStep.RETRY
-        if step is NativeChildStep.IDLE:
-            move.verify(lane, scope, runtime)
-            return NativeChildStep.WAITING
-        if step is NativeChildStep.HANDED_OFF:
+        if not isinstance(route, VerifiedChildWork):
+            return route
+        lane = route.lane
+        if route.handed_off:
             return self.__finish_native_publication(attempt, lane)
-        if step is NativeChildStep.PUBLISHED:
-            move.handoff(lane)
-            return NativeChildStep.WAITING
         prior = self.__persist.folder_resume_intents.get(file_id)
         fence = self._placement_fence(PlacementCommandScope(scope.root, scope.child, scope.pair_id))
         command, boundary = None, None
@@ -4417,22 +4371,6 @@ class Controller:
         # The Local scan accepts this root after handoff finishes its invalidation.
         scanner = self.__active_scan_process if project else None
         return partial(self.__finish_native_directory_effects, attempt, scanner, root_file)
-
-    def __harvest_prepared_native_child(self, attempt: NativeChildAttempt[_NativeChildAuthority]) -> NativeChildStep:
-        move = attempt.placement
-        retains_intent, error = move.harvest_rename(self.__path_pair_refresh_lock)
-        if retains_intent:
-            if error is not None:
-                self.logger.warning("Prepared native child rename could not be confirmed: %s", error)
-                self.__record_native_child_result(attempt, MoveFromStagingResult.FAILED)
-            move.finish_rename()
-            return NativeChildStep.WAITING
-        if attempt.fence is not None and attempt.fence.token is not None:
-            self.__updater.finish_final_move_local_root_invalidation(
-                attempt.scope.root, attempt.scope.pair_id, attempt.fence.token, False,
-            )
-        attempt.fence = None
-        return NativeChildStep.WAITING
 
     def __publish_anchored_child(
             self, scope: NativeChildScope | PlacementCommandScope,
@@ -7422,12 +7360,12 @@ class Controller:
         self.__launch_delete_worker(command, file, deferred_commands, fail, proof=None)
 
 
-    def __process_commands(self):
+    def __process_commands(self, terminal_deliveries: list[Callable[[], None]] | None = None):
         """Fence every dequeued command until this drain has finished."""
         work_lock_attempt_ns = command_trace.now_ns()
         # The relocation barrier sees either a parked owner or the completed
         # drain, including its reservation cleanup.
-        with self.__work_state_lock:
+        with terminal_replies(self.logger, terminal_deliveries) as deliveries, self.__work_state_lock:
             work_lock_acquired_ns = command_trace.now_ns()
             drain = CommandDrain(self.__command_queue, self.__command_state_lock(),
                                  self.__command_processes.admissions, self.__auxiliary_starts,
@@ -7440,7 +7378,7 @@ class Controller:
                     for command, result in updater.startup_stage_reads.advance_folders(self.wake_process):
                         command.saved_folder_result = result
                         self.__command_queue.put(command)
-                self.__process_commands_impl(drain, work_lock_attempt_ns, work_lock_acquired_ns)
+                self.__process_commands_impl(drain, deliveries, work_lock_attempt_ns, work_lock_acquired_ns)
             finally:
                 drain.finish(self._pair_work.dispatching)
 
@@ -7797,7 +7735,7 @@ class Controller:
             launch.dispatch.folder_queue_receipt = receipt
 
     def __resume_folder_queue_launches(
-            self, drain_file_ids: set[str], stopped_queue_ids: set[str],
+            self, drain_file_ids: set[str], stopped_queue_ids: set[str], deliveries: list[Callable[[], None]],
             fail: Callable[[Command, str, int, ModelFile | None], None],
     ) -> None:
         waiters = []
@@ -7815,7 +7753,7 @@ class Controller:
                     if result is FolderWriteResult.JOINED:
                         self.__retire_startup_folder_presentation(file_id)
                     elif failure is not None:
-                        self.__reply_to_native_directory(launch.attempt, CommandReply(*failure))
+                        self.__defer_native_directory_reply(deliveries, launch.attempt, CommandReply(*failure))
                 elif isinstance(launch, _StopRestore):
                     operation = launch.operation
                     self.__settle_stop_callbacks(operation, False, *launch.completion.stop_failure(operation.future.cancelled()))
@@ -8384,7 +8322,8 @@ class Controller:
         self.__start_queue_launch(launch, joined_handoff, stopped_queue_lifecycle_ids, fail)
 
     def __process_commands_impl(
-            self, drain: CommandDrain[_FolderWriteCommand], work_lock_attempt_ns: Optional[int] = None,
+            self, drain: CommandDrain[_FolderWriteCommand], deliveries: list[Callable[[], None]],
+            work_lock_attempt_ns: Optional[int] = None,
             work_lock_acquired_ns: Optional[int] = None,
     ):
         retry_moves = self.__retry_moves
@@ -8432,7 +8371,7 @@ class Controller:
             getattr(self, "_Controller__path_pair_refresh_requested", False) or
             self._transfer_settings.requested
         )
-        self.__resume_folder_queue_launches(drain.file_ids, drain.stopped, _notify_failure)
+        self.__resume_folder_queue_launches(drain.file_ids, drain.stopped, deliveries, _notify_failure)
         # Commands already queued keep precedence over proof and copy settlement.
         for continuation in retry_moves.continuations(
                 self.__manual_retry_moves(), self.__retry_move_census_current, self._take_root_copy_ready_signal,

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
+from datetime import datetime
 from functools import partial
 import errno
 import logging
@@ -13,9 +14,11 @@ import sys
 import time
 from typing import TYPE_CHECKING, Callable, Optional
 
+from model import ModelFile
+
 from . import retirement_journal
 from .child_resume import ChildResume, ChildResumeGrant
-from .command_reply import CommandReply
+from .command_reply import CallbackObservation, CommandRecorder, CommandReply
 from .directory_merge import NativeMergePlan, PlannedNativeLeaf
 from .move_copy_ownership import MoveCopyOwnership
 from .native_child_placement import (
@@ -35,6 +38,7 @@ from .storage_geometry import mkdir_if_missing, placement_path_parts
 
 if TYPE_CHECKING:
     from .controller_persist import ControllerPersist
+    from .model_updater import ModelUpdater
 
 
 def _valid_part(name: str) -> bool:
@@ -217,6 +221,51 @@ class ChildPlacementAuthority:
 
 NATIVE_CHILD_UNAVAILABLE = CommandReply("Move retry is temporarily unavailable", 409)
 _NATIVE_CHILD_FAILED = CommandReply("Final move failed", 500)
+
+
+def native_directory_reply(
+        attempt: NativeChildAttempt[ChildPlacementAuthority], reply: CommandReply,
+        read_file: Callable[[str], ModelFile | None], record: CommandRecorder,
+        trace: Callable[[CallbackObservation], None], logger: logging.Logger,
+) -> Callable[[], None] | None:
+    command = attempt.take_directory_command()
+    if command is None:
+        return None
+    file = None
+    with suppress(Exception):
+        file = read_file(attempt.scope.file_id)
+    return partial(reply.publish_dispatch, command, file, record, trace,
+                   callback_failed=lambda: logger.warning("Native directory move callback failed", exc_info=True))
+
+
+@dataclass(frozen=True)
+class NativeChildScanPublication:
+    scanner: ScannerProcess
+    session: str
+    updater: ModelUpdater
+
+    def cancel(self, attempt: NativeChildAttempt[ChildPlacementAuthority]) -> None:
+        if (fence := attempt.fence) is not None and fence.token is not None:
+            self.updater.finish_final_move_local_root_invalidation(attempt.scope.root, attempt.scope.pair_id, fence.token, False)
+        attempt.fence = None
+
+    def ready(self, attempt: NativeChildAttempt[ChildPlacementAuthority]) -> bool:
+        if attempt.needs_fence(self.scanner, self.session):
+            self.cancel(attempt)
+            token = self.updater.begin_final_move_local_root_invalidation(
+                attempt.scope.root, attempt.scope.pair_id, self.scanner.generation,
+            )
+            attempt.fence = NativeChildScanFence(self.scanner, self.session, token)
+            attempt.retry_at = 0.0
+        return time.monotonic() >= attempt.retry_at
+
+    def completed(self, attempt: NativeChildAttempt[ChildPlacementAuthority], moved: bool, persisted_final: set[str]) -> None:
+        if (fence := attempt.fence) is not None and fence.token is not None:
+            scope = attempt.scope
+            self.updater.finish_final_move_local_root_invalidation(scope.root, scope.pair_id, fence.token, moved, datetime.now())
+            guard = confirmed_child_scan_guard(attempt, self.scanner, self.session, moved, persisted_final)
+            if guard is not None:
+                self.updater.await_native_child_scan(scope.pair_id, scope.root, scope.child, self.session, fence.token, guard)
 
 
 def settle_native_child(

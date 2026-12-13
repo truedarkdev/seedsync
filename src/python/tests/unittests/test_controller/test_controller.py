@@ -45,6 +45,7 @@ from controller.model_updater import (
     ModelUpdater, _AutomaticMoveBoundary, _ModelUpdateTimedModelLock,
     _PendingCompletionPublication, _ProgressiveScanAccumulator, _pop_scan_updates,
 )
+from controller.native_child_placement import NativeChildAttempt, NativeChildPlacement, NativeChildRuntime, NativeChildScope
 from controller.extract import ExtractRequest, ExtractStatus
 from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll, lftp_executor_exception_family
 from controller.local_library_inventory import count_regular_files
@@ -5025,7 +5026,7 @@ class TestController(unittest.TestCase):
         self.assertFalse(self.controller._transfer_settings.requested)
         self.controller._Controller__propagate_exceptions.assert_called_once_with()
         self.controller._Controller__cleanup_commands.assert_called_once_with([])
-        self.controller._Controller__process_commands.assert_called_once_with()
+        self.controller._Controller__process_commands.assert_called_once_with([])
         self.controller._Controller__updater.update.assert_called_once_with()
         self.controller._Controller__log_memory_usage.assert_called_once_with()
 
@@ -6016,7 +6017,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__propagate_exceptions = MagicMock(side_effect=lambda: call_order.append("propagate"))
         self.controller._Controller__cleanup_commands = MagicMock(side_effect=lambda _deliveries: call_order.append("cleanup"))
         self.controller._Controller__process_commands = MagicMock(
-            side_effect=lambda: call_order.append("commands"),
+            side_effect=lambda _deliveries: call_order.append("commands"),
         )
         self.controller._Controller__apply_path_pair_refresh = MagicMock(side_effect=lambda: call_order.append("refresh"))
         self.controller._Controller__updater.update = MagicMock(side_effect=lambda: call_order.append("update"))
@@ -6026,6 +6027,60 @@ class TestController(unittest.TestCase):
 
         self.assertEqual(["propagate", "cleanup", "commands", "refresh", "update", "memory"], call_order)
         self.assertFalse(self.controller._Controller__path_pair_refresh_requested)
+
+    def test_native_directory_refusal_survives_retired_model_root_and_observer_failure(self):
+        controller = self.controller
+        scope = NativeChildScope("disabled", "folder")
+        persist = controller._Controller__persist = ControllerPersist()
+        controller._Controller__model = Model()
+        controller._Controller__started = True
+        controller._Controller__propagate_exceptions = MagicMock()
+        controller._Controller__cleanup_commands = MagicMock()
+        controller._Controller__process_commands = MagicMock()
+        controller._Controller__log_memory_usage = MagicMock()
+        command = Controller.Command(Controller.Command.Action.RETRY_MOVE, scope.file_id)
+        rejected, later = MagicMock(), MagicMock()
+        command.add_callback(rejected)
+        command.add_callback(later)
+
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as peer:
+            stage, final = Path(directory, "stage"), Path(directory, "final")
+            stage.mkdir()
+            final.mkdir()
+            config = str(Path(directory, "settings.cfg"))
+            controller._Controller__context.config.file_path = config
+            scanner = ScannerProcess(LocalScanner(str(final), False, staging_path=str(stage), path_pair_id=scope.pair_id), 0, False)
+            self.addCleanup(scanner.close_queues)
+            controller._Controller__local_scan_process = scanner
+            binding = NativeChildRuntime(config, "/remote", str(stage), str(final)).binding(scope)
+            self.assertIsNotNone(binding)
+            attempt = NativeChildAttempt(scope, NativeChildPlacement(binding), directory_command=command)
+            recovery = controller._Controller__native_children
+            self.addCleanup(recovery.close)
+            recovery.register(attempt)
+            acquired = []
+
+            def disjoint():
+                with persist.try_state_transaction() as writable:
+                    lock = controller._Controller__work_state_lock
+                    unlocked = lock.acquire(blocking=False)
+                    if unlocked:
+                        lock.release()
+                    return writable, unlocked
+
+            def observe_failure(*_):
+                acquired.append(peer.submit(disjoint).result(timeout=1))
+                raise RuntimeError("observer failed")
+
+            rejected.on_failure.side_effect = observe_failure
+            controller.process()
+            controller.process()
+            rejected.on_failure.assert_called_once_with("Move retry is temporarily unavailable", 409)
+            later.on_failure.assert_called_once_with("Move retry is temporarily unavailable", 409)
+            self.assertEqual([(True, True)], acquired)
+            self.assertIsNone(attempt.directory_command)
+            self.assertIs(recovery.find(scope.file_id), attempt)
+            self.assertEqual(set(), persist.final_move_succeeded_file_names)
 
     def test_update_model_preserves_stale_lftp_statuses_after_cache_age_expires_during_unhealthy_poll(self):
         status = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "a", "")
@@ -6536,7 +6591,7 @@ class TestController(unittest.TestCase):
             held = writer.submit(release.wait, 5)
             fail = MagicMock()
             try:
-                controller._Controller__resume_folder_queue_launches(set(), set(), fail)
+                controller._Controller__resume_folder_queue_launches(set(), set(), [], fail)
                 self.assertIsNotNone(owner.correction)
                 self.assertFalse(owner.correction.done())
                 disk = ControllerPersist.from_file(path)
@@ -6592,7 +6647,7 @@ class TestController(unittest.TestCase):
         fail = MagicMock(side_effect=[None, RuntimeError("Stop reply disconnected")])
 
         with self.assertRaisesRegex(RuntimeError, "Stop reply disconnected"):
-            controller._Controller__resume_folder_queue_launches(set(), set(), fail)
+            controller._Controller__resume_folder_queue_launches(set(), set(), [], fail)
 
         self.assertFalse(writes)
         self.assertEqual([*parked, later], [commands.get_nowait() for _ in range(3)])

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from controller import Controller
-from controller.command_reply import CommandReply, command_dequeued_details
+from controller.command_reply import CommandReply, command_dequeued_details, terminal_replies
 from model import ModelFile
 
 
@@ -122,3 +122,21 @@ def test_dequeued_details_keep_canonical_name_only_when_resolved():
     assert tuple(command_dequeued_details(command, None, None).items()) == (
         ("command", "VALIDATE"), ("file_name", file.file_id), ("queue_size", None),
     )
+
+
+def test_nested_replies_drain_once_despite_transaction_and_observer_failure():
+    seen = []
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("observer unavailable")
+
+    logger = SimpleNamespace(warning=fail)
+    with pytest.raises(ValueError, match="transaction failed"):
+        with terminal_replies(logger) as outer:
+            outer.append(fail)
+            with terminal_replies(logger, outer) as nested:
+                nested.append(lambda: seen.append("nested"))
+            assert not seen
+            outer.append(lambda: seen.append("last"))
+            raise ValueError("transaction failed")
+    assert seen == ["nested", "last"]

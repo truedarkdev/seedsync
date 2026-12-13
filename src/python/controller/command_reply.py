@@ -2,14 +2,35 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Protocol
+from logging import Logger
+from typing import TYPE_CHECKING, Callable, Iterator, Protocol
 
 from .command import Command
 
 if TYPE_CHECKING:
     from model import ModelFile
+
+
+@contextmanager
+def terminal_replies(
+        logger: Logger, outer: list[Callable[[], None]] | None = None,
+) -> Iterator[list[Callable[[], None]]]:
+    """Only the outer owner delivers, after releasing its transaction and work locks."""
+    if outer is not None:
+        yield outer
+        return
+    pending: list[Callable[[], None]] = []
+    try:
+        yield pending
+    finally:
+        for deliver in pending:
+            try:
+                deliver()
+            except Exception:
+                with suppress(Exception):
+                    logger.warning("Terminal callback failed", exc_info=True)
 
 
 class CommandRecorder(Protocol):

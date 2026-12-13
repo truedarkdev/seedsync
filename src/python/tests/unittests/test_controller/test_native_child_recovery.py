@@ -9,9 +9,10 @@ import sys
 from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import replace
+from datetime import datetime
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -22,10 +23,12 @@ from controller.placement_boundary import ChildPublicationBoundary, PlacementFen
 from controller.placement_commands import PlacementCommandScope
 from controller.move_copy_ownership import MoveCopyAttempt
 from controller.native_child_placement import (
-    DamagedNativeRoot, NativeChildAttempt, NativeChildInventoryChange, NativeChildPlacement, NativeChildRecovery,
+    NativeChildAttempt, NativeChildInventoryChange, NativeChildPlacement, NativeChildRecovery,
     NativeChildRuntime, NativeChildScanFence, NativeChildScope, NativeChildStep,
 )
 from controller.private_move_copy import PrivateMoveCopy
+from controller.scan import ScannerResult
+from system import SystemFile
 
 
 def test_retirement_scan_coalesces_new_requests_onto_the_replacement_scanner():
@@ -433,8 +436,6 @@ def test_native_inventory_recovers_from_an_unavailable_directory(tmp_path):
 def test_damaged_native_marker_fences_only_its_root_and_rebounds_scanner_session(tmp_path, monkeypatch):
     scope = NativeChildScope("pair-a", "root/leaf.bin")
     wrong_scope = NativeChildScope("pair-b", "root/leaf.bin")
-    root = DamagedNativeRoot(scope.pair_id, scope.root)
-    same_name_other_pair = DamagedNativeRoot(wrong_scope.pair_id, wrong_scope.root)
     layouts = (("pair-a", "/stage-a", "/final-a"), ("pair-b", "/stage-b", "/final-b"))
     monkeypatch.setattr(native_child_placement, "_inventory_backing_roots", lambda _: layouts)
     marker = tmp_path / scope.marker_name
@@ -444,26 +445,32 @@ def test_damaged_native_marker_fences_only_its_root_and_rebounds_scanner_session
     assert recovery.refresh_inventory(config, 0) is NativeChildInventoryChange.NONE
     assert _harvest(recovery, config, 0) is NativeChildInventoryChange.DAMAGED
     assert not recovery.has_attempts()
-    assert list(recovery.unfenced_damage((same_name_other_pair, root))) == [root]
-
-    scanner = object()
-    recovery.install_damage_fence(root, NativeChildScanFence(scanner, "first-session", 4))
-    assert list(recovery.expired_damage_fences(scanner, "first-session")) == []
-    assert list(recovery.unfenced_damage((root,))) == []
+    roots = [SystemFile(scope.root, 0, True), SystemFile(wrong_scope.root, 0, True)]
+    roots[0].path_pair_id, roots[1].path_pair_id = scope.pair_id, wrong_scope.pair_id
+    events = [ScannerResult(datetime.now(), roots)]
+    scanner = SimpleNamespace(session_token="first-session", generation=2)
+    begin, finish = Mock(side_effect=(4, 9)), Mock()
+    assert recovery.guard_local_scan(scanner, events, begin, finish) is events
+    assert recovery.guard_local_scan(scanner, events, begin, finish) is events
+    begin.assert_called_once_with(scope.root, scope.pair_id, 2)
+    finish.assert_not_called()
 
     # Scan-token namespaces reset on a new session. The old token must not
     # suppress a fresh root invalidation or be sent to the replacement session.
-    assert list(recovery.expired_damage_fences(scanner, "next-session")) == []
-    assert list(recovery.unfenced_damage((root,))) == [root]
-    recovery.install_damage_fence(root, NativeChildScanFence(scanner, "next-session", 9))
+    scanner.session_token, scanner.generation = "next-session", 3
+    assert recovery.guard_local_scan(scanner, events, begin, finish) is events
+    assert begin.call_count == 2
+    begin.assert_called_with(scope.root, scope.pair_id, 3)
+    finish.assert_not_called()
     marker.write_text(json.dumps(_record(scope, tmp_path)), encoding="utf-8")
     assert recovery.refresh_inventory(config, 0.9) is NativeChildInventoryChange.NONE
     assert recovery.find(scope.file_id) is None
     assert recovery.refresh_inventory(config, 1) is NativeChildInventoryChange.NONE
     assert _harvest(recovery, config, 1) is NativeChildInventoryChange.NONE
     assert recovery.find(scope.file_id).scope == scope and recovery.rescan_due(1)
-    assert list(recovery.expired_damage_fences(scanner, "next-session")) == [(root, 9)]
-    assert not recovery.has_damage_fences()
+    assert recovery.guard_local_scan(scanner, events, begin, finish) is events
+    assert recovery.guard_local_scan(scanner, events, begin, finish) is events
+    finish.assert_called_once_with(scope.root, scope.pair_id, 9, False)
 
 
 def test_damaged_native_inventory_withholds_local_scans_when_backing_scope_is_unknown(tmp_path):
@@ -590,6 +597,35 @@ def _recovery_attempt(tmp_path, pair="pair-a"):
     binding = runtime.binding(scope)
     assert binding is not None
     return NativeChildAttempt(scope, NativeChildPlacement(binding))
+
+
+def test_recovery_route_reuses_its_reservation_when_the_copy_lane_becomes_available(tmp_path):
+    attempt = _recovery_attempt(tmp_path)
+    runtime = NativeChildRuntime(str(tmp_path / "settings.cfg"), "/remote", str(tmp_path / "stage"), str(tmp_path / "final"))
+    reserve = Mock(return_value=object())
+    assert attempt.route_recovery(runtime, None, reserve, refreshing=False) is NativeChildStep.RETRY
+    reserve.assert_called_once_with(attempt.scope.file_id)
+    copied = Future()
+    lane = SimpleNamespace(run_native_child=Mock(return_value=copied))
+    copies = SimpleNamespace(child_attempt=Mock(return_value=lane))
+    assert attempt.route_recovery(runtime, copies, reserve, refreshing=False) is NativeChildStep.WAITING
+    copies.child_attempt.assert_called_once_with(attempt.scope.pair_id, attempt.scope.root, attempt.scope.file_id, native=True)
+    lane.run_native_child.assert_called_once()
+    assert attempt.reservation is reserve.return_value and reserve.call_count == 1
+
+
+def test_recoverable_attempts_reject_replaced_and_still_admitting_receipts(tmp_path):
+    recovery = NativeChildRecovery[ChildPlacementAuthority]()
+    current, replaced, parked, peer = (_recovery_attempt(tmp_path, pair) for pair in ("current", "replacement", "parked", "peer"))
+    parked.placement.directory_admitting = True
+    for attempt in (current, replaced, parked, peer):
+        recovery.register(attempt)
+    turn = recovery.recoverable_attempts()
+    assert next(turn) is current
+    successor = _recovery_attempt(tmp_path, replaced.scope.pair_id)
+    recovery.register(successor)
+    assert list(turn) == [peer]
+    assert recovery.find(replaced.scope.file_id) is successor
 
 
 def test_native_receipt_recheck_retains_the_unharvested_worker(tmp_path):
