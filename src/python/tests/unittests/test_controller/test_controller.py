@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import pexpect
 
-from controller import collision_claim, directory_merge, placement_publication
+from controller import child_placement, collision_claim, directory_merge, placement_publication
 from controller.archive_trace import ArchiveTrace
 from controller.child_resume import ChildResumeOwner
 from controller.command_cleanup import CommandProcesses
@@ -16056,14 +16056,14 @@ class TestController(unittest.TestCase):
                 builder.get_finalizable_staging_leaf_candidate_reason.return_value = "match"
                 builder.has_current_local_root_scan_proof.return_value = True
                 retained = source.with_name("retained.bin")
-                open_parent = Controller._Controller__open_contained_finalization_parent
+                open_parent = child_placement.open_parent
 
                 def open_after_admission(path, components, create):
                     if disappears and not create:
                         source.rename(retained)
                     return open_parent(path, components, create)
 
-                with patch.object(Controller, "_Controller__open_contained_finalization_parent",
+                with patch.object(child_placement, "open_parent",
                                   side_effect=open_after_admission), \
                         patch("controller.controller._private_terminal_target", return_value=(child_id, pair_id, child)), \
                         patch("controller.controller._private_terminal_emit") as terminal:
@@ -16529,10 +16529,10 @@ class TestController(unittest.TestCase):
             os.makedirs(os.path.join(final_root, "release"))
             os.mkdir(outside_root)
             Path(os.path.join(staging_root, "release", "complete.bin")).write_bytes(b"staged")
-            source_fd = self.controller._Controller__open_contained_finalization_parent(
+            source_fd = child_placement.open_parent(
                 staging_root, ["release"], False,
             )
-            destination_fd = self.controller._Controller__open_contained_finalization_parent(
+            destination_fd = child_placement.open_parent(
                 final_root, ["release"], True,
             )
             self.assertIsNotNone(source_fd)
@@ -16560,11 +16560,11 @@ class TestController(unittest.TestCase):
             self.assertEqual(b"staged", Path(os.path.join(held_destination, "complete.bin")).read_bytes())
 
     def test_child_finalization_parent_fails_closed_without_no_follow_capability(self):
-        with patch("controller.controller.os.name", "posix"), \
-                patch("controller.controller.os.path.isdir", return_value=True), \
-                patch("controller.controller.os.O_NOFOLLOW", None, create=True), \
-                patch("controller.controller.os.open") as open_file:
-            descriptor = self.controller._Controller__open_contained_finalization_parent(
+        with patch("controller.child_placement.os.name", "posix"), \
+                patch("controller.child_placement.os.path.isdir", return_value=True), \
+                patch("controller.child_placement.os.O_NOFOLLOW", None, create=True), \
+                patch("controller.child_placement.os.open") as open_file:
+            descriptor = child_placement.open_parent(
                 "/generic-root", ["child"], True,
             )
 
@@ -16572,16 +16572,16 @@ class TestController(unittest.TestCase):
         open_file.assert_not_called()
 
     def test_child_finalization_parent_closes_held_descriptor_after_traversal_failure(self):
-        with patch("controller.controller.os.name", "posix"), \
-                patch("controller.controller.os.path.isdir", return_value=True), \
-                patch("controller.controller.os.O_DIRECTORY", 0x10000, create=True), \
-                patch("controller.controller.os.O_NOFOLLOW", 0x20000, create=True), \
-                patch("controller.controller.os.open", side_effect=[41, OSError("traversal failed")]) as open_file, \
-                patch("controller.controller.os.mkdir") as make_directory, \
-                patch("controller.controller.os.close") as close_file, \
-                patch("controller.controller.os.supports_dir_fd") as supports_dir_fd:
+        with patch("controller.child_placement.os.name", "posix"), \
+                patch("controller.child_placement.os.path.isdir", return_value=True), \
+                patch("controller.child_placement.os.O_DIRECTORY", 0x10000, create=True), \
+                patch("controller.child_placement.os.O_NOFOLLOW", 0x20000, create=True), \
+                patch("controller.child_placement.os.open", side_effect=[41, OSError("traversal failed")]) as open_file, \
+                patch("controller.child_placement.os.mkdir") as make_directory, \
+                patch("controller.child_placement.os.close") as close_file, \
+                patch("controller.child_placement.os.supports_dir_fd") as supports_dir_fd:
             supports_dir_fd.__contains__.return_value = True
-            descriptor = self.controller._Controller__open_contained_finalization_parent(
+            descriptor = child_placement.open_parent(
                 "/generic-root", ["child"], True,
             )
 
@@ -16668,7 +16668,7 @@ class TestController(unittest.TestCase):
         class PlacementInterrupted(BaseException):
             pass
 
-        original_open = Controller._Controller__open_contained_finalization_parent
+        original_open = child_placement.open_parent
         for phase in ("open-final", "publish"):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as root:
                 staging, final = Path(root, "staging"), Path(root, "final")
@@ -16692,7 +16692,7 @@ class TestController(unittest.TestCase):
                     return descriptor
 
                 try:
-                    with patch.object(Controller, "_Controller__open_contained_finalization_parent", side_effect=open_parent), \
+                    with patch.object(child_placement, "open_parent", side_effect=open_parent), \
                             patch.object(self.controller, "_Controller__move_from_staging", side_effect=interrupted) as move:
                         if phase == "open-final":
                             self.assertEqual(Controller.MoveFromStagingResult.FAILED,
@@ -16739,6 +16739,33 @@ class TestController(unittest.TestCase):
             result = self.controller._finalize_staging_child("release", "complete.bin")
 
             self.assertEqual(Controller.MoveFromStagingResult.ALREADY_COMPLETED, result)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires descriptor-anchored child parents")
+    def test_final_file_does_not_clear_a_still_active_staging_checkpoint(self):
+        for child in (True, False):
+            with self.subTest(child=child), tempfile.TemporaryDirectory() as root:
+                stage, final = Path(root, "stage"), Path(root, "final")
+                (stage / "folder").mkdir(parents=True)
+                (final / "folder").mkdir(parents=True)
+                name = "folder/leaf" if child else "leaf"
+                target = final / name
+                target.write_bytes(b"earlier payload")
+                checkpoint = stage / (name + ".lftp-pget-status")
+                checkpoint.write_bytes(b"size=12")
+                self.controller._Controller__staging_path = str(stage)
+                self.controller._Controller__legacy_local_path = str(final)
+
+                def place():
+                    if child:
+                        return self.controller._finalize_staging_child("folder", "leaf")
+                    return self.controller._Controller__move_from_staging(name)
+
+                self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, place())
+                self.assertNotIn(name, self.controller._Controller__persist.downloaded_file_names)
+                self.assertEqual(b"earlier payload", target.read_bytes())
+                self.assertEqual(b"size=12", checkpoint.read_bytes())
+                checkpoint.rename(Path(root, "closed"))
+                self.assertEqual(Controller.MoveFromStagingResult.ALREADY_COMPLETED, place())
 
     @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires descriptor-anchored child parents")
     def test_child_finalization_missing_stage_distinguishes_collision_failure_and_proof_deferral(self):

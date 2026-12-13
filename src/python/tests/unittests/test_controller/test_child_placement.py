@@ -1,0 +1,66 @@
+import os
+from contextlib import ExitStack
+from unittest.mock import patch
+
+import pytest
+
+from controller.child_placement import AnchoredChild, ChildPlacementSource, open_parent, prepare
+from controller.retry_move import MoveFromStagingResult
+
+
+pytestmark = pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="requires descriptor paths")
+
+
+@pytest.mark.parametrize("part", ["", ".", "..", "a/b", "/absolute", "a\x00"])
+def test_accept_only_one_directory_component(tmp_path, part):
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    assert open_parent(str(tmp_path), [part], False) is None
+
+
+@pytest.mark.parametrize("link", [False, True])
+def test_racing_parent_creation_reopens_real_directory_only(tmp_path, link):
+    parent = tmp_path / "folder"
+    mkdir = os.mkdir
+
+    def race(component, *, dir_fd):
+        if link:
+            parent.symlink_to(tmp_path, target_is_directory=True)
+        else:
+            mkdir(parent)
+        mkdir(component, dir_fd=dir_fd)
+
+    with patch.object(os, "mkdir", race), patch.object(os, "supports_dir_fd", {os.open, race}):
+        descriptor = open_parent(str(tmp_path), ["folder"], True)
+    if link:
+        assert descriptor is None
+    else:
+        try:
+            assert os.path.samestat(parent.stat(), os.fstat(descriptor))
+        finally:
+            os.close(descriptor)
+
+
+def test_offer_remains_bound_across_replacement_with_same_remote_metadata(tmp_path):
+    stage, final = tmp_path / "stage", tmp_path / "final"
+    (stage / "folder").mkdir(parents=True)
+    final.mkdir()
+    source = stage / "folder/leaf"
+    source.write_bytes(b"one")
+    stamp = source.stat().st_mtime_ns
+    expected = ChildPlacementSource((3, stamp // 1_000_000_000), (0, 0), 0)
+    resolved = tuple(map(str, (stage, final, source, final / "folder/leaf")))
+    with ExitStack() as stack:
+        def attempt():
+            return prepare(stack, "folder/leaf", resolved, expected, lambda: True)
+
+        anchor = attempt()
+        assert isinstance(anchor, AnchoredChild)
+        assert anchor.still_matches(expected.remote_identity)
+        source.rename(tmp_path / "held")
+        source.write_bytes(b"two")
+        os.utime(source, ns=(stamp, stamp))
+        assert not anchor.still_matches(expected.remote_identity)
+        assert attempt() is MoveFromStagingResult.DEFERRED
+    for descriptor in anchor.parents:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)

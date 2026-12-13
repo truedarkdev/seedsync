@@ -61,6 +61,8 @@ from .native_child_placement import (
     NativeChildRuntime, NativeChildScanFence, NativeChildScope, NativeChildStep,
 )
 from . import placement_publication
+from . import child_placement
+from .placement_namespace import file_stamp
 from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, staging_artifacts_present, source_has_artifact
 from .placement_boundary import (
     AutomaticPlacementAuthority, PublishedPlacementSnapshot, placement_file_snapshot,
@@ -144,7 +146,7 @@ from .lftp_operation_settlement import (
 from .validate import ValidateProcess
 from .bounded_render import OrdinaryStopPeerProgress, _PositiveStatusRows
 from .model_updater import (
-    ModelUpdater, _AutomaticMoveBoundary, _ChildPlacementSource, _private_terminal_target, _private_terminal_emit,
+    ModelUpdater, _AutomaticMoveBoundary, _private_terminal_target, _private_terminal_emit,
     _private_status_join_incomplete, _current_final_presentation_binding,
 )
 from .active_progress_trace import CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
@@ -1993,7 +1995,7 @@ class Controller:
         )
 
     def _placement_fence(self, scope: PlacementCommandScope,
-                         stage_source: Optional[_ChildPlacementSource] = None) -> _PlacementFence:
+                         stage_source: Optional[child_placement.ChildPlacementSource] = None) -> _PlacementFence:
         root_id = ModelFile.build_file_id(scope.root, scope.pair_id)
         child_id = ModelFile.build_file_id(scope.child, scope.pair_id)
 
@@ -6732,6 +6734,8 @@ class Controller:
                     if settled_claim == "terminal":
                         return Controller.MoveFromStagingResult.CONFLICT
                 return Controller.MoveFromStagingResult.DEFERRED
+            if staging_artifacts_present(src, include_source=True):
+                return Controller.MoveFromStagingResult.DEFERRED
             destination_exists = os.path.exists(dst)
             if not destination_exists:
                 self.logger.warning(
@@ -7575,7 +7579,7 @@ class Controller:
                     or os.path.realpath(source) != move.binding.source
                     or os.path.realpath(final) != move.binding.final
                     or ((move.prepared is None or move.prepared.record is None)
-                        and self.__child_copy_source_identity(os.lstat(source)) != self.__child_copy_source_identity(
+                        and file_stamp(os.lstat(source)) != file_stamp(
                             boundary.native_retirement[1],
                         ))):
                 return move.discard_uncommitted()
@@ -8723,14 +8727,9 @@ class Controller:
                     if file_id not in candidate_file_ids:
                         state.pop(file_id, None)
 
-    @staticmethod
-    def __child_copy_source_identity(source: os.stat_result) -> tuple[int, ...]:
-        return (source.st_dev, source.st_ino, source.st_mode, source.st_size,
-                source.st_mtime_ns, source.st_ctime_ns)
-
     def _child_placement_source_proof(
             self, root_name: str, relative_path: str, path_pair_id: str,
-    ) -> Optional[_ChildPlacementSource]:
+    ) -> Optional[child_placement.ChildPlacementSource]:
         child_name = root_name + "/" + relative_path
         if self.__is_explicitly_stopped(root_name, path_pair_id) or self.__is_explicitly_stopped(child_name, path_pair_id):
             return None
@@ -8738,7 +8737,7 @@ class Controller:
         if remote_identity is None:
             return None
         epochs = getattr(self, "_Controller__transfer_lifecycle_epochs", {})
-        return _ChildPlacementSource(
+        return child_placement.ChildPlacementSource(
             remote_identity,
             (epochs.get(ModelFile.build_file_id(root_name, path_pair_id), 0),
              epochs.get(ModelFile.build_file_id(child_name, path_pair_id), 0)),
@@ -8747,7 +8746,7 @@ class Controller:
 
     def _finalize_staging_child(
             self, root_name: str, relative_path: str, path_pair_id: Optional[str] = None,
-            *, expected_stage_source: Optional[_ChildPlacementSource] = None,
+            *, expected_stage_source: Optional[child_placement.ChildPlacementSource] = None,
             defer_completed_scan: Optional[Callable[[], bool]] = None,
             batch_authority_current: Optional[Callable[[], bool]] = None,
     ) -> "Controller.MoveFromStagingResult":
@@ -8824,47 +8823,19 @@ class Controller:
             if resolved is None:
                 return Controller.MoveFromStagingResult.FAILED
 
-            staging_root, final_root, source_path, destination_path = resolved
-            *components, leaf_name = child_name.split("/")
-            source_parent_fd = self.__open_contained_finalization_parent(staging_root, components, False)
-            if source_parent_fd is not None:
-                parents.callback(os.close, source_parent_fd)
-            destination_parent_fd = self.__open_contained_finalization_parent(final_root, components, True)
-            if destination_parent_fd is not None:
-                parents.callback(os.close, destination_parent_fd)
-            if source_parent_fd is None or destination_parent_fd is None:
-                return Controller.MoveFromStagingResult.FAILED
-
-            anchored_source = os.path.join("/proc/self/fd", str(source_parent_fd), leaf_name)
-            anchored_destination = os.path.join("/proc/self/fd", str(destination_parent_fd), leaf_name)
-            try:
-                source_stat = os.lstat(anchored_source)
-            except FileNotFoundError:
-                if expected_stage_source is not None or resume_authorized:
-                    return Controller.MoveFromStagingResult.DEFERRED
+            def may_adopt_final() -> bool:
                 scans = getattr(self, "_Controller__progressive_local_scan_state", None)
-                if scans is not None and scans.has_root_move_invalidation(path_pair_id, root_name):
-                    # The prior scan may still offer an already retired child.
-                    # Let fresh local authority acknowledge the actual result.
-                    return Controller.MoveFromStagingResult.DEFERRED
-                return (Controller.MoveFromStagingResult.ALREADY_COMPLETED
-                        if stat.S_ISREG(os.lstat(anchored_destination).st_mode)
-                        else Controller.MoveFromStagingResult.FAILED)
+                return not resume_authorized and (
+                    scans is None or not scans.has_root_move_invalidation(path_pair_id, root_name)
+                )
 
-            source_identity = self.__child_copy_source_identity(source_stat)
-            if expected_stage_source is not None:
-                if expected_stage_source.filesystem_identity is None and stat.S_ISREG(source_stat.st_mode) and \
-                        (source_stat.st_size, source_stat.st_mtime_ns // 1_000_000_000) == expected_stage_source.remote_identity:
-                    # Reuse the native probe even while the copy slot is busy.
-                    expected_stage_source.filesystem_identity = source_identity
-                if source_identity != expected_stage_source.filesystem_identity:
-                    return Controller.MoveFromStagingResult.DEFERRED
-            if not stat.S_ISREG(source_stat.st_mode):
-                return Controller.MoveFromStagingResult.FAILED
-
+            anchor = child_placement.prepare(parents, child_name, resolved, expected_stage_source, may_adopt_final)
+            if isinstance(anchor, Controller.MoveFromStagingResult):
+                return anchor
+            source_stat = anchor.source_stat
             native_binding, native_peers = None, None
             if sys.platform.startswith("linux") and native_scope is not None and self.__retirement_config_path() and \
-                    source_stat.st_dev == os.fstat(destination_parent_fd).st_dev:
+                    source_stat.st_dev == os.fstat(anchor.parents[1]).st_dev:
                 if self.__copy_ownership is None or not isinstance(self.__local_scan_process, ScannerProcess):
                     return Controller.MoveFromStagingResult.DEFERRED
                 native_binding = self.__native_child_binding(native_scope, resolved), source_stat
@@ -8878,26 +8849,22 @@ class Controller:
                 if resume_receipt is None:
                     return False
                 try:
-                    current = os.lstat(anchored_source)
-                    if staging_artifacts_present(anchored_source):
-                        return False
-                    return (self.__child_copy_source_identity(current) == source_identity and
-                            (current.st_size, current.st_mtime_ns // 1_000_000_000) == resume_receipt.resume.source_identity and
+                    return (anchor.still_matches(resume_receipt.resume.source_identity) and
                             self.__child_resumes.current(child_file_id, resume_receipt,
                                                          self.__child_resume_evidence(scope, child_file_id), read_scan))
                 except Exception:
                     return False
 
             return (
-                (staging_root, final_root, anchored_source, anchored_destination),
+                anchor.paths,
                 _ChildPublicationBoundary(
                     self._placement_fence(scope, expected_stage_source),
                     stopped_parent_authorized=resume_still_authorized if resume_authorized else None,
                     copy_preparation=self.__copy_ownership.child_attempt(
                         path_pair_id, root_name, child_file_id,
                     ) if self.__copy_ownership is not None else None,
-                    copy_paths=(source_path, destination_path),
-                    copy_parents=(source_parent_fd, destination_parent_fd),
+                    copy_paths=resolved[2:],
+                    copy_parents=anchor.parents,
                     defer_completed_scan=defer_completed_scan,
                     batch_authority_current=batch_authority_current,
                     native_retirement=native_binding,
@@ -9026,45 +8993,6 @@ class Controller:
                 self.__child_final_move_retry_due[child_file_id] = datetime.now() + timedelta(
                     seconds=self.__MOVE_RETRY_DELAYS[count - 1]
                 )
-
-    @staticmethod
-    def __open_contained_finalization_parent(root: str, components: list[str], create: bool) -> Optional[int]:
-        """Hold a no-follow directory descriptor for a contained child parent."""
-        if os.name != "posix" or not os.path.isdir("/proc/self/fd"):
-            return None
-        o_directory = getattr(os, "O_DIRECTORY", None)
-        o_no_follow = getattr(os, "O_NOFOLLOW", None)
-        if type(o_directory) is not int or type(o_no_follow) is not int or \
-                os.open not in os.supports_dir_fd or os.mkdir not in os.supports_dir_fd:
-            return None
-        flags = os.O_RDONLY | o_directory | o_no_follow
-        descriptor: Optional[int] = None
-        try:
-            descriptor = os.open(root, flags)
-            for component in components:
-                if not component or component in (".", ".."):
-                    return None
-                try:
-                    child = os.open(component, flags, dir_fd=descriptor)
-                except FileNotFoundError:
-                    if not create:
-                        return None
-                    os.mkdir(component, dir_fd=descriptor)
-                    child = os.open(component, flags, dir_fd=descriptor)
-                parent_descriptor = descriptor
-                descriptor = child
-                os.close(parent_descriptor)
-            result = descriptor
-            descriptor = None
-            return result
-        except OSError:
-            return None
-        finally:
-            if descriptor is not None:
-                try:
-                    os.close(descriptor)
-                except OSError:
-                    pass
 
     def _reset_move_retry_rebuild_gate(self, file_id: str) -> None:
         gate = getattr(self, "_Controller__move_retry_rebuild_gate", None)
@@ -9327,7 +9255,7 @@ class Controller:
             safe_candidate=Controller.__safe_final_move_candidate,
             journal_path=retirement_journal.marker_path,
             contains_mount=placement_publication.has_linux_mountpoint_at_or_below,
-            open_parent=Controller.__open_contained_finalization_parent,
+            open_parent=child_placement.open_parent,
         )
 
     def __bind_manual_retry_copy(

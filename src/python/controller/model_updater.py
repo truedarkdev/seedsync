@@ -93,6 +93,7 @@ from transfer import RcloneTransferBackend
 from common.exclude_patterns import filter_excluded_files
 
 from .archive_trace import ArchiveTrace
+from .child_placement import ChildPlacementSource
 from .active_progress_trace import ActiveProgressTrace, CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
 from .active_progress_publication import (
     ActiveDeltaAuthorization, active_delta_replacement_roots, rendered_active_delta_roots,
@@ -1441,17 +1442,9 @@ class _MalformedStatusRecheck:
 
 
 @dataclass
-class _ChildPlacementSource:
-    remote_identity: tuple[int, int]
-    lifecycle_epochs: tuple[int, int]
-    refresh_generation: int
-    filesystem_identity: Optional[tuple[int, ...]] = None
-
-
-@dataclass
 class _ChildReconcileBatch:
     scan_tokens: tuple[tuple[str, int], tuple[str, int]]
-    sources: dict[tuple[str, str], _ChildPlacementSource]
+    sources: dict[tuple[str, str], ChildPlacementSource]
     deadline: float
     placed: set[tuple[str, str]] = field(default_factory=set)
     closed: bool = False
