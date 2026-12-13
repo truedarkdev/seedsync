@@ -10709,6 +10709,34 @@ class TestController(unittest.TestCase):
         # must not create a second fresh-download notification lifecycle.
         self.assertNotIn(file.file_id, self.controller._download_starts._entries)
 
+    def test_followup_queue_requests_yield_to_model_update_in_fifo_order(self):
+        from controller.command_drain import MIN_BATCH_SIZE
+
+        controller = self.controller
+        controller._Controller__started = True
+        controller._Controller__propagate_exceptions = MagicMock()
+        controller._Controller__cleanup_commands = MagicMock()
+        controller._Controller__model = Model()
+        events = []
+        controller._Controller__updater.update.side_effect = lambda: events.append("model")
+
+        def enqueue(index):
+            def rejected(message, status):
+                events.append((index, status))
+                if index <= MIN_BATCH_SIZE:
+                    enqueue(index + 1)
+
+            command = Controller.Command(Controller.Command.Action.QUEUE, f"unavailable-{index}")
+            command.add_callback(SimpleNamespace(on_failure=rejected))
+            controller.queue_command(command)
+
+        enqueue(1)
+        controller.process()
+        first_turn = [(i, 404) for i in range(1, MIN_BATCH_SIZE + 1)] + ["model"]
+        self.assertEqual(first_turn, events)
+        controller.process()
+        self.assertEqual(first_turn + [(MIN_BATCH_SIZE + 1, 404), "model"], events)
+
     def test_process_commands_queue_then_stop_same_drain_uses_pending_identity(self):
         file = ModelFile("cancel-pending", False)
         file.remote_size = 10

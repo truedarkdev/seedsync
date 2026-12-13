@@ -14,7 +14,7 @@ from typing import Callable, Generic, Protocol, TypeVar
 from common import AppProcess, MultiprocessingLogger
 from model import ModelFile
 
-from .placement_commands import retry_paths_overlap
+from .placement_commands import PlacementCommandScope, retry_paths_overlap
 
 _Process = TypeVar("_Process", bound=AppProcess)
 _Command = TypeVar("_Command")
@@ -82,10 +82,15 @@ class PendingAuxiliaryStarts(Generic[_Command]):
 
     def resume(
             self, now: float, drain_ids: set[str], reject: Callable[[_Command], None],
+            *, stops: tuple[str, ...] = (),
     ) -> Iterator[tuple[_Command, str]]:
         """Report start failures before offering ready attempts for canonical re-resolution."""
         resumed = []
         for command, start in tuple(self._pending.items()):
+            if stops:
+                scope = PlacementCommandScope.retry(start.full_path, start.path_pair_id, (start.full_path,))
+                if any(stop == start.file_id or scope.overlaps_path(stop) for stop in stops):
+                    continue
             ready = False if now >= start.deadline else start.ready()
             if ready is None:
                 continue

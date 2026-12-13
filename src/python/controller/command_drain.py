@@ -14,6 +14,9 @@ if TYPE_CHECKING:
     from .delete_ingress import DeleteAdmissions
 
 
+MIN_BATCH_SIZE = 64
+
+
 @dataclass
 class CommandDrain:
     queue: Queue[Command]
@@ -31,15 +34,19 @@ class CommandDrain:
                 self.queue.put(command)
 
     def commands(self, reject: Callable[[Command], None]) -> Iterator[tuple[Command, str | None]]:
-        # Ingress Stops must precede newly ready starts. Commands arriving
-        # while we resume starts belong to the next turn.
-        while True:
+        # Process the prepared handoffs and allow short reentrant chains to
+        # settle. Continuous refills must still yield to the model.
+        for _ in range(max(self.queue.qsize(), MIN_BATCH_SIZE)):
             try:
                 command = self.queue.get_nowait()
             except Empty:
                 break
             yield command, None
-        yield from self.starts.resume(monotonic(), self.file_ids, reject)
+        # A Stop admitted during the batch precedes only overlapping starts.
+        if self.starts.file_ids():
+            with self.queue.mutex:
+                stops = tuple(cmd.filename for cmd in self.queue.queue if cmd.action is Command.Action.STOP)
+            yield from self.starts.resume(monotonic(), self.file_ids, reject, stops=stops)
 
     def finish(self, pending: set[str], folder_writes: Iterable[str]) -> None:
         '''Return deferred work even when a later command or callback raised.'''
