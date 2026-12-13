@@ -68,7 +68,9 @@ from .placement_boundary import (
 )
 from .final_folder_presentation import FinalPresentationSources
 from .placement_completion import DownloadCompletion, FinalPublicationReceipt, MoveBinding, commit_terminal_markers
-from .settled_copy_recovery import CopyRecoveryPaths, CopyRecoverySavedIntent, CopyRecoverySource, SettledCopyRecovery
+from .settled_copy_recovery import (
+    CopyRecoveryAdmission, CopyRecoveryPaths, CopyRecoverySavedIntent, CopyRecoverySource, CopyRecoveryState, SettledCopyRecovery,
+)
 from .placement_commands import (
     PlacementCommand, PlacementCommandScope, ScopedOwnerOverlap, command_affects_transfer_paths, retry_paths_overlap,
 )
@@ -4235,19 +4237,18 @@ class Controller:
             retired_collision: RetiredRetryCollision | None = None,
             retry_first_claim: RetryFirstClaim | None = None,
     ) -> MoveFromStagingResult:
-        if anchored_paths is None:
-            resolved = self.__resolve_safe_final_move_paths(name, path_pair_id, exact_placement=True)
-            if resolved is None:
-                return Controller.MoveFromStagingResult.FAILED
-            staging_path, final_path, src, dst = resolved
-        else:
-            staging_path, final_path, src, dst = anchored_paths
+        resolved = anchored_paths if anchored_paths is not None else self.__resolve_safe_final_move_paths(
+            name, path_pair_id, exact_placement=True,
+        )
+        if resolved is None:
+            return MoveFromStagingResult.FAILED
+        staging_path, final_path, src, dst = resolved
         native_owner = automatic_move_boundary.native_placement if isinstance(automatic_move_boundary, _ChildPublicationBoundary) else None
         native_children = self.__native_children
         if (native_owner is None and native_children.unresolved_root(path_pair_id, name)) or \
                 self._collisions.io_overlaps(src, dst) or \
                 native_children.overlaps(src, dst, native_owner):
-            return Controller.MoveFromStagingResult.DEFERRED
+            return MoveFromStagingResult.DEFERRED
 
         if observation is not None:
             observation.observe_paths(src, dst)
@@ -4267,17 +4268,12 @@ class Controller:
                 claim = retired_collision.claim
                 if claim.file_id != trace_file_id or collision_leaf_destination(src, dst, claim.original) != claim.destination \
                         or not collision_claim.retired_collision_is_current(claim):
-                    return Controller.MoveFromStagingResult.DEFERRED
+                    return MoveFromStagingResult.DEFERRED
                 required_collision_sources = set(retired_collision.required_sources)
             if required_collision_sources is None or not collision_sources_match(src, dst, required_collision_sources, held):
                 report.warn("Deferring collision retry of '%s': physical staging collision proof is unavailable")
-                return Controller.MoveFromStagingResult.DEFERRED
+                return MoveFromStagingResult.DEFERRED
         report.attempt(src, dst)
-        manual = automatic_move_boundary if isinstance(automatic_move_boundary, _ManualRetryMove) else None
-        pending_final = manual.pending_final_verification if manual is not None else None
-        tracker = pending_final.tracker if pending_final is not None else _MoveMutationTracker(
-            trace_file_id, getattr(self.__context, "breadcrumb_trace", None),
-        )
         automatic = automatic_move_boundary if isinstance(automatic_move_boundary, _AutomaticMoveBoundary) else None
         updater = getattr(self, "_Controller__updater", None)
         scans = getattr(self, "_Controller__progressive_local_scan_state", None)
@@ -4289,18 +4285,19 @@ class Controller:
             record=getattr(automatic_move_boundary, "record_final_publication", None),
         )
         move = stage_publication.StagePublication(
-            path_pair_id, src, dst, automatic_move_boundary, publication, tracker, report,
+            name, path_pair_id, resolved, automatic_move_boundary, publication, report,
+            breadcrumb_trace=getattr(self.__context, "breadcrumb_trace", None),
             copy_placement=automatic.copy_placement if automatic is not None else None,
         )
         native_scope = native_directory = None
-        if (retirement_journal_enabled and pending_final is None and path_pair_id is not None
+        retirement_enabled = retirement_journal_enabled and move.pending_final is None
+        if (retirement_enabled and path_pair_id is not None
                 and isinstance(move.captured_stage, RetryStageRename) and move.captured_stage.directory_digest is not None
                 and self.__retirement_config_path()):
             native_scope = NativeChildScope(path_pair_id, name)
-            native_directory = self.__native_child_binding(native_scope, (staging_path, final_path, src, dst))
+            native_directory = self.__native_child_binding(native_scope, resolved)
         retirement = None
-        native_only = getattr(automatic_move_boundary, "native_only", False) is True
-        if retirement_journal_enabled and pending_final is None:
+        if retirement_enabled:
             try:
                 roots = staging_path, final_path
                 journal_path, retirement_context = self.__retirement_binding(
@@ -4320,10 +4317,10 @@ class Controller:
                         )
                 replay = move.replay(retirement, getattr(self.__local_scan_process, "generation", None), prepare=prepare)
             except (OSError, ValueError, TypeError, KeyError, _MovePublicationDeferred):
-                return Controller.MoveFromStagingResult.DEFERRED
+                return MoveFromStagingResult.DEFERRED
             if replay is not None:
                 return replay
-            if not native_only:
+            if not move.native_only:
                 self.__cleanup_empty_retired_source_claims(os.path.dirname(src))
         missing = move.missing_source(retirement, self._collisions,
                                      collision_proof=require_collision_proof, retired=retired_collision)
@@ -4338,8 +4335,8 @@ class Controller:
             if anchored_paths is None:
                 current = self.__resolve_safe_final_move_paths(name, path_pair_id, exact_placement=True)
                 if current is None or current[2:] != (src, dst):
-                    return Controller.MoveFromStagingResult.FAILED
-            if pending_final is None and (retry_first_claim is not None or retired_collision is not None) and \
+                    return MoveFromStagingResult.FAILED
+            if move.pending_final is None and (retry_first_claim is not None or retired_collision is not None) and \
                     move.directory_merge():
                 if (retry_first_claim is not None and required_collision_sources and sys.platform.startswith("linux")
                         and self.__prepare_next_retry_merge_claim(retry_first_claim, src, dst, required_collision_sources)):
@@ -4349,23 +4346,13 @@ class Controller:
                 )) is not None:
                     return self.__schedule_stage_merge(move, settlement)
             merge_preflight = None
-            if (pending_final is None and not require_collision_proof and path_pair_id is not None
-                    and automatic is not None):
-                plan = native_children.merge_plan(path_pair_id, name)
-                if plan is not None:
-                    if (src, dst) == (plan.scope.source, plan.scope.final):
-                        return self.__offer_native_merge_leaf(name, path_pair_id, plan)
-                    native_children.finish_merge_plan(path_pair_id, plan)
-
-                def peer_roots() -> tuple[str | None, ...]:
-                    return tuple(root for key, pair in self.__path_pairs_by_id.items() if key != path_pair_id and pair.enabled
-                                 for root in (self.__get_staging_path(key), pair.local_path))
-
-                proof = directory_merge.prepare_merge(
-                    name, src, dst, staging_path, final_path, peer_roots,
-                    lambda: self.__model_builder.get_remote_source_root(trace_file_id), automatic.copy_placement,
-                    self._collisions.claim,
+            if not require_collision_proof and path_pair_id is not None and automatic is not None:
+                proof = move.plan_merge(
+                    native_children, self._collisions.claim, partial(self.__placement_peer_roots, path_pair_id),
+                    lambda: self.__model_builder.get_remote_source_root(trace_file_id),
                 )
+                if isinstance(proof, directory_merge.NativeMergePlan):
+                    return self.__offer_native_merge_leaf(name, path_pair_id, proof)
                 if proof is not None:
                     if (self.__retirement_config_path() and self.__copy_ownership is not None
                             and isinstance(self.__local_scan_process, ScannerProcess)):
@@ -4380,15 +4367,10 @@ class Controller:
                         proof, automatic.bind_merge_namespace, automatic.publish_no_replace,
                         stopped=partial(self.__is_explicitly_stopped, path_pair_id=path_pair_id),
                     )
-            # The publisher rechecks captured Stage evidence before mutation.
-            if (merge_preflight is None and pending_final is None and move.captured_stage is None
-                    and self.__source_has_lftp_temp_artifact(staging_path, src, trace_file_id)):
-                report.warn("Deferring move of '%s' from staging '%s' to '%s': staging source still has an lftp temp artifact",
-                            staging_path, final_path)
-                report.result("deferred_temp_files")
-                return Controller.MoveFromStagingResult.DEFERRED
+            if merge_preflight is None and not move.admissible_stage(self.__source_has_lftp_temp_artifact):
+                return MoveFromStagingResult.DEFERRED
             if anchored_paths is None and not ensure_placement_parent(final_path, name):
-                return Controller.MoveFromStagingResult.FAILED
+                return MoveFromStagingResult.FAILED
             if native_scope is not None and native_directory is not None and \
                     not move.admit_native_directory(native_children, native_scope, native_directory):
                 return MoveFromStagingResult.DEFERRED
@@ -4396,19 +4378,17 @@ class Controller:
             def merge() -> directory_merge.DirectoryMerge:
                 receipt = retired_collision.merge_receipt if retired_collision is not None else None
                 return self.__directory_merge(
-                    path_pair_id, tracker, automatic_move_boundary, required_sources=required_collision_sources,
+                    path_pair_id, move.tracker, automatic_move_boundary, required_sources=required_collision_sources,
                     retry_first_claim=retry_first_claim,
                     defer_sync=retired_collision is not None and publication.invalidation is not None,
                     resume=dict(receipt.remaining_children) if receipt is not None else None,
                 )
 
-            result = move.publish(retirement, getattr(self.__local_scan_process, "generation", None), self._collisions,
-                                  collision_proof=require_collision_proof, merge=merge, planned=merge_preflight)
-            if isinstance(result, placement_publication.MergedDirectorySync):
-                assert retired_collision is not None
-                return self.__schedule_stage_merge(
-                    move, move.merge_settlement(retired_collision, self.__local_scan_process, result),
-                )
+            result = move.publish(retirement, self.__local_scan_process, self._collisions,
+                                  collision_proof=require_collision_proof, merge=merge, planned=merge_preflight,
+                                  retired=retired_collision)
+            if isinstance(result, RetryCollisionSettlement):
+                return self.__schedule_stage_merge(move, result)
             if result is not MoveFromStagingResult.COMPLETED:
                 return result
             scan_deferred = isinstance(automatic_move_boundary, _ChildPublicationBoundary) and \
@@ -4419,13 +4399,13 @@ class Controller:
                     force_scan_with_caller(self.__local_scan_process, caller="final_move")
                 else:
                     force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="final_move")
-            return Controller.MoveFromStagingResult.COMPLETED
+            return MoveFromStagingResult.COMPLETED
         except _MovePublicationDeferred as error:
             return move.defer(error)
         except OSError as error:
             report.rejected(error)
-            return (Controller.MoveFromStagingResult.CONFLICT if isinstance(error, FileExistsError)
-                    else Controller.MoveFromStagingResult.FAILED)
+            return (MoveFromStagingResult.CONFLICT if isinstance(error, FileExistsError)
+                    else MoveFromStagingResult.FAILED)
         finally:
             move.finish(native_children, self.__local_scan_process)
 
@@ -4463,6 +4443,10 @@ class Controller:
                                                        src, dst, retirement_roots)
         return path, context
 
+    def __placement_peer_roots(self, pair_id: str) -> tuple[str | None, ...]:
+        return tuple(root for key, pair in self.__path_pairs_by_id.items() if key != pair_id and pair.enabled
+                     for root in (self.__get_staging_path(key), pair.local_path))
+
     def __check_copy_retirement(
             self, lane: MoveCopyAttempt, name: str, pair_id: str, paths: CopyRecoveryPaths,
             publication_source: CopyRecoverySource | None,
@@ -4470,77 +4454,44 @@ class Controller:
         scope = PlacementCommandScope.retry(name, pair_id, retry_root_logical_scopes(name, *paths.roots))
         fence = self._placement_fence(scope)
         file_id = fence.child_id
-        idle_statuses = self._lftp_status.rows
-        scanner = self.__local_scan_process
-        scanner_session = scanner.session_token
-        peers = tuple(root for key, pair in self.__path_pairs_by_id.items() if key != pair_id and pair.enabled
-                      for root in (self.__get_staging_path(key), pair.local_path))
-        resume_path = getattr(self, "_Controller__persist_controller_path", None)
-        saved = self.__persist.folder_resume_intents.get(file_id)
-        saved_intent = CopyRecoverySavedIntent(resume_path, saved) if resume_path is not None and saved is not None else None
-        if self.__has_copy_recovery_resume_owner(scope, except_saved_id=file_id if saved_intent is not None else None):
-            publication_source = None
-        if publication_source is None:
-            saved_intent = None
-        remote_scanner = self.__remote_scan_process
-        remote_session = remote_scanner.session_token
-        tokens = self.__scan_authority_tokens
-        scan_receipt = tuple(tokens[side].get(pair_id) for side in ("local", "remote"))
+        peers = self.__placement_peer_roots(pair_id)
+        saved_intent = None
+        if publication_source is not None:
+            resume_path = getattr(self, "_Controller__persist_controller_path", None)
+            saved = self.__persist.folder_resume_intents.get(file_id)
+            if resume_path is not None and saved is not None:
+                saved_intent = CopyRecoverySavedIntent(resume_path, saved)
+            if self.__has_copy_recovery_resume_owner(scope, except_saved_id=file_id if saved_intent is not None else None):
+                publication_source = saved_intent = None
 
-        def layout_is_disjoint() -> bool:
-            return retry_root_layout_is_disjoint(name, *paths.roots, peers, self.__linux_mountinfo_roots())
+        def observe() -> CopyRecoveryState:
+            tokens = self.__scan_authority_tokens
+            local, remote = self.__local_scan_process, self.__remote_scan_process
+            return CopyRecoveryState(
+                (local, local.session_token), (remote, remote.session_token), self._lftp_status.rows,
+                self._lftp_status.idle_authoritative, (tokens["local"].get(pair_id), tokens["remote"].get(pair_id)),
+            )
 
-        def current(controls: Optional[_PlacementControls]) -> bool:
-            if controls is None:
-                raise retirement_journal.CopyRecoveryPermitUnavailable(errno.EAGAIN, "copy recovery permit busy")
-            return (len(controls.queued) <= 64 and fence.is_current()
-                    and not controls.stopped(name, pair_id) and not controls.overlaps(scope)
-                    and self._lftp_status.idle_authoritative and self._lftp_status.rows is idle_statuses
-                    and self.__local_scan_process is scanner and scanner.session_token == scanner_session)
+        def claim(install: Callable[[], None]) -> Callable[[], None]:
+            if saved_intent is not None and not self.__copy_recovery_resume_is_current(scope, file_id, saved_intent):
+                raise OSError(errno.EAGAIN, "copy recovery authority changed", paths.journal)
+            if self.__copy_recovery_reservation_conflicts(fence):
+                raise retirement_journal.CopyRecoveryPermitUnavailable(errno.EAGAIN, "copy recovery path owned", paths.journal)
+            install()
+            self.__move_attempt_reservations[file_id] = scope
+            return partial(self._release_move_attempt, file_id, scope)
 
-        def accept(proof: retirement_journal.PreparedCopyRecovery) -> bool:
-            with self.__try_placement_commit() as controls:
-                return current(controls) and proof.namespace_is_current()
-
-        @contextmanager
-        def commit(proof: retirement_journal.PreparedCopyRecovery, install: Callable[[], None]) -> Iterator[None]:
-            with self.__try_placement_commit() as controls:
-                if (not current(controls) or not proof.namespace_is_current()
-                        or (saved_intent is not None and not self.__copy_recovery_resume_is_current(scope, file_id, saved_intent))):
-                    raise OSError(errno.EAGAIN, "copy recovery authority changed", paths.journal)
-                reservations = self.__move_attempt_reservations
-                if file_id in reservations or any(
-                        self.__move_scope_overlaps(scope, other) or self.__move_scope_overlaps(owner, file_id)
-                        for other, owner in reservations.items()):
-                    raise retirement_journal.CopyRecoveryPermitUnavailable(errno.EAGAIN, "copy recovery path owned", paths.journal)
-                install()
-                reservations[file_id] = scope
-            try:
-                yield
-            finally:
-                self._release_move_attempt(file_id, scope)
-
-        def publish(proof: retirement_journal.PreparedCopyRecovery, revoke: Callable[[], bool] | None) -> bool:
-            assert publication_source is not None
-            with self.__try_placement_commit() as controls:
-                return (controls is not None and current(controls) and self.__remote_scan_process is remote_scanner
-                        and remote_scanner.session_token == remote_session
-                        and tuple(self.__scan_authority_tokens[side].get(pair_id) for side in ("local", "remote")) == scan_receipt
-                        and lane.available() and proof.namespace_is_current()
-                        and self.__commit_automatic_copy_recovery(fence, controls, publication_source, paths,
-                                                                  saved_intent, revoke))
-
-        binding = (paths, fence.refresh_generation, fence.lifecycle_epochs,
-                   (id(idle_statuses), idle_statuses), scanner_session, remote_session, scan_receipt,
-                   publication_source, saved_intent)
-
-        def proof_is_current() -> bool:
-            return (fence.is_current() and self.__local_scan_process is scanner and scanner.session_token == scanner_session
-                    and self.__remote_scan_process is remote_scanner and remote_scanner.session_token == remote_session)
+        admission = CopyRecoveryAdmission(
+            paths, fence, observe, self.__try_placement_commit,
+            lambda: retry_root_layout_is_disjoint(name, *paths.roots, peers, self.__linux_mountinfo_roots()),
+        )
 
         return self.__settled_copies.check(
-            lane, binding, paths, accept, commit, layout_is_disjoint, publish if publication_source is not None else None,
-            proof_is_current=proof_is_current, saved_intent=saved_intent, persist=self.__persist, file_id=file_id,
+            lane, admission, publication_source, claim,
+            lambda controls, revoke: publication_source is not None and self.__commit_automatic_copy_recovery(
+                fence, controls, publication_source, paths, saved_intent, revoke,
+            ),
+            self.__persist, saved_intent,
         )
 
     @property
@@ -4562,8 +4513,7 @@ class Controller:
                 or not self.__copy_recovery_resume_is_current(scope, file_id, saved_intent)
                 or self.__native_children.unresolved_root(scope.pair_id, scope.root)
                 or self.__native_children.overlaps_bound_paths(paths.source, paths.final)
-                or any(scope.overlaps_path(other) or self.__move_scope_overlaps(owner, file_id)
-                       for other, owner in self.__move_attempt_reservations.items())):
+                or self.__copy_recovery_reservation_conflicts(fence)):
             return False
         if not self.__model_lock.acquire(blocking=False):
             return False
@@ -4579,6 +4529,12 @@ class Controller:
             return self.__settled_copies.commit(persist, fence, self._download_timestamp_clock, revoke)
         finally:
             self.__model_lock.release()
+
+    def __copy_recovery_reservation_conflicts(self, fence: _PlacementFence) -> bool:
+        reservations = self.__move_attempt_reservations
+        return (fence.child_id in reservations or
+                any(fence.scope.overlaps_path(other) or self.__move_scope_overlaps(owner, fence.child_id)
+                    for other, owner in reservations.items()))
 
     def __copy_recovery_resume_is_current(
             self, scope: PlacementCommandScope, file_id: str, saved_intent: CopyRecoverySavedIntent | None,
@@ -5149,10 +5105,7 @@ class Controller:
         if not queued and not isinstance(getattr(self, "_Controller__local_scan_process", None), ScannerProcess):
             return False
         pair_id = owner.intent.path_pair_id
-        peers = owner.intent.target.peer_roots if isinstance(owner.intent, RetryFirstClaim) else tuple(
-            path for key, pair in self.__path_pairs_by_id.items() if key != pair_id and pair.enabled
-            for path in (self.__get_staging_path(key), pair.local_path)
-        )
+        peers = owner.intent.target.peer_roots if isinstance(owner.intent, RetryFirstClaim) else self.__placement_peer_roots(pair_id)
 
         def prepare() -> collision_claim.PreparedCollisionSidecar | None:
             if owner.queue_mount_roots is not None:

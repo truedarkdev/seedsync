@@ -1,14 +1,74 @@
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime
+from unittest.mock import Mock
 
 import pytest
 
 from controller.controller_persist import ControllerPersist
-from controller.placement_boundary import PlacementFence
-from controller.placement_commands import PlacementCommandScope
+from controller.move_copy_ownership import MoveCopyAttempt
+from controller.placement_boundary import PlacementControls, PlacementFence
+from controller.placement_commands import PlacementCommand, PlacementCommandScope
 from controller.placement_completion import DownloadCompletion, commit_terminal_markers
-from controller.settled_copy_recovery import SettledCopyRecovery
+from controller.retirement_journal import CopyRecoveryPermitUnavailable, PreparedCopyRecovery
+from controller.scan import ScannerProcess
+from controller.settled_copy_recovery import CopyRecoveryAdmission, CopyRecoveryPaths, CopyRecoveryState, SettledCopyRecovery
 from model import ModelFile
+
+
+@pytest.mark.parametrize(("change", "accept", "publish"), [
+    ("peer-stop", True, True),
+    ("scope-stop", False, False),
+    ("explicit-stop", False, False),
+    ("status-rollover", False, False),
+    ("namespace", False, False),
+    ("local-session", False, False),
+    ("remote-session", True, False),
+    ("new-receipt", True, False),
+    ("fence", False, False),
+    ("busy", False, False),
+    ("lane", True, False),
+])
+def test_copy_recovery_admission_rejoins_exact_held_authority(change, accept, publish):
+    root = "release"
+    pair = "selected"
+    scope = PlacementCommandScope.retry(root, pair, (root, "alias/" + root))
+    file_id = ModelFile.build_file_id(root, pair)
+    paths = CopyRecoveryPaths("/stage/release", "/final/release", "/stage/.marker", ("/stage", "/final"), [])
+    controls = PlacementControls((), (), (), lambda *_: False)
+    state = CopyRecoveryState((Mock(spec=ScannerProcess), "local"), (Mock(spec=ScannerProcess), "remote"),
+                              [], True, (("local", 1), ("remote", 1)))
+    fence = PlacementFence(scope, file_id, 0, (0, 0), lambda: change != "fence", nullcontext)
+    admission = CopyRecoveryAdmission(paths, fence, lambda: state, lambda: nullcontext(controls), lambda: True)
+    proof = Mock(spec=PreparedCopyRecovery)
+    proof.namespace_is_current.return_value = change != "namespace"
+    lane = Mock(spec=MoveCopyAttempt)
+    lane.available.return_value = change != "lane"
+    if change in ("scope-stop", "peer-stop"):
+        target = ModelFile.build_file_id("alias/release/leaf", pair if change == "scope-stop" else "peer")
+        controls = replace(controls, queued=(Mock(placement_command=PlacementCommand.capture("STOP", target, None)),))
+    elif change == "explicit-stop":
+        controls = replace(controls, stopped=lambda *_: True)
+    elif change == "status-rollover":
+        state = replace(state, statuses=[])
+    elif change == "local-session":
+        state = replace(state, local=(state.local[0], "new"))
+    elif change == "remote-session":
+        state = replace(state, remote=(state.remote[0], "new"))
+    elif change == "new-receipt":
+        state = replace(state, receipts=(("local", 2), ("remote", 1)))
+    elif change == "busy":
+        controls = None
+
+    if change == "busy":
+        with pytest.raises(CopyRecoveryPermitUnavailable):
+            admission.accept(proof)
+        with pytest.raises(CopyRecoveryPermitUnavailable), admission.authorize(proof, publishing_lane=lane):
+            pytest.fail("busy permit yielded")
+    else:
+        assert admission.accept(proof) is accept
+        with admission.authorize(proof, publishing_lane=lane) as authorized:
+            assert (authorized is not None) is publish
 
 
 @pytest.mark.parametrize(("outcome", "prior_move", "expected_move", "retain_resume"), [

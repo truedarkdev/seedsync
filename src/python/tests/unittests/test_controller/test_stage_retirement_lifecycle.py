@@ -271,7 +271,8 @@ def test_stage_publication_transfers_only_the_admitted_native_child_fence(step, 
     child = Mock(spec=ChildPublicationBoundary)
     child.native_placement = None
     move = stage_publication.StagePublication(
-        "pair", "/stage/root/leaf", "/final/root/leaf", child, scan, _MoveMutationTracker(), Mock(spec=MoveReport),
+        "root/leaf", "pair", ("/stage", "/final", "/stage/root/leaf", "/final/root/leaf"),
+        child, scan, Mock(spec=MoveReport),
     )
     scan.begin(5)
     root, token = scan.invalidation
@@ -308,8 +309,8 @@ def test_missing_stage_settles_only_its_exact_completed_comparison(tmp_path, cha
             replacement.replace(final)
         pair = "other" if change == "other_pair" else "pair"
         move = stage_publication.StagePublication(
-            pair, str(source), str(final), None, _publication(_ProgressiveScanAccumulator()),
-            _MoveMutationTracker(ModelFile.build_file_id("leaf", pair)), Mock(spec=MoveReport),
+            "leaf", pair, (str(source.parent), str(final.parent), str(source), str(final)),
+            None, _publication(_ProgressiveScanAccumulator()), Mock(spec=MoveReport),
         )
         result = move.missing_source(None, collisions, collision_proof=True, retired=None)
         if change == "unchanged":

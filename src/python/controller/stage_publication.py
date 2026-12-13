@@ -5,7 +5,10 @@ from __future__ import annotations
 import os
 from typing import Callable, TypeVar
 
-from . import directory_merge, placement_publication as publication, retirement_journal
+from model import ModelFile
+from system import SystemFile
+
+from . import collision_claim, directory_merge, placement_publication as publication, retirement_journal
 from .archive_trace import MoveReport
 from .collision_work import CollisionWork
 from .move_copy_ownership import AutomaticCopyPlacement
@@ -48,13 +51,14 @@ def publish_bound_stage(
 
 class StagePublication:
     def __init__(
-            self, pair_id: str | None, source: str, final: str,
+            self, name: str, pair_id: str | None, resolved: tuple[str, str, str, str],
             boundary: publication.PublicationFence | None, scan_fence: LocalMovePublication,
-            tracker: _MoveMutationTracker, report: MoveReport, *,
+            report: MoveReport, *, breadcrumb_trace: object = None,
             copy_placement: AutomaticCopyPlacement | None = None,
     ) -> None:
-        self.pair_id, self.source, self.final = pair_id, source, final
-        self.boundary, self.scan_fence, self.tracker = boundary, scan_fence, tracker
+        self.name, self.pair_id = name, pair_id
+        self.staging_root, self.final_root, self.source, self.final = resolved
+        self.boundary, self.scan_fence = boundary, scan_fence
         self.report = report
         self.copy_placement = copy_placement
         self.child = boundary if isinstance(boundary, ChildPublicationBoundary) else None
@@ -62,6 +66,9 @@ class StagePublication:
         self.pending_final = self.manual.pending_final_verification if self.manual is not None else None
         self.captured_stage = self.manual.captured_stage_placement(self.source, self.final) if self.manual else None
         self.native = self.child.native_placement if self.child is not None else None
+        self.tracker = (self.pending_final.tracker if self.pending_final is not None else
+                        _MoveMutationTracker(ModelFile.build_file_id(name, pair_id), breadcrumb_trace))
+        self.native_only = getattr(boundary, "native_only", False) is True
         self.native_scope: NativeChildScope | None = None
         self._directory_admission_current: Callable[[], bool] | None = None
 
@@ -134,13 +141,41 @@ class StagePublication:
     def directory_merge(self) -> bool:
         return directory_merge.safe_existing_directory(self.source) and directory_merge.safe_existing_directory(self.final)
 
+    def plan_merge(
+            self, owners: NativeChildRecovery[_Owner], claim: collision_claim.CollisionClaim | None,
+            peers: Callable[[], tuple[str | None, ...]], remote_source: Callable[[], SystemFile | None],
+    ) -> directory_merge.NativeMergePlan | directory_merge.MergePreflight | None:
+        if self.pending_final is not None or self.copy_placement is None or self.pair_id is None:
+            return None
+        plan = owners.merge_plan(self.pair_id, self.name)
+        if plan is not None:
+            if (self.source, self.final) == (plan.scope.source, plan.scope.final):
+                return plan
+            owners.finish_merge_plan(self.pair_id, plan)
+        return directory_merge.prepare_merge(
+            self.name, self.source, self.final, self.staging_root, self.final_root, peers, remote_source,
+            self.copy_placement, claim,
+        )
+
+    def admissible_stage(self, has_artifact: Callable[[str, str, str], bool]) -> bool:
+        if (self.pending_final is not None or self.captured_stage is not None
+                or not has_artifact(self.staging_root, self.source, self.tracker.file_id)):
+            return True
+        self.report.warn(
+            "Deferring move of '%s' from staging '%s' to '%s': staging source still has an lftp temp artifact",
+            self.staging_root, self.final_root,
+        )
+        self.report.result("deferred_temp_files")
+        return False
+
     def publish(
-            self, retirement: publication.RetirementBinding | None, generation: object, collisions: CollisionWork, *,
+            self, retirement: publication.RetirementBinding | None, scanner: ScannerProcess, collisions: CollisionWork, *,
             collision_proof: bool, merge: Callable[[], directory_merge.DirectoryMerge], planned: directory_merge.MergeCommit | None,
-    ) -> MoveFromStagingResult | publication.MergedDirectorySync:
+            retired: RetiredRetryCollision | None,
+    ) -> MoveFromStagingResult | RetryCollisionSettlement:
         src, dst = self.source, self.final
         if self.pending_final is None:
-            self.scan_fence.begin(generation)
+            self.scan_fence.begin(getattr(scanner, "generation", None))
         else:
             self.scan_fence.invalidation = self.pending_final.invalidation
             self.pending_final.invalidation = None
@@ -152,6 +187,9 @@ class StagePublication:
                 # The manual route owns an absent destination. A new tree needs collision admission.
                 return MoveFromStagingResult.DEFERRED
             result = merge().run(src, dst, planned=planned)
+            if isinstance(result, publication.MergedDirectorySync):
+                assert retired is not None
+                return self.merge_settlement(retired, scanner, result)
             if result is not MoveFromStagingResult.COMPLETED:
                 return result
         elif collision_proof and equivalent_leaf(os.lstat(src), os.lstat(dst)):
