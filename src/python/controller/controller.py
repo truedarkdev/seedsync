@@ -7,7 +7,7 @@ from functools import cached_property, partial
 from types import MappingProxyType
 from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
 from weakref import ref
-from threading import Condition, Lock, RLock, get_ident
+from threading import Lock, RLock, get_ident
 from concurrent.futures import CancelledError, Future, TimeoutError
 from queue import Queue
 from enum import Enum
@@ -166,6 +166,7 @@ from .model_updater import (
     ModelUpdater, _AutomaticMoveBoundary, _current_final_presentation_binding,
 )
 from . import stop_trace
+from .process_wake import ProcessWake, busy, queue_busy
 from .poll_trace import PollTrace
 from .final_leaf_inventory import FinalLeafInventory
 from .model_builder import ModelBuilder
@@ -1040,8 +1041,7 @@ class Controller:
         self.__settled_copy_recovery = SettledCopyRecovery()
         self.logger = context.logger.getChild("Controller")
         self.__folder_writes = FolderWrites[_FolderWriteCommand, Controller.Command](persist, self.wake_process, self.logger)
-        self.__process_wake_condition = Condition()
-        self.__process_wake_generation = 0
+        self._process_wake = ProcessWake()
         self.__command_processes = CommandProcesses(self.wake_process, self._MAX_CONCURRENT_COMMAND_PROCESSES)
         self.__lftp_owner = LftpOperationOwner(lambda: self.wake_process())
         self.__pending_queues = QueueDispatchRegistry()
@@ -3423,15 +3423,7 @@ class Controller:
         self.wake_process()
 
     def wake_process(self) -> None:
-        """Notify the controller job that new runtime work is available."""
-        condition = getattr(self, "_Controller__process_wake_condition", None)
-        if condition is None:
-            condition = Condition()
-            self.__process_wake_condition = condition
-            self.__process_wake_generation = 0
-        with condition:
-            self.__process_wake_generation = getattr(self, "_Controller__process_wake_generation", 0) + 1
-            condition.notify_all()
+        self._process_wake.notify()
 
     def __sync_private_move_copies(self) -> None:
         config = getattr(getattr(self, "_Controller__context", None), "config", None)
@@ -3488,78 +3480,40 @@ class Controller:
         return owner is not None and owner.take_root_ready_signal(pair_id, file_id)
 
     def process_wake_generation(self) -> int:
-        condition = getattr(self, "_Controller__process_wake_condition", None)
-        if condition is None:
-            self.__process_wake_condition = Condition()
-            self.__process_wake_generation = 0
-            return 0
-        with condition:
-            return getattr(self, "_Controller__process_wake_generation", 0)
+        return self._process_wake.generation()
 
     def wait_for_process_wake(self, observed_generation: int, timeout: float) -> bool:
-        """Wait without losing a notification that races with controller work."""
-        condition = getattr(self, "_Controller__process_wake_condition", None)
-        if condition is None:
-            condition = Condition()
-            self.__process_wake_condition = condition
-            self.__process_wake_generation = 0
-        with condition:
-            return condition.wait_for(
-                lambda: getattr(self, "_Controller__process_wake_generation", 0) != observed_generation,
-                timeout=max(0.0, timeout),
-            )
+        return self._process_wake.wait(observed_generation, timeout)
 
     def has_active_runtime_work(self) -> bool:
-        """Return whether progress or command state needs the 100 ms cadence."""
+        """Prefer the active cadence when a worker is changing its state."""
         try:
-            with self.__work_state_lock:
-                if self.__pending_completion_file_names or self.__pending_queues or \
-                        self.__pending_command_dispatch_file_ids or self.__pending_extract_file_ids or \
-                        self.__pending_validation_file_ids or self.__move_attempt_reservations:
+            if busy(self.__work_state_lock, lambda: (
+                    self.__pending_completion_file_names or self.__pending_queues or
+                    self.__pending_command_dispatch_file_ids or self.__pending_extract_file_ids or
+                    self.__pending_validation_file_ids or self.__move_attempt_reservations)):
+                return True
+            if (self.__active_downloading_file_names or self.__active_extracting_file_names
+                    or self.__command_processes or queue_busy(self.__command_queue)):
+                return True
+            for scanner in (self.__active_scan_process, self.__local_scan_process, self.__remote_scan_process):
+                pending = getattr(scanner, "has_pending_results", None)
+                if callable(pending) and pending() is True:
                     return True
-            if self.__active_downloading_file_names or self.__active_extracting_file_names or \
-                    self.__command_processes or not self.__command_queue.empty():
+            if any(status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
+                   for status in self.__last_lftp_statuses or ()):
                 return True
-            for scan_process in (
-                    self.__active_scan_process, self.__local_scan_process, self.__remote_scan_process):
-                has_pending_results = getattr(scan_process, "has_pending_results", None)
-                if callable(has_pending_results):
-                    try:
-                        pending = has_pending_results()
-                    except Exception:
-                        pending = False
-                    if isinstance(pending, bool) and pending:
-                        return True
-            if any(
-                status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
-                for status in (self.__last_lftp_statuses or [])
-            ):
-                return True
-            # A real-LFTP status poll owns the PTY until its future settles.
-            # Keep the controller on the bounded active cadence while it is
-            # pending; the future completion callback wakes it immediately.
-            status_future = self.__lftp_owner.status_future
-            if status_future is not None and not status_future.done():
-                return True
-            if any(not operation.future.done() for operation in self.__lftp_owner.operations()
-            ):
-                return True
-            future = self._collisions.comparison
-            if (future is not None and not future.done()) or \
-                    self._collisions.preparation is not None or \
-                    self._collisions.settlement is not None:
-                return True
-            with self.__path_pair_refresh_lock:
-                if self.__path_pair_refresh_requested:
-                    return True
-            with self.__lftp_reconfigure_lock:
-                return self.__lftp_reconfigure_requested
+            return (self.__lftp_owner.has_pending_work() or self._collisions.has_pending_work()
+                    or busy(self.__path_pair_refresh_lock, lambda: self.__path_pair_refresh_requested)
+                    or busy(self.__lftp_reconfigure_lock, lambda: self.__lftp_reconfigure_requested))
         except Exception:
             return True
 
-    def next_process_delay_seconds(self) -> float:
+    def next_process_delay_seconds(self, *, active: bool | None = None) -> float:
         """Return the nearest real runtime or bounded health deadline."""
-        if self.has_active_runtime_work():
+        if active is None:
+            active = self.has_active_runtime_work()
+        if active:
             delay = self._ACTIVE_PROCESS_INTERVAL_SECONDS
             deadline = min(
                 (deadline for owner in self.__command_processes if isinstance(owner, CommandProcess)

@@ -62,6 +62,7 @@ from controller.scan import (
 )
 from controller.scan.authority_trace import selected_scan_failure_origin
 from controller.poll_trace import PollTrace
+from controller.process_wake import ProcessWake
 from controller.controller import (
     ControllerError, DeferredQueueIntent, PendingQueueDispatch,
     _FolderStop, _LftpOperation, _LftpQueueResult, _StagingQueueScanWait,
@@ -139,8 +140,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__command_queue = Queue()
         self.controller._Controller__deferred_queue_intents = {}
         self.controller._Controller__command_flow_lock = Lock()
-        self.controller._Controller__process_wake_condition = threading.Condition()
-        self.controller._Controller__process_wake_generation = 0
+        self.controller._process_wake = ProcessWake()
         self._set_command_processes([])
         self.controller._Controller__active_downloading_file_names = []
         self.controller._Controller__active_extracting_file_names = []
@@ -832,6 +832,24 @@ class TestController(unittest.TestCase):
 
         self.assertTrue(self.controller.wait_for_process_wake(generation, 0))
         self.assertEqual(generation + 1, self.controller.process_wake_generation())
+
+    def test_scheduler_stays_active_without_waiting_for_contended_state(self):
+        controller = self.controller
+        controller._Controller__pending_queues._pending = {}
+        controller._collisions.comparison = None
+        controller._Controller__lftp_idle_status_authoritative = True
+        self.assertFalse(controller.has_active_runtime_work())
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            scanner = ScannerProcess(scanner=SimpleNamespace(), interval_in_ms=0, verbose=False)
+            self.addCleanup(scanner.close_queues)
+            controller._Controller__local_scan_process = scanner
+            for lock in (controller._Controller__work_state_lock, controller._Controller__path_pair_refresh_lock,
+                         controller._Controller__lftp_reconfigure_lock, controller._Controller__command_queue.mutex,
+                         scanner._ScannerProcess__queue.mutex):
+                with self.subTest(lock=lock), lock:
+                    probe = pool.submit(controller.next_process_delay_seconds)
+                    self.assertEqual(controller._ACTIVE_PROCESS_INTERVAL_SECONDS, probe.result(timeout=0.5))
+        self.assertFalse(controller.has_active_runtime_work())
 
     def test_idle_process_delay_uses_health_deadline_without_polling(self):
         self.controller._Controller__pending_queues._pending = {}

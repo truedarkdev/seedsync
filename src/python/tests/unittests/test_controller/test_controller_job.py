@@ -54,8 +54,19 @@ class TestControllerJob(unittest.TestCase):
         self.job.join(1)
 
         self.assertFalse(self.job.is_alive())
-        self.controller.next_process_delay_seconds.assert_called_once_with()
+        self.controller.next_process_delay_seconds.assert_called_once_with(active=False)
         self.controller.wait_for_process_wake.assert_called_once_with(0, 5.0)
+
+    def test_deadline_and_diagnostics_share_one_activity_decision(self):
+        self.controller.has_active_runtime_work.side_effect = [True, False]
+        self.controller.next_process_delay_seconds.return_value = 0.1
+        self.job.execute()
+        self.job._wait_for_next_execution()
+        self.controller.has_active_runtime_work.assert_called_once_with()
+        self.context.performance_diagnostics.set_gauges.assert_called_once_with({
+            "controller_active_runtime_work": 1, "controller_next_deadline_ms": 100,
+        })
+        self.controller.wait_for_process_wake.assert_called_once_with(0, 0.1)
 
     def test_active_run_preserves_100ms_deadline(self):
         self.controller.has_active_runtime_work.return_value = True

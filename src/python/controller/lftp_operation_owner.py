@@ -309,6 +309,9 @@ class LftpOperationOwner:
         poll = self._status
         return poll.correlation if poll is not None else None
 
+    def has_pending_work(self) -> bool:
+        return self.status_state() == "pending" or any(not item.future.done() for item in self._operations)
+
     def status_state(self) -> Literal["none", "pending", "done"]:
         future = self.status_future
         if future is None:

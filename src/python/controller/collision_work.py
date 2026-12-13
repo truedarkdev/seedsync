@@ -108,6 +108,10 @@ class CollisionWork:
         self.cancelled: Event | None = None
         self.settlement: PendingSettlement | None = None
 
+    def has_pending_work(self) -> bool:
+        future = self.comparison
+        return self.preparation is not None or self.settlement is not None or (future is not None and not future.done())
+
     def waiting_for_queue(self, intent: DeferredQueueIntent) -> bool:
         """A parked command resumes once its owner has handed back the claim."""
         if (owner := self.preparation) is not None and owner.intent is intent:

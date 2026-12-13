@@ -25,6 +25,7 @@ from common.breadcrumb_trace import (
 )
 from common.performance_diagnostics import FixedDurationRecorder, PerformanceDiagnosticsCollector
 from system import SystemFile
+from ..process_wake import queue_busy
 
 
 class _BreadcrumbEmitter(Protocol):
@@ -1131,12 +1132,9 @@ class ScannerProcess:
             raise exception
 
     def has_pending_results(self) -> bool:
-        """Return whether this scanner still has unread queue entries."""
+        """Treat a busy result queue as active until the next scheduler turn."""
         result_queue = self.__queue
-        if result_queue is None:
-            return False
-        with result_queue.mutex:
-            return bool(result_queue.queue)
+        return result_queue is not None and queue_busy(result_queue)
 
     def __thread_main(self) -> None:
         try:

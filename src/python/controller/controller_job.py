@@ -53,21 +53,17 @@ class ControllerJob(Job):
                     diagnostics.finish_duration(DURATION_CONTROLLER_JOB, started_at)
                 except Exception:
                     pass
-        active = self.__controller.has_active_runtime_work()
-        if diagnostics is not None:
-            try:
-                diagnostics.increment("controller_job_active_cycles" if active else "controller_job_idle_cycles")
-            except Exception:
-                pass
 
     @overrides(Job)
     def _wait_for_next_execution(self) -> None:
-        timeout = self.__controller.next_process_delay_seconds()
+        active = self.__controller.has_active_runtime_work()
+        timeout = self.__controller.next_process_delay_seconds(active=active)
         diagnostics = self.__performance_diagnostics
         if diagnostics is not None:
             try:
+                diagnostics.increment("controller_job_active_cycles" if active else "controller_job_idle_cycles")
                 diagnostics.set_gauges({
-                    "controller_active_runtime_work": int(self.__controller.has_active_runtime_work()),
+                    "controller_active_runtime_work": int(active),
                     "controller_next_deadline_ms": max(0, int(timeout * 1000)),
                 })
             except Exception:

@@ -5,7 +5,7 @@ import unittest
 from concurrent.futures import Future
 from datetime import datetime, timedelta
 from queue import Queue
-from threading import Condition, Event, Lock, RLock, Thread
+from threading import Event, Lock, RLock, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -16,6 +16,7 @@ from controller import Controller
 from controller.controller_persist import ControllerPersist
 from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll
 from controller.poll_trace import PollTrace
+from controller.process_wake import ProcessWake
 from controller.queue_dispatch_registry import QueueDispatchRegistry
 from lftp import LftpJobStatus
 from web.auth_store import ApiKeyStore
@@ -31,8 +32,7 @@ def _controller() -> Controller:
     controller._Controller__context = SimpleNamespace(breadcrumb_trace=None)
     controller._Controller__path_pair_runtime_error = None
     controller._Controller__path_pair_relocation_reservations = {}
-    controller._Controller__process_wake_condition = Condition()
-    controller._Controller__process_wake_generation = 0
+    controller._process_wake = ProcessWake()
     controller._Controller__work_state_lock = RLock()
     controller._Controller__pending_queues = QueueDispatchRegistry()
     controller._Controller__deferred_queue_intents = {}
