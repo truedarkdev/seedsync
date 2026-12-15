@@ -5,12 +5,14 @@ import pytest
 
 from common.exclude_patterns import ExactPathExclusion
 from controller import queue_dispatch_registry
+from controller.command import Command
 from controller.queue_admission import (
-    QueueCollisionObservation, QueueOwnership, QueueRoute, QueueStagingAuthority, QueueSubmission,
+    QueueAdmission, QueueCollisionObservation, QueueOwnership, QueuePreflightHold, QueueRoute, QueueStagingAuthority, QueueSubmission,
     invoke_queue, observe_queue_collision,
 )
 from controller.queue_dispatch import QueueTransfer
 from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
+from controller.queue_retry import DeferredQueueIntent, DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueWaiter
 from controller.startup_resume import FileResumePermission
 from lftp import LftpError
 from model import ModelFile
@@ -44,12 +46,12 @@ def test_plan_queue_uses_captured_authority_in_route_order():
     ownership = QueueOwnership(already_active=True, already_dispatched=True, stop_boundary=True, retry_after_ambiguity=True)
     folder = ModelFile("folder", True)
     evidence = Mock(return_value=(False, False))
-    assert ownership.plan(folder, evidence) == (QueueRoute.ALREADY_ACCEPTED, False)
+    assert ownership.plan(folder, evidence) == (QueueRoute.ALREADY_ACCEPTED, None)
     ownership = replace(ownership, already_dispatched=False)
-    assert ownership.plan(folder, evidence) == (QueueRoute.REMOTE_MISSING, False)
+    assert ownership.plan(folder, evidence) == (QueueRoute.REMOTE_MISSING, None)
     folder.remote_size = 0
     folder.remote_has_transferable_content = False
-    assert ownership.plan(folder, evidence) == (QueueRoute.REMOTE_EMPTY, False)
+    assert ownership.plan(folder, evidence) == (QueueRoute.REMOTE_EMPTY, None)
     leaf = ModelFile("leaf", False)
     leaf.remote_size = 0
     leaf.remote_has_transferable_content = True
@@ -62,6 +64,97 @@ def test_plan_queue_uses_captured_authority_in_route_order():
     assert ownership.plan(folder, evidence) == (QueueRoute.COLLISION_PREFLIGHT, True)
     ModelFile("container", True).add_child(folder)
     assert ownership.plan(folder, evidence) == (QueueRoute.NESTED_DIRECTORY, True)
+
+
+def test_queue_admission_coalesces_after_releasing_only_its_stop_boundary():
+    file = ModelFile("same-name", True)
+    file.path_pair_id = "one"
+    peer_id = ModelFile.build_file_id(file.name, "two")
+    pending = QueueDispatchRegistry()
+    predecessor, peer = PendingQueueDispatch(0), PendingQueueDispatch(0)
+    pending.admit(file.file_id, predecessor)
+    pending.admit(peer_id, peer)
+    original = Command(Command.Action.QUEUE, file.file_id, origin="auto_queue")
+    request = Command(Command.Action.QUEUE, file.file_id)
+    callback = Mock()
+    request.add_callback(callback)
+    intent = DeferredQueueIntent(original, file.file_id, file.path_pair_id)
+
+    assert QueueAdmission.coalesce(request, file.file_id, intent, pending, stop_boundary=True) is DeferredQueueWaiter.ATTACH
+    assert file.file_id not in pending and pending[peer_id] is peer
+    assert original.origin == "manual" and original.callbacks == [callback]
+    intent.reserve_failure_delivery()
+    assert QueueAdmission.coalesce(request, file.file_id, intent, pending, stop_boundary=False) is DeferredQueueWaiter.ALREADY_REJECTED
+    assert original.callbacks == [callback]
+
+
+def test_stage_admission_checks_exact_current_route_before_querying_physical_collision():
+    file = ModelFile("folder", True)
+    file.remote_size, file.remote_has_transferable_content = 64, True
+    intent = DeferredQueueIntent(Command(Command.Action.QUEUE, file.file_id), file.file_id, file.path_pair_id, Mock())
+    active_comparison = Mock(return_value=False)
+    read_directory = Mock(return_value=(True, True))
+    read_collision = Mock(return_value=QueueCollisionObservation("absent", verified_file_id=file.file_id))
+    ownership = QueueOwnership(False, False, False, False)
+
+    selection = QueueAdmission.select(file, intent, ownership, saved_folder=False,
+                                      read_directory=read_directory, read_collision=read_collision)
+    assert selection.staging_owner is intent and selection.collision_intent is None
+    assert selection.route_after_stage_check(active_comparison) is QueueRoute.COLLISION_PREFLIGHT
+    active_comparison.assert_called_once_with()
+    read_directory.assert_called_once_with()
+    read_collision.assert_called_once_with()
+    active_comparison.reset_mock()
+    assert replace(selection, route=QueueRoute.ALREADY_ACCEPTED).route_after_stage_check(active_comparison) is QueueRoute.STAGING_CHANGED
+    assert replace(selection, ownership=replace(ownership, stop_boundary=True)).route_after_stage_check(active_comparison) is QueueRoute.STAGING_CHANGED
+    assert replace(selection, collision=QueueCollisionObservation()).route_after_stage_check(active_comparison) is QueueRoute.STAGING_CHANGED
+    active_comparison.assert_not_called()
+
+
+def test_queue_admission_defers_the_same_carrier_and_gives_new_stage_wait_the_ingress_deadline():
+    folder, peer = ModelFile("same-name", True), ModelFile("same-name", True)
+    folder.path_pair_id, peer.path_pair_id = "one", "two"
+    original = Command(Command.Action.QUEUE, folder.file_id)
+    queued_stage = Command(Command.Action.QUEUE, peer.file_id)
+    queued_stage.queue_deadline_monotonic = 100.0
+    owner = DeferredQueueOwner()
+
+    initial = QueueAdmission.defer_scan(owner, original, folder, stopped=True)
+    assert initial.phase == "initial_rescan" and initial.stop_marker_at_defer and not initial.rescan_requested
+    assert QueueAdmission.defer_scan(owner, original, folder, initial) is initial
+    wait = Mock()
+    staged = QueueAdmission.defer_scan(owner, queued_stage, peer, stage_wait=wait, timeout=5.0)
+    assert staged.rescan_requested and staged.staging_scan_wait is wait
+    assert staged.initial_scan_deadline.hard_at == 100.0
+    assert owner[folder.file_id] is initial and owner[peer.file_id] is staged
+
+
+def test_collision_admission_retains_a_wait_and_retires_only_the_exact_failed_carrier():
+    file = ModelFile("folder", True)
+    command = Command(Command.Action.QUEUE, file.file_id)
+    intent = DeferredQueueIntent(command, file.file_id, file.path_pair_id)
+    collision = QueueCollisionObservation("present", unresolved=True, verified_file_id=file.file_id)
+    admission = QueueAdmission(None, QueueOwnership(False, False, False, False), QueueRoute.COLLISION_PREFLIGHT, True, collision)
+    owner, retire = DeferredQueueOwner(), Mock(return_value=DeferredQueueRetirement.RETIRED)
+
+    def complete(outcome, caller=command, observed=None):
+        return admission.complete_preflight((outcome, "test", intent, observed), caller, file.file_id, owner, None,
+                                            claim_present=True, comparison_present=False, retire=retire)
+
+    waiting = complete("deferred")
+    assert isinstance(waiting, QueuePreflightHold) and waiting.outcome == "deferred"
+    assert owner[file.file_id] is intent
+    retire.assert_not_called()
+    unrelated = Command(Command.Action.QUEUE, file.file_id)
+    failure = complete("reject", caller=unrelated)
+    assert failure.outcome == "rejected" and failure.details["intent_retired"] is False
+    retire.assert_called_once_with(None, "test")
+    failure = complete("reject")
+    assert failure.details["intent_retired"] is True
+    assert retire.call_args.args == (intent, "test")
+    refreshed = QueueCollisionObservation("absent", verified_file_id=file.file_id)
+    transport, resumed = complete("clear", observed=refreshed)
+    assert transport.collision is refreshed and transport.local_root_proven and resumed is intent
 
 
 def test_queue_ownership_separates_exact_attempt_age_startup_and_stop(monkeypatch):

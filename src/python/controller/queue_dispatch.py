@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum, auto
 import time
-from typing import TYPE_CHECKING, Callable, Iterable, Literal, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, Callable, Iterable, TypedDict
 
 from common.exclude_patterns import ExactPathExclusion, parse_exclude_patterns, partition_transfer_exclusions
 
@@ -14,7 +13,6 @@ from lftp import Lftp
 from .child_resume import CensusRoots, child_census_matches
 from .queue_admission import ChildQueueGuard, LftpQueueResult, QueueStagingAuthority, StagingQueueGuard
 from .queue_dispatch_registry import PendingQueueDispatch
-from .queue_retry import StagingQueueScanWait
 from .queue_trace import readiness_fields
 from .startup_resume import FileResumePermission, FolderResumeProgress
 
@@ -28,35 +26,10 @@ if TYPE_CHECKING:
     from .lftp_operation_owner import LftpQueueEvents
     from .download_start_lifecycle import DownloadStartLifecycleEntry
     from .final_leaf_inventory import FinalLeafInventory
-    from .queue_admission import QueueCollisionObservation, QueueSubmission
+    from .queue_admission import QueueSubmission, QueueTransportAdmission
     from .queue_dispatch_registry import QueueDispatchRegistry
-    from .queue_retry import DeferredQueueIntent
     from .queue_staging import QueueStagingLeaf
-    from .startup_resume import SavedFolderProof, SavedFolderSource
-
-
-@dataclass(frozen=True)
-class QueueTransportAdmission:
-    folder_resume_progress: SavedFolderProof | None
-    new_lifecycle: bool
-    local_root_proven: bool
-    collision: QueueCollisionObservation
-
-
-def plan_queue_staging(intent: DeferredQueueIntent | None, *, eligible: bool,
-                       read: Callable[[bool], StagingPlan]) -> StagingPlan | None:
-    """Keep waiting if renewed authority still describes the same owned Stage wait."""
-    previous = intent.staging_scan_wait if intent is not None else None
-    if not eligible:
-        return QueueStageRoute.REFUSED if previous is not None else QueueStageRoute.UNGUARDED
-    result = read(intent is None or previous is not None)
-    if previous is None:
-        return result
-    plan = result.plan if isinstance(result, StagingQueueScanWait) else result
-    if not isinstance(plan, QueueStagingPlan) or plan.leaves != previous.plan.leaves or \
-            not previous.plan.covers_source(plan.source, plan.fingerprint):
-        return QueueStageRoute.REFUSED
-    return None if isinstance(result, StagingQueueScanWait) else result
+    from .startup_resume import SavedFolderSource
 
 
 @dataclass(frozen=True)
@@ -66,34 +39,6 @@ class FolderQueueAuthority:
     source_digest: str
     exclusions: tuple[list[str], list[ExactPathExclusion]]
     check_staging: bool
-
-
-class QueueStagingPlan(NamedTuple):
-    source: SystemFile
-    leaves: tuple[QueueStagingLeaf, ...]
-    fingerprint: str | None
-
-    def covers_source(self, source: SystemFile | None, fingerprint: str | None) -> bool:
-        return source is not None and (source is self.source or
-                                       self.fingerprint is not None and self.fingerprint == fingerprint)
-
-
-class QueueStageRoute(Enum):
-    UNGUARDED = auto()
-    REFUSED = auto()
-
-
-StagingPlan = QueueStagingPlan | StagingQueueScanWait | QueueStageRoute
-
-
-def staging_wait_floor(proof: tuple[SystemFile, str, int] | None, floor: tuple[str, int] | None,
-                       *, census_current: bool, can_wait: bool) -> tuple[str, int] | Literal[QueueStageRoute.REFUSED] | None:
-    """Return no wait when Local proof and the native census agree."""
-    if proof is not None and census_current:
-        return None
-    if proof is not None:
-        floor = proof[1:]
-    return floor if can_wait and floor is not None else QueueStageRoute.REFUSED
 
 
 def exclude_staging_leaves(

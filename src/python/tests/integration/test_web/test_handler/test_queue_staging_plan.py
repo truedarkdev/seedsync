@@ -19,7 +19,7 @@ from controller.lftp_operation_owner import LftpStatusPoll
 from controller.model_updater import _pop_scan_updates
 from controller.placement_commands import PlacementCommandScope
 from controller.queue_admission import StagingQueueGuard
-from controller.queue_dispatch import QueueStageRoute
+from controller.queue_admission import QueueStageRoute
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
 from lftp import Lftp, LftpError
 from model import Model, ModelFile

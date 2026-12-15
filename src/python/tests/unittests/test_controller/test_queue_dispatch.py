@@ -10,11 +10,11 @@ from controller.command import Command
 from controller.controller import Controller
 from controller.controller_persist import FolderIntentWrite
 from controller.final_leaf_inventory import FinalLeafInventory
-from controller.queue_admission import QueueCollisionObservation, QueueSubmission, StagingQueueGuard, invoke_queue
-from controller.queue_dispatch import (
-    QueueLaunch, QueueStageRoute, QueueStagingPlan, QueueTransportAdmission,
-    plan_queue_staging,
+from controller.queue_admission import (
+    QueueCollisionObservation, QueueStageRoute, QueueStagingPlan, QueueSubmission, QueueTransportAdmission,
+    StagingQueueGuard, invoke_queue, plan_queue_staging,
 )
+from controller.queue_dispatch import QueueLaunch
 from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 from controller.queue_retry import DeferredQueueIntent, StagingQueueScanWait
 from controller.queue_staging import QueueStagingLeaf
@@ -42,22 +42,23 @@ def test_staging_wait_requires_the_same_admitted_inventory_and_retains_its_origi
     ready = QueueStagingPlan(source, selected, "admitted-inventory")
     previous = StagingQueueScanWait(ready, ("/remote", "/final", "/stage"), (), ("scan", 1))
     command = Command(Command.Action.QUEUE, "folder")
+    file = ModelFile("folder", True)
     intent = DeferredQueueIntent(command, "folder", "pair", previous)
     read = Mock(return_value=replace(previous, scan_floor=("scan", 2)))
-    assert plan_queue_staging(intent, eligible=True, read=read) is None
+    assert plan_queue_staging(intent, command, file, native_pair=True, stopped=False, read=read) is None
     read.assert_called_once_with(True)
     assert intent.staging_scan_wait is previous
 
     replacement = SystemFile("folder", 8, True)
     equivalent = ready._replace(source=replacement)
     for candidate in (ready, equivalent):
-        assert plan_queue_staging(intent, eligible=True, read=Mock(return_value=candidate)) is candidate
+        assert plan_queue_staging(intent, command, file, native_pair=True, stopped=False, read=Mock(return_value=candidate)) is candidate
     for candidate in (equivalent._replace(fingerprint=None), equivalent._replace(fingerprint="changed"),
                       ready._replace(leaves=()), QueueStageRoute.UNGUARDED):
-        assert plan_queue_staging(intent, eligible=True, read=Mock(return_value=candidate)) is QueueStageRoute.REFUSED
+        assert plan_queue_staging(intent, command, file, native_pair=True, stopped=False, read=Mock(return_value=candidate)) is QueueStageRoute.REFUSED
     read.reset_mock()
-    assert plan_queue_staging(intent, eligible=False, read=read) is QueueStageRoute.REFUSED
-    assert plan_queue_staging(None, eligible=False, read=read) is QueueStageRoute.UNGUARDED
+    assert plan_queue_staging(intent, command, file, native_pair=False, stopped=False, read=read) is QueueStageRoute.REFUSED
+    assert plan_queue_staging(None, command, file, native_pair=True, stopped=True, read=read) is QueueStageRoute.UNGUARDED
     read.assert_not_called()
 
 

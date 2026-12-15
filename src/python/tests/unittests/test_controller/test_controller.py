@@ -51,7 +51,7 @@ from controller.extract import ExtractRequest, ExtractStatus
 from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll, lftp_executor_exception_family
 from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
-from controller.queue_admission import QueueCollisionObservation
+from controller.queue_admission import QueueAdmission, QueueCollisionObservation, QueueStagingPlan
 from controller.queue_dispatch_registry import (
     PendingFinalFolderQueue, QueueDispatchRegistry,
 )
@@ -59,7 +59,6 @@ from controller.scan.active_demand import ActiveScanDemand
 from controller.scan.final_visibility import FinalMoveVisibility
 from controller.scan.queue_rescan import QueueScanBlocked, ScopedQueueScan
 from controller.queue_retry import DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueRetries, InitialScanWait
-from controller.queue_dispatch import QueueStagingPlan
 from controller.startup_resume import (
     FileResumePermission, FolderResumeProgress, StartupCheckpoint, StartupRecoveryOwners, verify_folder_stage,
 )
@@ -19883,7 +19882,7 @@ class TestController(unittest.TestCase):
         frozen = Controller.Command(Controller.Command.Action.QUEUE, peer.file_id, origin="auto_queue")
         plan = QueueStagingPlan(SystemFile(file.name, 0, True), (), None)
         wait = _StagingQueueScanWait(plan, ("/other", "/final", "/stage"), (), ("scan", 1))
-        controller._Controller__defer_staging_queue_scan(frozen, peer, wait)
+        QueueAdmission.defer_scan(intents, frozen, peer, stage_wait=wait, timeout=controller._initial_rescan_timeout_seconds())
         controller._Controller__model.get_file.side_effect = {file.file_id: file, peer.file_id: peer}.__getitem__
 
         ordinary_callback = MagicMock()
@@ -20130,7 +20129,8 @@ class TestController(unittest.TestCase):
         command.queue_deadline_monotonic = 0.0
         plan = QueueStagingPlan(SystemFile(file.name, 0, True), (), None)
         wait = _StagingQueueScanWait(plan, ("/remote", "/final", "/stage"), (), ("scan", 1))
-        controller._Controller__defer_staging_queue_scan(command, file, wait)
+        QueueAdmission.defer_scan(controller._Controller__deferred_queue_intents, command, file,
+                                  stage_wait=wait, timeout=controller._initial_rescan_timeout_seconds())
         for queued in (command, waiter, peer, waiter):
             controller.queue_command(queued)
 

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, NamedTuple
 if TYPE_CHECKING:
     from .collision_claim import CollisionClaim
     from .queue_collision import CollisionLeafTrace, QueueCollisionBatch
-    from .queue_dispatch import QueueStagingPlan
+    from .queue_admission import QueueStagingPlan
     from .stop_settlement import StopSettlement
 
 from .command import Command
