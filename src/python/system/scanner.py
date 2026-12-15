@@ -476,6 +476,11 @@ class SystemScanner:
             The SystemFile object
         """
         entry_stat = entry.stat()
+        raw_name = entry.name
+        name = raw_name.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
+        # A literal replacement character can be a valid UTF-8 path component.
+        # Record the distinction before a temporary-file suffix is removed.
+        name_lossy = name != raw_name if "\ufffd" in name else None
         try:
             selected = getattr(self, "_SystemScanner__private_terminal_stat_name", None)
             if selected is not None and entry.name == selected and \
@@ -508,7 +513,6 @@ class SystemScanner:
                 pass
         if entry.is_dir():
             sub_children = self.__create_children(entry.path)
-            name = entry.name.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
             size = sum(sub_child.size for sub_child in sub_children)
             time_created = SystemScanner.__get_created_time(entry_stat)
             time_modified = datetime.fromtimestamp(entry_stat.st_mtime)
@@ -518,7 +522,8 @@ class SystemScanner:
                                   True,
                                   time_created=time_created,
                                   time_modified=time_modified,
-                                  mtime_ns=mtime_ns)
+                                  mtime_ns=mtime_ns,
+                                  name_lossy=name_lossy)
             for sub_child in sub_children:
                 sys_file.add_child(sub_child)
         else:
@@ -643,7 +648,7 @@ class SystemScanner:
                 # the status sidecar, so do not trust the raw on-disk size.
                 file_size = 0
             # Check to see if this is a lftp temp file, and if so, use the real name
-            file_name = entry.name.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
+            file_name = name
             if self.__lftp_temp_file_suffix is not None and \
                     file_name != self.__lftp_temp_file_suffix and \
                     file_name.endswith(self.__lftp_temp_file_suffix):
@@ -656,7 +661,8 @@ class SystemScanner:
                                   False,
                                   time_created=time_created,
                                   time_modified=time_modified,
-                                  mtime_ns=mtime_ns)
+                                  mtime_ns=mtime_ns,
+                                  name_lossy=name_lossy)
             sys_file.status_sidecar_ready = status_sidecar_ready
         # This is the same already-read stat used by the timestamp renderer.
         # The tuple never authorizes move/delete or crosses a JSON boundary.
@@ -682,6 +688,7 @@ class SystemScanner:
 
     def __create_children(self, path: str) -> List[SystemFile]:
         children: list[SystemFile] = []
+        possible_aliases: dict[str, SystemFile] = {}
         # Files may get deleted while scanning, ignore the error
         try:
             entries = os.scandir(path)
@@ -722,6 +729,11 @@ class SystemScanner:
                 sys_file = self.__create_system_file(entry)
             except FileNotFoundError:
                 continue
+            if sys_file.name_lossy is not None:
+                other = possible_aliases.setdefault(sys_file.name, sys_file)
+                if other is not sys_file:
+                    # Later Stage/Final joins may retain only one decoded entry.
+                    other.name_lossy = sys_file.name_lossy = True
             children.append(sys_file)
         children.sort(key=lambda fl: fl.name)
         return children

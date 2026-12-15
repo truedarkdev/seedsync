@@ -12,6 +12,7 @@ class SystemFileData(TypedDict):
     time_created: NotRequired[str | None]
     time_modified: NotRequired[str | None]
     mtime_ns: NotRequired[int]
+    name_lossy: NotRequired[bool]
     path_pair_id: NotRequired[str]
     path_pair_name: NotRequired[str]
     is_staging: NotRequired[bool]
@@ -38,6 +39,7 @@ class SystemFile:
     )
     __DIR, __STAGING, __STATUS_READY, __STAGING_COLLISION = 1, 2, 4, 8
     __STAGING_ORIGIN_KNOWN, __HAS_STAGING_ORIGIN = 16, 32
+    __NAME_LOSS_KNOWN, __NAME_LOSSY = 64, 128
 
     def __init__(self,
                  name: str,
@@ -47,7 +49,8 @@ class SystemFile:
                  time_modified: datetime | None = None,
                  is_staging: bool = False,
                  mtime_ns: int | None = None,
-                 has_staging_origin: bool | None = None):
+                 has_staging_origin: bool | None = None,
+                 name_lossy: bool | None = None):
         if size < 0:
             raise ValueError("File size must be zero or greater")
         self.__name = name
@@ -66,6 +69,8 @@ class SystemFile:
         if is_staging:
             self.__flags |= self.__STAGING
         self.has_staging_origin = has_staging_origin
+        if name_lossy is not None:
+            self.name_lossy = name_lossy
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SystemFile):
@@ -77,6 +82,7 @@ class SystemFile:
         return (
             self.__name == other.__name
             and self.__size == other.__size
+            and (self.__flags ^ other.__flags) & (self.__NAME_LOSS_KNOWN | self.__NAME_LOSSY) == 0
             and self.is_dir == other.is_dir
             and self.__timestamp_created == other.__timestamp_created
             and self.__timestamp_modified == other.__timestamp_modified
@@ -112,6 +118,30 @@ class SystemFile:
 
     @property
     def name(self) -> str: return self.__name
+
+    @property
+    def name_lossy(self) -> bool | None:
+        if not self.__flags & self.__NAME_LOSS_KNOWN:
+            return None
+        return bool(self.__flags & self.__NAME_LOSSY)
+
+    @name_lossy.setter
+    def name_lossy(self, value: bool | None):
+        if value is None:
+            self.__flags &= ~(self.__NAME_LOSS_KNOWN | self.__NAME_LOSSY)
+        elif type(value) is not bool:
+            raise TypeError
+        elif value:
+            self.__flags |= self.__NAME_LOSS_KNOWN | self.__NAME_LOSSY
+        else:
+            self.__flags = (self.__flags | self.__NAME_LOSS_KNOWN) & ~self.__NAME_LOSSY
+
+    def merged_name_loss(self, other: "SystemFile") -> bool | None:
+        """Retain exact spelling evidence only when both inputs can attest to it."""
+        left, right = self.name_lossy, other.name_lossy
+        if left is True or right is True:
+            return True
+        return False if left is False and right is False else None
 
     @property
     def size(self) -> int: return self.__size
@@ -219,6 +249,8 @@ class SystemFile:
             d["time_modified"] = self.__timestamp_modified.isoformat()
         if self.__mtime_ns is not None:
             d["mtime_ns"] = self.__mtime_ns
+        if self.name_lossy is not None:
+            d["name_lossy"] = self.name_lossy
         if self.__path_pair_id is not None:
             d["path_pair_id"] = self.__path_pair_id
         if self.__path_pair_name is not None:
@@ -241,6 +273,7 @@ class SystemFile:
             time_created = datetime.fromisoformat(data["time_created"])
         if "time_modified" in data and data["time_modified"] is not None:
             time_modified = datetime.fromisoformat(data["time_modified"])
+        name_lossy = data.get("name_lossy")
         system_file = cls(
             name=data["name"],
             size=data["size"],
@@ -248,6 +281,7 @@ class SystemFile:
             time_created=time_created,
             time_modified=time_modified,
             mtime_ns=data.get("mtime_ns"),
+            name_lossy=name_lossy if type(name_lossy) is bool else None,
             is_staging=data.get("is_staging", False),
         )
         system_file.path_pair_id = data.get("path_pair_id")

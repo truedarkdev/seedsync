@@ -54,6 +54,7 @@ from common.performance_diagnostics import (
     MODEL_BUILDER_INVALIDATION_VALIDATION_STATUSES,
 )
 from .extract import ExtractStatus, Extract
+from .scan_names import AmbiguousScanName, child_index, exact_name, lookup_child
 from .scan.scanner_process import _record_root_shape_breadcrumb
 from .validate import ValidateStatus
 
@@ -471,7 +472,13 @@ class ModelBuilder:
         buckets: dict[Optional[str], dict[str, SystemFile]] = {}
         for file in files:
             pair_id = file.path_pair_id
-            buckets.setdefault(pair_id, {})[ModelBuilder.__root_file_id(file.name, pair_id)] = file
+            bucket = buckets.setdefault(pair_id, {})
+            key = ModelBuilder.__root_file_id(file.name, pair_id)
+            # If a replacement and a literal have the same root key, never
+            # let scan order promote the uncertain spelling into a proof.
+            if "\ufffd" in file.name and key in bucket and not exact_name(bucket[key]):
+                continue
+            bucket[key] = file
         return buckets
 
     @staticmethod
@@ -525,13 +532,13 @@ class ModelBuilder:
                 ModelFile.build_file_id(parts[0], pair_id),
             )
             for part in parts[1:]:
-                if remote_file is None or not remote_file.is_dir:
+                if remote_file is None or not remote_file.is_dir or not exact_name(remote_file):
                     return None
-                matches = [child for child in remote_file.iter_children() if child.name == part]
-                if len(matches) != 1:
+                try:
+                    remote_file = lookup_child(remote_file, part)
+                except AmbiguousScanName:
                     return None
-                remote_file = matches[0]
-        if remote_file is None or remote_file.is_dir or type(remote_file.mtime_ns) is not int:
+        if remote_file is None or remote_file.is_dir or not exact_name(remote_file) or type(remote_file.mtime_ns) is not int:
             return None
         return remote_file.size, remote_file.mtime_ns // 1_000_000_000
 
@@ -2889,6 +2896,8 @@ class ModelBuilder:
     @staticmethod
     def __leaf_matches_remote_identity(remote_file: SystemFile, candidate_file: SystemFile) -> bool:
         """Whether a leaf has exact scanner-proven remote source identity."""
+        if not exact_name(remote_file) or not exact_name(candidate_file):
+            return False
         local_mtime_ns = candidate_file.mtime_ns
         remote_mtime_ns = remote_file.mtime_ns
         return not remote_file.is_dir and not candidate_file.is_dir and \
@@ -2908,6 +2917,8 @@ class ModelBuilder:
         local mtime must be exactly whole-second aligned.  Thus two distinct
         fractional scanner mtimes in one second remain downloadable.
         """
+        if not exact_name(remote_file) or not exact_name(candidate_file):
+            return False
         local_mtime_ns = candidate_file.mtime_ns
         remote_mtime_ns = remote_file.mtime_ns
         if not remote_file.is_dir and not candidate_file.is_dir and \
@@ -2930,6 +2941,8 @@ class ModelBuilder:
         precision common to both sides.  The controller's byte comparator is
         still required before any collided staging leaf is removed.
         """
+        if not exact_name(remote_file) or not exact_name(candidate_file):
+            return False
         local_mtime_ns = candidate_file.mtime_ns
         remote_mtime_ns = remote_file.mtime_ns
         return not remote_file.is_dir and not candidate_file.is_dir and \
@@ -3587,6 +3600,8 @@ class ModelBuilder:
 
         def visit(remote_file: SystemFile, local_file: SystemFile, relative: str,
                   ancestor_has_staging_collision: bool = False) -> None:
+            if not exact_name(remote_file) or not exact_name(local_file):
+                return
             if remote_file.is_dir != local_file.is_dir:
                 if trace_enabled:
                     count_remote_type_mismatch(remote_file)
@@ -3629,9 +3644,11 @@ class ModelBuilder:
                 else:
                     trace_increment(counts, "rejected_leaf_count")
                 return
-            remote_children = {child.name: child for child in remote_file.iter_children()}
-            local_children = {child.name: child for child in local_file.iter_children()}
-            for remote_child in remote_file.iter_children():
+            remote_children = child_index(remote_file)
+            local_children = child_index(local_file)
+            for remote_child in remote_children.values():
+                if remote_child is None:
+                    continue
                 local_child = local_children.get(remote_child.name)
                 if local_child is None:
                     if trace_enabled:
@@ -3651,7 +3668,7 @@ class ModelBuilder:
                 child_relative = local_child.name if not relative else relative + "/" + local_child.name
                 visit(remote_child, local_child, child_relative, has_staging_collision)
             for local_child_name, local_child in local_children.items():
-                if local_child_name not in remote_children:
+                if local_child is not None and local_child_name not in remote_children:
                     if trace_enabled:
                         count_local_only(local_child, has_staging_collision)
 
@@ -3698,6 +3715,8 @@ class ModelBuilder:
 
         def visit(remote_file: SystemFile, local_file: SystemFile, relative: str,
                   ancestor_has_staging_collision: bool = False) -> None:
+            if not exact_name(remote_file) or not exact_name(local_file):
+                return
             if remote_file.is_dir != local_file.is_dir:
                 return
             has_staging_collision = ancestor_has_staging_collision or \
@@ -3707,8 +3726,10 @@ class ModelBuilder:
                         remote_file, local_file) and not has_staging_collision:
                     paths.append(relative)
                 return
-            remote_children = {child.name: child for child in remote_file.iter_children()}
-            for local_child in local_file.iter_children():
+            remote_children = child_index(remote_file)
+            for local_child in child_index(local_file).values():
+                if local_child is None:
+                    continue
                 remote_child = remote_children.get(local_child.name)
                 if remote_child is None:
                     continue
@@ -3743,7 +3764,7 @@ class ModelBuilder:
 
     @staticmethod
     def __matching_staging_leaves(
-            remote_root: SystemFile, local_root: SystemFile,
+            remote_root: SystemFile, local_root: SystemFile, *, strict: bool = False,
     ) -> Iterable[tuple[str, SystemFile, SystemFile]]:
         def visit(remote_file: SystemFile, local_file: Optional[SystemFile], relative: str,
                   collision_ancestor: bool = False) -> Iterable[tuple[str, SystemFile, SystemFile]]:
@@ -3756,11 +3777,21 @@ class ModelBuilder:
                         ModelBuilder.__leaf_matches_remote_collision_identity(remote_file, local_file):
                     yield relative, remote_file, local_file
                 return
-            local_children = {child.name: child for child in local_file.iter_children()}
-            for remote_child in remote_file.iter_children():
-                child_relative = remote_child.name if not relative else relative + "/" + remote_child.name
-                yield from visit(remote_child, local_children.get(remote_child.name), child_relative, collision)
+            local_children = child_index(local_file)
+            for name, child in child_index(remote_file).items():
+                if name not in local_children:
+                    continue
+                other = local_children[name]
+                if child is None or other is None:
+                    if strict:
+                        raise AmbiguousScanName
+                    continue
+                yield from visit(child, other, name if not relative else relative + "/" + name, collision)
 
+        if not exact_name(remote_root) or not exact_name(local_root):
+            if strict:
+                raise AmbiguousScanName
+            return ()
         return visit(remote_root, local_root, "")
 
     def get_finalizable_staging_leaf_candidates(self) -> tuple[tuple[str, str], ...]:
@@ -3788,14 +3819,18 @@ class ModelBuilder:
             return None
         if remote_root is None or local_root is None or not remote_root.is_dir:
             return ()
-        return tuple(
-            QueueStagingLeaf(relative, remote.size, remote.mtime_ns, local.mtime_ns, local.timestamp_created)
-            for relative, remote, local in self.__matching_staging_leaves(remote_root, local_root)
-            if type(remote.mtime_ns) is int and type(local.mtime_ns) is int and
-            isinstance(local.timestamp_created, datetime) and (
-                remote.mtime_ns == local.mtime_ns or local.mtime_ns % 1_000_000_000 == 0
+        try:
+            return tuple(
+                QueueStagingLeaf(relative, remote.size, remote.mtime_ns, local.mtime_ns, local.timestamp_created)
+                for relative, remote, local in self.__matching_staging_leaves(remote_root, local_root, strict=True)
+                if type(remote.mtime_ns) is int and type(local.mtime_ns) is int and
+                isinstance(local.timestamp_created, datetime) and (
+                    remote.mtime_ns == local.mtime_ns or local.mtime_ns % 1_000_000_000 == 0
+                )
             )
-        )
+        except AmbiguousScanName:
+            # Empty would allow an unguarded mirror. Refuse the plan.
+            return None
 
     def get_finalizable_staging_leaf_candidate_reason(
             self, root_file_id: str, relative_path: str,
@@ -3817,18 +3852,26 @@ class ModelBuilder:
         if remote is None or not remote.is_dir:
             return None
 
+        if not exact_name(remote) or (local is not None and not exact_name(local)):
+            return None
         local_collision = False
         for part in parts:
             if not remote.is_dir:
                 return None
-            remote_child = next((child for child in remote.iter_children() if child.name == part), None)
+            try:
+                remote_child = lookup_child(remote, part)
+            except AmbiguousScanName:
+                return None
             if remote_child is None:
                 return None
             if local is not None:
                 if local.is_dir != remote.is_dir:
                     return "type"
                 local_collision |= bool(getattr(local, "has_staging_collision", False))
-                local = next((child for child in local.iter_children() if child.name == part), None)
+                try:
+                    local = lookup_child(local, part)
+                except AmbiguousScanName:
+                    return "collision"
             remote = remote_child
         if remote.is_dir:
             return None
@@ -3916,6 +3959,8 @@ class ModelBuilder:
             return False
 
         def visit(remote_file: SystemFile, effective_file: Optional[SystemFile]) -> tuple[bool, bool]:
+            if not exact_name(remote_file) or (effective_file is not None and not exact_name(effective_file)):
+                return False, False
             if effective_file is None or remote_file.is_dir != effective_file.is_dir or \
                     effective_file.has_staging_collision or (allow_final_scaffolding and "\\" in remote_file.name):
                 return False, False
@@ -3941,8 +3986,10 @@ class ModelBuilder:
                 return ModelBuilder.__leaf_matches_remote_queue_exclusion_identity(
                     remote_file, effective_file
                 ), False
-            remote_children = {child.name: child for child in remote_file.iter_children()}
-            effective_children = {child.name: child for child in effective_file.iter_children()}
+            remote_children = child_index(remote_file)
+            effective_children = child_index(effective_file)
+            if None in remote_children.values() or None in effective_children.values():
+                return False, False
             for name, local_child in effective_children.items():
                 if name in remote_children:
                     continue
@@ -4056,19 +4103,22 @@ class ModelBuilder:
             nonlocal verified_claimed_original
             if effective_file is None or remote_file.is_dir != effective_file.is_dir:
                 return False
+            if not exact_name(remote_file) or not exact_name(effective_file) or \
+                    (active_file is not None and not exact_name(active_file)):
+                return False
             has_collision = ancestor_has_collision or effective_file.has_staging_collision
             if remote_file.is_dir:
-                effective_children = {child.name: child for child in effective_file.iter_children()}
-                active_children = {
-                    child.name: child for child in active_file.iter_children()
-                } if active_file is not None and active_file.is_dir else {}
+                remote_children = child_index(remote_file)
+                effective_children = child_index(effective_file)
+                active_children = child_index(active_file) if active_file is not None and active_file.is_dir else {}
+                if any(None in group.values() for group in (remote_children, effective_children, active_children)):
+                    return False
                 if active_file is not None and not active_file.is_dir:
                     return False
                 if claimed_original is not None:
-                    remote_names = {child.name for child in remote_file.iter_children()}
                     prefix = relative + "/" if relative else ""
                     for name, child in effective_children.items():
-                        if name in remote_names or (not child.is_dir and prefix + name in claim_artifacts):
+                        if name in remote_children or (not child.is_dir and prefix + name in claim_artifacts):
                             continue
                         if child.is_staging or ModelBuilder.__has_staging_descendant(child):
                             return False
@@ -4081,7 +4131,7 @@ class ModelBuilder:
                         (relative + "/" + remote_child.name if relative else remote_child.name)
                         if claimed_original is not None else "",
                     )
-                    for remote_child in remote_file.iter_children()
+                    for remote_child in remote_children.values()
                 )
             is_claimed_original = claimed_original is not None and relative == claimed_original
             if not has_collision and not is_claimed_original:
@@ -4138,7 +4188,12 @@ class ModelBuilder:
         for component in relative_path.split("/"):
             if component in ("", ".", "..") or not current.is_dir:
                 return "unknown", None, None
-            child = next((child for child in current.iter_children() if child.name == component), None)
+            if not exact_name(current):
+                return "unknown", None, None
+            try:
+                child = lookup_child(current, component)
+            except AmbiguousScanName:
+                return "unknown", None, None
             if child is None:
                 return "absent", None, None
             current = child
@@ -5167,6 +5222,7 @@ class ModelBuilder:
         """Accept only a root byte-counter change; all tree facts stay exact."""
         return (
             previous.name == current.name and
+            previous.name_lossy == current.name_lossy and
             previous.is_dir == current.is_dir and
             previous.timestamp_created == current.timestamp_created and
             previous.timestamp_modified == current.timestamp_modified and
@@ -5202,7 +5258,9 @@ class ModelBuilder:
             previous: SystemFile, current: SystemFile,
     ) -> bool:
         if not (
-            previous.name == current.name and previous.is_dir == current.is_dir and
+            previous.name == current.name and
+            previous.name_lossy == current.name_lossy and
+            previous.is_dir == current.is_dir and
             previous.timestamp_created == current.timestamp_created and
             previous.path_pair_id == current.path_pair_id and previous.path_pair_name == current.path_pair_name and
             previous.is_staging == current.is_staging and
@@ -5604,6 +5662,7 @@ class ModelBuilder:
             is_staging=system_file.is_staging if is_staging is None else is_staging,
             mtime_ns=system_file.mtime_ns,
             has_staging_origin=system_file.has_staging_origin,
+            name_lossy=system_file.name_lossy,
         )
         cloned.path_pair_id = system_file.path_pair_id
         cloned.path_pair_name = system_file.path_pair_name
@@ -5684,17 +5743,18 @@ class ModelBuilder:
         remaining payload is complete. It does not establish strict raw-mtime
         identity or resolve an outstanding staging collision.
         """
-        if remote_file is None or existing_file.is_dir != remote_file.is_dir:
+        if remote_file is None or existing_file.is_dir != remote_file.is_dir or \
+                not exact_name(remote_file) or not exact_name(existing_file):
             return None
         if not existing_file.is_dir:
             if not ModelBuilder.__leaf_matches_remote_queue_exclusion_identity(
                     remote_file, existing_file):
                 return None
             return existing_file
-        remote_children = {child.name: child for child in remote_file.iter_children()}
+        remote_children = child_index(remote_file)
         retained_children = [
             retained_child
-            for child in existing_file.iter_children()
+            for child in child_index(existing_file).values() if child is not None
             if (retained_child := ModelBuilder.__final_split_root_structure(
                 child, remote_children.get(child.name)
             )) is not None
@@ -5931,6 +5991,8 @@ class ModelBuilder:
     def __final_tree_matches_remote(
             remote: SystemFile, local: Optional[SystemFile],
     ) -> bool:
+        if not exact_name(remote) or (local is not None and not exact_name(local)):
+            return False
         if remote.is_dir:
             return ModelBuilder.__directory_leaves_cover_remote_for_presentation(
                 remote, local, child_predicate=ModelBuilder.__final_tree_matches_remote,
