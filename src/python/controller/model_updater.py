@@ -11092,11 +11092,21 @@ class ModelUpdater(_ControllerCoreAccess):
             controller._Controller__next_lftp_status_poll_at = None
             controller._Controller__lftp_idle_status_authoritative = False
         if latest_extract_statuses is not None:
+            # The worker sends snapshots and failures through separate queues.
+            # Only a failure at or after this observation can retire a row.
+            observed_at = getattr(latest_extract_statuses, "timestamp", None)
+            failures = [
+                result for result in latest_failed_results
+                if not isinstance(observed_at, datetime) or not isinstance(getattr(result, "timestamp", None), datetime)
+                or result.timestamp >= observed_at
+            ]
+            extract_rows = [
+                row for row in latest_extract_statuses.statuses
+                if not controller._Controller__extract_status_matches_failed_result(row, failures)
+            ]
             controller._Controller__active_extracting_file_names = [
                 controller._Controller__active_extracting_file_tuple(s)
-                for s in latest_extract_statuses.statuses
-                if s.state == ExtractStatus.State.EXTRACTING
-                and not controller._Controller__extract_status_matches_failed_result(s, latest_failed_results)
+                for s in extract_rows if s.state == ExtractStatus.State.EXTRACTING
             ]
         controller._Controller__temp_diag(
             "update_model",
@@ -11860,7 +11870,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 {status.file_id for status in lftp_statuses}
             )
         if latest_extract_statuses is not None:
-            model_builder.set_extract_statuses(latest_extract_statuses.statuses)
+            model_builder.set_extract_statuses(extract_rows)
             extract_trace_enabled = _controller_breadcrumb_effectively_enabled(
                 controller, "extract.result", "info",
             )
@@ -11869,9 +11879,9 @@ class ModelUpdater(_ControllerCoreAccess):
                     stage="extract",
                     message="extract_status_result",
                     details={
-                        "status_count": len(latest_extract_statuses.statuses),
+                        "status_count": len(extract_rows),
                         "extracting_count": len([
-                            s for s in latest_extract_statuses.statuses if s.state == ExtractStatus.State.EXTRACTING
+                            s for s in extract_rows if s.state == ExtractStatus.State.EXTRACTING
                         ]),
                     },
                     event_type="state_transition",
@@ -11881,7 +11891,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     trace_scope="aggregate",
                 )
             if controller._Controller__is_target_archive_trace_enabled():
-                for status in latest_extract_statuses.statuses:
+                for status in extract_rows:
                     trace_target_file = controller._Controller__find_target_archive_model_file(status.name)
                     if trace_target_file is not None:
                         controller._Controller__trace_target_archive_event("extract_status", {

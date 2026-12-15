@@ -405,9 +405,10 @@ class ExtractProcess(AppProcess):
             pass
 
         # Queue the latest status
+        # A task can fail while status() is building the returned rows.
+        observed_at = datetime.now()
         statuses = self.__dispatch.status()
-        status_result = ExtractStatusResult(timestamp=datetime.now(),
-                                            statuses=statuses)
+        status_result = ExtractStatusResult(timestamp=observed_at, statuses=statuses)
         self.__status_result_queue.put(status_result)
 
         time.sleep(ExtractProcess.__DEFAULT_SLEEP_INTERVAL_IN_SECS)
