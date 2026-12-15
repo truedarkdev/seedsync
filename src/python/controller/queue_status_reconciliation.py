@@ -20,6 +20,7 @@ from .lftp_operation_settlement import LftpCompletion, LftpOperation
 
 if TYPE_CHECKING:
     from common import PathPair
+    from model import Model
 
     from .controller_persist import ControllerPersist
     from .lftp_operation_owner import LftpOperationOwner
@@ -28,6 +29,20 @@ if TYPE_CHECKING:
     from .queue_dispatch_registry import PendingFinalFolderQueue, PendingQueueDispatch, QueueDispatchRegistry
     from .startup_resume import FolderResumeProgress, StartupRecoveryOwners
 
+
+def retire_missing_queue_dispatches(
+        pending: QueueDispatchRegistry, model: Model, trace: QueueTrace, flow: Callable[[str, object], str | None],
+) -> None:
+    for file_id, dispatch in pending.retire_missing_targets(model):
+        operation_sequence = dispatch.operation_sequence
+        trace.exclusion(
+            file_id, "queue_pending_dispatch_retired", lambda: {
+                "schema": "fractional_mtime_redownload.queue_pending.v1",
+                "phase": "pending_dispatch_retired",
+                "retirement_reason": "model_missing",
+                "operation_sequence_present": type(operation_sequence) is int and operation_sequence > 0,
+            }, flow_id=flow(file_id, operation_sequence),
+        )
 
 class QueueStatusPoll(NamedTuple):
     operational: Mapping[str, Sequence[LftpJobStatus]]

@@ -1,9 +1,19 @@
+from controller.path_pair_refresh import PathPairRefreshRequests
 from datetime import datetime, timedelta
 import copy
 import errno
 import os
 import json
 import logging
+from functools import partial
+from controller.command_completion import CommandCompletions, owns_completion_publication
+from controller.delete_commands import DeleteExecution
+from controller.folder_commands import FolderResumeStore
+from controller.queue_trace import QueueTrace
+from controller.queue_execution import QueueIssuer
+from controller.queue_startup import startup_owned_paths
+from controller.folder_commands import FolderCommandWrites, FolderWriteScheduling
+from controller.queue_status_reconciliation import retire_missing_queue_dispatches
 from controller.transfer_progress_publication import apply_pending_floor
 from controller.queue_command import QueueCommand
 from controller.queue_collision_admission import QueueCollisionAdmission
@@ -46,7 +56,7 @@ from controller.delete.delete_plan import LocalDeleteMode, LocalDeleteScope
 from controller.auxiliary_process import AuxiliaryProcess, PendingAuxiliaryStarts
 from controller import retirement_journal, stop_trace
 from controller import AutoQueue, AutoQueuePersist, Controller, ControllerJob, ControllerPersist, ModelBuilder
-from controller.bounded_render import OrdinaryStopPeerProgress
+from controller.stop_display_progress import OrdinaryStopPeerProgress
 from controller.lftp_status_intake import PositiveStatusRows, StatusReceipt
 from controller.pending_completion_floor import PendingFloorEvidence
 from controller.automatic_placement import _AutomaticMoveBoundary
@@ -67,6 +77,7 @@ from controller.scan.active_demand import ActiveScanDemand
 from controller.scan.final_visibility import FinalMoveVisibility
 from controller.scan.queue_rescan import QueueScanBlocked, ScopedQueueScan
 from controller.queue_retry import DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueRetries, InitialScanHandoff, InitialScanWait
+from controller.startup_resume import safe_recovery_staging_entry
 from controller.startup_resume import (
     FileResumePermission, FolderResumeProgress, StartupCheckpoint, StartupRecovery, StartupRecoveryOwners, verify_folder_stage,
 )
@@ -148,6 +159,17 @@ def _entry_retirement(controller, source, destination, roots):
 from tests.unittests.test_controller.test_child_resume_owner import accept_child, child_job, observe
 
 
+
+def _resume_folder_commands(controller, fail):
+    writes = controller._folder_command_writes()
+    writes.resume(
+        set(), set(), [], fail,
+        finish_queue=controller._queue_issuer(writes).finish,
+        finish_stop=controller._stop_execution().finish,
+        native_failure=controller._Controller__defer_native_directory_reply,
+    )
+
+
 class TestController(unittest.TestCase):
     def setUp(self):
         controller = self.controller = Controller.__new__(Controller)
@@ -197,6 +219,8 @@ class TestController(unittest.TestCase):
         from controller.move_reservations import MoveReservations
         self.controller._move_attempts = MoveReservations()
         self.controller._auto_purge = AutoPurgeCandidates()
+        from controller.controller_events import ControllerEvents
+        self.controller.events = ControllerEvents(lambda: getattr(self.controller._Controller__context, "breadcrumb_trace", None))
         self.controller._Controller__context = MagicMock()
         self.controller._Controller__context.status.controller = MagicMock()
         self.controller._Controller__context.status.server = SimpleNamespace(up=True, error_msg=None)
@@ -233,20 +257,20 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = set()
         self.controller._Controller__model_lock = MagicMock()
         self.controller._Controller__progress_publication_epoch = 0
-        self.controller._Controller__scan_authority_publication_id = 0
-        self.controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
-        self.controller._download_starts = DownloadStartLifecycle()
-        self.controller._Controller__path_pair_refresh_lock = Lock()
-        self.controller._Controller__path_pair_refresh_requested = False
-        self.controller._Controller__path_pair_refresh_generation = 0
+        self.controller.scan_authority.snapshot["publication_id"] = 0
+        self.controller.scan_authority.tokens = {"local": {}, "remote": {}}
+        self.controller.download_starts = DownloadStartLifecycle()
+        self.controller._path_pair_refresh = PathPairRefreshRequests(Lock())
+        self.controller._path_pair_refresh.requested = False
+        self.controller._path_pair_refresh.generation = 0
         self.controller._Controller__transfer_lifecycle_epochs = {}
         self.controller._pair_work = PairWork()
         self.controller._auxiliary.starts = PendingAuxiliaryStarts()
         self.controller._Controller__work_state_lock = threading.RLock()
         self.controller._final_moves = FinalMoveVisibility()
-        self.controller._Controller__reconciled_local_path_pair_ids = set()
-        self.controller._Controller__reconciled_remote_path_pair_ids = set()
-        self.controller._Controller__path_pair_runtime_error = None
+        self.controller.scan_authority.local = set()
+        self.controller.scan_authority.remote = set()
+        self.controller.path_runtime.error = None
         self.controller._transfer_settings = TransferSettings()
         self.controller._Controller__lftp = MagicMock()
         self.controller._Controller__lftp.net_socket_buffer = ""
@@ -269,8 +293,6 @@ class TestController(unittest.TestCase):
         self.controller._Controller__updater = MagicMock()
         self.controller._Controller__archive_trace = ArchiveTrace(MagicMock(), "controller")
         self.controller._Controller__archive_trace.selector = None
-        from controller.controller_events import ControllerEvents
-        self.controller.events = ControllerEvents(lambda: getattr(self.controller._Controller__context, "breadcrumb_trace", None))
         self.controller._Controller__staging_path = "/local/incomplete"
         self.controller._Controller__explicit_staging_path_configured = False
         self.controller._Controller__path_pairs_by_id = {}
@@ -285,8 +307,8 @@ class TestController(unittest.TestCase):
         self.controller._startup_recovery = StartupRecovery()
         self.controller._Controller__startup_recovery_owners = StartupRecoveryOwners()
         self.controller._Controller__memory_monitor = MagicMock()
-        self.controller._Controller__started = False
-        self.controller._Controller__startup_failed = False
+        self.controller._shutdown.started = False
+        self.controller._shutdown.failed = False
 
         self.controller._Controller__active_scan_process.pop_latest_result.return_value = None
         self.controller._Controller__local_scan_process.pop_latest_result.return_value = None
@@ -297,8 +319,8 @@ class TestController(unittest.TestCase):
 
     def _authorize_pending_move(self, path_pair_id=None):
         """Seed the current scan/status authority required by quiet moves."""
-        self.controller._Controller__reconciled_local_path_pair_ids.add(path_pair_id)
-        self.controller._Controller__reconciled_remote_path_pair_ids.add(path_pair_id)
+        self.controller.scan_authority.local.add(path_pair_id)
+        self.controller.scan_authority.remote.add(path_pair_id)
         self.controller._Controller__lftp.last_status_poll_healthy = True
         self.controller._lftp_status.retry_active = False
         self.controller._lftp_status.idle_authoritative = True
@@ -319,7 +341,7 @@ class TestController(unittest.TestCase):
             max_entries=32,
         )
         self.controller._Controller__context.breadcrumb_trace = trace
-        recorder = self.controller._Controller__incoming_recovery_flow_recorder("sample", 1)
+        recorder = self.controller.queue_events.lifecycle("sample", 1)
         self.assertIsNotNone(recorder)
         recorder("queue_admitted", {})
         recorder("operation_scheduled", {})
@@ -355,7 +377,7 @@ class TestController(unittest.TestCase):
             max_entries=8,
         )
         self.controller._Controller__context.breadcrumb_trace = trace
-        recorder = self.controller._Controller__incoming_recovery_flow_recorder("sample", 1)
+        recorder = self.controller.queue_events.lifecycle("sample", 1)
         self.assertIsNotNone(recorder)
         recorder("lftp_child", {
             "phase": "status",
@@ -397,8 +419,8 @@ class TestController(unittest.TestCase):
             max_entries=16,
         )
         self.controller._Controller__context.breadcrumb_trace = trace
-        first = self.controller._Controller__incoming_recovery_flow_recorder("first", 1)
-        second = self.controller._Controller__incoming_recovery_flow_recorder("second", 1)
+        first = self.controller.queue_events.lifecycle("first", 1)
+        second = self.controller.queue_events.lifecycle("second", 1)
         first("queue_admitted", {})
         first("executor_return", {})
         second("queue_admitted", {})
@@ -422,7 +444,7 @@ class TestController(unittest.TestCase):
             max_entries=8,
         )
         self.controller._Controller__context.breadcrumb_trace = trace
-        recorder = self.controller._Controller__incoming_recovery_flow_recorder("sample", 1)
+        recorder = self.controller.queue_events.lifecycle("sample", 1)
         recorder("lftp_child", {
             "phase": "send",
             "classification": "none",
@@ -662,7 +684,7 @@ class TestController(unittest.TestCase):
     def test_queue_lifecycle_default_policy_keeps_rare_transitions_only(self):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
         self.controller._Controller__context.breadcrumb_trace = trace
-        recorder = self.controller._Controller__incoming_recovery_flow_recorder("sample", 1)
+        recorder = self.controller.queue_events.lifecycle("sample", 1)
         self.assertIsNotNone(recorder)
         recorder("queue_admitted", {})
         recorder("executor_start", {})
@@ -679,7 +701,7 @@ class TestController(unittest.TestCase):
     def test_queue_lifecycle_explicit_off_and_strict_info_policy(self):
         disabled = BreadcrumbTraceCollector(lambda: True, policy={"default": "off"}, max_entries=8)
         self.controller._Controller__context.breadcrumb_trace = disabled
-        self.assertIsNone(self.controller._Controller__incoming_recovery_flow_recorder("sample", 1))
+        self.assertIsNone(self.controller.queue_events.lifecycle("sample", 1))
         self.controller._Controller__lftp.backend_name = "lftp"
         executor = MagicMock()
         executor.submit.return_value = Future()
@@ -693,7 +715,7 @@ class TestController(unittest.TestCase):
             max_entries=8,
         )
         self.controller._Controller__context.breadcrumb_trace = strict
-        recorder = self.controller._Controller__incoming_recovery_flow_recorder("sample", 2)
+        recorder = self.controller.queue_events.lifecycle("sample", 2)
         self.assertIsNotNone(recorder)
         recorder("executor_start", {})
         recorder("queue_admitted", {})
@@ -704,7 +726,7 @@ class TestController(unittest.TestCase):
     def test_queue_lifecycle_debug_detail_is_suppressed_then_enabled(self):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=8)
         self.controller._Controller__context.breadcrumb_trace = trace
-        recorder = self.controller._Controller__incoming_recovery_flow_recorder("sample", 1)
+        recorder = self.controller.queue_events.lifecycle("sample", 1)
         recorder("executor_start", {})
         self.assertEqual([], trace.snapshot()["entries"])
         trace.apply_policy({"default": "debug"})
@@ -715,7 +737,7 @@ class TestController(unittest.TestCase):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=8)
         trace.record = MagicMock(side_effect=RuntimeError("diagnostic sink failed"))
         self.controller._Controller__context.breadcrumb_trace = trace
-        recorder = self.controller._Controller__incoming_recovery_flow_recorder("sample", 1)
+        recorder = self.controller.queue_events.lifecycle("sample", 1)
         recorder("queue_admitted", {})
 
         self.controller._Controller__lftp.backend_name = "lftp"
@@ -727,8 +749,8 @@ class TestController(unittest.TestCase):
     def test_queue_lifecycle_retention_evicts_old_flow_and_admits_newest(self):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=2)
         self.controller._Controller__context.breadcrumb_trace = trace
-        old = self.controller._Controller__incoming_recovery_flow_recorder("old", 1)
-        newest = self.controller._Controller__incoming_recovery_flow_recorder("new", 1)
+        old = self.controller.queue_events.lifecycle("old", 1)
+        newest = self.controller.queue_events.lifecycle("new", 1)
         old("queue_admitted", {})
         old("root_default", {"root_state": "default", "coverage": "incomplete"})
         newest("queue_admitted", {})
@@ -776,7 +798,7 @@ class TestController(unittest.TestCase):
     def test_queue_lifecycle_successful_retirement_is_info_and_failure_is_warning(self):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=8)
         self.controller._Controller__context.breadcrumb_trace = trace
-        recorder = self.controller._Controller__incoming_recovery_flow_recorder("sample", 1)
+        recorder = self.controller.queue_events.lifecycle("sample", 1)
         recorder("queue_retired", {"phase": "retirement"})
         recorder("queue_retired", {"phase": "retirement", "classification": "command_error"})
         self.assertEqual(
@@ -793,18 +815,18 @@ class TestController(unittest.TestCase):
         self.controller._pending_completions = PendingCompletions({
             ("sample", None, None),
         })
-        self.assertTrue(self.controller.is_owned_incomplete_transfer(partial_root))
+        self.assertTrue(self.controller.transfer_authority.owns_incomplete(partial_root))
 
         self.controller._Controller__pending_queues._pending = {
             partial_root.file_id: object(),
         }
-        self.assertFalse(self.controller.is_owned_incomplete_transfer(partial_root))
+        self.assertFalse(self.controller.transfer_authority.owns_incomplete(partial_root))
         self.controller._Controller__pending_queues._pending.clear()
 
         # Completion (or an accepted replacement lifecycle) removes the
         # controller-owned retry identity; local presence alone is not enough.
         self.controller._pending_completions = PendingCompletions()
-        self.assertFalse(self.controller.is_owned_incomplete_transfer(partial_root))
+        self.assertFalse(self.controller.transfer_authority.owns_incomplete(partial_root))
 
     def test_owned_incomplete_transfer_rejects_files_stopped_subjects_and_active_roots(self):
         partial_file = ModelFile("sample.bin", False)
@@ -814,7 +836,7 @@ class TestController(unittest.TestCase):
         self.controller._pending_completions = PendingCompletions({
             ("sample.bin", None, None),
         })
-        self.assertFalse(self.controller.is_owned_incomplete_transfer(partial_file))
+        self.assertFalse(self.controller.transfer_authority.owns_incomplete(partial_file))
 
         partial_root = ModelFile("sample", True)
         partial_root.remote_size = 200
@@ -824,11 +846,11 @@ class TestController(unittest.TestCase):
             ("sample", None, None),
         })
         self.controller._Controller__persist.stopped_file_names = {partial_root.file_id}
-        self.assertFalse(self.controller.is_owned_incomplete_transfer(partial_root))
+        self.assertFalse(self.controller.transfer_authority.owns_incomplete(partial_root))
 
         self.controller._Controller__persist.stopped_file_names.clear()
         partial_root.state = ModelFile.State.DOWNLOADING
-        self.assertFalse(self.controller.is_owned_incomplete_transfer(partial_root))
+        self.assertFalse(self.controller.transfer_authority.owns_incomplete(partial_root))
 
     def _settle_collision_compare(self):
         future = self.controller._collisions.comparison
@@ -865,7 +887,7 @@ class TestController(unittest.TestCase):
         controller._Controller__model.get_file.side_effect = {file.file_id: file for file in files}.__getitem__
         wake_generation = controller.process_wake_generation()
 
-        with patch.object(controller, "_Controller__project_completed_placement") as project:
+        with patch.object(CommandCompletions, "publish_placement") as project:
             publications = []
             controller._Controller__project_automatic_copy_recoveries(publications)
             project.assert_called_once()
@@ -893,7 +915,7 @@ class TestController(unittest.TestCase):
             scanner = ScannerProcess(scanner=SimpleNamespace(), interval_in_ms=0, verbose=False)
             self.addCleanup(scanner.close_queues)
             controller._Controller__local_scan_process = scanner
-            for lock in (controller._Controller__work_state_lock, controller._Controller__path_pair_refresh_lock,
+            for lock in (controller._Controller__work_state_lock, controller._path_pair_refresh.lock,
                          controller._transfer_settings.lock, controller._Controller__command_queue.mutex,
                          scanner._ScannerProcess__queue.mutex):
                 with self.subTest(lock=lock), lock:
@@ -1154,7 +1176,7 @@ class TestController(unittest.TestCase):
                     registry.next_sequence(file_id)
                     registry.restore(file_id, dispatch)
 
-                with patch.object(controller, "_Controller__incoming_recovery_flow_recorder", return_value=stop_and_restore):
+                with patch.object(controller.queue_events, "lifecycle", return_value=stop_and_restore):
                     self.assertEqual(set(), controller._reconcile_pending_queue_dispatches_from_fresh_status(rows))
                 self.assertIs(registry[file_id], dispatch)
                 builder.set_startup_folder_progress.assert_not_called()
@@ -1506,19 +1528,19 @@ class TestController(unittest.TestCase):
         self.assertIsNone(controller._Controller__lftp_owner.status_future)
 
     def test_async_lftp_status_path_pair_refresh_fence_drops_completed_pre_transition_result(self):
-        self.controller._Controller__started = False
+        self.controller._shutdown.started = False
         self.controller._collisions.cancel_for_refresh = MagicMock(
             return_value=True,
         )
-        self.controller._Controller__refresh_path_pair_runtime_state = MagicMock()
-        self.controller._Controller__clear_path_pair_runtime_error = MagicMock()
+        self.controller.path_runtime.activate = MagicMock()
+        self.controller.path_runtime.clear_error = MagicMock()
 
         self._assert_async_lftp_status_fence(
-            lambda: self.controller._Controller__apply_path_pair_refresh()
+            lambda: self.controller.path_refresh.apply()
         )
 
     def test_async_lftp_status_shutdown_fence_drops_completed_pre_transition_result(self):
-        self.controller._Controller__started = False
+        self.controller._shutdown.started = False
         self._assert_async_lftp_status_fence(self.controller.exit)
 
     def test_async_stop_discards_pre_stop_status_before_fresh_post_stop_poll(self):
@@ -2295,7 +2317,7 @@ class TestController(unittest.TestCase):
         )
         registry.admit(file_id, attempt)
         self.assertTrue(registry.retire(file_id, attempt))
-        self.controller._download_starts._entries = {file_id: current, peer_id: peer_entry}
+        self.controller.download_starts._entries = {file_id: current, peer_id: peer_entry}
 
         future = Future()
         future.set_exception(LftpError("Queue backend failed"))
@@ -2304,7 +2326,7 @@ class TestController(unittest.TestCase):
         ]
         self.controller._Controller__drain_lftp_operations()
 
-        entries = self.controller._download_starts._entries
+        entries = self.controller.download_starts._entries
         self.assertIs(previous, entries[file_id])
         self.assertIs(peer_entry, entries[peer_id])
         self.assertNotIn(file_id, registry)
@@ -2437,8 +2459,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.kill.return_value = False
         self.controller._Controller__pending_queues._pending = {}
         listener = MagicMock()
-        self.controller.add_download_start_listener(listener)
-        self.controller._download_starts.arm(file.file_id)
+        self.controller.download_starts.add_listener(listener)
+        self.controller.download_starts.arm(file.file_id)
         self.controller._Controller__pending_queues._pending[file.file_id] = PendingQueueDispatch(
             0.0, file.name, file.path_pair_id, file.is_dir, 1
         )
@@ -2478,7 +2500,7 @@ class TestController(unittest.TestCase):
             None,
         ]
         listener = MagicMock()
-        self.controller.add_download_start_listener(listener)
+        self.controller.download_starts.add_listener(listener)
 
         self.controller.queue_command(
             Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
@@ -2488,7 +2510,7 @@ class TestController(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             first_operation.future.result(timeout=1)
         self.controller._Controller__drain_lftp_operations()
-        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
+        self.assertNotIn(file.file_id, self.controller.download_starts._entries)
 
         self.controller.queue_command(
             Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
@@ -2516,7 +2538,7 @@ class TestController(unittest.TestCase):
         operation_future = Future()
         operation_future.set_exception(RuntimeError("stale queue failed"))
         newer_lifecycle = DownloadStartLifecycleEntry("eligible", None, datetime.now())
-        self.controller._download_starts._entries[file_id] = newer_lifecycle
+        self.controller.download_starts._entries[file_id] = newer_lifecycle
         self.controller._Controller__pending_queues._pending = {
             file_id: PendingQueueDispatch(0.0, "movie.mkv", None, False, 2),
         }
@@ -2536,7 +2558,7 @@ class TestController(unittest.TestCase):
             2,
             self.controller._Controller__pending_queues._pending[file_id].operation_sequence,
         )
-        self.assertIs(newer_lifecycle, self.controller._download_starts._entries[file_id])
+        self.assertIs(newer_lifecycle, self.controller.download_starts._entries[file_id])
 
     def _configure_real_model_autoqueue_pipeline(self, pair: PathPair, auto_delete_remote: bool = False):
         """Use production ModelUpdater/AutoQueue wiring, not listener mocks."""
@@ -2577,10 +2599,10 @@ class TestController(unittest.TestCase):
         file.path_pair_id = "movies"
         first = datetime(2026, 1, 1, 0, 0, 1)
 
-        with patch.object(Controller, "_download_timestamp_clock", return_value=first) as clock:
-            self.controller._record_download_completion(file)
+        with patch.object(self.controller.download_history, "clock", return_value=first) as clock:
+            self.controller.download_history.completed(file)
             first_timestamp = self.controller._Controller__persist.downloaded_timestamps[file.file_id]
-            self.controller._record_download_completion(file)
+            self.controller.download_history.completed(file)
 
         self.assertEqual(first.timestamp(), first_timestamp)
         self.assertEqual(first.timestamp(), self.controller._Controller__persist.downloaded_timestamps[file.file_id])
@@ -2595,8 +2617,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__persist.downloaded_timestamps = {file.file_id: 100.0}
         started_at = datetime(2026, 1, 1, 0, 0, 2)
 
-        with patch.object(Controller, "_download_timestamp_clock", return_value=started_at):
-            self.controller._record_download_start(file.file_id)
+        with patch.object(self.controller.download_history, "clock", return_value=started_at):
+            self.controller.download_history.started(file.file_id)
 
         self.assertEqual(
             {file.file_id: started_at.timestamp()},
@@ -2607,19 +2629,19 @@ class TestController(unittest.TestCase):
         file = ModelFile("release", True)
         listener = MagicMock()
         self.controller._Controller__model.get_file.return_value = file
-        self.controller.add_download_start_listener(listener)
-        self.controller._download_starts.arm(file.file_id)
+        self.controller.download_starts.add_listener(listener)
+        self.controller.download_starts.arm(file.file_id)
         queued = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.QUEUED, file.name, "")
         running = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
 
         started_at = datetime(2026, 1, 1, 0, 0, 2)
-        with patch.object(Controller, "_download_timestamp_clock", return_value=started_at):
+        with patch.object(self.controller.download_history, "clock", return_value=started_at):
             self.controller._confirm_fresh_healthy_download_starts([queued])
             self.controller._confirm_fresh_healthy_download_starts([running])
             self.controller._confirm_fresh_healthy_download_starts([running])
 
         listener.assert_called_once()
-        self.assertEqual("notified", self.controller._download_starts._entries[file.file_id].state)
+        self.assertEqual("notified", self.controller.download_starts._entries[file.file_id].state)
         self.assertEqual(
             {file.file_id: started_at.timestamp()},
             self.controller._Controller__persist.downloaded_timestamps,
@@ -2629,7 +2651,7 @@ class TestController(unittest.TestCase):
         controller = self.controller
         file = ModelFile("release", False)
         controller._Controller__model.get_file.return_value = file
-        controller._download_starts.arm(file.file_id)
+        controller.download_starts.arm(file.file_id)
         running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
         received = []
 
@@ -2642,16 +2664,16 @@ class TestController(unittest.TestCase):
         def first(snapshot):
             received.append(("first", snapshot))
             self.assertIn(file.file_id, controller._Controller__persist.downloaded_timestamps)
-            controller.remove_download_start_listener(last)
-            controller.add_download_start_listener(late)
+            controller.download_starts.remove_listener(last)
+            controller.download_starts.add_listener(late)
             controller._confirm_fresh_healthy_download_starts([running])
             raise RuntimeError("synthetic observer failure")
 
-        controller.add_download_start_listener(first)
-        controller.add_download_start_listener(DownloadStartMetadataListener(
+        controller.download_starts.add_listener(first)
+        controller.download_starts.add_listener(DownloadStartMetadataListener(
             lambda metadata: received.append(("metadata", metadata)),
         ))
-        controller.add_download_start_listener(last)
+        controller.download_starts.add_listener(last)
         controller._confirm_fresh_healthy_download_starts([running])
 
         self.assertEqual(["first", "metadata", "last"], [name for name, _ in received])
@@ -2663,11 +2685,11 @@ class TestController(unittest.TestCase):
         controller = self.controller
         file = ModelFile("release", False)
         controller._Controller__model.get_file.return_value = file
-        controller._download_starts.arm(file.file_id)
+        controller.download_starts.arm(file.file_id)
         listener = MagicMock()
         metadata = MagicMock()
-        controller.add_download_start_listener(listener)
-        controller.add_download_start_listener(DownloadStartMetadataListener(metadata))
+        controller.download_starts.add_listener(listener)
+        controller.download_starts.add_listener(DownloadStartMetadataListener(metadata))
         running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
         with patch.object(ModelFile, "detached_snapshot", side_effect=RuntimeError("synthetic snapshot failure")):
             controller._confirm_fresh_healthy_download_starts([running])
@@ -2677,23 +2699,23 @@ class TestController(unittest.TestCase):
         listener.assert_not_called()
         metadata.assert_called_once()
         self.assertEqual(timestamp, controller._Controller__persist.downloaded_timestamps[file.file_id])
-        self.assertEqual("notified", controller._download_starts.snapshot(file.file_id).state)
+        self.assertEqual("notified", controller.download_starts.snapshot(file.file_id).state)
 
     def test_download_start_lifecycle_stop_suppresses_resume(self):
         file = ModelFile("release", False)
         listener = MagicMock()
         self.controller._Controller__model.get_file.return_value = file
         self.controller._Controller__persist.downloaded_timestamps = {file.file_id: 100.0}
-        self.controller.add_download_start_listener(listener)
-        self.controller._download_starts.arm(file.file_id)
-        self.controller._download_starts.suppress(file.file_id)
-        self.controller._download_starts.arm(file.file_id)
+        self.controller.download_starts.add_listener(listener)
+        self.controller.download_starts.arm(file.file_id)
+        self.controller.download_starts.suppress(file.file_id)
+        self.controller.download_starts.arm(file.file_id)
         running = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
 
         self.controller._confirm_fresh_healthy_download_starts([running])
 
         listener.assert_not_called()
-        self.assertEqual("suppressed", self.controller._download_starts._entries[file.file_id].state)
+        self.assertEqual("suppressed", self.controller.download_starts._entries[file.file_id].state)
         self.assertEqual(
             {file.file_id: 100.0}, self.controller._Controller__persist.downloaded_timestamps
         )
@@ -2702,13 +2724,13 @@ class TestController(unittest.TestCase):
         file = ModelFile("release", False)
         listener = MagicMock()
         self.controller._Controller__model.get_file.return_value = file
-        self.controller.add_download_start_listener(listener)
+        self.controller.download_starts.add_listener(listener)
         running = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
 
-        self.controller._download_starts.arm(file.file_id)
+        self.controller.download_starts.arm(file.file_id)
         self.controller._confirm_fresh_healthy_download_starts([running])
-        self.controller._download_starts.clear(file.file_id)
-        self.controller._download_starts.arm(file.file_id)
+        self.controller.download_starts.clear(file.file_id)
+        self.controller.download_starts.arm(file.file_id)
         self.controller._confirm_fresh_healthy_download_starts([running])
 
         self.assertEqual(2, listener.call_count)
@@ -2723,9 +2745,9 @@ class TestController(unittest.TestCase):
             movies.file_id: movies,
             tv.file_id: tv,
         }[file_id]
-        self.controller.add_download_start_listener(listener)
-        self.controller._download_starts.arm(movies.file_id)
-        self.controller._download_starts.arm(tv.file_id)
+        self.controller.download_starts.add_listener(listener)
+        self.controller.download_starts.arm(movies.file_id)
+        self.controller.download_starts.arm(tv.file_id)
         movies_status = LftpJobStatus(
             0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, movies.name, ""
         )
@@ -2734,39 +2756,39 @@ class TestController(unittest.TestCase):
         self.controller._confirm_fresh_healthy_download_starts([movies_status])
 
         listener.assert_called_once()
-        self.assertEqual("notified", self.controller._download_starts._entries[movies.file_id].state)
-        self.assertEqual("eligible", self.controller._download_starts._entries[tv.file_id].state)
+        self.assertEqual("notified", self.controller.download_starts._entries[movies.file_id].state)
+        self.assertEqual("eligible", self.controller.download_starts._entries[tv.file_id].state)
 
     def test_download_start_completion_clears_terminal_states_without_retaining_completed_entries(self):
         for index in range(250):
             file_id = "completed-{}".format(index)
-            self.controller._download_starts._entries[file_id] = DownloadStartLifecycleEntry(
+            self.controller.download_starts._entries[file_id] = DownloadStartLifecycleEntry(
                 "notified" if index % 2 == 0 else "suppressed", None, datetime.now()
             )
-            self.controller._download_starts.complete(file_id)
+            self.controller.download_starts.complete(file_id)
 
-        self.assertEqual({}, self.controller._download_starts._entries)
+        self.assertEqual({}, self.controller.download_starts._entries)
 
     def test_authoritative_scan_prunes_absent_legacy_entries_but_preserves_remote_present(self):
         transitioned_at = datetime.now()
-        self.controller._download_starts._entries = {
+        self.controller.download_starts._entries = {
             "absent": DownloadStartLifecycleEntry("eligible", None, transitioned_at),
             "stopped-absent": DownloadStartLifecycleEntry("suppressed", None, transitioned_at),
             "present": DownloadStartLifecycleEntry("eligible", None, transitioned_at),
         }
 
-        self.controller._download_starts.prune(
+        self.controller.download_starts.prune(
             transitioned_at + timedelta(seconds=1),
             {None},
             {"present"},
             set(),
         )
 
-        self.assertEqual({"present"}, set(self.controller._download_starts._entries))
+        self.assertEqual({"present"}, set(self.controller.download_starts._entries))
 
     def test_authoritative_scan_respects_timestamp_scope_and_protected_ids(self):
         transitioned_at = datetime.now()
-        self.controller._download_starts._entries = {
+        self.controller.download_starts._entries = {
             "legacy-old-scan": DownloadStartLifecycleEntry("eligible", None, transitioned_at),
             ModelFile.build_file_id("live", "movies"): DownloadStartLifecycleEntry(
                 "eligible", "movies", transitioned_at
@@ -2779,13 +2801,13 @@ class TestController(unittest.TestCase):
             ),
         }
 
-        self.controller._download_starts.prune(
+        self.controller.download_starts.prune(
             transitioned_at - timedelta(seconds=1),
             {None, "movies"},
             set(),
             set(),
         )
-        self.controller._download_starts.prune(
+        self.controller.download_starts.prune(
             transitioned_at + timedelta(seconds=1),
             {"movies"},
             set(),
@@ -2798,7 +2820,7 @@ class TestController(unittest.TestCase):
                 ModelFile.build_file_id("disabled", "disabled"),
                 ModelFile.build_file_id("protected", "movies"),
             },
-            set(self.controller._download_starts._entries),
+            set(self.controller.download_starts._entries),
         )
 
     def test_authoritative_scan_bulk_prunes_absent_and_keeps_live_or_protected(self):
@@ -2806,16 +2828,16 @@ class TestController(unittest.TestCase):
         absent = {"absent-{}".format(index) for index in range(200)}
         live = {"live-{}".format(index) for index in range(25)}
         protected = {"protected-{}".format(index) for index in range(25)}
-        self.controller._download_starts._entries = {
+        self.controller.download_starts._entries = {
             file_id: DownloadStartLifecycleEntry("eligible", None, transitioned_at)
             for file_id in absent | live | protected
         }
 
-        self.controller._download_starts.prune(
+        self.controller.download_starts.prune(
             transitioned_at + timedelta(seconds=1), {None}, live, protected
         )
 
-        self.assertEqual(live | protected, set(self.controller._download_starts._entries))
+        self.assertEqual(live | protected, set(self.controller.download_starts._entries))
 
     def test_delete_command_snapshot_protects_active_queued_and_deferred_identities(self):
         active_command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, "active")
@@ -2855,7 +2877,7 @@ class TestController(unittest.TestCase):
                 command.add_callback(reply)
                 controller.queue_command(command)
                 self.assertEqual(target, command.delete_identity)
-                with patch.object(controller, "_Controller__process_delete_local") as local:
+                with patch.object(DeleteExecution, "delete_local") as local:
                     controller._Controller__process_commands()
                 local.assert_not_called()
                 reply.on_failure.assert_called_once()
@@ -2876,9 +2898,9 @@ class TestController(unittest.TestCase):
                 self.assertEqual(first.file_id, command.delete_identity)
                 model.remove_file(first.file_id)
                 model.add_file(second)
-                busy = controller._Controller__path_pair_busy_file_ids_locked("one")
-                with patch.object(controller, "_Controller__process_delete_local") as local, \
-                        patch.object(controller, "_Controller__process_delete_remote") as remote:
+                busy = controller.pair_activity.busy_ids("one")
+                with patch.object(DeleteExecution, "delete_local") as local, \
+                        patch.object(DeleteExecution, "delete_remote") as remote:
                     controller._Controller__process_commands()
                 local.assert_not_called()
                 remote.assert_not_called()
@@ -2914,8 +2936,8 @@ class TestController(unittest.TestCase):
 
                 controller.queue_command(delete)
                 with patch.object(controller.events, "command", side_effect=record), \
-                        patch.object(controller, "_Controller__process_delete_local", side_effect=dispatch), \
-                        patch.object(controller, "_Controller__process_delete_remote", side_effect=dispatch):
+                        patch.object(DeleteExecution, "delete_local", side_effect=dispatch), \
+                        patch.object(DeleteExecution, "delete_remote", side_effect=dispatch):
                     controller._Controller__process_commands()
 
                 self.assertEqual([(unrelated, peer, True), (delete, selected, True)], seen)
@@ -2929,7 +2951,7 @@ class TestController(unittest.TestCase):
         controller._Controller__model = model = Model()
         model.add_file(selected)
         admissions = controller._Controller__command_processes.admissions
-        for owner, method in ((controller, "_Controller__find_command_model_file"), (admissions, "matches")):
+        for owner, method in ((controller.command_targets, "resolve"), (admissions, "matches")):
             with self.subTest(method=method):
                 delete = Controller.Command(Controller.Command.Action.DELETE_LOCAL, selected.file_id)
                 controller.queue_command(delete)
@@ -2988,9 +3010,9 @@ class TestController(unittest.TestCase):
             selected.file_id, PendingQueueDispatch(time.monotonic(), queue_guard=guard),
         )
         controller.queue_command(command)
-        with patch.object(controller, "_Controller__resume_command_writes",
-                          side_effect=lambda *_: model.remove_file(selected.file_id)), \
-                patch.object(controller, "_Controller__find_command_model_file") as read, \
+        with patch.object(FolderCommandWrites, "resume",
+                          side_effect=lambda *_, **_effects: model.remove_file(selected.file_id)), \
+                patch.object(controller.command_targets, "resolve") as read, \
                 patch.object(controller._Controller__child_resumes, "revoke") as revoke:
             controller._Controller__process_commands()
         read.assert_not_called()
@@ -3021,7 +3043,7 @@ class TestController(unittest.TestCase):
 
         with patch.object(QueueRetryScheduler, "prepare", return_value=retries), \
                 patch.object(controller.events, "command", side_effect=reenter), \
-                patch.object(controller, "_Controller__dispatch_queue_command") as dispatch:
+                patch.object(QueueIssuer, "dispatch") as dispatch:
             controller._Controller__process_commands()
 
         dispatch.assert_not_called()
@@ -3126,9 +3148,9 @@ class TestController(unittest.TestCase):
             self.assertTrue(admissions.claim(command))
             admissions.park(command)
 
-        self.assertEqual({legacy.file_id}, controller._Controller__path_pair_busy_file_ids_locked(None))
-        self.assertEqual({scoped.file_id}, controller._Controller__path_pair_busy_file_ids_locked("movies"))
-        self.assertEqual(set(), controller._Controller__path_pair_busy_file_ids_locked("peer"))
+        self.assertEqual({legacy.file_id}, controller.pair_activity.busy_ids(None))
+        self.assertEqual({scoped.file_id}, controller.pair_activity.busy_ids("movies"))
+        self.assertEqual(set(), controller.pair_activity.busy_ids("peer"))
 
     def _make_auxiliary_worker(self, name):
         def build():
@@ -3199,8 +3221,8 @@ class TestController(unittest.TestCase):
         else:
             self.controller._Controller__active_scanner.close.assert_not_called()
         self.controller._Controller__mp_logger.stop.assert_called_once_with()
-        self.assertFalse(self.controller._Controller__started)
-        self.assertFalse(self.controller._Controller__startup_failed)
+        self.assertFalse(self.controller._shutdown.started)
+        self.assertFalse(self.controller._shutdown.failed)
 
     def _make_startup_context(
         self,
@@ -3391,12 +3413,12 @@ class TestController(unittest.TestCase):
         controller = Controller(context, ControllerPersist())
 
         self.assertEqual(("Lftp.local_path",), controller.missing_startup_fields)
-        message = controller._Controller__startup_validation_error
+        message = controller._shutdown.startup_error
         self.assertFalse(context.status.server.up)
         self.assertEqual(message, context.status.server.error_msg)
         self.assertEqual([], controller.get_model_files())
 
-        for method in (controller.start, controller.process, controller.refresh_path_pairs):
+        for method in (controller.start, controller.runtime_turn.run, controller.path_refresh.refresh):
             with self.assertRaises(ControllerError) as error:
                 method()
             self.assertEqual(message, str(error.exception))
@@ -3418,13 +3440,13 @@ class TestController(unittest.TestCase):
 
         controller = Controller(context, ControllerPersist())
 
-        self.assertFalse(controller._Controller__started)
-        self.assertIsNotNone(controller._Controller__startup_validation_error)
+        self.assertFalse(controller._shutdown.started)
+        self.assertIsNotNone(controller._shutdown.startup_error)
         self.assertIn(
             "Controller.use_local_path_as_extract_path",
-            controller._Controller__startup_validation_error,
+            controller._shutdown.startup_error,
         )
-        self.assertEqual(controller._Controller__startup_validation_error, context.status.server.error_msg)
+        self.assertEqual(controller._shutdown.startup_error, context.status.server.error_msg)
 
         with self.assertRaises(ControllerError) as error:
             controller.start()
@@ -3440,10 +3462,10 @@ class TestController(unittest.TestCase):
 
         controller = Controller(context, ControllerPersist())
 
-        self.assertFalse(controller._Controller__started)
-        self.assertIsNotNone(controller._Controller__startup_validation_error)
-        self.assertIn("Controller.extract_path", controller._Controller__startup_validation_error)
-        self.assertEqual(controller._Controller__startup_validation_error, context.status.server.error_msg)
+        self.assertFalse(controller._shutdown.started)
+        self.assertIsNotNone(controller._shutdown.startup_error)
+        self.assertIn("Controller.extract_path", controller._shutdown.startup_error)
+        self.assertEqual(controller._shutdown.startup_error, context.status.server.error_msg)
 
         with self.assertRaises(ControllerError) as error:
             controller.start()
@@ -3462,7 +3484,7 @@ class TestController(unittest.TestCase):
             mock_create_transfer_backend.return_value = mock_backend
             controller = Controller(context, ControllerPersist())
 
-        self.assertIsNone(controller._Controller__startup_validation_error)
+        self.assertIsNone(controller._shutdown.startup_error)
         self.assertIs(controller._Controller__lftp, mock_backend)
 
     def test_constructor_wires_shared_performance_diagnostics_to_model_builder(self):
@@ -3548,8 +3570,8 @@ class TestController(unittest.TestCase):
 
         controller = Controller(context, ControllerPersist())
 
-        self.assertFalse(controller._Controller__started)
-        self.assertEqual("rclone missing from PATH", controller._Controller__startup_validation_error)
+        self.assertFalse(controller._shutdown.started)
+        self.assertEqual("rclone missing from PATH", controller._shutdown.startup_error)
         self.assertFalse(context.status.server.up)
         self.assertEqual("rclone missing from PATH", context.status.server.error_msg)
         self.assertEqual((), controller.missing_startup_fields)
@@ -3737,8 +3759,8 @@ class TestController(unittest.TestCase):
             mock_create_transfer_backend.side_effect = AssertionError("should not construct transfer backend")
             controller = Controller(context, ControllerPersist())
 
-        self.assertIsNotNone(controller._Controller__startup_validation_error)
-        self.assertIn("Lftp.remote_password", controller._Controller__startup_validation_error)
+        self.assertIsNotNone(controller._shutdown.startup_error)
+        self.assertIn("Lftp.remote_password", controller._shutdown.startup_error)
         mock_create_transfer_backend.assert_not_called()
 
     def test_constructor_uses_path_pair_fallback_when_legacy_paths_missing(self):
@@ -3764,7 +3786,7 @@ class TestController(unittest.TestCase):
                 mock_create_transfer_backend.return_value = mock_backend
                 controller = Controller(context, ControllerPersist())
 
-            self.assertIsNone(controller._Controller__startup_validation_error)
+            self.assertIsNone(controller._shutdown.startup_error)
             self.assertEqual("/downloads/movies", controller._Controller__legacy_local_path)
             self.assertEqual("/remote/movies", controller._Controller__legacy_remote_path)
             self.assertEqual(
@@ -3797,7 +3819,7 @@ class TestController(unittest.TestCase):
                 mock_create_transfer_backend.return_value = MagicMock()
                 controller = Controller(context, ControllerPersist())
 
-            self.assertIsNone(controller._Controller__startup_validation_error)
+            self.assertIsNone(controller._shutdown.startup_error)
             self.assertEqual("/data/root-a", controller._Controller__legacy_local_path)
             self.assertEqual("/remote/source-a", controller._Controller__legacy_remote_path)
             self.assertEqual("/data/root-a/incomplete", controller._Controller__staging_path)
@@ -3819,7 +3841,7 @@ class TestController(unittest.TestCase):
                 patch.object(path_pair_runtime, "build_local_scanner", return_value=MagicMock()), \
                 patch.object(path_pair_runtime, "build_remote_scanner", return_value=MagicMock()), \
                 patch.object(self.controller._pair_work, "verify"):
-            self.controller._Controller__refresh_path_pair_runtime_state(path_pairs)
+            self.controller.path_runtime.activate(path_pairs)
 
     def _set_configured_runtime_fallback(self):
         self.controller._Controller__configured_legacy_local_path = "/data/legacy-root"
@@ -3884,12 +3906,12 @@ class TestController(unittest.TestCase):
                 patch.object(path_pair_runtime, "build_remote_scanner", return_value=MagicMock()), \
                 patch.object(self.controller._pair_work, "verify"), \
                 patch.object(
-                    self.controller,
-                    "_Controller__set_transfer_path_pairs",
+                    self.controller._Controller__lftp,
+                    "set_path_pairs",
                     side_effect=[RuntimeError("activation failed"), None],
                 ):
             with self.assertRaisesRegex(RuntimeError, "activation failed"):
-                self.controller._Controller__refresh_path_pair_runtime_state([pair_b])
+                self.controller.path_runtime.activate([pair_b])
 
         self.assertEqual("/data/root-a", self.controller._Controller__legacy_local_path)
         self.assertEqual("/remote/source-a", self.controller._Controller__legacy_remote_path)
@@ -3901,7 +3923,7 @@ class TestController(unittest.TestCase):
         pair_b = PathPair("/remote/source-b", "/data/root-b", "Pair Beta", "pair-b")
         self._set_configured_runtime_fallback()
         self._refresh_runtime_fallback([pair_a, pair_b])
-        controller._Controller__started = False
+        controller._shutdown.started = False
         controller._Controller__progress_publication_epoch = 4
         controller._Controller__transfer_lifecycle_epochs = {}
         controller._lftp_status.max_age_seconds = 3
@@ -3926,7 +3948,7 @@ class TestController(unittest.TestCase):
         self.assertEqual((set(overlays), "accepted"), model.publish_active_lftp_root_counters(
             overlays, identities, lambda _key: True, lambda _key: 0,
         ))
-        previous = controller._Controller__capture_path_pair_runtime()
+        previous = controller.path_runtime.capture()
         stage_a, stage_b = (previous.paths.staging_paths[pair.id] for pair in (pair_a, pair_b))
         backend = Lftp.__new__(Lftp)
         backend.set_path_pairs(previous.paths.transfer_pairs())
@@ -3966,13 +3988,13 @@ class TestController(unittest.TestCase):
             }
             return previous
 
-        with patch.object(controller, "_Controller__refresh_path_pair_runtime_state", side_effect=rebind_runtime):
-            controller._Controller__apply_path_pair_refresh()
+        with patch.object(controller.path_runtime, "activate", side_effect=rebind_runtime):
+            controller.path_refresh.apply()
 
         self.assertEqual(version_before, model.scope_version(pair_a.id))
         self.assertEqual(70, model.published_file(keep).transferred_size)
         self.assertEqual(0, model.published_file(changed).transferred_size)
-        owners = controller._path_pair_refresh_display_owners()
+        owners = controller.path_refresh.owners()
         self.assertEqual({keep: identities[keep]}, owners)
         model.apply_authoritative_root_replacement(
             lambda: model.update_file(downloading(pair_a), structural_job_identity=identities[keep]),
@@ -3985,13 +4007,13 @@ class TestController(unittest.TestCase):
                 after = time.monotonic_ns() + (4_000_000_000 if cause == "expiry" else 0)
                 with patch.object(controller, "_Controller__progress_publication_epoch", 6 if cause == "epoch" else 5), \
                         patch.object(controller._lftp_status, "rows", list(rows) if cause == "replacement" else rows), \
-                        patch("controller.controller.time.monotonic_ns", return_value=after):
-                    handoff = controller._Controller__path_pair_progress_handoff
-                    self.assertEqual({}, controller._path_pair_refresh_display_owners())
-                    controller._Controller__path_pair_progress_handoff = handoff
+                        patch("controller.path_pair_refresh.monotonic_ns", return_value=after):
+                    handoff = controller.path_refresh.handoff
+                    self.assertEqual({}, controller.path_refresh.owners())
+                    controller.path_refresh.handoff = handoff
 
         controller._Controller__persist.stopped_file_names.add(keep)
-        self.assertEqual({}, controller._path_pair_refresh_display_owners())
+        self.assertEqual({}, controller.path_refresh.owners())
 
     def test_path_pair_refresh_replays_old_markers_after_late_runtime_failure(self):
         controller = self.controller
@@ -4007,7 +4029,7 @@ class TestController(unittest.TestCase):
         marker_writes = controller._Controller__model_builder.set_stopped_files
         marker_writes.reset_mock()
 
-        with patch.object(controller, "_Controller__begin_local_inventory_runtime_generation",
+        with patch.object(controller.path_runtime, "begin_inventory",
                           side_effect=RuntimeError("late inventory activation failure")):
             with self.assertRaisesRegex(RuntimeError, "late inventory activation failure"):
                 self._refresh_runtime_fallback([pair_b])
@@ -4038,11 +4060,11 @@ class TestController(unittest.TestCase):
                         patch.object(path_pair_runtime, "build_remote_scanner", return_value=MagicMock()), \
                         patch.object(controller._pair_work, "verify",
                                      side_effect=reserve_error), \
-                        patch.object(controller, "_Controller__begin_local_inventory_runtime_generation",
+                        patch.object(controller.path_runtime, "begin_inventory",
                                      side_effect=inventory_error), \
-                        patch.object(controller, "_Controller__set_transfer_path_pairs", side_effect=transfer_result):
+                        patch.object(controller._Controller__lftp, "set_path_pairs", side_effect=transfer_result):
                     with self.assertRaisesRegex(Exception, fault):
-                        controller._Controller__refresh_path_pair_runtime_state([pair_b])
+                        controller.path_runtime.activate([pair_b])
 
                 self.assertEqual({pair_a.id: pair_a}, controller._Controller__path_pairs_by_id)
                 self.assertIs(previous, controller._Controller__active_scan_process)
@@ -4075,9 +4097,9 @@ class TestController(unittest.TestCase):
                 mock_create_transfer_backend.side_effect = AssertionError("should not construct transfer backend")
                 controller = Controller(context, ControllerPersist())
 
-            self.assertIsNotNone(controller._Controller__startup_validation_error)
-            self.assertIn("Lftp.remote_path", controller._Controller__startup_validation_error)
-            self.assertIn("Lftp.local_path", controller._Controller__startup_validation_error)
+            self.assertIsNotNone(controller._shutdown.startup_error)
+            self.assertIn("Lftp.remote_path", controller._shutdown.startup_error)
+            self.assertIn("Lftp.local_path", controller._shutdown.startup_error)
             mock_create_transfer_backend.assert_not_called()
         finally:
             shutil.rmtree(manager._config_dir)
@@ -4193,7 +4215,7 @@ class TestController(unittest.TestCase):
         self.assertEqual([manual_callback], auto_command.callbacks)
         self.assertEqual(1, auto_command.duplicate_waiter_count)
         self.assertEqual(1, self.controller._Controller__command_queue.qsize())
-        with patch("controller.controller.DeleteRemoteProcess") as delete_remote_process:
+        with patch("controller.delete_commands.DeleteRemoteProcess") as delete_remote_process:
             process = MagicMock()
             delete_remote_process.return_value = process
             self.controller._Controller__process_commands()
@@ -4205,7 +4227,7 @@ class TestController(unittest.TestCase):
         file.remote_size = 8
         controller._Controller__model.get_file.return_value = file
         auto_delete = Controller.Command(Controller.Command.Action.DELETE_REMOTE, file.file_id, origin="auto_queue")
-        auto_delete.lifecycle_token = controller.remote_delete_lifecycle_token(file)
+        auto_delete.lifecycle_token = controller.transfer_authority.lifecycle_token(file)
         manual = Controller.Command(Controller.Command.Action.DELETE_REMOTE, file.file_id)
         callback = MagicMock()
         manual.add_callback(callback)
@@ -4218,8 +4240,8 @@ class TestController(unittest.TestCase):
             return False
 
         controller.queue_command(auto_delete)
-        with patch.object(controller, "is_remote_delete_eligible", side_effect=held_proof), \
-                patch("controller.controller.DeleteRemoteProcess") as worker, ThreadPoolExecutor(max_workers=1) as executor:
+        with patch.object(type(controller.transfer_authority), "remote_delete_eligible", side_effect=held_proof), \
+                patch("controller.delete_commands.DeleteRemoteProcess") as worker, ThreadPoolExecutor(max_workers=1) as executor:
             process = worker.return_value
             process.is_alive.return_value = False
             process.propagate_exception.return_value = None
@@ -4366,8 +4388,8 @@ class TestController(unittest.TestCase):
         listener = MagicMock()
         status = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "a", "")
         self.controller._Controller__model.get_file.return_value = file
-        self.controller.add_download_start_listener(listener)
-        self.controller._download_starts.arm(file.file_id)
+        self.controller.download_starts.add_listener(listener)
+        self.controller.download_starts.arm(file.file_id)
         self.controller._Controller__lftp.status.return_value = [status]
         self.controller._Controller__lftp.last_status_poll_healthy = True
 
@@ -4380,8 +4402,8 @@ class TestController(unittest.TestCase):
         listener = MagicMock()
         status = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "a", "")
         self.controller._Controller__model.get_file.return_value = file
-        self.controller.add_download_start_listener(listener)
-        self.controller._download_starts.arm(file.file_id)
+        self.controller.download_starts.add_listener(listener)
+        self.controller.download_starts.arm(file.file_id)
         self.controller._Controller__lftp.status.return_value = [status]
         self.controller._Controller__lftp.last_status_poll_healthy = False
 
@@ -4394,8 +4416,8 @@ class TestController(unittest.TestCase):
         listener = MagicMock()
         status = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "a", "")
         self.controller._Controller__model.get_file.return_value = file
-        self.controller.add_download_start_listener(listener)
-        self.controller._download_starts.arm(file.file_id)
+        self.controller.download_starts.add_listener(listener)
+        self.controller.download_starts.arm(file.file_id)
         self.controller._lftp_status.rows = [status]
         self.controller._lftp_status.next_poll_at = datetime.now() + timedelta(seconds=10)
 
@@ -4406,7 +4428,7 @@ class TestController(unittest.TestCase):
     def test_update_model_prunes_only_from_successful_authoritative_remote_scan(self):
         transitioned_at = datetime.now()
         file_id = "absent"
-        self.controller._download_starts._entries[file_id] = DownloadStartLifecycleEntry(
+        self.controller.download_starts._entries[file_id] = DownloadStartLifecycleEntry(
             "eligible", None, transitioned_at
         )
         recovery = self.controller._startup_recovery
@@ -4425,7 +4447,7 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__update_model()
 
-        self.assertIn(file_id, self.controller._download_starts._entries)
+        self.assertIn(file_id, self.controller.download_starts._entries)
         healthy_scan = SimpleNamespace(
             timestamp=transitioned_at + timedelta(seconds=2),
             files=[],
@@ -4440,12 +4462,12 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__update_model()
 
-        self.assertNotIn(file_id, self.controller._download_starts._entries)
+        self.assertNotIn(file_id, self.controller.download_starts._entries)
 
     def test_update_model_authoritative_prune_protects_runtime_and_persisted_identities(self):
         transitioned_at = datetime.now()
         protected_ids = {"queued", "pending", "stopped", "deleting"}
-        self.controller._download_starts._entries = {
+        self.controller.download_starts._entries = {
             file_id: DownloadStartLifecycleEntry("eligible", None, transitioned_at)
             for file_id in protected_ids
         }
@@ -4470,12 +4492,12 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__update_model()
 
-        self.assertEqual(protected_ids, set(self.controller._download_starts._entries))
+        self.assertEqual(protected_ids, set(self.controller.download_starts._entries))
 
     @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_transient_removal_preserves_notified_download_start_lifecycle(self, diff_models):
         file = ModelFile("a", False)
-        self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
+        self.controller.download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
         self.controller._Controller__model_builder.has_changes.return_value = True
@@ -4490,11 +4512,11 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__update_model()
 
-        self.assertEqual("notified", self.controller._download_starts._entries[file.file_id].state)
-        self.controller._download_starts.arm(file.file_id)
+        self.assertEqual("notified", self.controller.download_starts._entries[file.file_id].state)
+        self.controller.download_starts.arm(file.file_id)
         self.controller._Controller__model.get_file.return_value = file
         listener = MagicMock()
-        self.controller.add_download_start_listener(listener)
+        self.controller.download_starts.add_listener(listener)
         running = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
 
         self.controller._confirm_fresh_healthy_download_starts([running])
@@ -4622,7 +4644,7 @@ class TestController(unittest.TestCase):
 
     def test_exit_signals_every_scanner_before_waiting_for_the_first(self):
         controller = self.controller
-        controller._Controller__started = True
+        controller._shutdown.started = True
         self._set_exit_worker_processes_not_alive()
         active = controller._Controller__active_scan_process
         peers = controller._Controller__local_scan_process, controller._Controller__remote_scan_process
@@ -4641,7 +4663,7 @@ class TestController(unittest.TestCase):
         self._set_exit_worker_processes_not_alive()
         job = ControllerJob(controller._Controller__context, controller, MagicMock())
         error = RuntimeError("local inventory unavailable")
-        with patch.object(controller, "_Controller__begin_local_inventory_runtime_generation", side_effect=error):
+        with patch.object(controller.path_runtime, "begin_inventory", side_effect=error):
             job.run()
         with self.assertRaises(RuntimeError) as rejected:
             job.propagate_exception()
@@ -4679,17 +4701,17 @@ class TestController(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "owner unavailable"):
                 controller.start()
         try:
-            self.assertFalse(controller._Controller__started)
-            self.assertTrue(controller._Controller__startup_failed)
+            self.assertFalse(controller._shutdown.started)
+            self.assertTrue(controller._shutdown.failed)
             with self.assertRaisesRegex(ControllerError, "controller startup failed"):
-                controller.process()
+                controller.runtime_turn.run()
         finally:
             controller.exit()
         self._assert_exit_teardown()
 
     def test_exit_releases_independent_auxiliary_worker_during_held_start(self):
         controller = self.controller
-        controller._Controller__started = True
+        controller._shutdown.started = True
         self._set_exit_worker_processes_not_alive()
         extract, validate = controller.extract_process, controller.validate_process
         entered, release, validate_released = (threading.Event() for _ in range(3))
@@ -4718,7 +4740,7 @@ class TestController(unittest.TestCase):
 
     def test_exit_continue_after_auxiliary_teardown_failure_and_reentry(self):
         controller = self.controller
-        controller._Controller__started = True
+        controller._shutdown.started = True
         self._set_exit_worker_processes_not_alive()
         extract = controller._auxiliary.extract
         extract._teardown = MagicMock(side_effect=RuntimeError("auxiliary cleanup failed"))
@@ -4726,13 +4748,13 @@ class TestController(unittest.TestCase):
             controller.exit()
         controller._auxiliary.validate.process.close_queues.assert_called_once_with()
         controller._Controller__mp_logger.stop.assert_called_once_with()
-        self.assertFalse(controller._Controller__started)
+        self.assertFalse(controller._shutdown.started)
         close_lftp.assert_called_once_with()
         extract._teardown.assert_called_once()
 
     def test_exit_preserves_early_cleanup_error_after_stopping_runtime(self):
         controller = self.controller
-        controller._Controller__started = True
+        controller._shutdown.started = True
         self._set_exit_worker_processes_not_alive()
         with patch.object(controller._collisions, "shutdown", side_effect=RuntimeError("collision cleanup failed")):
             with self.assertRaisesRegex(RuntimeError, "collision cleanup failed"):
@@ -4742,15 +4764,15 @@ class TestController(unittest.TestCase):
 
     def test_exit_wakes_deferred_path_pair_refresh_and_drains_workers(self):
         controller = self.controller
-        controller._Controller__started = True
+        controller._shutdown.started = True
         self._set_exit_worker_processes_not_alive()
-        controller._Controller__path_pair_refresh_generation = 1
+        controller._path_pair_refresh.generation = 1
         admitted = threading.Event()
         errors: list[Exception] = []
 
         def wait_for_refresh():
             try:
-                controller.refresh_path_pairs(wait=True, timeout_secs=2)
+                controller.path_refresh.refresh(wait=True, timeout_secs=2)
             except Exception as exc:
                 errors.append(exc)
 
@@ -4770,7 +4792,7 @@ class TestController(unittest.TestCase):
         self.assertIsInstance(errors[0], ControllerError)
         self.assertIn("cancelled during shutdown", str(errors[0]))
         self.assertIsInstance(deferred.exception(), ControllerError)
-        self.assertEqual(1, controller._Controller__path_pair_refresh_generation)
+        self.assertEqual(1, controller._path_pair_refresh.generation)
         self._assert_exit_teardown()
 
     def test_controller_constructor_drains_allocated_runtime_after_validate_allocation_failure(self):
@@ -4804,6 +4826,8 @@ class TestController(unittest.TestCase):
             controller = Controller(context, ControllerPersist())
             controller.exit()
             controller.exit()
+            with self.assertRaisesRegex(ControllerError, "shutting down"):
+                controller.start()
         for process in [*scanners, extract, validate]:
             process.close_queues.assert_called_once_with()
             process.start.assert_not_called()
@@ -4811,7 +4835,7 @@ class TestController(unittest.TestCase):
         backend.exit.assert_called_once_with()
 
     def test_exit_ignores_lftp_teardown_failure_and_continues_shutdown(self):
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self.controller._Controller__lftp.exit.side_effect = LftpError("teardown failed")
         self._set_exit_worker_processes_not_alive()
 
@@ -4822,7 +4846,7 @@ class TestController(unittest.TestCase):
 
     def test_exit_keeps_the_last_progress_visible_until_streams_close(self):
         controller = self.controller
-        controller._Controller__started = True
+        controller._shutdown.started = True
         self._set_exit_worker_processes_not_alive()
         model = controller._Controller__model = Model()
         model.set_base_logger(controller.logger)
@@ -4857,7 +4881,7 @@ class TestController(unittest.TestCase):
         listener.model_version_published.assert_not_called()
 
     def test_exit_continues_shutdown_when_process_terminate_fails(self):
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self.controller._Controller__active_scan_process.terminate.side_effect = RuntimeError("terminate failed")
         self._set_exit_worker_processes_not_alive()
 
@@ -4870,7 +4894,7 @@ class TestController(unittest.TestCase):
         self._assert_exit_teardown()
 
     def test_exit_continues_shutdown_when_process_join_fails(self):
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self.controller.extract_process.pid = 123
         self.controller.extract_process.join.side_effect = RuntimeError("join failed")
         self._set_exit_worker_processes_not_alive()
@@ -4884,7 +4908,7 @@ class TestController(unittest.TestCase):
         self._assert_exit_teardown()
 
     def test_exit_continues_when_worker_join_times_out(self):
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self.controller.extract_process.pid = 123
         self._set_exit_worker_processes_not_alive()
         stuck_process = self.controller.extract_process
@@ -4901,7 +4925,7 @@ class TestController(unittest.TestCase):
         self._assert_exit_teardown(still_alive_processes={stuck_process})
 
     def test_exit_skips_active_scanner_close_when_active_scan_join_times_out(self):
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self._set_exit_worker_processes_not_alive()
         stuck_process = self.controller._Controller__active_scan_process
         stuck_process.is_alive.return_value = True
@@ -4920,7 +4944,7 @@ class TestController(unittest.TestCase):
         )
 
     def test_exit_continues_shutdown_when_lftp_raises_unexpected_error(self):
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self.controller._Controller__lftp.exit.side_effect = RuntimeError("lftp died")
         self._set_exit_worker_processes_not_alive()
 
@@ -4930,7 +4954,7 @@ class TestController(unittest.TestCase):
         self._assert_exit_teardown()
 
     def test_exit_terminates_and_clears_active_command_processes(self):
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self._set_exit_worker_processes_not_alive()
         command_process = MagicMock()
         command_process.name = "DeleteRemoteProcess"
@@ -5021,7 +5045,7 @@ class TestController(unittest.TestCase):
             PathPairRuntimePaths({}, {}, ("/local", "/remote", "/local/incomplete")),
             self.controller._Controller__context.config.controller,
         )
-        self.assertTrue(self.controller._Controller__started)
+        self.assertTrue(self.controller._shutdown.started)
 
     def test_ordinary_stop_carries_only_verified_live_peer_until_authority_changes(self):
         self._verify_stop_peer_progress()
@@ -5042,7 +5066,7 @@ class TestController(unittest.TestCase):
         controller._Controller__model = model
         controller._Controller__progress_publication_epoch = 4
         controller._command_sequence.value = 3
-        controller._Controller__path_pair_refresh_generation = 2
+        controller._path_pair_refresh.generation = 2
         controller._collisions.epoch = 1
         controller._lftp_status.max_age_seconds = 3
         scan = {"floor": 2}
@@ -5052,11 +5076,11 @@ class TestController(unittest.TestCase):
                                  root_scan_authority_snapshot=lambda _pair: ("remote", 2, 2))
         controller._Controller__local_scan_process = local
         controller._Controller__remote_scan_process = remote
-        controller._Controller__scan_authority_tokens = {
+        controller.scan_authority.tokens = {
             "local": {"second": ("local", 2)}, "remote": {"second": ("remote", 2)},
         }
-        lane = OrdinaryStopPeerProgress(controller)
-        controller._Controller__ordinary_stop_peer_progress = lane
+        lane = OrdinaryStopPeerProgress(controller.stop_display.fences)
+        controller.stop_display.witness = lane
         active_generation = [2]
         controller._Controller__active_scan_process = SimpleNamespace(
             root_scan_admission_lock=RLock(), root_scan_authority_snapshot=lambda _pair:
@@ -5097,7 +5121,7 @@ class TestController(unittest.TestCase):
         lane.accept_status(statuses, PositiveStatusRows(statuses, rows, 4))
         lane.accept_active_scan(controller._Controller__active_scan_process,
                                 SimpleNamespace(failed=False, session_token="active", generation=2, files=active))
-        read_progress = controller._ordinary_stop_display_overlays
+        read_progress = controller.stop_display.overlays
         self.assertEqual((set(overlays), "accepted"), model.publish_active_lftp_root_counters(
             overlays, identities, lambda _key: True, lambda _key: 0,
         ))
@@ -5144,7 +5168,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(70, model.published_file(peer).transferred_size)
             self.assertEqual(identities[peer], model.published_file_job_identity(peer))
             witness = lane._witness
-            with patch("controller.bounded_render.monotonic_ns",
+            with patch("controller.stop_display_progress.monotonic_ns",
                        return_value=witness.accepted.accepted_ns + 1_000_000_000):
                 self.assertEqual({}, read_progress())
             lane._witness = witness
@@ -5181,8 +5205,8 @@ class TestController(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.controller.start()
 
-        self.assertFalse(self.controller._Controller__started)
-        self.assertTrue(self.controller._Controller__startup_failed)
+        self.assertFalse(self.controller._shutdown.started)
+        self.assertTrue(self.controller._shutdown.failed)
         self.controller._Controller__active_scan_process.start.assert_called_once_with()
         self.controller._Controller__local_scan_process.start.assert_called_once_with()
         self.controller._Controller__remote_scan_process.start.assert_called_once_with()
@@ -5196,7 +5220,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__log_memory_usage = MagicMock()
 
         with self.assertRaises(ControllerError) as error:
-            self.controller.process()
+            self.controller.runtime_turn.run()
 
         self.assertIn("startup failed", str(error.exception))
         self.controller._Controller__propagate_exceptions.assert_not_called()
@@ -5284,7 +5308,7 @@ class TestController(unittest.TestCase):
     def test_refresh_records_storage_preflight_failure_without_replacing_active_roots(self, scanner_process):
         old_pair = PathPair(id="pair-old", name="Pair Old", remote_path="/remote/source-old", local_path="/data/root-old")
         new_pair = PathPair(id="pair-new", name="Pair New", remote_path="/remote/source-new", local_path="/data/root-new")
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self.controller._Controller__path_pairs_by_id = {old_pair.id: old_pair}
         self.controller._Controller__path_pair_staging_paths = {old_pair.id: "/data/root-old/incomplete"}
         self.controller._Controller__context.path_pair_manager = MagicMock()
@@ -5306,11 +5330,11 @@ class TestController(unittest.TestCase):
                           wraps=path_pair_runtime.build_active_scanner) as active_builder, \
                 patch.object(PathPairRuntimePaths, "preflight",
                              side_effect=ControllerError("root is not writable")):
-            self.controller._Controller__apply_path_pair_refresh()
+            self.controller.path_refresh.apply()
 
         self.assertEqual({old_pair.id: old_pair}, self.controller._Controller__path_pairs_by_id)
         self.assertEqual({old_pair.id: "/data/root-old/incomplete"}, self.controller._Controller__path_pair_staging_paths)
-        self.assertIn("root is not writable", self.controller._Controller__path_pair_runtime_error)
+        self.assertIn("root is not writable", self.controller.path_runtime.error)
         self.assertFalse(self.controller._Controller__context.status.server.up)
         backend = self.controller._Controller__lftp
         self.assertEqual((0, 0, 0, 0), (
@@ -5325,23 +5349,23 @@ class TestController(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.controller.start()
 
-        self.assertFalse(self.controller._Controller__started)
-        self.assertTrue(self.controller._Controller__startup_failed)
+        self.assertFalse(self.controller._shutdown.started)
+        self.assertTrue(self.controller._shutdown.failed)
         self.controller._Controller__propagate_exceptions = MagicMock()
         self.controller._Controller__cleanup_commands = MagicMock()
         self.controller._Controller__process_commands = MagicMock()
-        self.controller._Controller__apply_path_pair_refresh = MagicMock()
+        self.controller.path_refresh.apply = MagicMock()
         self.controller._Controller__updater.update = MagicMock()
         self.controller._Controller__log_memory_usage = MagicMock()
 
         with self.assertRaises(ControllerError) as refresh_error:
-            self.controller.refresh_path_pairs()
+            self.controller.path_refresh.refresh()
 
         self.assertIn("startup failed", str(refresh_error.exception))
-        self.controller._Controller__apply_path_pair_refresh.assert_not_called()
+        self.controller.path_refresh.apply.assert_not_called()
 
         with self.assertRaises(ControllerError) as error:
-            self.controller.process()
+            self.controller.runtime_turn.run()
 
         self.assertIn("startup failed", str(error.exception))
         self.controller._Controller__propagate_exceptions.assert_not_called()
@@ -5352,7 +5376,7 @@ class TestController(unittest.TestCase):
 
     def test_process_releases_persist_before_reaping_and_memory_observation(self):
         persist = self.controller._Controller__persist = ControllerPersist()
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self.controller._Controller__updater.update = MagicMock()
         observed = []
 
@@ -5368,21 +5392,21 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__reap_idle_auxiliary_workers = lambda: observe("reap")
         self.controller._Controller__log_memory_usage = lambda: observe("memory")
-        self.controller.process()
+        self.controller.runtime_turn.run()
         self.assertEqual([("reap", True), ("memory", True)], observed)
 
     def test_process_lineage_failure_preserves_update_and_original_error(self):
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         context = self.controller._Controller__context
         trace = context.breadcrumb_trace = MagicMock()
         trace.is_effectively_enabled.side_effect = RuntimeError("trace unavailable")
         self.controller._poll_trace.correlation = "lftp-poll:" + "a" * 16
         update = self.controller._Controller__updater.update = MagicMock()
-        self.controller.process()
+        self.controller.runtime_turn.run()
         update.assert_called_once_with()
         update.side_effect = ValueError("update failed")
         with self.assertRaisesRegex(ValueError, "update failed"):
-            self.controller.process()
+            self.controller.runtime_turn.run()
         trace.record_progress_lineage.assert_not_called()
 
     def test_process_holds_persist_transaction_across_controller_tick(self):
@@ -5408,8 +5432,8 @@ class TestController(unittest.TestCase):
             persist.to_str()
             serialization_finished.set()
 
-        self.controller._Controller__process_persist_transaction = process_tick
-        process_thread = threading.Thread(target=self.controller.process)
+        self.controller.runtime_turn.tick = process_tick
+        process_thread = threading.Thread(target=self.controller.runtime_turn.run)
         process_thread.start()
         self.assertTrue(process_started.wait(2))
 
@@ -5431,7 +5455,7 @@ class TestController(unittest.TestCase):
         self.assertTrue(self.controller._transfer_settings.requested)
 
     def test_process_reapplies_lftp_settings_and_clears_pending_request(self):
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self.controller._Controller__propagate_exceptions = MagicMock()
         self.controller._Controller__cleanup_commands = MagicMock()
         self.controller._Controller__process_commands = MagicMock()
@@ -5444,7 +5468,7 @@ class TestController(unittest.TestCase):
         self.controller._transfer_settings.exclude_patterns = "stale"
         self.controller.request_lftp_reconfigure()
 
-        self.controller.process()
+        self.controller.runtime_turn.run()
 
         self.controller._Controller__lftp.set_verbose_logging.assert_called_once()
         self.assertEqual("*.nfo,Season */*.nfo", self.controller._transfer_settings.exclude_patterns)
@@ -5458,7 +5482,7 @@ class TestController(unittest.TestCase):
     def test_process_attributes_each_fixed_child_stage(self):
         diagnostics = PerformanceDiagnosticsCollector(lambda: True)
         self.controller._Controller__context.performance_diagnostics = diagnostics
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self.controller._Controller__propagate_exceptions = MagicMock()
         self.controller._Controller__cleanup_commands = MagicMock()
         self.controller._Controller__process_commands = MagicMock()
@@ -5466,7 +5490,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__reap_idle_auxiliary_workers = MagicMock()
         self.controller._Controller__log_memory_usage = MagicMock()
 
-        self.controller.process()
+        self.controller.runtime_turn.run()
 
         durations = diagnostics.snapshot()["durations"]
         for metric in (
@@ -5483,7 +5507,7 @@ class TestController(unittest.TestCase):
 
     def test_process_observes_retired_queue_roots_only_when_traced(self):
         controller = self.controller
-        controller._Controller__started = True
+        controller._shutdown.started = True
         controller._Controller__process_commands = MagicMock()
         controller._Controller__log_memory_usage = MagicMock()
         file = ModelFile("example", True)
@@ -5506,7 +5530,7 @@ class TestController(unittest.TestCase):
                 )
 
                 with patch.object(registry, "items", wraps=registry.items) as census:
-                    controller.process()
+                    controller.runtime_turn.run()
 
                 update.assert_called_once_with()
                 self.assertNotIn(file.file_id, registry)
@@ -5522,7 +5546,7 @@ class TestController(unittest.TestCase):
 
     def test_reconfigure_keeps_exclusions_with_the_applied_backend_settings(self):
         controller = self.controller
-        controller._Controller__started = True
+        controller._shutdown.started = True
         controller._Controller__updater.update = MagicMock()
         general = controller._Controller__context.config.general = SimpleNamespace(
             verbose=False, exclude_patterns="first",
@@ -5534,16 +5558,16 @@ class TestController(unittest.TestCase):
 
         controller._Controller__lftp.set_verbose_logging.side_effect = change_during_apply
         controller.request_lftp_reconfigure()
-        controller.process()
+        controller.runtime_turn.run()
         self.assertEqual("first", controller._transfer_settings.exclude_patterns)
         self.assertTrue(controller._transfer_settings.requested)
         controller._Controller__lftp.set_verbose_logging.side_effect = None
-        controller.process()
+        controller.runtime_turn.run()
         self.assertEqual("later", controller._transfer_settings.exclude_patterns)
         self.assertFalse(controller._transfer_settings.requested)
 
     def test_process_clears_blank_lftp_settings_during_reconfigure(self):
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self.controller._Controller__propagate_exceptions = MagicMock()
         self.controller._Controller__cleanup_commands = MagicMock()
         self.controller._Controller__process_commands = MagicMock()
@@ -5556,7 +5580,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.net_socket_buffer = "16M"
         self.controller.request_lftp_reconfigure()
 
-        self.controller.process()
+        self.controller.runtime_turn.run()
 
         self.assertEqual(0, self.controller._Controller__lftp.rate_limit)
         self.assertEqual(0, self.controller._Controller__lftp.net_socket_buffer)
@@ -5564,7 +5588,7 @@ class TestController(unittest.TestCase):
         self.assertFalse(self.controller._transfer_settings.requested)
 
     def test_process_keeps_lftp_reconfigure_pending_after_failure(self):
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self.controller._Controller__propagate_exceptions = MagicMock()
         self.controller._Controller__cleanup_commands = MagicMock()
         self.controller._Controller__process_commands = MagicMock()
@@ -5573,13 +5597,13 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.set_verbose_logging = MagicMock(side_effect=RuntimeError("boom"))
         self.controller.request_lftp_reconfigure()
 
-        self.controller.process()
+        self.controller.runtime_turn.run()
 
         self.controller._Controller__lftp.set_verbose_logging.assert_called_once()
         self.assertTrue(self.controller._transfer_settings.requested)
 
     def test_async_lftp_reconfigure_publishes_exclusions_only_after_success(self):
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self.controller._Controller__lftp.backend_name = "lftp"
         self.controller._Controller__propagate_exceptions = MagicMock()
         self.controller._Controller__cleanup_commands = MagicMock()
@@ -5596,7 +5620,7 @@ class TestController(unittest.TestCase):
         self.controller._transfer_settings.exclude_patterns = "stale"
         self.controller.request_lftp_reconfigure()
 
-        self.controller.process()
+        self.controller.runtime_turn.run()
         future = self.controller._Controller__lftp_owner._operations[0].future
         with self.assertRaises(RuntimeError):
             future.result(timeout=1)
@@ -5864,8 +5888,8 @@ class TestController(unittest.TestCase):
             "pair-a": SimpleNamespace(local_path="/local/a"),
             "pair-b": SimpleNamespace(local_path="/local/b"),
         }
-        self.controller._Controller__reconciled_local_path_pair_ids = {"pair-a"}
-        self.controller._Controller__reconciled_remote_path_pair_ids = {"pair-a"}
+        self.controller.scan_authority.local = {"pair-a"}
+        self.controller.scan_authority.remote = {"pair-a"}
         self.controller._Controller__last_local_reconciliation_healthy = True
         self.controller._Controller__last_remote_reconciliation_healthy = True
         self.controller._Controller__remote_scan_process.pop_latest_result.side_effect = [
@@ -5891,8 +5915,8 @@ class TestController(unittest.TestCase):
 
         self.assertTrue(self.controller._Controller__last_local_reconciliation_healthy)
         self.assertTrue(self.controller._Controller__last_remote_reconciliation_healthy)
-        self.assertFalse(self.controller.is_path_pair_reconciled("pair-a"))
-        self.assertTrue(self.controller.is_path_pair_reconciled("pair-b"))
+        self.assertFalse(self.controller.scans.reconciled("pair-a"))
+        self.assertTrue(self.controller.scans.reconciled("pair-b"))
 
     def test_path_pair_reconciliation_authority_includes_unknown_builder_overlay_and_summary(self):
         file = ModelFile("release", True)
@@ -5900,17 +5924,17 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model.iter_file_items.return_value = [(file.file_id, file)]
         self.controller._Controller__model.version = 1
         self.controller._Controller__model_builder.local_library_inventory_snapshot.return_value = (0, {})
-        self.controller._Controller__reconciled_local_path_pair_ids = {"pair-a"}
-        self.controller._Controller__reconciled_remote_path_pair_ids = {"pair-a"}
+        self.controller.scan_authority.local = {"pair-a"}
+        self.controller.scan_authority.remote = {"pair-a"}
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset({"pair-a"})
 
-        self.assertFalse(self.controller.is_path_pair_reconciled("pair-a"))
+        self.assertFalse(self.controller.scans.reconciled("pair-a"))
         summary = self.controller.get_model_summary()["path_pairs"][0]
         self.assertFalse(summary["reconciled_local"])
         self.assertTrue(summary["reconciled_remote"])
 
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
-        self.assertTrue(self.controller.is_path_pair_reconciled("pair-a"))
+        self.assertTrue(self.controller.scans.reconciled("pair-a"))
         summary = self.controller.get_model_summary()["path_pairs"][0]
         self.assertTrue(summary["reconciled_local"])
         self.assertTrue(summary["reconciled_remote"])
@@ -5921,8 +5945,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model.iter_file_items.return_value = [(file.file_id, file)]
         self.controller._Controller__model.version = 1
         self.controller._Controller__model_builder.local_library_inventory_snapshot.return_value = (0, {})
-        self.controller._Controller__reconciled_local_path_pair_ids = {"pair-a"}
-        self.controller._Controller__reconciled_remote_path_pair_ids = {"pair-a"}
+        self.controller.scan_authority.local = {"pair-a"}
+        self.controller.scan_authority.remote = {"pair-a"}
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
 
         initial = self.controller.get_model_summary()
@@ -5941,7 +5965,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model.iter_file_items.return_value = []
         self.controller._Controller__model_builder.local_library_inventory_snapshot.return_value = (0, {})
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
-        self.controller._Controller__scan_authority_snapshot = {
+        self.controller.scan_authority.snapshot = {
             "final": False,
             "full": False,
             "outcome": "no_op",
@@ -5955,8 +5979,8 @@ class TestController(unittest.TestCase):
             initial["scan_authority"]["reason"],
         )
 
-        self.controller._Controller__scan_authority_snapshot = {
-            **self.controller._Controller__scan_authority_snapshot,
+        self.controller.scan_authority.snapshot = {
+            **self.controller.scan_authority.snapshot,
             "final": True,
             "full": True,
             "outcome": "adopt",
@@ -5976,13 +6000,13 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_builder.local_library_inventory_snapshot.return_value = (0, {})
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
 
-        first = self.controller._publish_scan_authority_snapshot({
+        first = self.controller.scan_authority.publish({
             "outcome": "no_op",
             "reason": "joint_not_final",
             "unknown_overlay_after_count": 1,
         })
         first_summary = self.controller.get_model_summary()
-        second = self.controller._publish_scan_authority_snapshot({
+        second = self.controller.scan_authority.publish({
             "outcome": "adopt",
             "reason": "source_buckets_adopted",
             "unknown_overlay_after_count": 0,
@@ -6006,7 +6030,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_builder.local_library_inventory_snapshot.return_value = (0, {})
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
 
-        self.controller._publish_scan_authority_snapshot({
+        self.controller.scan_authority.publish({
             "outcome": "no_op",
             "reason": "joint_not_final",
             "unknown_overlay_after_count": 0,
@@ -6014,7 +6038,7 @@ class TestController(unittest.TestCase):
         initial = self.controller.get_model_summary(max_age_seconds=60)
         first_publication_id = initial["scan_authority"]["publication_id"]
 
-        self.controller._publish_scan_authority_snapshot({
+        self.controller.scan_authority.publish({
             "outcome": "no_op",
             "reason": "joint_not_final",
             "unknown_overlay_after_count": 0,
@@ -6039,20 +6063,20 @@ class TestController(unittest.TestCase):
                 builder = controller._Controller__model_builder
                 builder.local_library_inventory_snapshot.return_value = (4, {})
                 builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
-                controller._publish_scan_authority_snapshot({"outcome": "no_op", "final": True})
-                controller._record_path_pair_reconciliation({"pair-a"}, {"pair-b"})
+                controller.scan_authority.publish({"outcome": "no_op", "final": True})
+                controller.scan_authority.reconcile({"pair-a"}, {"pair-b"})
 
                 def install_name(name):
                     pair = PathPair(id="pair-a", name=name, remote_path="/remote", local_path="/local")
                     paths = PathPairRuntimePaths({"pair-a": pair}, {"pair-a": "/stage"}, ("/local", "/remote", "/stage"))
-                    controller._Controller__publish_path_pair_runtime_references(
+                    controller.path_runtime._sources.publish(
                         PathPairRuntime(paths, None, None, None, None, None, None)
                     )
 
                 install_name("Old name")
                 warm = controller.get_model_summary()
                 if change == "reconciliation":
-                    controller._record_path_pair_reconciliation({"pair-b"}, {"pair-a"})
+                    controller.scan_authority.reconcile({"pair-b"}, {"pair-a"})
                     expected = ("Old name", False, True)
                 else:
                     install_name("New name")
@@ -6092,11 +6116,11 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.config.lftp.remote_username = "user"
         self.controller._Controller__context.config.lftp.remote_path_to_scan_script = "/scanfs"
         self.controller._Controller__context.args.local_path_to_scanfs = "/local-scanfs"
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self.controller._Controller__last_remote_reconciliation_healthy = True
         self.controller._Controller__last_local_reconciliation_healthy = True
-        self.controller._Controller__reconciled_local_path_pair_ids = {"pair-a"}
-        self.controller._Controller__reconciled_remote_path_pair_ids = {"pair-a"}
+        self.controller.scan_authority.local = {"pair-a"}
+        self.controller.scan_authority.remote = {"pair-a"}
         self.controller._Controller__active_downloading_file_names = [("sample-a.bin", "pair-a", "Pair Alpha")]
         self.controller._Controller__active_extracting_file_names = []
         old_active_process.is_alive.return_value = False
@@ -6109,8 +6133,8 @@ class TestController(unittest.TestCase):
 
         with patch.object(PathPairRuntimePaths, "preflight", autospec=True) as preflight, \
                 patch.object(MultiPathActiveScanner, "set_active_files", autospec=True) as set_active_files:
-            self.controller._Controller__apply_path_pair_refresh()
-        self.controller._Controller__path_pair_runtime.retirement.close(3)
+            self.controller.path_refresh.apply()
+        self.controller.path_runtime.retirement.close(3)
 
         expected_paths = PathPairRuntimePaths(
             {pair_a.id: pair_a}, {pair_a.id: os.path.join("/data/root-a", "incomplete")},
@@ -6161,7 +6185,7 @@ class TestController(unittest.TestCase):
         )
         self.assertFalse(self.controller._Controller__last_remote_reconciliation_healthy)
         self.assertFalse(self.controller._Controller__last_local_reconciliation_healthy)
-        self.assertFalse(self.controller.is_path_pair_reconciled("pair-a"))
+        self.assertFalse(self.controller.scans.reconciled("pair-a"))
 
     def test_local_inventory_runtime_generation_invalidates_changed_scopes_and_removes_disabled_scopes(self):
         pair_a = PathPair(id="pair-a", name="Pair A", remote_path="/remote/a", local_path="/local/a")
@@ -6177,7 +6201,7 @@ class TestController(unittest.TestCase):
 
         # Restarting the same runtime keeps last-good values but makes them
         # non-authoritative until the replacement generation completes.
-        self.controller._Controller__begin_local_inventory_runtime_generation(
+        self.controller.path_runtime.begin_inventory(
             {"pair-a": pair_a, "pair-b": pair_b},
         )
         _, inventory = builder.local_library_inventory_snapshot()
@@ -6187,7 +6211,7 @@ class TestController(unittest.TestCase):
         # A relocated/configured identity retains its values only while the
         # replacement scan is in progress; changed roots are not failures.
         relocated_a = PathPair(id="pair-a", name="Pair A", remote_path="/remote/a", local_path="/local/a-new")
-        self.controller._Controller__begin_local_inventory_runtime_generation(
+        self.controller.path_runtime.begin_inventory(
             {"pair-a": relocated_a},
         )
         _, inventory = builder.local_library_inventory_snapshot()
@@ -6199,14 +6223,14 @@ class TestController(unittest.TestCase):
         builder.observe_local_scan_result({"pair-a"}, set(), {"pair-a"}, True, {"pair-a"})
         _, inventory = builder.local_library_inventory_snapshot()
         self.assertEqual("stale", inventory["pair-a"].state)
-        self.controller._Controller__begin_local_inventory_runtime_generation(
+        self.controller.path_runtime.begin_inventory(
             {"pair-a": relocated_a},
         )
         _, inventory = builder.local_library_inventory_snapshot()
         self.assertEqual("stale", inventory["pair-a"].state)
 
         # Re-enabling a removed scope has no retained runtime authority.
-        self.controller._Controller__begin_local_inventory_runtime_generation(
+        self.controller.path_runtime.begin_inventory(
             {"pair-a": relocated_a, "pair-b": pair_b},
         )
         _, inventory = builder.local_library_inventory_snapshot()
@@ -6244,11 +6268,11 @@ class TestController(unittest.TestCase):
         }
         scanner_process_cls.side_effect = [MagicMock(), MagicMock(), MagicMock(), MagicMock(), MagicMock(), MagicMock()]
 
-        self.controller._Controller__refresh_path_pair_runtime_state([movies_pair])
+        self.controller.path_runtime.activate([movies_pair])
         self.controller._Controller__model_builder.set_downloaded_timestamps.assert_called_with({
             movies_id: 1760000100.0,
         })
-        self.controller._Controller__refresh_path_pair_runtime_state([tv_pair])
+        self.controller.path_runtime.activate([tv_pair])
         self.controller._Controller__model_builder.set_downloaded_timestamps.assert_called_with({
             tv_id: 1760000200.0,
         })
@@ -6280,7 +6304,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.config.lftp.remote_username = "user"
         self.controller._Controller__context.config.lftp.remote_path_to_scan_script = "/scanfs"
         self.controller._Controller__context.args.local_path_to_scanfs = "/local-scanfs"
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self.controller._Controller__set_active_scanner_files = MagicMock()
         old_active_process.is_alive.return_value = True
         old_active_process.name = "old active scan process"
@@ -6301,18 +6325,18 @@ class TestController(unittest.TestCase):
         scanner_process_cls.side_effect = [new_active_process, new_local_process, new_remote_process]
 
         with patch.object(PathPairRuntimePaths, "preflight"):
-            self.controller._Controller__apply_path_pair_refresh()
+            self.controller.path_refresh.apply()
 
-        retirement = self.controller._Controller__path_pair_runtime.retirement
+        retirement = self.controller.path_runtime.retirement
         try:
             self.assertTrue(retry_join.wait(3))
             self.assertFalse(retirement.available())
-            self.controller.refresh_path_pairs()
+            self.controller.path_refresh.refresh()
             self.assertIsNone(self.controller._path_pair_refresh.take(
-                self.controller._Controller__path_pair_refresh_has_capacity_locked, lambda: True,
+                self.controller.path_refresh.available, lambda: True,
             ))
-            self.assertFalse(self.controller._Controller__path_pair_refresh_requested)
-            self.assertEqual(0, self.controller._Controller__path_pair_refresh_generation)
+            self.assertFalse(self.controller._path_pair_refresh.requested)
+            self.assertEqual(0, self.controller._path_pair_refresh.generation)
             waiting = self.controller._path_pair_refresh.deferred
             self.assertFalse(waiting.done())
             old_active_process.close_queues.assert_not_called()
@@ -6328,7 +6352,7 @@ class TestController(unittest.TestCase):
                     time.sleep(0.005)
                 self.assertTrue(retirement.available())
                 self.assertEqual(1, self.controller._path_pair_refresh.take(
-                    self.controller._Controller__path_pair_refresh_has_capacity_locked, lambda: True,
+                    self.controller.path_refresh.available, lambda: True,
                 ))
                 self.assertEqual(1, waiting.result(timeout=0))
             finally:
@@ -6338,7 +6362,7 @@ class TestController(unittest.TestCase):
         old_active_process.close_queues.assert_called_once_with()
 
     def test_retired_scanner_retries_unexpected_settlement_failure_and_keeps_custody_at_close(self):
-        runtime = self.controller._Controller__capture_path_pair_runtime()
+        runtime = self.controller.path_runtime.capture()
         entered, release = threading.Event(), threading.Event()
         drained = []
         local_attempts = 0
@@ -6373,21 +6397,21 @@ class TestController(unittest.TestCase):
             process.terminate.assert_called_once_with()
 
     def test_refresh_path_pairs_marks_pending_refresh_when_started(self):
-        self.assertFalse(getattr(getattr(self.controller, "_Controller__path_pair_runtime", None), "retirement", None) is not None)
-        self.controller._Controller__started = True
+        self.assertFalse(self.controller.path_runtime.retirement is not None)
+        self.controller._shutdown.started = True
 
-        self.controller.refresh_path_pairs()
+        self.controller.path_refresh.refresh()
 
-        self.assertTrue(self.controller._Controller__path_pair_refresh_requested)
+        self.assertTrue(self.controller._path_pair_refresh.requested)
 
     def test_process_keeps_running_after_path_pair_refresh_failure(self):
-        self.controller._Controller__started = True
-        self.controller.refresh_path_pairs()
-        self.controller._Controller__refresh_path_pair_runtime_state = MagicMock(side_effect=RuntimeError("activation failed"))
+        self.controller._shutdown.started = True
+        self.controller.path_refresh.refresh()
+        self.controller.path_runtime.activate = MagicMock(side_effect=RuntimeError("activation failed"))
         self.controller._Controller__updater.update = MagicMock()
         self.controller._Controller__log_memory_usage = MagicMock()
 
-        self.controller.process()
+        self.controller.runtime_turn.run()
 
         self.assertFalse(self.controller._Controller__context.status.server.up)
         self.assertIn("activation failed", self.controller._Controller__context.status.server.error_msg)
@@ -6396,74 +6420,74 @@ class TestController(unittest.TestCase):
         self.controller._Controller__log_memory_usage.assert_called_once()
 
     def test_process_marks_refresh_completed_for_consumed_generation_only(self):
-        self.controller._Controller__started = True
-        self.controller.refresh_path_pairs()
+        self.controller._shutdown.started = True
+        self.controller.path_refresh.refresh()
 
         def bump_generation():
-            self.controller.refresh_path_pairs()
+            self.controller.path_refresh.refresh()
 
-        self.controller._Controller__apply_path_pair_refresh = MagicMock(side_effect=bump_generation)
+        self.controller.path_refresh.apply = MagicMock(side_effect=bump_generation)
         self.controller._Controller__updater.update = MagicMock()
         self.controller._Controller__log_memory_usage = MagicMock()
 
-        self.controller.process()
+        self.controller.runtime_turn.run()
 
-        self.assertEqual(1, self.controller._Controller__path_pair_refresh_generation)
+        self.assertEqual(1, self.controller._path_pair_refresh.generation)
         self.assertEqual(1, self.controller._path_pair_refresh.completed)
-        self.assertFalse(self.controller._Controller__path_pair_refresh_requested)
+        self.assertFalse(self.controller._path_pair_refresh.requested)
         waiting = self.controller._path_pair_refresh.deferred
         self.assertFalse(waiting.done())
-        self.controller._Controller__apply_path_pair_refresh.side_effect = None
-        self.controller.process()
+        self.controller.path_refresh.apply.side_effect = None
+        self.controller.runtime_turn.run()
         self.assertEqual(2, waiting.result(timeout=0))
         self.assertEqual(2, self.controller._path_pair_refresh.completed)
 
     def test_refresh_path_pairs_clears_runtime_error_after_recovery(self):
-        self.controller._Controller__started = True
-        self.controller.refresh_path_pairs()
-        self.controller._Controller__refresh_path_pair_runtime_state = MagicMock(side_effect=[
+        self.controller._shutdown.started = True
+        self.controller.path_refresh.refresh()
+        self.controller.path_runtime.activate = MagicMock(side_effect=[
             RuntimeError("activation failed"),
-            self.controller._Controller__capture_path_pair_runtime(),
+            self.controller.path_runtime.capture(),
         ])
         self.controller._Controller__updater.update = MagicMock()
         self.controller._Controller__log_memory_usage = MagicMock()
 
-        self.controller.process()
+        self.controller.runtime_turn.run()
 
         self.assertFalse(self.controller._Controller__context.status.server.up)
         self.assertIn("activation failed", self.controller._Controller__context.status.server.error_msg)
 
-        self.controller.refresh_path_pairs()
-        self.controller.process()
+        self.controller.path_refresh.refresh()
+        self.controller.runtime_turn.run()
 
         self.assertTrue(self.controller._Controller__context.status.server.up)
         self.assertIsNone(self.controller._Controller__context.status.server.error_msg)
-        self.assertIsNone(self.controller._Controller__path_pair_runtime_error)
+        self.assertIsNone(self.controller.path_runtime.error)
 
     def test_process_applies_pending_path_pair_refresh_before_model_update(self):
         call_order = []
-        self.controller._Controller__started = True
-        self.controller._Controller__path_pair_refresh_requested = True
+        self.controller._shutdown.started = True
+        self.controller._path_pair_refresh.requested = True
         self.controller._Controller__propagate_exceptions = MagicMock(side_effect=lambda: call_order.append("propagate"))
         self.controller._Controller__cleanup_commands = MagicMock(side_effect=lambda _deliveries: call_order.append("cleanup"))
         self.controller._Controller__process_commands = MagicMock(
             side_effect=lambda _deliveries: call_order.append("commands"),
         )
-        self.controller._Controller__apply_path_pair_refresh = MagicMock(side_effect=lambda: call_order.append("refresh"))
+        self.controller.path_refresh.apply = MagicMock(side_effect=lambda: call_order.append("refresh"))
         self.controller._Controller__updater.update = MagicMock(side_effect=lambda: call_order.append("update"))
         self.controller._Controller__log_memory_usage = MagicMock(side_effect=lambda: call_order.append("memory"))
 
-        self.controller.process()
+        self.controller.runtime_turn.run()
 
         self.assertEqual(["propagate", "cleanup", "commands", "refresh", "update", "memory"], call_order)
-        self.assertFalse(self.controller._Controller__path_pair_refresh_requested)
+        self.assertFalse(self.controller._path_pair_refresh.requested)
 
     def test_native_directory_refusal_survives_retired_model_root_and_observer_failure(self):
         controller = self.controller
         scope = NativeChildScope("disabled", "folder")
         persist = controller._Controller__persist = ControllerPersist()
         controller._Controller__model = Model()
-        controller._Controller__started = True
+        controller._shutdown.started = True
         controller._Controller__propagate_exceptions = MagicMock()
         controller._Controller__cleanup_commands = MagicMock()
         controller._Controller__process_commands = MagicMock()
@@ -6503,8 +6527,8 @@ class TestController(unittest.TestCase):
                 raise RuntimeError("observer failed")
 
             rejected.on_failure.side_effect = observe_failure
-            controller.process()
-            controller.process()
+            controller.runtime_turn.run()
+            controller.runtime_turn.run()
             rejected.on_failure.assert_called_once_with("Move retry is temporarily unavailable", 409)
             later.on_failure.assert_called_once_with("Move retry is temporarily unavailable", 409)
             self.assertEqual([(True, True)], acquired)
@@ -6977,8 +7001,8 @@ class TestController(unittest.TestCase):
         callback = MagicMock()
         command.add_callback(callback)
 
-        with patch.object(self.controller, "_Controller__get_path_pair", return_value=pair), \
-                patch.object(self.controller, "_Controller__schedule_folder_write", return_value=True) as schedule:
+        self.controller._Controller__path_pairs_by_id = {file.path_pair_id: pair}
+        with patch.object(FolderWriteScheduling, "schedule", return_value=True) as schedule:
             self.controller.queue_command(command)
             self.controller._Controller__process_commands()
 
@@ -7014,14 +7038,14 @@ class TestController(unittest.TestCase):
             writes = controller._Controller__folder_writes = FolderWrites(persist, controller.wake_process, controller.logger)
             selected_receipt = FolderIntentWrite(selected.file_id, None, (selected.file_id, True))
             with patch("controller.folder_write_lifecycle.ThreadPoolExecutor", return_value=writer):
-                self.assertTrue(controller._Controller__schedule_folder_write(stale, path, selected_receipt))
+                self.assertTrue(controller._folder_write_scheduling().schedule(stale, path, selected_receipt))
             owner = writes._pending[selected.file_id]
             owner.future.result(timeout=3)
             persist.folder_resume_intents[selected.file_id] = newer
             held = writer.submit(release.wait, 5)
             fail = MagicMock()
             try:
-                controller._Controller__resume_command_writes(set(), set(), [], fail)
+                _resume_folder_commands(controller, fail)
                 self.assertIsNotNone(owner.correction)
                 self.assertFalse(owner.correction.done())
                 disk = ControllerPersist.from_file(path)
@@ -7029,10 +7053,10 @@ class TestController(unittest.TestCase):
                 self.assertNotIn(selected.file_id, disk.folder_resume_intents)
 
                 peer_edit = FolderIntentWrite(peer.file_id, None, (peer.file_id, True))
-                self.assertTrue(controller._Controller__schedule_folder_write(queued, path, peer_edit))
+                self.assertTrue(controller._folder_write_scheduling().schedule(queued, path, peer_edit))
                 queued_write = writes._pending[peer.file_id].future
                 queued_write.add_done_callback(lambda _: cancelled.set())
-                shutdown = closing.submit(controller._Controller__close_folder_queue_writes)
+                shutdown = closing.submit(controller._folder_command_writes().close)
                 self.assertTrue(cancelled.wait(3))
                 self.assertTrue(queued_write.cancelled())
                 self.assertFalse(shutdown.done())
@@ -7066,7 +7090,7 @@ class TestController(unittest.TestCase):
                 future = Future()
                 future.cancel()
                 executor.submit.return_value = future
-                self.assertTrue(controller._Controller__schedule_folder_write(
+                self.assertTrue(controller._folder_write_scheduling().schedule(
                     launch, "unused", FolderIntentWrite(file.file_id, None),
                 ))
                 queue = controller.Command(controller.Command.Action.QUEUE, file.file_id)
@@ -7077,7 +7101,7 @@ class TestController(unittest.TestCase):
         fail = MagicMock(side_effect=[None, RuntimeError("Stop reply disconnected")])
 
         with self.assertRaisesRegex(RuntimeError, "Stop reply disconnected"):
-            controller._Controller__resume_command_writes(set(), set(), [], fail)
+            _resume_folder_commands(controller, fail)
 
         self.assertFalse(writes)
         self.assertEqual([*parked, later], [commands.get_nowait() for _ in range(3)])
@@ -7650,14 +7674,14 @@ class TestController(unittest.TestCase):
         self.controller._Controller__last_local_reconciliation_healthy = True
         self.controller._active_demand.awaiting = {"stale-root"}
         self.controller._active_demand.seen = {"stale-root"}
-        self.controller._Controller__refresh_path_pair_runtime_state = MagicMock()
+        self.controller.path_runtime.activate = MagicMock()
         self.controller._Controller__model_builder.has_changes.return_value = True
         self.controller._Controller__model_builder.build_model.return_value = MagicMock()
         self.controller._Controller__model.get_file_ids.return_value = set()
         self.controller._Controller__model.get_file_names.return_value = set()
         self.controller._Controller__lftp.status.return_value = []
 
-        self.controller._Controller__apply_path_pair_refresh()
+        self.controller.path_refresh.apply()
         self.assertFalse(self.controller._Controller__last_remote_reconciliation_healthy)
         self.assertFalse(self.controller._Controller__last_local_reconciliation_healthy)
         self.assertEqual(set(), self.controller._active_demand.awaiting)
@@ -7798,7 +7822,7 @@ class TestController(unittest.TestCase):
             MagicMock(change=ModelDiff.Change.UPDATED, old_file=old_file, new_file=new_file)
         ]
 
-        with patch.object(Controller, "_download_timestamp_clock", return_value=datetime(2026, 1, 1, 0, 0, 2)):
+        with patch.object(self.controller.download_history, "clock", return_value=datetime(2026, 1, 1, 0, 0, 2)):
             self.controller._Controller__update_model()
 
         self.assertEqual(
@@ -7860,11 +7884,11 @@ class TestController(unittest.TestCase):
         self.controller._Controller__move_from_staging = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED
         )
-        self.controller._download_starts._entries[added_file.file_id] = DownloadStartLifecycleEntry(
+        self.controller.download_starts._entries[added_file.file_id] = DownloadStartLifecycleEntry(
             "notified", added_file.path_pair_id, datetime.now()
         )
-        complete_lifecycle = self.controller._download_starts.complete
-        self.controller._download_starts.complete = MagicMock(
+        complete_lifecycle = self.controller.download_starts.complete
+        self.controller.download_starts.complete = MagicMock(
             side_effect=lambda file_id: (
                 self.assertIn(file_id, self.controller._Controller__persist.downloaded_file_names),
                 complete_lifecycle(file_id),
@@ -7878,7 +7902,7 @@ class TestController(unittest.TestCase):
 
         self.assertEqual({added_file.file_id}, self.controller._Controller__persist.downloaded_file_names)
         self.assertEqual(set(), self.controller._Controller__persist.extracted_file_names)
-        self.assertNotIn(added_file.file_id, self.controller._download_starts._entries)
+        self.assertNotIn(added_file.file_id, self.controller.download_starts._entries)
         self.controller._Controller__model_builder.set_extracted_files.assert_called_with(set())
 
     @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
@@ -9190,8 +9214,8 @@ class TestController(unittest.TestCase):
                 selected = self._zero_byte_auto_purge_path(file)
                 controller._Controller__model.get_file.return_value = file
                 controller._Controller__last_remote_reconciliation_healthy = True
-                controller._Controller__reconciled_local_path_pair_ids.add(file.path_pair_id)
-                controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
+                controller.scan_authority.local.add(file.path_pair_id)
+                controller.scan_authority.remote.add(file.path_pair_id)
                 controller._Controller__lftp.queue.return_value = True
                 receipt = Future()
                 self.assertTrue(receipt.set_running_or_notify_cancel())
@@ -9212,7 +9236,7 @@ class TestController(unittest.TestCase):
                         callback.on_success.assert_called_once_with()
                         callback.on_failure.assert_not_called()
                     elif action == "refresh":
-                        controller._Controller__path_pair_refresh_generation += 1
+                        controller._path_pair_refresh.generation += 1
                     else:
                         controller._Controller__remote_scan_process.pop_latest_result.return_value = SimpleNamespace(
                             timestamp=object(), files=[], failed=True, error_message="selected root unavailable",
@@ -9223,7 +9247,7 @@ class TestController(unittest.TestCase):
                         controller._Controller__update_model()
                         controller._Controller__remote_scan_process.pop_latest_result.return_value = None
                         self.assertTrue(controller._Controller__last_remote_reconciliation_healthy)
-                        self.assertNotIn(file.path_pair_id, controller._Controller__reconciled_remote_path_pair_ids)
+                        self.assertNotIn(file.path_pair_id, controller.scan_authority.remote)
                         self.assertIsNone(file.remote_size)
                     receipt.set_result(preparation())
                     controller._Controller__process_commands()
@@ -9299,7 +9323,7 @@ class TestController(unittest.TestCase):
             local_base_dir_path="/local/movies/incomplete",
             exclude_patterns="*.nfo,Sample/"
         )
-        self.assertEqual("eligible", self.controller._download_starts._entries[file.file_id].state)
+        self.assertEqual("eligible", self.controller.download_starts._entries[file.file_id].state)
 
     def test_process_commands_queue_uses_nested_pair_relative_path(self):
         root = ModelFile("release", True)
@@ -9378,7 +9402,7 @@ class TestController(unittest.TestCase):
 
         with self.subTest(action="delete_remote"):
             child = install_nested_child(ModelFile.State.DEFAULT)
-            with patch("controller.controller.DeleteRemoteProcess") as delete_remote_process:
+            with patch("controller.delete_commands.DeleteRemoteProcess") as delete_remote_process:
                 self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_REMOTE, child.file_id))
                 self.controller._Controller__process_commands()
             self.assertEqual("release/nested/episode.bin", delete_remote_process.call_args.kwargs["file_name"])
@@ -9786,8 +9810,8 @@ class TestController(unittest.TestCase):
     def test_denied_deferred_queue_releases_its_carrier_for_a_new_request(self):
         controller = self.controller
         file = self._seed_manual_directory_scan_readiness_fixture()
-        controller._Controller__reconciled_local_path_pair_ids.add(file.path_pair_id)
-        controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
+        controller.scan_authority.local.add(file.path_pair_id)
+        controller.scan_authority.remote.add(file.path_pair_id)
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         first, retry = MagicMock(), MagicMock()
         command.add_callback(first)
@@ -9956,7 +9980,7 @@ class TestController(unittest.TestCase):
         command.add_callback(MagicMock())
 
         observation = CallbackObservation(command, command.callbacks[0], 0, 1, "failure", 409)
-        self.controller._Controller__record_queue_callback_trace(observation)
+        self.controller.queue_events.callback(observation)
 
         entry = trace.snapshot()["entries"][0]
         self.assertIsNone(entry["flow_id"])
@@ -10334,9 +10358,9 @@ class TestController(unittest.TestCase):
         )
 
         observation = CallbackObservation(command, command.callbacks[0], 0, 1, "success", 0)
-        self.controller._Controller__record_queue_callback_trace(observation)
+        self.controller.queue_events.callback(observation)
         self.controller.record_queue_http_wait_trace(file_id, False, None)
-        self.controller._Controller__record_queue_callback_trace(observation)
+        self.controller.queue_events.callback(observation)
         self.controller.record_queue_http_wait_trace(file_id, True, True)
         _record_lftp_sidecar_breadcrumb(
             trace, "missing", "private-sidecar.bin", flow_id=expected_flow,
@@ -10429,7 +10453,7 @@ class TestController(unittest.TestCase):
         command.add_callback(callback)
         controller.queue_command(command)
 
-        with patch.object(controller, "_Controller__queue_missing_root_token", return_value=None) as missing:
+        with patch.object(controller.scans, "missing", return_value=None) as missing:
             controller._Controller__process_commands()
 
         missing.assert_not_called()
@@ -10464,7 +10488,10 @@ class TestController(unittest.TestCase):
         self.controller._Controller__pending_queues._pending[missing_id] = PendingQueueDispatch(
             0.0, "root/missing.bin", "pair-a", False, 1, identity,
         )
-        self.controller._Controller__reconcile_queue_dispatch_pending()
+        retire_missing_queue_dispatches(
+            self.controller._Controller__pending_queues, self.controller._Controller__model,
+            self.controller._queue_retries().trace, self.controller.events.flow,
+        )
         pending = self.controller._Controller__pending_queues._pending
         self.assertEqual({child.file_id, sibling.file_id, other_child.file_id}, set(pending))
         self.assertEqual({}, self.controller._Controller__persist.resume_source_identities)
@@ -10493,7 +10520,10 @@ class TestController(unittest.TestCase):
         duplicate.path_pair_id = "pair-a"
         root.add_child(duplicate)
         duplicate._ModelFile__name = sibling.name
-        self.controller._Controller__reconcile_queue_dispatch_pending()
+        retire_missing_queue_dispatches(
+            self.controller._Controller__pending_queues, self.controller._Controller__model,
+            self.controller._queue_retries().trace, self.controller.events.flow,
+        )
         self.assertEqual({other_child.file_id}, set(pending))
         self.assertEqual({child.file_id: identity}, self.controller._Controller__persist.resume_source_identities)
 
@@ -10569,8 +10599,8 @@ class TestController(unittest.TestCase):
         source = SystemFile(root.name, 10, True)
         owner._Controller__lftp = MagicMock(spec=Lftp)
         owner._Controller__model.get_file.return_value = root
-        owner._Controller__path_pair_refresh_requested = False
-        owner._Controller__path_pair_refresh_generation = 2
+        owner._path_pair_refresh.requested = False
+        owner._path_pair_refresh.generation = 2
         owner._Controller__progress_publication_epoch = 3
         registry = owner._Controller__pending_queues
 
@@ -10624,9 +10654,9 @@ class TestController(unittest.TestCase):
                     statuses, 3, 'poll', census,
                 )
                 retired = set()
-                with patch.object(owner, "is_path_pair_reconciled", return_value=True), \
+                with patch.object(owner.scans, "reconciled", return_value=True), \
                         patch.object(owner, "_Controller__is_explicitly_stopped", return_value=case == "explicit_stop"), \
-                        patch.object(owner, "_Controller__current_local_root_scan_proof",
+                        patch.object(owner.scans, "proof",
                                      return_value=None if case == "local_unknown" else (source, "scan", 3)):
                     self.assertEqual(set(), owner._reconcile_pending_queue_dispatches_from_fresh_status(
                         statuses, set(), diagnostic_statuses=statuses, retired_final_folder_file_ids=retired,
@@ -10847,7 +10877,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__drain_lftp_operations()
         self.controller._Controller__pending_queues._pending.clear()
         observation = CallbackObservation(command, command.callbacks[0], 0, 1, "success", 0, queue_flow_id=admitted_flow)
-        self.controller._Controller__record_queue_callback_trace(observation)
+        self.controller.queue_events.callback(observation)
         self.controller.record_queue_http_wait_trace(
             file.file_id, True, True, flow_id=command.callbacks[0].queue_trace_flow_id,
         )
@@ -11023,7 +11053,7 @@ class TestController(unittest.TestCase):
                     lambda: True, max_entries=16, policy={"default": policy},
                 )
                 self.controller._Controller__context.breadcrumb_trace = trace
-                recorder = self.controller._Controller__incoming_recovery_flow_recorder(
+                recorder = self.controller.queue_events.lifecycle(
                     "private-policy-target.mkv", 1,
                 )
                 if recorder is not None:
@@ -11144,11 +11174,11 @@ class TestController(unittest.TestCase):
             target = os.path.join(staging_path, "resume.bin.lftp")
             Path(target).touch()
 
-            self.controller._Controller__clear_resume_source_if_staging_absent(file_id, "resume.bin", None)
+            self.controller._command_completions().clear_absent_resume_binding(file_id, "resume.bin", None)
             self.assertIn(file_id, self.controller._Controller__persist.resume_source_identities)
 
             os.unlink(target)
-            self.controller._Controller__clear_resume_source_if_staging_absent(file_id, "resume.bin", None)
+            self.controller._command_completions().clear_absent_resume_binding(file_id, "resume.bin", None)
             self.assertNotIn(file_id, self.controller._Controller__persist.resume_source_identities)
 
     def test_queue_passes_matching_resume_identity_to_lftp(self):
@@ -11420,13 +11450,13 @@ class TestController(unittest.TestCase):
         self.assertIn(file.file_id, self.controller._Controller__pending_queues._pending)
         # Resume preserves the existing download-start listener contract: it
         # must not create a second fresh-download notification lifecycle.
-        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
+        self.assertNotIn(file.file_id, self.controller.download_starts._entries)
 
     def test_followup_queue_requests_yield_to_model_update_in_fifo_order(self):
         from controller.command_drain import MIN_BATCH_SIZE
 
         controller = self.controller
-        controller._Controller__started = True
+        controller._shutdown.started = True
         controller._Controller__propagate_exceptions = MagicMock()
         controller._Controller__cleanup_commands = MagicMock()
         controller._Controller__model = Model()
@@ -11444,10 +11474,10 @@ class TestController(unittest.TestCase):
             controller.queue_command(command)
 
         enqueue(1)
-        controller.process()
+        controller.runtime_turn.run()
         first_turn = [(i, 404) for i in range(1, MIN_BATCH_SIZE + 1)] + ["model"]
         self.assertEqual(first_turn, events)
-        controller.process()
+        controller.runtime_turn.run()
         self.assertEqual(first_turn + [(MIN_BATCH_SIZE + 1, 404), "model"], events)
 
     def test_process_commands_queue_then_stop_same_drain_uses_pending_identity(self):
@@ -11737,13 +11767,13 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
 
-        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
+        self.assertNotIn(file.file_id, self.controller.download_starts._entries)
 
     def test_process_commands_failed_queue_preserves_local_delete_fresh_token(self):
         file = ModelFile("dup", False)
         file.remote_size = 10
         self.controller._Controller__persist.stopped_file_names = {file.file_id}
-        self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
+        self.controller.download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "fresh_after_delete", file.path_pair_id, datetime.now()
         )
         self.controller._Controller__model.get_file.return_value = file
@@ -11752,7 +11782,7 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
 
-        self.assertEqual("fresh_after_delete", self.controller._download_starts._entries[file.file_id].state)
+        self.assertEqual("fresh_after_delete", self.controller.download_starts._entries[file.file_id].state)
 
     def test_process_commands_existing_queued_file_does_not_backfill_download_start(self):
         file = ModelFile("dup", False)
@@ -11763,7 +11793,7 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
 
-        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
+        self.assertNotIn(file.file_id, self.controller.download_starts._entries)
 
     def _seed_pending_completion_command_recovery(self, file):
         identity = (7, LftpJobStatus.Type.PGET.value)
@@ -11853,7 +11883,7 @@ class TestController(unittest.TestCase):
                 )
                 controller._lftp_status.retry_active = case == "retry"
                 controller._Controller__lftp_owner._status = LftpStatusPoll(Future()) if case == "inflight" else None
-                controller._Controller__path_pair_refresh_requested = case == "scope_refresh"
+                controller._path_pair_refresh.requested = case == "scope_refresh"
                 controller._Controller__path_pairs_by_id["peer-pair"].local_path = str(
                     first_root if case == "shared_final" else peer_root
                 )
@@ -11876,7 +11906,7 @@ class TestController(unittest.TestCase):
                 if case == "bind_alias":
                     device = first_root.stat().st_dev
                     dev = f"{os.major(device)}:{os.minor(device)}"
-                    mount_scope = patch.object(controller, "_Controller__linux_mountinfo_roots", return_value=[
+                    mount_scope = patch("controller.controller.linux_mountinfo_roots", return_value=[
                         (dev, "/backing/selected", str(first_root)),
                         (dev, "/backing/selected/peer", str(peer_root)),
                     ])
@@ -11916,7 +11946,7 @@ class TestController(unittest.TestCase):
 
         queue_delete.assert_called_once()
         self.assertIn(file.file_id, completion_progress_field(self.controller, 'publications'))
-        self.controller._Controller__complete_delete_local_lifecycle(file.file_id, None, file.name)
+        self.controller._command_completions().delete_local(file.file_id, None, file.name)
         self.assertNotIn(file.file_id, completion_progress_field(self.controller, 'publications'))
         self.assertNotIn((file.name, None, None), self.controller._pending_completions.snapshot().entries)
 
@@ -11940,7 +11970,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__process_commands()
 
         queue_delete.assert_called_once()
-        self.controller._Controller__complete_delete_local_lifecycle(file.file_id, None, file.name)
+        self.controller._command_completions().delete_local(file.file_id, None, file.name)
         self.assertNotIn((file.name, None, None), self.controller._pending_completions.snapshot().entries)
         self.assertNotIn(file.file_id, self.controller._pending_completions.authority_snapshot())
         self.assertNotIn(file.file_id, completion_progress_field(self.controller, 'counters'))
@@ -11979,7 +12009,7 @@ class TestController(unittest.TestCase):
         model._Model__published_file_job_identities[root_id] = identity
         self.controller._Controller__model = model
 
-        count = self.controller._Controller__complete_delete_local_lifecycle(
+        count = self.controller._command_completions().delete_local(
             file_id, pair_id, "target.bin", file_path,
         )
 
@@ -12009,7 +12039,7 @@ class TestController(unittest.TestCase):
         model._Model__active_progress_overlay_job_identities[root_id] = fresh_identity
         self.controller._Controller__model = model
 
-        count = self.controller._Controller__invalidate_pending_completion_ancestor_contexts(
+        count = self.controller._command_completions().invalidate_ancestors(
             file_path, pair_id,
         )
 
@@ -12025,7 +12055,7 @@ class TestController(unittest.TestCase):
         # An invalidation tombstone alone is not a retained context or a new action.
         seed_completion_progress(self.controller, floor_identities={root_id: None})
 
-        count = self.controller._Controller__complete_delete_local_lifecycle(
+        count = self.controller._command_completions().delete_local(
             file_id, None, "target.bin", file_path,
         )
 
@@ -12041,7 +12071,7 @@ class TestController(unittest.TestCase):
             root_id: (17, "MIRROR"),
         })
 
-        count = self.controller._Controller__complete_delete_local_lifecycle(
+        count = self.controller._command_completions().delete_local(
             leaf_id, pair_id, "target.bin",
         )
 
@@ -12172,7 +12202,7 @@ class TestController(unittest.TestCase):
         callback.on_failure.assert_called_once()
         self.assertIn(root_id, completion_progress_field(self.controller, 'counters'))
         self.assertEqual((17, "MIRROR"), completion_progress_field(self.controller, 'floor_identities')[root_id])
-        self.assertEqual(0, self.controller._Controller__invalidate_pending_completion_ancestor_contexts(
+        self.assertEqual(0, self.controller._command_completions().invalidate_ancestors(
             None, pair_id,
         ))
 
@@ -12200,7 +12230,7 @@ class TestController(unittest.TestCase):
         self.assertIn(file.file_id, completion_progress_field(self.controller, 'publications'))
 
         self._set_command_processes([])
-        self.controller._Controller__complete_delete_local_lifecycle(file.file_id, None, file.name)
+        self.controller._command_completions().delete_local(file.file_id, None, file.name)
         file.local_size = None
         file.state = ModelFile.State.DEFAULT
         self.controller._Controller__model.update_file(file)
@@ -12363,12 +12393,12 @@ class TestController(unittest.TestCase):
         queue_delete.assert_not_called()
         self.assertIs(intent, self.controller._Controller__deferred_queue_intents[file.file_id])
 
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {"pair-a": ("local-test-session", 1)},
             "remote": {"pair-a": ("remote-test-session", 1)},
         }
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
         self.controller._Controller__process_commands()
 
         self.controller._Controller__lftp.queue.assert_called_once_with(
@@ -12388,12 +12418,12 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands()
         self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
 
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {"pair-a": ("local-test-session", 1)},
             "remote": {"pair-a": ("remote-test-session", 1)},
         }
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
         delete_callback = MagicMock()
         delete = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
         delete.add_callback(delete_callback)
@@ -12425,7 +12455,7 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
 
-        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
+        self.assertNotIn(file.file_id, self.controller.download_starts._entries)
 
     def test_process_commands_queue_clears_stopped_file_identity(self):
         file = ModelFile("dup", False)
@@ -12443,7 +12473,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands()
 
         self.assertEqual(set(), self.controller._Controller__persist.stopped_file_names)
-        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
+        self.assertNotIn(file.file_id, self.controller.download_starts._entries)
 
     def test_process_commands_queue_does_not_match_or_clear_legacy_stopped_name_identity(self):
         file = ModelFile("dup", False)
@@ -12596,12 +12626,12 @@ class TestController(unittest.TestCase):
             self.controller._Controller__process_commands()
             intent = self.controller._Controller__deferred_queue_intents[root.file_id]
             local_session, remote_session = intent.rescan_generations[0][0], intent.rescan_generations[1][0]
-            self.controller._Controller__scan_authority_tokens = {
+            self.controller.scan_authority.tokens = {
                 "local": {"pair-a": (local_session, 1)},
                 "remote": {"pair-a": (remote_session, 1)},
             }
-            self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-            self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+            self.controller.scan_authority.local.add("pair-a")
+            self.controller.scan_authority.remote.add("pair-a")
             self.controller._Controller__process_commands()
 
             self.controller._Controller__lftp.queue.assert_called_once()
@@ -12689,7 +12719,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__process_commands()
 
         self.assertEqual({file.file_id}, self.controller._Controller__persist.stopped_file_names)
-        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
+        self.assertNotIn(file.file_id, self.controller.download_starts._entries)
 
     def test_process_commands_delete_local_defers_when_delete_cap_reached(self):
         file = ModelFile("dup", False)
@@ -12811,7 +12841,7 @@ class TestController(unittest.TestCase):
             for _ in range(Controller._MAX_CONCURRENT_COMMAND_PROCESSES - 1)
         ])
 
-        with patch("controller.controller.DeleteRemoteProcess") as delete_remote_process:
+        with patch("controller.delete_commands.DeleteRemoteProcess") as delete_remote_process:
             process = MagicMock()
             delete_remote_process.return_value = process
             command = Controller.Command(Controller.Command.Action.DELETE_REMOTE, file.file_id)
@@ -12850,7 +12880,7 @@ class TestController(unittest.TestCase):
         }
 
         file.path_pair_name = "Selected"
-        with patch("controller.controller.DeleteRemoteProcess") as delete_remote_process, \
+        with patch("controller.delete_commands.DeleteRemoteProcess") as delete_remote_process, \
                 patch.object(ModelFile, "detached_snapshot", side_effect=AssertionError("copied folder tree")):
             self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_REMOTE, file.file_id))
             self.controller._Controller__process_commands()
@@ -12871,7 +12901,7 @@ class TestController(unittest.TestCase):
             for _ in range(Controller._MAX_CONCURRENT_COMMAND_PROCESSES)
         ])
 
-        with patch("controller.controller.DeleteRemoteProcess") as delete_remote_process:
+        with patch("controller.delete_commands.DeleteRemoteProcess") as delete_remote_process:
             process = MagicMock()
             delete_remote_process.return_value = process
             command = Controller.Command(Controller.Command.Action.DELETE_REMOTE, file.file_id)
@@ -13253,7 +13283,7 @@ class TestController(unittest.TestCase):
             mp_logger.start()
             child_exitcode = None
             try:
-                with patch.object(self.controller, "_Controller__complete_delete_local_lifecycle") as lifecycle:
+                with patch.object(CommandCompletions, "delete_local") as lifecycle:
                     self.controller.queue_command(command)
                     self.controller._Controller__process_commands()
                     active = tuple(self.controller._Controller__command_processes)[-1]
@@ -13443,7 +13473,7 @@ class TestController(unittest.TestCase):
                 command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
                 callback = MagicMock()
                 command.add_callback(callback)
-                with patch.object(self.controller, "_Controller__local_delete_scope",
+                with patch.object(DeleteExecution, "scope_for",
                                   side_effect=OSError("planning boundary")) as plan:
                     self.controller.queue_command(command)
                     self.controller._Controller__process_commands()
@@ -13466,9 +13496,9 @@ class TestController(unittest.TestCase):
         controller = self.controller
         queue = Controller.Command(Controller.Command.Action.QUEUE, parent.file_id)
         controller._Controller__command_queue.put(queue)
-        self.assertTrue(controller._Controller__local_delete_overlaps_transfer(child))
+        self.assertTrue(controller._delete_execution().overlaps_transfer(child))
         self.assertIs(controller._Controller__command_queue.get_nowait(), queue)
-        self.assertFalse(controller._Controller__local_delete_overlaps_transfer(child))
+        self.assertFalse(controller._delete_execution().overlaps_transfer(child))
 
     def test_process_commands_delete_local_directory_keeps_active_root_rejection(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -13562,7 +13592,7 @@ class TestController(unittest.TestCase):
             file.file_id: (10, 10)
         })
         self.controller._final_moves.awaiting_scan = {file.file_id}
-        self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
+        self.controller.download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
 
@@ -13602,12 +13632,12 @@ class TestController(unittest.TestCase):
         self.assertEqual(set(), self.controller._pending_completions.snapshot().entries)
         self.assertEqual({}, completion_progress_field(self.controller, 'counters'))
         self.assertEqual(set(), self.controller._final_moves.awaiting_scan)
-        self.assertEqual("fresh_after_delete", self.controller._download_starts._entries[file.file_id].state)
+        self.assertEqual("fresh_after_delete", self.controller.download_starts._entries[file.file_id].state)
         self.controller._Controller__model.get_file.return_value = file
         file.remote_size = 10
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
-        self.assertEqual("eligible", self.controller._download_starts._entries[file.file_id].state)
+        self.assertEqual("eligible", self.controller.download_starts._entries[file.file_id].state)
         self.assertEqual(set(), self.controller._Controller__persist.stopped_file_names)
         snapshot = diagnostics.snapshot()
         for metric in (
@@ -13762,7 +13792,7 @@ class TestController(unittest.TestCase):
         file.state = ModelFile.State.DEFAULT
         self.controller._Controller__persist.stopped_file_names = {file.file_id}
         self.controller._Controller__transfer_lifecycle_epochs[file.file_id] = 2
-        self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
+        self.controller.download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
 
@@ -13793,7 +13823,7 @@ class TestController(unittest.TestCase):
         process.join.assert_called_once_with(ProcessShutdown.timeout)
         process.close_queues.assert_called_once_with()
         self.assertEqual(set(), self.controller._Controller__persist.stopped_file_names)
-        self.assertEqual("notified", self.controller._download_starts._entries[file.file_id].state)
+        self.assertEqual("notified", self.controller.download_starts._entries[file.file_id].state)
         snapshot = diagnostics.snapshot()
         self.assertEqual(1, snapshot["durations"][DURATION_CONTROLLER_CLEANUP_PROCESS_PROPAGATION]["count"])
         self.assertEqual(1, snapshot["durations"][DURATION_CONTROLLER_CLEANUP_CALLBACKS]["count"])
@@ -13900,7 +13930,7 @@ class TestController(unittest.TestCase):
         process.propagate_exception.side_effect = Exception("boom")
         post_callback = self.controller._Controller__remote_scan_process.force_scan
         remote_delete_listener = MagicMock()
-        self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
+        self.controller.download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
         self.controller._Controller__persist.downloaded_file_names = {file.file_id}
@@ -13941,7 +13971,7 @@ class TestController(unittest.TestCase):
         process.close_queues.assert_called_once_with()
         self.assertEqual([], list(self.controller._Controller__command_processes))
         remote_delete_listener.assert_not_called()
-        self.assertEqual("notified", self.controller._download_starts._entries[file.file_id].state)
+        self.assertEqual("notified", self.controller.download_starts._entries[file.file_id].state)
         self.assertEqual({file.file_id}, self.controller._Controller__persist.downloaded_file_names)
 
     def test_cleanup_commands_delete_remote_permission_reports_safe_fixed_message(self):
@@ -13983,7 +14013,7 @@ class TestController(unittest.TestCase):
         process.propagate_exception.return_value = None
         post_callback = self.controller._Controller__remote_scan_process.force_scan
         remote_delete_listener = MagicMock()
-        self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
+        self.controller.download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
         self.controller._Controller__persist.downloaded_file_names = {file.file_id}
@@ -14016,10 +14046,10 @@ class TestController(unittest.TestCase):
         process.close_queues.assert_called_once_with()
         self.assertEqual([], list(self.controller._Controller__command_processes))
         remote_delete_listener.assert_called_once()
-        self.assertNotIn(file.file_id, self.controller._download_starts._entries)
+        self.assertNotIn(file.file_id, self.controller.download_starts._entries)
         self.assertEqual(set(), self.controller._Controller__persist.downloaded_file_names)
         self.assertEqual({}, self.controller._Controller__persist.downloaded_timestamps)
-        self.assertEqual((0, 1), self.controller.remote_delete_lifecycle_token(file))
+        self.assertEqual((0, 1), self.controller.transfer_authority.lifecycle_token(file))
         self.assertEqual(
             {file.file_id: 4},
             self.controller._Controller__persist.move_failure_counts,
@@ -14028,7 +14058,7 @@ class TestController(unittest.TestCase):
         file.state = ModelFile.State.DEFAULT
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller._Controller__process_commands()
-        self.assertEqual("eligible", self.controller._download_starts._entries[file.file_id].state)
+        self.assertEqual("eligible", self.controller.download_starts._entries[file.file_id].state)
         completed_file = remote_delete_listener.call_args.args[0]
         self.assertEqual(file.file_id, completed_file.file_id)
 
@@ -14100,13 +14130,13 @@ class TestController(unittest.TestCase):
             process.request_termination.assert_called_once_with()
             process.join.assert_not_called()
             callback.on_failure.assert_not_called()
-            self.assertTrue(self.controller._has_active_command_for_file(file.file_id))
+            self.assertTrue(self.controller._delete_execution().active(file.file_id))
             clock.return_value += 1
             self._run_command_cleanup()
             process.force_termination.assert_called_once_with()
             process.join.assert_not_called()
             callback.on_failure.assert_not_called()
-            self.assertTrue(self.controller._has_active_command_for_file(file.file_id))
+            self.assertTrue(self.controller._delete_execution().active(file.file_id))
             process.is_alive.return_value = False
             self._run_command_cleanup()
 
@@ -14158,7 +14188,7 @@ class TestController(unittest.TestCase):
         ])
 
         self._run_command_cleanup()
-        self.assertTrue(self.controller._has_active_command_for_file(file.file_id))
+        self.assertTrue(self.controller._delete_execution().active(file.file_id))
         callback.on_failure.assert_not_called()
         process.join.assert_not_called()
         process.is_alive.return_value = False
@@ -14183,7 +14213,7 @@ class TestController(unittest.TestCase):
 
     def test_held_delete_native_receipt_does_not_block_independent_queue(self):
         controller = self.controller
-        controller._Controller__started = True
+        controller._shutdown.started = True
         controller._Controller__persist = ControllerPersist()
         controller._Controller__lftp.backend_name = "lftp"
         selected = ModelFile("selected.bin", False)
@@ -14210,7 +14240,7 @@ class TestController(unittest.TestCase):
 
         def drive_controller():
             while not stop.is_set():
-                controller.process()
+                controller.runtime_turn.run()
                 stop.wait(0.005)
 
         process.propagate_exception.side_effect = held_native_receipt
@@ -14238,13 +14268,13 @@ class TestController(unittest.TestCase):
                 self.assertTrue(entered.wait(2))
                 controller.queue_command(queue)
                 self.assertTrue(peer_accepted.wait(1), "peer Queue waited for the selected Delete receipt")
-                self.assertTrue(controller._has_active_command_for_file(selected.file_id))
+                self.assertTrue(controller._delete_execution().active(selected.file_id))
                 delete_callback.on_success.assert_not_called()
                 delete_callback.on_failure.assert_not_called()
                 release.set()
                 self.assertTrue(delete_accepted.wait(1))
                 self.assertTrue(disposing.wait(1))
-                self.assertTrue(controller._has_active_command_for_file(selected.file_id))
+                self.assertTrue(controller._delete_execution().active(selected.file_id))
                 self.assertGreater(controller.next_process_delay_seconds(), 0)
             finally:
                 release.set()
@@ -14273,7 +14303,7 @@ class TestController(unittest.TestCase):
         self._run_command_cleanup(controller)
 
         callback.on_success.assert_called_once_with()
-        self.assertTrue(controller._has_active_command_for_file(file.file_id))
+        self.assertTrue(controller._delete_execution().active(file.file_id))
         self.assertFalse(owner.accepts_callback_waiters)
         later = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
         controller.queue_command(later)
@@ -14284,20 +14314,20 @@ class TestController(unittest.TestCase):
         with patch.object(controller._Controller__command_processes, "launch") as launch:
             delete = DeleteCommand(later, file, controller._Controller__command_processes,
                                    controller._Controller__command_flow_lock, deferred, controller.logger, fail)
-            controller._Controller__launch_delete_worker(delete, proof=MagicMock())
+            controller._delete_execution().launch_worker(delete, proof=MagicMock())
         launch.assert_not_called()
         self.assertEqual([later], deferred)
         fail.assert_not_called()
         self._run_command_cleanup(controller)
         self._run_command_cleanup(controller)
-        self.assertFalse(controller._has_active_command_for_file(file.file_id))
+        self.assertFalse(controller._delete_execution().active(file.file_id))
         callback.on_success.assert_called_once_with()
         callback.on_failure.assert_not_called()
         self.assertEqual(2, controller._shutdown.stop.call_count)
 
     def test_shutdown_waits_for_exact_delete_receipt_without_shared_locks(self):
         controller = self.controller
-        controller._Controller__started = True
+        controller._shutdown.started = True
         controller._Controller__persist = ControllerPersist()
         controller._Controller__model_lock = RLock()
         self._set_exit_worker_processes_not_alive()
@@ -14350,7 +14380,7 @@ class TestController(unittest.TestCase):
 
     def test_shutdown_cancels_delete_start_and_preserves_owned_explicit_stop_markers(self):
         controller = self.controller
-        controller._Controller__started = True
+        controller._shutdown.started = True
         persist = controller._Controller__persist = ControllerPersist()
         self._set_exit_worker_processes_not_alive()
         untouched, existing, transfer, deferred = (
@@ -14408,13 +14438,13 @@ class TestController(unittest.TestCase):
             # Hold persistence while shutdown reaches the rollback callback.
             # The deferred Stop now accepts without changing the saved epoch.
             rollback_entered = threading.Event()
-            clear_cancelled = controller._Controller__rollback_delete_stop
+            clear_cancelled = controller._delete_execution().rollback_stop
 
             def observe_rollback(*args):
                 rollback_entered.set()
                 clear_cancelled(*args)
 
-            with patch.object(controller, "_Controller__rollback_delete_stop", side_effect=observe_rollback), \
+            with patch.object(DeleteExecution, "rollback_stop", side_effect=observe_rollback), \
                     ThreadPoolExecutor(max_workers=1) as executor:
                 with persist.state_transaction():
                     closing = executor.submit(controller.exit)
@@ -14538,7 +14568,7 @@ class TestController(unittest.TestCase):
             process.propagate_exception.assert_called_once_with()
             original_callback.on_failure.assert_not_called()
             duplicate_callback.on_failure.assert_not_called()
-            self.assertTrue(self.controller._has_active_command_for_file("file"))
+            self.assertTrue(self.controller._delete_execution().active("file"))
 
             clock.return_value = now + 0.5
             transport.poll.return_value = True
@@ -14551,7 +14581,7 @@ class TestController(unittest.TestCase):
         transport.close.assert_called_once_with()
         transport.join_thread.assert_not_called()
         rescan.assert_called_once_with()
-        self.assertFalse(self.controller._has_active_command_for_file("file"))
+        self.assertFalse(self.controller._delete_execution().active("file"))
         self.assertNotIn("file", self.controller._Controller__persist.stopped_file_names)
         for callback in (original_callback, duplicate_callback):
             callback.on_failure.assert_called_once_with("File 'file' does not exist locally", 404)
@@ -14574,7 +14604,7 @@ class TestController(unittest.TestCase):
         selected = self._zero_byte_auto_purge_path(file)
         self.controller._Controller__model.get_file.return_value = file
         self.controller._Controller__last_remote_reconciliation_healthy = True
-        self.controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
+        self.controller.scan_authority.remote.add(file.path_pair_id)
 
         with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
             process = MagicMock()
@@ -14643,8 +14673,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__persist.downloaded_file_names = {file.file_id}
         self.controller._Controller__persist.downloaded_timestamps = {file.file_id: 123.0}
         self.controller._Controller__persist.stopped_file_names = {file.file_id}
-        self.controller._Controller__reconciled_local_path_pair_ids = {pair.id}
-        self.controller._Controller__reconciled_remote_path_pair_ids = {pair.id}
+        self.controller.scan_authority.local = {pair.id}
+        self.controller.scan_authority.remote = {pair.id}
         self.controller._Controller__last_local_reconciliation_healthy = True
         self.controller._Controller__last_remote_reconciliation_healthy = True
         self.controller._Controller__lftp.last_status_poll_healthy = True
@@ -14668,7 +14698,7 @@ class TestController(unittest.TestCase):
     @patch("controller.command_cleanup.DeleteLocalProcess")
     def test_delete_local_explicitly_repairs_absent_terminal_move_failure_metadata(self, delete_local_process):
         file = self._prepare_absent_terminal_move_delete()
-        self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
+        self.controller.download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
         callback = MagicMock()
@@ -14685,14 +14715,14 @@ class TestController(unittest.TestCase):
         self.assertEqual({file.file_id}, self.controller._Controller__persist.downloaded_file_names)
         self.assertEqual({file.file_id: 123.0}, self.controller._Controller__persist.downloaded_timestamps)
         self.assertEqual({file.file_id}, self.controller._Controller__persist.stopped_file_names)
-        self.assertEqual("fresh_after_delete", self.controller._download_starts._entries[file.file_id].state)
+        self.assertEqual("fresh_after_delete", self.controller.download_starts._entries[file.file_id].state)
         self.controller._Controller__model_builder.set_move_failed_files.assert_called_with(set())
         self.controller._Controller__model_builder.has_unresolved_staging_collision.assert_not_called()
 
     def test_delete_worker_rejects_mismatched_target_before_admission(self):
         controller, file = self.controller, self._prepare_absent_terminal_move_delete()
         with patch.object(controller._Controller__command_processes, "launch") as launch, \
-                patch.object(controller, "_Controller__cancel_folder_resume_for") as revoke:
+                patch.object(FolderResumeStore, "cancel") as revoke:
             for action, proof in ((Controller.Command.Action.DELETE_LOCAL, None),
                                   (Controller.Command.Action.DELETE_REMOTE, MagicMock()),
                                   (Controller.Command.Action.QUEUE, None)):
@@ -14700,7 +14730,7 @@ class TestController(unittest.TestCase):
                 fail = MagicMock()
                 delete = DeleteCommand(command, file, controller._Controller__command_processes,
                                        controller._Controller__command_flow_lock, [], controller.logger, fail)
-                controller._Controller__launch_delete_worker(delete, proof)
+                controller._delete_execution().launch_worker(delete, proof)
                 fail.assert_called_once_with(command, "Delete target could not be verified", 409, file)
             launch.assert_not_called()
             revoke.assert_not_called()
@@ -14774,7 +14804,7 @@ class TestController(unittest.TestCase):
     @patch("controller.command_cleanup.DeleteLocalProcess")
     def test_delete_local_absent_terminal_move_failure_repair_fails_closed(self, delete_local_process):
         cases = (
-            ("unreconciled", lambda file: self.controller._Controller__reconciled_local_path_pair_ids.clear()),
+            ("unreconciled", lambda file: self.controller.scan_authority.local.clear()),
             ("remote absent", lambda file: setattr(file, "remote_present", False)),
             ("collision", lambda file: self.controller._Controller__model_builder.get_unresolved_staging_collision_file_ids.configure_mock(
                 return_value={file.file_id}
@@ -15322,7 +15352,7 @@ class TestController(unittest.TestCase):
         )
 
         self.controller.validate_process.clear("stale")
-        self.controller._Controller__apply_runtime_fallback_paths("/new-local", "/new-remote", "/new-local/incomplete")
+        self.controller.path_runtime.apply_fallback("/new-local", "/new-remote", "/new-local/incomplete")
 
         self.controller.extract_process.start.assert_not_called()
         self.controller.validate_process.start.assert_not_called()
@@ -15359,7 +15389,7 @@ class TestController(unittest.TestCase):
 
     def test_held_validate_start_preserves_reservation_and_peer_queue_acknowledgment(self):
         controller = self.controller
-        controller._Controller__started = True
+        controller._shutdown.started = True
         controller._Controller__persist = ControllerPersist()
         controller._Controller__cleanup_commands = MagicMock()
         controller._Controller__log_memory_usage = MagicMock()
@@ -15397,7 +15427,7 @@ class TestController(unittest.TestCase):
 
         def drive_controller():
             while not stop_ticks.is_set():
-                controller.process()
+                controller.runtime_turn.run()
                 stop_ticks.wait(0.005)
 
         def command_for(action, file):
@@ -15422,7 +15452,7 @@ class TestController(unittest.TestCase):
                 updated = PathPair("/remote/selected", "/local/selected-alias", id="selected")
                 with patch("controller.path_pair_runtime.relocation_directory_identity", return_value=(1, 2)):
                     with self.assertRaisesRegex(PathPairError, "is busy"):
-                        controller.reserve_path_pair_relocation(existing, updated)
+                        controller.pair_relocations.reserve(existing, updated)
                 controller.queue_command(download)
                 controller.queue_command(second)
                 self.assertTrue(download_ack.wait(1), "peer Queue waited for validation startup")
@@ -15541,7 +15571,7 @@ class TestController(unittest.TestCase):
 
     def test_shutdown_fails_waiting_validate_and_closes_the_late_started_child(self):
         controller = self.controller
-        controller._Controller__started = True
+        controller._shutdown.started = True
         controller._Controller__persist = ControllerPersist()
         self._set_exit_worker_processes_not_alive()
         lifecycle = controller._auxiliary.validate._executor
@@ -15599,7 +15629,7 @@ class TestController(unittest.TestCase):
     def test_idle_auxiliary_teardown_leaves_peer_queue_acknowledgment_responsive(self):
         controller = self.controller
         controller._Controller__persist = ControllerPersist()
-        controller._Controller__started = True
+        controller._shutdown.started = True
         controller._Controller__cleanup_commands = MagicMock()
         controller._Controller__log_memory_usage = MagicMock()
         peer = ModelFile("peer.bin", False)
@@ -15652,7 +15682,7 @@ class TestController(unittest.TestCase):
 
         def drive_controller():
             while not stop_ticks.is_set():
-                controller.process()
+                controller.runtime_turn.run()
                 stop_ticks.wait(0.005)
 
         process.terminate.side_effect = held_teardown
@@ -15704,7 +15734,7 @@ class TestController(unittest.TestCase):
         process.close_queues.assert_called_once_with()
 
     def test_exit_before_first_auxiliary_dispatch_closes_dormant_workers(self):
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         self._set_exit_worker_processes_not_alive()
 
         self.controller.exit()
@@ -16176,8 +16206,8 @@ class TestController(unittest.TestCase):
             self.controller._Controller__command_flow_lock = Lock()
             self._set_command_processes([])
             self.controller._Controller__progress_publication_epoch = 0
-            self.controller._Controller__scan_authority_publication_id = 1
-            self.controller._Controller__scan_authority_tokens = {
+            self.controller.scan_authority.snapshot["publication_id"] = 1
+            self.controller.scan_authority.tokens = {
                 "local": {None: ("local-session", 0)},
                 "remote": {None: ("remote-session", 0)},
             }
@@ -16541,10 +16571,10 @@ class TestController(unittest.TestCase):
                 self.controller._Controller__command_flow_lock = Lock()
                 self._set_command_processes([])
                 self.controller._Controller__progress_publication_epoch = 0
-                self.controller._Controller__path_pair_refresh_requested = False
-                self.controller._Controller__path_pair_refresh_generation = 0
-                self.controller._Controller__scan_authority_publication_id = 1
-                self.controller._Controller__scan_authority_tokens = {
+                self.controller._path_pair_refresh.requested = False
+                self.controller._path_pair_refresh.generation = 0
+                self.controller.scan_authority.snapshot["publication_id"] = 1
+                self.controller.scan_authority.tokens = {
                     "local": {None: ("local-session", 0)},
                     "remote": {None: ("remote-session", 0)},
                 }
@@ -16582,15 +16612,15 @@ class TestController(unittest.TestCase):
                     elif race_case == "epoch":
                         self.controller._Controller__progress_publication_epoch += 1
                     elif race_case == "config":
-                        with self.controller._Controller__path_pair_refresh_lock:
-                            self.controller._Controller__path_pair_refresh_requested = True
-                            self.controller._Controller__path_pair_refresh_generation += 1
+                        with self.controller._path_pair_refresh.lock:
+                            self.controller._path_pair_refresh.requested = True
+                            self.controller._path_pair_refresh.generation += 1
                     elif race_case == "worker_generation":
                         self.controller._Controller__local_scan_process.generation = 999
                     elif race_case == "scanner_session":
                         self.controller._Controller__local_scan_process.session_token = "replacement-session"
                     elif race_case == "pair_token":
-                        self.controller._Controller__scan_authority_tokens["local"][None] = (
+                        self.controller.scan_authority.tokens["local"][None] = (
                             "local-session", 1,
                         )
                     elif race_case == "publication":
@@ -17153,9 +17183,9 @@ class TestController(unittest.TestCase):
                 census = observe(owner, registry, statuses, roots)
                 scan_started = datetime.now()
                 controller._Controller__deferred_queue_intents = DeferredQueueOwner()
-                controller._Controller__reconciled_local_path_pair_ids = {pair_id}
-                controller._Controller__reconciled_remote_path_pair_ids = {pair_id}
-                controller._Controller__scan_authority_tokens = {"local": {pair_id: local_token}, "remote": {pair_id: remote_token}}
+                controller.scan_authority.local = {pair_id}
+                controller.scan_authority.remote = {pair_id}
+                controller.scan_authority.tokens = {"local": {pair_id: local_token}, "remote": {pair_id: remote_token}}
                 controller._Controller__lftp.last_status_poll_healthy = True
                 controller._Controller__progress_publication_epoch = census[3]
                 controller._lftp_status.latest = StatusReceipt(statuses, census[3], census[4], census)
@@ -17437,7 +17467,7 @@ class TestController(unittest.TestCase):
             try:
                 with patch.object(local, "force_scan", wraps=local.force_scan) as requested:
                     placement_ticks_until("a.bin")
-                    self.assertTrue(controller.is_path_pair_reconciled(pair_id))
+                    self.assertTrue(controller.scans.reconciled(pair_id))
                     self.assertFalse((final / root / "b.bin").exists())
                     requested.assert_not_called()
                     if interrupt is None:
@@ -17480,7 +17510,7 @@ class TestController(unittest.TestCase):
                                           wraps=controller._finalize_staging_child) as finalize:
                             updater.update()
                         if interrupt == "retired_child":
-                            self.assertNotIn(pair_id, controller._Controller__reconciled_local_path_pair_ids)
+                            self.assertNotIn(pair_id, controller.scan_authority.local)
                             finalize.assert_called_once_with(root, "b.bin", pair_id)
                         self.assertFalse((final / root / "b.bin").exists())
                         self.assertEqual(expected_bytes, leaf.read_bytes())
@@ -17503,7 +17533,7 @@ class TestController(unittest.TestCase):
                     updater.update()
                     parent = controller._Controller__model.get_file(ModelFile.build_file_id(root, pair_id))
                     self.assertEqual(sum(len(payloads[name]) for name in ("a.bin", "b.bin")), parent.local_size)
-                    self.assertTrue(controller.is_path_pair_reconciled(pair_id))
+                    self.assertTrue(controller.scans.reconciled(pair_id))
             finally:
                 controller._Controller__copy_ownership.close()
 
@@ -19022,7 +19052,7 @@ class TestController(unittest.TestCase):
 
             for mount_point in (claim, nested):
                 with self.subTest(mount_point=mount_point), \
-                        patch("controller.controller.sys.platform", "linux"), \
+                        patch("sys.platform", "linux"), \
                         patch.object(placement_publication, "linux_mountinfo_mountpoints", return_value=[mount_point]), \
                         patch("controller.controller.os.path.ismount", return_value=False):
                     self.assertEqual(Controller.MoveFromStagingResult.ALREADY_COMPLETED,
@@ -19354,8 +19384,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__path_pair_staging_paths = {
             "path-pair-a": "/local/incomplete"
         }
-        self.controller._Controller__reconciled_local_path_pair_ids.add("path-pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("path-pair-a")
+        self.controller.scan_authority.local.add("path-pair-a")
+        self.controller.scan_authority.remote.add("path-pair-a")
         self.controller._Controller__persist.stopped_file_names.add(root.file_id)
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = True
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = set()
@@ -19410,13 +19440,13 @@ class TestController(unittest.TestCase):
             "fixture-pair": SimpleNamespace(remote_path="/remote", local_path="/local"),
         }
         self.controller._Controller__path_pair_staging_paths = {"fixture-pair": "/local/incomplete"}
-        self.controller._Controller__reconciled_local_path_pair_ids.add("fixture-pair")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("fixture-pair")
+        self.controller.scan_authority.local.add("fixture-pair")
+        self.controller.scan_authority.remote.add("fixture-pair")
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = True
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = set()
         self.controller._collisions.claim = None
         self.controller._collisions.comparison = None
-        self.controller._Controller__has_current_local_root_scan_proof = lambda _file: True
+        self.controller.scans.has_proof = lambda _file: True
         callback = MagicMock()
         command = Controller.Command(Controller.Command.Action.QUEUE, root.file_id, origin="manual")
         command.add_callback(callback)
@@ -19503,13 +19533,13 @@ class TestController(unittest.TestCase):
                     "fixture-pair": SimpleNamespace(remote_path="/remote", local_path="/local"),
                 }
                 self.controller._Controller__path_pair_staging_paths = {"fixture-pair": "/local/incomplete"}
-                self.controller._Controller__reconciled_local_path_pair_ids.add("fixture-pair")
-                self.controller._Controller__reconciled_remote_path_pair_ids.add("fixture-pair")
+                self.controller.scan_authority.local.add("fixture-pair")
+                self.controller.scan_authority.remote.add("fixture-pair")
                 self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = True
                 self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = set()
                 self.controller._collisions.claim = None
                 self.controller._collisions.comparison = None
-                self.controller._Controller__has_current_local_root_scan_proof = lambda _file: True
+                self.controller.scans.has_proof = lambda _file: True
                 callback = MagicMock()
                 command = Controller.Command(Controller.Command.Action.QUEUE, root.file_id, origin="manual")
                 command.add_callback(callback)
@@ -19573,14 +19603,14 @@ class TestController(unittest.TestCase):
                 durable_path=path,
             )
             self.controller._Controller__context.breadcrumb_trace = trace
-            self.controller._Controller__record_queue_readiness_trace(
+            self.controller.queue_events.record(
                 "opaque-selected-file",
                 "queue_final_decision",
                 {"schema": "queue_readiness.v1", "phase": "final_decision",
                  "outcome": "rejected", "reason": "collision_not_terminalizable",
                  "dispatch_attempted": False},
             )
-            self.assertTrue(self.controller._record_authority_handoff_breadcrumb(
+            self.assertTrue(self.controller.queue_events.handoff(
                 "opaque-selected-file",
                 event="scan_intake",
                 side="local",
@@ -19647,15 +19677,15 @@ class TestController(unittest.TestCase):
         self.controller._Controller__path_pairs_by_id = {
             "private-pair": SimpleNamespace(remote_path="/private/remote", local_path="/private/local"),
         }
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("private-pair")
+        self.controller.scan_authority.remote.add("private-pair")
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset(
             {"private-pair"},
         )
-        self.controller._Controller__scan_authority_snapshot = {
+        self.controller.scan_authority.snapshot = {
             "publication_id": 7,
             "model_version": 11,
         }
-        self.controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
+        self.controller.scan_authority.tokens = {"local": {}, "remote": {}}
         callback = MagicMock()
 
         command = Controller.Command(Controller.Command.Action.QUEUE, root.file_id, origin="manual")
@@ -19730,7 +19760,7 @@ class TestController(unittest.TestCase):
         model.set_base_logger(self.controller.logger)
         model.add_file(root)
         self.controller._Controller__model = model
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("private-pair")
+        self.controller.scan_authority.remote.add("private-pair")
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.side_effect = AssertionError(
             "disabled readiness trace evaluated details",
         )
@@ -19767,25 +19797,25 @@ class TestController(unittest.TestCase):
     def _release_manual_directory_scan_readiness_fixture(self, file):
         intent = self.controller._Controller__deferred_queue_intents[file.file_id]
         local_session, remote_session = intent.rescan_generations[0][0], intent.rescan_generations[1][0]
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {file.path_pair_id: (local_session, 1)},
             "remote": {file.path_pair_id: (remote_session, 1)},
         }
-        self.controller._Controller__reconciled_local_path_pair_ids.add(file.path_pair_id)
-        self.controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
+        self.controller.scan_authority.local.add(file.path_pair_id)
+        self.controller.scan_authority.remote.add(file.path_pair_id)
 
     def test_manual_directory_queue_reuses_model_reads_with_diagnostics(self):
         controller = self.controller
         file = self._seed_manual_directory_scan_readiness_fixture()
-        controller._Controller__reconciled_local_path_pair_ids.add(file.path_pair_id)
-        controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
+        controller.scan_authority.local.add(file.path_pair_id)
+        controller.scan_authority.remote.add(file.path_pair_id)
         controller._Controller__lftp.queue.return_value = True
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         callback = MagicMock()
         command.add_callback(callback)
 
         with patch.object(controller, "queue_http_wait_trace_enabled", return_value=True), patch.object(
-                controller, "is_path_pair_reconciled", wraps=controller.is_path_pair_reconciled,
+                controller.scans, "reconciled", wraps=controller.scans.reconciled,
         ) as reconciled:
             controller.queue_command(command)
             controller._Controller__process_commands()
@@ -19798,8 +19828,8 @@ class TestController(unittest.TestCase):
     def test_manual_directory_queue_collision_read_failure_does_not_retry_for_diagnostics(self):
         controller = self.controller
         file = self._seed_manual_directory_scan_readiness_fixture()
-        controller._Controller__reconciled_local_path_pair_ids.add(file.path_pair_id)
-        controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
+        controller.scan_authority.local.add(file.path_pair_id)
+        controller.scan_authority.remote.add(file.path_pair_id)
         read_collision = controller._Controller__model_builder.has_unresolved_staging_collision
         read_collision.side_effect = [OSError("collision evidence unavailable"), False]
         callback = MagicMock()
@@ -19855,17 +19885,19 @@ class TestController(unittest.TestCase):
                 self.addCleanup(fixture.doCleanups)
                 controller = fixture.controller
                 root = fixture._seed_manual_directory_scan_readiness_fixture()
-                controller._Controller__reconciled_local_path_pair_ids.add(root.path_pair_id)
-                controller._Controller__reconciled_remote_path_pair_ids.add(root.path_pair_id)
+                controller.scan_authority.local.add(root.path_pair_id)
+                controller.scan_authority.remote.add(root.path_pair_id)
                 same_name_peer = ModelFile.build_file_id(root.name, "pair-b")
                 peer_identity, identity = ("a" * 64, "b" * 64), ("b" * 64, "a" * 64)
                 persist = ControllerPersist()
                 persist.folder_resume_intents[same_name_peer] = peer_identity
                 controller._Controller__persist = persist
                 controller._Controller__persist_controller_state = MagicMock()
-                controller._Controller__saved_folder_source = MagicMock(
+                saved_source = patch.object(FolderResumeStore, "source",
                     return_value=SimpleNamespace(file_id=root.file_id, identity_for_current_roots=lambda **_: identity),
                 )
+                saved_source.start()
+                self.addCleanup(saved_source.stop)
                 backend = controller._Controller__lftp
                 backend.queue.return_value = False
                 if outcome == "executor_unavailable":
@@ -20003,8 +20035,8 @@ class TestController(unittest.TestCase):
             remote_path="/remote/b", local_path="/local/b",
         )
         controller._Controller__path_pair_staging_paths["pair-b"] = "/local/b/incomplete"
-        controller._Controller__reconciled_local_path_pair_ids.add("pair-b")
-        controller._Controller__reconciled_remote_path_pair_ids.add("pair-b")
+        controller.scan_authority.local.add("pair-b")
+        controller.scan_authority.remote.add("pair-b")
         controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = ()
 
         def enqueue(file):
@@ -20058,10 +20090,10 @@ class TestController(unittest.TestCase):
         intent = controller._Controller__deferred_queue_intents[file.file_id]
         self.assertFalse(intent.joined_rescan_tokens)
 
-        ready = controller._queue_retries().scan_handoff
-        proof = controller._Controller__has_fresh_local_root_scan_proof
-        with patch.object(QueueRetryScheduler, "scan_handoff", wraps=ready) as check, \
-                patch.object(controller, "_Controller__has_fresh_local_root_scan_proof", wraps=proof) as read_proof:
+        ready = QueueRetryScheduler.scan_handoff
+        proof = controller.scans.fresh
+        with patch.object(QueueRetryScheduler, "scan_handoff", autospec=True, side_effect=ready) as check, \
+                patch.object(controller.scans, "fresh", wraps=proof) as read_proof:
             controller._Controller__process_commands()
         check.assert_called_once()
         read_proof.assert_not_called()
@@ -20070,9 +20102,9 @@ class TestController(unittest.TestCase):
         callback.on_success.assert_not_called()
 
         # Both outcomes come from the same observation when selected-root proof is eligible.
-        with patch.object(controller, "_Controller__queue_missing_root_token", return_value=("local-test-session", 1)), \
-                patch.object(QueueRetryScheduler, "scan_handoff", wraps=ready) as check, \
-                patch.object(controller, "_Controller__has_fresh_local_root_scan_proof", wraps=proof) as read_proof:
+        with patch.object(controller.scans, "missing", return_value=("local-test-session", 1)), \
+                patch.object(QueueRetryScheduler, "scan_handoff", autospec=True, side_effect=ready) as check, \
+                patch.object(controller.scans, "fresh", wraps=proof) as read_proof:
             controller._Controller__process_commands()
         check.assert_called_once()
         read_proof.assert_called_once_with(file, intent)
@@ -20099,19 +20131,19 @@ class TestController(unittest.TestCase):
             initial_fence,
         )
 
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {"pair-a": initial_fence[0]},
             "remote": {"pair-a": initial_fence[1]},
         }
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
         self.controller._Controller__process_commands()
 
         self.controller._Controller__lftp.queue.assert_not_called()
         self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
         callback.on_success.assert_not_called()
 
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {"pair-a": ("local-test-session", 1)},
             "remote": {"pair-a": ("remote-test-session", 1)},
         }
@@ -20155,17 +20187,17 @@ class TestController(unittest.TestCase):
             intent = controller._Controller__deferred_queue_intents[file.file_id]
             self.assertEqual(((local.session_token, 4), (remote.session_token, 7)), intent.rescan_generations)
 
-            tokens = controller._Controller__scan_authority_tokens = {
+            tokens = controller.scan_authority.tokens = {
                 "local": {}, "remote": {pair: (remote.session_token, 7)},
             }
-            controller._Controller__reconciled_remote_path_pair_ids.add(pair)
+            controller.scan_authority.remote.add(pair)
             controller._Controller__process_commands()
             controller._Controller__lftp.queue.assert_not_called()
 
             remote.generation = 8
             tokens["remote"][pair] = (remote.session_token, 8)
             tokens["local"][pair] = (local.session_token, 4)
-            controller._Controller__reconciled_local_path_pair_ids.add(pair)
+            controller.scan_authority.local.add(pair)
             unknown_pairs = controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot
             unknown_pairs.return_value = set()
             controller._Controller__process_commands()
@@ -20203,12 +20235,12 @@ class TestController(unittest.TestCase):
             self.assertEqual(120.0, intent.initial_scan_deadline.at)
 
             clock[0] = 96.0
-            self.controller._Controller__scan_authority_tokens = {
+            self.controller.scan_authority.tokens = {
                 "local": {"pair-a": ("local-test-session", 1)},
                 "remote": {"pair-a": ("remote-test-session", 1)},
             }
-            self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-            self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+            self.controller.scan_authority.local.add("pair-a")
+            self.controller.scan_authority.remote.add("pair-a")
             self.controller._Controller__process_commands()
 
         self.controller._Controller__lftp.queue.assert_called_once_with(
@@ -20242,12 +20274,12 @@ class TestController(unittest.TestCase):
 
             # A late authoritative result cannot resurrect or dispatch the
             # retired command.
-            self.controller._Controller__scan_authority_tokens = {
+            self.controller.scan_authority.tokens = {
                 "local": {"pair-a": ("local-test-session", 1)},
                 "remote": {"pair-a": ("remote-test-session", 1)},
             }
-            self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-            self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+            self.controller.scan_authority.local.add("pair-a")
+            self.controller.scan_authority.remote.add("pair-a")
             clock[0] = 121.0
             self.controller._Controller__process_commands()
 
@@ -20294,17 +20326,17 @@ class TestController(unittest.TestCase):
         duplicate_command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         duplicate_command.add_callback(duplicate_callback)
         self.controller.queue_command(duplicate_command)
-        with patch.object(self.controller, "_Controller__has_pending_completion_transaction", wraps=
-                          self.controller._Controller__has_pending_completion_transaction) as completion:
+        with patch("controller.controller.owns_completion_publication",
+                   wraps=owns_completion_publication) as completion:
             self.controller._Controller__process_commands()
         completion.assert_not_called()
 
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {"pair-a": ("local-test-session", 1)},
             "remote": {"pair-a": ("remote-test-session", 1)},
         }
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
         self.controller._Controller__process_commands()
 
         self.controller._Controller__local_scan_process.prioritize_scan.assert_called_once_with(
@@ -20348,7 +20380,7 @@ class TestController(unittest.TestCase):
             duplicate = Controller.Command(Controller.Command.Action.QUEUE, owner.filename)
             duplicate.add_callback(callback)
             controller.queue_command(duplicate)
-        with patch.object(controller, "_Controller__staging_queue_scan_ready", return_value=False):
+        with patch.object(QueueRetryScheduler, "staging_ready", return_value=False):
             controller._Controller__process_commands()
 
         self.assertEqual("manual", first.origin)
@@ -20454,12 +20486,12 @@ class TestController(unittest.TestCase):
         with patch.object(Controller, "_DEFERRED_INITIAL_RESCAN_TIMEOUT_IN_SECS", 0.0):
             self.controller.queue_command(command)
             self.controller._Controller__process_commands()
-            self.controller._Controller__scan_authority_tokens = {
+            self.controller.scan_authority.tokens = {
                 "local": {"pair-a": ("local-test-session", 1)},
                 "remote": {"pair-a": ("remote-test-session", 1)},
             }
-            self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-            self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+            self.controller.scan_authority.local.add("pair-a")
+            self.controller.scan_authority.remote.add("pair-a")
             self.controller._Controller__process_commands()
             self.controller._Controller__process_commands()
 
@@ -20562,22 +20594,22 @@ class TestController(unittest.TestCase):
             intent.track_joined_waiters()
             intent.accept_scan_request("rescan", 0.0)
             self._release_manual_directory_scan_readiness_fixture(file)
-            handoff = controller._queue_retries().scan_handoff
+            handoff = QueueRetryScheduler.scan_handoff
             boundaries = []
             model_reads = []
 
-            def read(current, *args, advance=False, **kwargs):
+            def read(scheduler, current, *args, advance=False, **kwargs):
                 reads = controller._Controller__model.get_file.call_count
                 if current is intent:
                     boundaries.append(advance)
                     clock[0] = 9.0 if advance else 10.0
                     self.assertIs(args[0], file)
-                result = handoff(current, *args, advance=advance, **kwargs)
+                result = handoff(scheduler, current, *args, advance=advance, **kwargs)
                 if current is intent:
                     model_reads.append(controller._Controller__model.get_file.call_count - reads)
                 return result
 
-            with patch.object(QueueRetryScheduler, "scan_handoff", side_effect=read):
+            with patch.object(QueueRetryScheduler, "scan_handoff", autospec=True, side_effect=read):
                 controller._Controller__process_commands()
 
             self.assertEqual([True, False], boundaries)
@@ -20605,9 +20637,9 @@ class TestController(unittest.TestCase):
                                      rescan_generations=(("local", 1), ("remote", 1)),
                                      joined_rescan_tokens={"local": ("local", 2)})
         controller._Controller__deferred_queue_intents.retain(intent)
-        controller._Controller__scan_authority_tokens = {"local": {pair: ("local", 2)}, "remote": {pair: ("remote", 2)}}
-        controller._Controller__reconciled_local_path_pair_ids.add(pair)
-        controller._Controller__reconciled_remote_path_pair_ids.add(pair)
+        controller.scan_authority.tokens = {"local": {pair: ("local", 2)}, "remote": {pair: ("remote", 2)}}
+        controller.scan_authority.local.add(pair)
+        controller.scan_authority.remote.add(pair)
         local, remote = MagicMock(spec=ScannerProcess), MagicMock(spec=ScannerProcess)
         for scanner, session in ((local, "local"), (remote, "remote")):
             scanner.root_scan_admission_lock = RLock()
@@ -20779,12 +20811,12 @@ class TestController(unittest.TestCase):
         self.assertTrue(intent.initial_scan_deadline.grace_consumed)
         self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
 
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {"pair-a": ("local-test-session", 1)},
             "remote": {"pair-a": ("remote-test-session", 1)},
         }
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
         self.controller._Controller__process_commands()
         self.controller._Controller__process_commands()
 
@@ -20804,7 +20836,7 @@ class TestController(unittest.TestCase):
 
         self.controller.queue_command(command)
         self.controller._Controller__process_commands()
-        self.controller._record_path_pair_scan_tokens(
+        self.controller.scan_authority.record_tokens(
             ScannerResult(
                 datetime.now(), [], scanned_path_pair_ids={"pair-a"},
                 unknown_path_pair_ids={"pair-a"}, is_scan_final=True,
@@ -20825,7 +20857,7 @@ class TestController(unittest.TestCase):
 
         self.controller.queue_command(command)
         self.controller._Controller__process_commands()
-        self.controller._record_path_pair_scan_tokens(
+        self.controller.scan_authority.record_tokens(
             ScannerResult(
                 datetime.now(), [], scanned_path_pair_ids={"pair-a"},
                 unknown_path_pair_ids={"pair-a"}, is_scan_final=True,
@@ -20876,7 +20908,7 @@ class TestController(unittest.TestCase):
                     "INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS": gate_value,
                 }
                 with patch.dict(os.environ, environment, clear=True):
-                    result = self.controller.request_full_scan()
+                    result = self.controller.scans.request_full_scan()
 
                 self.assertEqual(
                     {
@@ -20908,7 +20940,7 @@ class TestController(unittest.TestCase):
                 os.environ,
                 {"INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS": "600"},
         ):
-            result = self.controller.request_full_scan()
+            result = self.controller.scans.request_full_scan()
 
         self.assertTrue(result["accepted"])
         self.assertFalse(result["rejected"])
@@ -20936,7 +20968,7 @@ class TestController(unittest.TestCase):
                 os.environ,
                 {"INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS": "600"},
         ):
-            result = self.controller.request_full_scan()
+            result = self.controller.scans.request_full_scan()
 
         self.assertEqual("partial_dispatch", result["reason"])
         self.assertFalse(result["accepted"])
@@ -20961,7 +20993,7 @@ class TestController(unittest.TestCase):
                 os.environ,
                 {"INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS": "600"},
         ):
-            result = self.controller.request_full_scan()
+            result = self.controller.scans.request_full_scan()
 
         self.assertEqual("partial_dispatch", result["reason"])
         self.assertFalse(result["accepted"])
@@ -20984,7 +21016,7 @@ class TestController(unittest.TestCase):
                 os.environ,
                 {"INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS": "600"},
         ):
-            result = self.controller.request_full_scan()
+            result = self.controller.scans.request_full_scan()
 
         self.assertEqual("none", result["dispatch"])
         self.assertEqual("dispatch_failed", result["reason"])
@@ -21004,7 +21036,7 @@ class TestController(unittest.TestCase):
                 os.environ,
                 {"INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS": "600"},
         ):
-            result = self.controller.request_full_scan()
+            result = self.controller.scans.request_full_scan()
 
         self.assertEqual("none", result["dispatch"])
         self.assertEqual("scanner_unavailable", result["reason"])
@@ -21024,7 +21056,7 @@ class TestController(unittest.TestCase):
             generation=1, session_token="local-test-session",
         )
         missing_token_result._scan_authority_tokens_by_pair = {}
-        self.controller._record_path_pair_scan_tokens(missing_token_result, None)
+        self.controller.scan_authority.record_tokens(missing_token_result, None)
         self.controller._Controller__process_commands()
 
         self.assertNotIn(file.file_id, self.controller._Controller__deferred_queue_intents)
@@ -21044,7 +21076,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__process_commands()
         self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
 
-        self.controller._record_path_pair_scan_tokens(
+        self.controller.scan_authority.record_tokens(
             ScannerResult(
                 datetime.now(), [], scanned_path_pair_ids={"pair-a"},
                 failed=True, is_scan_final=False,
@@ -21078,7 +21110,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__local_scan_process.force_scan.assert_called_once_with(None)
         self.controller._Controller__remote_scan_process.force_scan.assert_called_once_with(None)
 
-        self.controller._record_path_pair_scan_tokens(
+        self.controller.scan_authority.record_tokens(
             ScannerResult(
                 datetime.now(), [], scanned_path_pair_ids={None},
                 failed=True, is_scan_final=True, is_targeted_scan=False,
@@ -21111,7 +21143,7 @@ class TestController(unittest.TestCase):
 
         self.controller.queue_command(command)
         self.controller._Controller__process_commands()
-        self.controller._record_path_pair_scan_tokens(
+        self.controller.scan_authority.record_tokens(
             ScannerResult(
                 datetime.now(), [], scanned_path_pair_ids={"pair-a"},
                 failed=True, is_scan_final=False, generation=0,
@@ -21180,7 +21212,7 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(command)
         self.controller._Controller__process_commands()
         for scanned_pair_ids in ({None}, {"pair-b"}):
-            self.controller._record_path_pair_scan_tokens(
+            self.controller.scan_authority.record_tokens(
                 ScannerResult(
                     datetime.now(), [], scanned_path_pair_ids=scanned_pair_ids,
                     failed=True, is_scan_final=False, generation=1,
@@ -21213,9 +21245,9 @@ class TestController(unittest.TestCase):
 
     def test_initial_ready_then_collision_uses_a_fresh_second_scan_fence(self):
         file = self._seed_manual_directory_scan_readiness_fixture()
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
+        self.controller.scan_authority.tokens = {
             "local": {"pair-a": ("local-test-session", 1)},
             "remote": {"pair-a": ("remote-test-session", 1)},
         }
@@ -21261,13 +21293,13 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__lftp.queue.assert_not_called()
 
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {"pair-a": ("local-test-session", 2)},
             "remote": {"pair-a": ("remote-test-session", 2)},
         }
         collision.return_value = False
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
         self.controller._Controller__process_commands()
 
         self.controller._Controller__lftp.queue.assert_called_once_with(
@@ -21293,8 +21325,8 @@ class TestController(unittest.TestCase):
             "pair-a": SimpleNamespace(remote_path="/remote", local_path="/local")
         }
         self.controller._Controller__path_pair_staging_paths = {"pair-a": "/local/incomplete"}
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = True
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = set()
         callback = MagicMock()
@@ -21328,8 +21360,8 @@ class TestController(unittest.TestCase):
             "pair-a": SimpleNamespace(remote_path="/remote", local_path="/local")
         }
         self.controller._Controller__path_pair_staging_paths = {"pair-a": "/local/incomplete"}
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
         self.controller._Controller__persist.stopped_file_names.add(file.file_id)
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = True
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = set()
@@ -21560,19 +21592,19 @@ class TestController(unittest.TestCase):
             if interrupt == "unproven_selected_root":
                 model_file = controller._Controller__model.get_file(file.file_id)
                 builder = controller._Controller__model_builder
-                source = controller._Controller__current_local_root_scan_proof(model_file, allow_reconciled=True)
+                source = controller.scans.proof(model_file, allow_reconciled=True)
                 self.assertIsNotNone(source)
                 builder.adopt_local_root_scan_sources({})
-                self.assertIsNone(controller._Controller__current_local_root_scan_proof(
+                self.assertIsNone(controller.scans.proof(
                     model_file, allow_reconciled=True,
                 ))
                 controller._Controller__process_commands()
                 assert_original_pending()
                 builder.adopt_local_root_scan_sources({file.file_id: source})
-                controller._Controller__reconciled_remote_path_pair_ids.remove(pair_id)
+                controller.scan_authority.remote.remove(pair_id)
                 controller._Controller__process_commands()
                 assert_original_pending()
-                controller._Controller__reconciled_remote_path_pair_ids.add(pair_id)
+                controller.scan_authority.remote.add(pair_id)
                 self.assertNotEqual("queued", local.priority_state(pair_id))
                 self.assertNotEqual("queued", remote.priority_state(pair_id))
             elif interrupt in ("newer_local_scan", "newer_local_scan_on_handoff", "newer_local_scan_during_preflight"):
@@ -21584,14 +21616,14 @@ class TestController(unittest.TestCase):
                     admit_newer_local_scan()
                     controller._Controller__process_commands()
                 elif interrupt == "newer_local_scan_on_handoff":
-                    record = controller._record_authority_handoff_breadcrumb
+                    record = controller.queue_events.handoff
 
                     def admit_between_enqueue_and_drain(*args, **kwargs):
                         record(*args, **kwargs)
                         if kwargs.get("event") == "intent_reenqueued":
                             admit_newer_local_scan()
 
-                    with patch.object(controller, "_record_authority_handoff_breadcrumb",
+                    with patch.object(controller.queue_events, "handoff",
                                       side_effect=admit_between_enqueue_and_drain):
                         controller._Controller__process_commands()
                     self.assertEqual(local.generation, 2)
@@ -21599,7 +21631,7 @@ class TestController(unittest.TestCase):
                     exclusions = controller._Controller__transfer_exclude_patterns
 
                     def admit_during_preflight(*args, **kwargs):
-                        self.assertTrue(controller.is_path_pair_reconciled(pair_id))
+                        self.assertTrue(controller.scans.reconciled(pair_id))
                         admit_newer_local_scan()
                         return exclusions(*args, **kwargs)
 
@@ -21636,8 +21668,8 @@ class TestController(unittest.TestCase):
                 expected_local_generation = expected_remote_generation = 2
             accepted = controller._Controller__model.get_file(file.file_id)
             self.assertTrue(accepted.local_present)
-            self.assertTrue(controller.is_path_pair_reconciled(pair_id))
-            source = controller._Controller__current_local_root_scan_proof(accepted, allow_reconciled=True)
+            self.assertTrue(controller.scans.reconciled(pair_id))
+            source = controller.scans.proof(accepted, allow_reconciled=True)
             self.assertIsNotNone(source)
             self.assertEqual((local.session_token, expected_local_generation), source[1:])
             if interrupt in ("superseded_dispatch", "superseded_after_install"):
@@ -21675,7 +21707,7 @@ class TestController(unittest.TestCase):
                 return
             if interrupt == "superseded_intent":
                 intents = controller._Controller__deferred_queue_intents
-                proof = controller._Controller__current_local_root_scan_proof
+                proof = controller.scans.proof
                 retired = []
 
                 def retire_inside_fence(*args, **kwargs):
@@ -21689,7 +21721,7 @@ class TestController(unittest.TestCase):
                             retired.append(intents.discard(original_intent))
                     return result
 
-                with patch.object(controller, "_Controller__current_local_root_scan_proof",
+                with patch.object(controller.scans, "proof",
                                   side_effect=retire_inside_fence):
                     controller._Controller__process_commands()
                 self.assertEqual([True], retired)
@@ -21707,14 +21739,14 @@ class TestController(unittest.TestCase):
                 duplicate_callback.on_failure.side_effect = lambda *_: delivered.append("queue")
                 callback.on_failure.side_effect = lambda *_: controller.queue_command(stop)
                 clock = [time.monotonic()]
-                handoff = controller._queue_retries().scan_handoff
+                handoff = QueueRetryScheduler.scan_handoff
 
                 def expire_when_carrier_reenters(*args, **kwargs):
                     if not kwargs.get("advance"):
                         clock[0] = original_http_deadline
                     return handoff(*args, **kwargs)
 
-                with patch.object(QueueRetryScheduler, "scan_handoff",
+                with patch.object(QueueRetryScheduler, "scan_handoff", autospec=True,
                                   side_effect=expire_when_carrier_reenters), \
                         patch("controller.controller.time.monotonic", side_effect=lambda: clock[0]):
                     controller._Controller__process_commands()
@@ -21727,8 +21759,8 @@ class TestController(unittest.TestCase):
                 return
             if expire_at_reservation:
                 clock = [time.monotonic()]
-                proof = controller._Controller__current_local_root_scan_proof
-                handoff = controller._queue_retries().scan_handoff
+                proof = controller.scans.proof
+                handoff = QueueRetryScheduler.scan_handoff
                 reserving = False
 
                 def observe_handoff(*args, **kwargs):
@@ -21753,8 +21785,8 @@ class TestController(unittest.TestCase):
                     self.assertFalse(remote.root_scan_admission_lock._is_owned())
                     return expire(now)
 
-                with patch.object(QueueRetryScheduler, "scan_handoff", side_effect=observe_handoff), \
-                        patch.object(controller, "_Controller__current_local_root_scan_proof", side_effect=cross_deadline), \
+                with patch.object(QueueRetryScheduler, "scan_handoff", autospec=True, side_effect=observe_handoff), \
+                        patch.object(controller.scans, "proof", side_effect=cross_deadline), \
                         patch.object(original_intent, "expire_joined_waiters", side_effect=expire_outside_scan_locks), \
                         patch("controller.controller.time.monotonic", side_effect=lambda: clock[0]):
                     controller._Controller__process_commands()
@@ -21786,8 +21818,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__path_pair_staging_paths = {
             pair_id: "/local/incomplete"
         }
-        self.controller._Controller__reconciled_local_path_pair_ids.add(pair_id)
-        self.controller._Controller__reconciled_remote_path_pair_ids.add(pair_id)
+        self.controller.scan_authority.local.add(pair_id)
+        self.controller.scan_authority.remote.add(pair_id)
         # Keep this integration fixture focused on production intake and Queue
         # readiness; diagnostic breadcrumbs are covered by their own tests.
         self.controller._Controller__context.breadcrumb_trace = SimpleNamespace(
@@ -21822,14 +21854,14 @@ class TestController(unittest.TestCase):
         self.assertIsNotNone(remote_result)
         self.assertEqual(local_process.session_token, local_result.session_token)
         self.assertEqual(remote_process.session_token, remote_result.session_token)
-        self.controller._record_path_pair_scan_tokens(local_result, remote_result)
+        self.controller.scan_authority.record_tokens(local_result, remote_result)
         self.assertEqual(
             (local_process.session_token, 1),
-            self.controller._Controller__scan_authority_tokens["local"][pair_id],
+            self.controller.scan_authority.tokens["local"][pair_id],
         )
         self.assertEqual(
             (remote_process.session_token, 1),
-            self.controller._Controller__scan_authority_tokens["remote"][pair_id],
+            self.controller.scan_authority.tokens["remote"][pair_id],
         )
 
         file = ModelFile("sample-directory", True)
@@ -21874,7 +21906,7 @@ class TestController(unittest.TestCase):
             pair_id: SimpleNamespace(remote_path="/remote", local_path="/local"),
         }
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = set()
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {
                 pair_id: (local_process.session_token, 2),
                 other_pair_id: (local_process.session_token, 2),
@@ -21928,9 +21960,9 @@ class TestController(unittest.TestCase):
             local_result._scan_authority_tokens_by_pair[pair_id],
         )
 
-        self.controller._record_path_pair_scan_tokens(local_result, remote_result)
-        self.controller._Controller__reconciled_local_path_pair_ids = {pair_id}
-        self.controller._Controller__reconciled_remote_path_pair_ids = {pair_id}
+        self.controller.scan_authority.record_tokens(local_result, remote_result)
+        self.controller.scan_authority.local = {pair_id}
+        self.controller.scan_authority.remote = {pair_id}
         command = Controller.Command(Controller.Command.Action.QUEUE, "selected")
         intent = DeferredQueueIntent(
             command, "selected", pair_id, phase="initial_rescan", rescan_requested=True,
@@ -21942,23 +21974,23 @@ class TestController(unittest.TestCase):
 
         self.assertEqual(
             (local_process.session_token, 3),
-            self.controller._Controller__scan_authority_tokens["local"][pair_id],
+            self.controller.scan_authority.tokens["local"][pair_id],
         )
         self.assertEqual(
             (remote_process.session_token, 7),
-            self.controller._Controller__scan_authority_tokens["remote"][pair_id],
+            self.controller.scan_authority.tokens["remote"][pair_id],
         )
         self.assertIsNone(unrelated_intent.rescan_failure_reason)
         self.assertEqual(
             (local_process.session_token, 2),
-            self.controller._Controller__scan_authority_tokens["local"].get(other_pair_id),
+            self.controller.scan_authority.tokens["local"].get(other_pair_id),
         )
         self.assertTrue(self.controller._queue_retries().scan_handoff(intent))
 
         # A newer receipt for a sibling cannot stand in for the selected pair.
         # Alter the exact accepted result after real ScannerProcess intake and
         # check that the decision and the diagnostic describe the same token.
-        tokens = self.controller._Controller__scan_authority_tokens["remote"]
+        tokens = self.controller.scan_authority.tokens["remote"]
         accepted = tokens.pop(pair_id)
         tokens[other_pair_id] = accepted
         check_ready = self.controller._queue_retries().scan_handoff
@@ -21993,7 +22025,7 @@ class TestController(unittest.TestCase):
     def test_partial_scanner_authority_never_advances_unknown_or_unproven_pair(self):
         pair_id = "pair-a"
         session_token = "local-session"
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {pair_id: (session_token, 2)}, "remote": {},
         }
         partial_unknown = ScannerResult(
@@ -22004,10 +22036,10 @@ class TestController(unittest.TestCase):
         partial_unknown._scan_authority_tokens_by_pair = {
             pair_id: (session_token, 3),
         }
-        self.controller._record_path_pair_scan_tokens(partial_unknown, None)
+        self.controller.scan_authority.record_tokens(partial_unknown, None)
         self.assertEqual(
             (session_token, 2),
-            self.controller._Controller__scan_authority_tokens["local"][pair_id],
+            self.controller.scan_authority.tokens["local"][pair_id],
         )
 
         partial_without_token = ScannerResult(
@@ -22015,10 +22047,10 @@ class TestController(unittest.TestCase):
             completed_path_pair_ids={pair_id}, is_progress=True, is_scan_final=False,
             generation=4, session_token=session_token,
         )
-        self.controller._record_path_pair_scan_tokens(partial_without_token, None)
+        self.controller.scan_authority.record_tokens(partial_without_token, None)
         self.assertEqual(
             (session_token, 2),
-            self.controller._Controller__scan_authority_tokens["local"][pair_id],
+            self.controller.scan_authority.tokens["local"][pair_id],
         )
 
     def test_queue_scoped_rescan_inline_priority_publishes_fresh_successor(self):
@@ -22118,8 +22150,8 @@ class TestController(unittest.TestCase):
         remote_result = _pop_scan_updates(self.controller, "remote", remote_process)
         self.assertIsNotNone(local_result)
         self.assertIsNotNone(remote_result)
-        self.controller._record_path_pair_reconciliation({pair_id}, {pair_id})
-        self.controller._record_path_pair_scan_tokens(local_result, remote_result)
+        self.controller.scan_authority.reconcile({pair_id}, {pair_id})
+        self.controller.scan_authority.record_tokens(local_result, remote_result)
         self.assertEqual(1, local_process.generation)
         self.assertEqual(1, remote_process.generation)
 
@@ -22178,8 +22210,8 @@ class TestController(unittest.TestCase):
         self.assertIsNotNone(remote_result)
         self.assertEqual(3, local_result.generation)
         self.assertEqual(3, remote_result.generation)
-        self.controller._record_path_pair_reconciliation({pair_id}, {pair_id})
-        self.controller._record_path_pair_scan_tokens(local_result, remote_result)
+        self.controller.scan_authority.reconcile({pair_id}, {pair_id})
+        self.controller.scan_authority.record_tokens(local_result, remote_result)
 
         self.assertTrue(self.controller._queue_retries().scan_handoff(intent))
         self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
@@ -22209,8 +22241,8 @@ class TestController(unittest.TestCase):
         ))
         old_result = _pop_scan_updates(self.controller, "local", old_process)
         self.assertIsNotNone(old_result)
-        self.controller._record_path_pair_scan_tokens(old_result, None)
-        old_authority = self.controller._Controller__scan_authority_tokens["local"][pair_id]
+        self.controller.scan_authority.record_tokens(old_result, None)
+        old_authority = self.controller.scan_authority.tokens["local"][pair_id]
 
         replacement_process._ScannerProcess__publish_result(ScannerResult(
             datetime.now(), [root], scanned_path_pair_ids={pair_id},
@@ -22223,7 +22255,7 @@ class TestController(unittest.TestCase):
         self.assertIsNone(_pop_scan_updates(self.controller, "local", replacement_process))
         accumulator = self.controller._Controller__progressive_local_scan_state
         self.assertEqual(replacement_process.session_token, accumulator.session_token)
-        self.assertEqual(old_authority, self.controller._Controller__scan_authority_tokens["local"][pair_id])
+        self.assertEqual(old_authority, self.controller.scan_authority.tokens["local"][pair_id])
 
     def test_mixed_progressive_generations_do_not_advance_untouched_pair(self):
         session_token = "local-mixed-generation-session"
@@ -22246,7 +22278,7 @@ class TestController(unittest.TestCase):
         # B is the authority captured immediately before the cleanup fence.
         first_b = accumulator.apply([final_result(pair_b, 1)])
         self.assertIsNotNone(first_b)
-        self.controller._record_path_pair_scan_tokens(first_b, None)
+        self.controller.scan_authority.record_tokens(first_b, None)
 
         # A targeted generation-2 event is drained alongside B's still-current
         # generation-1 completion. The aggregate generation is 2, but B must
@@ -22263,13 +22295,13 @@ class TestController(unittest.TestCase):
         self.assertEqual(
             (session_token, 2), mixed._scan_authority_tokens_by_pair[pair_a],
         )
-        self.controller._record_path_pair_scan_tokens(mixed, None)
-        self.controller._Controller__scan_authority_tokens["remote"] = {
+        self.controller.scan_authority.record_tokens(mixed, None)
+        self.controller.scan_authority.tokens["remote"] = {
             pair_b: ("remote-mixed-generation-session", 2),
         }
         self.assertEqual(
             (session_token, 1),
-            self.controller._Controller__scan_authority_tokens["local"][pair_b],
+            self.controller.scan_authority.tokens["local"][pair_b],
         )
 
         file = ModelFile("sample-directory", True)
@@ -22279,8 +22311,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__path_pairs_by_id = {
             pair_b: SimpleNamespace(remote_path="/remote", local_path="/local")
         }
-        self.controller._Controller__reconciled_local_path_pair_ids.add(pair_b)
-        self.controller._Controller__reconciled_remote_path_pair_ids.add(pair_b)
+        self.controller.scan_authority.local.add(pair_b)
+        self.controller.scan_authority.remote.add(pair_b)
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = False
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         intent = DeferredQueueIntent(
@@ -22310,10 +22342,10 @@ class TestController(unittest.TestCase):
             "pair-a": SimpleNamespace(remote_path="/remote", local_path="/local")
         }
         self.controller._Controller__path_pair_staging_paths = {"pair-a": "/local/incomplete"}
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = False
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {"pair-a": ("local-test-session", 1)},
             "remote": {"pair-a": ("remote-test-session", 1)},
         }
@@ -22352,8 +22384,8 @@ class TestController(unittest.TestCase):
             "pair-a": SimpleNamespace(remote_path="/remote", local_path="/local")
         }
         self.controller._Controller__path_pair_staging_paths = {"pair-a": "/local/incomplete"}
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = False
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         self.controller._Controller__deferred_queue_intents.retain(DeferredQueueIntent(
@@ -22364,7 +22396,7 @@ class TestController(unittest.TestCase):
         ))
         # These are authoritative sets but only acknowledge a scan that began
         # before the cleanup request.  They must not satisfy this intent.
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {"pair-a": ("local-test-session", 4)},
             "remote": {"pair-a": ("remote-test-session", 7)},
         }
@@ -22373,7 +22405,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.queue.assert_not_called()
         self.assertIn(file.file_id, self.controller._Controller__deferred_queue_intents)
 
-        self.controller._record_path_pair_scan_tokens(
+        self.controller.scan_authority.record_tokens(
             ScannerResult(
                 datetime.now(), [], scanned_path_pair_ids={"pair-a"}, generation=5,
                 session_token="local-test-session",
@@ -22404,8 +22436,8 @@ class TestController(unittest.TestCase):
             "pair-a": SimpleNamespace(remote_path="/remote", local_path="/local")
         }
         self.controller._Controller__path_pair_staging_paths = {"pair-a": "/local/incomplete"}
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = True
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = set()
         self.controller._Controller__local_scan_process.prioritize_scan.side_effect = RuntimeError("scan priority failed")
@@ -22433,8 +22465,8 @@ class TestController(unittest.TestCase):
             "pair-a": SimpleNamespace(remote_path="/remote", local_path="/local")
         }
         self.controller._Controller__path_pair_staging_paths = {"pair-a": "/local/incomplete"}
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = True
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = {
             file.file_id,
@@ -22526,9 +22558,9 @@ class TestController(unittest.TestCase):
                                local_path=final, enabled=True),
         }
         self.controller._Controller__path_pair_staging_paths = {"pair-a": staging}
-        self.controller._Controller__reconciled_remote_path_pair_ids = {"pair-a"}
-        self.controller._Controller__reconciled_local_path_pair_ids = {"pair-a"}
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.remote = {"pair-a"}
+        self.controller.scan_authority.local = {"pair-a"}
+        self.controller.scan_authority.tokens = {
             "local": {"pair-a": ("local-test-session", 0)},
             "remote": {"pair-a": ("remote-test-session", 0)},
         }
@@ -22546,11 +22578,11 @@ class TestController(unittest.TestCase):
         while collisions.preparation is not None:
             wait([collisions.preparation.future], timeout=5)
             self.assertTrue(collisions.preparation.future.done())
-            self.controller._Controller__settle_collision_preparation()
+            self.controller._Controller__join_command_proofs()
         if collisions.settlement is not None:
             wait([collisions.settlement.attempt], timeout=5)
             self.assertTrue(collisions.settlement.attempt.done())
-            self.controller._Controller__harvest_collision_settlement()
+            self.controller._Controller__join_command_proofs()
 
     def _drive_incomplete_collision_batch(self, root, intent):
         outcome = None
@@ -22661,9 +22693,9 @@ class TestController(unittest.TestCase):
         self.assertFalse(builder.has_unresolved_staging_collision(root.file_id))
         self.assertEqual(("nested/complete.bin", "nested/final-only.bin"),
                          builder.get_trusted_final_leaf_paths(root.file_id))
-        self.controller._Controller__reconciled_remote_path_pair_ids = {"pair-a"}
-        self.controller._Controller__reconciled_local_path_pair_ids = {"pair-a"}
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.remote = {"pair-a"}
+        self.controller.scan_authority.local = {"pair-a"}
+        self.controller.scan_authority.tokens = {
             "local": {"pair-a": ("local-test-session", 1)},
             "remote": {"pair-a": ("remote-test-session", 1)},
         }
@@ -22992,8 +23024,8 @@ class TestController(unittest.TestCase):
             self.controller._Controller__model.get_file.return_value = file
             self.controller._Controller__path_pairs_by_id = {pair.id: pair}
             self.controller._Controller__path_pair_staging_paths = {pair.id: staging}
-            self.controller._Controller__reconciled_local_path_pair_ids.add(pair.id)
-            self.controller._Controller__reconciled_remote_path_pair_ids.add(pair.id)
+            self.controller.scan_authority.local.add(pair.id)
+            self.controller.scan_authority.remote.add(pair.id)
             self.controller._Controller__persist.stopped_file_names.add(file.file_id)
             collision = self.controller._Controller__model_builder.has_unresolved_staging_collision
             collision.return_value = True
@@ -23034,9 +23066,9 @@ class TestController(unittest.TestCase):
             self.assertEqual("rescan", deferred_intent.phase)
 
             collision.return_value = False
-            self.controller._Controller__reconciled_local_path_pair_ids.add(pair.id)
-            self.controller._Controller__reconciled_remote_path_pair_ids.add(pair.id)
-            self.controller._Controller__scan_authority_tokens = {
+            self.controller.scan_authority.local.add(pair.id)
+            self.controller.scan_authority.remote.add(pair.id)
+            self.controller.scan_authority.tokens = {
                 "local": {pair.id: ("local-test-session", 1)},
                 "remote": {pair.id: ("remote-test-session", 1)},
             }
@@ -23058,7 +23090,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(b"complete", Path(base, "release", "legacy", "extra.bin").read_bytes())
 
     def _seed_queue_collision_worker_authority(self, pair_id, size):
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {pair_id: ("local-test-session", 0)},
             "remote": {pair_id: ("remote-test-session", 0)},
         }
@@ -23097,8 +23129,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__is_explicitly_stopped = MagicMock(return_value=False)
         self.controller._Controller__path_pairs_by_id = {pair.id: pair}
         self.controller._Controller__path_pair_staging_paths = {pair.id: staging}
-        self.controller._Controller__reconciled_local_path_pair_ids.add(pair.id)
-        self.controller._Controller__reconciled_remote_path_pair_ids.add(pair.id)
+        self.controller.scan_authority.local.add(pair.id)
+        self.controller.scan_authority.remote.add(pair.id)
         self.controller._collisions.lock = Lock()
         self.controller._collisions.cancelled = threading.Event()
         future = Future()
@@ -23192,7 +23224,7 @@ class TestController(unittest.TestCase):
         intent.rescan_generations = (
             ("local-test-session", 0), ("remote-test-session", 0),
         )
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {file.path_pair_id: ("local-test-session", 1)},
             "remote": {file.path_pair_id: ("remote-test-session", 1)},
         }
@@ -23229,11 +23261,11 @@ class TestController(unittest.TestCase):
             rescan_requested=True,
             rescan_generations=(("local-session", 0), ("remote-session", 0)),
         )
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             "local": {}, "remote": {file.path_pair_id: ("remote-session", 1)},
         }
         proof = MagicMock(return_value=True)
-        self.controller._Controller__has_fresh_local_root_scan_proof = proof
+        self.controller.scans.fresh = proof
 
         self.assertFalse(self.controller._queue_retries().scan_handoff(
             intent, file, allow_recoverable_local_root_proof=True,
@@ -23250,7 +23282,7 @@ class TestController(unittest.TestCase):
         intent.rescan_generations = (
             ("local-test-session", 0), ("remote-test-session", 0),
         )
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.tokens = {
             # The exact-root proof is allowed to replace only the missing
             # local pair acknowledgement; remote authority remains fresh.
             "local": {},
@@ -23260,7 +23292,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__local_scan_process.generation = 1
         self.controller._Controller__remote_scan_process.session_token = "remote-test-session"
         self.controller._Controller__remote_scan_process.generation = 1
-        self.controller._Controller__has_fresh_local_root_scan_proof = MagicMock(return_value=True)
+        self.controller.scans.fresh = MagicMock(return_value=True)
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = False
         self.controller._Controller__is_explicitly_stopped = MagicMock(
             side_effect=[False, False],
@@ -23278,7 +23310,7 @@ class TestController(unittest.TestCase):
             retained = self.controller._Controller__deferred_queue_intents.get(file.file_id)
             self.assertIsNotNone(retained)
             self.assertEqual("collision", retained.phase)
-            self.controller._Controller__has_fresh_local_root_scan_proof.assert_called()
+            self.controller.scans.fresh.assert_called()
             self.assertIsNotNone(self.controller._collisions.claim)
             self.assertTrue(os.path.exists(claimed))
             self.assertTrue(os.path.exists(sidecar))
@@ -23399,8 +23431,8 @@ class TestController(unittest.TestCase):
             "pair-a": SimpleNamespace(remote_path="/remote", local_path="/local"),
         }
         self.controller._Controller__path_pair_staging_paths = {"pair-a": "/local/incomplete"}
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = True
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = set()
         self.controller._Controller__is_explicitly_stopped = MagicMock(
@@ -23476,8 +23508,8 @@ class TestController(unittest.TestCase):
             self.controller._Controller__model.get_file.return_value = file
             self.controller._Controller__path_pairs_by_id = {pair.id: pair}
             self.controller._Controller__path_pair_staging_paths = {pair.id: staging}
-            self.controller._Controller__reconciled_local_path_pair_ids.add(pair.id)
-            self.controller._Controller__reconciled_remote_path_pair_ids.add(pair.id)
+            self.controller.scan_authority.local.add(pair.id)
+            self.controller.scan_authority.remote.add(pair.id)
             self.controller._Controller__persist.stopped_file_names.add(file.file_id)
             self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = True
             self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = {
@@ -23567,8 +23599,8 @@ class TestController(unittest.TestCase):
             self.controller._Controller__model.get_file.return_value = file
             self.controller._Controller__path_pairs_by_id = {pair.id: pair}
             self.controller._Controller__path_pair_staging_paths = {pair.id: staging}
-            self.controller._Controller__reconciled_local_path_pair_ids.add(pair.id)
-            self.controller._Controller__reconciled_remote_path_pair_ids.add(pair.id)
+            self.controller.scan_authority.local.add(pair.id)
+            self.controller.scan_authority.remote.add(pair.id)
             # Queue began with an existing stopped marker; this is the path
             # that must not be allowed to resume after a failed Stop restore.
             self.controller._Controller__persist.stopped_file_names.add(file.file_id)
@@ -23760,7 +23792,7 @@ class TestController(unittest.TestCase):
         flow_id = self.controller.events.flow("sample-file", 7)
 
         self.assertIsNotNone(flow_id)
-        self.controller._Controller__queue_trace().exclusion(
+        self.controller.queue_events.trace().exclusion(
             "sample-file",
             "queue_dispatch",
             {
@@ -23804,7 +23836,7 @@ class TestController(unittest.TestCase):
         }
 
         for event, details_factory in factories.items():
-            self.controller._Controller__queue_trace().exclusion(
+            self.controller.queue_events.trace().exclusion(
                 "sample-directory",
                 event,
                 details_factory,
@@ -23960,8 +23992,8 @@ class TestController(unittest.TestCase):
         file = ModelFile("release", True)
         file.remote_size = 100
         self.controller._Controller__model.get_file.return_value = file
-        self.controller._Controller__reconciled_local_path_pair_ids = {None}
-        self.controller._Controller__reconciled_remote_path_pair_ids = {None}
+        self.controller.scan_authority.local = {None}
+        self.controller.scan_authority.remote = {None}
         self.controller._transfer_settings.exclude_patterns = "*.nfo"
         self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = (
             "E06.mkv",
@@ -23984,7 +24016,7 @@ class TestController(unittest.TestCase):
         file.path_pair_id = "pair-a"
         root = SystemFile("selected", 1, True)
         root.path_pair_id = "pair-a"
-        self.controller._Controller__reconciled_remote_path_pair_ids = {"pair-a"}
+        self.controller.scan_authority.remote = {"pair-a"}
         authority = ["local-session", 3, 2]
         source = [root, "local-session", 2]
         self.controller._Controller__local_scan_process = SimpleNamespace(
@@ -24001,7 +24033,7 @@ class TestController(unittest.TestCase):
                     has_current_local_root_scan_proof=lambda *_args, **_kwargs: result,
                 )
                 self.controller._Controller__model_builder = builder
-                self.assertFalse(self.controller._Controller__has_current_local_root_scan_proof(file))
+                self.assertFalse(self.controller.scans.has_proof(file))
 
         comparisons = []
 
@@ -24014,18 +24046,18 @@ class TestController(unittest.TestCase):
             has_current_local_root_scan_proof=accepted_proof,
         )
         self.controller._Controller__model_builder = builder
-        self.assertTrue(self.controller._Controller__has_current_local_root_scan_proof(file))
+        self.assertTrue(self.controller.scans.has_proof(file))
         self.assertEqual([("local-session", 2, root)], comparisons)
 
         # A completed root from A's generation remains current across a newer
         # unrelated global generation, while newer A work immediately raises
         # A's pair floor and makes that same old root ineligible.
         authority[:] = ["local-session", 3, 3]
-        self.assertFalse(self.controller._Controller__has_current_local_root_scan_proof(file))
+        self.assertFalse(self.controller.scans.has_proof(file))
         authority[:] = ["local-session", 1, 0]
-        self.assertFalse(self.controller._Controller__has_current_local_root_scan_proof(file))
+        self.assertFalse(self.controller.scans.has_proof(file))
         authority[:] = ["new-session", 3, 2]
-        self.assertFalse(self.controller._Controller__has_current_local_root_scan_proof(file))
+        self.assertFalse(self.controller.scans.has_proof(file))
 
         authority[:] = ["local-session", 3, 2]
         intent = SimpleNamespace(
@@ -24051,7 +24083,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__progressive_local_scan_state.current_root_scan_source_with_proof = counted_source
         self.controller._Controller__model_builder.has_current_local_root_scan_proof = counted_builder_proof
         proof_diagnostic = {}
-        self.assertTrue(self.controller._Controller__has_fresh_local_root_scan_proof(
+        self.assertTrue(self.controller.scans.fresh(
             file, intent, proof_diagnostic,
         ))
         self.assertEqual({"snapshot": 1, "source": 1, "builder": 1}, calls)
@@ -24073,17 +24105,17 @@ class TestController(unittest.TestCase):
             def update(self, *_args, **_kwargs):
                 raise RuntimeError("diagnostic write failed")
 
-        self.assertTrue(self.controller._Controller__has_fresh_local_root_scan_proof(
+        self.assertTrue(self.controller.scans.fresh(
             file, intent, UnwritableDiagnostic(),
         ))
         self.assertEqual({"snapshot": 2, "source": 2, "builder": 2}, calls)
-        self.assertTrue(self.controller._Controller__has_fresh_local_root_scan_proof(file, intent))
+        self.assertTrue(self.controller.scans.fresh(file, intent))
         self.assertEqual({"snapshot": 3, "source": 3, "builder": 3}, calls)
         intent.rescan_generations = (("local-session", 2), ("remote-session", 1))
-        self.assertFalse(self.controller._Controller__has_fresh_local_root_scan_proof(file, intent))
+        self.assertFalse(self.controller.scans.fresh(file, intent))
         source[:] = [root, "stale-session", object()]
         rejection_diagnostic = {}
-        self.assertIsNone(self.controller._Controller__current_local_root_scan_proof(
+        self.assertIsNone(self.controller.scans.proof(
             file, rejection_diagnostic,
         ))
         self.assertEqual("run_mismatch", rejection_diagnostic["reason"])
@@ -24159,8 +24191,8 @@ class TestController(unittest.TestCase):
             staging_id = ModelFile.build_file_id("stage-root", healthy_pair_id)
             blocked_remote_id = ModelFile.build_file_id("unreadable-root", blocked_pair_id)
             self.assertEqual(set(), controller._Controller__model.get_file_ids())
-            self.assertFalse(Controller.is_path_pair_reconciled(controller, healthy_pair_id))
-            self.assertFalse(Controller.is_path_pair_reconciled(controller, blocked_pair_id))
+            self.assertFalse(controller.scans.reconciled(healthy_pair_id))
+            self.assertFalse(controller.scans.reconciled(blocked_pair_id))
             self.assertFalse(hasattr(controller, "_Controller__scan_authority_snapshot"))
 
             remote_process.run_loop()
@@ -24334,7 +24366,7 @@ class TestController(unittest.TestCase):
             _, remote_only_inventory = builder.local_library_inventory_snapshot()
             self.assertEqual("stale", remote_only_inventory[blocked_pair_id].state)
 
-            authority_tokens = controller._Controller__scan_authority_tokens
+            authority_tokens = controller.scan_authority.tokens
             standing_local_token = authority_tokens["local"][healthy_pair_id]
             standing_remote_token = authority_tokens["remote"][healthy_pair_id]
             selected_remote_root = os.path.normcase(os.path.abspath(
@@ -24510,7 +24542,7 @@ class TestController(unittest.TestCase):
             # root merely because the scanner's global generation advances.
             selected_staging_root = controller._Controller__model.get_file(staging_id)
             self.assertIsNotNone(selected_staging_root)
-            self.assertTrue(controller._Controller__has_current_local_root_scan_proof(selected_staging_root))
+            self.assertTrue(controller.scans.has_proof(selected_staging_root))
             accepted_staging_proof = local_process.root_scan_authority_snapshot(healthy_pair_id)
             accepted_staging_source = controller._Controller__progressive_local_scan_state.\
                 current_root_scan_source_with_proof(healthy_pair_id, "stage-root")
@@ -24523,10 +24555,10 @@ class TestController(unittest.TestCase):
             self.assertGreater(
                 local_process.root_scan_authority_snapshot(blocked_pair_id)[2], accepted_staging_proof[2],
             )
-            self.assertTrue(controller._Controller__has_current_local_root_scan_proof(selected_staging_root))
+            self.assertTrue(controller.scans.has_proof(selected_staging_root))
             for _cycle in range(5):
                 updater.update()
-            self.assertTrue(controller._Controller__has_current_local_root_scan_proof(selected_staging_root))
+            self.assertTrue(controller.scans.has_proof(selected_staging_root))
 
             retained_summary = controller.get_model_summary()
             retained_pairs = {item["path_pair_id"]: item for item in retained_summary["path_pairs"]}
@@ -24631,7 +24663,7 @@ class TestController(unittest.TestCase):
                 a3_generation, local_process.root_scan_authority_snapshot(healthy_pair_id)[2],
             )
             self.assertTrue(local_process.has_pending_results())
-            self.assertFalse(controller._Controller__has_current_local_root_scan_proof(selected_staging_root))
+            self.assertFalse(controller.scans.has_proof(selected_staging_root))
             local_process.prioritize_scan(blocked_pair_id, require_successor=True)
             local_process.run_loop()
             self.assertGreater(local_process.generation, a3_generation)
@@ -24641,7 +24673,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(
                 local_process.generation, local_process.root_scan_authority_snapshot(blocked_pair_id)[2],
             )
-            self.assertFalse(controller._Controller__has_current_local_root_scan_proof(selected_staging_root))
+            self.assertFalse(controller.scans.has_proof(selected_staging_root))
 
     def test_confirmed_nested_delete_does_not_re_adopt_a_queued_predelete_scan(self):
         pair_id = "delete-target-pair"
@@ -24717,7 +24749,7 @@ class TestController(unittest.TestCase):
                 for event in stale_results
             ))
             os.unlink(deleted_path)
-            controller._Controller__complete_delete_local_lifecycle(
+            controller._command_completions().delete_local(
                 deleted_id, pair_id, "deleted.bin", os.path.join("release", "deleted.bin"),
             )
             pruned_root = next(
@@ -24819,8 +24851,8 @@ class TestController(unittest.TestCase):
             self.assertIn(baseline_both_id, baseline_model.get_file_ids())
             self.assertTrue(baseline_model.get_file(baseline_both_id).remote_present)
             self.assertTrue(baseline_model.get_file(baseline_both_id).local_present)
-            self.assertTrue(Controller.is_path_pair_reconciled(controller, pair_id))
-            self.assertTrue(Controller.is_path_pair_reconciled(controller, unreadable_pair_id))
+            self.assertTrue(controller.scans.reconciled(pair_id))
+            self.assertTrue(controller.scans.reconciled(unreadable_pair_id))
 
             # Add a new local-only file after the healthy publication, then
             # fail a separate sibling pair during the next local generation.
@@ -24975,8 +25007,8 @@ class TestController(unittest.TestCase):
             self.assertIn(both_id, live_model.get_file_ids())
             self.assertTrue(live_model.get_file(both_id).remote_present)
             self.assertTrue(live_model.get_file(both_id).local_present)
-            self.assertTrue(Controller.is_path_pair_reconciled(controller, pair_id))
-            self.assertFalse(Controller.is_path_pair_reconciled(controller, unreadable_pair_id))
+            self.assertTrue(controller.scans.reconciled(pair_id))
+            self.assertFalse(controller.scans.reconciled(unreadable_pair_id))
 
             local_accumulator = controller._Controller__progressive_local_scan_state
             accepted_sources = local_accumulator.current_root_scan_sources()
@@ -25107,14 +25139,14 @@ class TestController(unittest.TestCase):
                 local_process.run_loop()
                 remote_process.run_loop()
                 ModelUpdater(controller).update()
-                self.assertTrue(controller.is_path_pair_reconciled(pair_id))
+                self.assertTrue(controller.scans.reconciled(pair_id))
                 callback = MagicMock()
                 command = Controller.Command(Controller.Command.Action.QUEUE, file_id)
                 command.add_callback(callback)
                 if conflict == "manifest_only":
                     controller._Controller__model = builder.build_model()
-                    controller._Controller__reconciled_local_path_pair_ids.discard(pair_id)
-                    controller._Controller__reconciled_remote_path_pair_ids.discard(pair_id)
+                    controller.scan_authority.local.discard(pair_id)
+                    controller.scan_authority.remote.discard(pair_id)
                     controller.queue_command(command)
                     controller._Controller__process_commands()
                     controller._Controller__lftp.queue.assert_not_called()
@@ -25139,8 +25171,8 @@ class TestController(unittest.TestCase):
                         events.queue.extend(manifests)
                     remote_process.run_loop()
                 ModelUpdater(controller).update()
-                self.assertFalse(controller.is_path_pair_reconciled(pair_id))
-                self.assertIn(pair_id, controller._Controller__reconciled_remote_path_pair_ids)
+                self.assertFalse(controller.scans.reconciled(pair_id))
+                self.assertIn(pair_id, controller.scan_authority.remote)
                 controller._Controller__model = builder.build_model()
                 file = controller._Controller__model.get_file(file_id)
                 self.assertIsNone(file.local_size)
@@ -25156,7 +25188,7 @@ class TestController(unittest.TestCase):
                     staging.rmdir()
                     staging.symlink_to(final, target_is_directory=True)
                 elif conflict == "remote_unknown":
-                    controller._Controller__reconciled_remote_path_pair_ids.discard(pair_id)
+                    controller.scan_authority.remote.discard(pair_id)
                 if conflict != "manifest_only":
                     controller.queue_command(command)
                 controller._Controller__process_commands()
@@ -25274,9 +25306,9 @@ class TestController(unittest.TestCase):
                 target_file_id = ModelFile.build_file_id("selected", pair_id)
                 self.assertTrue(controller._Controller__progressive_joint_authoritative)
                 self.assertEqual((local_process.session_token, local_process.generation),
-                                 controller._Controller__scan_authority_tokens["local"][pair_id])
+                                 controller.scan_authority.tokens["local"][pair_id])
                 self.assertEqual((remote_process.session_token, remote_process.generation),
-                                 controller._Controller__scan_authority_tokens["remote"][pair_id])
+                                 controller.scan_authority.tokens["remote"][pair_id])
                 if diagnostic_only:
                     self.assertFalse(controller._pending_completions.snapshot().entries)
                     self.assertTrue(readiness_trace.flush_durable(timeout=5.0))
@@ -25308,7 +25340,7 @@ class TestController(unittest.TestCase):
                 initial_model = builder.build_model()
                 self.assertIn(target_file_id, initial_model.get_file_ids())
                 self.assertEqual(("retained.bin",), builder.get_trusted_final_leaf_paths(target_file_id))
-                self.assertTrue(Controller.is_path_pair_reconciled(controller, pair_id))
+                self.assertTrue(controller.scans.reconciled(pair_id))
 
                 # The target gains a genuinely remote-only leaf. A successful
                 # Queue must transfer it while excluding the matching retained
@@ -25360,8 +25392,8 @@ class TestController(unittest.TestCase):
                     with patch("system.scanner.os.scandir", side_effect=scandir_with_one_unreadable_root):
                         local_process.run_loop()
                     ModelUpdater(controller).update()
-                    self.assertIn(pair_id, controller._Controller__reconciled_remote_path_pair_ids)
-                    baseline_remote = controller._Controller__scan_authority_tokens["remote"][pair_id]
+                    self.assertIn(pair_id, controller.scan_authority.remote)
+                    baseline_remote = controller.scan_authority.tokens["remote"][pair_id]
                     self.assertFalse(builder.has_current_local_root_scan_proof(
                         target_file_id, local_process.session_token, local_process.generation,
                     ))
@@ -25425,22 +25457,22 @@ class TestController(unittest.TestCase):
                 else:
                     ModelUpdater(controller).update()
                 if deferred_command is not None:
-                    fresh_remote = controller._Controller__scan_authority_tokens["remote"][pair_id]
+                    fresh_remote = controller.scan_authority.tokens["remote"][pair_id]
                     self.assertEqual(remote_process.session_token, fresh_remote[0])
                     self.assertGreater(fresh_remote[1], baseline_remote[1])
                     if ordinary_rescan_case:
                         current_intent = controller._Controller__deferred_queue_intents[target_file_id]
-                        self.assertTrue(controller._Controller__has_fresh_local_root_scan_proof(
+                        self.assertTrue(controller.scans.fresh(
                             builder.build_model().get_file(target_file_id), current_intent,
                         ))
                         # Preserve the accepted Scanner/Builder proof while
                         # exercising the observed missing-ack readiness case.
-                        controller._Controller__scan_authority_tokens["local"].pop(pair_id, None)
+                        controller.scan_authority.tokens["local"].pop(pair_id, None)
                         self.assertNotIn(
-                            pair_id, controller._Controller__scan_authority_tokens["local"],
+                            pair_id, controller.scan_authority.tokens["local"],
                         )
                 retained_model = builder.build_model()
-                self.assertFalse(Controller.is_path_pair_reconciled(controller, pair_id))
+                self.assertFalse(controller.scans.reconciled(pair_id))
                 sibling_file_id = ModelFile.build_file_id("unreadable-sibling", pair_id)
                 self.assertIn(sibling_file_id, retained_model.get_file_ids())
                 self.assertIn("sibling.bin", {
@@ -25461,7 +25493,7 @@ class TestController(unittest.TestCase):
                         target_file_id,
                         local_scan_session=local_process.session_token,
                         local_scan_generation=local_process.generation,
-                        remote_path_pair_ready=pair_id in controller._Controller__reconciled_remote_path_pair_ids,
+                        remote_path_pair_ready=pair_id in controller.scan_authority.remote,
                     ),
                 )
                 self.assertIn(target_file_id, retained_model.get_file_ids())
@@ -25501,7 +25533,7 @@ class TestController(unittest.TestCase):
                     self.assertFalse(builder.has_current_local_root_scan_proof(
                         target_file_id, local_process.session_token, process_generation,
                     ))
-                    self.assertTrue(controller._Controller__has_current_local_root_scan_proof(
+                    self.assertTrue(controller.scans.has_proof(
                         retained_model.get_file(target_file_id),
                     ))
                 elif invalidate_proof == "session":
@@ -25524,13 +25556,13 @@ class TestController(unittest.TestCase):
                     controller._Controller__remote_scan_process = restarted_remote_process
                     remote_process = restarted_remote_process
                 elif invalidate_proof == "remote":
-                    controller._Controller__reconciled_remote_path_pair_ids.discard(pair_id)
+                    controller.scan_authority.remote.discard(pair_id)
 
-                local_authority = controller._Controller__has_current_local_root_scan_proof(
+                local_authority = controller.scans.has_proof(
                     retained_model.get_file(target_file_id),
                 )
                 if deferred_command is not None:
-                    current_remote_token = controller._Controller__scan_authority_tokens["remote"].get(pair_id)
+                    current_remote_token = controller.scan_authority.tokens["remote"].get(pair_id)
                     remote_baseline = controller._Controller__deferred_queue_intents[
                         target_file_id
                     ].rescan_generations[1]
@@ -25546,7 +25578,7 @@ class TestController(unittest.TestCase):
                         target_file_id,
                         local_scan_session=local_process.session_token,
                         local_scan_generation=local_process.generation,
-                        remote_path_pair_ready=pair_id in controller._Controller__reconciled_remote_path_pair_ids,
+                        remote_path_pair_ready=pair_id in controller.scan_authority.remote,
                     ))
                 callback = deferred_callback or MagicMock()
                 command = deferred_command or Controller.Command(Controller.Command.Action.QUEUE, target_file_id)
@@ -25562,7 +25594,7 @@ class TestController(unittest.TestCase):
                     retry_intent = controller._Controller__deferred_queue_intents.get(target_file_id)
                     retry_diagnostic = {
                         "failure_reason": getattr(retry_intent, "rescan_failure_reason", None),
-                        "fresh_root_proof": controller._Controller__has_fresh_local_root_scan_proof(
+                        "fresh_root_proof": controller.scans.fresh(
                             retained_model.get_file(target_file_id), retry_intent,
                         ) if retry_intent is not None else False,
                         "queue_calls": controller._Controller__lftp.queue.call_count,
@@ -25689,7 +25721,7 @@ class TestController(unittest.TestCase):
             rescan_generations=(("local-session", 0), ("remote-session", 0)),
         )
         self.controller._Controller__deferred_queue_intents.retain(intent)
-        self.controller._record_path_pair_scan_tokens(
+        self.controller.scan_authority.record_tokens(
             ScannerResult(
                 datetime.now(), [], scanned_path_pair_ids={pair_id}, failed=True,
                 generation=1, session_token="local-session",
@@ -25708,7 +25740,7 @@ class TestController(unittest.TestCase):
         )
         self.assertEqual("initial_local_scan_recoverable_failed", intent.rescan_failure_reason)
 
-        self.controller._record_path_pair_scan_tokens(
+        self.controller.scan_authority.record_tokens(
             ScannerResult(
                 datetime.now(), [], scanned_path_pair_ids={pair_id}, failed=True,
                 generation=2, session_token="local-session",
@@ -25726,7 +25758,7 @@ class TestController(unittest.TestCase):
         )
 
         intent.rescan_failure_reason = None
-        self.controller._record_path_pair_scan_tokens(
+        self.controller.scan_authority.record_tokens(
             ScannerResult(
                 datetime.now(), [], scanned_path_pair_ids={pair_id},
                 unknown_path_pair_ids={pair_id}, generation=3,
@@ -25797,7 +25829,7 @@ class TestController(unittest.TestCase):
             )
             self.controller._Controller__context.breadcrumb_trace = trace
             self.controller._Controller__deferred_queue_intents = DeferredQueueOwner((intent,))
-            self.controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
+            self.controller.scan_authority.tokens = {"local": {}, "remote": {}}
             raw_result = ScannerResult(
                 datetime.now(), [], scanned_path_pair_ids={pair_id}, failed=True,
                 generation=1, session_token="local-test-session",
@@ -25811,10 +25843,10 @@ class TestController(unittest.TestCase):
             )
             result = _ProgressiveScanAccumulator().apply([raw_result], {pair_id})
             self.assertIsNotNone(result)
-            self.controller._record_path_pair_scan_tokens(result, None)
+            self.controller.scan_authority.record_tokens(result, None)
             states.append((
                 intent.rescan_failure_reason,
-                copy.deepcopy(self.controller._Controller__scan_authority_tokens),
+                copy.deepcopy(self.controller.scan_authority.tokens),
             ))
             if trace.enabled and not trace.fail:
                 enabled_rows = trace.rows
@@ -25878,9 +25910,9 @@ class TestController(unittest.TestCase):
             self.controller._Controller__command_queue = Queue()
             self.controller._Controller__model = SimpleNamespace(get_file=lambda _file_id: model_file)
             self.controller._Controller__persist.stopped_file_names = set()
-            self.controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
-            self.controller._Controller__reconciled_local_path_pair_ids = set()
-            self.controller._Controller__reconciled_remote_path_pair_ids = set()
+            self.controller.scan_authority.tokens = {"local": {}, "remote": {}}
+            self.controller.scan_authority.local = set()
+            self.controller.scan_authority.remote = set()
             self.controller._collisions.claim = None
 
             def proof_reader(_file, _intent, diagnostic):
@@ -25891,7 +25923,7 @@ class TestController(unittest.TestCase):
                 return False
 
             with patch.object(
-                    self.controller, "_Controller__has_fresh_local_root_scan_proof",
+                    self.controller.scans, "fresh",
                     side_effect=proof_reader), patch.object(
                         ScopedQueueScan, "handoff", return_value=QueueScanBlocked("local_ack_missing"),
                     ):
@@ -25967,7 +25999,7 @@ class TestController(unittest.TestCase):
 
         # The pair's failure is equal to the Queue baseline, so the newer
         # unrelated pair generation cannot make it fresh.
-        self.controller._record_path_pair_scan_tokens(mixed, None)
+        self.controller.scan_authority.record_tokens(mixed, None)
         self.assertIsNone(intent.rescan_failure_reason)
         ignored = next(
             entry["details"]["scan_failure"]
@@ -26000,7 +26032,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(13, same_pair_mixed.generation)
         self.assertEqual({}, same_pair_mixed._scan_failure_tokens_by_pair)
         self.assertEqual({(pair_id, "retained")}, set(same_pair.snapshot()))
-        self.controller._record_path_pair_scan_tokens(same_pair_mixed, None)
+        self.controller.scan_authority.record_tokens(same_pair_mixed, None)
         self.assertIsNone(intent.rescan_failure_reason)
         missing = [
             entry["details"]["scan_failure"]
@@ -26019,7 +26051,7 @@ class TestController(unittest.TestCase):
         # An exact token older than the requested baseline is ignored and
         # diagnosed separately from the newer aggregate display generation.
         intent.rescan_generations = (("local-session", 13), ("remote-session", 0))
-        self.controller._record_path_pair_scan_tokens(mixed, None)
+        self.controller.scan_authority.record_tokens(mixed, None)
         older = [
             entry["details"]["scan_failure"]
             for entry in trace.snapshot(category_prefix="queue.readiness")["entries"]
@@ -26035,7 +26067,7 @@ class TestController(unittest.TestCase):
         # The same per-pair failure is still actionable against an older
         # baseline; diagnostics retain both the aggregate and exact token.
         intent.rescan_generations = (("local-session", 11), ("remote-session", 0))
-        self.controller._record_path_pair_scan_tokens(mixed, None)
+        self.controller.scan_authority.record_tokens(mixed, None)
         self.assertEqual("initial_local_scan_recoverable_failed", intent.rescan_failure_reason)
         scan_failure = next(
             entry["details"]["scan_failure"]
@@ -26065,7 +26097,7 @@ class TestController(unittest.TestCase):
             recoverable_failure_path_pair_ids={pair_id}, session_token="other-session",
         )])
         self.assertEqual({pair_id: ("other-session", 13)}, other_session._scan_failure_tokens_by_pair)
-        self.controller._record_path_pair_scan_tokens(other_session, None)
+        self.controller.scan_authority.record_tokens(other_session, None)
         self.assertIsNone(intent.rescan_failure_reason)
         session_mismatch = [
             entry["details"]["scan_failure"]
@@ -26085,7 +26117,7 @@ class TestController(unittest.TestCase):
             recoverable_failure_path_pair_ids={pair_id}, session_token="local-session",
         )
         malformed_metadata._scan_failure_tokens_by_pair = []
-        self.controller._record_path_pair_scan_tokens(malformed_metadata, None)
+        self.controller.scan_authority.record_tokens(malformed_metadata, None)
         self.assertIsNone(intent.rescan_failure_reason)
         invalid = [
             entry["details"]["scan_failure"]
@@ -26104,11 +26136,11 @@ class TestController(unittest.TestCase):
         separate = _ProgressiveScanAccumulator()
         old_drain = separate.apply([stale_failure])
         self.assertEqual({pair_id: ("local-session", 12)}, old_drain._scan_failure_tokens_by_pair)
-        self.controller._record_path_pair_scan_tokens(old_drain, None)
+        self.controller.scan_authority.record_tokens(old_drain, None)
         later_drain = separate.apply([progressed_same_pair])
         self.assertFalse(later_drain.failed)
         self.assertEqual({}, later_drain._scan_failure_tokens_by_pair)
-        self.controller._record_path_pair_scan_tokens(later_drain, None)
+        self.controller.scan_authority.record_tokens(later_drain, None)
         self.assertIsNone(intent.rescan_failure_reason)
 
     def test_final_local_scan_rejection_logs_bounded_proof_facts(self):
@@ -26159,7 +26191,7 @@ class TestController(unittest.TestCase):
                 })
             return False
 
-        self.controller._Controller__has_fresh_local_root_scan_proof = reject_proof
+        self.controller.scans.fresh = reject_proof
         with patch.object(QueueRetryScheduler, "retire", return_value=DeferredQueueRetirement.RETIRED),                 patch.object(QueueRetryScheduler, "notify_failure"):
             self.controller._queue_retries().prepare()
 
@@ -26181,10 +26213,10 @@ class TestController(unittest.TestCase):
         # A fresh selected-root proof still permits the existing recoverable
         # escape into ordinary collision preflight.
         intent.rescan_failure_reason = "initial_local_scan_recoverable_failed"
-        self.controller._Controller__has_fresh_local_root_scan_proof = lambda *_args: True
-        self.controller._Controller__scan_authority_tokens = {"local": {}, "remote": {pair_id: ("remote-session", 5)}}
-        self.controller._Controller__reconciled_remote_path_pair_ids.add(pair_id)
-        self.controller._Controller__record_authority_handoff_breadcrumb = lambda *_args, **_kwargs: None
+        self.controller.scans.fresh = lambda *_args: True
+        self.controller.scan_authority.tokens = {"local": {}, "remote": {pair_id: ("remote-session", 5)}}
+        self.controller.scan_authority.remote.add(pair_id)
+        self.controller.queue_events.handoff = lambda *_args, **_kwargs: None
         self.controller._queue_retries().prepare()
         self.assertIs(command, self.controller._Controller__command_queue.get_nowait())
         self.assertEqual("collision", intent.phase)
@@ -26199,8 +26231,8 @@ class TestController(unittest.TestCase):
             "pair-a": SimpleNamespace(remote_path="/remote/a", local_path="/local/a")
         }
         self.controller._Controller__path_pair_staging_paths = {"pair-a": "/local/a/incomplete"}
-        self.controller._Controller__reconciled_local_path_pair_ids = {"pair-a"}
-        self.controller._Controller__reconciled_remote_path_pair_ids = {"pair-a"}
+        self.controller.scan_authority.local = {"pair-a"}
+        self.controller.scan_authority.remote = {"pair-a"}
         self.controller._Controller__local_scan_process.root_scan_authority_snapshot.return_value = (
             "local-test-session", 0, 0,
         )
@@ -26217,9 +26249,9 @@ class TestController(unittest.TestCase):
         blocked_callback.on_success.assert_not_called()
 
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
-        self.controller._Controller__reconciled_local_path_pair_ids.add("pair-a")
-        self.controller._Controller__reconciled_remote_path_pair_ids.add("pair-a")
-        self.controller._Controller__scan_authority_tokens = {
+        self.controller.scan_authority.local.add("pair-a")
+        self.controller.scan_authority.remote.add("pair-a")
+        self.controller.scan_authority.tokens = {
             "local": {"pair-a": ("local-test-session", 1)},
             "remote": {"pair-a": ("remote-test-session", 1)},
         }
@@ -26250,8 +26282,8 @@ class TestController(unittest.TestCase):
             "pair-a": SimpleNamespace(remote_path="/remote/a", local_path="/local/a")
         }
         self.controller._Controller__path_pair_staging_paths = {"pair-a": "/local/a/incomplete"}
-        self.controller._Controller__reconciled_local_path_pair_ids = set()
-        self.controller._Controller__reconciled_remote_path_pair_ids = {"pair-a"}
+        self.controller.scan_authority.local = set()
+        self.controller.scan_authority.remote = {"pair-a"}
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset(
             {"pair-a"},
         )
@@ -26264,28 +26296,28 @@ class TestController(unittest.TestCase):
             prioritize_scan=MagicMock(),
         )
         self.controller._Controller__local_scan_process = local_process
-        self.controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
+        self.controller.scan_authority.tokens = {"local": {}, "remote": {}}
         proof_decisions = iter((True, False, False))
-        self.controller._Controller__has_current_local_root_scan_proof = MagicMock(
+        self.controller.scans.has_proof = MagicMock(
             side_effect=lambda _file: next(proof_decisions),
         )
-        readiness = MagicMock()
-        self.controller._Controller__record_queue_readiness_trace = readiness
 
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         self.controller.queue_command(command)
-        self.controller._Controller__process_commands()
+        with patch.object(QueueTrace, "record") as readiness:
+            self.controller._Controller__process_commands()
 
         self.controller._Controller__lftp.queue.assert_not_called()
         self.assertNotIn(file.file_id, self.controller._Controller__pending_queues._pending)
-        self.assertEqual(3, self.controller._Controller__has_current_local_root_scan_proof.call_count)
+        self.assertEqual(3, self.controller.scans.has_proof.call_count)
         local_process.prioritize_scan.assert_called_once_with("pair-a", require_successor=True)
         intent = self.controller._Controller__deferred_queue_intents[file.file_id]
         self.assertEqual("initial_rescan", intent.phase)
         self.assertTrue(intent.rescan_requested)
         self.assertTrue(any(
             call.args[1] == "queue_final_decision" and
-            call.args[2].get("reason") == "local_scan_authority_changed_before_dispatch"
+            (call.args[2]() if callable(call.args[2]) else call.args[2]).get("reason") ==
+            "local_scan_authority_changed_before_dispatch"
             for call in readiness.call_args_list
         ))
 
@@ -26301,7 +26333,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__staging_path = staging_root
             file = ModelFile("release", False)
 
-            plan = self.controller._Controller__local_delete_scope(file).prepare()
+            plan = self.controller._delete_execution().scope_for(file).prepare()
             self.assertEqual((final_root, "release"), plan.primary_target)
             self.assertEqual(((staging_root, "release", False),), plan.additional_targets)
             self.assertEqual(2, len(plan.witness))
@@ -26319,7 +26351,7 @@ class TestController(unittest.TestCase):
             file.local_size = 8
             self.controller._Controller__path_pairs_by_id = {"movies": SimpleNamespace(local_path=str(final))}
             self.controller._Controller__model.get_file.return_value = file
-            scope = self.controller._Controller__local_delete_scope(file)
+            scope = self.controller._delete_execution().scope_for(file)
             future = Future()
             callback = MagicMock()
             command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
@@ -26360,7 +26392,7 @@ class TestController(unittest.TestCase):
             return original_submit(task, **kwargs)
 
         with patch.object(owners, "submit", side_effect=hold_preparation), \
-                patch("controller.controller.DeleteRemoteProcess") as worker:
+                patch("controller.delete_commands.DeleteRemoteProcess") as worker:
             for file, callback in zip(files, callbacks):
                 command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
                 command.add_callback(callback)
@@ -26372,8 +26404,8 @@ class TestController(unittest.TestCase):
             worker.return_value.start.assert_called_once_with()
             self.assertEqual(1, len(owners))
             self.assertEqual(1, self.controller._Controller__command_queue.qsize())
-            self.controller._Controller__cancel_local_delete_proofs()
-            self.controller._Controller__cancel_local_delete_proofs()
+            self.controller._delete_execution().cancel_proofs()
+            self.controller._delete_execution().cancel_proofs()
 
         self.assertTrue(all(future.cancelled() for future in futures))
         for callback in callbacks[:-1]:
@@ -26866,14 +26898,14 @@ class TestController(unittest.TestCase):
                     for key in ('a', 'b')
                 }
                 controller._Controller__path_pair_staging_paths = {'a': '/stage/a', 'b': '/stage/b'}
-                controller._Controller__reconciled_local_path_pair_ids.update(('a', 'b'))
-                controller._Controller__reconciled_remote_path_pair_ids.update(('a', 'b'))
+                controller.scan_authority.local.update(('a', 'b'))
+                controller.scan_authority.remote.update(('a', 'b'))
                 if scenario == 'aliased remote':
                     controller._Controller__path_pairs_by_id['b'].remote_path = '/remote/shared/../a/'
                 if scenario == 'overlapping stage and final':
                     controller._Controller__path_pairs_by_id['b'].local_path = '/stage/a'
                 if scenario == 'unreconciled peer':
-                    controller._Controller__reconciled_remote_path_pair_ids.remove('a')
+                    controller.scan_authority.remote.remove('a')
 
                 running = ModelFile('release', True)
                 running.path_pair_id = 'a'
@@ -27118,8 +27150,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_lock = threading.RLock()
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__lftp.last_status_poll_healthy = True
-        self.controller._Controller__reconciled_local_path_pair_ids = {None}
-        self.controller._Controller__reconciled_remote_path_pair_ids = {None}
+        self.controller.scan_authority.local = {None}
+        self.controller.scan_authority.remote = {None}
         self.controller._lftp_status.idle_authoritative = True
         self.controller._lftp_status.retry_active = False
         pending_entry = ("release", None, None)
@@ -27484,8 +27516,8 @@ class TestController(unittest.TestCase):
                 self.controller._Controller__model_lock = threading.RLock()
                 self.controller._Controller__lftp.status.return_value = []
                 self.controller._Controller__lftp.last_status_poll_healthy = False
-                self.controller._Controller__reconciled_local_path_pair_ids = {None}
-                self.controller._Controller__reconciled_remote_path_pair_ids = {None}
+                self.controller.scan_authority.local = {None}
+                self.controller.scan_authority.remote = {None}
                 self.controller._lftp_status.idle_authoritative = True
                 self.controller._lftp_status.retry_active = False
                 self.controller._lftp_status.next_poll_at = None
@@ -27713,8 +27745,8 @@ class TestController(unittest.TestCase):
         }
         self.controller._Controller__last_local_reconciliation_healthy = True
         self.controller._Controller__last_remote_reconciliation_healthy = True
-        self.controller._Controller__reconciled_local_path_pair_ids = {None}
-        self.controller._Controller__reconciled_remote_path_pair_ids = {None}
+        self.controller.scan_authority.local = {None}
+        self.controller.scan_authority.remote = {None}
         self.controller._Controller__lftp.last_status_poll_healthy = True
         self.controller._lftp_status.retry_active = False
         self.controller._lftp_status.expires_at = datetime.now() + timedelta(seconds=30)
@@ -27970,8 +28002,8 @@ class TestController(unittest.TestCase):
         }
         self.controller._Controller__last_local_reconciliation_healthy = True
         self.controller._Controller__last_remote_reconciliation_healthy = True
-        self.controller._Controller__reconciled_local_path_pair_ids = {None}
-        self.controller._Controller__reconciled_remote_path_pair_ids = {None}
+        self.controller.scan_authority.local = {None}
+        self.controller.scan_authority.remote = {None}
         self.controller._Controller__lftp.last_status_poll_healthy = True
         self.controller._lftp_status.retry_active = False
         self.controller._lftp_status.expires_at = datetime.now() + timedelta(seconds=30)
@@ -28067,8 +28099,8 @@ class TestController(unittest.TestCase):
         }
         self.controller._Controller__last_local_reconciliation_healthy = True
         self.controller._Controller__last_remote_reconciliation_healthy = True
-        self.controller._Controller__reconciled_local_path_pair_ids = {None}
-        self.controller._Controller__reconciled_remote_path_pair_ids = {None}
+        self.controller.scan_authority.local = {None}
+        self.controller.scan_authority.remote = {None}
         self.controller._Controller__lftp.last_status_poll_healthy = True
         self.controller._lftp_status.retry_active = False
         self.controller._lftp_status.expires_at = datetime.now() + timedelta(seconds=30)
@@ -28290,7 +28322,7 @@ class TestController(unittest.TestCase):
                     controller.queue_command(command)
 
                 error = (KeyboardInterrupt if case == "log_error" else RuntimeError)("target handoff failed")
-                find = stack.enter_context(patch.object(controller, "_Controller__find_command_model_file",
+                find = stack.enter_context(patch.object(controller.command_targets, "resolve",
                                                        return_value=None if case == "missing" else file))
                 if case == "resolve_error":
                     find.side_effect = error
@@ -28322,8 +28354,8 @@ class TestController(unittest.TestCase):
         persist.folder_resume_intents[file.file_id] = ("a" * 64, "b" * 64)
         self.controller._Controller__persist = persist
         self.controller._Controller__model.get_file.return_value = file
-        self.controller._Controller__reconciled_local_path_pair_ids.add(file.path_pair_id)
-        self.controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
+        self.controller.scan_authority.local.add(file.path_pair_id)
+        self.controller.scan_authority.remote.add(file.path_pair_id)
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = set()
         owner = self.controller._Controller__child_resumes
         pending = self.controller._Controller__pending_queues
@@ -28423,7 +28455,7 @@ class TestController(unittest.TestCase):
 
         remote_file = SimpleNamespace(name="movie.mkv", path_pair_id=None, is_dir=False)
         with patch("controller.controller.os.listdir", return_value=["movie.mkv.lftp"]), \
-                patch.object(Controller, "_Controller__safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)), \
+                patch("controller.startup_resume.safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)), \
                 patch.object(
                     self.controller, "_Controller__transfer_exclude_patterns",
                     wraps=self.controller._Controller__transfer_exclude_patterns,
@@ -28438,7 +28470,7 @@ class TestController(unittest.TestCase):
             local_base_dir_path="/local/incomplete"
         )
         self.assertIsNone(exclude_patterns.call_args.args[2])
-        self.assertEqual({}, self.controller._download_starts._entries)
+        self.assertEqual({}, self.controller.download_starts._entries)
 
     def test_recover_interrupted_downloads_uses_async_owner_for_real_lftp(self):
         self.controller._Controller__persist.downloaded_file_names = set()
@@ -28454,7 +28486,7 @@ class TestController(unittest.TestCase):
         remote_file = SimpleNamespace(name="movie.mkv", path_pair_id=None, is_dir=False)
         try:
             with patch("controller.controller.os.listdir", return_value=["movie.mkv.lftp"]), \
-                    patch.object(Controller, "_Controller__safe_recovery_staging_entry",
+                    patch("controller.startup_resume.safe_recovery_staging_entry",
                                  side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
                 started_at = time.monotonic()
                 self.controller._Controller__recover_interrupted_downloads([remote_file])
@@ -28475,19 +28507,18 @@ class TestController(unittest.TestCase):
         registry = controller._Controller__pending_queues
         checkpoint = StartupCheckpoint("movie.bin.lftp", "movie.bin", False, 8, (16, 1))
         file_id = ModelFile.build_file_id(checkpoint.target, None)
-        launch = controller._Controller__dispatch_startup_checkpoint
         for error in (None, LftpError("startup submission failed")):
             with self.subTest(error=error), patch.object(
                     controller, "_Controller__submit_lftp_operation", return_value=False, side_effect=error,
             ) as submit:
-                self.assertFalse(launch(checkpoint, None, "/stage", None))
+                self.assertFalse(controller._queue_startup().dispatch_checkpoint(checkpoint, None, "/stage", None))
                 submit.assert_called_once()
                 controller._Controller__lftp.queue.assert_not_called()
                 self.assertNotIn(file_id, registry)
                 self.assertNotIn(file_id, controller._Controller__startup_recovery_owners)
 
         with patch.object(controller, "_Controller__submit_lftp_operation", return_value=True) as submit:
-            self.assertTrue(launch(checkpoint, None, "/stage", None))
+            self.assertTrue(controller._queue_startup().dispatch_checkpoint(checkpoint, None, "/stage", None))
         self.assertIs(submit.call_args.kwargs["pending_dispatch"], registry[file_id])
         self.assertEqual(3, registry[file_id].operation_sequence)
         controller._Controller__lftp.queue.assert_not_called()
@@ -28499,13 +28530,13 @@ class TestController(unittest.TestCase):
         file_id = ModelFile.build_file_id(checkpoint.target, None)
         queue = controller._Controller__lftp.queue
         queue.return_value = False
-        with patch.object(controller, "_Controller__safe_recovery_staging_entry", return_value="/stage/movie.bin.lftp"), \
+        with patch("controller.startup_resume.safe_recovery_staging_entry", return_value="/stage/movie.bin.lftp"), \
                 patch.object(controller, "_Controller__submit_lftp_operation") as submit:
             for error in (None, RcloneTransferError("inline startup rejected")):
                 with self.subTest(error=error):
                     queue.reset_mock()
                     queue.side_effect = error
-                    self.assertFalse(controller._Controller__dispatch_startup_checkpoint(checkpoint, None, "/stage", None))
+                    self.assertFalse(controller._queue_startup().dispatch_checkpoint(checkpoint, None, "/stage", None))
                     queue.assert_called_once_with("movie.bin", False, remote_base_dir_path=None, local_base_dir_path="/stage")
                     submit.assert_not_called()
                     self.assertNotIn(file_id, controller._Controller__pending_queues)
@@ -28692,7 +28723,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
 
         with patch("controller.controller.os.listdir", return_value=["movie.mkv.lftp"]), \
-                patch.object(Controller, "_Controller__safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
+                patch("controller.startup_resume.safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
             self.controller._Controller__recover_interrupted_downloads([remote_file])
         self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
 
@@ -28748,7 +28779,7 @@ class TestController(unittest.TestCase):
 
         remote_file = SimpleNamespace(name="dup.mkv", path_pair_id="movies", is_dir=False)
         with patch("controller.controller.os.listdir", return_value=["dup.mkv.lftp"]), \
-                patch.object(Controller, "_Controller__safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
+                patch("controller.startup_resume.safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
             self.controller._Controller__recover_interrupted_downloads([remote_file])
 
         self.controller._Controller__lftp.queue.assert_not_called()
@@ -28779,7 +28810,7 @@ class TestController(unittest.TestCase):
             raise AssertionError(path)
 
         with patch("controller.controller.os.listdir", side_effect=listdir_side_effect), \
-                patch.object(Controller, "_Controller__safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
+                patch("controller.startup_resume.safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
             self.controller._Controller__recover_interrupted_downloads(remote_files)
 
         self.controller._Controller__lftp.queue.assert_called_once_with(
@@ -28888,8 +28919,8 @@ class TestController(unittest.TestCase):
             with patch("system.scanner.os.scandir", side_effect=deny_peer):
                 local.run_loop()
             updater.update()
-            self.assertTrue(controller.is_path_pair_reconciled("pair-a"))
-            self.assertFalse(controller.is_path_pair_reconciled("pair-b"))
+            self.assertTrue(controller.scans.reconciled("pair-a"))
+            self.assertFalse(controller.scans.reconciled("pair-b"))
             wait_for_recovery("pair-a")
             self.assertEqual({"pair-b"}, controller._startup_recovery.pending({"pair-a", "pair-b"}))
             for operation in controller._Controller__lftp_owner._operations:
@@ -28912,7 +28943,7 @@ class TestController(unittest.TestCase):
 
             local.run_loop()
             updater.update()
-            self.assertTrue(controller.is_path_pair_reconciled("pair-b"))
+            self.assertTrue(controller.scans.reconciled("pair-b"))
             wait_for_recovery("pair-b")
             self.assertEqual(set(), controller._startup_recovery.pending({"pair-a", "pair-b"}))
             for operation in controller._Controller__lftp_owner._operations:
@@ -28941,9 +28972,14 @@ class TestController(unittest.TestCase):
             pending.admit(file_id, PendingQueueDispatch(time.monotonic()))
 
         # The command-ignore argument must still keep the in-flight transport owner.
-        self.assertEqual({"same/child"}, controller._Controller__startup_recovery_owned_paths("pair-a", selected))
+        owned = partial(
+            startup_owned_paths, busy_for_pair=controller.pair_activity.busy_ids,
+            pending=controller._Controller__pending_queues, intents=controller._Controller__deferred_queue_intents,
+            children=controller._Controller__child_resumes, operations=controller._Controller__lftp_owner,
+        )
+        self.assertEqual({"same/child"}, owned("pair-a", selected))
         self.assertEqual(1, pending.scans)
-        self.assertIn("legacy/child", controller._Controller__startup_recovery_owned_paths(None))
+        self.assertIn("legacy/child", owned(None))
 
     def test_scoped_startup_recovery_preserves_active_parent_and_pending_child_ownership(self):
         controller = self.controller
@@ -28996,8 +29032,8 @@ class TestController(unittest.TestCase):
         builder.set_remote_files([remote_root])
         controller._Controller__model_builder = builder
         controller._Controller__model = builder.build_model()
-        controller._Controller__reconciled_local_path_pair_ids.add(pair_id)
-        controller._Controller__reconciled_remote_path_pair_ids.add(pair_id)
+        controller.scan_authority.local.add(pair_id)
+        controller.scan_authority.remote.add(pair_id)
         controller._Controller__persist.resume_source_identities = {leaf_id: (10, 0)}
         controller._Controller__lftp.backend_name = "lftp"
         submit = MagicMock(return_value=True)
@@ -29203,7 +29239,7 @@ class TestController(unittest.TestCase):
             raise AssertionError(path)
 
         with patch("controller.controller.os.listdir", side_effect=listdir_side_effect), \
-                patch.object(Controller, "_Controller__safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
+                patch("controller.startup_resume.safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
             self.controller._Controller__recover_interrupted_downloads([remote_file])
 
         self.controller._Controller__lftp.queue.assert_called_once_with(
@@ -29240,7 +29276,7 @@ class TestController(unittest.TestCase):
         )
         with patch("controller.startup_resume.safe_local_candidate", return_value="C:\\staging\\sample-directory"), \
                 patch("controller.startup_resume.os.lstat", side_effect=[root_stat, reparse_stat]):
-            self.assertIsNone(Controller._Controller__safe_recovery_staging_entry(
+            self.assertIsNone(safe_recovery_staging_entry(
                 "C:\\staging", "sample-directory", True,
             ))
 
@@ -29264,9 +29300,7 @@ class TestController(unittest.TestCase):
             Path(entry_path).write_bytes(b"partial")
             self.controller._Controller__staging_path = staging_path
             self.controller._Controller__legacy_local_path = final_path
-            with patch.object(
-                    Controller,
-                    "_Controller__safe_recovery_staging_entry",
+            with patch("controller.startup_resume.safe_recovery_staging_entry",
                     side_effect=[entry_path, None],
             ):
                 self.controller._Controller__recover_interrupted_downloads([remote_file])
@@ -29554,7 +29588,7 @@ class TestController(unittest.TestCase):
 
         remote_file = SimpleNamespace(name="movie.mkv", path_pair_id=None, is_dir=False)
         with patch("controller.controller.os.listdir", return_value=["movie.mkv.lftp"]), \
-                patch.object(Controller, "_Controller__safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)), \
+                patch("controller.startup_resume.safe_recovery_staging_entry", side_effect=lambda root, name, _is_dir: os.path.join(root, name)), \
                 patch("controller.controller.os.stat", side_effect=stat_side_effect):
             self.controller._Controller__recover_interrupted_downloads([remote_file])
             self.controller._stop_samples.worker.join(2)
@@ -29577,7 +29611,7 @@ class TestController(unittest.TestCase):
             updated = PathPair(
                 id="movies", name="Movies", remote_path="/remote/movies", local_path=local_path + os.sep + ".",
             )
-            self.controller.validate_path_pair_relocation(existing, updated)
+            self.controller.pair_relocations.validate(existing, updated)
 
     def test_reserved_relocation_rejects_alias_repoint_before_activation(self):
         with tempfile.TemporaryDirectory() as root:
@@ -29592,7 +29626,7 @@ class TestController(unittest.TestCase):
             existing = PathPair(id="movies", name="Movies", remote_path="/remote", local_path=original)
             updated = PathPair(id="movies", name="Movies", remote_path="/remote", local_path=alias)
             self.controller._Controller__path_pairs_by_id = {existing.id: existing}
-            self.controller.reserve_path_pair_relocation(existing, updated)
+            self.controller.pair_relocations.reserve(existing, updated)
             # Compensation persists the old pair while retaining the fence.
             self.controller._pair_work.verify({"movies": existing})
             # A broken new alias must not prevent rollback to the unchanged
@@ -29609,7 +29643,7 @@ class TestController(unittest.TestCase):
             os.mkdir(original)
             with self.assertRaises(PathPairError):
                 self.controller._pair_work.verify({"movies": existing})
-            self.controller.release_path_pair_relocation("movies")
+            self.controller.pair_relocations.release("movies")
 
     def test_enabled_path_pair_relocation_rejects_active_work(self):
         with tempfile.TemporaryDirectory() as local_path:
@@ -29621,7 +29655,7 @@ class TestController(unittest.TestCase):
             )
             self.controller._Controller__active_downloading_file_names = [("Release", "movies", "Movies")]
             with self.assertRaises(PathPairError):
-                self.controller.validate_path_pair_relocation(existing, updated)
+                self.controller.pair_relocations.validate(existing, updated)
 
     def test_enabled_path_pair_relocation_rejects_parent_owned_worker_dispatches(self):
         with tempfile.TemporaryDirectory() as local_path:
@@ -29630,7 +29664,7 @@ class TestController(unittest.TestCase):
             file_id = ModelFile.build_file_id("Release", "movies")
             self.controller._pair_work.extracting = {file_id}
             with self.assertRaises(PathPairError):
-                self.controller.validate_path_pair_relocation(existing, updated)
+                self.controller.pair_relocations.validate(existing, updated)
 
     def test_relocation_and_dequeued_queue_dispatch_have_an_atomic_busy_boundary(self):
         with tempfile.TemporaryDirectory() as local_path:
@@ -29645,14 +29679,14 @@ class TestController(unittest.TestCase):
                 self.assertTrue(controller._pair_work.begin_dispatch(file_id, "movies", drain_ids))
             self.assertEqual({file_id}, drain_ids)
             with self.assertRaises(PathPairError):
-                controller.reserve_path_pair_relocation(existing, updated)
+                controller.pair_relocations.reserve(existing, updated)
             with controller._Controller__work_state_lock:
                 controller._pair_work.dispatching.difference_update(drain_ids)
 
-            controller.reserve_path_pair_relocation(existing, updated)
+            controller.pair_relocations.reserve(existing, updated)
             with controller._Controller__work_state_lock:
                 self.assertFalse(controller._pair_work.begin_dispatch(file_id, "movies", set()))
-            controller.release_path_pair_relocation("movies")
+            controller.pair_relocations.release("movies")
 
     def test_relocation_admission_rechecks_selected_runtime_and_busy_state_after_held_stat(self):
         for changed in ("new_work", "new_runtime"):
@@ -29674,7 +29708,7 @@ class TestController(unittest.TestCase):
 
                 with patch("controller.path_pair_runtime.os.stat", side_effect=held_stat), \
                         ThreadPoolExecutor(max_workers=1) as pool:
-                    reservation = pool.submit(controller.reserve_path_pair_relocation, existing, updated)
+                    reservation = pool.submit(controller.pair_relocations.reserve, existing, updated)
                     try:
                         self.assertTrue(sampled.wait(2))
                         if changed == "new_work":
@@ -29705,7 +29739,7 @@ class TestController(unittest.TestCase):
 
             def delete_side_effect(command, file_arg, _proof, post_callback, *_args, **_kwargs):
                 with self.assertRaises(PathPairError):
-                    self.controller.reserve_path_pair_relocation(existing, updated)
+                    self.controller.pair_relocations.reserve(existing, updated)
                 return Controller.CommandProcessWrapper(
                     command=command,
                     file_id=file_arg.file_id,
@@ -29722,18 +29756,18 @@ class TestController(unittest.TestCase):
                     Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
                 )
                 self.controller._Controller__process_commands()
-            self.controller.reserve_path_pair_relocation(existing, updated)
-            self.controller.release_path_pair_relocation("movies")
+            self.controller.pair_relocations.reserve(existing, updated)
+            self.controller.pair_relocations.release("movies")
 
             callback = MagicMock()
             queue_command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
             queue_command.add_callback(callback)
-            self.controller.reserve_path_pair_relocation(existing, updated)
+            self.controller.pair_relocations.reserve(existing, updated)
             self.controller._Controller__command_queue.put(queue_command)
             self.controller._Controller__process_commands()
             callback.on_failure.assert_called_once_with("Path pair relocation is in progress", 409)
             self.controller._Controller__lftp.queue.assert_not_called()
-            self.controller.release_path_pair_relocation("movies")
+            self.controller.pair_relocations.release("movies")
 
     def test_model_updater_and_autoqueue_wait_for_pair_reconciliation_before_queueing(self):
         """Exercise scan -> real model -> real listener sequencing for one pair."""
@@ -29843,7 +29877,7 @@ class TestController(unittest.TestCase):
         context.path_pair_manager = SimpleNamespace(get_enabled_pairs=lambda: [pair])
 
     def test_path_pair_refresh_nested_restore_failure_records_consistency_error_and_restores_parent_references(self):
-        self.controller._Controller__started = True
+        self.controller._shutdown.started = True
         old_pairs = {"old": PathPair(id="old", name="Old", remote_path="/remote", local_path="/local")}
         old_staging = {"old": "/local/incomplete"}
         self.controller._Controller__path_pairs_by_id = old_pairs
@@ -29864,10 +29898,10 @@ class TestController(unittest.TestCase):
                 patch.object(self.controller._Controller__model_builder, "set_local_root_paths", side_effect=[
                     None, RuntimeError("restore failure"),
                 ]):
-            self.controller._Controller__apply_path_pair_refresh()
-        self.controller._Controller__path_pair_runtime.retirement.close(3)
+            self.controller.path_refresh.apply()
+        self.controller.path_runtime.retirement.close(3)
 
-        self.assertIn("consistency restore failed", self.controller._Controller__path_pair_runtime_error)
+        self.assertIn("consistency restore failed", self.controller.path_runtime.error)
         self.assertFalse(self.controller._Controller__context.status.server.up)
         self.assertEqual(old_pairs, self.controller._Controller__path_pairs_by_id)
         self.assertEqual(old_staging, self.controller._Controller__path_pair_staging_paths)
@@ -29882,14 +29916,14 @@ class TestController(unittest.TestCase):
         command.add_callback(callback)
         self.controller.queue_command(command)
         callback.on_failure.assert_called_once_with(
-            self.controller._Controller__path_pair_runtime_error,
+            self.controller.path_runtime.error,
             503,
         )
         self.assertTrue(self.controller._Controller__command_queue.empty())
 
     def test_path_pair_refresh_rolls_back_new_runtime_despite_preexisting_error(self):
-        self.controller._Controller__started = True
-        self.controller._Controller__path_pair_runtime_error = "old runtime error"
+        self.controller._shutdown.started = True
+        self.controller.path_runtime.error = "old runtime error"
         old_pairs = {"old": PathPair(id="old", name="Old", remote_path="/remote", local_path="/local")}
         old_staging = {"old": "/local/incomplete"}
         self.controller._Controller__path_pairs_by_id = old_pairs
@@ -29913,8 +29947,8 @@ class TestController(unittest.TestCase):
                 patch("controller.path_pair_runtime.ScannerProcess", side_effect=[
                     new_active_process, new_local_process, new_remote_process,
                 ]):
-            self.controller._Controller__apply_path_pair_refresh()
-        self.controller._Controller__path_pair_runtime.retirement.close(3)
+            self.controller.path_refresh.apply()
+        self.controller.path_runtime.retirement.close(3)
 
         new_active_process.terminate.assert_called_once()
         new_local_process.terminate.assert_called_once()
@@ -29926,10 +29960,10 @@ class TestController(unittest.TestCase):
             self.controller._Controller__remote_scanner, self.controller._Controller__active_scan_process,
             self.controller._Controller__local_scan_process, self.controller._Controller__remote_scan_process,
         ))
-        self.assertIn("activation failed", self.controller._Controller__path_pair_runtime_error)
+        self.assertIn("activation failed", self.controller.path_runtime.error)
 
     def test_path_pair_runtime_inner_restore_failure_fails_closed_without_overwrite(self):
-        self.controller._Controller__started = False
+        self.controller._shutdown.started = False
         old_pairs = {"old": PathPair(id="old", name="Old", remote_path="/remote", local_path="/local")}
         old_staging = {"old": "/local/incomplete"}
         self.controller._Controller__path_pairs_by_id = old_pairs
@@ -29941,15 +29975,15 @@ class TestController(unittest.TestCase):
         )
         pair = PathPair(id="new", name="New", remote_path="/remote/new", local_path="/local/new")
         self._configure_replacement_pair(pair)
-        self.controller._Controller__set_transfer_path_pairs = MagicMock(side_effect=[
+        self.controller._Controller__lftp.set_path_pairs = MagicMock(side_effect=[
             RuntimeError("activation mutation failed"), RuntimeError("old transfer restore failed"),
         ])
         with patch.object(path_pair_runtime, "build_active_scanner", return_value=MagicMock()), \
                 patch.object(path_pair_runtime, "build_local_scanner", return_value=MagicMock()), \
                 patch.object(path_pair_runtime, "build_remote_scanner", return_value=MagicMock()):
-            self.controller._Controller__apply_path_pair_refresh()
+            self.controller.path_refresh.apply()
 
-        error = self.controller._Controller__path_pair_runtime_error
+        error = self.controller.path_runtime.error
         self.assertIn("consistency restore failed", error)
         self.assertIn("old transfer restore failed", error)
         self.assertFalse(self.controller._Controller__context.status.server.up)
@@ -30002,15 +30036,15 @@ class TestController(unittest.TestCase):
         self.controller._Controller__legacy_local_path = "/local"
         self.controller._Controller__staging_path = "/local/incomplete"
         self.controller._Controller__persist.final_move_succeeded_file_names = set()
-        self.assertFalse(self.controller.is_remote_delete_eligible(file))
+        self.assertFalse(self.controller.transfer_authority.remote_delete_eligible(file))
         self.controller._Controller__persist.final_move_succeeded_file_names.add(file.file_id)
-        self.assertTrue(self.controller.is_remote_delete_eligible(file))
+        self.assertTrue(self.controller.transfer_authority.remote_delete_eligible(file))
 
     def test_current_publication_proof_clears_on_path_pair_refresh(self):
         self.controller._final_moves.published = {"old-proof"}
         self.controller._final_moves.awaiting_scan = {"old-proof"}
-        with patch.object(self.controller, "_Controller__refresh_path_pair_runtime_state"):
-            self.controller._Controller__apply_path_pair_refresh()
+        with patch.object(self.controller.path_runtime, "activate"):
+            self.controller.path_refresh.apply()
         self.assertEqual(set(), self.controller._final_moves.published)
         self.assertEqual(set(), self.controller._final_moves.awaiting_scan)
 
@@ -30034,7 +30068,7 @@ class TestController(unittest.TestCase):
         self.controller._final_moves.published = {file.file_id}
         callback = MagicMock()
         stale_delete = Controller.Command(Controller.Command.Action.DELETE_REMOTE, file.file_id, origin="auto_queue")
-        stale_delete.lifecycle_token = self.controller.remote_delete_lifecycle_token(file)
+        stale_delete.lifecycle_token = self.controller.transfer_authority.lifecycle_token(file)
         stale_delete.add_callback(callback)
         self.controller._Controller__command_queue.put(Controller.Command(Controller.Command.Action.QUEUE, file.file_id))
         self.controller.queue_command(stale_delete)
@@ -30051,14 +30085,14 @@ class TestController(unittest.TestCase):
         self.controller._Controller__staging_path = self.controller._Controller__legacy_local_path
         self.controller._Controller__model.get_file.return_value = file
         stale_delete = Controller.Command(Controller.Command.Action.DELETE_REMOTE, file.file_id, origin="auto_queue")
-        stale_delete.lifecycle_token = self.controller.remote_delete_lifecycle_token(file)
+        stale_delete.lifecycle_token = self.controller.transfer_authority.lifecycle_token(file)
         callback = MagicMock()
         stale_delete.add_callback(callback)
         self.controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id))
         self.controller.queue_command(stale_delete)
 
         with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process, \
-                patch("controller.controller.DeleteRemoteProcess") as delete_remote_process:
+                patch("controller.delete_commands.DeleteRemoteProcess") as delete_remote_process:
             delete_local_process.return_value = MagicMock()
             self.controller._Controller__process_commands()
 
@@ -30079,7 +30113,7 @@ class TestController(unittest.TestCase):
         command.add_callback(callback)
         self.controller.queue_command(command)
 
-        with patch("controller.controller.DeleteRemoteProcess") as delete_remote_process:
+        with patch("controller.delete_commands.DeleteRemoteProcess") as delete_remote_process:
             self.controller._Controller__process_commands()
 
         delete_remote_process.assert_not_called()
@@ -30099,7 +30133,7 @@ class TestController(unittest.TestCase):
         command.add_callback(callback)
         self.controller.queue_command(command)
 
-        with patch("controller.controller.DeleteRemoteProcess") as delete_remote_process:
+        with patch("controller.delete_commands.DeleteRemoteProcess") as delete_remote_process:
             self.controller._Controller__process_commands()
 
         delete_remote_process.assert_not_called()
@@ -30114,10 +30148,10 @@ class TestController(unittest.TestCase):
         self.controller._Controller__staging_path = self.controller._Controller__legacy_local_path
         self.controller._Controller__model.get_file.return_value = file
         command = Controller.Command(Controller.Command.Action.DELETE_REMOTE, file.file_id, origin="auto_queue")
-        command.lifecycle_token = self.controller.remote_delete_lifecycle_token(file)
+        command.lifecycle_token = self.controller.transfer_authority.lifecycle_token(file)
         self.controller.queue_command(command)
 
-        with patch("controller.controller.DeleteRemoteProcess") as delete_remote_process:
+        with patch("controller.delete_commands.DeleteRemoteProcess") as delete_remote_process:
             process = MagicMock()
             delete_remote_process.return_value = process
             self.controller._Controller__process_commands()
@@ -30134,7 +30168,7 @@ class TestController(unittest.TestCase):
         command = Controller.Command(Controller.Command.Action.DELETE_REMOTE, file.file_id)
         self.controller.queue_command(command)
 
-        with patch("controller.controller.DeleteRemoteProcess") as delete_remote_process:
+        with patch("controller.delete_commands.DeleteRemoteProcess") as delete_remote_process:
             process = MagicMock()
             delete_remote_process.return_value = process
             self.controller._Controller__process_commands()
@@ -31629,7 +31663,7 @@ class TestController(unittest.TestCase):
             os.makedirs(nested)
             escaped_nested = nested.replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011")
             mountinfo = "42 35 0:1 / " + escaped_nested + " rw,relatime - ext4 /dev/loop0 rw\n"
-            with patch("controller.controller.sys.platform", "linux"), \
+            with patch("sys.platform", "linux"), \
                     patch("builtins.open", mock_open(read_data=mountinfo)), \
                     patch("controller.controller.os.path.ismount", return_value=False):
                 with self.assertRaises(OSError) as error:
@@ -31644,7 +31678,7 @@ class TestController(unittest.TestCase):
             os.mkdir(source); os.mkdir(outside)
             mountinfo = "42 35 0:1 / " + source + " rw - ext4 /dev/loop0 rw\n" + \
                         "43 35 0:2 / " + outside + " rw - ext4 /dev/loop1 rw\n"
-            with patch("controller.controller.sys.platform", "linux"), \
+            with patch("sys.platform", "linux"), \
                     patch("builtins.open", mock_open(read_data=mountinfo)), \
                     patch("controller.controller.os.path.ismount", return_value=False):
                 placement_publication.reject_nested_mounts_or_reparse_points(source)
@@ -31815,7 +31849,7 @@ class TestController(unittest.TestCase):
             policy={"default": "off", "rules": {"queue.authority": "info"}},
         )
         self.controller._Controller__context.breadcrumb_trace = trace
-        self.controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
+        self.controller.scan_authority.tokens = {"local": {}, "remote": {}}
         file_id = '[\"pair-private\", \"root-private\"]'
         command = Controller.Command(Controller.Command.Action.QUEUE, file_id)
         intent = DeferredQueueIntent(
@@ -31831,7 +31865,7 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__deferred_queue_intents = DeferredQueueOwner((intent,))
 
-        self.controller._record_path_pair_scan_tokens(
+        self.controller.scan_authority.record_tokens(
             SimpleNamespace(
                 failed=False,
                 unknown_path_pair_ids=set(),
@@ -31843,7 +31877,7 @@ class TestController(unittest.TestCase):
             ),
             None,
         )
-        self.controller._record_path_pair_scan_tokens(
+        self.controller.scan_authority.record_tokens(
             None,
             SimpleNamespace(
                 failed=False,
@@ -31855,10 +31889,10 @@ class TestController(unittest.TestCase):
                 generation=3,
             ),
         )
-        self.controller.is_path_pair_reconciled = MagicMock(return_value=True)
+        self.controller.scans.reconciled = MagicMock(return_value=True)
         self.assertTrue(self.controller._queue_retries().scan_handoff(intent))
         self.assertTrue(self.controller._queue_retries().scan_handoff(intent))
-        self.controller._record_authority_handoff_publication({
+        self.controller.scan_authority.record_publication({
             "final": True,
             "full": True,
             "reason": "published",
@@ -31914,7 +31948,7 @@ class TestController(unittest.TestCase):
             ),
         )
         self.controller._Controller__deferred_queue_intents = DeferredQueueOwner((intent,))
-        self.controller._record_path_pair_scan_tokens(
+        self.controller.scan_authority.record_tokens(
             SimpleNamespace(
                 failed=False,
                 unknown_path_pair_ids=set(),
@@ -31936,7 +31970,7 @@ class TestController(unittest.TestCase):
         self.assertFalse(events[0]["details"]["fresh"])
         self.assertEqual(
             ("local-session", 4),
-            self.controller._Controller__scan_authority_tokens["local"]["pair-private"],
+            self.controller.scan_authority.tokens["local"]["pair-private"],
         )
 
     def test_authority_handoff_emission_failure_preserves_token_admission(self):
@@ -31955,7 +31989,7 @@ class TestController(unittest.TestCase):
             ),
         }
         with patch.object(trace, "record", side_effect=RuntimeError("diagnostic sink unavailable")):
-            self.controller._record_path_pair_scan_tokens(
+            self.controller.scan_authority.record_tokens(
                 SimpleNamespace(
                     failed=False, unknown_path_pair_ids=set(), is_scan_final=True,
                     scanned_path_pair_ids={"pair-private"}, completed_path_pair_ids=set(),
@@ -31965,7 +31999,7 @@ class TestController(unittest.TestCase):
             )
         self.assertEqual(
             ("local-session", 2),
-            self.controller._Controller__scan_authority_tokens["local"]["pair-private"],
+            self.controller.scan_authority.tokens["local"]["pair-private"],
         )
         self.assertEqual([], trace.query_events(category="queue.authority")["events"])
 
@@ -31980,7 +32014,7 @@ class TestController(unittest.TestCase):
                     rescan_generations=(("local-session", 3), ("remote-session", 7)),
                 )
                 self.controller._Controller__deferred_queue_intents = DeferredQueueOwner((intent,))
-                self.controller._Controller__scan_authority_tokens = {
+                self.controller.scan_authority.tokens = {
                     "local": {pair_id: ("local-session", 4)}, "remote": {},
                 }
                 local = ScannerResult(
@@ -31996,10 +32030,10 @@ class TestController(unittest.TestCase):
                         raise RuntimeError("optional handoff sink unavailable")
                     return True
 
-                with patch("controller.controller._authority_handoff_trace_enabled", return_value=True), patch.object(
-                        self.controller, "_record_authority_handoff_breadcrumb", side_effect=handoff,
+                with patch.object(self.controller.queue_events, "handoff_enabled", return_value=True), patch.object(
+                        self.controller.queue_events, "handoff", side_effect=handoff,
                 ) as recorder:
-                    self.controller._record_path_pair_scan_tokens(local, remote)
+                    self.controller.scan_authority.record_tokens(local, remote)
 
                 events = [entry.kwargs for entry in recorder.call_args_list]
                 self.assertEqual(
@@ -32013,7 +32047,7 @@ class TestController(unittest.TestCase):
                 self.assertEqual("initial_local_scan_token_missing", intent.rescan_failure_reason)
                 self.assertEqual(
                     {"local": {pair_id: ("local-session", 4)}, "remote": {pair_id: ("remote-session", 8)}},
-                    self.controller._Controller__scan_authority_tokens,
+                    self.controller.scan_authority.tokens,
                 )
 
     def test_authority_handoff_publication_requires_exact_pair_coverage(self):
@@ -32035,7 +32069,7 @@ class TestController(unittest.TestCase):
             )
         self.controller._Controller__deferred_queue_intents = intents
 
-        self.controller._record_authority_handoff_publication(
+        self.controller.scan_authority.record_publication(
             {"final": True, "full": True, "reason": "published"},
             covered_path_pair_ids={"pair-a"},
         )
@@ -32058,9 +32092,9 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__context.breadcrumb_trace = trace
         self.controller._Controller__deferred_queue_intents = NoValuesDict()
-        self.controller._record_path_pair_reconciliation(set(), set())
+        self.controller.scan_authority.reconcile(set(), set())
         with patch.dict(os.environ, {"INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS": "599"}):
-            self.controller._record_path_pair_scan_tokens(
+            self.controller.scan_authority.record_tokens(
                 SimpleNamespace(
                     failed=False,
                     unknown_path_pair_ids=set(),
@@ -32072,7 +32106,7 @@ class TestController(unittest.TestCase):
                 ),
                 None,
             )
-        self.controller._record_authority_handoff_publication(
+        self.controller.scan_authority.record_publication(
             {"final": True}, covered_path_pair_ids={"pair-a"},
         )
         self.assertEqual([], trace.query_events(category="queue.authority")["events"])
@@ -32105,7 +32139,7 @@ class TestController(unittest.TestCase):
             )
         self.controller._Controller__deferred_queue_intents = intents
         with patch.dict(os.environ, {"INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS": "599"}):
-            self.controller._record_path_pair_scan_tokens(
+            self.controller.scan_authority.record_tokens(
                 SimpleNamespace(
                     failed=False,
                     unknown_path_pair_ids=set(),

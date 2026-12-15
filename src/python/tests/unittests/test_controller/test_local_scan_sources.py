@@ -6,6 +6,11 @@ from unittest.mock import Mock, patch
 import pytest
 
 from controller import Controller, ModelBuilder
+from controller.command_completion import CommandCompletions, CompletionPublication
+from controller.pending_completion import PendingCompletions
+from controller.pending_completion_floor import PendingCompletionProgress
+from controller.root_move_retries import RootMoveRetries
+from controller.scan.final_visibility import FinalMoveVisibility
 from controller.local_scan_sources import LocalScanSources, LocalScanToken
 from controller.model_updater import ModelUpdater
 from controller.scan import LocalScanner, MultiPathLocalScanner
@@ -293,16 +298,18 @@ def test_first_proof_fence_preserves_a_real_later_recreation_and_same_name_peer(
         session_token="scope-session", generation=delete_generation,
     )
     controller._Controller__progressive_local_scan_state = accumulator
-    controller._Controller__persist = SimpleNamespace(final_move_succeeded_file_names=set(), move_failure_counts={})
-    controller._Controller__advance_transfer_lifecycle = Mock()
-    controller._clear_move_retry_state = Mock()
-    controller._Controller__consume_pending_completion_transaction = Mock()
-    controller._sync_final_move_succeeded_files_to_model = Mock()
-    controller._download_starts = Mock()
-    controller._Controller__updater = ModelUpdater(controller)
+    updater = ModelUpdater(controller)
+    completions = CommandCompletions(
+        persist=SimpleNamespace(final_move_succeeded_file_names=set(), move_failure_counts={}),
+        pending=PendingCompletions(), progress=PendingCompletionProgress(), retries=RootMoveRetries(),
+        builder=builder, model=None, model_lock=None, paths=None, starts=Mock(), visibility=FinalMoveVisibility(),
+        scanner=controller._Controller__local_scan_process, updater=updater, native_updater=True,
+        progressive=True, failure_limit=4, logger=Mock(),
+        effects=CompletionPublication(Mock(), Mock(), Mock(), Mock(), Mock(), Mock()),
+    )
     content.unlink()
     folder.rmdir()
-    controller._Controller__complete_delete_local_lifecycle(key, pair)
+    completions.delete_local(key, pair)
     assert builder.get_local_source_root(key) is None
     sibling_key = ModelFile.build_file_id("sibling", pair)
     remaining = collect_local_root_sources(True, accumulator, None).sources

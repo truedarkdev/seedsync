@@ -91,9 +91,9 @@ class ModelStreamHandler(IStreamHandler):
     def __init__(self, controller: Controller):
         self.controller = controller
         self.serialize = SerializeModel()
-        self.model_listener = WebResponseModelListener(self.controller.get_stop_resume_trace_metadata)
+        self.model_listener = WebResponseModelListener(self.controller.stop_stream_trace.metadata)
         self.model_listener.set_trace_breadcrumb_callback(
-            self.controller.record_stop_resume_trace_breadcrumb
+            self.controller.stop_stream_trace.record
         )
         self.initial_model_files: list[ModelFile] | None = None
         self.first_run = True
@@ -106,7 +106,7 @@ class ModelStreamHandler(IStreamHandler):
     def __trace_enabled_at_emit(self) -> bool:
         """Check the live gate and fail closed if the diagnostic hook fails."""
         try:
-            return bool(self.controller.is_stop_resume_trace_enabled())
+            return bool(self.controller.stop_stream_trace.enabled())
         except Exception:
             return False
 
@@ -138,7 +138,7 @@ class ModelStreamHandler(IStreamHandler):
                 if event.trace_metadata is not None:
                     traced_file = event.new_file if event.new_file is not None else event.old_file
                     try:
-                        self.controller.record_stop_resume_trace_breadcrumb(
+                        self.controller.stop_stream_trace.record(
                             "emit",
                             traced_file,
                             {

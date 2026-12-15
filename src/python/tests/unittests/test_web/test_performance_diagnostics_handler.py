@@ -15,12 +15,15 @@ from controller.lftp_status_intake import StatusReceipt
 from controller.transfer_settings import TransferSettings
 from controller.pair_work import PairWork
 from controller.command_cleanup import CommandProcesses
+from controller.delete.auto_purge import AutoPurgeCandidates
 from controller import Controller
 from controller.controller_persist import ControllerPersist
 from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll
 from controller.poll_trace import PollTrace
+from controller.process_shutdown import ProcessShutdown
 from controller.queue_dispatch_registry import QueueDispatchRegistry
 from lftp import LftpJobStatus
+from model import Model
 from web.auth_store import ApiKeyStore
 from web.handler.performance_diagnostics import PerformanceDiagnosticsHandler
 from web.web_app import WebApp
@@ -31,15 +34,20 @@ def _controller() -> Controller:
     from controller.delete.auto_purge import AutoPurgeCandidates
     from model import Model
     controller = Controller.__new__(Controller)
-    controller._auto_purge = AutoPurgeCandidates()
     controller._Controller__model = Model()
     controller.logger = MagicMock()
     controller._Controller__command_queue = Queue()
     controller._Controller__context = SimpleNamespace(breadcrumb_trace=None)
-    controller._Controller__path_pair_runtime_error = None
+    from controller.controller_events import ControllerEvents
+    from controller.command_drain import CommandSequence
+    controller.events = ControllerEvents(lambda: None)
+    controller._command_sequence = CommandSequence()
+    controller._shutdown = ProcessShutdown(controller.logger)
     controller._pair_work = PairWork()
     Controller._Controller__bind_runtime_schedule(controller)
     Controller._Controller__bind_transfer_status(controller)
+    controller._auto_purge = AutoPurgeCandidates()
+    controller._Controller__model = Model()
     controller._Controller__work_state_lock = RLock()
     controller._Controller__pending_queues = QueueDispatchRegistry()
     controller._Controller__deferred_queue_intents = {}
@@ -49,7 +57,7 @@ def _controller() -> Controller:
     controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
     controller._lftp_status = controller._Controller__lftp_owner.status
     controller._transfer_settings = TransferSettings()
-    controller._Controller__started = True
+    controller._shutdown.started = True
     controller._Controller__persist = ControllerPersist()
     return controller
 
@@ -82,7 +90,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         controller._Controller__deferred_queue_intents = {"deferred": object()}
 
         with patch.object(controller._Controller__command_queue, "qsize", side_effect=AssertionError("qsize used")):
-            counts = controller.get_performance_diagnostic_runtime_counts()
+            counts = controller.runtime_counters.snapshot()
 
         self.assertTrue(counts["command_queue"]["known"])
         self.assertEqual(1, counts["command_queue"]["queued"])
@@ -98,13 +106,13 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         drain_ids = set()
         with controller._Controller__work_state_lock:
             self.assertTrue(controller._pair_work.begin_dispatch(command.filename, None, drain_ids))
-        drained = controller.get_performance_diagnostic_runtime_counts()
+        drained = controller.runtime_counters.snapshot()
         self.assertEqual(0, drained["command_queue"]["queued"])
         self.assertEqual(1, drained["dispatch"]["pending_queue_dispatches"])
         self.assertEqual(1, drained["dispatch"]["pending_command_dispatches"])
         with controller._Controller__work_state_lock:
             controller._pair_work.dispatching.difference_update(drain_ids)
-        self.assertEqual(0, controller.get_performance_diagnostic_runtime_counts()["dispatch"]["pending_command_dispatches"])
+        self.assertEqual(0, controller.runtime_counters.snapshot()["dispatch"]["pending_command_dispatches"])
 
     def test_busy_component_locks_return_unknown_without_waiting(self):
         controller = _controller()
@@ -115,7 +123,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         ]
         holders = [_hold_lock(lock) for lock in locks]
         try:
-            counts = controller.get_performance_diagnostic_runtime_counts()
+            counts = controller.runtime_counters.snapshot()
         finally:
             for _, release in holders:
                 release.set()
@@ -133,7 +141,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         controller._Controller__lftp = MagicMock()
         with patch.object(type(controller._Controller__lftp), "last_status_poll_healthy", new_callable=PropertyMock,
                           create=True, side_effect=OSError("health unavailable")):
-            counts = controller.get_performance_diagnostic_runtime_counts()
+            counts = controller.runtime_counters.snapshot()
         work_lock.acquire.assert_called_once_with(False)
         work_lock.release.assert_called_once_with()
         self.assertTrue(counts["dispatch"]["known"])
@@ -149,7 +157,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
             with self.subTest(reason=reason):
                 thread, release = _hold_lock(lock)
                 try:
-                    busy = controller.get_performance_diagnostic_runtime_counts()["lftp_operations"]
+                    busy = controller.runtime_counters.snapshot()["lftp_operations"]
                 finally:
                     release.set()
                     thread.join(1)
@@ -158,7 +166,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
                 self.assertEqual(reason, busy["reason"])
 
         controller._Controller__lftp_owner.begin_closing()
-        closing = controller.get_performance_diagnostic_runtime_counts()["lftp_operations"]
+        closing = controller.runtime_counters.snapshot()["lftp_operations"]
         self.assertFalse(closing["known"])
         self.assertIsNone(closing["count"])
         self.assertEqual("lftp_owner_unavailable", closing["reason"])
@@ -173,13 +181,13 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         controller._lftp_status.retry_active = False
         controller._Controller__lftp = SimpleNamespace(last_status_poll_healthy=False)
 
-        unhealthy = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
+        unhealthy = controller.runtime_counters.snapshot()["lftp_status"]
         self.assertFalse(unhealthy["known"])
         self.assertEqual("status_unhealthy", unhealthy["reason"])
 
         controller._Controller__lftp.last_status_poll_healthy = True
 
-        unproven = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
+        unproven = controller.runtime_counters.snapshot()["lftp_status"]
         self.assertFalse(unproven["known"])
         self.assertEqual("status_membership_incomplete", unproven["reason"])
 
@@ -193,7 +201,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
             statuses, 0, poll, census,
         )
 
-        fresh = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
+        fresh = controller.runtime_counters.snapshot()["lftp_status"]
         self.assertTrue(fresh["known"])
         self.assertEqual(1, fresh["queued"])
         self.assertEqual(1, fresh["running"])
@@ -201,13 +209,13 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
 
         controller._lftp_status.expires_at = datetime.now() - timedelta(seconds=1)
         controller._lftp_status.idle_authoritative = True
-        stale = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
+        stale = controller.runtime_counters.snapshot()["lftp_status"]
         self.assertFalse(stale["known"])
         self.assertEqual("status_cache_expired_or_missing", stale["reason"])
 
         controller._lftp_status.expires_at = datetime.now() + timedelta(seconds=30)
         controller._Controller__lftp_owner._status = LftpStatusPoll(Future())
-        inflight = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
+        inflight = controller.runtime_counters.snapshot()["lftp_status"]
         self.assertFalse(inflight["known"])
         self.assertEqual("status_poll_inflight_or_unharvested", inflight["reason"])
 
@@ -224,7 +232,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         )
 
         def status():
-            return controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
+            return controller.runtime_counters.snapshot()["lftp_status"]
 
         self.assertEqual("status_cache_expired_or_missing", status()["reason"])
         controller._lftp_status.idle_authoritative = True
@@ -259,7 +267,7 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         controller._lftp_status.latest = StatusReceipt(
             statuses, 4, 'large-poll', census,
         )
-        counts = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
+        counts = controller.runtime_counters.snapshot()["lftp_status"]
         self.assertEqual("status_count_scan_limit_exceeded", counts["reason"])
         self.assertIsNone(counts["queued"])
         self.assertIsNone(counts["running"])
@@ -280,7 +288,7 @@ class TestPerformanceDiagnosticsHandler(unittest.TestCase):
         controller._Controller__command_queue.put(
             Controller.Command(Controller.Command.Action.QUEUE, "private-file-id")
         )
-        controller.get_memory_ownership_census = MagicMock(side_effect=AssertionError("graph census invoked"))
+        controller.memory_census = SimpleNamespace(snapshot=MagicMock(side_effect=AssertionError("graph census invoked")))
         controller._Controller__lftp = MagicMock()
 
         context = MagicMock()
@@ -324,7 +332,7 @@ class TestPerformanceDiagnosticsHandler(unittest.TestCase):
         self.assertIn("critical_lost", payload["trace_health"]["durable"])
         self.assertLess(len(response.body) - baseline_size, 4096)
         self.assertNotIn("private-file-id", response.text)
-        controller.get_memory_ownership_census.assert_not_called()
+        controller.memory_census.snapshot.assert_not_called()
         controller._Controller__lftp.assert_not_called()
         denied = client.get(
             "/server/admin/performance-diagnostics/v1",

@@ -39,6 +39,7 @@ from lftp import Lftp, LftpJobStatus
 from model import ActiveProgressOverlay, ModelFile
 from system import SystemFile
 
+from .scan.authority_state import scan_read
 from . import private_observation, retirement_trace
 from .retirement_trace import Outcome as RetirementOutcome
 from .root_move_retries import RootMoveRetries
@@ -277,7 +278,7 @@ class ModelUpdater:
 
     def saved_folder_scan_authority(self, pair_id: Optional[str]) -> tuple[object, ...] | None:
         controller = self._controller
-        if not controller.is_path_pair_reconciled(pair_id):
+        if not controller.scans.reconciled(pair_id):
             return None
         local, local_session, remote, remote_session = self.saved_folder_scan_sessions()
         if pair_id is not None:
@@ -303,7 +304,7 @@ class ModelUpdater:
     ) -> Optional[StartupStageBinding]:
         controller = self._controller
         if (controller._startup_recovery.recovered(pair_id)
-                or getattr(controller, "_Controller__path_pair_refresh_requested", False)):
+                or getattr(getattr(controller, "_path_pair_refresh", None), "requested", False)):
             return None
         path = controller._startup_recovery_stage_path(pair_id)
         if path is None:
@@ -315,7 +316,7 @@ class ModelUpdater:
             if isinstance(remote, ScannerProcess) and remote_token is None:
                 return None
             local_token = self.__startup_scan_token("local", local, pair_id)
-            eligible = controller.is_path_pair_reconciled(pair_id) and (
+            eligible = controller.scans.reconciled(pair_id) and (
                 local_token is not None or not isinstance(local, ScannerProcess)
             )
         else:
@@ -328,7 +329,7 @@ class ModelUpdater:
         # the Stage listing. Legacy recovery retains its generation binding.
         legacy_generation = local_token[1] if pair_id is None and local_token is not None else None
         return StartupStageBinding(
-            path, getattr(controller, "_Controller__path_pair_refresh_generation", None),
+            path, getattr(getattr(controller, "_path_pair_refresh", None), "generation", None),
             (local, scan_session_token(local), legacy_generation), (remote, remote_token), local_token, eligible,
             controller._startup_recovery_saved_folders(pair_id),
         )
@@ -361,14 +362,14 @@ class ModelUpdater:
     def __request_startup_local_refresh(self, pair_id: Optional[str], builder: ModelBuilder) -> bool:
         """Revalidate saved folders when an adopted remote refresh leaves local authority unknown."""
         controller = self._controller
-        if pair_id is None or pair_id not in controller._Controller__reconciled_remote_path_pair_ids or \
+        if pair_id is None or pair_id not in scan_read(controller, "remote", "_Controller__reconciled_remote_path_pair_ids", ()) or \
                 pair_id not in builder.unknown_local_path_pair_ids_snapshot():
             return False
         local = controller._Controller__local_scan_process
         remote = controller._Controller__remote_scan_process
         if not isinstance(local, ScannerProcess) or not isinstance(remote, ScannerProcess):
             return False
-        tokens = getattr(controller, "_Controller__scan_authority_tokens", {})
+        tokens = scan_read(controller, "tokens", "_Controller__scan_authority_tokens", {})
         local_token = tokens.get("local", {}).get(pair_id)
         remote_token = tokens.get("remote", {}).get(pair_id)
         if remote_token is None or self.__startup_local_refresh_remote_tokens.get(pair_id) == remote_token or \
@@ -388,10 +389,10 @@ class ModelUpdater:
 
     def __child_reconcile_scan_tokens(self, pair_id: str) -> Optional[tuple[tuple[str, int], tuple[str, int]]]:
         controller = self._controller
-        if pair_id not in controller._Controller__reconciled_local_path_pair_ids or \
-                pair_id not in controller._Controller__reconciled_remote_path_pair_ids:
+        if pair_id not in scan_read(controller, "local", "_Controller__reconciled_local_path_pair_ids", ()) or \
+                pair_id not in scan_read(controller, "remote", "_Controller__reconciled_remote_path_pair_ids", ()):
             return None
-        tokens = getattr(controller, "_Controller__scan_authority_tokens", {})
+        tokens = scan_read(controller, "tokens", "_Controller__scan_authority_tokens", {})
         local = tokens.get("local", {}).get(pair_id)
         remote = tokens.get("remote", {}).get(pair_id)
         local_scan = controller._Controller__local_scan_process
@@ -1318,7 +1319,7 @@ class ModelUpdater:
                 controller._active_demand.await_status(pre_poll_active_lftp_file_ids)
 
         if intake.observation.settled:
-            accept_display_status = getattr(controller, "_accept_ordinary_stop_display_status", None)
+            accept_display_status = getattr(getattr(controller, "stop_display", None), "accept_status", None)
             if callable(accept_display_status):
                 accept_display_status(lftp_statuses if intake.source == "fresh_healthy" else None)
         if intake.observation.completed and _lftp_status_lineage_trace_enabled(controller):
@@ -1446,9 +1447,9 @@ class ModelUpdater:
                 read_epoch=lambda default: getattr(controller, "_Controller__progress_publication_epoch", default),
                 root_epoch=lambda file_id: getattr(controller, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0),
                 stopped=getattr(controller, "_Controller__is_explicitly_stopped", lambda name, pair: False),
-                ordinary_peers=getattr(controller, "_ordinary_stop_display_overlays", None),
-                refresh_owners=getattr(controller, "_path_pair_refresh_display_owners", None),
-                refresh_command_targets=getattr(controller, "_refresh_model_file_command_identities_locked", None),
+                ordinary_peers=getattr(getattr(controller, "stop_display", None), "overlays", None),
+                refresh_owners=getattr(getattr(controller, "path_refresh", None), "owners", None),
+                refresh_command_targets=getattr(getattr(controller, "command_targets", None), "refresh", None),
             ),
             pending=pending_completions, floors=completion_progress,
             clear_floor=partial(self._clear_pending_completion_progress_floor, controller),
@@ -1514,7 +1515,7 @@ class ModelUpdater:
                 if not lftp_statuses:
                     pending_dispatches = _pending_queue_attempts(controller)
                     idle_completion_proven_file_ids = set()
-                    is_reconciled = getattr(controller, "is_path_pair_reconciled", None)
+                    is_reconciled = getattr(getattr(controller, "scans", None), "reconciled", None)
                     has_complete_coverage = getattr(model_builder, "has_complete_local_coverage", None)
                     has_verified_staging_identity = getattr(
                         model_builder, "has_verified_complete_staging_remote_identity", None,
@@ -1722,7 +1723,7 @@ class ModelUpdater:
                 scan_wave.drain.active, controller._final_moves, model_builder.set_active_files,
                 observe=record_active_scan_setter_outcome if transfer.observations.active_scan else None,
             )
-            accept_display_scan = getattr(controller, "_accept_ordinary_stop_display_scan", None)
+            accept_display_scan = getattr(getattr(controller, "stop_display", None), "accept_scan", None)
             if callable(accept_display_scan):
                 accept_display_scan(scan_wave.drain.active)
             if update_timing._controller_breadcrumb_effectively_enabled(controller, "scan.result", "info"):
@@ -1767,7 +1768,8 @@ class ModelUpdater:
                 status.file_id for status in auxiliary.validation.statuses
                 if status.state in (ModelFile.State.VALIDATED, ModelFile.State.CORRUPT)
             }
-            recorder = getattr(controller, "_record_worker_terminal_ids", None)
+            recorder = (getattr(getattr(controller, "pair_relocations", None), "finish_workers", None)
+                        or getattr(controller, "_record_worker_terminal_ids", None))
             if callable(recorder) and terminal_validation_ids:
                 recorder(set(), terminal_validation_ids)
         if auxiliary.extraction.completed or auxiliary.extraction.failed:
@@ -1782,7 +1784,8 @@ class ModelUpdater:
                             controller._Controller__model, result.name, result.is_dir, file_id=result.file_id,
                         )
                 model_builder.set_extracted_files(persist.extracted_file_names)
-            recorder = getattr(controller, "_record_worker_terminal_ids", None)
+            recorder = (getattr(getattr(controller, "pair_relocations", None), "finish_workers", None)
+                        or getattr(controller, "_record_worker_terminal_ids", None))
             if callable(recorder):
                 recorder(auxiliary.extraction.terminal_ids(), set())
             if (completed or failed) and update_timing._controller_breadcrumb_effectively_enabled(controller, "extract.result", "info"):
@@ -1832,12 +1835,8 @@ class ModelUpdater:
         # change while the candidate is being built, and acknowledging the
         # wake early would suppress the one later build that sees its stable
         # authority snapshot.
-        reconciled_local_path_pair_ids = set(getattr(
-            controller, "_Controller__reconciled_local_path_pair_ids", set()
-        ))
-        reconciled_remote_path_pair_ids = set(getattr(
-            controller, "_Controller__reconciled_remote_path_pair_ids", set()
-        ))
+        reconciled_local_path_pair_ids = set(scan_read(controller, "local", "_Controller__reconciled_local_path_pair_ids", set()))
+        reconciled_remote_path_pair_ids = set(scan_read(controller, "remote", "_Controller__reconciled_remote_path_pair_ids", set()))
         local_scan_process = getattr(controller, "_Controller__local_scan_process", None)
         local_scan_session = getattr(local_scan_process, "session_token", None)
         local_scan_generation = getattr(local_scan_process, "generation", None)
@@ -1986,7 +1985,7 @@ class ModelUpdater:
                     protected_file_ids.update(
                         file_id for file_id in delete_items if isinstance(file_id, str)
                     )
-            download_starts = getattr(controller, "_download_starts", None)
+            download_starts = getattr(controller, "download_starts", None)
             prune_lifecycles = getattr(download_starts, "prune", None)
             # Download-start lifecycle pruning establishes remote absence. It
             # requires this remote scan's authoritative coverage, but a
@@ -2056,7 +2055,7 @@ class ModelUpdater:
         if (scan_wave.drain.local is not None or scan_wave.drain.remote is not None) \
                 and not controller._startup_recovery.complete:
             unrecovered_scopes = controller._startup_recovery.pending(enabled_path_pair_ids)
-            is_path_pair_reconciled = getattr(controller, "is_path_pair_reconciled", None)
+            is_path_pair_reconciled = getattr(getattr(controller, "scans", None), "reconciled", None)
 
             def recovery_scope_gate(pair_id: Optional[str]) -> tuple[str, tuple[ScanToken | None, ScanToken | None] | None]:
                 if not callable(is_path_pair_reconciled) or not is_path_pair_reconciled(pair_id):
@@ -2122,8 +2121,8 @@ class ModelUpdater:
                 candidates, finalize_child, pairs=getattr(controller, "_Controller__path_pairs_by_id", ()),
                 proof=proof if callable(proof) and isinstance(controller._Controller__local_scan_process, ScannerProcess) else None,
                 reconciled=lambda pair: (
-                    pair in controller._Controller__reconciled_local_path_pair_ids,
-                    pair in controller._Controller__reconciled_remote_path_pair_ids,
+                    pair in scan_read(controller, "local", "_Controller__reconciled_local_path_pair_ids", ()),
+                    pair in scan_read(controller, "remote", "_Controller__reconciled_remote_path_pair_ids", ()),
                 ),
                 resume=getattr(controller, "_has_retired_child_resume_route", None),
                 prune=getattr(controller, "_prune_child_finalization_retry_state", None),

@@ -106,11 +106,11 @@ def test_held_native_inventory_read_does_not_block_independent_stage_growth(tmp_
             scanner.run_init()
             scanner.run_loop()
         deadline = time.monotonic() + 2.0
-        while not controller.is_path_pair_reconciled(peer_pair) and time.monotonic() < deadline:
+        while not controller.scans.reconciled(peer_pair) and time.monotonic() < deadline:
             controller.process()
             scanners[1].run_loop()
             time.sleep(0.005)
-        assert controller.is_path_pair_reconciled(peer_pair)
+        assert controller.scans.reconciled(peer_pair)
         assert not output.exists() and CHILD_ID not in persist.downloaded_file_names
 
         with patch.object(os, "open", side_effect=held_open), \

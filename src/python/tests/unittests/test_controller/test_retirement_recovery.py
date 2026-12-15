@@ -1,3 +1,4 @@
+from controller.path_pair_refresh import PathPairRefreshRequests
 """Recovery tests use the production publication and move entrypoints."""
 import errno
 import json
@@ -215,9 +216,9 @@ class TestRetirementRecovery(unittest.TestCase):
                 self.controller._Controller__prev_downloading_file_names = set()
                 self.controller._pending_completions = PendingCompletions()
                 self.controller._Controller__persist.move_failure_counts["item"] = 4
-                self.controller._Controller__path_pair_refresh_lock = threading.RLock()
-                self.controller._Controller__path_pair_refresh_requested = False
-                self.controller._Controller__path_pair_refresh_generation = 0
+                self.controller._path_pair_refresh = PathPairRefreshRequests(threading.RLock())
+                self.controller._path_pair_refresh.requested = False
+                self.controller._path_pair_refresh.generation = 0
                 self.controller._Controller__is_explicitly_stopped.return_value = cancellation
                 self.assertEqual({"item"}, self.controller._retirement_journals.recovering(self.controller._Controller__model), (self.controller._Controller__model.get_file_ids(), list(Path(root).iterdir())))
                 if not cancellation:

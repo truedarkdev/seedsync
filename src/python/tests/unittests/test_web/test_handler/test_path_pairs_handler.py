@@ -42,7 +42,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
             "auto_queue": True,
         }
         self.manager.add_pair.return_value = []
-        self.controller.refresh_path_pairs.side_effect = RuntimeError("activation failed")
+        self.controller.path_refresh.refresh.side_effect = RuntimeError("activation failed")
 
         with self.__mock_request(payload):
             response = self.handler._PathPairsHandler__handle_create()
@@ -52,7 +52,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
         self.assertFalse(body["success"])
         self.assertEqual(self.REFRESH_FAILURE_MESSAGE, body["error"])
         self.manager.add_pair.assert_called_once()
-        self.controller.refresh_path_pairs.assert_called_once_with(wait=True)
+        self.controller.path_refresh.refresh.assert_called_once_with(wait=True)
 
     def test_update_surfaces_persistence_rollback_failure(self):
         existing = PathPair(
@@ -61,7 +61,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
         )
         self.manager.get_pair_by_id.return_value = existing
         self.manager.update_pair.side_effect = [[], PersistError("config unavailable")]
-        self.controller.refresh_path_pairs.side_effect = [RuntimeError("activation failed"), None]
+        self.controller.path_refresh.refresh.side_effect = [RuntimeError("activation failed"), None]
         with self.__mock_request({"remote_path": "/remote/new-movies"}):
             response = self.handler._PathPairsHandler__handle_update("movies")
 
@@ -72,13 +72,13 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
         existing = PathPair(id="movies", name="Movies", remote_path="/remote", local_path="/downloads/movies")
         self.manager.get_pair_by_id.return_value = existing
         self.manager.update_pair.side_effect = [[], []]
-        self.controller.refresh_path_pairs.side_effect = [RuntimeError("activation"), RuntimeError("compensation")]
+        self.controller.path_refresh.refresh.side_effect = [RuntimeError("activation"), RuntimeError("compensation")]
         with self.__mock_request({"remote_path": "/remote/new"}):
             response = self.handler._PathPairsHandler__handle_update("movies")
         self.assertEqual(500, response.status_code)
         self.assertEqual(self.RUNTIME_CONSISTENCY_FAILURE_MESSAGE, json.loads(response.body)["error"])
         self.assertEqual(existing, self.manager.update_pair.call_args_list[1].args[0])
-        self.assertEqual(2, self.controller.refresh_path_pairs.call_count)
+        self.assertEqual(2, self.controller.path_refresh.refresh.call_count)
 
     def test_create_returns_409_for_duplicate_name(self):
         payload = {
@@ -99,7 +99,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
         body = json.loads(response.body)
         self.assertFalse(body["success"])
         self.assertEqual("Path pair with name 'Movies' already exists", body["error"])
-        self.controller.refresh_path_pairs.assert_not_called()
+        self.controller.path_refresh.refresh.assert_not_called()
 
     def test_update_returns_error_response_when_runtime_refresh_fails(self):
         existing = PathPair(
@@ -119,7 +119,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
         }
         self.manager.get_pair_by_id.return_value = existing
         self.manager.update_pair.return_value = []
-        self.controller.refresh_path_pairs.side_effect = [RuntimeError("activation failed"), None]
+        self.controller.path_refresh.refresh.side_effect = [RuntimeError("activation failed"), None]
 
         with self.__mock_request(payload):
             response = self.handler._PathPairsHandler__handle_update("movies")
@@ -130,8 +130,8 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
         self.assertEqual(self.REFRESH_FAILURE_MESSAGE, body["error"])
         self.assertEqual(2, self.manager.update_pair.call_count)
         self.assertEqual(existing, self.manager.update_pair.call_args_list[1].args[0])
-        self.assertEqual(2, self.controller.refresh_path_pairs.call_count)
-        self.controller.refresh_path_pairs.assert_called_with(wait=True)
+        self.assertEqual(2, self.controller.path_refresh.refresh.call_count)
+        self.controller.path_refresh.refresh.assert_called_with(wait=True)
 
     def test_relocation_fence_is_held_through_compensating_refresh(self):
         existing = PathPair(
@@ -141,22 +141,22 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
         self.manager.get_pair_by_id.return_value = existing
         self.manager.update_pair.return_value = []
         reserved: list[str] = []
-        self.controller.reserve_path_pair_relocation.side_effect = lambda old, new: reserved.append(old.id)
-        self.controller.release_path_pair_relocation.side_effect = lambda pair_id: reserved.remove(pair_id)
+        self.controller.pair_relocations.reserve.side_effect = lambda old, new: reserved.append(old.id)
+        self.controller.pair_relocations.release.side_effect = lambda pair_id: reserved.remove(pair_id)
 
         def refresh(*_args, **_kwargs):
             self.assertEqual(["movies"], reserved)
-            if self.controller.refresh_path_pairs.call_count == 1:
+            if self.controller.path_refresh.refresh.call_count == 1:
                 raise RuntimeError("new alias activation failed")
 
-        self.controller.refresh_path_pairs.side_effect = refresh
+        self.controller.path_refresh.refresh.side_effect = refresh
         with self.__mock_request({"local_path": "/mounts/movies"}):
             response = self.handler._PathPairsHandler__handle_update("movies")
 
         self.assertEqual(500, response.status_code)
         self.assertEqual(self.REFRESH_FAILURE_MESSAGE, json.loads(response.body)["error"])
         self.assertEqual([], reserved)
-        self.assertEqual(2, self.controller.refresh_path_pairs.call_count)
+        self.assertEqual(2, self.controller.path_refresh.refresh.call_count)
         self.assertEqual(existing, self.manager.update_pair.call_args_list[1].args[0])
 
     def test_update_returns_409_for_duplicate_name(self):
@@ -187,7 +187,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
         body = json.loads(response.body)
         self.assertFalse(body["success"])
         self.assertEqual("Path pair with name 'TV' already exists", body["error"])
-        self.controller.refresh_path_pairs.assert_not_called()
+        self.controller.path_refresh.refresh.assert_not_called()
 
     def test_enabled_local_path_change_requires_controller_relocation_preflight(self):
         existing = PathPair(
@@ -200,9 +200,9 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
             response = self.handler._PathPairsHandler__handle_update("movies")
 
         self.assertEqual(200, response.status_code)
-        self.controller.reserve_path_pair_relocation.assert_called_once()
-        self.controller.release_path_pair_relocation.assert_called_once_with(existing.id)
-        self.controller.refresh_path_pairs.assert_called_once_with(wait=True)
+        self.controller.pair_relocations.reserve.assert_called_once()
+        self.controller.pair_relocations.release.assert_called_once_with(existing.id)
+        self.controller.path_refresh.refresh.assert_called_once_with(wait=True)
 
     def test_disabled_local_path_change_is_an_ordinary_configuration_update(self):
         existing = PathPair(
@@ -215,8 +215,8 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
             response = self.handler._PathPairsHandler__handle_update("movies")
 
         self.assertEqual(200, response.status_code)
-        self.controller.reserve_path_pair_relocation.assert_not_called()
-        self.controller.refresh_path_pairs.assert_not_called()
+        self.controller.pair_relocations.reserve.assert_not_called()
+        self.controller.path_refresh.refresh.assert_not_called()
 
     def test_create_rejects_non_object_json_body(self):
         with self.__mock_request([]):
@@ -224,7 +224,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
 
         self.__assert_bad_request(response, "Path pair request body must be a JSON object")
         self.manager.add_pair.assert_not_called()
-        self.controller.refresh_path_pairs.assert_not_called()
+        self.controller.path_refresh.refresh.assert_not_called()
 
     def test_create_rejects_wrong_type_id_field(self):
         payload = {
@@ -239,7 +239,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
 
         self.__assert_bad_request(response, "Path pair 'Movies': id must be a string")
         self.manager.add_pair.assert_not_called()
-        self.controller.refresh_path_pairs.assert_not_called()
+        self.controller.path_refresh.refresh.assert_not_called()
 
     def test_create_rejects_wrong_type_remote_path_field(self):
         payload = {
@@ -253,7 +253,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
 
         self.__assert_bad_request(response, "Path pair 'Movies': remote_path must be a string")
         self.manager.add_pair.assert_not_called()
-        self.controller.refresh_path_pairs.assert_not_called()
+        self.controller.path_refresh.refresh.assert_not_called()
 
     def test_create_rejects_wrong_type_name_field(self):
         payload = {
@@ -267,7 +267,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
 
         self.__assert_bad_request(response, "Path pair '<unnamed>': name must be a string")
         self.manager.add_pair.assert_not_called()
-        self.controller.refresh_path_pairs.assert_not_called()
+        self.controller.path_refresh.refresh.assert_not_called()
 
     def test_update_rejects_non_object_json_body(self):
         existing = PathPair(
@@ -285,7 +285,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
 
         self.__assert_bad_request(response, "Path pair request body must be a JSON object")
         self.manager.update_pair.assert_not_called()
-        self.controller.refresh_path_pairs.assert_not_called()
+        self.controller.path_refresh.refresh.assert_not_called()
 
     def test_update_rejects_wrong_type_id_field(self):
         existing = PathPair(
@@ -307,7 +307,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
 
         self.__assert_bad_request(response, "Path pair 'Movies': id must be a string")
         self.manager.update_pair.assert_not_called()
-        self.controller.refresh_path_pairs.assert_not_called()
+        self.controller.path_refresh.refresh.assert_not_called()
 
     def test_update_rejects_wrong_type_enabled_field(self):
         existing = PathPair(
@@ -328,7 +328,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
 
         self.__assert_bad_request(response, "Path pair 'Movies': enabled must be a boolean")
         self.manager.update_pair.assert_not_called()
-        self.controller.refresh_path_pairs.assert_not_called()
+        self.controller.path_refresh.refresh.assert_not_called()
 
     def test_update_rejects_wrong_type_local_path_field(self):
         existing = PathPair(
@@ -349,7 +349,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
 
         self.__assert_bad_request(response, "Path pair 'Movies': local_path must be a string")
         self.manager.update_pair.assert_not_called()
-        self.controller.refresh_path_pairs.assert_not_called()
+        self.controller.path_refresh.refresh.assert_not_called()
 
     def test_update_rejects_wrong_type_auto_queue_field(self):
         existing = PathPair(
@@ -370,7 +370,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
 
         self.__assert_bad_request(response, "Path pair 'Movies': auto_queue must be a boolean")
         self.manager.update_pair.assert_not_called()
-        self.controller.refresh_path_pairs.assert_not_called()
+        self.controller.path_refresh.refresh.assert_not_called()
 
     def test_reorder_rejects_non_string_id_without_mutating_order(self):
         with self.__mock_request({"order": ["movies", 7]}):
@@ -389,7 +389,7 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
             auto_queue=True,
         )
         self.manager.get_pair_by_id.return_value = existing
-        self.controller.refresh_path_pairs.side_effect = RuntimeError("activation failed")
+        self.controller.path_refresh.refresh.side_effect = RuntimeError("activation failed")
 
         response = self.handler._PathPairsHandler__handle_delete("movies")
 
@@ -398,4 +398,4 @@ class TestPathPairsHandlerCreateUpdate(unittest.TestCase):
         self.assertFalse(body["success"])
         self.assertEqual(self.REFRESH_FAILURE_MESSAGE, body["error"])
         self.manager.remove_pair.assert_called_once_with("movies")
-        self.controller.refresh_path_pairs.assert_called_once_with(wait=True)
+        self.controller.path_refresh.refresh.assert_called_once_with(wait=True)

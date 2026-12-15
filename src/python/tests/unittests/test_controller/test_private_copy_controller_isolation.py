@@ -19,6 +19,7 @@ import pytest
 from common.path_pair import PathPair
 from controller import collision_claim, placement_publication
 from controller import Controller, ControllerPersist
+from controller.queue_trace import QueueTrace
 from controller.controller import DeferredQueueIntent, _MoveMutationTracker
 from controller.model_builder import ModelBuilder
 from controller.model_updater import ModelUpdater
@@ -60,7 +61,7 @@ def _fixture_controller(tmp_path):
     controller._Controller__context.config.file_path = str(tmp_path / "settings.cfg")
     controller._Controller__context.config.lftp.use_temp_file = False
     controller._Controller__context.breadcrumb_trace = None
-    controller._Controller__started = True
+    controller._shutdown.started = True
     recovery = controller._startup_recovery
     recovery.finish(recovery.inspect((), ()).keys())
     controller._Controller__lftp.last_status_poll_healthy = True
@@ -161,7 +162,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
             with patch.object(os, "fsync", held_fsync), patch.object(PrivateMoveCopy, "_write_ticket", held_ticket), \
                     patch.object(placement_publication, "copy_regular_file_to_temporary", side_effect=held_payload):
                 with ThreadPoolExecutor(max_workers=1) as executor:
-                    placement = executor.submit(controller.process)
+                    placement = executor.submit(controller.runtime_turn.run)
                     try:
                         assert entered.wait(3), placement.exception(0)
                         assert first_stage.read_bytes() == b"verified staged leaf"
@@ -175,7 +176,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                         placement.result()
                         for lock in (controller._Controller__work_state_lock, controller._Controller__model_lock,
                                      controller._Controller__command_flow_lock, controller._Controller__persist._ControllerPersist__lock,
-                                     controller._Controller__path_pair_refresh_lock, controller._Controller__command_queue.mutex):
+                                     controller._path_pair_refresh.lock, controller._Controller__command_queue.mutex):
                             assert lock.acquire(blocking=False), "a held private preparation retained a shared lock"
                             lock.release()
 
@@ -203,7 +204,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                             ]
                             deadline = produced_at + 1
                             while time.monotonic() < deadline:
-                                controller.process()
+                                controller.runtime_turn.run()
                                 updates = [controller.get_model_root_updates(pair_id, [file_id])
                                            for pair_id, file_id in zip(pairs, peer_ids)]
                                 if all(update["records"][0]["transferred_size"] == transferred for update in updates):
@@ -221,7 +222,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                         deadline = time.monotonic() + 2
                         while not second_final.exists() and time.monotonic() < deadline:
                             scans[1].run_loop()
-                            controller.process()
+                            controller.runtime_turn.run()
                             time.sleep(0.01)
                         assert second_final.exists(), "independent child placement waited for the held copy"
                         assert second_final.read_bytes() == second_bytes
@@ -252,7 +253,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                                 on_failure=lambda message, code: pytest.fail(f"Stop rejected: {code} {message}"),
                             ))
                             controller.queue_command(command)
-                            controller.process()
+                            controller.runtime_turn.run()
                             assert stopped.is_set() and parent_id in controller._Controller__persist.stopped_file_names
                         if blocked_phase == "source_replaced_during_ticket":
                             replacement = first_stage.with_name("replacement")
@@ -267,7 +268,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                 assert first_owner is not None
                 while time.monotonic() < deadline:
                     scans[1].run_loop()
-                    controller.process()
+                    controller.runtime_turn.run()
                     if first_final.exists() or (invalidated and not first_owner.owns(())):
                         break
                     time.sleep(0.01)
@@ -399,21 +400,21 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
     def reach_settlement():
         deadline = time.monotonic() + 2
         while not held.is_set() and not retry_results and time.monotonic() < deadline:
-            controller.process()
+            controller.runtime_turn.run()
             held.wait(0.01)
 
     try:
         for scan in scans:
             scan.run_init()
             scan.run_loop()
-        controller.process()
-        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        controller.runtime_turn.run()
+        assert all(controller.scans.reconciled(pair) for pair in roots)
         assert controller._Controller__model.get_file(target_id).state is ModelFile.State.MOVE_FAILED
         assert builder.has_verified_staging_collision_remote_identity(target_id)
         controller.queue_command(_collision_command(Controller.Command.Action.RETRY_MOVE, target_id, first_results))
         deadline = time.monotonic() + 2
         while not first_results and time.monotonic() < deadline:
-            controller.process()
+            controller.runtime_turn.run()
             time.sleep(0.01)
         assert [code for code, _ in first_results] == [409]
         claim = controller._collisions.claim
@@ -421,9 +422,9 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
         assert Path(claim.private).stat().st_ino == original_inode and Path(claim.sidecar).is_file()
         assert controller._collisions.comparison.result(timeout=2)[0] == ("equal" if equal else "mismatch")
         scans[1].run_loop()
-        controller.process()
+        controller.runtime_turn.run()
         file = controller._Controller__model.get_file(target_id)
-        paths = controller._Controller__retry_move_collision(file, fallback=True).paths
+        paths = controller._retry_execution().inspect_collision(file, fallback=True).paths
         assert paths is not None and builder.has_verified_staging_collision_remote_identity(
             target_id, claimed_paths=paths.claimed,
         )
@@ -468,7 +469,7 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
                     controller._lftp_status.next_poll_at = None
                     deadline = time.monotonic() + 1
                     while time.monotonic() < deadline:
-                        controller.process()
+                        controller.runtime_turn.run()
                         scoped = controller.get_model_root_updates(peer_pair, [peer_id])
                         if scoped["records"][0]["transferred_size"] == transferred:
                             versions.append(scoped["model_version"])
@@ -482,7 +483,7 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
                 print(f"retry {case} {peer_pair} queue_ms={(peer_results[0][1] - start) * 1000:.1f} versions={versions}")
                 if case == "stop":
                     controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
-                    controller.process()
+                    controller.runtime_turn.run()
                     assert not retry_results and Path(claim.private).stat().st_ino == original_inode
                 elif case == "refresh":
                     assert not controller._collisions.cancel_for_refresh()
@@ -503,7 +504,7 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
                     remote_leaf.write_bytes(b"new remote generation")
                     scans[2].run_loop()
                     controller._Controller__updater.update()
-                    controller.process()
+                    controller.runtime_turn.run()
                     assert controller._collisions.settlement.cancelled.is_set()
             finally:
                 release.set()
@@ -513,7 +514,7 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
                 settlement = controller._collisions.settlement
                 assert settlement.attempt.result(timeout=2).disposition == "cancelled"
             while not retry_results and time.monotonic() < deadline:
-                controller.process()
+                controller.runtime_turn.run()
                 settlement = controller._collisions.settlement
                 if settlement is not None and getattr(settlement.scope, "scan_deadline", None) is not None:
                     scans[1].run_loop()
@@ -529,7 +530,7 @@ def test_held_retry_move_collision_settlement_keeps_peer_progress_live(tmp_path,
                 assert not Path(claim.private).exists() and not Path(claim.sidecar).exists()
             if case in ("equal", "nested-equal"):
                 scans[1].run_loop()
-                controller.process()
+                controller.runtime_turn.run()
                 assert not (stage_root / "collision").exists()
                 assert target_id in persist.downloaded_file_names
                 assert controller._Controller__model.get_file(target_id).state is ModelFile.State.DOWNLOADED
@@ -603,14 +604,14 @@ def test_held_collision_admission_keeps_peer_queue_and_progress_live(tmp_path, p
         while not held.is_set() and not target_results and time.monotonic() < due:
             for scan in scans:
                 scan.run_loop()
-            controller.process()
+            controller.runtime_turn.run()
 
     try:
         for scan in scans:
             scan.run_init()
             scan.run_loop()
-        controller.process()
-        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        controller.runtime_turn.run()
+        assert all(controller.scans.reconciled(pair) for pair in roots)
         assert controller._Controller__model_builder.has_unresolved_staging_collision(target_id)
         target_before = controller.get_model_root_updates("pair-a", [target_id])["records"][0]
         with patch.object(collision_claim, "write_sidecar", side_effect=held_write), \
@@ -648,7 +649,7 @@ def test_held_collision_admission_keeps_peer_queue_and_progress_live(tmp_path, p
                 admission.result(timeout=1)
                 queue_deadline = time.monotonic() + 1
                 while not peer_results and time.monotonic() < queue_deadline:
-                    controller.process()
+                    controller.runtime_turn.run()
                     time.sleep(0.01)
                 assert [code for code, _ in peer_results] == [200], peer_results
                 versions = []
@@ -657,7 +658,7 @@ def test_held_collision_admission_keeps_peer_queue_and_progress_live(tmp_path, p
                     controller._lftp_status.next_poll_at = None
                     due = time.monotonic() + 1
                     while time.monotonic() < due:
-                        controller.process()
+                        controller.runtime_turn.run()
                         scoped = controller.get_model_root_updates(peer_pair, [peer_id])
                         if scoped["records"][0]["transferred_size"] == transferred:
                             versions.append(scoped["model_version"])
@@ -676,14 +677,14 @@ def test_held_collision_admission_keeps_peer_queue_and_progress_live(tmp_path, p
                 assert controller._has_active_collision_comparison("collision/completed.bin", "pair-a")
                 assert not controller._has_active_collision_comparison("peer", peer_pair)
                 controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, target_id, joined_results))
-                controller.process()
+                controller.runtime_turn.run()
                 assert not joined_results and len(claim_times) == 1
                 if sidecar_ready:
                     sidecars = list(source.parent.glob(".seedsync-retire-*.json"))
                     assert len(sidecars) == 1 and sidecars[0].is_file()
                     scans[1].force_scan("pair-a", caller="collision_admission_test")
                     scans[1].run_loop()
-                    controller.process()
+                    controller.runtime_turn.run()
                     target = controller.get_model_root_updates("pair-a", [target_id])["records"][0]
                     page = controller.get_model_page("pair-a", 32, parent_file_id=target_id)
                     assert sidecars[0].name not in repr(page)
@@ -691,7 +692,7 @@ def test_held_collision_admission_keeps_peer_queue_and_progress_live(tmp_path, p
                         target_before["child_count"], target_before["local_size"],
                     )
                 controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
-                controller.process()
+                controller.runtime_turn.run()
                 assert not stop_results
                 assert not release.is_set() and source.exists()
             finally:
@@ -699,7 +700,7 @@ def test_held_collision_admission_keeps_peer_queue_and_progress_live(tmp_path, p
                 admission.result(timeout=5)
             due = time.monotonic() + 2
             while not stop_results and time.monotonic() < due:
-                controller.process()
+                controller.runtime_turn.run()
                 time.sleep(0.01)
             assert [code for code, _ in stop_results] == [200]
             assert [code for code, _ in target_results] == [409]
@@ -739,36 +740,36 @@ def test_queue_collision_claim_settles_before_callback_or_refresh(tmp_path, requ
         for scan in scans:
             scan.run_init()
             scan.run_loop()
-        controller.process()
-        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        controller.runtime_turn.run()
+        assert all(controller.scans.reconciled(pair) for pair in roots)
         original_inode = source.stat().st_ino
         destination_inode = destination.stat().st_ino
         with patch.object(collision_claim, "begin_comparison", side_effect=hold_after_rename), \
-                patch.object(controller, "_Controller__trace_queue_admission") as admission, \
-                patch.object(controller, "_Controller__apply_path_pair_refresh", side_effect=observe_refresh) as apply:
+                patch.object(QueueTrace, "decision") as admission, \
+                patch.object(controller.path_refresh, "apply", side_effect=observe_refresh) as apply:
             controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, target_id, results))
-            controller.process()
+            controller.runtime_turn.run()
             assert controller._Controller__deferred_queue_intents[target_id].rescan_requested
             scans[1].run_loop()
             scans[2].run_loop()
             due = time.monotonic() + 2
             while not claimed.is_set() and not results and time.monotonic() < due:
-                controller.process()
+                controller.runtime_turn.run()
                 claimed.wait(0.01)
             assert claimed.is_set() and not results and not source.exists(), [call.args[1:] for call in admission.call_args_list]
             receipt, = receipts
             assert Path(receipt.private).stat().st_ino == original_inode
             assert Path(receipt.sidecar).is_file() and destination.stat().st_ino == destination_inode
             if request_refresh:
-                controller.refresh_path_pairs()
-                controller.process()
+                controller.path_refresh.refresh()
+                controller.runtime_turn.run()
                 apply.assert_not_called()
-                assert controller._Controller__path_pair_refresh_requested
+                assert controller._path_pair_refresh.requested
                 assert not results and not source.exists()
             release.set()
             due = time.monotonic() + 2
             while not results and time.monotonic() < due:
-                controller.process()
+                controller.runtime_turn.run()
                 intent = controller._Controller__deferred_queue_intents.get(target_id)
                 if not request_refresh and intent is not None and intent.rescan_requested:
                     scans[1].run_loop()
@@ -776,7 +777,7 @@ def test_queue_collision_claim_settles_before_callback_or_refresh(tmp_path, requ
                 time.sleep(0.01)
             if request_refresh:
                 apply.assert_called_once()
-                assert len(refresh) == 1 and not controller._Controller__path_pair_refresh_requested
+                assert len(refresh) == 1 and not controller._path_pair_refresh.requested
                 assert [code for code, _ in results] == [409]
             else:
                 apply.assert_not_called()
@@ -826,8 +827,8 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
         for scan in scans:
             scan.run_init()
             scan.run_loop()
-        controller.process()
-        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        controller.runtime_turn.run()
+        assert all(controller.scans.reconciled(pair) for pair in roots)
         source_id = source.stat()
         destination_id = destination.stat()
         with patch.object(collision_claim, "compare_leaf", side_effect=held_compare), \
@@ -848,7 +849,7 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
             controller._Controller__deferred_queue_intents.retain(DeferredQueueIntent(queue, target_id, pair_id))
             controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
             with ThreadPoolExecutor(max_workers=1) as processing:
-                work = processing.submit(controller.process)
+                work = processing.submit(controller.runtime_turn.run)
                 try:
                     assert entered.wait(2)
                     work.result(timeout=1)
@@ -874,7 +875,7 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
                         controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
                         due = produced + 1
                         while time.monotonic() < due:
-                            controller.process()
+                            controller.runtime_turn.run()
                             scoped = controller.get_model_root_updates(peer_pair, [peer_id])
                             if scoped["records"][0]["transferred_size"] == transferred:
                                 versions.append(scoped["model_version"])
@@ -902,7 +903,7 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
                 source.unlink()
             due = time.monotonic() + 2
             while not stop_results and time.monotonic() < due:
-                controller.process()
+                controller.runtime_turn.run()
                 time.sleep(0.01)
             expected_stop = 409 if held_phase == "superseded_while_restoring" else 200
             assert [code for code, _ in stop_results] == [expected_stop]
@@ -954,12 +955,12 @@ def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_que
         for scan in scans:
             scan.run_init()
             scan.run_loop()
-        controller.process()
-        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        controller.runtime_turn.run()
+        assert all(controller.scans.reconciled(pair) for pair in roots)
         original_id, final_id = source.stat(), destination.stat()
         with patch.object(collision_claim, "compare_leaf", side_effect=held_compare), \
                 patch.object(collision_claim, "restore_source", side_effect=held_restore), \
-                patch.object(controller, "_Controller__apply_path_pair_refresh", side_effect=apply_after_restore), \
+                patch.object(controller.path_refresh, "apply", side_effect=apply_after_restore), \
                 ThreadPoolExecutor(max_workers=1) as processing:
             try:
                 assert controller._collisions.compare_leaf(
@@ -968,8 +969,8 @@ def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_que
                 assert compare_entered.wait(2)
                 claim = controller._collisions.claim
                 assert not source.exists() and os.path.samestat(original_id, os.stat(claim.private))
-                controller.refresh_path_pairs()
-                first_turn = processing.submit(controller.process)
+                controller.path_refresh.refresh()
+                first_turn = processing.submit(controller.runtime_turn.run)
                 try:
                     first_turn.result(timeout=0.25)
                 except TimeoutError:
@@ -983,7 +984,7 @@ def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_que
                           f"apply_entered={apply_entered.is_set()} callbacks={queue_results} "
                           f"bytes={scoped['records'][0]['transferred_size']}")
                     pytest.fail("ControllerJob awaited an admitted comparison")
-                assert not apply_entered.is_set() and controller._Controller__path_pair_refresh_requested
+                assert not apply_entered.is_set() and controller._path_pair_refresh.requested
                 release_comparison.set()
                 assert restore_entered.wait(2)
                 assert not release_restore.is_set() and not refresh and not source.exists()
@@ -999,7 +1000,7 @@ def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_que
                 )
                 controller._Controller__deferred_queue_intents.retain(intent)
                 controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
-                controller.process()
+                controller.runtime_turn.run()
                 assert controller._collisions.settlement.claim is claim
                 assert intent.stop_settlement.callbacks is not None
                 assert not stop_results and not cancelled_queue
@@ -1011,7 +1012,7 @@ def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_que
                     controller._lftp_status.next_poll_at = None
                     deadline = time.monotonic() + 1
                     while time.monotonic() < deadline:
-                        controller.process()
+                        controller.runtime_turn.run()
                         scoped = controller.get_model_root_updates(peer_pair, [peer_id])
                         if scoped["records"][0]["transferred_size"] == transferred:
                             versions.append(scoped["model_version"])
@@ -1028,10 +1029,10 @@ def test_refresh_waits_for_admitted_collision_on_worker_without_holding_peer_que
                 release_restore.set()
             deadline = time.monotonic() + 2
             while not refresh and time.monotonic() < deadline:
-                controller.process()
+                controller.runtime_turn.run()
                 time.sleep(0.01)
             assert queue_results[0][1] < refresh[0] and len(refresh) == len(restores) == 1
-            assert not controller._Controller__path_pair_refresh_requested
+            assert not controller._path_pair_refresh.requested
             assert [code for code, _ in stop_results] == [409]
             assert [code for code, _ in cancelled_queue] == [409]
             assert not Path(claim.private).exists() and not Path(claim.sidecar).exists()
@@ -1128,7 +1129,7 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
     def reach_settlement():
         due = time.monotonic() + 2
         while not held.is_set() and not target_results and time.monotonic() < due:
-            controller.process()
+            controller.runtime_turn.run()
             held.wait(0.01)
 
     def apply_refresh():
@@ -1146,14 +1147,14 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
         for scan in scans:
             scan.run_init()
             scan.run_loop()
-        controller.process()
-        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        controller.runtime_turn.run()
+        assert all(controller.scans.reconciled(pair) for pair in roots)
         with patch.object(collision_claim, operation, side_effect=held_operation), \
                 patch.object(placement_publication, "sync_directory_if_supported", side_effect=sync_after_retirement), \
-                patch.object(controller, "_Controller__apply_path_pair_refresh", side_effect=apply_refresh), \
+                patch.object(controller.path_refresh, "apply", side_effect=apply_refresh), \
                 ThreadPoolExecutor(max_workers=1) as processing:
             controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, target_id, target_results))
-            controller.process()
+            controller.runtime_turn.run()
             assert controller._Controller__deferred_queue_intents[target_id].rescan_requested
             scans[1].run_loop()
             scans[2].run_loop()
@@ -1201,7 +1202,7 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
                     controller._lftp_status.next_poll_at = None
                     due = time.monotonic() + 1
                     while time.monotonic() < due:
-                        controller.process()
+                        controller.runtime_turn.run()
                         scoped = controller.get_model_root_updates(peer_pair, [peer_id])
                         if scoped["records"][0]["transferred_size"] == transferred:
                             versions.append(scoped["model_version"])
@@ -1218,7 +1219,7 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
                 fences = controller._Controller__progressive_local_scan_state._ProgressiveScanAccumulator__move_invalidations_by_root
                 scans[1].force_scan("pair-a", caller="queue_rescan")
                 scans[1].run_loop()
-                controller.process()
+                controller.runtime_turn.run()
                 assert fences[("pair-a", "collision")][settlement.scope.invalidation][1] == "pending"
                 if scenario in ("final-changed", "final-changed-after-retire"):
                     saved_final = destination.with_name("retained-original.bin")
@@ -1232,13 +1233,13 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
                     source.write_bytes(b"independent Stage bytes")
                 if scenario == "stop":
                     controller.queue_command(_collision_command(Controller.Command.Action.STOP, target_id, stop_results))
-                    controller.process()
+                    controller.runtime_turn.run()
                     assert not stop_results and not target_results and not source.exists()
                     assert controller._collisions.settlement is settlement
                     assert controller._Controller__deferred_queue_intents[target_id].stop_settlement.callbacks is not None
                 if scenario == "refresh":
-                    controller.refresh_path_pairs()
-                    controller.process()
+                    controller.path_refresh.refresh()
+                    controller.runtime_turn.run()
                     assert not refreshed and not target_results and not source.exists()
                 if scenario == "shutdown":
                     controller.exit()
@@ -1254,7 +1255,7 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
                 return
             due = time.monotonic() + 2
             while time.monotonic() < due:
-                controller.process()
+                controller.runtime_turn.run()
                 intent = controller._Controller__deferred_queue_intents.get(target_id)
                 if intent is not None and intent.rescan_requested:
                     scans[1].run_loop()
@@ -1270,7 +1271,7 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
                 source.unlink()
                 due = time.monotonic() + 2
                 while not settlement.settled.done() and time.monotonic() < due:
-                    controller.process()
+                    controller.runtime_turn.run()
                     time.sleep(0.01)
                 assert settlement.settled.done()
                 assert [code for code, _ in target_results] == [409]
@@ -1281,13 +1282,13 @@ def test_held_queue_collision_settlement_keeps_peer_progress_live(tmp_path, peer
                 assert destination.stat().st_ino == final_inode and destination.read_bytes() == final_contents
                 due = time.monotonic() + 2
                 while not settlement.settled.done() and time.monotonic() < due:
-                    controller.process()
+                    controller.runtime_turn.run()
                     time.sleep(0.01)
                 assert settlement.settled.done() and [code for code, _ in target_results] == [409]
             if scenario == "stop":
                 assert [code for code, _ in stop_results] == [200]
             if scenario == "refresh":
-                assert len(refreshed) == 1 and not controller._Controller__path_pair_refresh_requested
+                assert len(refreshed) == 1 and not controller._path_pair_refresh.requested
             assert not Path(claim.private).exists() and not Path(claim.sidecar).exists()
             if scenario in ("equal", "retire-sync-failure") or retired_before_hold:
                 assert not source.exists()

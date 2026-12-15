@@ -195,9 +195,7 @@ class QueueCommand:
         return "auto_queue" if self.command.origin == "auto_queue" else "manual"
 
     def decision(self, outcome: str, reason: str, **details: object) -> None:
-        self.trace.record(self.file.file_id, "queue_final_decision", readiness_fields(
-            "final_decision", origin=self.origin, outcome=outcome, reason=reason, dispatch_attempted=False, **details,
-        ))
+        self.trace.decision(self.file.file_id, self.origin, outcome, reason, **details)
 
     def no_transport(self, result: str, acknowledgement: str, reason: str | None = None) -> None:
         self.trace.exclusion(self.file.file_id, "queue_dispatch", lambda: dispatch_fields(
@@ -430,15 +428,23 @@ class QueueCommand:
         )
 
 
-def reply_to_queue(
-        command: Command, file: ModelFile, mode: str | None, record: CommandRecorder,
-        trace: Callable[[CallbackObservation], None], callback_failed: Callable[[], None],
-        clear_validation: Callable[[str], None], **details: bool,
-) -> None:
-    if mode is not None:
-        with suppress(Exception):
-            record(command, "command_dispatched", {"command": "QUEUE", "mode": mode, **details}, file=file)
-    clear_validation(file.file_id)
-    CommandReply().publish_dispatch(
-        command, file, record, trace, callback_failed=callback_failed, record_before_reply=mode is None,
-    )
+@dataclass(frozen=True)
+class QueueReplies:
+    record: CommandRecorder
+    observation: Callable[[CallbackObservation], None]
+    callback_failed: Callable[[], None]
+    clear_validation: Callable[[str], None]
+
+    def deliver(self, reply: CommandReply, command: Command) -> None:
+        reply.notify(command, self.observation, callback_failed=self.callback_failed)
+
+    def accepted(
+            self, command: Command, file: ModelFile, mode: str | None = None, **details: bool,
+    ) -> None:
+        if mode is not None:
+            with suppress(Exception):
+                self.record(command, "command_dispatched", {"command": "QUEUE", "mode": mode, **details}, file=file)
+        self.clear_validation(file.file_id)
+        CommandReply().publish_dispatch(
+            command, file, self.record, self.observation, callback_failed=self.callback_failed, record_before_reply=mode is None,
+        )

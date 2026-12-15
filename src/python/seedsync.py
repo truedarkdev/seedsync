@@ -425,7 +425,7 @@ class Seedsync:
 
         controller.add_model_listener(notifier)
         download_start_listener = DownloadStartMetadataListener(notifier.download_started)
-        controller.add_download_start_listener(download_start_listener)
+        controller.download_starts.add_listener(download_start_listener)
         controller.add_remote_delete_success_listener(notifier.remote_delete_completed)
         notifier.start()
 
@@ -481,7 +481,7 @@ class Seedsync:
             self._log_shutdown_cause(e)
 
             controller.remove_model_listener(notifier)
-            controller.remove_download_start_listener(download_start_listener)
+            controller.download_starts.remove_listener(download_start_listener)
             controller.remove_remote_delete_success_listener(notifier.remote_delete_completed)
             notifier.stop()
 

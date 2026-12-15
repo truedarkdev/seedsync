@@ -38,13 +38,15 @@ import bottle
 class TestModelApi(unittest.TestCase):
     def setUp(self):
         self.controller = Controller.__new__(Controller)
+        from controller.native_child_placement import NativeChildRecovery
+        self.controller._Controller__native_children = NativeChildRecovery(lambda: None)
         Controller._Controller__bind_model_reads(self.controller)
         self.controller.logger = logging.getLogger("test-model-api")
         self.model = Model()
         self.controller._Controller__model = self.model
         self.controller._Controller__model_lock = RLock()
-        self.controller._Controller__reconciled_local_path_pair_ids = set()
-        self.controller._Controller__reconciled_remote_path_pair_ids = set()
+        self.controller.scan_authority.local = set()
+        self.controller.scan_authority.remote = set()
 
         config = Config()
         config.general.disable_browser_auth = True
@@ -116,8 +118,8 @@ class TestModelApi(unittest.TestCase):
             builder.set_lftp_statuses([running])
             builder.set_stopped_files({ModelFile.build_file_id(stopped, pair_id)})
 
-            self.controller._Controller__reconciled_local_path_pair_ids = {pair_id}
-            self.controller._Controller__reconciled_remote_path_pair_ids = {pair_id}
+            self.controller.scan_authority.local = {pair_id}
+            self.controller.scan_authority.remote = {pair_id}
             self.controller._Controller__model = builder.build_model()
             page = self.client.get(f"/server/model/v1/pairs/{pair_id}/roots").json
             self.assertEqual(pair_id, page["path_pair_id"])
@@ -679,7 +681,7 @@ class TestModelApi(unittest.TestCase):
 
     def test_scoped_stream_breadcrumb_atomically_joins_authority_without_transporting_it(self):
         self.model.add_file(self._file("root", "pair-a"))
-        self.controller._Controller__scan_authority_snapshot = {
+        self.controller.scan_authority.snapshot = {
             "publication_id": 17, "model_version": 29,
             "local_scan_generation": 11, "remote_scan_generation": 13,
             "outcome": "adopt", "reason": "source_buckets_adopted",
@@ -736,7 +738,7 @@ class TestModelApi(unittest.TestCase):
 
     def test_scoped_stream_authority_projection_is_gated_and_bounded(self):
         self.model.add_file(self._file("root", "pair-a"))
-        self.controller._Controller__scan_authority_snapshot = {
+        self.controller.scan_authority.snapshot = {
             "publication_id": -1, "model_version": 2_147_483_648,
             "local_scan_generation": "invalid", "remote_scan_generation": -3,
             "outcome": "private-outcome", "reason": "private-reason",
@@ -1870,7 +1872,7 @@ class TestModelApi(unittest.TestCase):
         bottle.request.bind(environ)
         bottle.response.bind()
 
-        with patch.object(self.controller, "prioritize_path_pair_scan") as prioritize:
+        with patch.object(self.controller.scans, "prioritize_path_pair_scan") as prioritize:
             stream = handler._ModelApiHandler__handle_stream("pair-a")
             prioritize.assert_called_once_with("pair-a")
             next(stream)

@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from functools import partial
+from types import SimpleNamespace
 
 from controller import Controller
 from controller.pending_completion_floor import PendingCompletionProgress, PendingCompletionRecord
@@ -34,6 +35,17 @@ def bind_automatic_placement_observation(controller):
         key = "_Controller__" + field
         if not hasattr(controller, key):
             setattr(controller, key, value)
+    if not hasattr(controller, "scan_authority"):
+        controller.scan_authority = SimpleNamespace(
+            tokens=controller._Controller__scan_authority_tokens,
+            publication_id=controller._Controller__scan_authority_publication_id,
+        )
+    if not hasattr(controller, "_path_pair_refresh"):
+        controller._path_pair_refresh = SimpleNamespace(
+            lock=getattr(controller, "_Controller__path_pair_refresh_lock", None),
+            generation=controller._Controller__path_pair_refresh_generation,
+            requested=controller._Controller__path_pair_refresh_requested,
+        )
     controller._Controller__get_path_pair = partial(Controller._Controller__get_path_pair, controller)
     controller._observe_automatic_placement = partial(Controller._observe_automatic_placement, controller)
 

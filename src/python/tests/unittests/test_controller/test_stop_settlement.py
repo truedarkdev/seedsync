@@ -10,6 +10,7 @@ from webtest import TestApp as _WebTestApp
 from web import WebAppBuilder
 from web.handler.controller import ControllerHandler
 from controller import Controller
+from controller.command_completion import CommandCompletions
 from controller.lftp_status_intake import StatusReceipt
 from controller.controller import _LftpOperation
 from controller.controller_persist import ControllerPersist
@@ -38,10 +39,10 @@ def test_stop_handler_waits_for_backend_and_exact_post_stop_status(outcome, expe
     controller = ct.controller
     persist = ControllerPersist()
     controller._Controller__persist = persist
-    controller._Controller__started = True
+    controller._shutdown.started = True
 
     def operation_count():
-        census = controller.get_performance_diagnostic_runtime_counts()['lftp_operations']
+        census = controller.runtime_counters.snapshot()['lftp_operations']
         assert census['known'] is True
         return census['count']
 
@@ -51,7 +52,7 @@ def test_stop_handler_waits_for_backend_and_exact_post_stop_status(outcome, expe
     file.is_stoppable = True
     file.remote_size = 100
     controller._Controller__model.get_file.return_value = file
-    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, file.path_pair_id),))
+    controller.command_targets.install(((file.file_id, file.name, file.path_pair_id),))
     controller._Controller__path_pairs_by_id = {'pair-a': SimpleNamespace(remote_path='/remote/a', local_path='/local/a')}
     controller._Controller__path_pair_staging_paths = {'pair-a': '/stage/a'}
     backend = Lftp.__new__(Lftp)
@@ -368,8 +369,8 @@ def test_current_stop_failure_restores_only_owned_admission(outcome, newer_inten
     sequence = registry.next_sequence(file_id)
     prior = PendingQueueDispatch(0.0, target.name, operation_sequence=sequence)
     registry.admit(file_id, prior)
-    controller._download_starts.arm(file_id)
-    original_lifecycle = controller._download_starts.snapshot(file_id)
+    controller.download_starts.arm(file_id)
+    original_lifecycle = controller.download_starts.snapshot(file_id)
     entered, release = threading.Event(), threading.Event()
 
     def kill(*_args, **_kwargs):
@@ -416,7 +417,7 @@ def test_current_stop_failure_restores_only_owned_admission(outcome, newer_inten
             expected = old
         assert persist.folder_resume_intents.get(file_id) == expected
         assert registry.get(file_id) is (None if predecessor_failed else prior)
-        assert controller._download_starts.snapshot(file_id) == original_lifecycle
+        assert controller.download_starts.snapshot(file_id) == original_lifecycle
     finally:
         release.set()
         if owner._executor is not None:
@@ -428,7 +429,7 @@ def test_shutdown_settles_pending_stop_as_unavailable_once():
     ct = controller_fixture.TestController()
     ct.setUp()
     controller = ct.controller
-    controller._Controller__started = True
+    controller._shutdown.started = True
     ct._set_exit_worker_processes_not_alive()
     received = []
     callback = SimpleNamespace(on_success=lambda: received.append('success'),
@@ -475,9 +476,9 @@ def test_shutdown_joins_queued_stop_restore_and_replies_once(tmp_path):
         with ThreadPoolExecutor(max_workers=1) as writer, ThreadPoolExecutor(max_workers=1) as shutdown:
             writes._executor = writer
             writer.submit(release.wait, 5)
-            assert controller._Controller__park_stop_restore(restore)
+            assert controller._folder_write_scheduling().park_stop_restore(restore)
             with patch.object(writes, "begin_shutdown", observe_shutdown):
-                result = shutdown.submit(controller._Controller__close_folder_queue_writes)
+                result = shutdown.submit(controller._folder_command_writes().close)
                 try:
                     assert closing.wait(2)
                     callback.on_success.assert_not_called()
@@ -507,7 +508,7 @@ def test_stop_handler_receives_shutdown_failure_while_worker_is_blocked():
     file.state = ModelFile.State.DOWNLOADING
     file.is_stoppable = True
     controller._Controller__model.get_file.return_value = file
-    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
+    controller.command_targets.install(((file.file_id, file.name, None),))
     controller._Controller__lftp.backend_name = 'lftp'
     entered, release = threading.Event(), threading.Event()
     def kill(*_args, **_kwargs):
@@ -531,7 +532,7 @@ def test_stop_handler_receives_shutdown_failure_while_worker_is_blocked():
             controller._Controller__process_commands()
             assert entered.wait(1)
             executor = controller._Controller__lftp_owner._executor
-            controller._Controller__started = True
+            controller._shutdown.started = True
             controller._shutdown.timeout = .01
             ct._set_exit_worker_processes_not_alive()
             controller.exit()
@@ -557,7 +558,7 @@ def test_actual_queue_supersedes_inflight_stop_without_stale_rollback():
     file.is_stoppable = True
     file.remote_size = 100
     controller._Controller__model.get_file.return_value = file
-    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
+    controller.command_targets.install(((file.file_id, file.name, None),))
     backend = controller._Controller__lftp
     backend.backend_name = 'lftp'
     entered, release = threading.Event(), threading.Event()
@@ -616,7 +617,7 @@ def test_bulk_duplicate_stop_settles_once_after_status():
     file.state = ModelFile.State.DOWNLOADING
     file.is_stoppable = True
     controller._Controller__model.get_file.return_value = file
-    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
+    controller.command_targets.install(((file.file_id, file.name, None),))
     backend = Lftp.__new__(Lftp)
     backend.kill = MagicMock(return_value=True)
     backend._status_with_private_census = MagicMock(return_value=([], True, True))
@@ -661,7 +662,7 @@ def test_stop_handler_timeout_remains_unknown_and_late_failure_rolls_back(dispat
     file.state = ModelFile.State.DOWNLOADING
     file.is_stoppable = True
     controller._Controller__model.get_file.return_value = file
-    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
+    controller.command_targets.install(((file.file_id, file.name, None),))
     backend = controller._Controller__lftp
     backend.backend_name = 'lftp'
     entered, release = threading.Event(), threading.Event()
@@ -707,7 +708,7 @@ def test_stop_handler_timeout_remains_unknown_and_late_failure_rolls_back(dispat
 
 
 @pytest.mark.parametrize('proof,expected', [(True, 200), (False, 409)])
-def test_actual_stop_pending_completion_requires_current_idle_census(proof, expected):
+def test_actual_stop_pending_completion_requires_current_idle_census(proof, expected, monkeypatch):
     ct = controller_fixture.TestController()
     ct.setUp()
     ht = handler_fixture.TestControllerHandler()
@@ -716,8 +717,8 @@ def test_actual_stop_pending_completion_requires_current_idle_census(proof, expe
     file = ModelFile('terminal.bin', False)
     file.state = ModelFile.State.DEFAULT
     controller._Controller__model.get_file.return_value = file
-    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
-    controller._Controller__has_pending_completion_transaction = MagicMock(return_value=True)
+    controller.command_targets.install(((file.file_id, file.name, None),))
+    monkeypatch.setattr("controller.stop_execution.owns_completion_publication", MagicMock(return_value=True))
     controller._Controller__persist.stopped_file_names = set()
     controller._Controller__lftp.backend_name = 'lftp'
     controller._Controller__lftp.kill.return_value = False
@@ -764,7 +765,7 @@ def test_handler_timeout_after_kill_keeps_target_owner_until_later_census():
     file.state = ModelFile.State.DOWNLOADING
     file.is_stoppable = True
     controller._Controller__model.get_file.return_value = file
-    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
+    controller.command_targets.install(((file.file_id, file.name, None),))
     backend = Lftp.__new__(Lftp)
     backend.kill = MagicMock(return_value=True)
     backend._status_with_private_census = MagicMock(return_value=([], True, False))
@@ -848,7 +849,7 @@ def test_attributable_other_pair_peer_does_not_hide_target_absence(wrong_local):
     (True, True, False),
     (True, False, False),
 ])
-def test_actual_stop_pending_completion_consumed_only_after_confirmed_census(callbackless, user_waiter, accepted):
+def test_actual_stop_pending_completion_consumed_only_after_confirmed_census(callbackless, user_waiter, accepted, monkeypatch):
     from controller.controller import PendingQueueDispatch
     ct = controller_fixture.TestController()
     ct.setUp()
@@ -859,9 +860,9 @@ def test_actual_stop_pending_completion_consumed_only_after_confirmed_census(cal
     file.state = ModelFile.State.DOWNLOADING
     file.is_stoppable = True
     controller._Controller__model.get_file.return_value = file
-    controller._install_owner_model_file_command_identities_locked(((file.file_id, file.name, None),))
-    controller._Controller__has_pending_completion_transaction = MagicMock(return_value=True)
-    controller._Controller__consume_pending_completion_transaction = MagicMock()
+    controller.command_targets.install(((file.file_id, file.name, None),))
+    monkeypatch.setattr("controller.stop_execution.owns_completion_publication", MagicMock(return_value=True))
+    monkeypatch.setattr(CommandCompletions, "consume", MagicMock())
     registry = controller._Controller__pending_queues
     prior = PendingQueueDispatch(time.monotonic(), file.full_path, operation_sequence=registry.next_sequence(file.file_id))
     registry.admit(file.file_id, prior)
@@ -915,17 +916,17 @@ def test_actual_stop_pending_completion_consumed_only_after_confirmed_census(cal
                 assert controller._get_lftp_status_snapshot() is None
                 owner.status_future.result(timeout=1)
                 controller._get_lftp_status_snapshot()
-                controller._Controller__consume_pending_completion_transaction.assert_not_called()
+                CommandCompletions.consume.assert_not_called()
                 if user_waiter:
                     assert thread.is_alive()
                 backend._status_with_private_census.return_value = ([], True, True)
                 assert controller._get_lftp_status_snapshot() is None
                 owner.status_future.result(timeout=1)
                 controller._get_lftp_status_snapshot()
-                controller._Controller__consume_pending_completion_transaction.assert_called_once_with(file.file_id)
+                CommandCompletions.consume.assert_called_once_with(file.file_id)
                 assert file.file_id not in persist.folder_resume_intents
             else:
-                controller._Controller__consume_pending_completion_transaction.assert_not_called()
+                CommandCompletions.consume.assert_not_called()
                 assert persist.folder_resume_intents[file.file_id] == saved
                 assert file.file_id not in persist.stopped_file_names
                 assert registry[file.file_id] is prior
@@ -935,7 +936,7 @@ def test_actual_stop_pending_completion_consumed_only_after_confirmed_census(cal
         controller._Controller__drain_lftp_operations()
         backend.kill.assert_called_once()
         assert not tuple(controller._Controller__lftp_owner.operations())
-        assert controller._Controller__consume_pending_completion_transaction.call_count == int(accepted)
+        assert CommandCompletions.consume.call_count == int(accepted)
     finally:
         release.set()
         if thread.ident is not None:
@@ -958,7 +959,7 @@ def test_pending_stop_waiter_cap_does_not_block_unrelated_requests():
     other = ModelFile('other.bin', False)
     other.remote_size = 100
     controller._Controller__model.get_file.side_effect = lambda file_id: {'target.bin': target, 'other.bin': other}[file_id]
-    controller._install_owner_model_file_command_identities_locked(((target.file_id, target.name, None), (other.file_id, other.name, None)))
+    controller.command_targets.install(((target.file_id, target.name, None), (other.file_id, other.name, None)))
     backend = Lftp.__new__(Lftp)
     backend.kill = MagicMock(return_value=True)
     backend.queue = MagicMock(return_value=True)
@@ -1024,7 +1025,7 @@ def test_expired_unknown_stop_allows_exact_retry_without_stale_rollback():
     other = ModelFile('other.bin', False)
     other.remote_size = 100
     controller._Controller__model.get_file.side_effect = lambda key: {'target.bin': target, 'other.bin': other}[key]
-    controller._install_owner_model_file_command_identities_locked(((target.file_id, target.name, None), (other.file_id, other.name, None)))
+    controller.command_targets.install(((target.file_id, target.name, None), (other.file_id, other.name, None)))
     controller.get_model_summary = lambda *, lock_timeout=None: {'model_version': 1}
     backend = Lftp.__new__(Lftp)
     backend.kill = MagicMock(side_effect=[True, False])
@@ -1136,7 +1137,7 @@ def test_expired_stop_retry_orders_behind_inflight_old_poll():
         ct.doCleanups()
 
 
-def test_expired_unknown_stop_restores_prior_pending_intent_once():
+def test_expired_unknown_stop_restores_prior_pending_intent_once(monkeypatch):
     from controller.controller import PendingQueueDispatch
     ct = controller_fixture.TestController()
     ct.setUp()
@@ -1151,17 +1152,17 @@ def test_expired_unknown_stop_restores_prior_pending_intent_once():
     controller._Controller__lftp_owner._operations = [operation]
     controller._Controller__pending_queues._revisions = {'target.bin': 2}
     controller._Controller__pending_queues._pending = {}
-    controller._Controller__consume_pending_completion_transaction = MagicMock()
+    monkeypatch.setattr(CommandCompletions, "consume", MagicMock())
     controller._Controller__drain_lftp_operations()
     assert controller._Controller__pending_queues._pending['target.bin'] is pending
-    controller._Controller__consume_pending_completion_transaction.assert_not_called()
+    CommandCompletions.consume.assert_not_called()
     callback.on_failure.assert_called_once_with('Stop outcome remains unknown; retry Stop', 504)
     controller._Controller__drain_lftp_operations()
     callback.on_failure.assert_called_once()
     ct.doCleanups()
 
 
-def test_census_after_deadline_cannot_turn_unknown_into_success():
+def test_census_after_deadline_cannot_turn_unknown_into_success(monkeypatch):
     ct = controller_fixture.TestController()
     ct.setUp()
     controller = ct.controller
@@ -1177,10 +1178,10 @@ def test_census_after_deadline_cannot_turn_unknown_into_success():
                                                                 ))
     controller._Controller__lftp_owner._operations = [operation]
     controller._Controller__pending_queues._revisions = {'target.bin': 1}
-    controller._Controller__consume_pending_completion_transaction = MagicMock()
+    monkeypatch.setattr(CommandCompletions, "consume", MagicMock())
     controller._Controller__settle_stops_from_snapshot((), True, 2, True)
     controller._Controller__settle_stops_from_snapshot((), True, 2, True)
     callback.on_failure.assert_called_once_with('Stop outcome remains unknown; retry Stop', 504)
     callback.on_success.assert_not_called()
-    controller._Controller__consume_pending_completion_transaction.assert_not_called()
+    CommandCompletions.consume.assert_not_called()
     ct.doCleanups()

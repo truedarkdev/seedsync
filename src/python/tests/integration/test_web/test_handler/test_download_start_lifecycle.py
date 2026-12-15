@@ -47,9 +47,9 @@ def test_fresh_download_start_copy_and_lifecycle_lock(tmp_path, monkeypatch, lis
         settings.notifications.enabled = listener_kind == "enabled-notifier"
         settings.notifications.download_start = True
         notifier = NotificationService(settings)
-        controller.add_download_start_listener(DownloadStartMetadataListener(notifier.download_started))
+        controller.download_starts.add_listener(DownloadStartMetadataListener(notifier.download_started))
     if listener_kind == "listener":
-        controller.add_download_start_listener(events.append)
+        controller.download_starts.add_listener(events.append)
 
     def observe_copy(file):
         if file.file_id != file_id or not any(frame.function == "_confirm_fresh_healthy_download_starts"
@@ -100,7 +100,7 @@ def test_fresh_download_start_copy_and_lifecycle_lock(tmp_path, monkeypatch, lis
             scanner.run_init()
             scanner.run_loop()
         controller.process()
-        assert all(controller.is_path_pair_reconciled(route) for route in roots)
+        assert all(controller.scans.reconciled(route) for route in roots)
         root = model.get_file(file_id)
         assert root.child_count == 16 and root.remote_size == 16 * 64 * 3
         assert all(group.child_count == 64 for group in root.iter_children())

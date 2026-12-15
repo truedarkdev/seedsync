@@ -76,8 +76,8 @@ def test_root_retry_gate(tmp_path, kind):
     controller._has_active_collision_comparison = MagicMock(return_value=False)
     controller._Controller__path_pairs_by_id = {pair: PathPair(str(remote), str(final), name=pair, id=pair)}
     controller._Controller__path_pair_staging_paths = {pair: str(stage)}
-    controller._Controller__reconciled_local_path_pair_ids = set()
-    controller._Controller__reconciled_remote_path_pair_ids = {pair}
+    controller.scan_authority.local = set()
+    controller.scan_authority.remote = {pair}
     controller._Controller__local_scan_process = local_process
     controller._model_file_page_record = Controller._model_file_page_record
     controller._model_file_progress_presentation = MethodType(Controller._model_file_progress_presentation, controller)

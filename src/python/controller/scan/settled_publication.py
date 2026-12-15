@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal
 
+from .authority_state import scan_read
 from .authority import PairId
 from .publication import (
     ScanSidePublication, SettledScanFacts, SettledScanPublication, scan_authority_semantic_snapshot,
@@ -40,7 +41,7 @@ def _pair_ids(values: Set[object]) -> frozenset[PairId]:
 
 
 def _local_reconciled(controller: object) -> frozenset[object]:
-    return _raw_pairs(getattr(controller, "_Controller__reconciled_local_path_pair_ids", None))
+    return _raw_pairs(scan_read(controller, "local", "_Controller__reconciled_local_path_pair_ids", None))
 
 
 def _joint_authority(controller: object) -> bool:
@@ -64,7 +65,7 @@ class ScanPublicationBaseline:
 
     @classmethod
     def capture(cls, controller: object) -> ScanPublicationBaseline:
-        standing = getattr(controller, "_Controller__scan_authority_snapshot", None)
+        standing = scan_read(controller, "snapshot", "_Controller__scan_authority_snapshot", None)
         snapshot = dict(standing) if isinstance(standing, dict) else {}
         local_reconciled = _local_reconciled(controller)
         joint_authoritative = _joint_authority(controller)
@@ -120,14 +121,15 @@ class PublishedScanAuthority:
 def _publish(
         controller: object, snapshot: dict[str, object], legacy_model: object,
 ) -> Mapping[str, object]:
-    publish = getattr(controller, "_publish_scan_authority_snapshot", None)
+    publish = (getattr(getattr(controller, "scan_authority", None), "publish", None)
+               or getattr(controller, "_publish_scan_authority_snapshot", None))
     if callable(publish):
         return publish(snapshot)
     lock = getattr(controller, "_Controller__model_lock", None)
     with lock if lock is not None else nullcontext():
         # Older callers without a publisher use only the scalar counter if
         # they also lack the lock. The guarded compatibility path joins both.
-        prior = getattr(controller, "_Controller__scan_authority_snapshot", {}) if lock is not None else {}
+        prior = scan_read(controller, "snapshot", "_Controller__scan_authority_snapshot", {}) if lock is not None else {}
         standing = stamp_scan_authority_snapshot(
             snapshot, getattr(controller, "_Controller__scan_authority_publication_id", 0), prior,
             getattr(legacy_model, "version", 0),

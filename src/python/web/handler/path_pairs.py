@@ -132,7 +132,7 @@ class PathPairsHandler(IHandler):
         if self.__controller is None:
             return None
         try:
-            self.__controller.refresh_path_pairs(wait=True)
+            self.__controller.path_refresh.refresh(wait=True)
         except Exception:
             logger.exception("Failed to refresh path pairs after %s", action)
             return self.__json_response(
@@ -191,7 +191,7 @@ class PathPairsHandler(IHandler):
                 auto_queue=_bool_value(data, "auto_queue", existing.auto_queue)
             )
             if self.__controller is not None and existing.enabled and existing.local_path != pair.local_path:
-                self.__controller.reserve_path_pair_relocation(existing, pair)
+                self.__controller.pair_relocations.reserve(existing, pair)
                 relocation_reservation_pair_id = existing.id
             warnings = self.__path_pair_manager.update_pair(pair)
             if self.__controller is not None and self.__update_affects_runtime(existing, pair):
@@ -227,7 +227,7 @@ class PathPairsHandler(IHandler):
             return self.__json_response({"success": False, "error": "Failed to save: {}".format(exc)}, status=500)
         finally:
             if relocation_reservation_pair_id is not None and self.__controller is not None:
-                self.__controller.release_path_pair_relocation(relocation_reservation_pair_id)
+                self.__controller.pair_relocations.release(relocation_reservation_pair_id)
 
     def __handle_delete(self, pair_id: str) -> HTTPResponse:
         try:

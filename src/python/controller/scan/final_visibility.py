@@ -11,6 +11,10 @@ class FinalMoveVisibility:
     published: set[str] = field(default_factory=set)
     awaiting_scan: set[str] = field(default_factory=set)
 
+    def awaiting_active_scan(self, file_id: str) -> None:
+        """Keep a settled Final move visible until a healthy Active scan catches up."""
+        self.awaiting_scan.add(file_id)
+
     def revoke(self, file_id: str) -> None:
         self.published.discard(file_id)
         self.awaiting_scan.discard(file_id)

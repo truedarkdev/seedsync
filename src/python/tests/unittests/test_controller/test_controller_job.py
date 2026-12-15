@@ -29,12 +29,12 @@ class TestControllerJob(unittest.TestCase):
 
     def test_execute_processes_controller_before_auto_queue(self):
         call_order = []
-        self.controller.process.side_effect = lambda: call_order.append("controller.process")
+        self.controller.runtime_turn.run.side_effect = lambda: call_order.append("controller.process")
         self.auto_queue.process.side_effect = lambda: call_order.append("auto_queue.process")
 
         self.job.execute()
 
-        self.controller.process.assert_called_once_with()
+        self.controller.runtime_turn.run.assert_called_once_with()
         self.auto_queue.process.assert_called_once_with()
         self.assertEqual(["controller.process", "auto_queue.process"], call_order)
 
@@ -43,11 +43,11 @@ class TestControllerJob(unittest.TestCase):
 
         self.job.execute()
 
-        self.controller.process.assert_called_once_with()
+        self.controller.runtime_turn.run.assert_called_once_with()
         self.auto_queue.process.assert_called_once_with()
 
     def test_idle_run_waits_for_controller_deadline(self):
-        self.controller.process.side_effect = self.job.terminate
+        self.controller.runtime_turn.run.side_effect = self.job.terminate
 
         self.job.start()
         self.assertTrue(self.job.wait_until_setup_complete(1))
@@ -71,7 +71,7 @@ class TestControllerJob(unittest.TestCase):
     def test_active_run_preserves_100ms_deadline(self):
         self.controller.has_active_runtime_work.return_value = True
         self.controller.next_process_delay_seconds.return_value = 0.1
-        self.controller.process.side_effect = self.job.terminate
+        self.controller.runtime_turn.run.side_effect = self.job.terminate
 
         self.job.start()
         self.assertTrue(self.job.wait_until_setup_complete(1))

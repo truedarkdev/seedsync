@@ -458,7 +458,7 @@ class TestController(unittest.TestCase):
             (file.file_id, file.name, file.path_pair_id)
             for file in self.initial_state.values()
         }
-        identity_snapshot = tuple(self.controller.get_model_file_command_identities())
+        identity_snapshot = tuple(self.controller.command_targets.identities())
         model_root_identities = set(identity_snapshot)
         if not required_root_identities.issubset(model_root_identities):
             reasons.append("required root identities missing")
@@ -466,7 +466,7 @@ class TestController(unittest.TestCase):
         # Root presence alone can reflect a progressive scan chunk.  Require
         # both sides to have recorded authoritative reconciliation for the
         # legacy root before allowing listeners/commands to observe the model.
-        if not self.controller.is_path_pair_reconciled(None):
+        if not self.controller.scans.reconciled(None):
             reasons.append("legacy local/remote reconciliation incomplete")
 
         # A scanner result can race the first model publication.  Inspect only

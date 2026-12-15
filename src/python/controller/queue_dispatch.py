@@ -7,23 +7,26 @@ from enum import Enum
 from functools import partial
 from queue import Queue
 import time
-from typing import TYPE_CHECKING, Callable, Iterable, NamedTuple, Protocol, TypedDict
+from typing import TYPE_CHECKING, Callable, Iterable, Literal, NamedTuple, Protocol, TypedDict
+from contextlib import suppress
 
 from common.exclude_patterns import ExactPathExclusion, parse_exclude_patterns, partition_transfer_exclusions
 
 from lftp import Lftp
 
+from . import executor_trace, stop_trace
 from .child_resume import CensusRoots, child_census_matches
 from .controller_persist import FolderIntentWrite
 from .folder_write_lifecycle import FolderWriteResult
 from .queue_admission import (
-    QUEUE_ADMISSION_CHANGED, ChildQueueGuard, LftpQueueResult, QueuePublication, QueueStagingAuthority, QueueSubmission, StagingQueueGuard,
+    QUEUE_ADMISSION_CHANGED, ChildQueueGuard, LftpQueueResult, QueuePublication, QueueStagingAuthority, QueueSubmission, StagingQueueGuard, invoke_queue,
 )
 from .queue_dispatch_registry import PendingQueueDispatch
-from .queue_trace import readiness_fields
+from .queue_trace import queue_submission_fields, readiness_fields
 from .startup_resume import FileResumePermission, FolderResumeProgress
 
 if TYPE_CHECKING:
+    from common import Context
     from model import ModelFile
     from system import SystemFile
     from transfer import RcloneTransferBackend
@@ -84,6 +87,83 @@ def source_identity(value: object) -> tuple[int, int] | None:
     if isinstance(value, tuple) and len(value) == 2 and type(value[0]) is int and type(value[1]) is int:
         return value[0], value[1]
     return None
+
+
+QueueTraceRecord = Callable[[str, dict[str, object]], None]
+
+
+class SubmitQueueOperation(Protocol):
+    def __call__(self, action: Literal["queue"], send: Callable[[], object], file_id: str, sequence: int, /, *,
+                 pending_dispatch: PendingQueueDispatch, diagnostic_admission_attempted: bool,
+                 diagnostic_recorder: QueueTraceRecord | None) -> bool: ...
+
+
+class QueueExclusions(Protocol):
+    def __call__(
+            self, file_id: str, is_dir: bool, flow_id: str | None = None, path_pair_id: str | None = None,
+            local_root_proof: tuple[SystemFile, str, int] | None = None, startup_final: FinalLeafInventory | None = None,
+    ) -> str | list[str | ExactPathExclusion]: ...
+
+
+class ObserveQueueStop(Protocol):
+    def __call__(self, reason: str, file_id: str, name: str, pair_id: str | None, is_dir: bool,
+                 state: str | None, staging_path: str | None, stopped: bool, /) -> None: ...
+
+
+def submit_queue(
+        send: Callable[[], object], file_id: str, dispatch: PendingQueueDispatch | None,
+        enqueue: SubmitQueueOperation, recorder: QueueTraceRecord | None = None,
+) -> tuple[QueueSubmission, str | None]:
+    if dispatch is not None:
+        send = partial(enqueue, "queue", send, file_id, dispatch.operation_sequence,
+                       pending_dispatch=dispatch, diagnostic_admission_attempted=True, diagnostic_recorder=recorder)
+    return invoke_queue(send, asynchronous=dispatch is not None)
+
+
+@dataclass(frozen=True)
+class QueueTransport:
+    backend: Lftp | RcloneTransferBackend
+    asynchronous: bool
+    enqueue: SubmitQueueOperation
+    permission: Callable[[str, bool, tuple[int, int] | None], FileResumePermission]
+    exclusions: QueueExclusions
+    observe_stop: ObserveQueueStop
+    context: Context
+    trace: QueueTrace
+    flow: Callable[[str, object], str | None]
+    membership_trace: Callable[[str, int], QueueTraceRecord | None]
+
+    def submission(self, send: Callable[[], object], file_id: str, dispatch: PendingQueueDispatch | None,
+                   recorder: QueueTraceRecord | None = None) -> tuple[QueueSubmission, str | None]:
+        return submit_queue(send, file_id, dispatch, self.enqueue, recorder)
+
+    def capture_diagnostics(self, file_id: str, sequence: int, flow_id: str | None,
+                            asynchronous: bool) -> tuple[str | None, QueueTraceRecord | None]:
+        transport_flow_id = diagnostic_recorder = None
+        if asynchronous:
+            with suppress(Exception):
+                if flow_id is not None and executor_trace.forward_queue_flow(self.trace.sink):
+                    transport_flow_id = flow_id
+            with suppress(Exception):
+                diagnostic_recorder = self.membership_trace(file_id, sequence)
+        return transport_flow_id, diagnostic_recorder
+
+    def observe_submission(
+            self, file_id: str, sequence: int | None, submission: QueueSubmission, *,
+            exclusions: bool, stopped_marked: bool,
+    ) -> None:
+        self.trace.exclusion(
+            file_id, "queue_dispatch", lambda: queue_submission_fields(submission, exclusions),
+            flow_id=self.flow(file_id, sequence),
+        )
+        if submission in (QueueSubmission.ASYNC_SUBMITTED, QueueSubmission.EXECUTOR_UNAVAILABLE):
+            sent = submission is QueueSubmission.ASYNC_SUBMITTED
+            stop_trace.transition(self.context,
+                file_id, source="queue", marker_before=stopped_marked, marker_after=stopped_marked,
+                backend_outcome="pending" if sent else "rejected", marker_observed=stopped_marked,
+                operation_sequence=sequence, rejection_reason="none" if sent else "executor_unavailable",
+                message="transfer_stop_queue_backend_outcome",
+            )
 
 
 class _QueueOptions(TypedDict, total=False):

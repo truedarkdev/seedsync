@@ -21,12 +21,12 @@ def test_authenticated_queue_request_emits_three_private_boundaries():
         "default": "off", "rules": {"queue.admission": "info"},
     })
     controller._Controller__context.breadcrumb_trace = collector
-    controller.get_model_file_command_identities = lambda: (("private-root", "private-root", None),)
+    controller.command_targets.identities = lambda: (("private-root", "private-root", None),)
     queue_command = controller.queue_command
 
     def submit_and_complete(command):
         queue_command(command)
-        CommandReply().notify(command, controller._Controller__record_queue_callback_trace)
+        CommandReply().notify(command, controller.queue_events.callback)
 
     controller.queue_command = submit_and_complete
     web.web_app_builder.controller_handler = ControllerHandler(controller, local_path=web.temp_dir)
@@ -66,13 +66,13 @@ def test_authenticated_bulk_queue_traces_each_item_without_changing_results(mode
     if mode == "sink_failure":
         collector.record = fail_record
     controller._Controller__context.breadcrumb_trace = collector
-    controller.get_model_file_command_identities = lambda: ()
+    controller.command_targets.identities = lambda: ()
     queue_command = controller.queue_command
 
     def submit(command):
         queue_command(command)
         if command.filename == "private-success":
-            CommandReply().notify(command, controller._Controller__record_queue_callback_trace)
+            CommandReply().notify(command, controller.queue_events.callback)
 
     controller.queue_command = submit
     web.web_app_builder.controller_handler = ControllerHandler(controller, local_path=web.temp_dir)
@@ -190,9 +190,9 @@ def test_authenticated_early_queue_refusal_survives_raising_trace_gate(observer_
             observations.append(observation.outcome)
             raise RuntimeError("callback trace unavailable")
 
-        controller._Controller__record_queue_callback_trace = broken_observer
-    controller._Controller__startup_validation_error = "Queue setup is incomplete"
-    controller.get_model_file_command_identities = lambda: (("root", "root", None),)
+        controller.queue_events.callback = broken_observer
+    controller._shutdown.startup_error = "Queue setup is incomplete"
+    controller.command_targets.identities = lambda: (("root", "root", None),)
     web.web_app_builder.controller_handler = ControllerHandler(controller, local_path=web.temp_dir)
     web.web_app = web.web_app_builder.build()
     web.test_app = web.build_browser_test_app(auth_secret=web.integration_admin_secret)
@@ -269,7 +269,7 @@ def test_queue_failure_callback_before_wait_keeps_request_token():
     token = controller.begin_queue_ingress_trace()
 
     def reject(command):
-        CommandReply("rejected", 409).notify(command, controller._Controller__record_queue_callback_trace)
+        CommandReply("rejected", 409).notify(command, controller.queue_events.callback)
 
     try:
         with patch.object(controller, "queue_command", side_effect=reject):

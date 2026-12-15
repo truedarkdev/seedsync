@@ -29,7 +29,7 @@ class TestPerformanceDiagnosticsHandler(BaseTestWebApp):
         )
 
     def test_admin_can_read_bounded_numeric_snapshot_and_reset(self):
-        self.controller.get_performance_diagnostic_runtime_counts.return_value = {
+        self.controller.runtime_counters.snapshot.return_value = {
             "command_queue": {"known": True, "queued": 0},
         }
         self.context.performance_diagnostics.record_sample({
@@ -89,7 +89,7 @@ class TestPerformanceDiagnosticsHandler(BaseTestWebApp):
         self.assertEqual(400, bad_since.status_int)
 
     def test_admin_can_request_numeric_ownership_census(self):
-        self.controller.get_memory_ownership_census.return_value = {
+        self.controller.memory_census.snapshot.return_value = {
             "schema": "seedsync.memory-ownership-census.v1",
             "enabled": True,
             "truncated": False,
@@ -115,7 +115,7 @@ class TestPerformanceDiagnosticsHandler(BaseTestWebApp):
         self.assertEqual(120, payload["total_shallow_bytes"])
         self.assertEqual(2, payload["graph_visited_node_count"])
         self.assertNotIn("sensitive-test-string", response.text)
-        self.controller.get_memory_ownership_census.assert_called_once_with()
+        self.controller.memory_census.snapshot.assert_called_once_with()
 
     def test_export_has_fixed_bounds_without_request_paths(self):
         response = self.test_app.get("/server/admin/performance-diagnostics/v1/export?path=/etc/passwd")

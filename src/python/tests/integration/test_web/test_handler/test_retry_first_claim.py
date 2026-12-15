@@ -109,7 +109,7 @@ def test_restart_on_either_side_of_earlier_empty_removal(tmp_path, removed):
             scan.run_init()
             scan.run_loop()
         controller.process()
-        assert controller.is_path_pair_reconciled("pair-a")
+        assert controller.scans.reconciled("pair-a")
         assert controller._Controller__model.get_file(target).state is not ModelFile.State.DOWNLOADED
         assert target not in persist.downloaded_file_names and not list(stage.rglob(".seedsync-retire-*"))
         assert [list(_inode_hash(stage / relative)), list(_inode_hash(final / relative))] == identities
@@ -309,7 +309,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
             scan.run_init()
             scan.run_loop()
         controller.process()
-        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        assert all(controller.scans.reconciled(pair) for pair in roots)
         assert controller._Controller__model.get_file(target).state is ModelFile.State.MOVE_FAILED
         assert builder.has_verified_staging_collision_remote_identity(target)
         if multiple_collisions:
@@ -625,13 +625,13 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         assert not controller._collisions.cancel_for_refresh()
                         assert not retry.done()
                     elif case == "final-merge-nested-mount-scan-refresh":
-                        controller.refresh_path_pairs(wait=False)
-                        assert controller._Controller__path_pair_refresh_requested and not retry.done()
+                        controller.path_refresh.refresh(wait=False)
+                        assert controller._path_pair_refresh.requested and not retry.done()
                         release.set()
                         assert settlement.attempt.result(timeout=2) is False
                         assert source.parent.stat().st_ino == stage_parent_ino
                         # The isolated fixture has no persisted path-pair config to reapply.
-                        barriers.enter_context(patch.object(controller, "_Controller__apply_path_pair_refresh"))
+                        barriers.enter_context(patch.object(controller.path_refresh, "apply"))
                     elif case == "final-merge-nested-mount-scan-new-floor":
                         settlement = controller._collisions.settlement
                         scans[1].force_scan("pair-a")

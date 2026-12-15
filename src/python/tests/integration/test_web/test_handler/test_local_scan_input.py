@@ -74,11 +74,11 @@ def test_local_full_snapshot_admits_without_a_remote_tree_fingerprint(tmp_path, 
             scanner.run_init()
             scanner.run_loop()
         deadline = time.monotonic() + 2.0
-        while not all(controller.is_path_pair_reconciled(key) for key in roots) and time.monotonic() < deadline:
+        while not all(controller.scans.reconciled(key) for key in roots) and time.monotonic() < deadline:
             controller.process()
             local_scan.run_loop()
             time.sleep(0.005)
-        assert all(controller.is_path_pair_reconciled(key) for key in roots)
+        assert all(controller.scans.reconciled(key) for key in roots)
         previous = local_token()
         assert previous is not None and not output.exists()
         original_final = final.stat().st_ino, final.read_bytes()

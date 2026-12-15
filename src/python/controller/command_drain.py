@@ -467,8 +467,8 @@ class CommandTurn(Generic[_FolderLaunch]):
 
             drain.reject(command, queue_failed=retire_queue, retry_cancel=self.retry_moves.reject)
             CommandReply(message, status).reject_dispatch(
-                command, file, queues.logger, self.record, trace=queues.reply_trace,
-                callback_failed=queues.callback_failed,
+                command, file, queues.logger, self.record, trace=queues.replies.observation,
+                callback_failed=queues.replies.callback_failed,
             )
 
         try:

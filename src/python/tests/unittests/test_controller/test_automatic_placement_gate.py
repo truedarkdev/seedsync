@@ -8,6 +8,7 @@ import pytest
 
 from common.path_pair import PathPair
 from controller import Controller
+from controller.path_pair_refresh import PathPairRefreshRequests
 from controller.pending_completion_floor import PendingCompletionProgress
 from controller.placement_boundary import (
     AutomaticPlacementAuthority, AutomaticPublicationGate, PlacementControls, PublishedPlacementSnapshot,
@@ -32,16 +33,17 @@ def test_automatic_observation_joins_selected_publication_and_adopted_scan_token
     pair = PathPair("/remote", "/final", name="Selected", id="selected")
     controller._Controller__path_pairs_by_id = {pair.id: pair}
     controller._Controller__path_pair_staging_paths = {pair.id: "/stage"}
-    controller._Controller__path_pair_refresh_requested = False
-    controller._Controller__path_pair_refresh_generation = 2
+    controller._path_pair_refresh = PathPairRefreshRequests()
+    controller._path_pair_refresh.requested = False
+    controller._path_pair_refresh.generation = 2
     controller._Controller__progress_publication_epoch = 3
-    controller._Controller__scan_authority_publication_id = 4
+    controller.scan_authority.snapshot["publication_id"] = 4
     local = SimpleNamespace(session_token="local", generation=5)
     controller._Controller__local_scan_process = local
     controller._Controller__remote_scan_process = SimpleNamespace(session_token="remote", generation=6)
     controller._Controller__active_scan_process = SimpleNamespace(session_token="active", generation=7)
     tokens = {"local": {pair.id: ("local", 4)}, "remote": {pair.id: ("remote", 5)}}
-    controller._Controller__scan_authority_tokens = tokens
+    controller.scan_authority.tokens = tokens
     controller._Controller__pending_completion_progress = PendingCompletionProgress()
     model = controller._Controller__model = Model()
     file = ModelFile("root", False)

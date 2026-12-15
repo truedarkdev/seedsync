@@ -43,12 +43,12 @@ def test_guarded_child_queue_requires_clear_current_census(case):
     model.add_file(root)
     controller._Controller__model = model
     controller._Controller__model_lock = threading.RLock()
-    controller._refresh_model_file_command_identities_locked()
+    controller.command_targets.refresh()
     controller._Controller__path_pairs_by_id = {
         pair_id: SimpleNamespace(remote_path="/remote/a", local_path="/local/a"),
     }
     controller._Controller__path_pair_staging_paths = {pair_id: "/stage/a"}
-    controller._Controller__scan_authority_tokens = {side: {pair_id: (side, 1)} for side in ("local", "remote")}
+    controller.scan_authority.tokens = {side: {pair_id: (side, 1)} for side in ("local", "remote")}
     transaction = threading.RLock()
     controller._Controller__persist.state_transaction.side_effect = lambda: transaction
     source_identity = (1072, 1700000000)
@@ -97,7 +97,7 @@ def test_guarded_child_queue_requires_clear_current_census(case):
         guard = dispatch.queue_guard
         assert isinstance(guard, ChildQueueGuard)
         if case == "superseded":
-            controller._Controller__path_pair_refresh_generation += 1
+            controller._path_pair_refresh.generation += 1
         if case == "source_changed":
             controller._Controller__model_builder.get_remote_resume_source_identity.return_value = (1072, 1700000001)
         if case == "queued_stop":

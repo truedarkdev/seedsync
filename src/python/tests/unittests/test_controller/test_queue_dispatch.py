@@ -15,6 +15,7 @@ from controller.queue_admission import (
     QueueCollisionObservation, QueuePublication, QueueStageRoute, QueueStagingPlan, QueueSubmission, QueueTransportAdmission,
     StagingQueueGuard, invoke_queue, plan_queue_staging,
 )
+from controller.queue_dispatch import submit_queue
 from controller.queue_dispatch import FOLDER_QUEUE_SUPERSEDED, FOLDER_WRITE_FAILED, QueueLaunch, QueueReservation, QueueTransfer
 from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 from controller.queue_retry import DeferredQueueIntent, DeferredQueueOwner, JoinedQueueHandoff, StagingQueueScanWait
@@ -412,10 +413,7 @@ def test_prepared_transfer_selects_exactly_one_submission_route(asynchronous):
     file_id = '["pair","folder"]'
     dispatch = PendingQueueDispatch(0.0, name="folder", path_pair_id="pair", operation_sequence=9)
     send, enqueue, recorder = Mock(return_value=True), Mock(return_value=False), Mock()
-    controller = Mock(_Controller__submit_lftp_operation=enqueue)
-    submission = Controller._Controller__queue_submission(
-        controller, send, file_id, dispatch if asynchronous else None, recorder,
-    )
+    submission = submit_queue(send, file_id, dispatch if asynchronous else None, enqueue, recorder)
     if asynchronous:
         assert submission == (QueueSubmission.EXECUTOR_UNAVAILABLE, None)
         send.assert_not_called()

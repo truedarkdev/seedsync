@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from controller.scan.authority_state import QueueScanObservations, ScanAuthorityState
 from controller import Controller
 from controller.scan.publication import JointScanPublication, scan_side_publication
 from controller.scan.reconciliation import ReconciledScan
@@ -47,9 +48,15 @@ def _controller(*, model_lock=None, unknown_reader=None):
 def test_current_progressive_publication_uses_exact_overlay_and_atomic_production_receipt():
     reader = Mock(side_effect=[{"peer"}, AssertionError("progressive publication reread the Builder's overlay")])
     controller = _controller(unknown_reader=reader)
+    controller.scan_authority = ScanAuthorityState(
+        lambda: controller._Controller__model_lock, lambda: controller._Controller__model,
+        intents=lambda: {}, observations=QueueScanObservations(lambda: False, lambda: False, Mock(), Mock(), Mock()),
+    )
+    controller.scan_authority.snapshot = controller._Controller__scan_authority_snapshot
+    controller.scan_authority.local = set(controller._Controller__reconciled_local_path_pair_ids)
     before = ScanPublicationBaseline.capture(controller)
     controller._Controller__progressive_joint_authoritative = True
-    controller._Controller__reconciled_local_path_pair_ids.add("late")
+    controller.scan_authority.local.add("late")
     controller._Controller__progressive_local_scan_state = SimpleNamespace(
         final_comparison_proven_pairs=lambda: {"selected", "peer"},
     )
@@ -61,16 +68,13 @@ def test_current_progressive_publication_uses_exact_overlay_and_atomic_productio
     @contextmanager
     def lock():
         # A newer standing receipt appeared after this cycle took its baseline.
-        controller._Controller__scan_authority_snapshot = {"publication_id": 12, "model_version": 23}
+        controller.scan_authority.snapshot = {"publication_id": 12, "model_version": 23}
         controller._Controller__model = SimpleNamespace(version=29)
         acquisitions.append("entered")
         yield
         acquisitions.append("released")
 
     controller._Controller__model_lock = lock()
-    controller._publish_scan_authority_snapshot = Controller._publish_scan_authority_snapshot.__get__(
-        controller, Controller,
-    )
     publication = publish_settled_scan(
         controller, before, _wave(overlay=frozenset({"peer", "late"})),
         ScanModelCommit(model="full", active_rejection="authorization"), legacy_model=SimpleNamespace(version=1),
@@ -87,10 +91,10 @@ def test_current_progressive_publication_uses_exact_overlay_and_atomic_productio
     assert publication.snapshot["reason"] == "published_after_active_delta_rejection"
     assert (publication.snapshot["publication_id"], publication.snapshot["model_version"]) == (13, 29)
     assert (publication.snapshot["local_scan_generation"], publication.snapshot["remote_scan_generation"]) == (8, 6)
-    assert controller._Controller__scan_authority_snapshot == publication.snapshot
+    assert controller.scan_authority.snapshot == publication.snapshot
     with pytest.raises(TypeError):
         publication.snapshot["final"] = True
-    controller._Controller__scan_authority_snapshot = {}
+    controller.scan_authority.snapshot = {}
     assert publication.snapshot["publication_id"] == 13
 
 

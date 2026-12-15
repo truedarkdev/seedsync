@@ -13,6 +13,7 @@ from common.breadcrumb_trace import opaque_trace_correlation, trace_session_dige
 from model import ModelFile
 from system import SystemFile
 
+from .authority_state import scan_read
 from .authority import (
     ScanAuthorityIntake, ScanIntentDecision, bounded_generation, external_scan_failure_reason,
     generation_order, scan_baseline, token_parts,
@@ -106,7 +107,7 @@ def matching_scan_publication(
     expected_version = authority.get("model_version")
 
     def snapshot_matches() -> bool:
-        snapshot = getattr(controller, "_Controller__scan_authority_snapshot", None)
+        snapshot = scan_read(controller, "snapshot", "_Controller__scan_authority_snapshot", None)
         if not isinstance(snapshot, dict):
             return False
         current_id = snapshot.get("publication_id")

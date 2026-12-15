@@ -13,6 +13,8 @@ from common.breadcrumb_trace import (
 )
 from common.performance_diagnostics import DURATION_AUTO_QUEUE_PROCESS
 from model import IModelListener, ModelFile
+from .automatic_transfer_authority import AutomaticTransferAuthority
+from .scan.access import ScanAccess
 from .archive_trace import ArchiveTrace
 from .command import Command
 
@@ -212,6 +214,12 @@ class AutoQueue:
     AutoQueue is in the same thread as Controller, so no synchronization is
     needed for now
     """
+    def _transfer_authority_method(self, name: str, legacy: str):
+        authority = getattr(self.__controller, "transfer_authority", None)
+        if isinstance(authority, AutomaticTransferAuthority):
+            return getattr(authority, name)
+        return getattr(self.__controller, legacy, None)
+
     def __init__(self,
                  context: Context,
                  persist: AutoQueuePersist,
@@ -396,7 +404,7 @@ class AutoQueue:
                 files_to_queue = [
                     (file, pattern)
                     for file, pattern in files_to_queue_dict.values()
-                    if not self.__controller.is_file_stopped(file.file_id)
+                    if not self._transfer_authority_method("is_stopped", "is_file_stopped")(file.file_id)
                 ]
                 files_to_queue_by_id = {file.file_id: file for file, _ in files_to_queue}
                 queue_blocked_reason_counts, queue_blocked_samples = self.__summarize_auto_queue_decisions(
@@ -578,7 +586,7 @@ class AutoQueue:
                     command = Command(action, file.file_id, origin="auto_queue",
                                       flow_id=f"autoq:{self.__cycle_sequence}:{action.name}:{file.file_id}")
                     if action is Command.Action.DELETE_REMOTE:
-                        token_factory = getattr(self.__controller, "remote_delete_lifecycle_token", None)
+                        token_factory = self._transfer_authority_method("lifecycle_token", "remote_delete_lifecycle_token")
                         if callable(token_factory):
                             command.lifecycle_token = token_factory(file)
                     self.__controller.queue_command(command)
@@ -697,7 +705,7 @@ class AutoQueue:
         """Use controller-owned completion lineage for partial directories only."""
         if not file.is_dir:
             return False
-        checker = getattr(self.__controller, "is_owned_incomplete_transfer", None)
+        checker = self._transfer_authority_method("owns_incomplete", "is_owned_incomplete_transfer")
         if not callable(checker):
             return False
         return checker(file) is True
@@ -770,9 +778,9 @@ class AutoQueue:
         if not current_file.is_dir or not current_file.remote_has_transferable_content:
             return False
         if self.__is_active_transfer_state(current_file.state):
-            return not self.__controller.is_file_stopped(current_file.file_id)
+            return not self._transfer_authority_method("is_stopped", "is_file_stopped")(current_file.file_id)
         if current_file.state != ModelFile.State.DEFAULT or \
-                self.__controller.is_file_stopped(current_file.file_id):
+                self._transfer_authority_method("is_stopped", "is_file_stopped")(current_file.file_id):
             return False
         if not self.__is_owned_incomplete_directory(current_file):
             return False
@@ -783,7 +791,8 @@ class AutoQueue:
         )
 
     def __is_reconciliation_ready(self, file: ModelFile) -> bool:
-        checker = getattr(self.__controller, "is_path_pair_reconciled", None)
+        scans = getattr(self.__controller, "scans", None)
+        checker = scans.reconciled if isinstance(scans, ScanAccess) else getattr(self.__controller, "is_path_pair_reconciled", None)
         return not callable(checker) or bool(checker(file.path_pair_id))
 
     def __current_model_by_id(self) -> dict[str, ModelFile]:
@@ -891,7 +900,7 @@ class AutoQueue:
                 self.__deferred_remote_delete_file_ids.add(current_file.file_id)
                 continue
             if current_file.file_id in self.__deferred_remote_delete_file_ids:
-                current_publication = getattr(self.__controller, "has_current_process_final_publication", None)
+                current_publication = self._transfer_authority_method("current_final_publication", "has_current_process_final_publication")
                 published_this_process = callable(current_publication) and bool(current_publication(current_file))
                 if (
                         old_file.state not in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
@@ -903,7 +912,7 @@ class AutoQueue:
                 # A later real transfer completion is authoritative and may
                 # delete remotely; DEFAULT -> DOWNLOADED after first
                 # reconciliation is not such evidence.
-                current_publication = getattr(self.__controller, "has_current_process_final_publication", None)
+                current_publication = self._transfer_authority_method("current_final_publication", "has_current_process_final_publication")
                 published_this_process = callable(current_publication) and bool(current_publication(current_file))
                 if (
                         old_file.state not in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
@@ -913,7 +922,7 @@ class AutoQueue:
                 self.__initial_reconciliation_file_ids.discard(current_file.file_id)
             if not self._is_auto_queue_enabled_for_file(current_file):
                 continue
-            eligible = getattr(self.__controller, "is_remote_delete_eligible", None)
+            eligible = self._transfer_authority_method("remote_delete_eligible", "is_remote_delete_eligible")
             if callable(eligible) and not eligible(current_file):
                 continue
             if not self.__is_remote_delete_transition(old_file, current_file):
@@ -957,7 +966,7 @@ class AutoQueue:
             return "local_present"
         if self.__patterns_only and not any(self.__match(pattern, file) for pattern in self.__persist.patterns):
             return "pattern_no_match"
-        if self.__controller.is_file_stopped(file.file_id):
+        if self._transfer_authority_method("is_stopped", "is_file_stopped")(file.file_id):
             return "explicitly_stopped"
         return "filtered_out"
 

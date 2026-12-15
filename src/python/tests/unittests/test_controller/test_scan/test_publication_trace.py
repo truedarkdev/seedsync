@@ -130,7 +130,7 @@ def test_status_publication_rechecks_authority_identity_under_model_lock():
     @contextmanager
     def overlapping_publication():
         # A newer identity can be published without changing the model version.
-        controller._Controller__scan_authority_snapshot = dict(publication, publication_id=3)
+        controller.scan_authority.snapshot = dict(publication, publication_id=3)
         yield
 
     controller._Controller__model_lock = overlapping_publication()

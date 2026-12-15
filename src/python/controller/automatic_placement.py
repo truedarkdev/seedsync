@@ -29,7 +29,7 @@ def _regular_authority(controller, pending) -> RegularAuthority:
     process = getattr(controller, "_Controller__active_scan_process", None)
     return RegularAuthority(
         getattr(process, "session_token", None),
-        getattr(controller, "_Controller__path_pair_refresh_requested", False),
+        getattr(getattr(controller, "_path_pair_refresh", None), "requested", False),
         partial(_move_publication_binding, controller), pending.contains_scope,
         getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {}),
     )
@@ -51,7 +51,7 @@ def _move_publication_binding(controller: object, file_id: str, pair_id: Optiona
     pair = pairs.get(pair_id) if pair_id is not None and isinstance(pairs, dict) else None
     return MoveBinding(
         epochs.get(file_id, 0) if isinstance(epochs, dict) else None,
-        getattr(controller, "_Controller__path_pair_refresh_generation", None),
+        getattr(getattr(controller, "_path_pair_refresh", None), "generation", None),
         getattr(pair, "local_path", None) if pair_id is not None else
             getattr(controller, "_Controller__legacy_local_path", None),
         paths.get(pair_id) if pair_id is not None and isinstance(paths, dict) else
@@ -62,7 +62,7 @@ def _move_publication_binding(controller: object, file_id: str, pair_id: Optiona
 def _current_final_presentation_binding(
     controller: object, file_id: str, pair_id: Optional[str], require_published: bool = True,
 ) -> Optional[MoveBinding]:
-    if getattr(controller, "_Controller__path_pair_refresh_requested", False):
+    if getattr(getattr(controller, "_path_pair_refresh", None), "requested", False):
         return None
     if require_published:
         current = getattr(getattr(controller, "_final_moves", None), "published", None)
@@ -103,7 +103,7 @@ class _AutomaticMoveBoundary:
             file.name, getattr(file, "is_dir", False), self.__publication_binding, attempt,
             _copy_publication_source(file) if attempt is not None else (), timed_model_lock.run_unlocked, self.__trace,
         )
-        refresh_lock = getattr(controller, "_Controller__path_pair_refresh_lock", None)
+        refresh_lock = getattr(getattr(controller, "_path_pair_refresh", None), "lock", None)
         if refresh_lock is None:
             self.__snapshot = self.__capture_authority()
         else:

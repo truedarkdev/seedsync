@@ -14,6 +14,8 @@ from unittest.mock import Mock, patch
 import pytest
 
 from controller import Controller, queue_staging
+from controller.queue_command import QueueCommand
+from controller.queue_execution import QueueIssuer
 from controller.controller import PendingQueueDispatch, _ChildPublicationBoundary
 from controller.lftp_operation_owner import LftpStatusPoll
 from controller.scan_drain import _pop_scan_updates
@@ -40,7 +42,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
     fixture.setUp()
     try:
         controller, _, app = fixture._build_real_authority_controller_composition()
-        del controller.get_model_file_command_identities
+        del controller.command_targets.identities
         del controller.get_model_summary
         controller._Controller__model = Model()
         controller._Controller__model_lock = RLock()
@@ -122,7 +124,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             assert Path(str(stage_leaf) + ".lftp").stat().st_ino == stage_inode
             return
         assert stage_leaf.is_file() and not final_leaf.exists()
-        proof = controller._Controller__current_local_root_scan_proof(selected, allow_reconciled=True)
+        proof = controller.scans.proof(selected, allow_reconciled=True)
         assert proof is not None
         if case == "wait-floor":
             # Use a single scanner snapshot. Waiting must not depend on a diagnostic replay.
@@ -207,16 +209,16 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                 snapshot = controller._get_lftp_status_snapshot()
                 assert snapshot is not None and snapshot[1]
                 controller._lftp_status.rows = snapshot[0]
-                assert controller._Controller__has_current_lftp_ownership_census()
+                assert controller._completion_custody().census_current()
                 if case == "pending-poll-final-stop":
-                    read_stop = controller._Controller__queue_stop_state
+                    read_stop = QueueCommand.stopped
 
                     def publish_stop_at_final_gate(*args, **kwargs):
                         if kwargs.get("final"):
                             controller._Controller__persist.stopped_file_names.add(file_id)
                         return read_stop(*args, **kwargs)
 
-                    with patch.object(controller, "_Controller__queue_stop_state", side_effect=publish_stop_at_final_gate):
+                    with patch.object(QueueCommand, "stopped", autospec=True, side_effect=publish_stop_at_final_gate):
                         controller._Controller__process_commands()
                     assert file_id in controller._Controller__persist.stopped_file_names
                     controller._Controller__process_commands()
@@ -242,7 +244,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                     if file_id not in controller._Controller__pending_queues:
                         return
                 elif case == "pending-poll-source-change":
-                    dispatch = controller._Controller__dispatch_queue_command
+                    dispatch = controller._queue_issuer().dispatch
 
                     def replace_remote_at_dispatch(*args):
                         current = builder.get_remote_source_root(file_id)
@@ -258,7 +260,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                         assert builder.get_queue_staging_leaves(file_id) == leaves
                         return dispatch(*args)
 
-                    with patch.object(controller, "_Controller__dispatch_queue_command", side_effect=replace_remote_at_dispatch):
+                    with patch.object(QueueIssuer, "dispatch", side_effect=replace_remote_at_dispatch):
                         controller._Controller__process_commands()
                 else:
                     controller._Controller__process_commands()

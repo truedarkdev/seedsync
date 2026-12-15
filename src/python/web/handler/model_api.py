@@ -1031,7 +1031,7 @@ class ModelApiHandler(IHandler):
     def __prepare_scoped_stream(
         self, scope_id: str, shutdown: StreamShutdown, trace_scoped_stream: object, entry: _StreamPhase,
     ) -> Iterator[str]:
-        prioritize = getattr(self.__controller, "prioritize_path_pair_scan", None)
+        prioritize = getattr(getattr(self.__controller, "scans", None), "prioritize_path_pair_scan", None)
         with self.__scoped_stream_phase(trace_scoped_stream, "priority", scope_id,
                                        outcome="completed" if callable(prioritize) else "unavailable"):
             if callable(prioritize):

@@ -81,8 +81,8 @@ def test_shutdown_resolves_a_queued_preparation_handoff_once(tmp_path, stop_queu
     )
     if stop_queued:
         controller._Controller__command_queue.put(Controller.Command(Controller.Command.Action.STOP, target))
-    with patch.object(controller, "_Controller__retry_first_claim_current", return_value=True):
-        controller._Controller__settle_collision_preparation()
+    with patch.object(type(controller.retry_collision), "current", return_value=True):
+        controller._Controller__join_command_proofs()
     expected = RetryCollisionSettlement.SUPERSEDED if stop_queued else RetainCollisionClaim.FALLBACK
     assert command.retry_collision_result is expected
     try:

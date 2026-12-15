@@ -196,9 +196,9 @@ class TestWebResponseModelListener(unittest.TestCase):
             "corr_id": "stop-resume:target:1",
             "file_id": "target",
         }
-        controller.get_stop_resume_trace_metadata.side_effect = lambda file: dict(current_metadata)
+        controller.stop_stream_trace.metadata.side_effect = lambda file: dict(current_metadata)
         emitted = []
-        controller.record_stop_resume_trace_breadcrumb.side_effect = (
+        controller.stop_stream_trace.record.side_effect = (
             lambda stage, file, details: emitted.append((stage, details))
         )
         handler = ModelStreamHandler(controller)
@@ -301,8 +301,8 @@ class TestModelStreamHandler(unittest.TestCase):
         self.assertEqual(53, result["new_file"]["transferred_size"])
 
     def test_enabled_enqueue_then_disable_before_emit_strips_trace_metadata(self):
-        self.controller.is_stop_resume_trace_enabled.return_value = True
-        self.controller.get_stop_resume_trace_metadata.return_value = {
+        self.controller.stop_stream_trace.enabled.return_value = True
+        self.controller.stop_stream_trace.metadata.return_value = {
             "cycle": 4,
             "corr_id": "stop-resume:active:4",
             "file_id": "active",
@@ -311,14 +311,14 @@ class TestModelStreamHandler(unittest.TestCase):
         file = ModelFile("active", False)
         self.handler.model_listener.file_updated(file, file)
 
-        self.controller.is_stop_resume_trace_enabled.return_value = False
+        self.controller.stop_stream_trace.enabled.return_value = False
         result = self.handler.get_value()
 
         self.assertIn("event: model-updated", result)
         self.assertNotIn('"trace"', result)
         self.assertFalse(any(
             call.args[0] == "emit"
-            for call in self.controller.record_stop_resume_trace_breadcrumb.call_args_list
+            for call in self.controller.stop_stream_trace.record.call_args_list
         ))
 
     def test_cleanup_removes_listener(self):

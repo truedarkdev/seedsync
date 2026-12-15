@@ -45,7 +45,7 @@ class ControllerJob(Job):
         except Exception:
             started_at = None
         try:
-            self.__controller.process()
+            self.__controller.runtime_turn.run()
             self.__auto_queue.process()
         finally:
             if diagnostics is not None:

@@ -220,11 +220,11 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
     controller._Controller__path_pair_staging_paths={pair:str(stage)}
     controller._Controller__get_path_pair.return_value=path_pair
     controller._Controller__context.config.file_path=str(tmp_path/'settings.json')
-    controller._Controller__reconciled_local_path_pair_ids=set()
-    controller._Controller__reconciled_remote_path_pair_ids={pair}
-    controller._Controller__path_pair_refresh_lock=threading.RLock()
-    controller._Controller__path_pair_refresh_requested=False
-    controller._Controller__path_pair_refresh_generation=0
+    controller.scan_authority.local=set()
+    controller.scan_authority.remote={pair}
+    controller._path_pair_refresh.lock=threading.RLock()
+    controller._path_pair_refresh.requested=False
+    controller._path_pair_refresh.generation=0
     builder=controller._Controller__model_builder
     source_case = case.startswith("source_")
     if source_case:
@@ -390,7 +390,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 assert boundary._AutomaticMoveBoundary__requires_pending_regular is False
                 assert boundary._AutomaticMoveBoundary__pending_regular is None
             if case == "source_postmove_config":
-                controller._Controller__path_pair_refresh_generation += 1
+                controller._path_pair_refresh.generation += 1
             elif case == "source_postmove_lifecycle":
                 controller._Controller__advance_transfer_lifecycle(file_id)
     original_publish=_AutomaticMoveBoundary.publish_no_replace
@@ -463,7 +463,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                     intake["hold"] = False
                     release.set(); release_early.set(); assert first_done.wait(10)
                     ModelUpdater(controller).update()
-                    assert pair in controller._Controller__reconciled_local_path_pair_ids
+                    assert pair in controller.scan_authority.local
                     assert builder.has_verified_complete_staging_remote_identity(file_id)
                     assert controller._pending_completions.regular.record(file_id) is None
                 controller._Controller__lftp.status.return_value=[]
@@ -589,7 +589,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 expected = b'changed' if case == 'changed_source' else b'0123456789'
                 assert (stage/name).read_bytes()==expected and not (final/name).exists()
             if case != "source_ordinary":
-                assert pair not in controller._Controller__reconciled_local_path_pair_ids
+                assert pair not in controller.scan_authority.local
             if case == "success" or source_case:
                 accumulator=controller._Controller__progressive_local_scan_state
                 fences=accumulator._ProgressiveScanAccumulator__move_invalidations_by_root
@@ -677,13 +677,13 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                             replacement.path_pair_id=None if case == "source_unscoped_owner" else pair
                             ModelUpdater(controller)._clear_replaced_pending_completion_floors([replacement])
                         elif case == "source_config":
-                            controller._Controller__path_pair_refresh_generation += 1
+                            controller._path_pair_refresh.generation += 1
                             ModelUpdater(controller).update()
                         elif case == "source_lifecycle":
                             controller._Controller__advance_transfer_lifecycle(file_id)
                         elif case == "source_delete":
                             (final/name).unlink()
-                            controller._Controller__complete_delete_local_lifecycle(file_id, pair, name, name)
+                            controller._command_completions().delete_local(file_id, pair, name, name)
                         elif case == "source_confirmed":
                             assert accumulator.confirm_local_deletion(pair, name, (), process.generation, process.session_token)
                             ModelUpdater(controller).update()
@@ -755,7 +755,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 missing_file=controller._Controller__model.get_file(file_id)
                 missing_state=missing_file.state.name
                 assert missing_state in ("DEFAULT", "DELETED") and missing_file.local_size is None
-                assert pair in controller._Controller__reconciled_local_path_pair_ids
+                assert pair in controller.scan_authority.local
                 assert not fences.get((pair, name))
                 if source_case: assert file_id not in retained
                 print("FRESH_MISSING_FINAL",json.dumps({"pair":pair,"state":missing_state,

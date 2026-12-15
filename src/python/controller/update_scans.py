@@ -75,7 +75,7 @@ class FolderPublication:
         file.final_move_active = False
         if (not file.is_dir or file.parent is not None or file.path_pair_id is None
                 or not file.remote_present or file.explicitly_stopped or file.final_move_succeeded
-                or getattr(self.controller, "_Controller__path_pair_refresh_requested", False)):
+                or getattr(getattr(self.controller, "_path_pair_refresh", None), "requested", False)):
             return
         moving = getattr(self.controller, "_has_active_root_copy", None)
         if callable(moving):

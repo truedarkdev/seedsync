@@ -26,6 +26,7 @@ from system import SystemFile
 from . import private_observation
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .build_route import BuildRoute
+from .command_completion import clear_owned_floor
 from .model_builder import ModelBuilder, _AuthoritativePairBuild
 
 from . import update_timing
@@ -104,21 +105,10 @@ def clear_floor(
     controller: Controller, file_id: str, *, invalidate: bool = False,
 ) -> None:
     """Consume the exact floor, optionally fencing later old-model counter seeding."""
-    expected_identity = controller._Controller__pending_completion_progress.clear(file_id, invalidate=invalidate)
-    if expected_identity is None:
-        return
-    model = getattr(controller, "_Controller__model", None)
-    clear_provenance = getattr(model, "clear_published_file_job_identity_if_matches", None)
-    if callable(clear_provenance):
-        model_lock = getattr(controller, "_Controller__model_lock", None)
-        try:
-            if model_lock is not None and callable(getattr(model_lock, "__enter__", None)):
-                with model_lock:
-                    clear_provenance(file_id, expected_identity)
-            else:
-                clear_provenance(file_id, expected_identity)
-        except (AttributeError, TypeError):
-            pass
+    clear_owned_floor(
+        controller._Controller__pending_completion_progress, getattr(controller, "_Controller__model", None),
+        getattr(controller, "_Controller__model_lock", None), file_id, invalidate=invalidate,
+    )
 
 
 class PublicationRetry:
@@ -346,7 +336,7 @@ class CandidatePublication:
                     self.retry.complete()
                 else:
                     self.choice.pair.published = self.choice.pair.adopted = True
-                refresh = getattr(self.folders.controller, "_refresh_model_file_command_identities_locked", None)
+                refresh = getattr(getattr(self.folders.controller, "command_targets", None), "refresh", None)
                 if callable(refresh):
                     with _ModelUpdateDurationSpan(self.diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_COMMAND_IDENTITY_REFRESH):
                         refresh()

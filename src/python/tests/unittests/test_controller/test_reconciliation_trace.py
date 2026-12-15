@@ -72,8 +72,8 @@ def test_joint_diagnostics_do_not_own_scan_publication(mode):
     if mode == "enabled":
         assert selected == [opaque_trace_correlation("root")] * 4
     assert controller._Controller__progressive_joint_authoritative
-    assert controller._Controller__reconciled_local_path_pair_ids == {None}
-    assert controller._Controller__reconciled_remote_path_pair_ids == {None}
+    assert controller.scan_authority.local == {None}
+    assert controller.scan_authority.remote == {None}
     builder.set_local_files.assert_called_once()
     builder.set_remote_files.assert_called_once()
 

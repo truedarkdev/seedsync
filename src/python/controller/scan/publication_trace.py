@@ -9,6 +9,7 @@ from typing import Mapping
 from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
 from model import ModelError
 
+from .authority_state import scan_read
 from .authority_trace import (
     matching_scan_publication, record_remote_root_membership, record_scan_join, select_remote_root_joins,
 )
@@ -63,7 +64,7 @@ class _PairSide:
             else "unknown"
         self.generation = _generation(scan)
         self.coverage = coverage
-        self.reconciliation = getattr(controller, f"_Controller__reconciled_{side}_path_pair_ids", None)
+        self.reconciliation = scan_read(controller, side, f"_Controller__reconciled_{side}_path_pair_ids")
         self.reconciled = self.reconciliation
         if not isinstance(self.reconciled, (set, frozenset)):
             try:
@@ -72,7 +73,7 @@ class _PairSide:
                 self.reconciled = set()
         self.healthy = getattr(controller, f"_Controller__last_{side}_reconciliation_healthy", None)
         self.accumulator = getattr(controller, f"_Controller__progressive_{side}_scan_state", None)
-        tokens = getattr(controller, "_Controller__scan_authority_tokens", None)
+        tokens = scan_read(controller, "tokens", "_Controller__scan_authority_tokens", None)
         tokens = tokens.get(side) if isinstance(tokens, dict) else None
         self.tokens = tokens if isinstance(tokens, dict) else {}
 
@@ -210,7 +211,7 @@ class ScanPublicationTrace:
                         reconciled=reconciled_remote_roots,
                         builder_lookup=getattr(model_builder, "get_remote_source_root", None),
                         model_codes=_model_root_codes(controller, authority, roots),
-                        remote_authority=getattr(controller, "_Controller__reconciled_remote_path_pair_ids", None),
+                        remote_authority=scan_read(controller, "remote", "_Controller__reconciled_remote_path_pair_ids", None),
                     )
             if statuses is not None:
                 try:

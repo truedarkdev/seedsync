@@ -12,29 +12,21 @@ from model import Model, ModelFile
 from . import queue_scan_trace
 from .command import Command
 from .command_reply import CommandReply
+from .queue_command import QueueReplies
 from .model_query import ModelPageCursorError, model_scope_id, resolve_scoped_model_file
+from .queue_readiness import QueueReadiness, StagingWaitEvidence
 from .queue_retry import (
     DeferredQueueIntent, DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueRetries, InitialScanHandoff,
     InitialScanWait, is_recoverable_initial_local_failure,
 )
 from .queue_trace import QueueTrace, readiness_fields
 from .scan.authority import external_scan_failure_reason
-from .scan.queue_rescan import QueueScanBlocked, QueueScanEvidence, QueueScanFailed, ScopedQueueScan
+from .scan.queue_rescan import QueueScanBlocked, QueueScanFailed
 
 if TYPE_CHECKING:
     from logging import Logger
     from queue import Queue
     from .collision_work import CollisionWork, QueueClaimBinding
-    from .command_reply import CallbackObservation
-
-
-class ScanEvidenceRead(Protocol):
-    def __call__(self, intent: DeferredQueueIntent, file: ModelFile | None, prove: bool, initial: bool) -> QueueScanEvidence: ...
-
-
-class FreshRootRead(Protocol):
-    def __call__(self, file: ModelFile | None, intent: DeferredQueueIntent,
-                 diagnostic: dict[str, object] | None = None) -> bool: ...
 
 
 class AuthorityObservation(Protocol):
@@ -53,19 +45,14 @@ class QueueRetryScheduler:
     logger: Logger
     trace: QueueTrace
     resolve_paths: Callable[[str, str | None], tuple[str, str, str, str] | None]
-    scans: Callable[[str | None], ScopedQueueScan]
-    evidence: ScanEvidenceRead
-    invalidate_scan: Callable[[str, str | None], None]
-    fresh_root: FreshRootRead
-    staging_ready: Callable[[DeferredQueueIntent, ModelFile], bool]
+    readiness: QueueReadiness
     complete_stop: Callable[[DeferredQueueIntent], None]
     stopped: Callable[[str, str | None], bool]
     timeout: Callable[[], float]
     interval: float
     wake: Callable[[], None]
     trace_authority: AuthorityObservation
-    reply_trace: Callable[[CallbackObservation], None]
-    callback_failed: Callable[[], None]
+    replies: QueueReplies
 
     def _record_request(
             self, intent: DeferredQueueIntent, outcome: str, reason: str, joined: Mapping[str, object] | None = None,
@@ -86,16 +73,16 @@ class QueueRetryScheduler:
         """Request new authority where an initial Queue cannot join current work."""
         if intent.rescan_requested:
             return intent.rescan_generations is not None
-        scans = self.scans(intent.path_pair_id)
+        scans = self.readiness.scope(intent.path_pair_id)
         plan = scans.plan(join=join_active and phase == "initial_rescan" and getattr(intent.command, "origin", "manual") == "manual")
         if plan is None:
             self._record_request(intent, "rejected", "scoped_rescan_token_unknown")
             return False
         intent.rescan_generations, intent.joined_rescan_tokens = plan.baselines, plan.joined
         if "local" not in plan.joined:
-            self.invalidate_scan("local", intent.path_pair_id)
+            self.readiness.invalidate("local", intent.path_pair_id)
         if "remote" not in plan.joined:
-            self.invalidate_scan("remote", intent.path_pair_id)
+            self.readiness.invalidate("remote", intent.path_pair_id)
         try:
             scans.request(plan)
         except Exception:
@@ -127,9 +114,7 @@ class QueueRetryScheduler:
         self.trace_authority(
             intent.file_id, event="intent_terminal", side="none", outcome="terminal",
         )
-        self.trace.record(intent.file_id, "queue_final_decision", readiness_fields(
-            "final_decision", origin=intent.trace_origin, outcome="rejected", reason=reason, dispatch_attempted=False,
-        ))
+        self.trace.decision(intent.file_id, intent.trace_origin, "rejected", reason)
         if reply:
             self.notify_failure(intent, reason, error_code)
         return retirement
@@ -142,7 +127,7 @@ class QueueRetryScheduler:
             if isinstance(target, DeferredQueueIntent) else (target,)
         reply = CommandReply(f"Queue preflight cancelled: {reason}", error_code)
         for command in commands:
-            reply.notify(command, self.reply_trace, callback_failed=self.callback_failed)
+            self.replies.deliver(reply, command)
 
     def retire_for_refresh(self) -> None:
         intents = self.intents
@@ -157,6 +142,21 @@ class QueueRetryScheduler:
                 for command in intents.take_replies(self.ingress, retired):
                     self.notify_failure(command, reason)
 
+    def staging_ready(self, intent: DeferredQueueIntent, file: ModelFile) -> bool:
+        if intent.initial_scan_deadline.hard_expired():
+            self.settle_deadline(intent, InitialScanWait.EXPIRED)
+            return False
+        evidence = self.readiness.staging_scan(intent, file)
+        if evidence in (StagingWaitEvidence.SCOPE_CHANGED, StagingWaitEvidence.OWNERSHIP_CHANGED):
+            self.retire(intent, evidence.value, reply=True)
+            return False
+        deadline = intent.initial_scan_deadline.wait(self.timeout(), ready=evidence is StagingWaitEvidence.READY)
+        if deadline is InitialScanWait.READY:
+            return True
+        if deadline is not InitialScanWait.PENDING:
+            self.settle_deadline(intent, deadline)
+        return False
+
     def scan_handoff(
             self, intent: DeferredQueueIntent, file: ModelFile | None = None, *,
             allow_recoverable_local_root_proof: bool = False, advance: bool = False,
@@ -164,8 +164,8 @@ class QueueRetryScheduler:
     ) -> InitialScanHandoff | None:
         initial = advance and intent.phase == "initial_rescan"
         prove = isinstance(file, ModelFile) and intent.command.origin == "manual" and (initial or allow_recoverable_local_root_proof)
-        evidence = self.evidence(intent, file, prove, initial)
-        result = self.scans(intent.path_pair_id).handoff(
+        scans, evidence = self.readiness.observe(intent, file, prove, initial)
+        result = scans.handoff(
             intent, evidence, initial_timeout=self.timeout() if initial else None,
             reserve=dispatch_reservation,
         )
@@ -184,7 +184,7 @@ class QueueRetryScheduler:
                         proof = {}
                         if prove and is_recoverable_initial_local_failure(result.reason):
                             try:
-                                self.fresh_root(file, intent, proof)
+                                self.readiness.fresh_root(file, intent, proof)
                             except Exception:
                                 pass
                         queue_scan_trace.record_rejection(self.logger, intent, result.reason, proof)
@@ -230,7 +230,7 @@ class QueueRetryScheduler:
             if file is not None:
                 proof: dict[str, object] = {}
                 try:
-                    self.fresh_root(file, intent, proof)
+                    self.readiness.fresh_root(file, intent, proof)
                     details["fresh_root_proof"] = proof
                 except Exception:
                     pass

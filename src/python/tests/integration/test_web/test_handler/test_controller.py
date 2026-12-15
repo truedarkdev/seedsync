@@ -37,7 +37,7 @@ class TestControllerHandler(BaseTestWebApp):
         self.web_app = self.web_app_builder.build()
         self.test_app = self.build_browser_test_app(auth_secret=self.integration_admin_secret)
         self.controller.get_model_files = MagicMock(return_value=[])
-        self.controller.get_model_file_command_identities = MagicMock(
+        self.controller.command_targets.identities = MagicMock(
             side_effect=lambda file_id=None: tuple(
                 (model_file.file_id, model_file.name, model_file.path_pair_id)
                 for model_file in self.controller.get_model_files() if file_id is None or model_file.file_id == file_id
@@ -134,13 +134,13 @@ class TestControllerHandler(BaseTestWebApp):
         )
         self.addCleanup(controller._Controller__local_scan_process.close_queues)
         self.addCleanup(controller._Controller__remote_scan_process.close_queues)
-        controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
-        controller._Controller__reconciled_local_path_pair_ids = set()
-        controller._Controller__reconciled_remote_path_pair_ids = set()
+        controller.scan_authority.tokens = {"local": {}, "remote": {}}
+        controller.scan_authority.local = set()
+        controller.scan_authority.remote = set()
         controller._Controller__lftp = MagicMock()
         controller._Controller__lftp.backend_name = "sync-test"
         controller._Controller__lftp.net_socket_buffer = ""
-        controller.get_model_file_command_identities = MagicMock(
+        controller.command_targets.identities = MagicMock(
             side_effect=lambda file_id=None: tuple(
                 (model_file.file_id, model_file.name, model_file.path_pair_id)
                 for model_file in files.values() if file_id is None or model_file.file_id == file_id
@@ -186,9 +186,9 @@ class TestControllerHandler(BaseTestWebApp):
 
         def reset_authority():
             clock[0] = 0.0
-            controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
-            controller._Controller__reconciled_local_path_pair_ids.clear()
-            controller._Controller__reconciled_remote_path_pair_ids.clear()
+            controller.scan_authority.tokens = {"local": {}, "remote": {}}
+            controller.scan_authority.local.clear()
+            controller.scan_authority.remote.clear()
             command_enqueued.clear()
 
         def publish_targeted_scan_intake(intent):
@@ -219,15 +219,15 @@ class TestControllerHandler(BaseTestWebApp):
                 self.assertEqual(baseline[0], result.session_token)
                 self.assertGreater(result.generation, baseline[1])
                 self.assertEqual({"pair-a"}, result.scanned_path_pair_ids)
-            controller._record_path_pair_scan_tokens(local_result, remote_result)
-            controller._record_path_pair_reconciliation(
+            controller.scan_authority.record_tokens(local_result, remote_result)
+            controller.scan_authority.reconcile(
                 local_result.completed_path_pair_ids,
                 remote_result.completed_path_pair_ids,
             )
             for side, result in (("local", local_result), ("remote", remote_result)):
                 self.assertEqual(
                     (result.session_token, result.generation),
-                    controller._Controller__scan_authority_tokens[side]["pair-a"],
+                    controller.scan_authority.tokens[side]["pair-a"],
                 )
 
         def issue_queue_request(model_file, responses, key):
@@ -505,8 +505,8 @@ class TestControllerHandler(BaseTestWebApp):
         self.controller.get_model_files.side_effect = AssertionError(
             "command resolution must not request deep-copied model files"
         )
-        self.controller.get_model_file_command_identities.side_effect = None
-        self.controller.get_model_file_command_identities.return_value = (
+        self.controller.command_targets.identities.side_effect = None
+        self.controller.command_targets.identities.return_value = (
             ("movie-id", "movie.mkv", None),
         )
         self.controller.queue_command = MagicMock(side_effect=side_effect)
@@ -517,7 +517,7 @@ class TestControllerHandler(BaseTestWebApp):
 
         self.assertEqual(200, response.status_code)
         self.controller.get_model_files.assert_not_called()
-        self.controller.get_model_file_command_identities.assert_called_once_with("movie-id")
+        self.controller.command_targets.identities.assert_called_once_with("movie-id")
         command = self.controller.queue_command.call_args.args[0]
         self.assertEqual("movie-id", command.filename)
 
@@ -526,8 +526,8 @@ class TestControllerHandler(BaseTestWebApp):
             command.callbacks[0].on_success()
 
         child_id = '["movies","release/nested/episode.bin"]'
-        self.controller.get_model_file_command_identities.side_effect = None
-        self.controller.get_model_file_command_identities.return_value = (
+        self.controller.command_targets.identities.side_effect = None
+        self.controller.command_targets.identities.return_value = (
             (child_id, "episode.bin", "movies"),
         )
         self.controller.queue_command = MagicMock(side_effect=side_effect)
@@ -557,8 +557,8 @@ class TestControllerHandler(BaseTestWebApp):
         self.controller.get_model_files.side_effect = AssertionError(
             "command resolution must not request deep-copied model files"
         )
-        self.controller.get_model_file_command_identities.side_effect = None
-        self.controller.get_model_file_command_identities.return_value = (
+        self.controller.command_targets.identities.side_effect = None
+        self.controller.command_targets.identities.return_value = (
             ("movie-id", "movie.mkv", None),
         )
         self.controller.queue_command = MagicMock(side_effect=side_effect)

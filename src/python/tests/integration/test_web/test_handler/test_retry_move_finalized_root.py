@@ -22,6 +22,8 @@ import pytest
 
 from common.path_pair import PathPair
 from controller import placement_publication
+from controller.command_completion import CommandCompletions
+from controller.retry_execution import RetryMoveExecution
 from controller.local_render_sources import remote_indicates_newer_content
 from controller import Controller, retirement_journal
 from controller import controller as controller_module
@@ -165,7 +167,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
     fixture.setUp()
     try:
         controller, _, app = fixture._build_real_authority_controller_composition()
-        del controller.get_model_file_command_identities
+        del controller.command_targets.identities
         del controller.get_model_summary
         controller._Controller__model = Model()
         controller._Controller__model_lock = RLock()
@@ -431,7 +433,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         assert selected.complete_local_coverage and not builder.has_unresolved_staging_collision(file_id)
         if resume_retirement:
             persist_path = str(crash_persist_path or (config / "controller-state.json"))
-            identity = controller._Controller__folder_resume_identity(selected)
+            identity = controller._folder_resume().identity(selected)
             assert identity is not None
             persist.folder_resume_intents[file_id] = identity
             controller._Controller__persist_controller_path = persist_path
@@ -442,7 +444,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         assert {child.name for child in builder.get_remote_source_root(file_id).iter_children()} == expected_children
         # A separate unreadable directory can leave pair-wide local authority
         # unavailable. The exact native final proof still has a complete roster.
-        controller._Controller__reconciled_local_path_pair_ids.discard(pair)
+        controller.scan_authority.local.discard(pair)
 
         if case in ("expired-idle", "expired-unknown", "lost-census"):
             controller._lftp_status.expires_at = datetime.now() - timedelta(seconds=1)
@@ -468,7 +470,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         elif case == "stale-final":
             os.utime(final / "volume" / "one.bin", ns=(1_700_000_010_000_000_000,) * 2)
         elif case == "unreconciled-source":
-            controller._Controller__reconciled_remote_path_pair_ids.discard(pair)
+            controller.scan_authority.remote.discard(pair)
         elif case == "inspection-bound":
             controller._FINALIZED_RETRY_MAX_ENTRIES = 1
 
@@ -556,7 +558,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
 
             digest_hook = patch.object(retirement_journal, "source_tree_snapshot", hold_after_stage_digest)
         if stage_digest_busy or stage_digest_changed_after:
-            try_copy_commit = controller._Controller__try_prepared_copy_publication
+            try_copy_commit = controller._retry_execution().publish_prepared_copy
 
             def observe_busy_commit(attempt, remote, token, receipt, retiring, operation):
                 def after_grant():
@@ -573,7 +575,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     stage_digest_busy_observed.set()
                 return result
 
-            digest_commit_hook = patch.object(controller, "_Controller__try_prepared_copy_publication", observe_busy_commit)
+            digest_commit_hook = patch.object(RetryMoveExecution, "publish_prepared_copy", side_effect=observe_busy_commit)
 
         copy_namespace_hook = nullcontext()
         digest_namespace_changed = Event()
@@ -867,7 +869,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             url = "/server/command/retry_move/Already%20finalized?" + urlencode({"file_id": file_id})
             if held_operation:
                 controller._FINALIZED_RETRY_INSPECTION_SECONDS = 5.0
-                controller._Controller__started = True
+                controller._shutdown.started = True
                 controller._Controller__mp_logger = Mock()
                 entered, release = ((handoff_entered, handoff_release) if hold_before_handoff else (Event(), Event()))
                 if held_fallback_sync or fallback_stage_proof or fallback_worker_proof:
@@ -1300,10 +1302,10 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         if fallback_stage_proof and not entered.is_set():
                             assert retry.result(timeout=1).status_code == 200 and not fallback_tree_reads
                         if retirement_granted and not retirement_stop:
-                            generation = controller._Controller__path_pair_refresh_generation
-                            controller.refresh_path_pairs()
-                            assert not controller._Controller__path_pair_refresh_requested
-                            assert controller._Controller__path_pair_refresh_generation == generation
+                            generation = controller._path_pair_refresh.generation
+                            controller.path_refresh.refresh()
+                            assert not controller._path_pair_refresh.requested
+                            assert controller._path_pair_refresh.generation == generation
                             assert controller._path_pair_refresh.deferred is not None
                         if (held_artifact or held_manifest or final_published) and peer_progress:
                             peer_url = "/server/command/queue/Peer%20transfer?" + urlencode({
@@ -1468,7 +1470,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         elif case in ("held-native-payload-shutdown", "held-native-payload-final-sync-shutdown", "held-native-payload-final-tree-shutdown"):
                             # The fixture pumps a constructed controller; it
                             # never starts the real PTY or scanner children.
-                            controller._Controller__started = False
+                            controller._shutdown.started = False
                             controller.exit()
                             assert retry.result(timeout=1).status_code == 503
                             assert not release.is_set()
@@ -1479,7 +1481,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             before = tuple(map(topology, observed_roots))
                         elif renewing_remote:
                             command, = payload_commands
-                            old_token = controller._Controller__scan_authority_tokens["remote"][pair]
+                            old_token = controller.scan_authority.tokens["remote"][pair]
                             old_source = builder.get_remote_source_root(file_id)
                             if long_payload:
                                 # Advance past the admission deadline after
@@ -1495,7 +1497,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 os.utime(remote_leaf, ns=(1_700_000_020_000_000_000,) * 2)
                             source.run_loop()
                             controller.process()
-                            new_token = controller._Controller__scan_authority_tokens["remote"][pair]
+                            new_token = controller.scan_authority.tokens["remote"][pair]
                             assert new_token[0] == old_token[0] and new_token[1] > old_token[1]
                             assert (builder.get_remote_source_root(file_id) == old_source) is long_payload
                             assert not payload_outcomes and not release.is_set()
@@ -1562,7 +1564,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             while owner.status_future is not None and time.monotonic() < deadline:
                                 controller.process()
                             assert owner.status_future is None
-                            assert controller._Controller__has_current_lftp_ownership_census()
+                            assert controller._completion_custody().census_current()
                             assert [status.file_id for status in controller._lftp_status.rows] == [peer_id]
                             inspections = controller._Controller__retry_moves._proofs._work
                             reservations = controller._move_attempts.entries
@@ -1618,15 +1620,14 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 assert _settle_request(conflict, controller.process).status_code == 409
                                 assert not release.is_set()
                                 if not retirement_stop:
-                                    assert not controller._Controller__path_pair_refresh_requested
-                                    assert controller._Controller__path_pair_refresh_generation == generation
+                                    assert not controller._path_pair_refresh.requested
+                                    assert controller._path_pair_refresh.generation == generation
                                     assert controller._path_pair_refresh.deferred is not None
                                     runtime_refresh.assert_not_called()
                                     if cross_peer:
                                         # An unavailable later poll must not keep an admitted,
                                         # physically settled retirement blocking runtime refresh.
-                                        guards.enter_context(patch.object(
-                                            controller, "_Controller__has_current_lftp_ownership_census", return_value=False,
+                                        guards.enter_context(patch.object(CommandCompletions, "census_current", return_value=False,
                                         ))
                             if retirement_stop or retirement_refresh:
                                 before = tuple(map(topology, observed_roots))
@@ -1634,8 +1635,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                     stop = requests.submit(app.post, url.replace("/retry_move/", "/stop/"), expect_errors=True)
                                     assert _settle_request(stop, controller.process).status_code == 200
                                 else:
-                                    controller.refresh_path_pairs()
-                                    with patch.object(controller, "_Controller__replace_path_pair_runtime", return_value=None):
+                                    controller.path_refresh.refresh()
+                                    with patch.object(controller.path_refresh, "replace", return_value=None):
                                         controller.process()
                                 if retirement_granted:
                                     assert controller._move_attempts.manual() == (attempt,)
@@ -1644,11 +1645,11 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                     assert _settle_request(retry, controller.process).status_code == 409
                                 assert stage.is_dir() and final.is_dir() and not release.is_set()
                         if stage_digest_refresh:
-                            prior_generation = controller._Controller__path_pair_refresh_generation
-                            controller.refresh_path_pairs()
-                            with patch.object(controller, "_Controller__replace_path_pair_runtime", return_value=None):
+                            prior_generation = controller._path_pair_refresh.generation
+                            controller.path_refresh.refresh()
+                            with patch.object(controller.path_refresh, "replace", return_value=None):
                                 controller.process()
-                            assert controller._Controller__path_pair_refresh_generation == prior_generation + 1
+                            assert controller._path_pair_refresh.generation == prior_generation + 1
                             assert _settle_request(retry, controller.process).status_code == 409
                             assert stage.is_dir() and not final.exists() and not release.is_set()
                         if stage_digest_busy or stage_digest_changed_after:
@@ -1685,11 +1686,11 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert _settle_request(stop, controller.process).status_code == 200
                             assert not release.is_set() and not retry.done()
                         if fallback_proof_refresh:
-                            generation = controller._Controller__path_pair_refresh_generation
-                            controller.refresh_path_pairs()
-                            with patch.object(controller, "_Controller__replace_path_pair_runtime", return_value=None):
+                            generation = controller._path_pair_refresh.generation
+                            controller.path_refresh.refresh()
+                            with patch.object(controller.path_refresh, "replace", return_value=None):
                                 controller.process()
-                            assert controller._Controller__path_pair_refresh_generation == generation + 1
+                            assert controller._path_pair_refresh.generation == generation + 1
                             assert not release.is_set() and not retry.done()
                         if fallback_proof_timeout:
                             assert retry.result(timeout=2).status_code == 504
@@ -1703,9 +1704,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert _settle_request(retry, controller.process).status_code == 409
                             assert not release.is_set()
                         if same_mount_refresh or intent_refresh or resume_refresh:
-                            generation = controller._Controller__path_pair_refresh_generation
-                            controller.refresh_path_pairs()
-                            assert controller._Controller__path_pair_refresh_generation == generation + 1
+                            generation = controller._path_pair_refresh.generation
+                            controller.path_refresh.refresh()
+                            assert controller._path_pair_refresh.generation == generation + 1
                             if resume_refresh:
                                 assert not controller._Controller__has_pending_folder_write_admission()
                                 before = tuple(map(topology, observed_roots))
@@ -1731,14 +1732,14 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert controller._Controller__is_explicitly_stopped(name, pair)
                             assert not release.is_set()
                         if handoff_refresh:
-                            generation = controller._Controller__path_pair_refresh_generation
-                            controller.refresh_path_pairs()
+                            generation = controller._path_pair_refresh.generation
+                            controller.path_refresh.refresh()
                             # Exercise the actual generation cutover without
                             # replacing the mounted fixture's test scanners.
-                            with patch.object(controller, "_Controller__replace_path_pair_runtime", return_value=None):
+                            with patch.object(controller.path_refresh, "replace", return_value=None):
                                 controller.process()
-                            assert controller._Controller__path_pair_refresh_generation == generation + 1
-                            assert not controller._Controller__path_pair_refresh_requested
+                            assert controller._path_pair_refresh.generation == generation + 1
+                            assert not controller._path_pair_refresh.requested
                             assert not release.is_set()
                         if changed_handoff:
                             assert controller._Controller__model.get_file(file_id).state is not ModelFile.State.DOWNLOADED
@@ -1867,7 +1868,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     if fallback_owned_error:
                         assert payload_outcomes == [500]
                     if handoff_superseded:
-                        projected = controller.has_current_process_final_publication(controller._Controller__model.get_file(file_id))
+                        projected = controller.transfer_authority.current_final_publication(controller._Controller__model.get_file(file_id))
                         assert (response.status_code, projected) == (409, False)
                         assert not stage.exists() and final.stat().st_ino == original_inode
                         assert (final / "volume/one.bin").read_bytes() == b"one.bin"
@@ -1956,8 +1957,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             stop = requests.submit(app.post, url.replace("/retry_move/", "/stop/"), expect_errors=True)
                             assert dequeued.wait(1)
                         elif case == "refresh-after-proof":
-                            controller._Controller__started = True
-                            controller.refresh_path_pairs()
+                            controller._shutdown.started = True
+                            controller.path_refresh.refresh()
                         else:
                             stage.rename(stage.with_name("retained-stage"))
                             (stage / "volume").mkdir(parents=True)
@@ -1967,7 +1968,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         assert controller.wait_for_process_wake(generation, 1)
                         response = _settle_request(retry, turn)
                         if stop is not None:
-                            controller._Controller__started = True
+                            controller._shutdown.started = True
                             controller._Controller__mp_logger = Mock()
                             assert _settle_request(stop, controller.process).status_code == 200
                     assert not controller._move_attempts.entries
@@ -2161,7 +2162,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         if "controller" in locals() and controller._Controller__lftp_owner._executor is not None:
             controller._Controller__lftp_owner._executor.shutdown(wait=True)
         if "controller" in locals() and getattr(controller, "_Controller__folder_writes", None) is not None:
-            controller._Controller__close_folder_queue_writes()
+            controller._folder_command_writes().close()
         fixture.tearDown()
         fixture.doCleanups()
 
@@ -2177,7 +2178,7 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
     fixture.setUp()
     try:
         controller, _, app = fixture._build_real_authority_controller_composition()
-        del controller.get_model_file_command_identities
+        del controller.command_targets.identities
         del controller.get_model_summary
         controller._Controller__model = Model()
         controller._Controller__model_lock = RLock()
@@ -2264,12 +2265,12 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
         controller._Controller__lftp_owner.status_future.result(timeout=3)
         for _ in range(5):
             updater.update()
-        assert pair not in controller._Controller__reconciled_local_path_pair_ids
-        assert pair in controller._Controller__reconciled_remote_path_pair_ids
+        assert pair not in controller.scan_authority.local
+        assert pair in controller.scan_authority.remote
         assert controller._has_current_complete_lftp_membership(controller._lftp_status.rows)
         selected = controller._Controller__model.get_file(file_id)
         assert selected.state is ModelFile.State.MOVE_FAILED and not selected.explicitly_stopped
-        proof = controller._Controller__current_local_root_scan_proof(selected)
+        proof = controller.scans.proof(selected)
         assert proof is not None
         _, _, selected_generation = proof
         if case == "peer-scan":
@@ -2331,7 +2332,7 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
         assert builder.has_complete_local_coverage(file_id, **authority) is retained
         assert not builder.has_complete_local_coverage(file_id)
         if case in ("missing-proof", "expired-proof"):
-            assert controller._Controller__current_local_root_scan_proof(selected) is None
+            assert controller.scans.proof(selected) is None
         assert stage.is_dir()
         if case == "late-staged-leaf":
             (stage / "late.bin").touch()
@@ -2378,7 +2379,7 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
             publication_check = patch.object(builder, "has_complete_local_coverage", enqueue_overlap_after_coverage)
         with publication_check, patch.object(
                 controller, "_Controller__path_pair_busy_file_ids_locked",
-                wraps=controller._Controller__path_pair_busy_file_ids_locked,
+                wraps=controller.pair_activity.busy_ids,
         ) as owner_reads, ThreadPoolExecutor(max_workers=1) as requests:
             url = "/server/command/retry_move/Already%20finalized?" + urlencode({"file_id": file_id})
             retry = requests.submit(app.post, url, expect_errors=True)

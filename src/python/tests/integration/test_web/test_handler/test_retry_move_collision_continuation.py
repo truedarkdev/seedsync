@@ -49,7 +49,7 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
     fixture.setUp()
     try:
         controller, _, app = fixture._build_real_authority_controller_composition()
-        del controller.get_model_file_command_identities
+        del controller.command_targets.identities
         del controller.get_model_summary
         controller._Controller__model = Model()
         controller._Controller__model_lock = RLock()
@@ -159,9 +159,9 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
                 if not builder.has_changes():
                     break
                 updater.update()
-            assert controller.is_path_pair_reconciled(pair)
+            assert controller.scans.reconciled(pair)
             if scoped_failure:
-                assert not controller.is_path_pair_reconciled(peer)
+                assert not controller.scans.reconciled(peer)
                 assert peer in builder.unknown_local_path_pair_ids_snapshot()
                 assert not controller._Controller__last_local_reconciliation_healthy
             else:
@@ -180,18 +180,18 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
                 (late_fault / 'sibling.bin').write_bytes(b'local-only sibling payload')
 
         def late_local_transition():
-            assert late_scan and controller.is_path_pair_reconciled(pair)
+            assert late_scan and controller.scans.reconciled(pair)
             local_scan.force_scan(pair, caller='fixture_selected_pair_failure')
             local_tick(late_fault)
             updater.update()
             updater.update()
-            assert not controller.is_path_pair_reconciled(pair)
+            assert not controller.scans.reconciled(pair)
             assert pair in builder.unknown_local_path_pair_ids_snapshot()
-            assert pair in controller._Controller__reconciled_remote_path_pair_ids
+            assert pair in controller.scan_authority.remote
             file = controller._Controller__model.get_file(file_id)
-            proof = controller._Controller__current_local_root_scan_proof(file)
+            proof = controller.scans.proof(file)
             assert (proof is not None) is not late_target_failure
-            paths = controller._Controller__retry_move_collision(file, fallback=True).paths
+            paths = controller._retry_execution().inspect_collision(file, fallback=True).paths
             claimed_paths = paths.claimed if paths is not None else None
             assert claimed_paths is not None
             assert builder.has_verified_staging_collision_remote_identity(file_id, claimed_paths=claimed_paths)
@@ -227,7 +227,7 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
                 local_tick(final)
                 updater.update()
                 updater.update()
-                assert not controller.is_path_pair_reconciled(pair)
+                assert not controller.scans.reconciled(pair)
                 assert pair in builder.unknown_local_path_pair_ids_snapshot()
             _exercise_expired_idle_retry(
                 controller, app, url, file_id, scenario, final, stage, expected, rescan, late_local_transition,
@@ -424,7 +424,7 @@ def _exercise_expired_idle_retry(
         assert existing_poll is not None
         assert not controller._lftp_status.idle_authoritative
     if no_idle or reuse_inflight:
-        mirror = controller.get_performance_diagnostic_runtime_counts()
+        mirror = controller.runtime_counters.snapshot()
         assert mirror['lftp_status']['reason'] == 'status_cache_expired_or_missing'
         assert all(mirror[group]['known'] is True for group in ('command_queue', 'dispatch', 'active_commands'))
     if scenario == 'renew-guard-terminal-markers':
@@ -544,7 +544,7 @@ def _exercise_expired_idle_retry(
             if comparison_before is not None and scenario == 'renew-guard-held-rotated':
                 controller._Controller__retry_moves.incarnation = 'f' * 32
             if comparison_before is not None and scenario == 'renew-guard-held-late-stale-scan':
-                original_check = controller._Controller__has_current_local_root_scan_proof
+                original_check = controller.scans.has_proof
                 checks = []
 
                 def check_and_admit_next_scan(file):
@@ -556,7 +556,7 @@ def _exercise_expired_idle_retry(
                             scanner._ScannerProcess__admit_scan_generation_locked({pair})
                     return current
 
-                with patch.object(controller, '_Controller__has_current_local_root_scan_proof',
+                with patch.object(controller.scans, 'has_proof',
                                   side_effect=check_and_admit_next_scan):
                     controller._Controller__process_commands()
                 assert checks == [True, False]

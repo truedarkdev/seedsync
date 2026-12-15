@@ -29,6 +29,8 @@ from common import Args, Config, Context, Status, overrides
 from common.breadcrumb_trace import BreadcrumbTraceCollector, opaque_trace_correlation
 from common.path_pair import PathPair, PathPairManager
 from controller import AutoQueuePersist, Controller, ControllerPersist, collision_claim, placement_publication
+from controller.folder_commands import FolderResumeStore
+from controller.folder_commands import FolderWriteAuthority
 from controller.queue_collision_admission import QueueCollisionAdmission
 from controller.controller import _LftpOperation
 from controller.model_query import model_scope_id
@@ -348,7 +350,7 @@ class TestControllerMultiPath(unittest.TestCase):
             self._allow_group_access(root)
         owner.start()
         builder = owner._Controller__model_builder
-        self._process_until(lambda: all(owner.is_path_pair_reconciled(scope) for scope in (pair, peer_pair))
+        self._process_until(lambda: all(owner.scans.reconciled(scope) for scope in (pair, peer_pair))
                             and builder.has_unresolved_staging_collision(root_id)
                             and (not terminalizable or root_id in builder.get_terminalizable_staging_collision_file_ids()),
                             "Native scanners did not establish the selected collision")
@@ -367,7 +369,7 @@ class TestControllerMultiPath(unittest.TestCase):
         claim = collision_claim.begin_comparison
         sidecar = collision_claim.write_sidecar
         ingress, native = owner.queue_command, owner._Controller__lftp.queue
-        record_readiness = owner._Controller__record_queue_readiness_trace
+        record_readiness = owner.queue_events.record
 
         def action(verb, filename, file_id):
             encoded = quote(quote(filename, safe=""), safe="")
@@ -433,7 +435,7 @@ class TestControllerMultiPath(unittest.TestCase):
                 patch.object(collision_claim, "write_sidecar", wraps=sidecar) as sidecars, \
                 patch.object(owner, "queue_command", side_effect=observe_ingress), \
                 patch.object(ingress_queue, "put", wraps=ingress_queue.put) as enqueued, \
-                patch.object(owner, "_Controller__record_queue_readiness_trace", side_effect=observe_readiness), \
+                patch.object(owner.queue_events, "record", side_effect=observe_readiness), \
                 patch.object(owner._Controller__lftp, "queue", wraps=native) as sent, \
                 ThreadPoolExecutor(max_workers=2) as requests, ThreadPoolExecutor(max_workers=1) as processing:
             target = requests.submit(action, "queue", leaf_name if child else name, selected_id)
@@ -479,7 +481,7 @@ class TestControllerMultiPath(unittest.TestCase):
                     owner._Controller__remote_scan_process.force_scan(pair, caller="collision_mount_test")
                     self._process_until(
                         lambda: owner._Controller__scan_authority_tokens["remote"].get(pair) != preparation.scan_token
-                        and owner.is_path_pair_reconciled(pair),
+                        and owner.scans.reconciled(pair),
                         "Unchanged successor did not reach the Controller while the mount walk was held",
                     )
                     renewed = authority.accepted_root_source(pair, name)
@@ -601,7 +603,7 @@ class TestControllerMultiPath(unittest.TestCase):
         controller.start()
         selected_stage = Path(controller._placement_paths.stage(pair), name, leaf)
         peer_stage = Path(controller._placement_paths.stage(peer), name, leaf)
-        self._process_until(lambda: all(controller.is_path_pair_reconciled(scope) for scope in (pair, peer)),
+        self._process_until(lambda: all(controller.scans.reconciled(scope) for scope in (pair, peer)),
                             "Both native source pairs must reconcile")
         app = self._authenticated_delete_app()
 
@@ -778,7 +780,7 @@ class TestControllerMultiPath(unittest.TestCase):
         controller.start()
 
         def custody():
-            if not all(controller.is_path_pair_reconciled(scope) for scope in (pair, peer)):
+            if not all(controller.scans.reconciled(scope) for scope in (pair, peer)):
                 return False
             try:
                 file = controller._Controller__model.get_file(selected_id)
@@ -924,7 +926,7 @@ class TestControllerMultiPath(unittest.TestCase):
             plan = controller._Controller__queue_staging_plan(root)
             return bool(plan) and [entry.relative_path for entry in getattr(plan, "leaves", plan)] == [complete]
 
-        self._process_until(lambda: all(controller.is_path_pair_reconciled(scope) for scope in (pair, peer))
+        self._process_until(lambda: all(controller.scans.reconciled(scope) for scope in (pair, peer))
                             and guarded_stage_ready(), "Folder did not establish exact Stage custody")
         self.context.args.html_path = self.temp_dir
         store = ApiKeyStore(file_path=os.path.join(self.work_dir, "guarded-alias-keys.json"))
@@ -1015,7 +1017,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self.context.config.lftp.num_max_parallel_downloads = 2
         self._start_controller()
         controller = self.controller
-        self._process_until(lambda: all(controller.is_path_pair_reconciled(scope) for scope in (pair, peer)),
+        self._process_until(lambda: all(controller.scans.reconciled(scope) for scope in (pair, peer)),
                             "Both Queue scopes must start reconciled")
         scanner = controller._Controller__local_scan_process
         native_scanner = scanner._ScannerProcess__scanner
@@ -1054,7 +1056,7 @@ class TestControllerMultiPath(unittest.TestCase):
                 # Model the selected pair losing its earlier aggregate publication. The actual
                 # in-flight targeted generation must provide the replacement evidence.
                 with controller._Controller__model_lock:
-                    controller._Controller__reconciled_local_path_pair_ids.discard(pair)
+                    controller.scan_authority.local.discard(pair)
                 selected = requests.submit(action, pair, selected_id)
                 intents = controller._Controller__deferred_queue_intents
                 self._process_until(lambda: selected.done() or selected_id in intents, "Queue did not park for scan")
@@ -1179,14 +1181,14 @@ class TestControllerMultiPath(unittest.TestCase):
         with patch.object(native_scanner, "scan", held_scan), \
                 patch.object(controller._Controller__lftp, "queue", observe_queue), ThreadPoolExecutor(max_workers=2) as pool:
             try:
-                self._process_until(lambda: all(controller.is_path_pair_reconciled(scope) for scope in (pair, peer)),
+                self._process_until(lambda: all(controller.scans.reconciled(scope) for scope in (pair, peer)),
                                     "Both source paths must reconcile")
                 peer_queue = pool.submit(action, "queue", peer)
                 self._process_until(peer_queue.done, "Peer Queue did not settle")
                 self.assertEqual(200, peer_queue.result().status_int)
-                self._process_until(lambda: peer_progress(0) and controller.is_path_pair_reconciled(pair) and
-                                    controller._Controller__has_current_lftp_ownership_census() and
-                                    controller._Controller__current_local_root_scan_proof(
+                self._process_until(lambda: peer_progress(0) and controller.scans.reconciled(pair) and
+                                    controller._completion_custody().census_current() and
+                                    controller.scans.proof(
                                         controller._Controller__model.get_file(file_id), allow_reconciled=True,
                                     ) is not None, "Peer progress and selected Stage custody never coincided")
                 old_floor = scanner.root_scan_authority_snapshot(pair)
@@ -1194,7 +1196,7 @@ class TestControllerMultiPath(unittest.TestCase):
                 # Keep the accepted model and status snapshot while the real
                 # scanner admits its next periodic generation independently.
                 self.assertTrue(held.wait(3))
-                self.assertTrue(controller._Controller__has_current_lftp_ownership_census())
+                self.assertTrue(controller._completion_custody().census_current())
                 self.assertGreater(pending_floor[0][2], old_floor[2])
                 if mode == "conflict":
                     self.controller_persist.stopped_file_names.add(child_id)
@@ -1281,7 +1283,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self.controller = Controller(self.context, persist, controller_persist_path=str(destination))
         controller = self.controller
         controller.start()
-        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair in (first, peer)),
+        self._process_until(lambda: all(controller.scans.reconciled(pair) for pair in (first, peer)),
                             "Both path pairs must reconcile before Queue")
         app = self._authenticated_delete_app()
         stage = Path(controller._placement_paths.stage(peer), name, leaf)
@@ -1289,8 +1291,8 @@ class TestControllerMultiPath(unittest.TestCase):
         observed_dispatch = []
         prepare = persist._prepare_file
         submit = controller._Controller__submit_lftp_operation
-        plan_current = controller._Controller__folder_queue_plan_current
-        selected_source = controller._Controller__selected_remote_source
+        plan_current = controller._folder_command_writes().authority.plan_current
+        selected_source = controller._folder_resume().selected_remote
         preparation_reads = []
         advanced = []
 
@@ -1330,8 +1332,8 @@ class TestControllerMultiPath(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=3) as pool, patch.object(persist, "_prepare_file", held_prepare), \
                 patch.object(controller, "_Controller__submit_lftp_operation", verify_durable_dispatch), \
-                patch.object(controller, "_Controller__selected_remote_source", count_launch_source), \
-                patch.object(controller, "_Controller__folder_queue_plan_current", verify_then_advance):
+                patch.object(FolderResumeStore, "selected_remote", side_effect=count_launch_source), \
+                patch.object(FolderWriteAuthority, "plan_current", side_effect=verify_then_advance):
             selected = pool.submit(action, "queue", first)
             try:
                 self._process_until(prepared.is_set, "The selected folder save did not reach native preparation")
@@ -1384,7 +1386,7 @@ class TestControllerMultiPath(unittest.TestCase):
             self._allow_group_access(parent)
         self._start_controller()
         controller, persist = self.controller, self.controller_persist
-        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair in (first, peer)),
+        self._process_until(lambda: all(controller.scans.reconciled(pair) for pair in (first, peer)),
                             "Both path pairs must reconcile before Queue")
         app = self._authenticated_delete_app()
         ingress = controller._Controller__command_queue
@@ -1427,7 +1429,7 @@ class TestControllerMultiPath(unittest.TestCase):
             self.assertIsNotNone(busy, "Disjoint authenticated Queue waited for the held persistent state lock")
             self.assertEqual((503, "Controller is busy"), (busy.status_int, busy.text))
             self.assertEqual(1, sum("exceeded hold limit" in row for row in held_logs))
-            self.assertTrue(any("contention" in row and "wait_site=Controller.process:" in row and
+            self.assertTrue(any("contention" in row and "wait_site=RuntimeTurn.run:" in row and
                                 "owner_site=TestControllerMultiPath.test_authenticated_queue_reports_overdue_" in row
                                 for row in held_logs), held_logs)
             self.assertTrue(any("contention" in row and "probe_transaction:" in row for row in held_logs), held_logs)
@@ -1488,7 +1490,7 @@ class TestControllerMultiPath(unittest.TestCase):
 
         self._start_controller()
         owner = self.controller
-        self._process_until(lambda: all(owner.is_path_pair_reconciled(pair) for pair, *_ in targets),
+        self._process_until(lambda: all(owner.scans.reconciled(pair) for pair, *_ in targets),
                             "Both Queue scopes must have current source and local scans")
         self.context.args.html_path = self.temp_dir
         store = ApiKeyStore(file_path=os.path.join(self.work_dir, "fast-folder-api-keys.json"))
@@ -1543,7 +1545,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self._start_controller()
         controller = self.controller
         self.assertIsInstance(controller._Controller__lftp, RcloneTransferBackend)
-        self._process_until(lambda: controller.is_path_pair_reconciled(pair), "Rclone Queue scope did not reconcile")
+        self._process_until(lambda: controller.scans.reconciled(pair), "Rclone Queue scope did not reconcile")
         app = self._authenticated_delete_app()
         file_id = ModelFile.build_file_id(name, pair)
         query = urlencode({"file_id": file_id, "path_pair_id": pair})
@@ -1592,7 +1594,7 @@ class TestControllerMultiPath(unittest.TestCase):
         controller = self.controller = Controller(self.context, self.controller_persist,
                                                   controller_persist_path=saved_state)
         controller.start()
-        self._process_until(lambda: all(controller.is_path_pair_reconciled(scope) for scope in (selected, peer)),
+        self._process_until(lambda: all(controller.scans.reconciled(scope) for scope in (selected, peer)),
                             "Both native source pairs must reconcile")
         app = self._authenticated_delete_app()
         query = urlencode({"file_id": file_id, "path_pair_id": selected})
@@ -1711,7 +1713,7 @@ class TestControllerMultiPath(unittest.TestCase):
         for root in (self.remote_movies, self.remote_tv):
             self._allow_group_access(root)
         builder = controller._Controller__model_builder
-        self._process_until(lambda: all(controller.is_path_pair_reconciled(key) for key in (pair, peer))
+        self._process_until(lambda: all(controller.scans.reconciled(key) for key in (pair, peer))
                             and builder.has_unresolved_staging_collision(file_id),
                             "Local and Remote scanners did not establish the selected Collision")
         self.context.args.html_path = self.temp_dir
@@ -1767,7 +1769,7 @@ class TestControllerMultiPath(unittest.TestCase):
                 refused = intents[file_id]
                 self.assertEqual("collision", refused.phase)
                 self.assertFalse(selected.done())
-                controller.reserve_path_pair_relocation(existing, updated)
+                controller.pair_relocations.reserve(existing, updated)
                 reserved = True
                 peer_request = http.submit(post, peer, peer_id)
                 self._process_until(peer_request.done, "Disjoint Queue did not settle with the selected reservation held")
@@ -1790,7 +1792,7 @@ class TestControllerMultiPath(unittest.TestCase):
                 allow_restore.set()
                 release.set()
                 if reserved:
-                    controller.release_path_pair_relocation(pair)
+                    controller.pair_relocations.release(pair)
             retry = http.submit(post, pair, file_id)
             self._process_until(retry.done, "A fresh Queue did not settle after the relocation reservation was released")
             self.assertEqual(200, retry.result().status_int)
@@ -1861,8 +1863,8 @@ class TestControllerMultiPath(unittest.TestCase):
         self._start_controller()
         self._wait_for_duplicate_roots()
         self._process_until(
-            lambda: self.controller.is_path_pair_reconciled(self.movies_pair_id)
-            and self.controller.is_path_pair_reconciled(self.tv_pair_id),
+            lambda: self.controller.scans.reconciled(self.movies_pair_id)
+            and self.controller.scans.reconciled(self.tv_pair_id),
             "Both pairs must have authoritative scans before dispatch",
         )
         selected = self._get_model_file_by_pair(self.movies_pair_id)
@@ -1991,7 +1993,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self._start_controller()
         self._wait_for_duplicate_roots()
         self._process_until(
-            lambda: all(self.controller.is_path_pair_reconciled(pair) for pair in (
+            lambda: all(self.controller.scans.reconciled(pair) for pair in (
                 self.movies_pair_id, self.tv_pair_id,
             )),
             "The selected Delete and peer Queue must start with reconciled pairs",
@@ -2105,7 +2107,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self._start_controller()
         self._wait_for_duplicate_roots()
         self._process_until(
-            lambda: self.controller.is_path_pair_reconciled(self.movies_pair_id),
+            lambda: self.controller.scans.reconciled(self.movies_pair_id),
             "Selected pair must have current scans",
         )
         selected = self._get_model_file_by_pair(self.movies_pair_id)
@@ -2141,7 +2143,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self._start_controller()
         self._process_until(
             lambda: self._get_model_file_by_pair(self.tv_pair_id) is not None
-            and all(self.controller.is_path_pair_reconciled(pair) for pair in (
+            and all(self.controller.scans.reconciled(pair) for pair in (
                 self.movies_pair_id, self.tv_pair_id,
             )),
             "The exact empty selected source and the peer must have reconciled scans",
@@ -2232,7 +2234,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self._start_controller()
         pairs = self.movies_pair_id, self.tv_pair_id
         self._process_until(
-            lambda: all(self.controller.is_path_pair_reconciled(pair) for pair in pairs),
+            lambda: all(self.controller.scans.reconciled(pair) for pair in pairs),
             "Both paths must have current source and local scans",
         )
 
@@ -2288,10 +2290,10 @@ class TestControllerMultiPath(unittest.TestCase):
         controller = self.controller
         pair = self.movies_pair_id
         file_id = ModelFile.build_file_id(name, pair)
-        self._process_until(lambda: controller.is_path_pair_reconciled(pair) and any(
-            identity[0] == file_id for identity in controller.get_model_file_command_identities()
+        self._process_until(lambda: controller.scans.reconciled(pair) and any(
+            identity[0] == file_id for identity in controller.command_targets.identities()
         ), "The unsafe transfer name must be visible to the normal Queue endpoint")
-        starts = controller._download_starts
+        starts = controller.download_starts
         starts.arm(file_id, pair)
         starts.suppress(file_id)
         previous = starts.snapshot(file_id)
@@ -2343,7 +2345,7 @@ class TestControllerMultiPath(unittest.TestCase):
         def staged_bytes():
             return os.path.getsize(peer_stage) if os.path.isfile(peer_stage) else 0
 
-        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair in (selected, peer)),
+        self._process_until(lambda: all(controller.scans.reconciled(pair) for pair in (selected, peer)),
                             "Both path pairs must reconcile before Queue")
         with ThreadPoolExecutor(max_workers=2) as http:
             def post(action, pair):
@@ -2409,7 +2411,7 @@ class TestControllerMultiPath(unittest.TestCase):
         controller = self.controller
         specs = [(pair, ModelFile.build_file_id(name, pair)) for pair in (self.movies_pair_id, self.tv_pair_id)]
         selected, peer = specs
-        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair, _ in specs),
+        self._process_until(lambda: all(controller.scans.reconciled(pair) for pair, _ in specs),
                             "Both Queue scopes must have current source and local scans")
         app = self._authenticated_delete_app()
         preflight = controller._queue_collision_admission().preflight
@@ -2464,7 +2466,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self.context.config.lftp.num_max_connections_per_dir_file = 1
         self._start_controller()
         controller = self.controller
-        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair, *_ in targets),
+        self._process_until(lambda: all(controller.scans.reconciled(pair) for pair, *_ in targets),
                             "Both Queue scopes must have current source and local scans")
         app = self._authenticated_delete_app()
         entered, release = Event(), Event()
@@ -2577,7 +2579,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self.context.breadcrumb_trace = trace
         try:
             self._start_controller()
-            self._process_until(lambda: all(self.controller.is_path_pair_reconciled(scope) for scope in (
+            self._process_until(lambda: all(self.controller.scans.reconciled(scope) for scope in (
                 self.movies_pair_id, pair,
             )), "Both path pairs must have initial scan authority")
             app = self._authenticated_delete_app()
@@ -2715,7 +2717,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self.enterContext(patch.object(trace, "record", side_effect=record))
         try:
             self._start_controller()
-            self._process_until(lambda: all(self.controller.is_path_pair_reconciled(pair) for pair, *_ in peers),
+            self._process_until(lambda: all(self.controller.scans.reconciled(pair) for pair, *_ in peers),
                                 "Both scoped pairs must complete initial reconciliation")
             app = self._authenticated_delete_app()
 
@@ -2799,7 +2801,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self._allow_group_access(self.remote_tv)
         self.context.config.lftp.rate_limit = 384 * 1024
         self._start_controller()
-        self._process_until(lambda: all(self.controller.is_path_pair_reconciled(pair) for pair in (
+        self._process_until(lambda: all(self.controller.scans.reconciled(pair) for pair in (
             self.movies_pair_id, self.tv_pair_id,
         )), "Both local and remote pairs must reconcile before the Queue")
         app = self._authenticated_delete_app()
@@ -2898,7 +2900,7 @@ class TestControllerMultiPath(unittest.TestCase):
             return any(file.file_id == file_id and file.state == ModelFile.State.DOWNLOADED
                        for file in controller.get_model_files())
 
-        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair in (selected, peer)),
+        self._process_until(lambda: all(controller.scans.reconciled(pair) for pair in (selected, peer)),
                             "Both path pairs must reconcile before Queue")
         with ThreadPoolExecutor(max_workers=2) as http:
             def post(command, pair):
@@ -3042,7 +3044,7 @@ class TestControllerMultiPath(unittest.TestCase):
             )
         )
 
-        self.controller.refresh_path_pairs()
+        self.controller.path_refresh.refresh()
         self._wait_for_duplicate_roots()
 
         self.assertIsNotNone(self._get_model_file_by_pair(self.movies_pair_id))
@@ -3058,7 +3060,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self.context.config.lftp.num_max_connections_per_dir_file = 1
         self._start_controller()
         controller = self.controller
-        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair in (
+        self._process_until(lambda: all(controller.scans.reconciled(pair) for pair in (
             self.movies_pair_id, self.tv_pair_id,
         )), "Both pairs must reconcile before the peer is queued")
 
@@ -3144,7 +3146,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self.context.config.lftp.num_max_parallel_downloads = 2
         self._start_controller()
         controller = self.controller
-        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair in (
+        self._process_until(lambda: all(controller.scans.reconciled(pair) for pair in (
             self.movies_pair_id, self.tv_pair_id,
         )), "Both pairs must reconcile before the peer is queued")
         app = self._authenticated_delete_app()
@@ -3172,7 +3174,7 @@ class TestControllerMultiPath(unittest.TestCase):
         native_join = ScannerProcess.join
         entered, release, stop, progressed, followup_request = (Event() for _ in range(5))
         wait_started = []
-        native_refresh = controller.refresh_path_pairs
+        native_refresh = controller.path_refresh.refresh
         refresh_requests = 0
 
         def observe_refresh(*args, **kwargs):
@@ -3204,7 +3206,7 @@ class TestControllerMultiPath(unittest.TestCase):
                                 "Existing peer must publish actual Stage progress")
             bytes_before, stage_before = running_bytes(), stage_bytes()
             with patch.object(ScannerProcess, "join", held_join), \
-                    patch.object(controller, "refresh_path_pairs", observe_refresh):
+                    patch.object(controller.path_refresh, "refresh", observe_refresh):
                 refresh = http.submit(app.put_json, f"/server/path-pairs/{self.movies_pair_id}", {"enabled": False})
                 ticker = turns.submit(pump)
                 second = None
@@ -3219,7 +3221,7 @@ class TestControllerMultiPath(unittest.TestCase):
                         self.assertTrue(followup_request.wait(2), "Follow-up did not reach refresh after saving")
                         self.assertTrue(self.context.path_pair_manager.get_pair_by_id(self.movies_pair_id).enabled)
                         deadline = time.monotonic() + 2
-                        while not (controller._Controller__path_pair_refresh_requested or
+                        while not (controller._path_pair_refresh.requested or
                                    controller._path_pair_refresh.deferred is not None):
                             self.assertLess(time.monotonic(), deadline, "Follow-up refresh was never recorded")
                             time.sleep(0.01)
@@ -3241,14 +3243,14 @@ class TestControllerMultiPath(unittest.TestCase):
                         while not os.path.isfile(peer_final) and time.monotonic() < deadline:
                             time.sleep(0.02)
                         print(f"follow-up refresh before drain release: "
-                              f"generation={controller._Controller__path_pair_refresh_generation} "
-                              f"requested={controller._Controller__path_pair_refresh_requested} "
+                              f"generation={controller._path_pair_refresh.generation} "
+                              f"requested={controller._path_pair_refresh.requested} "
                               f"queue_status={queue.result().status_int} final={os.path.isfile(peer_final)} "
                               f"followup_done={second.done()}", flush=True)
                         self.assertFalse(second.done())
                         self.assertTrue(os.path.isfile(peer_final), "Follow-up refresh fenced disjoint Final placement")
-                        self.assertEqual(1, controller._Controller__path_pair_refresh_generation)
-                        self.assertFalse(controller._Controller__path_pair_refresh_requested)
+                        self.assertEqual(1, controller._path_pair_refresh.generation)
+                        self.assertFalse(controller._path_pair_refresh.requested)
                     self.assertFalse(release.is_set())
                     print(f"retired scanner held: elapsed_ms={(time.monotonic()-wait_started[0])*1000:.1f} "
                           f"queue_done={queue.done()} refresh_done={refresh.done()} "
@@ -3279,7 +3281,7 @@ class TestControllerMultiPath(unittest.TestCase):
         stopped_controller.refresh_path_pairs()
         self._process_until(lambda: stopped_controller._path_pair_refresh.completed == 1,
                             "Initial runtime refresh did not complete")
-        previous_owner = stopped_controller._Controller__path_pair_runtime.retirement
+        previous_owner = stopped_controller.path_runtime.retirement
         stopped_local = stopped_controller._Controller__local_scan_process
         stopped_controller.exit()
         self.controller = None
@@ -3288,11 +3290,11 @@ class TestControllerMultiPath(unittest.TestCase):
             stopped_local.start()
 
         self._start_controller()
-        self.assertFalse(getattr(getattr(self.controller, "_Controller__path_pair_runtime", None), "retirement", None) is not None)
-        self.controller.refresh_path_pairs()
+        self.assertFalse(self.controller.path_runtime.retirement is not None)
+        self.controller.path_refresh.refresh()
         self._process_until(lambda: self.controller._path_pair_refresh.completed == 1,
                             "New runtime refresh did not complete")
-        self.assertIsNot(previous_owner, self.controller._Controller__path_pair_runtime.retirement)
+        self.assertIsNot(previous_owner, self.controller.path_runtime.retirement)
         self.assertTrue(self.controller._Controller__local_scan_process.is_alive())
 
 

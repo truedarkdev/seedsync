@@ -222,12 +222,12 @@ class CandidateMoves:
             force_scan_with_caller(self.controller._Controller__local_scan_process, *scope, caller="failed_completion_move")
 
     def complete(self, file: ModelFile, outcome: AutomaticMoveOutcome) -> None:
-        self.controller._record_download_completion(file)
+        self.controller.download_history.completed(file)
         self.candidate.model_builder.set_move_failed_files(self.markers.clear_retry(file.file_id))
         inserted = self.markers.complete(file.file_id, outcome)
         self.controller._sync_final_move_succeeded_files_to_model()
         if outcome.placed:
-            self.controller._mark_successful_final_move_handoff(file.file_id)
+            self.controller._final_moves.awaiting_active_scan(file.file_id)
         if outcome is AutomaticMoveOutcome.PUBLISHED_FINAL:
             self.controller._mark_current_process_final_publication(file.file_id)
         if inserted:
@@ -241,7 +241,7 @@ class CandidateMoves:
                 self.controller._Controller__persist.downloaded_file_names
             )
             self.candidate.record_applied_token(invalidation_token, file.file_id)
-        self.controller._download_starts.complete(file.file_id)
+        self.controller.download_starts.complete(file.file_id)
         self.controller.clear_extracted_marker(file)
         self.discard(file.file_id)
         if self.archive_trace is not None:

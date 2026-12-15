@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import os
 from threading import Thread
-from typing import Callable
+from typing import Callable, TYPE_CHECKING
 
 from common import Constants
 from common.breadcrumb_trace import breadcrumb_effectively_enabled, opaque_trace_correlation, safe_lftp_poll_correlation
+
+
+if TYPE_CHECKING:
+    from model import ModelFile
+    from .model_builder import ModelBuilder
 
 
 def transition(
@@ -140,3 +145,23 @@ class BoundarySampler:
                 self.worker.start()
         except Exception:
             pass
+
+
+
+class StopStreamTrace:
+    """Read stream metadata from the builder owning the current cycle."""
+
+    def __init__(self, context: Callable[[], object], builder: Callable[[], ModelBuilder]) -> None:
+        self._context, self._builder = context, builder
+
+    def metadata(self, file: ModelFile | None) -> dict[str, object] | None:
+        return self._builder().stop_resume_trace_metadata_for_file(file)
+
+    def enabled(self) -> bool:
+        try:
+            return bool(self._builder().is_stop_resume_trace_enabled())
+        except Exception:
+            return False
+
+    def record(self, stage: str, file: ModelFile | None, details: dict[str, object] | None = None) -> None:
+        stream(self._context(), self.metadata, stage, file, details)

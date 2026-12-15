@@ -5,6 +5,9 @@ import importlib.util
 import unittest
 import logging
 from controller.controller_events import ControllerEvents
+from controller.folder_write_lifecycle import FolderWrites
+from controller.command_completion import CompletionCustody
+from controller.path_pair_refresh import PathPairRefreshRequests
 from controller.transfer_progress_publication import apply_pending_floor
 from controller.delete.auto_purge import AutoPurgeCandidates
 from controller.pending_completion import PendingCompletions
@@ -36,6 +39,9 @@ from controller.child_resume import ChildResumeOwner
 from controller import placement_publication
 from controller import retirement_journal
 from controller.download_start_lifecycle import DownloadStartLifecycle
+from controller.scan.final_visibility import FinalMoveVisibility
+from controller.command_targets import CommandTargetPublication
+from controller.scan.authority_state import QueueScanObservations, ScanAuthorityState
 from controller import Controller, ControllerPersist, ModelBuilder
 from controller.poll_trace import PollTrace
 from controller.active_progress_publication import (
@@ -162,17 +168,11 @@ def _load_breadcrumb_spool_capture_modules():
 
 
 class _SynchronousStatusController(SimpleNamespace):
-    _Controller__has_final_folder_queue_proof = Controller._Controller__has_final_folder_queue_proof
-    _Controller__incoming_recovery_flow_recorder = Controller._Controller__incoming_recovery_flow_recorder
-    _Controller__park_stop_restore = Controller._Controller__park_stop_restore
-    _Controller__rollback_stop_admission = Controller._Controller__rollback_stop_admission
-    _Controller__retire_startup_folder_presentation = Controller._Controller__retire_startup_folder_presentation
     _Controller__MAX_MOVE_FAILURES = Controller._Controller__MAX_MOVE_FAILURES
     _Controller__MOVE_RETRY_DELAYS = Controller._Controller__MOVE_RETRY_DELAYS
     _clear_move_retry_state = Controller._clear_move_retry_state
 
     def __init__(self, **attributes):
-        from controller.folder_write_lifecycle import FolderWrites
         attributes.setdefault("_pending_completions", PendingCompletions())
         attributes.setdefault("_Controller__startup_recovery_owners", StartupRecoveryOwners())
         attributes.setdefault("_Controller__is_explicitly_stopped", MagicMock(return_value=False))
@@ -181,10 +181,24 @@ class _SynchronousStatusController(SimpleNamespace):
         super().__init__(**attributes)
         if hasattr(self, "_Controller__persist"):
             self._Controller__folder_writes = FolderWrites(self._Controller__persist, lambda: None, self.logger)
+        self.queue_events = Controller.queue_events.func(self)
+        self.scans = Controller.scans.func(self)
+        self._path_pair_refresh = PathPairRefreshRequests()
+        self.command_targets = CommandTargetPublication(lambda: self._Controller__model)
+        self.scan_authority = ScanAuthorityState(
+            lambda: self._Controller__model_lock, lambda: self._Controller__model,
+            intents=lambda: getattr(self, "_Controller__deferred_queue_intents", {}),
+            observations=QueueScanObservations(lambda: False, lambda: False, MagicMock(), MagicMock(), MagicMock()),
+        )
         self.events.flow = ControllerEvents(lambda: self._Controller__context.breadcrumb_trace).flow
-        self._download_starts = DownloadStartLifecycle()
+        self.download_starts = DownloadStartLifecycle()
         self._Controller__child_resumes = ChildResumeOwner()
         self._Controller__child_retries = ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS)
+        self.download_history = SimpleNamespace(completed=lambda file: self._record_download_completion(file))
+        if not hasattr(self, "_final_moves"):
+            self._final_moves = FinalMoveVisibility()
+        if hasattr(self, "_mark_successful_final_move_handoff"):
+            self._final_moves.awaiting_active_scan = lambda file_id: self._mark_successful_final_move_handoff(file_id)
 
     def _get_lftp_status_snapshot(self):
         backend = self._Controller__lftp
@@ -192,6 +206,13 @@ class _SynchronousStatusController(SimpleNamespace):
 
     def _has_current_complete_lftp_membership(self, statuses):
         return False
+
+    def bind_fresh_queue_reconciliation(self):
+        for name in (
+                "_lftp_statuses_with_pending_dispatches",
+                "_reconcile_pending_queue_dispatches_from_fresh_status",
+        ):
+            setattr(self, name, getattr(Controller, name).__get__(self, Controller))
 
     def _startup_recovery_stage_path(self, pair_id):
         return None
@@ -215,7 +236,7 @@ class TestModelUpdater(unittest.TestCase):
         updater = ModelUpdater(controller)
         accumulator = controller._Controller__progressive_local_scan_state
         accumulator.set_session_token("local-session")
-        controller._Controller__path_pair_refresh_requested = False
+        controller._path_pair_refresh.requested = False
         controller._Controller__transfer_lifecycle_epochs = {}
         controller._Controller__is_explicitly_stopped = lambda *_: False
 
@@ -273,9 +294,9 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__transfer_lifecycle_epochs[file_id] = 1
         self.assertFalse(preserve())
         controller._Controller__transfer_lifecycle_epochs.clear()
-        controller._Controller__path_pair_refresh_requested = True
+        controller._path_pair_refresh.requested = True
         self.assertFalse(preserve())
-        controller._Controller__path_pair_refresh_requested = False
+        controller._path_pair_refresh.requested = False
         competing = accumulator.begin_root_invalidation(pair_id, name, 1)
         self.assertFalse(preserve())
         accumulator.finish_root_invalidation(pair_id, name, competing, False)
@@ -2471,12 +2492,12 @@ class TestModelUpdater(unittest.TestCase):
         controller = Controller.__new__(Controller)
         controller._Controller__persist = persist
         controller._Controller__model_builder = SimpleNamespace(set_downloaded_timestamps=MagicMock())
-        controller._download_timestamp_clock = MagicMock(return_value=completed_at)
-        controller._record_download_completion(file)
-        controller._record_download_completion(file)
+        controller.download_history.clock = MagicMock(return_value=completed_at)
+        controller.download_history.completed(file)
+        controller.download_history.completed(file)
         self.assertEqual({}, persist.display_progress_floors)
         self.assertEqual({file.file_id: completed_at.timestamp()}, persist.downloaded_timestamps)
-        controller._download_timestamp_clock.assert_called_once_with()
+        controller.download_history.clock.assert_called_once_with()
 
     def test_new_queue_lifecycle_clears_same_source_floor_before_next_harvest(self):
         file_id = ModelFile.build_file_id("queued.bin", None)
@@ -3165,7 +3186,6 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller._Controller__local_scan_process = local_process
         controller._Controller__remote_scan_process = remote_process
-        controller.request_full_scan = Controller.request_full_scan.__get__(controller, Controller)
         controller._Controller__command_queue = Queue()
 
         def publish(process, result):
@@ -3177,7 +3197,7 @@ class TestModelUpdater(unittest.TestCase):
         publish(local_process, local_initial)
         publish(remote_process, remote_initial)
         updater.update()
-        initial_authority = controller._Controller__scan_authority_snapshot
+        initial_authority = controller.scan_authority.snapshot
         self.assertFalse(initial_authority["final"])
         self.assertFalse(initial_authority["full"], initial_authority)
 
@@ -3193,7 +3213,7 @@ class TestModelUpdater(unittest.TestCase):
 
         persisted_before = set(controller._Controller__persist.downloaded_file_names)
         with patch.dict(os.environ, {"INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS": "600"}):
-            result = controller.request_full_scan()
+            result = controller.scans.request_full_scan()
         self.assertEqual("both", result["dispatch"])
         self.assertEqual("enqueued", result["reason"])
         self.assertTrue(controller._Controller__command_queue.empty())
@@ -3201,12 +3221,12 @@ class TestModelUpdater(unittest.TestCase):
 
         publish(local_process, scan_result("local-root", 2, local_session, full=True))
         updater.update()
-        local_first_authority = controller._Controller__scan_authority_snapshot
+        local_first_authority = controller.scan_authority.snapshot
         self.assertFalse(local_first_authority["full"], local_first_authority)
 
         publish(remote_process, scan_result("remote-root", 2, remote_session, full=True))
         updater.update()
-        final_authority = controller._Controller__scan_authority_snapshot
+        final_authority = controller.scan_authority.snapshot
         self.assertTrue(final_authority["final"])
         self.assertTrue(final_authority["full"], final_authority)
         self.assertEqual(2, final_authority["local_scan_generation"])
@@ -3215,19 +3235,19 @@ class TestModelUpdater(unittest.TestCase):
         # A newer non-full local generation revokes standing full authority.
         publish(local_process, scan_result("local-delta", 3, local_session, full=False))
         updater.update()
-        revoked_authority = controller._Controller__scan_authority_snapshot
+        revoked_authority = controller.scan_authority.snapshot
         self.assertFalse(revoked_authority["full"], revoked_authority)
 
         # Exercise the opposite arrival order: remote full alone is still
         # incomplete until the local side restores its current generation.
         publish(remote_process, scan_result("remote-root", 3, remote_session, full=True))
         updater.update()
-        remote_first_authority = controller._Controller__scan_authority_snapshot
+        remote_first_authority = controller.scan_authority.snapshot
         self.assertFalse(remote_first_authority["full"], remote_first_authority)
 
         publish(local_process, scan_result("local-root", 3, local_session, full=True))
         updater.update()
-        final_authority = controller._Controller__scan_authority_snapshot
+        final_authority = controller.scan_authority.snapshot
         self.assertTrue(final_authority["final"])
         self.assertTrue(final_authority["full"], final_authority)
         self.assertEqual(3, final_authority["local_scan_generation"])
@@ -3256,13 +3276,13 @@ class TestModelUpdater(unittest.TestCase):
         # same scanner session must not become a current partial publication.
         publish(remote_process, scan_result("stale-after-full", 2, remote_session, full=True))
         updater.update()
-        same_session_stale_state = authority_state(controller._Controller__scan_authority_snapshot)
+        same_session_stale_state = authority_state(controller.scan_authority.snapshot)
 
         # A row from a replaced scanner session is independently rejected and
         # must preserve the same standing authority.
         publish(remote_process, scan_result("mismatched-after-full", 99, "stale-remote-session", full=True))
         updater.update()
-        mismatched_session_state = authority_state(controller._Controller__scan_authority_snapshot)
+        mismatched_session_state = authority_state(controller.scan_authority.snapshot)
 
         self.assertEqual(
             {
@@ -3659,7 +3679,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(2, details["scanned_pair_count"])
         self.assertEqual(2, details["completed_pair_count"])
         self.assertEqual(0, details["unknown_pair_count"])
-        authority_snapshot = controller._Controller__scan_authority_snapshot
+        authority_snapshot = controller.scan_authority.snapshot
         self.assertEqual(2, authority_snapshot["staged_bucket_count"])
         self.assertEqual(2, authority_snapshot["adopted_bucket_count"])
         self.assertFalse(authority_snapshot["pair_delta_allowed"])
@@ -3730,9 +3750,16 @@ class TestModelUpdater(unittest.TestCase):
         model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
         _bind_model_summary(controller)
         controller.events.record = MagicMock()
+        controller.scan_authority = ScanAuthorityState(
+            lambda: controller._Controller__model_lock, lambda: controller._Controller__model,
+            intents=lambda: {}, observations=QueueScanObservations(
+                lambda: False, lambda: False, MagicMock(), MagicMock(), MagicMock(),
+            ),
+        )
+        publish_receipt = controller.scan_authority.publish
         def publish(snapshot):
             model_builder.adopt_local_root_scan_sources.assert_called()
-            return Controller._publish_scan_authority_snapshot(controller, snapshot)
+            return publish_receipt(snapshot)
 
         observer_snapshots = []
 
@@ -3745,8 +3772,8 @@ class TestModelUpdater(unittest.TestCase):
             if args and args[0] == "Ignoring Queue authority publication breadcrumb failure":
                 raise OSError("Queue authority logger failed")
 
-        controller._publish_scan_authority_snapshot = publish
-        controller._record_authority_handoff_publication = MagicMock(side_effect=fail_queue_observer)
+        controller.scan_authority.publish = publish
+        controller.scan_authority.record_publication = MagicMock(side_effect=fail_queue_observer)
         controller.logger.debug.side_effect = debug
 
         ModelUpdater(controller).update()
@@ -3763,9 +3790,9 @@ class TestModelUpdater(unittest.TestCase):
             summary_snapshot, {key: details[key] for key in summary_snapshot},
         )
         self.assertEqual(11, summary["model_version"])
-        authority_handoff_call = controller._record_authority_handoff_publication.call_args
+        authority_handoff_call = controller.scan_authority.record_publication.call_args
         self.assertIsNotNone(authority_handoff_call)
-        self.assertEqual([dict(controller._Controller__scan_authority_snapshot)], observer_snapshots)
+        self.assertEqual([dict(controller.scan_authority.snapshot)], observer_snapshots)
         self.assertEqual(
             {"private-pair"},
             authority_handoff_call.kwargs["covered_path_pair_ids"],
@@ -3847,7 +3874,7 @@ class TestModelUpdater(unittest.TestCase):
                 controller.events.record = record
                 updater = ModelUpdater(controller)
                 updater.update()
-                publication = dict(controller._Controller__scan_authority_snapshot)
+                publication = dict(controller.scan_authority.snapshot)
                 snapshots.append(publication)
                 model = controller._Controller__model
                 published_files.append([(row.file_id, row.state, row.remote_present) for row in model.iter_files()])
@@ -3866,7 +3893,7 @@ class TestModelUpdater(unittest.TestCase):
 
                 controller._Controller__remote_scan_process.pop_latest_result.return_value = None
                 updater.update()
-                self.assertEqual(publication, controller._Controller__scan_authority_snapshot)
+                self.assertEqual(publication, controller.scan_authority.snapshot)
                 self.assertEqual(len(calls), 0 if mode == "disabled" else 1)
         self.assertTrue(published_files[0])
         self.assertEqual([snapshots[0]] * 4, snapshots)
@@ -3886,12 +3913,12 @@ class TestModelUpdater(unittest.TestCase):
 
         updater.update()
         self.assertEqual(1, controller.notify_model_summary_changed.call_count)
-        first_publication_id = controller._Controller__scan_authority_snapshot["publication_id"]
+        first_publication_id = controller.scan_authority.snapshot["publication_id"]
 
         controller.notify_model_summary_changed.reset_mock()
         updater.update()
         self.assertEqual(0, controller.notify_model_summary_changed.call_count)
-        second_publication_id = controller._Controller__scan_authority_snapshot["publication_id"]
+        second_publication_id = controller.scan_authority.snapshot["publication_id"]
         self.assertGreater(second_publication_id, first_publication_id)
 
         transitioned_remote = ScannerResult(
@@ -4140,7 +4167,7 @@ class TestModelUpdater(unittest.TestCase):
                 )
 
         controller.get_model_summary = lambda: {
-            "scan_authority": dict(controller._Controller__scan_authority_snapshot),
+            "scan_authority": dict(controller.scan_authority.snapshot),
         }
         controller._Controller__model.add_listener(SummaryReader())
         controller.notify_model_summary_changed = lambda: controller._Controller__model.notify_summary_changed()
@@ -4150,7 +4177,7 @@ class TestModelUpdater(unittest.TestCase):
 
         self.assertEqual(1, len(observed_snapshots))
         self.assertEqual(
-            controller._Controller__scan_authority_snapshot,
+            controller.scan_authority.snapshot,
             observed_snapshots[0],
         )
         self.assertEqual("no_op", observed_snapshots[0]["outcome"])
@@ -6890,22 +6917,8 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__should_auto_purge_local_file=MagicMock(return_value=False),
             _sync_final_move_succeeded_files_to_model=MagicMock(),
         )
-        controller._Controller__incoming_recovery_flow_recorder = (
-            Controller._Controller__incoming_recovery_flow_recorder.__get__(controller, Controller)
-        )
         controller._record_completion_scan_join_breadcrumb = lambda file_id, message, details: (
             Controller._record_completion_scan_join_breadcrumb(controller, file_id, message, details)
-        )
-        def record_reconciliation(local_ids, remote_ids):
-            if local_ids is not None:
-                controller._Controller__reconciled_local_path_pair_ids = set(local_ids)
-            if remote_ids is not None:
-                controller._Controller__reconciled_remote_path_pair_ids = set(remote_ids)
-        controller._record_path_pair_reconciliation = record_reconciliation
-        controller.is_path_pair_reconciled = lambda path_pair_id: (
-            path_pair_id in controller._Controller__reconciled_local_path_pair_ids and
-            path_pair_id in controller._Controller__reconciled_remote_path_pair_ids and
-            path_pair_id not in model_builder.unknown_local_path_pair_ids_snapshot()
         )
         controller._Controller__remote_scan_process.pop_latest_result.return_value = remote_scan
         controller._Controller__local_scan_process.pop_latest_result.return_value = local_scan
@@ -6962,8 +6975,8 @@ class TestModelUpdater(unittest.TestCase):
         # scan sides explicitly covered it.  The focused retry fixtures start
         # from that already-authoritative steady state; the scan-authority
         # regressions below exercise missing and failed coverage directly.
-        controller._Controller__reconciled_local_path_pair_ids = {path_pair_id}
-        controller._Controller__reconciled_remote_path_pair_ids = {path_pair_id}
+        controller.scan_authority.local = {path_pair_id}
+        controller.scan_authority.remote = {path_pair_id}
         if directory_root:
             controller._Controller__local_scan_process.session_token = "pending-local-session"
             controller._Controller__local_scan_process.generation = 4
@@ -6975,8 +6988,8 @@ class TestModelUpdater(unittest.TestCase):
             return_value=Controller.MoveFromStagingResult.COMPLETED,
         )
         controller._record_download_completion = MagicMock()
-        controller._download_starts = DownloadStartLifecycle()
-        controller._download_starts.complete = MagicMock()
+        controller.download_starts = DownloadStartLifecycle()
+        controller.download_starts.complete = MagicMock()
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
@@ -6996,8 +7009,8 @@ class TestModelUpdater(unittest.TestCase):
                     None, local_scan=None, model_builder=builder, model=live,
                 )
                 controller._pending_completions = PendingCompletions({(name, None, None) for name in names})
-                controller._Controller__reconciled_local_path_pair_ids = {None}
-                controller._Controller__reconciled_remote_path_pair_ids = {None}
+                controller.scan_authority.local = {None}
+                controller.scan_authority.remote = {None}
                 builder.set_local_files([SystemFile(name, 20, False, is_staging=True, mtime_ns=1) for name in names])
                 builds = 0
 
@@ -7148,14 +7161,7 @@ class TestModelUpdater(unittest.TestCase):
                 0.0, "fast-get.bin", None, False, 7, (100, 1700000000),
             ),
         } if pending_dispatch else {}
-        controller._lftp_statuses_with_pending_dispatches = (
-            Controller._lftp_statuses_with_pending_dispatches.__get__(controller, Controller)
-        )
-        controller._reconcile_pending_queue_dispatches_from_fresh_status = (
-            Controller._reconcile_pending_queue_dispatches_from_fresh_status.__get__(
-                controller, Controller,
-            )
-        )
+        controller.bind_fresh_queue_reconciliation()
         controller._Controller__is_explicitly_stopped = MagicMock(return_value=stopped)
         controller._Controller__prev_downloading_file_names = set()
         controller._Controller__lftp.status.return_value = []
@@ -7167,8 +7173,8 @@ class TestModelUpdater(unittest.TestCase):
             return_value=Controller.MoveFromStagingResult.COMPLETED,
         )
         controller._record_download_completion = MagicMock()
-        controller._download_starts = DownloadStartLifecycle()
-        controller._download_starts.complete = MagicMock()
+        controller.download_starts = DownloadStartLifecycle()
+        controller.download_starts.complete = MagicMock()
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
@@ -7202,6 +7208,9 @@ class TestModelUpdater(unittest.TestCase):
             Controller._Controller__submit_lftp_operation.__get__(controller, Controller)
         )
         controller.wake_process = MagicMock()
+        controller._Controller__folder_writes = FolderWrites(
+            controller._Controller__persist, controller.wake_process, controller.logger,
+        )
         controller._poll_trace = PollTrace()
         Controller._Controller__bind_transfer_status(controller)
         queue_future = Future()
@@ -7353,8 +7362,8 @@ class TestModelUpdater(unittest.TestCase):
         controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
         ModelUpdater(controller).update()
 
-        self.assertEqual({None}, controller._Controller__reconciled_local_path_pair_ids)
-        self.assertEqual({None}, controller._Controller__reconciled_remote_path_pair_ids)
+        self.assertEqual({None}, controller.scan_authority.local)
+        self.assertEqual({None}, controller.scan_authority.remote)
         self.assertTrue(controller._Controller__model_builder.has_complete_local_coverage(file_id))
         self.assertTrue(controller._Controller__model_builder.has_verified_complete_staging_remote_identity(file_id))
 
@@ -7506,8 +7515,8 @@ class TestModelUpdater(unittest.TestCase):
         status_executor.run_next()
         ModelUpdater(controller).update()
 
-        self.assertEqual({None}, controller._Controller__reconciled_local_path_pair_ids)
-        self.assertEqual({None}, controller._Controller__reconciled_remote_path_pair_ids)
+        self.assertEqual({None}, controller.scan_authority.local)
+        self.assertEqual({None}, controller.scan_authority.remote)
         self.assertTrue(controller._Controller__model_builder.has_complete_local_coverage(file_id))
         self.assertTrue(controller._Controller__model_builder.has_verified_complete_staging_remote_identity(file_id))
         file = live_model.get_file(file_id)
@@ -7650,8 +7659,8 @@ class TestModelUpdater(unittest.TestCase):
 
         updater.update()
         self.assertTrue(controller._Controller__progressive_joint_authoritative)
-        self.assertEqual({None}, controller._Controller__reconciled_local_path_pair_ids)
-        self.assertEqual({None}, controller._Controller__reconciled_remote_path_pair_ids)
+        self.assertEqual({None}, controller.scan_authority.local)
+        self.assertEqual({None}, controller.scan_authority.remote)
         model_builder.reset_mock()
 
         updater.update()
@@ -8057,7 +8066,7 @@ class TestModelUpdater(unittest.TestCase):
         ]
         self.assertEqual(7, len(rows))
         final_rows = rows[-2:]
-        standing = controller._Controller__scan_authority_snapshot
+        standing = controller.scan_authority.snapshot
         self.assertEqual("no_op", standing["outcome"])
         for row in final_rows:
             self.assertEqual(standing["outcome"], row["details"]["outcome"])
@@ -8656,10 +8665,10 @@ class TestModelUpdater(unittest.TestCase):
         controller, _ = self._make_progressive_update_controller(
             None, local_scan=None, authoritative=False,
         )
-        controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
+        controller.scan_authority.tokens = {"local": {}, "remote": {}}
         controller._Controller__deferred_queue_intents = {}
         controller._record_path_pair_scan_tokens = lambda local, remote: \
-            Controller._record_path_pair_scan_tokens(controller, local, remote)
+            controller.scan_authority.record_tokens(local, remote)
         controller._Controller__remote_scan_process = self._progressive_process(
             remote_session, [[result(remote_session, 8)]],
         )
@@ -8669,10 +8678,10 @@ class TestModelUpdater(unittest.TestCase):
 
         ModelUpdater(controller).update()
 
-        self.assertEqual((local_session, 3), controller._Controller__scan_authority_tokens["local"][pair_id])
-        self.assertEqual((remote_session, 8), controller._Controller__scan_authority_tokens["remote"][pair_id])
-        self.assertIn(pair_id, controller._Controller__reconciled_local_path_pair_ids)
-        self.assertIn(pair_id, controller._Controller__reconciled_remote_path_pair_ids)
+        self.assertEqual((local_session, 3), controller.scan_authority.tokens["local"][pair_id])
+        self.assertEqual((remote_session, 8), controller.scan_authority.tokens["remote"][pair_id])
+        self.assertIn(pair_id, controller.scan_authority.local)
+        self.assertIn(pair_id, controller.scan_authority.remote)
 
     def test_model_updater_keeps_completed_pair_token_from_partial_local_drain(self):
         """An unrelated local gap cannot hide a selected pair's fresh authority."""
@@ -8692,12 +8701,12 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__path_pairs_by_id = {
             pair_id: MagicMock(), other_pair_id: MagicMock(),
         }
-        controller._Controller__scan_authority_tokens = {
+        controller.scan_authority.tokens = {
             "local": {pair_id: (local_process.session_token, 2)},
             "remote": {pair_id: (remote_process.session_token, 6)},
         }
         controller._record_path_pair_scan_tokens = (
-            Controller._record_path_pair_scan_tokens.__get__(controller, Controller)
+            controller.scan_authority.record_tokens
         )
         controller._Controller__deferred_queue_intents = {}
 
@@ -8727,14 +8736,14 @@ class TestModelUpdater(unittest.TestCase):
 
         self.assertEqual(
             (local_process.session_token, 3),
-            controller._Controller__scan_authority_tokens["local"][pair_id],
+            controller.scan_authority.tokens["local"][pair_id],
         )
         self.assertEqual(
             (remote_process.session_token, 7),
-            controller._Controller__scan_authority_tokens["remote"][pair_id],
+            controller.scan_authority.tokens["remote"][pair_id],
         )
-        self.assertIn(pair_id, controller._Controller__reconciled_local_path_pair_ids)
-        self.assertNotIn(other_pair_id, controller._Controller__reconciled_local_path_pair_ids)
+        self.assertIn(pair_id, controller.scan_authority.local)
+        self.assertNotIn(other_pair_id, controller.scan_authority.local)
 
     def test_later_progressive_final_event_republishes_against_standing_authority(self):
         remote_token = "remote-later-final"
@@ -8884,14 +8893,16 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller._Controller__path_pairs_by_id = {"pair-a": MagicMock(), "pair-b": MagicMock()}
         controller._Controller__model = live_model
-        Controller._refresh_model_file_command_identities_locked(controller)
+        controller.command_targets.refresh()
         identity_refresh_snapshots = []
 
-        def publish_identity_snapshot():
-            Controller._refresh_model_file_command_identities_locked(controller)
-            identity_refresh_snapshots.append(Controller.get_model_file_command_identities(controller))
+        refresh_targets = controller.command_targets.refresh
 
-        controller._refresh_model_file_command_identities_locked = publish_identity_snapshot
+        def publish_identity_snapshot():
+            refresh_targets()
+            identity_refresh_snapshots.append(controller.command_targets.identities())
+
+        controller.command_targets.refresh = publish_identity_snapshot
         controller._Controller__context.performance_diagnostics = PerformanceDiagnosticsCollector(lambda: True)
 
         ModelUpdater(controller).update()
@@ -8982,19 +8993,21 @@ class TestModelUpdater(unittest.TestCase):
             )
             controller._Controller__path_pairs_by_id = {"pair-a": MagicMock(), "pair-b": MagicMock()}
             controller._Controller__model = live_model
-            Controller._refresh_model_file_command_identities_locked(controller)
+            controller.command_targets.refresh()
             controller._Controller__context.performance_diagnostics = PerformanceDiagnosticsCollector(
                 lambda: True,
             )
             identity_refresh_snapshots = []
 
+            refresh_targets = controller.command_targets.refresh
+
             def publish_identity_snapshot():
-                Controller._refresh_model_file_command_identities_locked(controller)
+                refresh_targets()
                 identity_refresh_snapshots.append(
-                    Controller.get_model_file_command_identities(controller),
+                    controller.command_targets.identities(),
                 )
 
-            controller._refresh_model_file_command_identities_locked = publish_identity_snapshot
+            controller.command_targets.refresh = publish_identity_snapshot
             if selector_mode == "off":
                 controller._Controller__context.breadcrumb_trace.is_effectively_enabled = (
                     lambda category, level="info": False
@@ -9313,11 +9326,11 @@ class TestModelUpdater(unittest.TestCase):
         def read_summary():
             _, inventory = builder.local_library_inventory_snapshot()
             return {
-                "scan_authority": dict(controller._Controller__scan_authority_snapshot),
+                "scan_authority": dict(controller.scan_authority.snapshot),
                 "inventory_state": inventory[pair_id].state,
                 "reconciled": (
-                    pair_id in controller._Controller__reconciled_local_path_pair_ids,
-                    pair_id in controller._Controller__reconciled_remote_path_pair_ids,
+                    pair_id in controller.scan_authority.local,
+                    pair_id in controller.scan_authority.remote,
                 ),
             }
 
@@ -9331,8 +9344,8 @@ class TestModelUpdater(unittest.TestCase):
         _, first_inventory = builder.local_library_inventory_snapshot()
         self.assertEqual("up_to_date", first_inventory[pair_id].state)
         self.assertEqual(frozenset({pair_id}), builder.unknown_local_path_pair_ids_snapshot())
-        self.assertEqual({pair_id}, controller._Controller__reconciled_local_path_pair_ids)
-        self.assertEqual(set(), controller._Controller__reconciled_remote_path_pair_ids)
+        self.assertEqual({pair_id}, controller.scan_authority.local)
+        self.assertEqual(set(), controller.scan_authority.remote)
 
         updater.update()
         _, final_inventory = builder.local_library_inventory_snapshot()
@@ -9342,8 +9355,8 @@ class TestModelUpdater(unittest.TestCase):
             final_inventory[pair_id].state,
         ))
         self.assertEqual(frozenset(), builder.unknown_local_path_pair_ids_snapshot())
-        self.assertEqual({pair_id}, controller._Controller__reconciled_local_path_pair_ids)
-        self.assertEqual({pair_id}, controller._Controller__reconciled_remote_path_pair_ids)
+        self.assertEqual({pair_id}, controller.scan_authority.local)
+        self.assertEqual({pair_id}, controller.scan_authority.remote)
 
         authority_calls = [
             call for call in controller.events.record.call_args_list
@@ -9359,7 +9372,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(1, final_authority["remote_scanned_pair_count"])
         self.assertEqual("adopt", final_authority["outcome"])
         self.assertEqual("source_buckets_adopted", final_authority["reason"])
-        for key, value in controller._Controller__scan_authority_snapshot.items():
+        for key, value in controller.scan_authority.snapshot.items():
             self.assertEqual(value, final_authority[key])
 
         self.assertEqual(2, len(summary_snapshots))
@@ -9368,7 +9381,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual("up_to_date", summary_snapshots[-1]["inventory_state"])
         self.assertEqual((True, True), summary_snapshots[-1]["reconciled"])
         self.assertEqual(
-            controller._Controller__scan_authority_snapshot,
+            controller.scan_authority.snapshot,
             summary_snapshots[-1]["scan_authority"],
         )
 
@@ -9498,7 +9511,7 @@ class TestModelUpdater(unittest.TestCase):
             new_raw_details = raw_authority_details[raw_seen:]
             self.assertEqual(expected_new_events, len(new_events))
             self.assertEqual(expected_new_events, len(new_raw_details))
-            standing = controller._Controller__scan_authority_snapshot
+            standing = controller.scan_authority.snapshot
             for event, raw_details in zip(new_events, new_raw_details):
                 details = event["details"]
                 self.assertEqual(dict(list(raw_details.items())[:24]), details)
@@ -9516,7 +9529,7 @@ class TestModelUpdater(unittest.TestCase):
         baseline = run_update(1)[0]["details"]
         self.assertEqual("adopt", baseline["outcome"])
         self.assertTrue(baseline["joint_authoritative_after"])
-        baseline_snapshot = dict(controller._Controller__scan_authority_snapshot)
+        baseline_snapshot = dict(controller.scan_authority.snapshot)
 
         recovered_remote = final_result(new_remote_session, 3, configured_pairs)
         recovered_local = final_result(new_local_session, 3, configured_pairs)
@@ -9557,7 +9570,7 @@ class TestModelUpdater(unittest.TestCase):
         )
 
         self.assertEqual([], run_update(0))
-        self.assertEqual(baseline_snapshot, controller._Controller__scan_authority_snapshot)
+        self.assertEqual(baseline_snapshot, controller.scan_authority.snapshot)
         self.assertNotIn(stale_root_name, controller._Controller__model.get_file_names())
 
         run_update(1)
@@ -9834,21 +9847,21 @@ class TestModelUpdater(unittest.TestCase):
                 None, authoritative=False, model_builder=builder, model=model,
             )
             controller._Controller__path_pairs_by_id = {pair_id: MagicMock(), "pair-b": MagicMock()}
-            controller._partial_local_scan_protected_roots = (
-                Controller._partial_local_scan_protected_roots.__get__(controller, Controller)
-            )
-            controller._Controller__has_current_lftp_ownership_census = (
-                Controller._Controller__has_current_lftp_ownership_census.__get__(controller, Controller)
-            )
-            controller._Controller__path_pair_refresh_requested = False
             controller._pair_work = PairWork()
             queued_child_id = ModelFile.build_file_id("queued/payload", pair_id)
-            controller._Controller__path_pair_busy_file_ids_locked = lambda _: {queued_child_id}
+            active_children = ChildResumeOwner()
+            controller._Controller__child_resumes = active_children
             controller._Controller__deferred_queue_intents = {}
-            controller._Controller__child_resumes = ChildResumeOwner()
             controller._Controller__child_retries = ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS)
             controller._Controller__lftp_owner.discard_status()
             controller._Controller__lftp_owner._operations = []
+            custody = CompletionCustody(
+                controller._pair_work, controller._Controller__lftp_owner, controller._lftp_status,
+                controller._Controller__lftp, SimpleNamespace(pairs=controller._Controller__path_pairs_by_id),
+                PathPairRefreshRequests(), controller._Controller__deferred_queue_intents, active_children,
+                SimpleNamespace(due={}), None, lambda: {}, lambda: {}, lambda _: {queued_child_id}, lambda _: False,
+            )
+            controller._partial_local_scan_protected_roots = custody.protected_roots
             controller._Controller__local_scan_process = local
             controller._Controller__remote_scan_process = self._progressive_process("remote-session", [
                 [remote_result(1, sorted(names)), remote_result(1, ("absent",), "pair-b")],
@@ -10369,7 +10382,7 @@ class TestModelUpdater(unittest.TestCase):
             final_remote, local_scan=final_local, model_builder=builder, model=live_model,
         )
         controller._Controller__path_pairs_by_id = {"pair-a": MagicMock(), "pair-b": MagicMock()}
-        controller._refresh_model_file_command_identities_locked = MagicMock()
+        controller.command_targets.refresh = MagicMock()
         trace = BreadcrumbTraceCollector(
             lambda: True, policy={"default": "off", "rules": {"scan.pair_join": "info"}},
         )
@@ -10384,11 +10397,11 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(1, len(rows))
         self.assertEqual("source_buckets_adopted_after_pair_fallback", rows[0]["details"]["reason"])
         self.assertEqual(
-            controller._Controller__scan_authority_snapshot["outcome"],
+            controller.scan_authority.snapshot["outcome"],
             rows[0]["details"]["outcome"],
         )
         self.assertEqual(
-            controller._Controller__scan_authority_snapshot["publication_id"],
+            controller.scan_authority.snapshot["publication_id"],
             rows[0]["details"]["publication_id"],
         )
 
@@ -10559,7 +10572,7 @@ class TestModelUpdater(unittest.TestCase):
             attempted.append("fallback")
             return accepted
 
-        controller._refresh_model_file_command_identities_locked = fail_identity_refresh
+        controller.command_targets.refresh = fail_identity_refresh
         with patch.object(builder, "commit_authoritative_pair_sources_for_full_rebuild", observe_source_fallback):
             with self.assertRaises(RuntimeError) as error:
                 updater.update()
@@ -10570,9 +10583,9 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(30, builder.get_local_source_root(successor_id).size)
         for side in ("remote", "local", "active"):
             getattr(controller, f"_Controller__{side}_scan_process").pop_latest_result.return_value = None
-        controller._refresh_model_file_command_identities_locked = MagicMock()
+        controller.command_targets.refresh = MagicMock()
         updater.update()
-        controller._refresh_model_file_command_identities_locked.assert_called_once_with()
+        controller.command_targets.refresh.assert_called_once_with()
         self.assertEqual({successor_id}, live_model.get_file_ids())
         self.assertFalse(builder.has_changes())
 
@@ -10683,13 +10696,13 @@ class TestModelUpdater(unittest.TestCase):
         builder.set_remote_files([root])
         builder.set_unknown_local_path_pair_ids({pair_id})
         controller, _ = self._make_progressive_update_controller(None, local_scan=None, model_builder=builder)
-        controller._Controller__reconciled_remote_path_pair_ids = {pair_id}
+        controller.scan_authority.remote = {pair_id}
         controller._Controller__persist.folder_resume_intents = {}
         local = MagicMock(spec=ScannerProcess)
         remote = MagicMock(spec=ScannerProcess)
         controller._Controller__local_scan_process = local
         controller._Controller__remote_scan_process = remote
-        controller._Controller__scan_authority_tokens = {
+        controller.scan_authority.tokens = {
             "local": {pair_id: ("local", 2)}, "remote": {pair_id: ("remote", 3)},
         }
         local.root_scan_authority_snapshot.return_value = ("local", 2, 2)
@@ -10714,16 +10727,13 @@ class TestModelUpdater(unittest.TestCase):
             failed=True, is_scan_final=True, is_targeted_scan=True,
         )
         controller, _ = self._make_progressive_update_controller(remote_failure)
-        controller._Controller__reconciled_local_path_pair_ids = {"pair-a", "pair-b"}
-        controller._Controller__reconciled_remote_path_pair_ids = {"pair-a", "pair-b"}
-        controller._record_path_pair_reconciliation = (
-            Controller._record_path_pair_reconciliation.__get__(controller, Controller)
-        )
+        controller.scan_authority.local = {"pair-a", "pair-b"}
+        controller.scan_authority.remote = {"pair-a", "pair-b"}
 
         ModelUpdater(controller).update()
 
-        self.assertEqual({"pair-b"}, controller._Controller__reconciled_remote_path_pair_ids)
-        self.assertEqual({"pair-a", "pair-b"}, controller._Controller__reconciled_local_path_pair_ids)
+        self.assertEqual({"pair-b"}, controller.scan_authority.remote)
+        self.assertEqual({"pair-a", "pair-b"}, controller.scan_authority.local)
 
     def test_startup_recovery_recovers_each_targeted_pair_once(self):
         roots = {}
@@ -10889,8 +10899,8 @@ class TestModelUpdater(unittest.TestCase):
         # unknown locally.  Baseline recovery admitted this remote-only tick.
         controller._Controller__last_remote_reconciliation_healthy = True
         controller._Controller__last_local_reconciliation_healthy = True
-        controller._Controller__reconciled_local_path_pair_ids = {pair_id}
-        controller._Controller__reconciled_remote_path_pair_ids = {pair_id}
+        controller.scan_authority.local = {pair_id}
+        controller.scan_authority.remote = {pair_id}
 
         observed = {}
 
@@ -11008,8 +11018,8 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller._record_completion_scan_join_breadcrumb = MagicMock()
         controller._record_download_completion = MagicMock()
-        controller._download_starts = DownloadStartLifecycle()
-        controller._download_starts.complete = MagicMock()
+        controller.download_starts = DownloadStartLifecycle()
+        controller.download_starts.complete = MagicMock()
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
@@ -11608,8 +11618,8 @@ class TestModelUpdater(unittest.TestCase):
             return_value=Controller.MoveFromStagingResult.COMPLETED,
         )
         controller._record_download_completion = MagicMock()
-        controller._download_starts = DownloadStartLifecycle()
-        controller._download_starts.complete = MagicMock()
+        controller.download_starts = DownloadStartLifecycle()
+        controller.download_starts.complete = MagicMock()
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
@@ -12277,14 +12287,16 @@ class TestModelUpdater(unittest.TestCase):
         builder.build_progressive_roots = MagicMock(wraps=original_delta_builder)
         builder.build_model = MagicMock(wraps=original_full_builder)
         controller._Controller__model = model
-        Controller._refresh_model_file_command_identities_locked(controller)
+        controller.command_targets.refresh()
         identity_refresh_snapshots = []
 
-        def publish_identity_snapshot():
-            Controller._refresh_model_file_command_identities_locked(controller)
-            identity_refresh_snapshots.append(Controller.get_model_file_command_identities(controller))
+        refresh_targets = controller.command_targets.refresh
 
-        controller._refresh_model_file_command_identities_locked = publish_identity_snapshot
+        def publish_identity_snapshot():
+            refresh_targets()
+            identity_refresh_snapshots.append(controller.command_targets.identities())
+
+        controller.command_targets.refresh = publish_identity_snapshot
         updater = ModelUpdater(controller)
 
         updater.update()
@@ -13455,8 +13467,8 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller._Controller__lftp.backend_name = "lftp"
         controller._Controller__lftp.status.side_effect = [[running], []]
-        controller._Controller__reconciled_local_path_pair_ids = {None}
-        controller._Controller__reconciled_remote_path_pair_ids = {None}
+        controller.scan_authority.local = {None}
+        controller.scan_authority.remote = {None}
         trace = BreadcrumbTraceCollector(
             lambda: True, policy={"default": "off", "rules": {"model.progress": "debug"}},
         )
@@ -13543,8 +13555,8 @@ class TestModelUpdater(unittest.TestCase):
                 datetime.now(), [SystemFile("active.bin", 40, False, time_modified=datetime.now())],
             ) for _ in statuses
         ]
-        controller._Controller__reconciled_local_path_pair_ids = {None}
-        controller._Controller__reconciled_remote_path_pair_ids = {None}
+        controller.scan_authority.local = {None}
+        controller.scan_authority.remote = {None}
         updater = ModelUpdater(controller)
         observed = []
 
@@ -13610,8 +13622,8 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__active_scan_process.pop_latest_result.side_effect = [
             ScannerResult(datetime.now(), [active_scan_file]) for _ in range(3)
         ]
-        controller._Controller__reconciled_local_path_pair_ids = {None}
-        controller._Controller__reconciled_remote_path_pair_ids = {None}
+        controller.scan_authority.local = {None}
+        controller.scan_authority.remote = {None}
         updater = ModelUpdater(controller)
         observed = []
 
@@ -13680,8 +13692,8 @@ class TestModelUpdater(unittest.TestCase):
                 ],
             ),
         ]
-        controller._Controller__reconciled_local_path_pair_ids = {None}
-        controller._Controller__reconciled_remote_path_pair_ids = {None}
+        controller.scan_authority.local = {None}
+        controller.scan_authority.remote = {None}
         return controller, builder, model
 
     @staticmethod
@@ -13863,8 +13875,8 @@ class TestModelUpdater(unittest.TestCase):
                 datetime.now(), [SystemFile("active.bin", 40, False, time_modified=datetime.now())],
             ),
         ]
-        controller._Controller__reconciled_local_path_pair_ids = {None}
-        controller._Controller__reconciled_remote_path_pair_ids = {None}
+        controller.scan_authority.local = {None}
+        controller.scan_authority.remote = {None}
         original_build = builder.build_model
         builder.build_model = MagicMock(wraps=original_build)
         updater = ModelUpdater(controller)
@@ -13924,8 +13936,8 @@ class TestModelUpdater(unittest.TestCase):
                 datetime.now(), [SystemFile("active.bin", 40, False, time_modified=datetime.now())],
             ),
         ]
-        controller._Controller__reconciled_local_path_pair_ids = {None}
-        controller._Controller__reconciled_remote_path_pair_ids = {None}
+        controller.scan_authority.local = {None}
+        controller.scan_authority.remote = {None}
         original_build = builder.build_model
         builder.build_model = MagicMock(wraps=original_build)
         updater = ModelUpdater(controller)
@@ -13987,8 +13999,8 @@ class TestModelUpdater(unittest.TestCase):
                 datetime.now(), [SystemFile("active.bin", 40, False, time_modified=datetime.now())],
             ),
         ]
-        controller._Controller__reconciled_local_path_pair_ids = {None}
-        controller._Controller__reconciled_remote_path_pair_ids = {None}
+        controller.scan_authority.local = {None}
+        controller.scan_authority.remote = {None}
         original_build = builder.build_model
         builder.build_model = MagicMock(wraps=original_build)
         updater = ModelUpdater(controller)
@@ -14063,8 +14075,8 @@ class TestModelUpdater(unittest.TestCase):
             ScannerResult(datetime.now(), [SystemFile("active.bin", 40, False)]),
             ScannerResult(datetime.now(), [SystemFile("active.bin", 40, False)]),
         ]
-        controller._Controller__reconciled_local_path_pair_ids = {None}
-        controller._Controller__reconciled_remote_path_pair_ids = {None}
+        controller.scan_authority.local = {None}
+        controller.scan_authority.remote = {None}
         original_build = builder.build_model
         builder.build_model = MagicMock(wraps=original_build)
         updater = ModelUpdater(controller)
@@ -14174,8 +14186,8 @@ class TestModelUpdater(unittest.TestCase):
                 datetime.now(), [SystemFile("active.bin", 40, False, time_modified=datetime.now())],
             ),
         ]
-        controller._Controller__reconciled_local_path_pair_ids = {None}
-        controller._Controller__reconciled_remote_path_pair_ids = {None}
+        controller.scan_authority.local = {None}
+        controller.scan_authority.remote = {None}
         original_build = builder.build_model
         builder.build_model = MagicMock(wraps=original_build)
         updater = ModelUpdater(controller)
@@ -14255,8 +14267,8 @@ class TestModelUpdater(unittest.TestCase):
 
         updater.update()
         self.assertTrue(controller._Controller__progressive_joint_authoritative)
-        self.assertEqual({None}, controller._Controller__reconciled_local_path_pair_ids)
-        self.assertEqual({None}, controller._Controller__reconciled_remote_path_pair_ids)
+        self.assertEqual({None}, controller.scan_authority.local)
+        self.assertEqual({None}, controller.scan_authority.remote)
         model_builder.reset_mock()
 
         new_remote = process(
@@ -14288,8 +14300,8 @@ class TestModelUpdater(unittest.TestCase):
         # budget from the reconciler's retained last-good rows.
         updater.update()
         self.assertFalse(controller._Controller__progressive_joint_first_publication)
-        self.assertEqual(set(), controller._Controller__reconciled_local_path_pair_ids)
-        self.assertEqual(set(), controller._Controller__reconciled_remote_path_pair_ids)
+        self.assertEqual(set(), controller.scan_authority.local)
+        self.assertEqual(set(), controller.scan_authority.remote)
         model_builder.set_local_files.assert_not_called()
         model_builder.set_remote_files.assert_not_called()
 
@@ -14704,9 +14716,9 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__path_pairs_by_id = {
             pair_id: MagicMock() for pair_id in [*selected_pair_ids, "pair-b"]
         }
-        controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
+        controller.scan_authority.tokens = {"local": {}, "remote": {}}
         controller._record_path_pair_scan_tokens = lambda local, remote: \
-            Controller._record_path_pair_scan_tokens(controller, local, remote)
+            controller.scan_authority.record_tokens(local, remote)
         controller._Controller__progress_publication_epoch = 0
         builder.has_only_live_progress_with_active_scan = MagicMock(return_value=True)
         builder.authorize_authoritative_pair_delta = MagicMock(return_value=True)
@@ -14767,10 +14779,10 @@ class TestModelUpdater(unittest.TestCase):
             expected = opaque_trace_correlation("scan-pair|pair-a")
             self.assertEqual(expected, row["details"]["target_correlation"])
             self.assertEqual(expected, row["corr_id"])
-            self.assertEqual(controller._Controller__scan_authority_snapshot["outcome"], row["details"]["outcome"])
-            self.assertEqual(controller._Controller__scan_authority_snapshot["reason"], row["details"]["reason"])
+            self.assertEqual(controller.scan_authority.snapshot["outcome"], row["details"]["outcome"])
+            self.assertEqual(controller.scan_authority.snapshot["reason"], row["details"]["reason"])
             self.assertEqual(
-                controller._Controller__scan_authority_snapshot["publication_id"],
+                controller.scan_authority.snapshot["publication_id"],
                 row["details"]["publication_id"],
             )
             self.assertEqual(7, row["details"]["local_generation"])
@@ -14803,7 +14815,7 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual("scan_remote_root_membership.v1", root_details["schema"])
             self.assertEqual("delta_output", root_details["reconciled_scope"])
             self.assertEqual(
-                controller._Controller__scan_authority_snapshot["publication_id"],
+                controller.scan_authority.snapshot["publication_id"],
                 root_details["publication_id"],
             )
             self.assertEqual(live_model.version, root_details["model_version"])
@@ -14904,10 +14916,10 @@ class TestModelUpdater(unittest.TestCase):
         controller, _ = self._make_progressive_update_controller(
             None, model_builder=builder, model=model,
         )
-        controller._Controller__reconciled_remote_path_pair_ids = set(pairs)
+        controller.scan_authority.remote = set(pairs)
         authority = {"publication_id": 7, "model_version": model.version,
                      "outcome": "no_op", "reason": "joint_not_final"}
-        controller._Controller__scan_authority_snapshot = dict(authority)
+        controller.scan_authority.snapshot = dict(authority)
         remote = ScannerResult(datetime.now(), roots, scanned_path_pair_ids=set(pairs))
         snapshot = {(root.path_pair_id, root.name): root for root in roots}
         before_ids = set(model.get_file_ids())
@@ -15088,11 +15100,11 @@ class TestModelUpdater(unittest.TestCase):
         controller, _ = self._make_progressive_update_controller(
             None, local_scan=None, model_builder=builder,
         )
-        controller._Controller__scan_authority_tokens = {
+        controller.scan_authority.tokens = {
             "local": {pair_id: ("standing-local-session-private", 8)}, "remote": {},
         }
         controller._Controller__local_scan_process.session_token = local_process_session
-        controller._Controller__reconciled_local_path_pair_ids = {pair_id}
+        controller.scan_authority.local = {pair_id}
         failed_local = ScannerResult(
             datetime.now(), [], scanned_path_pair_ids={pair_id},
             unknown_path_pair_ids={pair_id}, is_progress=True, failed=True,
@@ -15658,21 +15670,23 @@ class TestModelUpdater(unittest.TestCase):
             side_effect=AssertionError("active reconciliation must defer to a later tick"),
         )
         controller._Controller__model = live_model
-        Controller._refresh_model_file_command_identities_locked(controller)
-        identities_before = Controller.get_model_file_command_identities(controller)
+        controller.command_targets.refresh()
+        identities_before = controller.command_targets.identities()
         identity_refreshes = []
 
-        def refresh_command_identities():
-            Controller._refresh_model_file_command_identities_locked(controller)
-            identity_refreshes.append(Controller.get_model_file_command_identities(controller))
+        refresh_targets = controller.command_targets.refresh
 
-        controller._refresh_model_file_command_identities_locked = refresh_command_identities
+        def refresh_command_identities():
+            refresh_targets()
+            identity_refreshes.append(controller.command_targets.identities())
+
+        controller.command_targets.refresh = refresh_command_identities
         builder.build_model = MagicMock(wraps=builder.build_model)
 
         ModelUpdater(controller).update()
 
         self.assertEqual([], identity_refreshes)
-        self.assertEqual(identities_before, Controller.get_model_file_command_identities(controller))
+        self.assertEqual(identities_before, controller.command_targets.identities())
         builder.build_model.assert_not_called()
         span = trace.snapshot()["progress_lineage"]["spans"][0]
         direct = next(step for step in span["steps"] if step["phase"] == "direct_root_counter_publish")
@@ -15878,8 +15892,8 @@ class TestModelUpdater(unittest.TestCase):
         controller, _ = self._make_progressive_update_controller(
             None, local_scan=None, model_builder=builder, model=live_model,
         )
-        controller._Controller__reconciled_local_path_pair_ids = {None}
-        controller._Controller__reconciled_remote_path_pair_ids = {None}
+        controller.scan_authority.local = {None}
+        controller.scan_authority.remote = {None}
         statuses = []
         for transferred_size in (31, 20, 10):
             status = LftpJobStatus(
@@ -16171,8 +16185,8 @@ class TestModelUpdater(unittest.TestCase):
             return_value=Controller.MoveFromStagingResult.COMPLETED,
         )
         controller._record_download_completion = MagicMock()
-        controller._download_starts = DownloadStartLifecycle()
-        controller._download_starts.complete = MagicMock()
+        controller.download_starts = DownloadStartLifecycle()
+        controller.download_starts.complete = MagicMock()
         controller.clear_extracted_marker = MagicMock()
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
@@ -16320,8 +16334,8 @@ class TestModelUpdater(unittest.TestCase):
         model_builder.get_finalizable_staging_leaf_candidates.return_value = (
             (root_file_id, "child.bin"),
         )
-        controller._Controller__reconciled_local_path_pair_ids = {candidate_pair}
-        controller._Controller__reconciled_remote_path_pair_ids = {candidate_pair}
+        controller.scan_authority.local = {candidate_pair}
+        controller.scan_authority.remote = {candidate_pair}
         controller._lftp_status.rows = list(cached_statuses or [])
         controller._Controller__lftp.status.return_value = statuses
         controller._Controller__lftp.last_status_poll_healthy = healthy
@@ -16341,8 +16355,8 @@ class TestModelUpdater(unittest.TestCase):
         builder.get_finalizable_staging_leaf_candidates.return_value = (
             (first,), None, (peer, "child.bin"),
         )
-        controller._Controller__reconciled_local_path_pair_ids = {"pair-a", "pair-b"}
-        controller._Controller__reconciled_remote_path_pair_ids = {"pair-a", "pair-b"}
+        controller.scan_authority.local = {"pair-a", "pair-b"}
+        controller.scan_authority.remote = {"pair-a", "pair-b"}
         controller._Controller__lftp.status.return_value = []
         controller._finalize_staging_child = MagicMock(return_value=Controller.MoveFromStagingResult.COMPLETED)
         controller._prune_child_finalization_retry_state = MagicMock()
@@ -16670,8 +16684,8 @@ class TestModelUpdater(unittest.TestCase):
             ('["accepted-private-pair", "private-root"]', "private-complete.bin"),
             ('["rejected-private-pair", "private-root"]', "private-skipped.bin"),
         )
-        controller._Controller__reconciled_local_path_pair_ids = {"accepted-private-pair"}
-        controller._Controller__reconciled_remote_path_pair_ids = {"accepted-private-pair"}
+        controller.scan_authority.local = {"accepted-private-pair"}
+        controller.scan_authority.remote = {"accepted-private-pair"}
         controller._Controller__progress_publication_epoch = 3
         controller._finalize_staging_child = MagicMock(
             return_value=Controller.MoveFromStagingResult.FAILED,
@@ -16768,8 +16782,8 @@ class TestModelUpdater(unittest.TestCase):
             model_builder.get_finalizable_staging_leaf_candidates.return_value = (
                 (json.dumps([pair_id, root_name], separators=(",", ":")), "child.bin"),
             )
-            controller._Controller__reconciled_local_path_pair_ids = {pair_id}
-            controller._Controller__reconciled_remote_path_pair_ids = {pair_id}
+            controller.scan_authority.local = {pair_id}
+            controller.scan_authority.remote = {pair_id}
             controller._Controller__prev_downloading_file_names = {
                 (root_name, pair_id, None),
             }
@@ -16860,8 +16874,8 @@ class TestModelUpdater(unittest.TestCase):
         model_builder.get_finalizable_staging_leaf_candidates.return_value = (
             (json.dumps([pair_id, root_name], separators=(",", ":")), "child.bin"),
         )
-        controller._Controller__reconciled_local_path_pair_ids = {pair_id}
-        controller._Controller__reconciled_remote_path_pair_ids = {pair_id}
+        controller.scan_authority.local = {pair_id}
+        controller.scan_authority.remote = {pair_id}
         controller._Controller__prev_downloading_file_names = {(root_name, pair_id, None)}
         controller._Controller__lftp.status.return_value = []
         controller._finalize_staging_child = MagicMock(side_effect=RuntimeError("expected"))
@@ -16913,8 +16927,8 @@ class TestModelUpdater(unittest.TestCase):
             ('["pair-a","root"]', "accepted.bin"),
             ('["pair-b","root"]', "rejected.bin"),
         )
-        controller._Controller__reconciled_local_path_pair_ids = {"pair-a"}
-        controller._Controller__reconciled_remote_path_pair_ids = {"pair-a"}
+        controller.scan_authority.local = {"pair-a"}
+        controller.scan_authority.remote = {"pair-a"}
         controller._finalize_staging_child = MagicMock(side_effect=RuntimeError("expected"))
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
         controller._Controller__context.breadcrumb_trace = trace
@@ -16972,8 +16986,8 @@ class TestModelUpdater(unittest.TestCase):
             [(('["private-pair", "private-root"]', "private-child.bin"),)]
             + [()] * 80
         )
-        controller._Controller__reconciled_local_path_pair_ids = {"private-pair"}
-        controller._Controller__reconciled_remote_path_pair_ids = {"private-pair"}
+        controller.scan_authority.local = {"private-pair"}
+        controller.scan_authority.remote = {"private-pair"}
         controller._finalize_staging_child = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED,
         )
@@ -17079,8 +17093,8 @@ class TestModelUpdater(unittest.TestCase):
         model_builder.get_finalizable_staging_leaf_candidates.return_value = (
             ('["private-pair", "private-root"]', "private-child.bin"),
         )
-        controller._Controller__reconciled_local_path_pair_ids = {"private-pair"}
-        controller._Controller__reconciled_remote_path_pair_ids = {"private-pair"}
+        controller.scan_authority.local = {"private-pair"}
+        controller.scan_authority.remote = {"private-pair"}
         controller._finalize_staging_child = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED,
         )
@@ -17113,8 +17127,8 @@ class TestModelUpdater(unittest.TestCase):
         model_builder.get_finalizable_staging_leaf_candidates.return_value = (
             ('["private-pair", "private-root"]', "private-child.bin"),
         )
-        controller._Controller__reconciled_local_path_pair_ids = {"private-pair"}
-        controller._Controller__reconciled_remote_path_pair_ids = {"private-pair"}
+        controller.scan_authority.local = {"private-pair"}
+        controller.scan_authority.remote = {"private-pair"}
         controller._finalize_staging_child = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED,
         )
@@ -17145,10 +17159,10 @@ class TestModelUpdater(unittest.TestCase):
             ('["complete-pair", "private-root"]', "private-complete.bin"),
             ('["deferred-pair", "private-root"]', "private-deferred.bin"),
         )
-        controller._Controller__reconciled_local_path_pair_ids = {
+        controller.scan_authority.local = {
             "complete-pair", "deferred-pair",
         }
-        controller._Controller__reconciled_remote_path_pair_ids = {
+        controller.scan_authority.remote = {
             "complete-pair", "deferred-pair",
         }
         controller._finalize_staging_child = MagicMock(
@@ -17189,8 +17203,8 @@ class TestModelUpdater(unittest.TestCase):
                 model_builder.get_finalizable_staging_leaf_candidates.return_value = (
                     ('["private-pair", "private-root"]', "private-child.bin"),
                 )
-                controller._Controller__reconciled_local_path_pair_ids = {"private-pair"}
-                controller._Controller__reconciled_remote_path_pair_ids = {"private-pair"}
+                controller.scan_authority.local = {"private-pair"}
+                controller.scan_authority.remote = {"private-pair"}
                 child_id = ModelFile.build_file_id("private-root/private-child.bin", "private-pair")
                 for _ in range(failure_count):
                     controller._Controller__child_retries.failed(child_id)
@@ -17414,8 +17428,8 @@ class TestModelUpdater(unittest.TestCase):
         controller, _ = self._make_progressive_update_controller(
             None, local_scan=None, model_builder=builder, model=live_model,
         )
-        controller._Controller__reconciled_local_path_pair_ids = {None}
-        controller._Controller__reconciled_remote_path_pair_ids = {None}
+        controller.scan_authority.local = {None}
+        controller.scan_authority.remote = {None}
         controller._Controller__prev_downloading_file_names = {
             ("pending.bin", None, None),
         }
@@ -17485,8 +17499,8 @@ class TestModelUpdater(unittest.TestCase):
         controller, _ = self._make_progressive_update_controller(
             None, local_scan=None, model_builder=builder, model=live_model,
         )
-        controller._Controller__reconciled_local_path_pair_ids = {None}
-        controller._Controller__reconciled_remote_path_pair_ids = {None}
+        controller.scan_authority.local = {None}
+        controller.scan_authority.remote = {None}
         controller._Controller__prev_downloading_file_names = {
             ("pending.bin", None, None),
         }
@@ -17554,8 +17568,8 @@ class TestModelUpdater(unittest.TestCase):
         with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
-        self.assertNotIn(None, controller._Controller__reconciled_local_path_pair_ids)
-        self.assertIn(None, controller._Controller__reconciled_remote_path_pair_ids)
+        self.assertNotIn(None, controller.scan_authority.local)
+        self.assertIn(None, controller.scan_authority.remote)
         controller._Controller__move_from_staging.assert_not_called()
         self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
 
@@ -17575,8 +17589,8 @@ class TestModelUpdater(unittest.TestCase):
                 with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
                     ModelUpdater(controller).update()
 
-                self.assertIn(None, controller._Controller__reconciled_local_path_pair_ids)
-                self.assertNotIn(None, controller._Controller__reconciled_remote_path_pair_ids)
+                self.assertIn(None, controller.scan_authority.local)
+                self.assertNotIn(None, controller.scan_authority.remote)
                 controller._Controller__move_from_staging.assert_not_called()
                 self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
 
@@ -17607,8 +17621,8 @@ class TestModelUpdater(unittest.TestCase):
         with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
-        self.assertEqual({path_pair_id}, controller._Controller__reconciled_local_path_pair_ids)
-        self.assertEqual({path_pair_id}, controller._Controller__reconciled_remote_path_pair_ids)
+        self.assertEqual({path_pair_id}, controller.scan_authority.local)
+        self.assertEqual({path_pair_id}, controller.scan_authority.remote)
         authority = {
             "local_scan_session": "current-session",
             "local_scan_generation": 23,
@@ -17969,7 +17983,7 @@ class TestModelUpdater(unittest.TestCase):
 
         controller._Controller__move_from_staging.assert_not_called()
         controller._record_download_completion.assert_not_called()
-        controller._download_starts.complete.assert_not_called()
+        controller.download_starts.complete.assert_not_called()
         controller._mark_successful_final_move_handoff.assert_not_called()
         controller._mark_current_process_final_publication.assert_not_called()
         controller.clear_extracted_marker.assert_not_called()
@@ -18057,8 +18071,8 @@ class TestModelUpdater(unittest.TestCase):
             Controller._record_completion_scan_join_breadcrumb(
                 controller, file_id, message, details,
             )
-        controller._Controller__reconciled_local_path_pair_ids = set()
-        controller._Controller__reconciled_remote_path_pair_ids = set()
+        controller.scan_authority.local = set()
+        controller.scan_authority.remote = set()
         builder = controller._Controller__model_builder
         file_id = ModelFile.build_file_id("pending.bin", None)
         updater = ModelUpdater(controller)
@@ -18116,8 +18130,8 @@ class TestModelUpdater(unittest.TestCase):
             ))
             self.assertEqual(1, len(move_decisions()))
 
-            controller._Controller__reconciled_local_path_pair_ids = {None}
-            controller._Controller__reconciled_remote_path_pair_ids = {None}
+            controller.scan_authority.local = {None}
+            controller.scan_authority.remote = {None}
             controller._lftp_status.next_poll_at = None
             updater.update()
 
@@ -18235,8 +18249,8 @@ class TestModelUpdater(unittest.TestCase):
         controller = self._make_v092_pending_completion_controller()
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=64)
         controller._Controller__context.breadcrumb_trace = trace
-        controller._Controller__reconciled_local_path_pair_ids = set()
-        controller._Controller__reconciled_remote_path_pair_ids = set()
+        controller.scan_authority.local = set()
+        controller.scan_authority.remote = set()
         controller._record_completion_scan_join_breadcrumb = lambda file_id, message, details: \
             Controller._record_completion_scan_join_breadcrumb(
                 controller, file_id, message, details,
@@ -18276,7 +18290,7 @@ class TestModelUpdater(unittest.TestCase):
             updater.update()
             self.assertEqual(1, len(move_decisions()))
 
-            controller._Controller__reconciled_local_path_pair_ids = {None}
+            controller.scan_authority.local = {None}
             controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
             builder.request_rebuild()
             updater.update()
@@ -18285,7 +18299,7 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual("remote_scope_unreconciled", changed[-1]["details"]["reason"])
             self.assertEqual("remote_scan_scope", changed[-1]["details"]["proof_source"])
 
-            controller._Controller__reconciled_remote_path_pair_ids = {None}
+            controller.scan_authority.remote = {None}
             controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
             builder.request_rebuild()
             updater.update()
@@ -18348,8 +18362,8 @@ class TestModelUpdater(unittest.TestCase):
                 )
                 builder.set_unknown_local_path_pair_ids({None})
                 controller._Controller__model = builder.build_model()
-                controller._Controller__reconciled_local_path_pair_ids = set()
-                controller._Controller__reconciled_remote_path_pair_ids = {None}
+                controller.scan_authority.local = set()
+                controller.scan_authority.remote = {None}
                 controller._Controller__local_scan_process.generation = 5 if case == "stale" else 4
                 controller._Controller__prev_downloading_file_names = set()
                 controller._pending_completions = PendingCompletions({("pending.bin", None, None)})
@@ -18499,8 +18513,8 @@ class TestModelUpdater(unittest.TestCase):
 
     def test_v092_pending_completion_authority_wake_is_hot_gated_and_durable(self):
         controller = self._make_v092_pending_completion_controller(directory_root=True)
-        controller._Controller__reconciled_local_path_pair_ids = set()
-        controller._Controller__reconciled_remote_path_pair_ids = set()
+        controller.scan_authority.local = set()
+        controller.scan_authority.remote = set()
         updater = ModelUpdater(controller)
         builder = controller._Controller__model_builder
         disabled = BreadcrumbTraceCollector(lambda: False, max_entries=8)
@@ -18721,8 +18735,8 @@ class TestModelUpdater(unittest.TestCase):
 
     def test_pending_completion_root_proof_diagnostics_keep_stale_and_unavailable_unknown(self):
         controller = self._make_v092_pending_completion_controller(directory_root=True)
-        controller._Controller__reconciled_local_path_pair_ids = set()
-        controller._Controller__reconciled_remote_path_pair_ids = set()
+        controller.scan_authority.local = set()
+        controller.scan_authority.remote = set()
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
         controller._Controller__context.breadcrumb_trace = trace
         updater = ModelUpdater(controller)
@@ -18899,13 +18913,13 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual(1, request_rebuild.call_count)
             controller._Controller__move_from_staging.assert_not_called()
 
-            controller._Controller__reconciled_local_path_pair_ids = set()
+            controller.scan_authority.local = set()
             ModelUpdater(controller).update()
             self.assertNotIn(
                 file_id, controller._pending_completions.authority_snapshot(),
             )
 
-            controller._Controller__reconciled_local_path_pair_ids = {None}
+            controller.scan_authority.local = {None}
             ModelUpdater(controller).update()
 
         self.assertEqual(2, request_rebuild.call_count)
@@ -19272,7 +19286,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__active_scan_process.force_scan.assert_called()
         controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
         controller._record_download_completion.assert_called_once()
-        controller._download_starts.complete.assert_called_once_with(file_id)
+        controller.download_starts.complete.assert_called_once_with(file_id)
         controller._release_move_attempt.assert_called_once_with(file_id, True)
         self.assertIn(file_id, controller._final_moves.published)
         self.assertIn(file_id, controller._Controller__persist.downloaded_file_names)
@@ -19438,7 +19452,7 @@ class TestModelUpdater(unittest.TestCase):
                 pair_id: SimpleNamespace(local_path=str(final), remote_path=str(Path(temp, "remote"))),
             }
             controller._Controller__path_pair_staging_paths = {pair_id: str(stage)}
-            controller._Controller__path_pair_refresh_generation = 1
+            controller._path_pair_refresh.generation = 1
             controller._Controller__transfer_lifecycle_epochs = {file_id: 0}
             controller._automatic_root_copy_attempt = ownership.root_attempt
             controller._take_root_copy_ready_signal = ownership.take_root_ready_signal
@@ -19478,11 +19492,11 @@ class TestModelUpdater(unittest.TestCase):
                 self.assertTrue(terminal_candidate.complete_local_coverage)
                 self.assertEqual("moving", Controller._model_record_visible_state(terminal_candidate))
 
-                controller._Controller__path_pair_refresh_generation += 1
+                controller._path_pair_refresh.generation += 1
                 builder.request_rebuild()
                 updater.update()
                 self.assertFalse(model.get_file(file_id).final_move_active)
-                controller._Controller__path_pair_refresh_generation -= 1
+                controller._path_pair_refresh.generation -= 1
 
                 controller._Controller__persist.stopped_file_names.add(file_id)
                 controller._Controller__is_explicitly_stopped.return_value = True
@@ -19634,7 +19648,7 @@ class TestModelUpdater(unittest.TestCase):
         model = controller._Controller__model
         builder = controller._Controller__model_builder
         file_id = ModelFile.build_file_id("pending.bin", None)
-        controller._Controller__reconciled_remote_path_pair_ids.clear()
+        controller.scan_authority.remote.clear()
         builder.set_local_files([
             SystemFile("pending.bin", 10, False, is_staging=True, mtime_ns=1),
         ])
@@ -19657,7 +19671,7 @@ class TestModelUpdater(unittest.TestCase):
 
         # The skipped diff must remain available to the ordinary pending-root
         # path on a quiet cycle after reconciliation becomes authoritative.
-        controller._Controller__reconciled_remote_path_pair_ids.add(None)
+        controller.scan_authority.remote.add(None)
         ModelUpdater(controller).update()
         self.assertEqual(1, controller._Controller__move_from_staging.call_count)
         self.assertEqual("downloaded", Controller._model_record_visible_state(model.get_file(file_id)))
@@ -19859,7 +19873,7 @@ class TestModelUpdater(unittest.TestCase):
         else:
             self.assertIn(file_id, controller._Controller__persist.downloaded_file_names)
             controller._record_download_completion.assert_called_once()
-            controller._download_starts.complete.assert_called_once_with(file_id)
+            controller.download_starts.complete.assert_called_once_with(file_id)
 
     def test_v092_pending_completion_no_move_clears_resume_source_binding(self):
         controller = self._make_v092_pending_completion_controller()
@@ -23546,11 +23560,10 @@ class TestModelUpdater(unittest.TestCase):
                 controller._Controller__work_state_lock = RLock()
                 controller._Controller__pending_queues._pending = {file_id:
                     PendingQueueDispatch(0.0, "bundle", None, True, 8, (100, 1700000000))}
-                for name in ("_lftp_statuses_with_pending_dispatches", "_reconcile_pending_queue_dispatches_from_fresh_status"):
-                    setattr(controller, name, getattr(Controller, name).__get__(controller, Controller))
+                controller.bind_fresh_queue_reconciliation()
                 controller._Controller__is_explicitly_stopped = lambda name, pair: False
-                controller._Controller__scan_authority_tokens = {"local": {}, "remote": {}}
-                controller._record_path_pair_scan_tokens = lambda local, remote: Controller._record_path_pair_scan_tokens(controller, local, remote)
+                controller.scan_authority.tokens = {"local": {}, "remote": {}}
+                controller._record_path_pair_scan_tokens = lambda local, remote: controller.scan_authority.record_tokens(local, remote)
                 controller._Controller__progress_publication_epoch = 0
                 pending = controller._lftp_statuses_with_pending_dispatches([])
                 self.assertEqual(1, len(pending))
@@ -25695,8 +25708,8 @@ class TestModelUpdater(unittest.TestCase):
                 return_value=Controller.MoveFromStagingResult.COMPLETED,
             )
             controller._record_download_completion = MagicMock()
-            controller._download_starts = DownloadStartLifecycle()
-            controller._download_starts.complete = MagicMock()
+            controller.download_starts = DownloadStartLifecycle()
+            controller.download_starts.complete = MagicMock()
             controller.clear_extracted_marker = MagicMock()
             controller._mark_successful_final_move_handoff = MagicMock()
             controller._mark_current_process_final_publication = MagicMock()

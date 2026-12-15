@@ -1,0 +1,325 @@
+"""Retain separately witnessed peer progress across transfer turnover."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+import posixpath
+from threading import get_ident
+from time import monotonic_ns
+
+from lftp import LftpError, LftpJobStatus
+from model import ActiveProgressOverlay, Model, ModelFile
+
+from .lftp_status_intake import LftpStatusState, PositiveStatusRows
+from .model_builder import ModelBuilder
+from .placement_paths import PlacementPaths
+from .scan.authority import ScanToken
+from .scan.scanner_process import ScannerProcess
+from .queue_command import transfer_relative_path
+from .storage_geometry import configured_transfer_paths, configured_transfers_overlap
+
+
+@dataclass(frozen=True)
+class StopPeerFences:
+    status: LftpStatusState
+    publication_epoch: Callable[[], int]
+    scanner: Callable[[str], ScannerProcess | None]
+    tokens: Callable[[str], Mapping[str | None, ScanToken]]
+    generation: Callable[[], tuple[int, int, int]]
+    file_epoch: Callable[[str], int]
+    completing: Callable[[str], bool]
+    stopped: Callable[[str, str | None], bool]
+
+
+@dataclass(frozen=True)
+class _AcceptedStatuses:
+    rows: list[LftpJobStatus]
+    publication_epoch: int
+    accepted_ns: int
+
+
+@dataclass(frozen=True)
+class _StopPeerProgress:
+    file_id: str
+    path_pair_id: str
+    job: tuple[int, str]
+    overlay: ActiveProgressOverlay
+    accepted: _AcceptedStatuses
+    source_tokens: tuple
+    custody: tuple
+    command_sequence: int
+    path_generation: int
+    collision_epoch: int
+
+
+def _peer_scan_tokens(authority: StopPeerFences, path_pair_id: str):
+    tokens = []
+    for side in ("local", "remote"):
+        scanner = authority.scanner(side)
+        lock = getattr(scanner, "root_scan_admission_lock", None)
+        if lock is None or not lock.acquire(blocking=False):
+            return None
+        try:
+            source = scanner.root_scan_authority_snapshot(path_pair_id)
+            accepted = authority.tokens(side).get(path_pair_id)
+            if source is None or accepted is None or accepted[0] != source[0] or not source[2] <= accepted[1] <= source[1]:
+                return None
+            tokens.append(accepted)
+        finally:
+            lock.release()
+    return tuple(tokens)
+
+def _prepare_stop_peer(authority: StopPeerFences, model, builder, stopped_id, accepted, jobs, *, allow_counterless_base=False):
+    by_id = {row.file_id: row for row in accepted.rows}
+    if by_id.keys() != jobs.keys():
+        return None
+    peer_id, = jobs.keys() - {stopped_id}
+    peer = by_id[peer_id]
+    stopped = by_id[stopped_id]
+    if not all(row.type is LftpJobStatus.Type.MIRROR and row.state is LftpJobStatus.State.RUNNING
+               and (row.id, row.type.value) == jobs[row.file_id] for row in (peer, stopped)):
+        return None
+    for paths in ((peer.remote_path, stopped.remote_path), (peer.local_path, stopped.local_path)):
+        if not all(isinstance(path, str) and posixpath.isabs(path) for path in paths):
+            return None
+        normalized = tuple(map(posixpath.normpath, paths))
+        if posixpath.commonpath(normalized) in normalized:
+            return None
+    pair = peer.path_pair_id
+    if (pair is None or pair == stopped.path_pair_id or pair in builder.unknown_local_path_pair_ids_snapshot()
+            or authority.completing(peer_id)):
+        return None
+    peer_custody = builder.active_staging_custody(peer_id)
+    stopped_custody = builder.active_staging_custody(stopped_id)
+    if (peer_custody is None or stopped_custody is None
+            or not {witness[:2] for _, witness in peer_custody}.isdisjoint(
+                witness[:2] for _, witness in stopped_custody)):
+        return None
+    overlay = model.active_progress_overlays_snapshot().get(peer_id)
+    source_tokens = _peer_scan_tokens(authority, pair)
+    if overlay is None or source_tokens is None:
+        return None
+    current = model.matching_active_progress_overlays(
+        {peer_id: (overlay, jobs[peer_id])},
+        lambda key: authority.file_epoch(key),
+        counterless_base_file_ids={peer_id} if allow_counterless_base else frozenset(),
+    )
+    if current:
+        return _StopPeerProgress(
+            peer_id, pair, jobs[peer_id], overlay, accepted, source_tokens, peer_custody,
+            *authority.generation(),
+        )
+    return None
+
+def _current_stop_peer(authority: StopPeerFences, model, builder, witness, *, allow_counterless_base=False):
+    """Validate the existing carry until a new status poll or a changed authority."""
+    if (witness is None or witness.accepted.rows is not authority.status.rows
+            or (witness.command_sequence, witness.path_generation, witness.collision_epoch) != authority.generation()
+            or not 0 <= monotonic_ns() - witness.accepted.accepted_ns < 1_000_000_000):
+        return {}
+    key = witness.file_id
+    if (not model.has_root_file(key) or authority.completing(key)
+            or _peer_scan_tokens(authority, witness.path_pair_id) != witness.source_tokens
+            or builder.active_staging_custody(key) != witness.custody
+            or witness.path_pair_id in builder.unknown_local_path_pair_ids_snapshot()):
+        return {}
+    root = model.get_file(key)
+    overlay = {key: (witness.overlay, witness.job)}
+    if (authority.stopped(root.full_path, root.path_pair_id)
+            or not model.matching_active_progress_overlays(
+                overlay, lambda file_id: authority.file_epoch(file_id),
+                counterless_base_file_ids={key} if allow_counterless_base else frozenset(),
+            )):
+        return {}
+    return overlay
+
+class OrdinaryStopPeerProgress:
+    """Keep one independently witnessed peer display on the ordinary Stop path."""
+
+    def __init__(self, authority: StopPeerFences):
+        self._authority = authority
+        self._owner_thread = get_ident()
+        self._accepted = None
+        self._scan = None
+        self._witness = None
+
+    def accept_status(self, statuses, evidence: PositiveStatusRows | None):
+        self._accepted = self._witness = None
+        authority = self._authority
+        epoch = authority.publication_epoch()
+        if (get_ident() != self._owner_thread or evidence is None or evidence.publication_epoch != epoch
+                or statuses is not evidence.statuses or statuses is not authority.status.rows
+                or not isinstance(statuses, list) or len(statuses) != 2
+                or len(evidence.identities) != 2):
+            return
+        for row, status in zip(evidence.identities, statuses, strict=True):
+            transfer = getattr(status, "total_transfer_state", None)
+            if (not isinstance(status, LftpJobStatus) or type(status.id) is not int or status.id < 0
+                    or status.type is not LftpJobStatus.Type.MIRROR or status.state is not LftpJobStatus.State.RUNNING
+                    or type(getattr(transfer, "size_local", None)) is not int or transfer.size_local <= 0
+                    or type(getattr(transfer, "percent_local", None)) is not int or transfer.percent_local <= 0
+                    or row != (status.file_id, status.path_pair_id, status.remote_path, status.local_path,
+                               status.type, status.state, status.job_correlation)):
+                return
+        if statuses[0].file_id != statuses[1].file_id and statuses[0].id != statuses[1].id:
+            self._accepted = _AcceptedStatuses(statuses, epoch, monotonic_ns())
+
+    def accept_active_scan(self, scanner, result):
+        self._scan = None
+        if (get_ident() != self._owner_thread or result.failed or not isinstance(result.session_token, str)
+                or not result.session_token or type(result.generation) is not int or result.generation < 0
+                or len(result.files) > 2):
+            return
+        custody = {}
+        for root in result.files:
+            file_id = ModelFile.build_file_id(root.name, root.path_pair_id)
+            identities = ModelBuilder.scanned_staging_custody(root)
+            if identities is None or file_id in custody:
+                return
+            custody[file_id] = identities
+        self._scan = (scanner, result.session_token, result.generation, monotonic_ns(), custody)
+
+    def _active_scan_current(self):
+        scan = self._scan
+        if scan is None or not 0 <= monotonic_ns() - scan[3] < 1_000_000_000:
+            return False
+        scanner, session, generation, _observed, _custody = scan
+        if scanner is not self._authority.scanner("active"):
+            return False
+        lock = scanner.root_scan_admission_lock
+        if not lock.acquire(blocking=False):
+            return False
+        try:
+            current = scanner.root_scan_authority_snapshot(None)
+            return current is not None and current[0] == session and current[2] <= generation <= current[1]
+        finally:
+            lock.release()
+
+    def prepare(self, model, builder, stopped_id):
+        self._witness = None
+        accepted = self._accepted
+        self._accepted = None
+        authority = self._authority
+        if (get_ident() != self._owner_thread or accepted is None
+                or accepted.rows is not authority.status.rows
+                or accepted.publication_epoch != authority.publication_epoch()
+                or not 0 <= monotonic_ns() - accepted.accepted_ns < 1_000_000_000
+                or not self._active_scan_current()):
+            return set()
+        jobs = {row.file_id: (row.id, row.type.value) for row in accepted.rows}
+        if stopped_id in jobs and all(model.published_file_job_identity(file_id) == job
+                                      for file_id, job in jobs.items()) and self._custody_matches(builder, jobs):
+            self._witness = _prepare_stop_peer(
+                authority, model, builder, stopped_id, accepted, jobs, allow_counterless_base=True,
+            )
+        return {self._witness.file_id} if self._witness is not None else set()
+
+    def overlays(self, model, builder):
+        witness = self._witness
+        authority = self._authority
+        result = {}
+        if (get_ident() == self._owner_thread and witness is not None
+                and authority.publication_epoch() == witness.accepted.publication_epoch + 1
+                and self._active_scan_current() and self._custody_matches(builder, (witness.file_id,))):
+            result = _current_stop_peer(authority, model, builder, witness, allow_counterless_base=True)
+        if not result:
+            self._witness = None
+        return result
+
+    def _custody_matches(self, builder, file_ids):
+        latest = self._scan[4]
+        # Builder tree equality excludes inode evidence. Require its retained
+        # membership to agree with the exact result that supplied this token.
+        return all(file_id in latest and latest[file_id] == builder.active_staging_custody(file_id)
+                   for file_id in file_ids)
+
+    def invalidate(self):
+        self._accepted = self._witness = None
+
+
+class StopDisplayProgress:
+    """Fail closed if a pending status or scan observation loses its authority."""
+
+    def __init__(
+            self, fences: StopPeerFences, *, native: Callable[[], bool],
+            model: Callable[[], Model], builder: Callable[[], ModelBuilder],
+    ) -> None:
+        self.fences, self._native, self._model, self._builder = fences, native, model, builder
+        self.witness: OrdinaryStopPeerProgress | None = None
+
+    def accept_status(self, statuses: list[LftpJobStatus] | None) -> None:
+        if not self._native():
+            return
+        evidence = self.fences.status.positive
+        if self.witness is None:
+            if evidence is None:
+                return
+            self.witness = OrdinaryStopPeerProgress(self.fences)
+        try:
+            self.witness.accept_status(statuses, evidence)
+        except Exception:
+            self.witness.invalidate()
+
+    def accept_scan(self, result: object) -> None:
+        if self.witness is not None:
+            try:
+                self.witness.accept_active_scan(self.fences.scanner("active"), result)
+            except Exception:
+                self.witness.invalidate()
+
+    def overlays(self) -> dict:
+        if self.witness is not None:
+            try:
+                return self.witness.overlays(self._model(), self._builder())
+            except Exception:
+                self.witness.invalidate()
+        return {}
+
+    def prepare(self, file_id: str, *, explicit_stop: bool) -> set[str]:
+        if self.witness is not None:
+            try:
+                if explicit_stop:
+                    return self.witness.prepare(self._model(), self._builder(), file_id)
+            except Exception:
+                pass
+            self.witness.invalidate()
+        return set()
+
+
+def queue_progress_peers(
+        file: ModelFile, model: Model, roots: PlacementPaths, reconciled: Callable[[str | None], bool],
+        epoch: Callable[[str], int],
+) -> set[str]:
+    overlays = model.active_progress_overlays_snapshot()
+    if not isinstance(overlays, dict) or not overlays:
+        return set()
+
+    def paths(root: ModelFile) -> tuple[str, str, str] | None:
+        pair_id = root.path_pair_id
+        pair = roots.pairs.get(pair_id) if pair_id else None
+        if (pair is None and (pair_id is not None or roots.pairs)
+                or pair is not None and not getattr(pair, "enabled", False)):
+            return None
+        try:
+            relative = transfer_relative_path(root)
+        except LftpError:
+            return None
+        return configured_transfer_paths(
+            relative, roots.legacy_remote if pair is None else pair.remote_path, roots.stage(pair_id),
+            roots.legacy_final if pair is None else pair.local_path,
+        )
+
+    target = paths(file)
+    if target is None:
+        return set()
+    jobs = model.active_progress_overlay_job_identities_snapshot()
+    snapshots = {}
+    for file_id, overlay in overlays.items():
+        peer = model.published_file(file_id)
+        if peer is None or file_id not in jobs or not reconciled(peer.path_pair_id):
+            continue
+        source = paths(peer)
+        if source is not None and not configured_transfers_overlap(target, source):
+            snapshots[file_id] = (overlay, jobs[file_id])
+    return model.matching_active_progress_overlays(snapshots, epoch, counterless_base_file_ids=snapshots.keys())

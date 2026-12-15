@@ -10,6 +10,7 @@ from collections import Counter
 from itertools import islice
 from typing import TYPE_CHECKING
 
+from .scan.authority_state import scan_read
 from .build_route import BuildRoute
 from .bounded_render import OrdinaryLocalAdditionRender
 from .model_builder import ModelBuilder
@@ -77,7 +78,7 @@ def settle_sources(folders: FolderPublication, model_builder: ModelBuilder, scan
             scans = OverlayScans(
                 controller._Controller__local_scan_process, controller._Controller__remote_scan_process,
                 local_accumulator, getattr(controller, "_Controller__progressive_remote_scan_state", None),
-                getattr(controller, "_Controller__scan_authority_tokens", {}), scan_wave.drain.local, scan_wave.drain.remote,
+                scan_read(controller, "tokens", "_Controller__scan_authority_tokens", {}), scan_wave.drain.local, scan_wave.drain.remote,
             )
             publication = remote_refresh.settle(
                 scan_wave.before.local_unknown, wave, controller._Controller__path_pairs_by_id.keys(),
@@ -220,8 +221,8 @@ def record_scan_publication(controller: Controller, model_builder: ModelBuilder,
             ),
         )
     authority_publication_recorder = getattr(
-        controller, "_record_authority_handoff_publication", None,
-    )
+        getattr(controller, "scan_authority", None), "record_publication", None,
+    ) or getattr(controller, "_record_authority_handoff_publication", None)
     if standing_snapshot.get("final") is True and \
             callable(authority_publication_recorder) and \
             update_timing._controller_breadcrumb_effectively_enabled(
@@ -229,14 +230,10 @@ def record_scan_publication(controller: Controller, model_builder: ModelBuilder,
             ):
         local_coverage = sources.local_pairs
         if not isinstance(local_coverage, (set, frozenset)):
-            local_coverage = getattr(
-                controller, "_Controller__reconciled_local_path_pair_ids", (),
-            )
+            local_coverage = scan_read(controller, "local", "_Controller__reconciled_local_path_pair_ids", ())
         remote_coverage = sources.remote_pairs
         if not isinstance(remote_coverage, (set, frozenset)):
-            remote_coverage = getattr(
-                controller, "_Controller__reconciled_remote_path_pair_ids", (),
-            )
+            remote_coverage = scan_read(controller, "remote", "_Controller__reconciled_remote_path_pair_ids", ())
         try:
             covered_path_pair_ids = frozenset(local_coverage).intersection(remote_coverage)
         except (TypeError, ValueError):

@@ -59,8 +59,8 @@ def test_terminal_join_real_scan_publication_and_genuine_deletion(tmp_path):
             item_pair = SimpleNamespace(id=pair, name="Pair", local_path=str(final), remote_path=str(remote))
             controller._Controller__path_pairs_by_id = {pair: item_pair}
             controller._Controller__get_path_pair = lambda value: item_pair if value == pair else None
-            controller._Controller__reconciled_local_path_pair_ids = {pair}
-            controller._Controller__reconciled_remote_path_pair_ids = {pair}
+            controller.scan_authority.local = {pair}
+            controller.scan_authority.remote = {pair}
             controller._Controller__persist.downloaded_file_names = {file_id}
             controller._Controller__persist.downloaded_timestamps = {file_id: 1.0}
             processes = {}
@@ -307,7 +307,7 @@ def test_selected_pending_join_preserves_move_decisions_and_records_gate(tmp_pat
                "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(directory / "missing" if mode == "failing" else directory)}
         reset_private_capture()
         controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id=pair)
-        controller._Controller__reconciled_remote_path_pair_ids.clear()
+        controller.scan_authority.remote.clear()
         builder = controller._Controller__model_builder
         builder.has_verified_complete_staging_remote_identity = MagicMock(
             wraps=builder.has_verified_complete_staging_remote_identity)
@@ -322,7 +322,7 @@ def test_selected_pending_join_preserves_move_decisions_and_records_gate(tmp_pat
         with patch.dict(os.environ, env), patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             updater.update()
             first_moves = controller._Controller__move_from_staging.call_count
-            controller._Controller__reconciled_remote_path_pair_ids.add(pair)
+            controller.scan_authority.remote.add(pair)
             updater.update()
             outcomes.append((first_moves, controller._Controller__move_from_staging.call_count,
                              bool(controller._pending_completions.snapshot().entries), tuple(order),
@@ -399,7 +399,7 @@ def test_selected_pending_join_records_diff_prepublication_deferral(tmp_path):
     pair, name = "pair-b", "pending.bin"
     target = ModelFile.build_file_id(name, pair)
     controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(complete=False, path_pair_id=pair)
-    controller._Controller__reconciled_remote_path_pair_ids.clear()
+    controller.scan_authority.remote.clear()
     local = SystemFile(name, 10, False, is_staging=True, mtime_ns=1)
     local.path_pair_id = pair
     controller._Controller__model_builder.set_local_files([local])

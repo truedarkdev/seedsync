@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Mapping
+from typing import Callable, Mapping
 
 from model import Model, ModelError, ModelFile
 from model.model import ModelFileCommandIdentity as Identity
@@ -98,3 +98,29 @@ class CommandTargets:
 
 
 EMPTY_TARGETS = CommandTargets.publish(None, ())
+
+
+
+class CommandTargetPublication:
+    """Replace identity snapshots atomically after model mutation."""
+
+    def __init__(self, current: Callable[[], Model]) -> None:
+        self._current = current
+        self._snapshot = EMPTY_TARGETS
+
+    def identities(self, file_id: str | None = None) -> tuple[Identity, ...]:
+        return self._snapshot.select(file_id)
+
+    def additions(self, additions: Model, live: Model) -> tuple[Identity, ...] | None:
+        return self._snapshot.additions(additions, live)
+
+    def install(self, identities: tuple[Identity, ...]) -> None:
+        self._snapshot = CommandTargets.publish(self._current().structure_generation, identities)
+
+    def refresh(self) -> None:
+        identities = self._current().rendered_command_identities()
+        assert identities is not None
+        self.install(identities)
+
+    def resolve(self, file_id: str) -> ModelFile | None:
+        return self._snapshot.resolve(self._current(), file_id)

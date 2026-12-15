@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Callable, Protocol
 
 from lftp import LftpError
 from transfer import RcloneTransferError
+from .errors import ControllerError
 
 if TYPE_CHECKING:
     from common import AppProcess, Config, MultiprocessingLogger
@@ -46,7 +47,41 @@ class ProcessShutdown:
     timeout: float = 2
     _closing: bool = field(default=False, init=False)
     prepared: bool = field(default=False, init=False)
+    started: bool = field(default=False, init=False)
+    failed: bool = field(default=False, init=False)
+    startup_error: str | None = field(default=None, init=False)
     _close_lock: LockType = field(default_factory=Lock, init=False, repr=False)
+
+    def activate(self, prepare: Callable[[], None], start: Callable[[], None], record_started: Callable[[], None]) -> None:
+        if self.startup_error is not None:
+            raise ControllerError(self.startup_error)
+        if self._closing:
+            raise ControllerError("Cannot start, controller is shutting down")
+        self.logger.debug("Starting controller")
+        try:
+            prepare()
+            start()
+        except Exception:
+            self.failed = True
+            raise
+        self.started, self.failed = True, False
+        record_started()
+
+    def exit_runtime(
+            self, close_refresh: Callable[[], None], quiesce: Callable[[bool], None], close: Callable[[], None],
+    ) -> None:
+        if not self.begin_close():
+            return
+        self.logger.debug("Exiting controller")
+        close_refresh()
+        allocated = self.prepared or self.started or self.failed
+        try:
+            quiesce(allocated)
+        finally:
+            if allocated:
+                close()
+                self.started = self.failed = False
+                self.logger.info("Exited controller")
 
     @staticmethod
     def start_runtime(

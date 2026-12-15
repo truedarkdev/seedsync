@@ -20,6 +20,7 @@ from system import SystemFile
 
 from common.exclude_patterns import filter_excluded_files
 
+from .scan.authority_state import scan_read
 from .bounded_render import OrdinaryLocalAdditionRender
 from .model_builder import ModelBuilder, _AuthoritativePairBuild
 from .scan.progressive import _ProgressiveScanAccumulator
@@ -391,16 +392,18 @@ def adopt_sources(
         if callable(inventory_completion):
             inventory_completion(local_noop_inventory_completion_ids)
     local_reconciled_ids, remote_reconciled_ids = scan_wave.intake.reconciled_pairs(
-        getattr(controller, "_Controller__reconciled_local_path_pair_ids", ()),
-        getattr(controller, "_Controller__reconciled_remote_path_pair_ids", ()),
+        scan_read(controller, "local", "_Controller__reconciled_local_path_pair_ids", ()),
+        scan_read(controller, "remote", "_Controller__reconciled_remote_path_pair_ids", ()),
         local_replaced=bool(getattr(controller, "_Controller__progressive_local_scan_session_changed", False)),
         remote_replaced=bool(getattr(controller, "_Controller__progressive_remote_scan_session_changed", False)),
     )
     if local_reconciled_ids is not None or remote_reconciled_ids is not None:
-        recorder = getattr(controller, "_record_path_pair_reconciliation", None)
+        recorder = (getattr(getattr(controller, "scan_authority", None), "reconcile", None)
+                    or getattr(controller, "_record_path_pair_reconciliation", None))
         if callable(recorder):
             recorder(local_reconciled_ids, remote_reconciled_ids)
-        token_recorder = getattr(controller, "_record_path_pair_scan_tokens", None)
+        token_recorder = (getattr(getattr(controller, "scan_authority", None), "record_tokens", None)
+                    or getattr(controller, "_record_path_pair_scan_tokens", None))
         if callable(token_recorder):
             token_recorder(scan_wave.drain.local, scan_wave.drain.remote)
     return SourceUpdate(

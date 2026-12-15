@@ -334,6 +334,13 @@ class QueueTrace:
     sink: object
     logger: Logger | None = None
 
+    def decision(self, file_id: str, origin: str, outcome: str, reason: str, *,
+                 dispatch_attempted: bool = False, **details: object) -> None:
+        self.record(file_id, "queue_final_decision", readiness_fields(
+            "final_decision", origin=origin, outcome=outcome, reason=reason,
+            dispatch_attempted=dispatch_attempted, **details,
+        ))
+
     def readiness_enabled(self) -> bool:
         with suppress(Exception):
             return breadcrumb_effectively_enabled(self.sink, "queue.readiness", "info")

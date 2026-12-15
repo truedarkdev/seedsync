@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import time
-from contextlib import contextmanager
-from collections.abc import Callable, Iterator, Sized
+from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Callable, Iterator, Mapping, Sized
+from dataclasses import dataclass
 from datetime import datetime
-from functools import cache
+from functools import cache, partial
+from logging import Logger
 from queue import Queue
+from typing import TYPE_CHECKING
 from common.diagnostic_observation import ObservationLock, diagnostic_section, try_observe, utc_sample_time
 from common.breadcrumb_trace import breadcrumb_effectively_enabled
 from common.performance_diagnostics import (
@@ -18,7 +21,20 @@ from common.root_progress_trace import duration_bucket
 from lftp import LftpJobStatus
 from model import Model
 
+from .command_cleanup import CommandProcesses
 from .controller_persist import ControllerPersist
+from .ownership_census import (
+    OwnershipRoot, build_ownership_census, disabled_ownership_census, ownership_failure_kind,
+    release_ownership_census_working_memory, snapshot_container, unavailable_ownership_census,
+)
+
+if TYPE_CHECKING:
+    from .lftp_operation_owner import LftpOperationOwner
+    from .lftp_status_intake import LftpStatusState
+    from .model_builder import ModelBuilder
+    from .pair_work import PairWork
+    from .transfer_settings import TransferSettings
+
 from .memory_monitor import ControllerMemoryMonitor
 from .poll_trace import record
 
@@ -165,3 +181,136 @@ def sample_memory_and_performance(
             collector.sample_if_due(gauges)
         except Exception:
             pass
+
+
+
+@dataclass(frozen=True)
+class RuntimePressure:
+    """The small state reads made under command and work locks for one sample."""
+
+    queue: Queue
+    work_lock: Callable[[], ObservationLock | None]
+    command_lock: Callable[[], ObservationLock | None]
+    commands: Callable[[], CommandProcesses | None]
+    pair_work: PairWork
+    pending: Callable[[], Sized]
+    deferred: Callable[[], object]
+
+
+@dataclass(frozen=True)
+class TransferPressure:
+    status: LftpStatusState
+    owner: LftpOperationOwner
+    settings: Callable[[], TransferSettings | None]
+    backend_healthy: Callable[[], bool]
+    started: Callable[[], bool]
+    epoch: Callable[[], int]
+
+
+@dataclass(frozen=True)
+class RuntimeCounters:
+    runtime: RuntimePressure
+    transfer: TransferPressure
+    persist: Callable[[], ControllerPersist | None]
+
+    def snapshot(self) -> dict[str, object]:
+        runtime, transfer = self.runtime, self.transfer
+        settings = transfer.settings()
+
+        def dispatch() -> tuple[int, ...] | str:
+            intents, commands = runtime.deferred(), runtime.pair_work.dispatching
+            if not isinstance(intents, Mapping) or not isinstance(commands, set):
+                return "dispatch_state_unavailable"
+            return len(runtime.pending()), len(intents), len(commands)
+
+        def status() -> tuple[int, ...] | str:
+            state = transfer.status
+            return status_counts(
+                state.rows, state.expires_at, transfer.backend_healthy() and state.retry_active is False,
+                state.idle_authoritative is True, transfer.owner.status_future is not None,
+                partial(state.membership_states, epoch=transfer.epoch()),
+            )
+
+        def commands() -> tuple[int, ...] | str:
+            processes = runtime.commands()
+            return (len(processes),) if isinstance(processes, CommandProcesses) else "active_commands_unavailable"
+
+        def operations() -> tuple[int, ...] | str:
+            if transfer.started() is not True or transfer.owner.closing is not False:
+                return "lftp_owner_unavailable"
+            requested = getattr(settings, "requested", None)
+            if type(requested) is not bool:
+                return "lftp_registry_unavailable"
+            return (transfer.owner.operation_count() + int(requested),)
+
+        return runtime_counts(
+            runtime.queue, runtime.work_lock(), runtime.command_lock(), dispatch, status, commands,
+            self.persist(), getattr(settings, "lock", None), operations,
+        )
+
+
+def _builder_memory_roots(live: Model, builder: ModelBuilder) -> tuple[OwnershipRoot, ...]:
+    cached = getattr(builder, "_ModelBuilder__cached_model", None)
+    return (
+        OwnershipRoot("live_model_graph", tuple(live.iter_files())),
+        OwnershipRoot("builder_cached_model_graph",
+                      () if cached is None or cached is live else tuple(cached.iter_files()),
+                      aliases_live_model=cached is live),
+        OwnershipRoot("builder_local_system_file_graph", tuple(builder.local_source_roots_snapshot())),
+        snapshot_container("builder_active_system_file_graph", getattr(builder, "_ModelBuilder__active_files", None)),
+        OwnershipRoot("builder_remote_system_file_graph", tuple(builder.remote_source_roots_snapshot())),
+        builder.active_file_ids_memory_snapshot(),
+        snapshot_container("builder_lftp_statuses", getattr(builder, "_ModelBuilder__lftp_statuses", None)),
+        snapshot_container("builder_extract_statuses", getattr(builder, "_ModelBuilder__extract_statuses", None)),
+        snapshot_container("builder_validation_statuses", getattr(builder, "_ModelBuilder__validation_statuses", None)),
+        snapshot_container("builder_recent_transfer_snapshots", getattr(builder, "_ModelBuilder__recent_live_transfer_snapshots", None)),
+        snapshot_container("builder_retained_transfer_snapshots", getattr(builder, "_ModelBuilder__retained_stopped_transfer_snapshots", None)),
+    )
+
+
+@dataclass(frozen=True)
+class MemoryCensus:
+    config: Callable[[], object]
+    work_lock: Callable[[], AbstractContextManager]
+    model_lock: Callable[[], AbstractContextManager]
+    live_model: Callable[[], Model]
+    builder: Callable[[], ModelBuilder]
+    runtime_containers: Callable[[], tuple[tuple[str, object], ...]]
+
+    def capture_roots(self) -> tuple[OwnershipRoot, ...]:
+        """Retain shallow references in the same Work → Model order as the updater."""
+        with self.work_lock():
+            with self.model_lock():
+                return (*_builder_memory_roots(self.live_model(), self.builder()),
+                        *(snapshot_container(key, value) for key, value in self.runtime_containers()))
+
+    def snapshot(self) -> dict[str, object]:
+        general = getattr(self.config(), "general", None)
+        if getattr(general, "performance_diagnostics_enabled", None) is not True:
+            return disabled_ownership_census()
+        roots: tuple[OwnershipRoot, ...] | None = None
+        try:
+            try:
+                roots = self.capture_roots()
+            except Exception as error:
+                return unavailable_ownership_census("capture_roots", ownership_failure_kind(error))
+            try:
+                return build_ownership_census(roots)
+            except Exception as error:
+                return unavailable_ownership_census("build_census", ownership_failure_kind(error))
+        except Exception as error:
+            return unavailable_ownership_census("build_census", ownership_failure_kind(error))
+        finally:
+            roots = None
+            release_ownership_census_working_memory()
+
+
+def report_remote_worker_failure(status: object, logger: Logger, breadcrumb: Callable[..., None], message: str) -> None:
+    logger.warning(f"Fatal remote scan failure recorded: {message}")
+    status.latest_remote_scan_time = datetime.now()
+    status.latest_remote_scan_failed = True
+    status.latest_remote_scan_error = message
+    breadcrumb(
+        stage="scan", message="remote_scan_failure", details={"error_message": message},
+        event_type="failure", corr_id="remote_scan:aggregate", trace_scope="aggregate",
+    )

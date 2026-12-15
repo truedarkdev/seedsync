@@ -75,8 +75,11 @@ def initial_wait_fields(local_reconciled: bool, remote_reconciled: bool, local_r
     )
 
 
-def record_authority(trace: object, logger: Logger | None, file_id: object, *, event: str, side: str,
-                     outcome: str, fresh: object, covered: object, scan_facts: Mapping[str, object] | None) -> bool:
+def record_authority(
+        trace: object, logger: Logger | None, file_id: object, *, event: str,
+        side: str = "none", outcome: str = "unknown", fresh: object = None, covered: object = None,
+        scan_facts: Mapping[str, object] | None = None,
+) -> bool:
     try:
         if not isinstance(file_id, str) or not breadcrumb_effectively_enabled(trace, AUTHORITY, "info"):
             return False

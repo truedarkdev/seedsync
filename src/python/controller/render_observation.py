@@ -12,6 +12,7 @@ from common.breadcrumb_trace import trace_session_digest
 from model import ModelDiff, ModelError
 from model.file_record import MODEL_FILE_STATE_NAMES
 
+from .scan.authority_state import scan_read
 from . import private_observation
 from .completion_trace import CompletionTrace
 from .active_progress_trace import direct_counter_details
@@ -62,7 +63,7 @@ class RenderObservation:
         if lifecycle_join_enabled:
             try:
                 local_accumulator = getattr(candidate.folders.controller, "_Controller__progressive_local_scan_state", None)
-                authority_tokens = getattr(candidate.folders.controller, "_Controller__scan_authority_tokens", {})
+                authority_tokens = scan_read(candidate.folders.controller, "tokens", "_Controller__scan_authority_tokens", {})
                 local_pair_authority_tokens = authority_tokens.get("local") \
                     if isinstance(authority_tokens, dict) else None
                 local_process = getattr(candidate.folders.controller, "_Controller__local_scan_process", None)

@@ -79,7 +79,7 @@ def test_real_full_scan_producer_reaches_native_force_collector():
     controller._Controller__remote_scan_process = remote
     try:
         with patch.dict("os.environ", {"INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS": "600"}):
-            result = controller.request_full_scan()
+            result = controller.scans.request_full_scan()
         assert result["dispatch"] == "both"
         remote.force_scan.assert_called_once_with(None)
         entries = [entry for entry in collector.snapshot()["entries"] if entry["message"] == "force_scan"]
@@ -111,7 +111,7 @@ def test_full_scan_invokes_the_checked_adapter_even_if_its_binding_changes(monke
     controller = Controller.__new__(Controller)
     controller._Controller__local_scan_process = local
     controller._Controller__remote_scan_process = RemoteAdapter()
-    assert controller.request_full_scan()["dispatch"] == "both"
+    assert controller.scans.request_full_scan()["dispatch"] == "both"
     checked.assert_called_once_with(None)
     replaced.assert_not_called()
     remote.assert_called_once_with(None)

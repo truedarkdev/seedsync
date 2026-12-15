@@ -300,7 +300,7 @@ class ControllerHandler(IHandler):
                 return None, None, guard_response
 
         if file_id is not None:
-            matches = self.__controller.get_model_file_command_identities(file_id)
+            matches = self.__controller.command_targets.identities(file_id)
             if len(matches) != 1:
                 return None, None, HTTPResponse(body="File identity did not match exactly one file", status=400)
             guard_response = self.__check_file_name_safe(matches[0][1])
@@ -308,7 +308,7 @@ class ControllerHandler(IHandler):
                 return None, None, guard_response
             return file_id, matches[0][1], None
 
-        model_file_identities = self.__controller.get_model_file_command_identities()
+        model_file_identities = self.__controller.command_targets.identities()
         if path_pair_id is not None:
             matches = [
                 identity for identity in model_file_identities
@@ -471,7 +471,7 @@ class ControllerHandler(IHandler):
         return HTTPResponse(body=callback.error, status=callback.error_code)
 
     def __handle_action_full_scan(self) -> HTTPResponse:
-        result = self.__controller.request_full_scan()
+        result = self.__controller.scans.request_full_scan()
         # A 202 confirms only that both existing scanners accepted the request;
         # their owners report scan completion asynchronously.
         reason = result.get("reason")

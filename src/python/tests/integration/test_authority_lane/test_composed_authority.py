@@ -252,7 +252,7 @@ class TestConfiguredPairAuthorityComposition(unittest.TestCase):
                 reconciliation_events: list[
                     tuple[set[str | None] | None, set[str | None] | None]
                 ] = []
-                original_record_reconciliation = controller._record_path_pair_reconciliation
+                original_record_reconciliation = controller.scan_authority.reconcile
 
                 def record_reconciliation(
                         local_ids: set[str | None] | None,
@@ -264,7 +264,7 @@ class TestConfiguredPairAuthorityComposition(unittest.TestCase):
                     ))
                     original_record_reconciliation(local_ids, remote_ids)
 
-                controller._record_path_pair_reconciliation = record_reconciliation
+                controller.scan_authority.reconcile = record_reconciliation
                 controller.start()
 
                 self.assertTrue(local_scanner.first_scan_started.wait(1.0))

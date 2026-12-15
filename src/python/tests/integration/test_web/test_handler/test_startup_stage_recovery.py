@@ -271,7 +271,7 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
             scanner.run_init()
         selected_scan(peer, *scanners[1:])
         drive_until(lambda: recovered(peer))
-        assert not controller.is_path_pair_reconciled(pair)
+        assert not controller.scans.reconciled(pair)
         with ThreadPoolExecutor(max_workers=1) as processing, ThreadPoolExecutor(max_workers=1) as http:
             assert _settle_request(http.submit(post, "peer", peer_id), controller.process).status_code == 200
             show_peer_bytes(15)
@@ -315,7 +315,7 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
                         with patch.object(os, "scandir", side_effect=deny_final):
                             selected_scan(pair, scanners[1])
                         controller.process()
-                        assert not controller.is_path_pair_reconciled(pair)
+                        assert not controller.scans.reconciled(pair)
                         reads = controller._Controller__updater.startup_stage_reads
                         release.set()
                         reads._work[pair].reading[1].result(timeout=2)
@@ -405,7 +405,7 @@ def test_held_startup_stage_read_survives_scheduled_local_scan_churn(tmp_path):
 
             def newer_local_completion():
                 token = current_local_token()
-                return token is not None and token[1] >= local_generation + 2 and controller.is_path_pair_reconciled(pair)
+                return token is not None and token[1] >= local_generation + 2 and controller.scans.reconciled(pair)
 
             drive_until(newer_local_completion)
             assert remote_token is not None and remote_state.completed_pair_token(pair) == remote_token
@@ -494,7 +494,7 @@ def test_prepared_nested_stage_recovery_rechecks_checkpoint_authority(tmp_path, 
             scanner.run_init()
             scanner.run_loop()
         controller.process()
-        assert controller.is_path_pair_reconciled(pair)
+        assert controller.scans.reconciled(pair)
         builder = controller._Controller__model_builder
         sources = [root for root in builder.remote_source_roots_snapshot() if root.path_pair_id == pair]
         folder = builder.get_remote_source_root(ModelFile.build_file_id("episode", pair))

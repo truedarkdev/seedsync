@@ -54,8 +54,8 @@ class TestControllerCommandIdentities(unittest.TestCase):
 
         with patch("copy.deepcopy", side_effect=AssertionError), \
                 patch.object(ModelFile, "detached_snapshot", side_effect=AssertionError):
-            controller._refresh_model_file_command_identities_locked()
-            identities = controller.get_model_file_command_identities()
+            controller.command_targets.refresh()
+            identities = controller.command_targets.identities()
 
         self.assertEqual(2001, len(identities))
         self.assertIn((root.file_id, root.name, root.path_pair_id), identities)
@@ -71,7 +71,7 @@ class TestControllerCommandIdentities(unittest.TestCase):
         model = Model()
         model.add_file(root)
         controller = self._controller_for_model(model)
-        controller._refresh_model_file_command_identities_locked()
+        controller.command_targets.refresh()
 
         class FailingLock:
             def __enter__(self):
@@ -84,7 +84,7 @@ class TestControllerCommandIdentities(unittest.TestCase):
 
         self.assertEqual(
             ((root.file_id, root.name, root.path_pair_id),),
-            controller.get_model_file_command_identities(),
+            controller.command_targets.identities(),
         )
 
     def test_exact_lookup_uses_the_published_index_without_iterating_any_rows(self):
@@ -103,12 +103,12 @@ class TestControllerCommandIdentities(unittest.TestCase):
         model.add_file(root)
         controller = self._controller_for_model(model)
         records = Rows(model.rendered_command_identities())
-        controller._install_owner_model_file_command_identities_locked(records)
+        controller.command_targets.install(records)
         records.published = True
         self.assertEqual(((selected.file_id, "child", "pair"),),
-                         controller.get_model_file_command_identities(selected.file_id))
-        self.assertEqual((), controller.get_model_file_command_identities("missing"))
-        self.assertIs(selected, controller._Controller__find_command_model_file(selected.file_id))
+                         controller.command_targets.identities(selected.file_id))
+        self.assertEqual((), controller.command_targets.identities("missing"))
+        self.assertIs(selected, controller.command_targets.resolve(selected.file_id))
 
     def test_owner_additions_splice_exact_command_order_with_large_unrelated_model(self):
         def make_root(name, pair):
@@ -128,7 +128,7 @@ class TestControllerCommandIdentities(unittest.TestCase):
         standing = model.get_file(ModelFile.build_file_id("entry-100", "source"))
         standing_publication = model.published_file(standing.file_id)
         controller = self._controller_for_model(model)
-        controller._refresh_model_file_command_identities_locked()
+        controller.command_targets.refresh()
         scoped_render = Model()
         for name in ("entry-050-a", "entry-050-b", "entry-150-a"):
             scoped_render.add_file(make_root(name, "source"))
@@ -136,34 +136,34 @@ class TestControllerCommandIdentities(unittest.TestCase):
         plan = model.prepare_owner_additions(scoped_render, frozenset(scoped_render.get_file_ids()), 0)
         self.assertIsNotNone(plan)
         expected = plan.shape.rendered_command_identities()
-        identities = controller._prepare_owner_command_additions(scoped_render, model)
+        identities = controller.command_targets.additions(scoped_render, model)
         self.assertEqual(identities, expected)
         self.assertEqual(len(identities), 606)
         self.assertTrue(model.owner_additions_current(plan))
 
         model.install_prevalidated_owner_additions(plan)
-        controller._install_owner_model_file_command_identities_locked(identities)
+        controller.command_targets.install(identities)
         self.assertEqual(model.tree_file_count, 606)
-        self.assertEqual(controller.get_model_file_command_identities(), expected)
+        self.assertEqual(controller.command_targets.identities(), expected)
         self.assertIs(model.get_file(standing.file_id), standing)
         self.assertIs(model.published_file(standing.file_id), standing_publication)
         model.add_file(make_root("later", "source"))
-        self.assertIsNone(controller._prepare_owner_command_additions(scoped_render, model))
+        self.assertIsNone(controller.command_targets.additions(scoped_render, model))
 
     def test_refresh_replaces_snapshot_after_model_publication(self):
         first = ModelFile("first", False)
         model = Model()
         model.add_file(first)
         controller = self._controller_for_model(model)
-        controller._refresh_model_file_command_identities_locked()
+        controller.command_targets.refresh()
 
         second = ModelFile("second", False)
         model.add_file(second)
-        controller._refresh_model_file_command_identities_locked()
+        controller.command_targets.refresh()
 
         self.assertCountEqual(
             tuple((file.file_id, file.name, file.path_pair_id) for file in model.iter_files_by_id()),
-            controller.get_model_file_command_identities(),
+            controller.command_targets.identities(),
         )
 
     def test_exact_named_descendant_uses_current_root_without_scanning_other_trees(self):
@@ -178,13 +178,13 @@ class TestControllerCommandIdentities(unittest.TestCase):
             model.add_file(root)
             selected = child
         controller = self._controller_for_model(model)
-        controller._refresh_model_file_command_identities_locked()
+        controller.command_targets.refresh()
         target = selected.file_id
         with patch.object(model, "iter_files_by_id", side_effect=AssertionError("unrelated trees were scanned")):
-            self.assertIs(selected, controller._Controller__find_command_model_file(target))
+            self.assertIs(selected, controller.command_targets.resolve(target))
 
         model.remove_file(selected.parent.file_id)
-        self.assertIsNone(controller._Controller__find_command_model_file(target))
+        self.assertIsNone(controller.command_targets.resolve(target))
 
     def test_duplicate_rendered_identity_uses_established_lookup_order(self):
         model = Model()
@@ -199,10 +199,10 @@ class TestControllerCommandIdentities(unittest.TestCase):
         root.add_child(alias)
         model.add_file(root)
         controller = self._controller_for_model(model)
-        controller._refresh_model_file_command_identities_locked()
+        controller.command_targets.refresh()
         self.assertEqual(leaf.file_id, alias.file_id)
-        self.assertEqual((), controller.get_model_file_command_identities(leaf.file_id))
-        self.assertIs(alias, controller._Controller__find_command_model_file(leaf.file_id))
+        self.assertEqual((), controller.command_targets.identities(leaf.file_id))
+        self.assertIs(alias, controller.command_targets.resolve(leaf.file_id))
 
     def test_named_file_identity_keeps_the_exact_json_encoding(self):
         for path, pair in (("film/日本語😀.mkv", "Ä"), ('folder/"quote".bin', 'one\\two'), ("\n\t", "")):

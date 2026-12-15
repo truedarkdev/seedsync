@@ -51,7 +51,7 @@ class PerformanceDiagnosticsHandler(IHandler):
         if limit is not None and (limit < 1 or limit > self.__context.performance_diagnostics.retention_depth):
             return HTTPResponse(body="limit is outside the retained sample bounds", status=400)
         payload = self.__context.performance_diagnostics.snapshot(since_sequence, limit)
-        payload["runtime_counts"] = self.__controller.get_performance_diagnostic_runtime_counts()
+        payload["runtime_counts"] = self.__controller.runtime_counters.snapshot()
         breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
         health_snapshot = getattr(breadcrumb_trace, "performance_diagnostic_health_snapshot", None)
         if callable(health_snapshot):
@@ -79,7 +79,7 @@ class PerformanceDiagnosticsHandler(IHandler):
         return self.__json_response({"status": "reset"})
 
     def __ownership(self) -> HTTPResponse:
-        return self.__json_response(self.__controller.get_memory_ownership_census())
+        return self.__json_response(self.__controller.memory_census.snapshot())
 
     def __export(self) -> HTTPResponse:
         # Export has no caller-supplied selectors and therefore cannot cause

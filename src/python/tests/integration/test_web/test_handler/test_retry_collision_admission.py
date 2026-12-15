@@ -82,7 +82,7 @@ def test_held_retry_collision_sidecar_read_keeps_peer_http_queue_and_progress_li
             scan.run_init()
             scan.run_loop()
         controller.process()
-        assert all(controller.is_path_pair_reconciled(pair) for pair in roots)
+        assert all(controller.scans.reconciled(pair) for pair in roots)
         assert controller._Controller__model.get_file(target).state is ModelFile.State.MOVE_FAILED
         assert builder.has_verified_staging_collision_remote_identity(target)
 
