@@ -7,7 +7,7 @@ from pathlib import Path
 from webtest import TestApp
 
 from common.breadcrumb_trace import opaque_trace_correlation
-from controller import Controller
+from controller import Controller, ModelBuilder
 from controller.archive_trace import ArchiveTrace
 from tests.integration.test_web.test_web_app import BaseTestWebApp
 
@@ -16,6 +16,7 @@ class TestBreadcrumbTraceHandler(BaseTestWebApp):
     def _make_move_probe(self):
         controller = Controller.__new__(Controller)
         controller._Controller__context = self.context
+        controller._Controller__model_builder = ModelBuilder()
         controller._Controller__local_scan_process = None
         controller._Controller__archive_trace = ArchiveTrace(self.context.logger, "controller")
         controller._Controller__archive_trace.selector = None
