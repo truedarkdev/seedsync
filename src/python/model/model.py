@@ -890,6 +890,14 @@ class Model:
     def active_progress_overlay(self, file_id: str) -> Optional[ActiveProgressOverlay]:
         return self.__active_progress_overlays.get(file_id)
 
+    def single_active_progress_owner(self) -> Optional[tuple[str, ActiveProgressOverlay]]:
+        """Return the sole owned counter when an empty poll has no row to identify it."""
+        if len(self.__active_progress_overlay_job_identities) != 1:
+            return None
+        key = next(iter(self.__active_progress_overlay_job_identities))
+        overlay = self.__active_progress_overlays.get(key)
+        return None if overlay is None else (key, overlay)
+
     def active_progress_overlays_snapshot(self) -> Dict[str, ActiveProgressOverlay]:
         """Return a value snapshot for an atomic replacement transaction."""
         return dict(self.__active_progress_overlays)

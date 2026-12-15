@@ -15638,6 +15638,29 @@ class TestModelUpdater(unittest.TestCase):
         self.assertTrue(builder.has_changes())
         builder.build_model.assert_not_called()
 
+    def test_progress_trace_does_not_copy_all_overlays_after_retention(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                builder, controller, model = self._active_projection_fixture()
+                controller._Controller__context.breadcrumb_trace = BreadcrumbTraceCollector(
+                    lambda: enabled, policy={"default": "off", "rules": {"model.progress": "debug"}},
+                )
+                controller._take_lftp_status_poll_correlation = MagicMock(return_value="lftp-poll:0123456789abcdef")
+                retain = builder.record_read_only_lftp_root_counter_overlays
+                full_read = MagicMock(side_effect=AssertionError("diagnostics copied every owner"))
+
+                def retained(rows):
+                    result = retain(rows)
+                    model.active_progress_overlays_snapshot = full_read
+                    return result
+
+                builder.record_read_only_lftp_root_counter_overlays = MagicMock(side_effect=retained)
+                ModelUpdater(controller).update()
+                builder.record_read_only_lftp_root_counter_overlays.assert_called_once()
+                full_read.assert_not_called()
+                self.assertEqual(26, model.active_progress_overlay("root").transferred_size)
+                builder.build_model.assert_not_called()
+
     def test_held_counter_projection_allows_disjoint_published_model_read(self):
         from concurrent.futures import ThreadPoolExecutor
 

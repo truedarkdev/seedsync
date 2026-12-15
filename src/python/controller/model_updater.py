@@ -101,7 +101,7 @@ from .delete.auto_purge import AutoPurgeCandidates
 from .completion_trace import CompletionTrace
 from .child_trace import ChildTrace, ChildTraceHistory
 from .stage_publication import request_final_move_scan
-from .active_progress_trace import ActiveProgressTrace
+from .active_progress_trace import ActiveProgressTrace, direct_counter_details, retiring_counter
 from . import poll_trace
 from .direct_progress import CounterPoll, DirectProgress
 from .active_progress_publication import (
@@ -1450,25 +1450,6 @@ def _record_lftp_poll_join_breadcrumb(
         )
     except Exception:
         pass
-
-
-def _progress_counter_bucket(value: object) -> str:
-    """Return a fixed bucket for a progress counter without retaining bytes."""
-    if type(value) is not int or value < 0:
-        return "none"
-    if value == 0:
-        return "0"
-    if value <= 9:
-        return "1-9"
-    if value <= 24:
-        return "10-24"
-    if value <= 49:
-        return "25-49"
-    if value <= 74:
-        return "50-74"
-    if value <= 99:
-        return "75-99"
-    return "100"
 
 
 _LFTP_STATUS_TRACE_CATEGORY = "transfer.lftp"
@@ -6682,6 +6663,11 @@ class ModelUpdater:
             return (controller._Controller__model is model and
                     getattr(controller, "_Controller__progress_publication_epoch", 0) == lftp_status_publication_epoch)
 
+        retired_counter = None
+        if not lftp_statuses and fresh_healthy_status and \
+                _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
+            with suppress(Exception):
+                retired_counter = retiring_counter(model, controller._Controller__model_lock)
         direct = DirectProgress()
         direct.publish(
             model, model_builder, controller._Controller__model_lock,
@@ -6690,8 +6676,6 @@ class ModelUpdater:
             known=model_contains_root,
             stopped=getattr(controller, "_Controller__is_explicitly_stopped", lambda name, pair: False),
             current=current_publication, lifecycle=overlay_lifecycle_epoch,
-            trace_empty=not lftp_statuses and fresh_healthy_status and
-            _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"),
         )
         if private_target:
             with private_observation.observe_phase(private_target, "terminal_overlay_admission"):
@@ -8757,99 +8741,14 @@ class ModelUpdater:
                 }
                 if peer_keys:
                     publish_progressive_roots(peer_keys, after_full_build=True)
-        # Capture direct-overlay lineage only after the authoritative model
-        # adoption/replacement boundary above. A fresh scan may retire the
-        # status row and replace the base after direct publication; recording
-        # the earlier overlay snapshot would hide that causal regression.
+        # Observe only the settled model, since adoption may replace the direct publication.
         if _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
-            final_overlays: dict[str, ActiveProgressOverlay] = {}
-            final_base_counters: dict[str, tuple[object, object]] = {}
-            with controller._Controller__model_lock:
-                try:
-                    snapshot = controller._Controller__model.active_progress_overlays_snapshot()
-                    if isinstance(snapshot, dict):
-                        final_overlays = snapshot
-                except AttributeError:
-                    final_overlays = {}
-                if direct.target is not None:
-                    try:
-                        final_file = controller._Controller__model.get_file(direct.target)
-                        final_base_counters[direct.target] = (
-                            getattr(final_file, "transferred_size", None),
-                            getattr(final_file, "download_progress", None),
-                        )
-                    except (AttributeError, ModelError):
-                        pass
-            comparison_target_file_id = direct.target
-            comparison_prior_overlays = direct.published or direct.prior or direct.retired
-            comparison_job_identities = direct.jobs
-            target_overlay_before = (
-                comparison_prior_overlays.get(comparison_target_file_id)
-                if comparison_target_file_id is not None else None
-            )
-            target_overlay_after = (
-                final_overlays.get(comparison_target_file_id)
-                if comparison_target_file_id is not None else None
-            )
-            prior_base = direct.base.get(comparison_target_file_id, (None, None))
-            final_base = final_base_counters.get(comparison_target_file_id, (None, None))
-            prior_source = (
-                "overlay" if target_overlay_before is not None else
-                "base" if comparison_target_file_id in direct.base else "unknown"
-            )
-            new_source = (
-                "overlay" if target_overlay_after is not None else
-                "base" if comparison_target_file_id in final_base_counters else "unknown"
-            )
-            prior_counter = getattr(target_overlay_before, "transferred_size", prior_base[0])
-            new_counter = getattr(target_overlay_after, "transferred_size", final_base[0])
-            prior_percent = getattr(target_overlay_before, "download_progress", prior_base[1])
-            new_percent = getattr(target_overlay_after, "download_progress", final_base[1])
-            if type(prior_counter) is int and type(new_counter) is int:
-                monotonic_relation = (
-                    "advance" if new_counter > prior_counter else
-                    "regress" if new_counter < prior_counter else "same"
+            with suppress(Exception):
+                _record_progress_lineage(
+                    controller, lftp_status_poll_correlation, "direct_root_counter_publish",
+                    direct_counter_details(direct, controller._Controller__model_lock,
+                                           lambda: controller._Controller__model, retired_counter),
                 )
-            elif target_overlay_before is None and target_overlay_after is not None:
-                monotonic_relation = "advance"
-            else:
-                monotonic_relation = "unknown"
-            job_match = None
-            epoch_match = None
-            if comparison_target_file_id is not None:
-                if direct.outcome == "job_identity":
-                    job_match = False
-                elif direct.outcome == "accepted" and comparison_target_file_id in comparison_job_identities:
-                    job_match = True
-                if direct.outcome == "lifecycle_epoch":
-                    epoch_match = False
-                elif direct.outcome == "accepted" and comparison_target_file_id in comparison_job_identities:
-                    epoch_match = True
-            direct_relation_details = {
-                "target_correlation": (
-                    "model-target:{}".format(opaque_trace_correlation(comparison_target_file_id))
-                    if comparison_target_file_id is not None else None
-                ),
-                "prior_source": prior_source,
-                "new_source": new_source,
-                "destination": new_source,
-                "prior_counter_bucket": _progress_counter_bucket(prior_counter),
-                "new_counter_bucket": _progress_counter_bucket(new_counter),
-                "prior_percent_bucket": _progress_counter_bucket(prior_percent),
-                "new_percent_bucket": _progress_counter_bucket(new_percent),
-                "monotonic_relation": monotonic_relation,
-                "job_match": job_match,
-                "epoch_match": epoch_match,
-            }
-            _record_progress_lineage(
-                controller, lftp_status_poll_correlation, "direct_root_counter_publish",
-                {
-                    "outcome": direct.outcome,
-                    "active_scan_equivalence": "model_owned",
-                    **direct_relation_details,
-                    **direct.timing,
-                },
-            )
         if selected_pending_join is not None and selected_pending is not None:
             selected_pending_id = selected_pending[0]
             with private_observation.observe_phase(selected_pending_id, "terminal_pending_outcome"):
@@ -8930,8 +8829,8 @@ class ModelUpdater:
                     publication_flow_ids = _queue_flow_ids_for_files(
                         controller,
                         lifecycle_publication_subject_ids or (
-                            [direct.target]
-                            if isinstance(direct.target, str) else []
+                            [direct.target] if direct.target is not None else
+                            [retired_counter[0]] if retired_counter is not None else []
                         ),
                     )
                     correlation = "model_version:{}".format(model_version)

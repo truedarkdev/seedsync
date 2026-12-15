@@ -6,8 +6,9 @@ from itertools import chain, islice
 import time
 
 from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_correlation
+from common.root_progress_trace import duration_bucket
 from lftp import LftpJobStatus
-from model import ModelFile
+from model import ModelError, ModelFile
 
 
 CATEGORY = "model.progress.owners"
@@ -27,6 +28,89 @@ def _relation(before, after):
     if before is None or after is None:
         return "unknown"
     return "advance" if after > before else "regress" if after < before else "same"
+
+
+def _progress_counter_bucket(value: object) -> str:
+    """Return a fixed bucket for a progress counter without retaining bytes."""
+    if type(value) is not int or value < 0:
+        return "none"
+    if value == 0:
+        return "0"
+    if value <= 9:
+        return "1-9"
+    if value <= 24:
+        return "10-24"
+    if value <= 49:
+        return "25-49"
+    if value <= 74:
+        return "50-74"
+    if value <= 99:
+        return "75-99"
+    return "100"
+
+
+def _final_counter(key, lock, model_reader):
+    """Trace one root without waiting behind or copying another owner's state."""
+    if key is None or not lock.acquire(False):
+        return "unknown", None, None
+    try:
+        model = model_reader()
+        overlay = model.active_progress_overlay(key)
+        if overlay is not None:
+            return "overlay", overlay.transferred_size, overlay.download_progress
+        file = model.get_file(key)
+        return "base", file.transferred_size, file.download_progress
+    except (AttributeError, ModelError):
+        return "unknown", None, None
+    finally:
+        lock.release()
+
+
+def retiring_counter(model, lock):
+    """An empty poll has no row to identify its prior owner."""
+    if not lock.acquire(False):
+        return None
+    try:
+        return model.single_active_progress_owner()
+    finally:
+        lock.release()
+
+
+def direct_counter_details(attempt, lock, model_reader, retired=None):
+    if attempt.target is None and retired is not None:
+        key, prior = retired
+    else:
+        key = attempt.target
+        prior = (attempt.published or attempt.prior).get(key)
+    if prior is not None:
+        source, before, percent = "overlay", prior.transferred_size, prior.download_progress
+    else:
+        source = "base" if key in attempt.base else "unknown"
+        before, percent = attempt.base.get(key, (None, None))
+    destination, after, final_percent = _final_counter(key, lock, model_reader)
+    relation = _relation(_counter(before), _counter(after))
+    if relation == "unknown" and prior is None and destination == "overlay":
+        relation = "advance"
+    timing = {}
+    if attempt.wait_ms is not None:
+        timing["lock_wait_duration_bucket"] = duration_bucket(attempt.wait_ms)
+    if attempt.publish_ms is not None:
+        timing["publish_duration_bucket"] = duration_bucket(attempt.publish_ms)
+    matched = True if attempt.accepted and key in attempt.jobs else None
+    return {
+        "outcome": attempt.outcome,
+        "active_scan_equivalence": "model_owned",
+        "target_correlation": "model-target:{}".format(opaque_trace_correlation(key)) if key is not None else None,
+        "prior_source": source, "new_source": destination, "destination": destination,
+        "prior_counter_bucket": _progress_counter_bucket(before),
+        "new_counter_bucket": _progress_counter_bucket(after),
+        "prior_percent_bucket": _progress_counter_bucket(percent),
+        "new_percent_bucket": _progress_counter_bucket(final_percent),
+        "monotonic_relation": relation,
+        "job_match": False if key is not None and attempt.outcome == "job_identity" else matched,
+        "epoch_match": False if key is not None and attempt.outcome == "lifecycle_epoch" else matched,
+        **timing,
+    }
 
 
 def _poll(value):

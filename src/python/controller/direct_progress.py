@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 import time
 from typing import ContextManager, TYPE_CHECKING
 
-from common.root_progress_trace import duration_bucket
 from lftp import LftpJobStatus
 from model import ActiveProgressOverlay, Model, ModelError
 
@@ -43,12 +42,12 @@ class DirectProgress:
     base: dict[str, tuple[object, object]] = field(default_factory=dict)
     published: _Overlays = field(default_factory=dict)
     jobs: _Jobs = field(default_factory=dict)
-    retired: _Overlays = field(default_factory=dict)
     target: str | None = None
     preserve: set[str] = field(default_factory=set)
     reconcile: bool = False
     clear_pending: bool = False
-    timing: dict[str, object] = field(default_factory=dict)
+    wait_ms: int | None = None
+    publish_ms: int | None = None
 
     @property
     def accepted(self) -> bool:
@@ -86,23 +85,10 @@ class DirectProgress:
     def publish(
             self, model: Model, builder: ModelBuilder, lock: ContextManager, poll: CounterPoll, *,
             known: Callable[[str], bool], stopped: Callable[[str, str | None], bool],
-            current: Callable[[], bool], lifecycle: Callable[[str], object], trace_empty: bool,
+            current: Callable[[], bool], lifecycle: Callable[[str], object],
     ) -> None:
         if not poll.fresh:
             return
-        if not poll.rows and trace_empty:
-            # Empty polls have no candidate. Capture the old single root for diagnostics only.
-            try:
-                with lock:
-                    overlays = model.active_progress_overlays_snapshot()
-                    jobs = model.active_progress_overlay_job_identities_snapshot()
-                if isinstance(overlays, dict) and isinstance(jobs, dict):
-                    targets = overlays.keys() & jobs.keys()
-                    if len(targets) == 1:
-                        self.target = next(iter(targets))
-                        self.retired = overlays
-            except Exception:
-                pass
         try:
             if builder.has_only_live_progress_with_active_scan() is not True:
                 return
@@ -118,7 +104,7 @@ class DirectProgress:
             with lock:
                 self._capture(model)
                 acquired = time.monotonic_ns()
-                self.timing["lock_wait_duration_bucket"] = duration_bucket((acquired - started) // 1_000_000)
+                self.wait_ms = (acquired - started) // 1_000_000
                 refusal = direct_root_status_rejection(poll.rows, len(poll.raw), poll.raw_count)
                 if refusal is not None:
                     self.outcome = refusal
@@ -180,9 +166,7 @@ class DirectProgress:
             # cannot see the previous raw base between two validated counters.
             self.clear_pending = not stale and not self.accepted
             if acquired is not None:
-                self.timing["publish_duration_bucket"] = duration_bucket(
-                    (time.monotonic_ns() - acquired) // 1_000_000,
-                )
+                self.publish_ms = (time.monotonic_ns() - acquired) // 1_000_000
 
     def _retain(self, model: Model, builder: ModelBuilder, overlays: _Overlays) -> None:
         snapshot = model.active_progress_overlays_snapshot()
