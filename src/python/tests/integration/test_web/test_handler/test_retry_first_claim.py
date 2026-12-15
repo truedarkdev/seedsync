@@ -399,7 +399,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         not ancestor_scan or not previous_removal.exists()):
                     frames = [frame.function for frame in inspect.stack(context=0)]
                     if "reject_nested_mounts_or_reparse_points" in frames or (
-                            artifact_walk and "__source_has_lftp_temp_artifact" in frames):
+                            artifact_walk and "_admissible_stage" in frames):
                         if first_walk_rename and "begin_comparison" not in frames:
                             return native_scandir(path)
                         if not artifact_walk:

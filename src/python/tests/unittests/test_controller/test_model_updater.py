@@ -18980,6 +18980,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual({file_id}, controller._Controller__persist.downloaded_file_names)
         self.assertEqual("downloaded", Controller._model_record_visible_state(model.get_file(file_id)))
         self.assertNotIn(file_id, controller._root_retries.deferred)
+        self.assertFalse(any("failed staging move" in call.args[0] for call in controller.logger.warning.call_args_list))
 
     def test_completed_move_settles_once_when_the_active_scan_request_fails(self):
         controller = self._make_v092_pending_completion_controller()

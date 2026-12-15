@@ -2,24 +2,29 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
+from dataclasses import dataclass
+import errno
 from functools import partial
 from logging import Logger
 import os
 import sys
-from typing import Callable, Protocol, TypeVar
+from typing import Callable, Protocol, TypeVar, TYPE_CHECKING
 
 from common.breadcrumb_trace import breadcrumb_effectively_enabled, opaque_trace_correlation
 from model import ModelFile
-from system import SystemFile
 
 from . import collision_claim, directory_merge, placement_publication as publication, retirement_journal
 from .archive_trace import MoveReport
+from .child_placement import ChildPlacementSource, MergeLeafOffer
+from .child_placement_retries import ChildPlacementRetries
 from .collision_work import CollisionWork
 from .move_copy_ownership import AutomaticCopyPlacement, MoveCopyAttempt
 from .native_child_placement import (
     NativeChildAttempt, NativeChildPlacement, NativeChildRecovery, NativeChildScanFence, NativeChildScope, NativeChildStep,
 )
-from .placement_boundary import ChildPublicationBoundary, ManualRetryMove
+from .placement_boundary import ChildPublicationBoundary, ManualRetryMove, PlacementFence
+from .placement_commands import PlacementCommandScope
 from .placement_observation import LocalMovePublication, _MoveMutationTracker
 from .retry_collision_admission import (
     collision_leaf_destination, collision_sources, collision_sources_match, equivalent_leaf, held_collision_leaf_matches,
@@ -27,8 +32,13 @@ from .retry_collision_admission import (
 from .retry_move import MoveFromStagingResult, RetiredRetryCollision, RetryCollisionSettlement
 from .retry_root_proof import RetryStageRename
 from .scan import ScannerProcess
-from .placement_artifacts import StagingArtifactScope, staging_artifacts_present
+from .placement_artifacts import StagingArtifactScope, source_has_artifact, staging_artifacts_present
+from .scan.scanner_process import force_scan_with_caller
 from .settled_copy_recovery import CopyRecoveryPaths
+from .storage_geometry import ensure_placement_parent
+
+if TYPE_CHECKING:
+    from .model_builder import ModelBuilder
 
 
 _Owner = TypeVar("_Owner")
@@ -48,8 +58,60 @@ class RetryMergeClaim(Protocol):
                  merge_roots: tuple[str, str] | None = None) -> bool: ...
 
 
+class DirectoryMergeBoundary(publication.PublicationFence, Protocol):
+    def bind_merge_namespace(self, current: Callable[[], bool]) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class NativeMergeAdmission:
+    bind_fence: Callable[[PlacementCommandScope], PlacementFence]
+    child_source: Callable[[str, str, str], ChildPlacementSource | None]
+
+
+class FinalizeMergeLeaf(Protocol):
+    def __call__(self, root: str, relative: str, pair_id: str, /, *,
+                 expected_stage_source: ChildPlacementSource | None) -> MoveFromStagingResult: ...
+
+
+@dataclass(frozen=True, slots=True)
+class NativeMergeOffer:
+    pair_id: str
+    candidate: MergeLeafOffer
+    source: ChildPlacementSource | None = None
+
+    def submit(
+            self, owners: NativeChildRecovery[_Owner], retries: ChildPlacementRetries, failure_limit: int,
+            stopped: Callable[[str], bool], finalize: FinalizeMergeLeaf,
+    ) -> MoveFromStagingResult:
+        leaf, plan = self.candidate.leaf, self.candidate.plan
+        if not owners.owns_merge_plan(self.pair_id, plan) or plan.remaining.get(leaf.relative) is not leaf:
+            return MoveFromStagingResult.DEFERRED
+        if plan.scope.leaf_is_stopped(leaf.source, stopped):
+            owners.finish_merge_plan(self.pair_id, plan)
+            return MoveFromStagingResult.DEFERRED
+        child_id = ModelFile.build_file_id(plan.root + "/" + leaf.relative, self.pair_id)
+        if retries.failures(child_id) >= failure_limit:
+            owners.finish_merge_plan(self.pair_id, plan)
+            return MoveFromStagingResult.FAILED
+        outcome = finalize(plan.root, leaf.relative, self.pair_id, expected_stage_source=self.source)
+        if outcome in (MoveFromStagingResult.FAILED, MoveFromStagingResult.CONFLICT):
+            owners.finish_merge_plan(self.pair_id, plan)
+            return outcome
+        return MoveFromStagingResult.DEFERRED
+
+
 def _bounded_count(value: int, limit: int) -> int:
     return max(0, min(value, limit)) if type(value) is int else 0
+
+
+def request_final_move_scan(scanner: ScannerProcess, pair_id: str | None, logger: Logger, *, caller: str = "final_move") -> None:
+    scope = () if pair_id is None else (pair_id,)
+    try:
+        force_scan_with_caller(scanner, *scope, caller=caller)
+    except Exception:
+        # A committed move fence remains eligible for periodic scans.
+        with suppress(Exception):
+            logger.warning("Could not request an immediate Local scan after completed placement", exc_info=True)
 
 
 def cleanup_empty_retired_claims(config: str | None, parent: str, logger: Logger, trace: object) -> None:
@@ -252,23 +314,44 @@ class StagePublication:
 
     def plan_merge(
             self, owners: NativeChildRecovery[_Owner], claim: collision_claim.CollisionClaim | None,
-            peers: Callable[[], tuple[str | None, ...]], remote_source: Callable[[], SystemFile | None],
-    ) -> directory_merge.NativeMergePlan | directory_merge.MergePreflight | None:
+            peers: Callable[[], tuple[str | None, ...]], builder: ModelBuilder, boundary: DirectoryMergeBoundary,
+            stopped: Callable[[str], bool], native: NativeMergeAdmission | None = None,
+    ) -> directory_merge.MergeCommit | NativeMergeOffer | None:
         if self.pending_final is not None or self.copy_placement is None or self.pair_id is None:
             return None
         plan = owners.merge_plan(self.pair_id, self.name)
         if plan is not None:
-            if (self.source, self.final) == (plan.scope.source, plan.scope.final):
-                return plan
+            scope = plan.scope
+            if (self.source, self.final, self.staging_root, self.final_root) == (
+                    scope.source, scope.final, scope.staging_root, scope.final_root):
+                return NativeMergeOffer(self.pair_id, MergeLeafOffer(plan, next(iter(plan.remaining.values()))))
             owners.finish_merge_plan(self.pair_id, plan)
-        return directory_merge.prepare_merge(
-            self.name, self.source, self.final, self.staging_root, self.final_root, peers, remote_source,
+        proof = directory_merge.prepare_merge(
+            self.name, self.source, self.final, self.staging_root, self.final_root, peers,
+            lambda: builder.get_remote_source_root(self.file_id),
             self.copy_placement, claim,
         )
+        if proof is None:
+            return None
+        if native is not None:
+            fence = native.bind_fence(PlacementCommandScope(self.name, self.name, self.pair_id))
+            plan = proof.native_plan(fence.is_current)
+            if plan is not None:
+                first = MergeLeafOffer(plan, next(iter(plan.remaining.values())))
+                source = first.source(native.child_source(self.name, first.leaf.relative, self.pair_id))
+                if source is not None and owners.admit_merge_plan(self.pair_id, plan):
+                    return NativeMergeOffer(self.pair_id, first, source)
+        return directory_merge.MergeCommit(proof, boundary.bind_merge_namespace, boundary.publish_no_replace, stopped)
 
-    def admissible_stage(self, has_artifact: Callable[[str, str, str], bool]) -> bool:
+    def _admissible_stage(self, builder: ModelBuilder) -> bool:
+        def remote_leaf_exists(relative: str) -> bool:
+            try:
+                return builder.is_remote_leaf_path(self.file_id, relative) is True
+            except Exception:
+                return False
+
         if (self.pending_final is not None or self.captured_stage is not None
-                or not has_artifact(self.staging_root, self.source, self.tracker.file_id)):
+                or not source_has_artifact(self.staging_root, self.source, remote_leaf_exists)):
             return True
         self.report.warn(
             "Deferring move of '%s' from staging '%s' to '%s': staging source still has an lftp temp artifact",
@@ -278,10 +361,18 @@ class StagePublication:
         return False
 
     def publish(
-            self, scanner: ScannerProcess, collisions: CollisionWork, *,
+            self, scanner: ScannerProcess, collisions: CollisionWork,
+            owners: NativeChildRecovery[_Owner], builder: ModelBuilder, *,
             held_claim: Callable[[], collision_claim.CollisionClaim | None], claim_leaf: RetryMergeClaim | None,
-            planned: directory_merge.MergeCommit | None, claim_limit: int,
+            planned: directory_merge.MergeCommit | None, claim_limit: int, create_parent: bool,
+            record: Callable[..., None],
     ) -> MoveFromStagingResult | RetryCollisionSettlement:
+        if planned is None and not self._admissible_stage(builder):
+            return MoveFromStagingResult.DEFERRED
+        if create_parent and not ensure_placement_parent(self.final_root, self.name):
+            return MoveFromStagingResult.FAILED
+        if not self.admit_native_directory(owners):
+            return MoveFromStagingResult.DEFERRED
         src, dst = self.source, self.final
         if self.pending_final is not None:
             self.scan_fence.invalidation = self.pending_final.invalidation
@@ -322,12 +413,28 @@ class StagePublication:
                                     retirement=self._retirement, native_directory=self._native_directory)
                 self.tracker.mutated()
         self.scan_fence.completed(self.tracker, dst)
+        self._request_completed_scan(scanner, record)
         return MoveFromStagingResult.COMPLETED
 
-    def completed_scan_due(self, record: Callable[..., None]) -> bool:
-        scan_deferred = self.child is not None and self.child.defer_completed_scan()
+    def _request_completed_scan(self, scanner: ScannerProcess, record: Callable[..., None]) -> None:
+        scan_deferred = False
+        if self.child is not None:
+            with suppress(Exception):
+                scan_deferred = self.child.defer_completed_scan()
         self.report.moved(record, scan_deferred)
-        return not scan_deferred
+        if not scan_deferred:
+            request_final_move_scan(scanner, self.pair_id, self.report.logger)
+
+    def settle(
+            self, result: MoveFromStagingResult | RetryCollisionSettlement,
+            submit: Callable[[collision_claim.CollisionClaim, RetryCollisionSettlement], bool],
+    ) -> MoveFromStagingResult:
+        if isinstance(result, MoveFromStagingResult):
+            return result
+        if not submit(result.retired.claim, result):
+            raise OSError(errno.EAGAIN, "could not settle retry merge durability")
+        self.scan_fence.take_invalidation()
+        return MoveFromStagingResult.DEFERRED
 
     def merge_settlement(
             self, scanner: ScannerProcess, sync: publication.MergedDirectorySync, *,

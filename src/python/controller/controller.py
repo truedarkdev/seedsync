@@ -60,7 +60,7 @@ from .native_child_placement import (
 from . import placement_publication, stage_publication
 from . import child_placement
 from .child_placement import ChildPlacementAuthority as _NativeChildAuthority
-from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, staging_artifacts_present, source_has_artifact
+from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, staging_artifacts_present
 from .placement_boundary import (
     AutomaticPlacementAuthority, PublishedPlacementSnapshot, placement_file_snapshot,
     ChildPublicationBoundary as _ChildPublicationBoundary, ManualRetryMove as _ManualRetryMove,
@@ -134,7 +134,7 @@ from .retry_root_proof import (
     RootProof, RootProofAuthority, RootProofKind, RootProofTarget, inspect_completed_root,
 )
 from .storage_geometry import (
-    backing_directory, configured_transfer_paths, configured_transfers_overlap, ensure_placement_parent,
+    backing_directory, configured_transfer_paths, configured_transfers_overlap,
     linux_mountinfo_roots, move_path_parts, path_contains, placement_path_parts,
     resolve_placement_paths, retry_root_layout_is_disjoint, retry_root_logical_scopes, safe_local_candidate,
 )
@@ -3809,48 +3809,30 @@ class Controller:
             settled = move.prepare_retry_merge(
                 self.__local_scan_process, self._collisions, claim_leaf, self._FINALIZED_RETRY_MAX_DEPTH,
             )
-            if isinstance(settled, RetryCollisionSettlement):
-                return self.__schedule_stage_merge(move, settled)
             if settled is not None:
-                return settled
+                return move.settle(settled, self.__start_collision_terminal)
             merge_preflight = None
             if not require_collision_proof and path_pair_id is not None and automatic is not None:
-                proof = move.plan_merge(
+                native = None
+                stopped = partial(self.__is_explicitly_stopped, path_pair_id=path_pair_id)
+                if (self.__retirement_config_path() and self.__copy_ownership is not None
+                        and isinstance(self.__local_scan_process, ScannerProcess)):
+                    native = stage_publication.NativeMergeAdmission(self._placement_fence, self._child_placement_source_proof)
+                merge = move.plan_merge(
                     native_children, self._collisions.claim, partial(self.__placement_peer_roots, path_pair_id),
-                    lambda: self.__model_builder.get_remote_source_root(trace_file_id),
+                    self.__model_builder, automatic, stopped, native,
                 )
-                if isinstance(proof, directory_merge.NativeMergePlan):
-                    return self.__offer_native_merge_leaf(name, path_pair_id, proof)
-                if proof is not None:
-                    if (self.__retirement_config_path() and self.__copy_ownership is not None
-                            and isinstance(self.__local_scan_process, ScannerProcess)):
-                        fence = self._placement_fence(PlacementCommandScope(name, name, path_pair_id))
-                        plan = proof.native_plan(fence.is_current)
-                        if plan is not None:
-                            first = child_placement.MergeLeafOffer(plan, next(iter(plan.remaining.values())))
-                            source = first.source(self._child_placement_source_proof(name, first.leaf.relative, path_pair_id))
-                            if source is not None and native_children.admit_merge_plan(path_pair_id, plan):
-                                return self.__offer_native_merge_leaf(name, path_pair_id, plan, source)
-                    merge_preflight = directory_merge.MergeCommit(
-                        proof, automatic.bind_merge_namespace, automatic.publish_no_replace,
-                        stopped=partial(self.__is_explicitly_stopped, path_pair_id=path_pair_id),
-                    )
-            if merge_preflight is None and not move.admissible_stage(self.__source_has_lftp_temp_artifact):
-                return MoveFromStagingResult.DEFERRED
-            if anchored_paths is None and not ensure_placement_parent(final_path, name):
-                return MoveFromStagingResult.FAILED
-            if not move.admit_native_directory(native_children):
-                return MoveFromStagingResult.DEFERRED
+                if isinstance(merge, stage_publication.NativeMergeOffer):
+                    return merge.submit(native_children, self.__child_retries, self.__MAX_MOVE_FAILURES,
+                                        stopped, self._finalize_staging_child)
+                merge_preflight = merge
 
-            result = move.publish(self.__local_scan_process, self._collisions,
-                                  held_claim=self.__held_retry_move_claim, claim_leaf=claim_leaf,
-                                  planned=merge_preflight, claim_limit=_COLLISION_CLAIM_SCAN_LIMIT)
-            if isinstance(result, RetryCollisionSettlement):
-                return self.__schedule_stage_merge(move, result)
-            if result is MoveFromStagingResult.COMPLETED and move.completed_scan_due(self.__record_breadcrumb):
-                args = () if path_pair_id is None else (path_pair_id,)
-                force_scan_with_caller(self.__local_scan_process, *args, caller="final_move")
-            return result
+            result = move.publish(
+                self.__local_scan_process, self._collisions, native_children, self.__model_builder,
+                held_claim=self.__held_retry_move_claim, claim_leaf=claim_leaf, planned=merge_preflight,
+                claim_limit=_COLLISION_CLAIM_SCAN_LIMIT, create_parent=anchored_paths is None, record=self.__record_breadcrumb,
+            )
+            return move.settle(result, self.__start_collision_terminal)
         except _MovePublicationDeferred as error:
             return move.defer(error)
         except OSError as error:
@@ -3859,24 +3841,6 @@ class Controller:
                     else MoveFromStagingResult.FAILED)
         finally:
             move.finish(native_children, self.__local_scan_process)
-
-    def __offer_native_merge_leaf(
-            self, root: str, pair_id: str, plan: directory_merge.NativeMergePlan,
-            source: child_placement.ChildPlacementSource | None = None,
-    ) -> MoveFromStagingResult:
-        leaf = next(iter(plan.remaining.values()))
-        if plan.scope.leaf_is_stopped(leaf.source, partial(self.__is_explicitly_stopped, path_pair_id=pair_id)):
-            self.__native_children.finish_merge_plan(pair_id, plan)
-            return MoveFromStagingResult.DEFERRED
-        child_id = ModelFile.build_file_id(root + "/" + leaf.relative, pair_id)
-        if self.__child_retries.failures(child_id) >= self.__MAX_MOVE_FAILURES:
-            self.__native_children.finish_merge_plan(pair_id, plan)
-            return MoveFromStagingResult.FAILED
-        result = self._finalize_staging_child(root, leaf.relative, pair_id, expected_stage_source=source)
-        if result in (MoveFromStagingResult.FAILED, MoveFromStagingResult.CONFLICT):
-            self.__native_children.finish_merge_plan(pair_id, plan)
-            return result
-        return MoveFromStagingResult.DEFERRED
 
     def __retirement_config_path(self) -> Optional[str]:
         return getattr(self.__context.config, "file_path", None)
@@ -4606,14 +4570,6 @@ class Controller:
         owner.future.add_done_callback(lambda _: self.wake_process())
         return True
 
-    def __schedule_stage_merge(
-            self, move: stage_publication.StagePublication, settlement: RetryCollisionSettlement,
-    ) -> MoveFromStagingResult:
-        if not self.__start_collision_terminal(settlement.retired.claim, settlement):
-            raise OSError(errno.EAGAIN, "could not settle retry merge durability")
-        move.scan_fence.take_invalidation()
-        return MoveFromStagingResult.DEFERRED
-
     def __start_collision_terminal(self, claim: CollisionClaim, scope: collision_claim.CollisionTerminalFence) -> bool:
         return self._collisions.start_terminal(
             claim, scope, self.__retry_collision_proof_refusal, self.__perform_empty_retry_merge,
@@ -5068,16 +5024,6 @@ class Controller:
         if clear_failure_marker:
             self.__persist.move_failure_counts.pop(file_id, None)
         self._root_retries.reset(file_id)
-
-    def __source_has_lftp_temp_artifact(self, staging_path: str, src: str, file_id: str) -> bool:
-        def remote_leaf_exists(relative_path: str) -> bool:
-            try:
-                result = self.__model_builder.is_remote_leaf_path(file_id, relative_path)
-            except Exception:
-                return False
-            return result if type(result) is bool else False
-
-        return source_has_artifact(staging_path, src, remote_leaf_exists)
 
     def __local_delete_scope(self, file: ModelFile) -> LocalDeleteScope:
         path_pair = self.__get_path_pair(file.path_pair_id)
@@ -5781,12 +5727,9 @@ class Controller:
             if count >= Controller.__MAX_MOVE_FAILURES
         })
         if request_scans and history is not _PlacementHistory.RETAIN:
-            args = (file.path_pair_id,) if file.path_pair_id is not None else ()
-            try:
-                force_scan_with_caller(self.__local_scan_process, *args, caller="manual_move_retry")
-            except Exception:
-                # The committed root invalidation remains eligible for periodic scan intake.
-                self.logger.warning("Could not request an immediate scan after completed Retry Move", exc_info=True)
+            stage_publication.request_final_move_scan(
+                self.__local_scan_process, file.path_pair_id, self.logger, caller="manual_move_retry",
+            )
 
     def __complete_delete_local_lifecycle(
             self, file_id: str, path_pair_id: Optional[str], file_name: Optional[str] = None,

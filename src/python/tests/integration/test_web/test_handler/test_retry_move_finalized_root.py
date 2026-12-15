@@ -1163,12 +1163,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             raise OSError(errno.EIO, "synthetic payload read error")
                     return copyfile(src, dst, **kwargs)
 
-                check_stage_artifacts = controller._Controller__source_has_lftp_temp_artifact
+                check_stage_artifacts = stage_publication.source_has_artifact
 
-                def check_artifacts_before_publish(staging, source, target):
-                    if final_published and target == file_id:
+                def check_artifacts_before_publish(staging, source, remote_leaf_exists):
+                    if final_published and Path(source) == stage:
                         assert not entered.is_set(), "Final settlement repeated the Stage artifact traversal"
-                    return check_stage_artifacts(staging, source, target)
+                    return check_stage_artifacts(staging, source, remote_leaf_exists)
 
                 plan = retirement_journal.plan_copy_claim
 
@@ -1274,8 +1274,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     for guard in (
                             hold_native, hold_handoff, journal_patch, commit_hook,
                             patch.object(ControllerHandler, "_queue_action_timeout", return_value=3),
-                            patch.object(controller, "_Controller__source_has_lftp_temp_artifact",
-                                         check_artifacts_before_publish),
+                            patch.object(stage_publication, "source_has_artifact", check_artifacts_before_publish),
                     ):
                         guards.enter_context(guard)
                     if retirement_granted and not retirement_stop:

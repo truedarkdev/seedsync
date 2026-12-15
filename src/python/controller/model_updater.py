@@ -99,6 +99,7 @@ from .root_move_retries import RootMoveRetries
 from .archive_trace import ArchiveTrace
 from .child_reconciliation import ChildReconciliation
 from .child_trace import ChildTrace, ChildTraceHistory
+from .stage_publication import request_final_move_scan
 from .active_progress_trace import ActiveProgressTrace
 from . import poll_trace
 from .active_progress_publication import (
@@ -3235,7 +3236,7 @@ class ModelUpdater:
         self.__local_addition_render = OrdinaryLocalAdditionRender()
         self.__children = ChildReconciliation(
             self.__child_reconcile_scan_tokens,
-            lambda pair: force_scan_with_caller(controller._Controller__local_scan_process, pair, caller="final_move"),
+            lambda pair: request_final_move_scan(controller._Controller__local_scan_process, pair, controller.logger),
         )
         self.__remote_refresh_overlay = RemoteRefreshOverlay()
         self.__startup_local_refresh_remote_tokens: dict[str, tuple[str, int]] = {}
@@ -8927,11 +8928,11 @@ class ModelUpdater:
                     remember_pending_completion_floor(file)
                     if outcome is AutomaticMoveOutcome.RETRY:
                         model_builder.set_move_failed_files(move_markers.failed_files())
-                    if request_rescan:
                         with suppress(Exception):
                             controller.logger.warning(
                                 "Keeping download completion pending after failed staging move: %s", file.file_id,
                             )
+                    if request_rescan:
                         scope = () if file.path_pair_id is None else (file.path_pair_id,)
                         force_scan_with_caller(controller._Controller__local_scan_process, *scope, caller="failed_completion_move")
 

@@ -16952,7 +16952,12 @@ class TestController(unittest.TestCase):
     def test_child_reconcile_batch_does_not_intercept_retired_child_after_failed_scan(self):
         self._exercise_child_reconcile_batch("retired_child")
 
-    def _exercise_child_reconcile_batch(self, interrupt=None):
+    @unittest.skipUnless(PrivateMoveCopy.supported() and os.path.isdir("/dev/shm"),
+                         "requires isolated Linux filesystems and descriptor-anchored copies")
+    def test_child_reconcile_batch_keeps_committed_leaf_when_scan_wake_fails(self):
+        self._exercise_child_reconcile_batch("replaced", fail_wake=True)
+
+    def _exercise_child_reconcile_batch(self, interrupt=None, *, fail_wake=False):
         pair_id, root = "pair-a", "release"
         with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory(dir="/dev/shm") as output:
             base, final = Path(work), Path(output)
@@ -17060,11 +17065,15 @@ class TestController(unittest.TestCase):
                         if interrupt not in ("newer_scan", "retired_child"):
                             deadline = updater.next_child_reconcile_deadline()
                             self.assertIsNotNone(deadline)
-                            with patch("controller.model_updater.time.monotonic", return_value=deadline + 0.001):
+                            if fail_wake:
+                                requested.side_effect = RuntimeError("local scanner unavailable")
+                            with patch("controller.child_reconciliation.time.monotonic", return_value=deadline + 0.001):
                                 updater.update()
                             self.assertFalse((final / root / "b.bin").exists())
                             self.assertEqual(expected_bytes, leaf.read_bytes())
                     requested.assert_called_once_with(pair_id, caller="final_move")
+                    self.assertEqual(payloads["a.bin"], (final / root / "a.bin").read_bytes())
+                    self.assertFalse((stage / root / "a.bin").exists())
                 self.assertFalse((final / root / "c.bin").exists())
                 self.assertNotIn((root, pair_id, None), controller._pending_completions.snapshot().entries)
                 if interrupt is None:

@@ -8,16 +8,20 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
-from controller import Controller, placement_publication, retirement_journal, stage_publication
+from controller import Controller, directory_merge, placement_publication, retirement_journal, stage_publication
 from controller.archive_trace import MoveReport
+from controller.child_placement import ChildPlacementSource
+from controller.child_placement_retries import ChildPlacementRetries
 from controller.collision_work import CollisionWork
 from controller.native_child_placement import NativeChildRecovery
 from controller.placement_boundary import ChildPublicationBoundary
 from controller.model_updater import _AutomaticMoveBoundary, _ModelUpdateTimedModelLock
+from controller.placement_artifacts import StagingArtifactScope
 from controller.placement_observation import LocalMovePublication, _MoveMutationOutcome, _MoveMutationTracker
 from controller.scan.progressive import _ProgressiveScanAccumulator
 from controller.storage_geometry import ensure_placement_parent
 from model import ModelFile
+from system import SystemFile
 from tests.unittests.test_controller.test_private_copy_controller_isolation import _fixture_controller
 
 
@@ -52,7 +56,7 @@ def test_stage_reuses_entry_journal_and_keeps_custody_when_cleanup_diagnostics_f
     claim.mkdir()
     logger = getLogger(__name__)
     registry = CollisionWork(lambda: None, logger)
-    scanner = SimpleNamespace(generation=3)
+    scanner = SimpleNamespace(generation=3, force_scan=Mock())
     trace = Mock(spec=["record"], record=Mock(side_effect=RuntimeError("fixture trace failure")))
     report = MoveReport(logger, None, "item", None, str(stage), str(final), ModelFile.build_file_id("item", None))
     move = stage_publication.StagePublication(
@@ -71,9 +75,12 @@ def test_stage_reuses_entry_journal_and_keeps_custody_when_cleanup_diagnostics_f
     assert move.prepare_retirement(str(tmp_path / "settings.cfg"), "/remote", scanner) is None
     assert not claim.exists()
     assert move.source_outcome(registry) is None
-    assert move.publish(scanner, registry, held_claim=lambda: pytest.fail("unexpected collision"), claim_leaf=None,
-                        planned=None, claim_limit=128) is Controller.MoveFromStagingResult.COMPLETED
-    assert move.completed_scan_due(lambda **event: trace.record("controller", event["message"], event["details"]()))
+    assert move.publish(
+        scanner, registry, NativeChildRecovery(), Mock(),
+        held_claim=lambda: pytest.fail("unexpected collision"), claim_leaf=None, planned=None, claim_limit=128,
+        create_parent=True, record=lambda **event: trace.record("controller", event["message"], event["details"]()),
+    ) is Controller.MoveFromStagingResult.COMPLETED
+    scanner.force_scan.assert_called_once()
     assert len(bindings) == 2 and bindings[0] is bindings[1] and bindings[0].replay_at_entry
     assert not source.exists() and destination.read_bytes() == b"complete contents"
     assert {call.args[1] for call in trace.record.call_args_list} >= {"retirement_cleanup", "final_move_before_local_scan"}
@@ -120,6 +127,101 @@ def test_direct_placement_checks_the_exact_parent_even_when_a_sibling_creates_it
         assert not (path / "leaf").exists()
     assert bool(arrivals) == (arrival != "ambiguous")
     assert not list(outside.iterdir())
+
+
+@requires_native_retirement
+@pytest.mark.parametrize("error", [OSError(errno.EIO, "scanner unavailable"), RuntimeError("scanner unavailable")])
+def test_committed_placement_stays_completed_if_local_scan_request_fails(tmp_path, monkeypatch, error):
+    controller = _fixture_controller(tmp_path)
+    stage, final = tmp_path / "stage", tmp_path / "final"
+    stage.mkdir()
+    final.mkdir()
+    source, destination = stage / "item", final / "item"
+    source.write_bytes(b"final payload")
+    before = source.stat()
+    controller._Controller__staging_path = str(stage)
+    controller._Controller__legacy_local_path = str(final)
+    requested = []
+
+    def request_scan(_scanner, *args, caller):
+        assert caller == "final_move"
+        assert not source.exists() and destination.stat().st_ino == before.st_ino
+        requested.append(args)
+        raise error
+
+    monkeypatch.setattr(stage_publication, "force_scan_with_caller", request_scan)
+    try:
+        result = controller._Controller__move_from_staging("item")
+        assert requested == [()]
+        assert result is Controller.MoveFromStagingResult.COMPLETED
+        assert not source.exists() and destination.read_bytes() == b"final payload"
+    finally:
+        controller.exit()
+
+
+def test_final_move_scan_keeps_the_retry_caller_when_warning_output_fails(monkeypatch):
+    scanner, logger = Mock(), Mock()
+    request = Mock(side_effect=OSError(errno.EIO, "scanner unavailable"))
+    logger.warning.side_effect = RuntimeError("logger unavailable")
+    monkeypatch.setattr(stage_publication, "force_scan_with_caller", request)
+
+    stage_publication.request_final_move_scan(scanner, "pair", logger, caller="manual_move_retry")
+
+    request.assert_called_once_with(scanner, "pair", caller="manual_move_retry")
+    logger.warning.assert_called_once()
+
+
+@requires_native_retirement
+@pytest.mark.parametrize("exact_source", [False, True])
+def test_staging_owner_offers_native_merge_only_with_exact_first_leaf_source(tmp_path, monkeypatch, exact_source):
+    staging, final_root = tmp_path / "stage", tmp_path / "final"
+    source, destination = staging / "item", final_root / "item"
+    source.mkdir(parents=True)
+    destination.mkdir(parents=True)
+    stage_leaf = source / "leaf"
+    stage_leaf.write_bytes(b"stage bytes")
+    name, pair = "item", "pair"
+    remote = SystemFile(name, stage_leaf.stat().st_size, True)
+    remote.add_child(SystemFile(stage_leaf.name, stage_leaf.stat().st_size))
+    scope = directory_merge.MergeScope(*map(str, (source, destination, staging, final_root)), ())
+    proof = directory_merge.read_merge_preflight(scope, StagingArtifactScope(str(staging), str(source), remote), lambda: False)
+    assert proof is not None
+    prepared = Mock(return_value=proof)
+    monkeypatch.setattr(directory_merge, "prepare_merge", prepared)
+    boundary, builder = Mock(), Mock()
+    owners = NativeChildRecovery()
+    report = MoveReport(getLogger(__name__), None, name, pair, str(staging), str(final_root), ModelFile.build_file_id(name, pair))
+    move = stage_publication.StagePublication(
+        name, pair, tuple(map(str, (staging, final_root, source, destination))), boundary,
+        LocalMovePublication(name, pair, begin=None, finish=None, pending=None, bind=None, record=None),
+        report, copy_placement=Mock(),
+    )
+    info = stage_leaf.stat()
+    source_proof = ChildPlacementSource((info.st_size if exact_source else 0, info.st_mtime_ns // 1_000_000_000), (0, 0), 0)
+    read_source = Mock(return_value=source_proof)
+    native = stage_publication.NativeMergeAdmission(Mock(return_value=SimpleNamespace(is_current=lambda: True)), read_source)
+    selected = move.plan_merge(owners, None, tuple, builder, boundary, lambda _: False, native)
+
+    if exact_source:
+        assert isinstance(selected, stage_publication.NativeMergeOffer)
+        assert selected.source is not None and selected.source.filesystem_identity == selected.candidate.leaf.leaf.stage_stamp
+        repeated = move.plan_merge(owners, None, tuple, builder, boundary, lambda _: False, native)
+        assert isinstance(repeated, stage_publication.NativeMergeOffer)
+        assert repeated.candidate.plan is selected.candidate.plan
+        finalize = Mock()
+        retries = ChildPlacementRetries((1,))
+        assert selected.submit(owners, retries, 1, lambda path: path == name,
+                               finalize) is Controller.MoveFromStagingResult.DEFERRED
+        assert owners.merge_plan(pair, name) is None
+        assert repeated.submit(owners, retries, 1, lambda _: False,
+                               finalize) is Controller.MoveFromStagingResult.DEFERRED
+        finalize.assert_not_called()
+    else:
+        assert isinstance(selected, directory_merge.MergeCommit)
+        assert owners.merge_plan(pair, name) is None
+    prepared.assert_called_once()
+    read_source.assert_called_once_with(name, stage_leaf.name, pair)
+    assert stage_leaf.read_bytes() == b"stage bytes" and not list(destination.iterdir())
 
 
 def _leave_linked_retirement(source, destination, journal, context, roots, *, claimed=False):
@@ -191,7 +293,7 @@ def test_late_link_retirement_does_not_bypass_the_ordinary_stop_gate(tmp_path, m
     if arrival != 'lower_publisher':
         monkeypatch.setattr(retirement_journal, 'path_exists', entry_probe)
     else:
-        monkeypatch.setattr('controller.controller.ensure_placement_parent', enter_publisher)
+        monkeypatch.setattr(stage_publication, 'ensure_placement_parent', enter_publisher)
     lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None)
     try:
         with lock:
