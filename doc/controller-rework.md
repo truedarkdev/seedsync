@@ -30,10 +30,14 @@ are retired. The count measures accepted outcomes, without predicting hours.
 
 ## Phase 1 — Split the update loop
 
-- [ ] R01 **Publish model differences.** A publication owner applies an
+- [x] R01 **Publish model differences.** A publication owner applies an
   ordered diff and owns completion, removal and callback ordering. Remove
   the per-diff decision loop from the updater. Verify that a stale candidate
   cannot change the current model or notify twice.
+  Accepted in `b5975d17f`. ModelDiffPublisher checks the live subject before
+  writing. ModelDiffCompletion runs effects after notification. The focused
+  run passed 603 tests and 267 subtests. All seven final publication contract
+  tests passed, including replacement during preparation and duplicate replay.
 - [ ] R02 **Own local scan sources.** One store controls root selection,
   replacement, invalidation and proof expiry. Replaying a captured map after
   deletion or a newer scan cannot restore the old root or its Queue proof.
