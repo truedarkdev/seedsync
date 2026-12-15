@@ -35,7 +35,7 @@ from controller.queue_collision_admission import QueueCollisionAdmission
 from controller.controller import ControllerError, _LftpOperation
 from controller.model_query import model_scope_id
 from controller.delete.delete_process import DeleteLocalProcess
-from controller.queue_admission import StagingQueueGuard
+from controller.queue_admission import QueueStagingPlan, StagingQueueGuard
 from controller.queue_collision import CollisionRefusal, QueueCollisionBatch
 from controller.scan import ScannerProcess
 from lftp import Lftp, LftpJobStatus
@@ -790,7 +790,7 @@ class TestControllerMultiPath(unittest.TestCase):
             except ModelError:
                 return False
             plan = controller._Controller__queue_staging_plan(file)
-            return bool(plan) and [entry.relative_path for entry in plan.leaves] == [complete]
+            return isinstance(plan, QueueStagingPlan) and [entry.relative_path for entry in plan.leaves] == [complete]
 
         self._process_until(custody, "Native scan did not activate exact guarded Stage custody")
         app = self._authenticated_delete_app()
@@ -927,7 +927,7 @@ class TestControllerMultiPath(unittest.TestCase):
             except ModelError:
                 return False
             plan = controller._Controller__queue_staging_plan(root)
-            return bool(plan) and [entry.relative_path for entry in getattr(plan, "leaves", plan)] == [complete]
+            return isinstance(plan, QueueStagingPlan) and [entry.relative_path for entry in plan.leaves] == [complete]
 
         self._process_until(lambda: all(controller.scans.reconciled(scope) for scope in (pair, peer))
                             and guarded_stage_ready(), "Folder did not establish exact Stage custody")
@@ -3700,7 +3700,7 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_new_controller_after_exit_can_lazily_retire_its_own_scanners(self):
         self._start_controller()
         stopped_controller = self.controller
-        stopped_controller.refresh_path_pairs()
+        stopped_controller.path_refresh.refresh()
         self._process_until(lambda: stopped_controller._path_pair_refresh.completed == 1,
                             "Initial runtime refresh did not complete")
         previous_owner = stopped_controller.path_runtime.retirement
