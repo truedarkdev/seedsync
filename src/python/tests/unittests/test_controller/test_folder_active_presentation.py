@@ -57,9 +57,8 @@ class NestedParentLeafState(unittest.TestCase):
         return None
 
     def page_row(self, model, item):
-        controller = object.__new__(Controller)
-        controller._Controller__model = model
-        return controller._model_file_page_record_with_overlay(item)
+        from controller.model_query import model_page_record
+        return model_page_record(item, model=model)
 
     def test_exact_child_status_vs_recent_snapshot_and_parent_mirror(self):
         # An exact child GET/PGET is authoritative without a separate root job.
@@ -248,9 +247,8 @@ class NestedParentLeafState(unittest.TestCase):
         status_row = status(LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, LEAF_PATH, LIVE_BYTES)
         model = self.publish_inputs([status_row])
         active = model.get_file(ROOT_ID)
-        controller = object.__new__(Controller)
-        controller._Controller__model = model
-        page = controller._model_file_page_record_with_overlay(active)
+        from controller.model_query import model_page_record
+        page = model_page_record(active, model=model)
         self.assertEqual("default", page["state"])
         self.assertTrue(page["current_child_active"])
         self.assertFalse(page["is_stoppable"])

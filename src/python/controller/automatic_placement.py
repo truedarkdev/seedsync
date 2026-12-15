@@ -10,6 +10,8 @@ from typing import Callable, Optional
 
 from model import ModelFile
 
+from .transfer_lifecycle import read_lifecycle_epochs
+from .final_folder_presentation import FinalMovePublication
 from .completion_trace import CompletionTrace
 from .measured_lock import MeasuredLock
 from .pending_regular import RegularAuthority
@@ -45,7 +47,11 @@ def _pending_regular_proof_current(
 
 
 def _move_publication_binding(controller: object, file_id: str, pair_id: Optional[str]) -> MoveBinding:
-    epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
+    publication = getattr(controller, "final_publication", None)
+    if isinstance(publication, FinalMovePublication):
+        if (binding := publication.identity(file_id, pair_id)) is not None:
+            return binding
+    epochs = read_lifecycle_epochs(controller)
     pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
     paths = getattr(controller, "_Controller__path_pair_staging_paths", {})
     pair = pairs.get(pair_id) if pair_id is not None and isinstance(pairs, dict) else None
@@ -62,6 +68,9 @@ def _move_publication_binding(controller: object, file_id: str, pair_id: Optiona
 def _current_final_presentation_binding(
     controller: object, file_id: str, pair_id: Optional[str], require_published: bool = True,
 ) -> Optional[MoveBinding]:
+    publication = getattr(controller, "final_publication", None)
+    if isinstance(publication, FinalMovePublication):
+        return publication.binding(file_id, pair_id, require_published)
     if getattr(getattr(controller, "_path_pair_refresh", None), "requested", False):
         return None
     if require_published:
@@ -95,7 +104,7 @@ class _AutomaticMoveBoundary:
         self.final_publication: Optional[FinalPublicationReceipt] = None
         pair_id = file.path_pair_id
         self.__publication_binding = _move_publication_binding(controller, file.file_id, pair_id)
-        provider = getattr(controller, "_automatic_root_copy_attempt", None)
+        provider = (getattr(getattr(controller, "placement_continuity", None), "root_attempt", None) or getattr(controller, "_automatic_root_copy_attempt", None))
         attempt = provider(pair_id, file.file_id) if callable(provider) and pair_id is not None and not native_only else None
         if not isinstance(attempt, MoveCopyAttempt):
             attempt = None

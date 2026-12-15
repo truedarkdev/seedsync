@@ -6,8 +6,8 @@ import unittest
 import logging
 from controller.controller_events import ControllerEvents
 from controller.folder_write_lifecycle import FolderWrites
+from controller.transfer_lifecycle import TransferLifecycle, TransferProgressFence
 from controller.command_completion import CompletionCustody
-from controller.path_pair_refresh import PathPairRefreshRequests
 from controller.transfer_progress_publication import apply_pending_floor
 from controller.delete.auto_purge import AutoPurgeCandidates
 from controller.pending_completion import PendingCompletions
@@ -41,6 +41,7 @@ from controller import retirement_journal
 from controller.download_start_lifecycle import DownloadStartLifecycle
 from controller.scan.final_visibility import FinalMoveVisibility
 from controller.command_targets import CommandTargetPublication
+from controller.path_pair_refresh import PathPairRefreshRequests
 from controller.scan.authority_state import QueueScanObservations, ScanAuthorityState
 from controller import Controller, ControllerPersist, ModelBuilder
 from controller.poll_trace import PollTrace
@@ -2502,37 +2503,26 @@ class TestModelUpdater(unittest.TestCase):
     def test_new_queue_lifecycle_clears_same_source_floor_before_next_harvest(self):
         file_id = ModelFile.build_file_id("queued.bin", None)
         persist = SimpleNamespace(display_progress_floors={file_id: (90, 90, 100, 1, 100)})
-        controller = SimpleNamespace(
-            _pending_completions=PendingCompletions(),
-            _Controller__persist=persist,
-            _Controller__model_lock=RLock(),
-            _Controller__model=SimpleNamespace(clear_active_progress_overlays=MagicMock()),
-            _Controller__progress_publication_epoch=0,
-            _Controller__transfer_lifecycle_epochs={},
-            _Controller__child_resumes=ChildResumeOwner(),
-            _Controller__child_retries=ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS),
-            _Controller__retire_lftp_status_future_locked=lambda: None,
+        lifecycle = TransferLifecycle(
+            TransferProgressFence(
+                RLock, MagicMock, lambda: persist.display_progress_floors, MagicMock(),
+                lambda: None, MagicMock(), MagicMock(),
+            ), discard_root_evidence=(), invalidate_child_evidence=(),
         )
-        Controller._Controller__advance_transfer_lifecycle(controller, file_id)
+        lifecycle.advance(file_id)
         self.assertEqual({}, persist.display_progress_floors)
 
     def test_queue_replacement_evicts_old_running_snapshot_before_harvest(self):
         builder, file_id = self._restart_progress_builder(floor=(90, 90, 100, 1, 100))
         builder.build_model()  # establishes the old running snapshot
         persist = SimpleNamespace(display_progress_floors={file_id: (90, 90, 100, 1, 100)})
-        controller = SimpleNamespace(
-            _pending_completions=PendingCompletions(),
-            _Controller__persist=persist,
-            _Controller__model_builder=builder,
-            _Controller__model_lock=RLock(),
-            _Controller__model=SimpleNamespace(clear_active_progress_overlays=MagicMock()),
-            _Controller__progress_publication_epoch=0,
-            _Controller__transfer_lifecycle_epochs={},
-            _Controller__child_resumes=ChildResumeOwner(),
-            _Controller__child_retries=ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS),
-            _Controller__retire_lftp_status_future_locked=lambda: None,
+        lifecycle = TransferLifecycle(
+            TransferProgressFence(
+                RLock, MagicMock, lambda: persist.display_progress_floors, builder.evict_transfer_progress_for_lifecycle,
+                lambda: None, MagicMock(), MagicMock(),
+            ), discard_root_evidence=(), invalidate_child_evidence=(),
         )
-        Controller._Controller__advance_transfer_lifecycle(controller, file_id)
+        lifecycle.advance(file_id)
         self.assertEqual({}, persist.display_progress_floors)
         builder.build_model()  # old RUNNING status remains visible for one poll
         self.assertEqual({}, builder.persisted_display_progress_floors())
@@ -9861,7 +9851,7 @@ class TestModelUpdater(unittest.TestCase):
                 PathPairRefreshRequests(), controller._Controller__deferred_queue_intents, active_children,
                 SimpleNamespace(due={}), None, lambda: {}, lambda: {}, lambda _: {queued_child_id}, lambda _: False,
             )
-            controller._partial_local_scan_protected_roots = custody.protected_roots
+            controller._completion_custody = lambda: custody
             controller._Controller__local_scan_process = local
             controller._Controller__remote_scan_process = self._progressive_process("remote-session", [
                 [remote_result(1, sorted(names)), remote_result(1, ("absent",), "pair-b")],
@@ -19268,10 +19258,7 @@ class TestModelUpdater(unittest.TestCase):
         updater = ModelUpdater(controller)
         controller._record_completion_scan_join_breadcrumb = MagicMock()
         file_id = ModelFile.build_file_id("pending.bin", None)
-        controller._mark_current_process_final_publication = Controller._mark_current_process_final_publication.__get__(controller)
-        controller._Controller__record_current_process_final_publication = (
-            Controller._Controller__record_current_process_final_publication.__get__(controller)
-        )
+        controller.final_publication = Controller.final_publication.func(controller)
 
         def request_scan():
             if file_id in controller._final_moves.published:
@@ -19447,18 +19434,21 @@ class TestModelUpdater(unittest.TestCase):
             payload.write_bytes(b"staged")
             ownership = MoveCopyOwnership(lambda: None, lambda _: False, logging.getLogger(__name__))
             ownership.configure(str(Path(temp, "settings.cfg")), {pair_id: (str(final), str(stage))})
-            controller._Controller__copy_ownership = ownership
+            controller.wake_process = MagicMock()
+            controller.placement_continuity = Controller.placement_continuity.func(controller)
+            controller.placement_continuity.copies = ownership
             controller._Controller__path_pairs_by_id = {
                 pair_id: SimpleNamespace(local_path=str(final), remote_path=str(Path(temp, "remote"))),
             }
             controller._Controller__path_pair_staging_paths = {pair_id: str(stage)}
+            controller._path_pair_refresh = PathPairRefreshRequests()
             controller._path_pair_refresh.generation = 1
-            controller._Controller__transfer_lifecycle_epochs = {file_id: 0}
-            controller._automatic_root_copy_attempt = ownership.root_attempt
-            controller._take_root_copy_ready_signal = ownership.take_root_ready_signal
-            controller._has_active_root_copy = lambda file, binding, source: Controller._has_active_root_copy(
-                controller, file, binding, source,
+            controller.scan_authority = ScanAuthorityState(
+                lambda: controller._Controller__model_lock, lambda: controller._Controller__model, intents=dict,
+                observations=QueueScanObservations(lambda: False, lambda: False, MagicMock(), MagicMock(), MagicMock()),
             )
+            controller.scan_authority.reconcile({pair_id}, {pair_id})
+            controller._Controller__transfer_lifecycle_epochs = {file_id: 0}
             lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None)
             bind_automatic_placement_observation(controller)
             boundary = _AutomaticMoveBoundary(updater.completion_trace, controller, lock, model.get_file(file_id), None)

@@ -14,13 +14,14 @@ from common.performance_diagnostics import (
     DURATION_MODEL_UPDATE, StageTimer,
 )
 from .command_reply import terminal_replies
-from .errors import ControllerError
-from .path_pair_refresh import RefreshRuntimeState
-from .runtime_diagnostics import observe_cycle
+from .runtime_diagnostics import QueueRecoveryObservation, observe_cycle
 
 if TYPE_CHECKING:
     from common import Context
     from .controller_persist import ControllerPersist
+    from .path_pair_refresh import PathPairRefresh
+    from .process_shutdown import ProcessShutdown
+    from .transfer_settings import TransferSettings
 
 Effects = list[Callable[[], None]]
 
@@ -41,9 +42,52 @@ class RuntimeTurnWork:
     sample: Callable[[], None]
 
 
+@dataclass(frozen=True)
+class RuntimeConfiguration:
+    folder_write_pending: Callable[[], bool]
+    refresh: Callable[[], PathPairRefresh]
+    admit_refresh: Callable[[], bool]
+    settings: TransferSettings
+    apply: Callable[[], None]
+    submit: Callable[[Callable[[], None]], bool]
+    logger: Logger
+
+    def turn(self) -> None:
+        # A reserved Queue submits against the mapping it proved.
+        if not self.folder_write_pending():
+            self.refresh().turn(self.admit_refresh)
+        if self.folder_write_pending() or not self.settings.take():
+            return
+        try:
+            if not self.submit(self.apply):
+                self.settings.request()
+        except Exception:
+            self.settings.request()
+            self.logger.exception("Ignoring lftp reconfigure failure")
+
+
+@dataclass(frozen=True)
+class RuntimeModelTurn:
+    synchronize: Callable[[], None]
+    settle_children: Callable[[Effects, Effects], None]
+    project_copies: Callable[[Effects], None]
+    update: Callable[[], None]
+    retire_final_resumes: Callable[[], None]
+    recovery: QueueRecoveryObservation
+
+    def run(self, publications: Effects, deliveries: Effects) -> None:
+        self.synchronize()
+        self.settle_children(publications, deliveries)
+        self.project_copies(publications)
+        roots = self.recovery.before_render()
+        self.update()
+        self.retire_final_resumes()
+        self.recovery.after_render(roots)
+
+
 class RuntimeTurn:
     def __init__(
-            self, state: RefreshRuntimeState, commands: CommandPhases, work: RuntimeTurnWork,
+            self, state: ProcessShutdown, commands: CommandPhases, work: RuntimeTurnWork,
             *, context: Callable[[], Context], persist: Callable[[], ControllerPersist], poll_correlation: Callable[[], str | None],
             breadcrumb: Callable[..., None], logger: Logger,
     ) -> None:
@@ -78,12 +122,7 @@ class RuntimeTurn:
         timer = StageTimer(getattr(self.context(), "performance_diagnostics", None))
         try:
             timer.switch(DURATION_CONTROLLER_PROPAGATE_EXCEPTIONS)
-            if (error := self.state.startup_error()) is not None:
-                raise ControllerError(error)
-            if self.state.startup_failure():
-                raise ControllerError("Cannot process, controller startup failed")
-            if not self.state.started():
-                raise ControllerError("Cannot process, controller is not started")
+            self.state.require_available("process", running=True)
             self.work.observe_workers()
             self.commands.harvest()
             timer.switch(DURATION_CONTROLLER_CLEANUP_COMMANDS)

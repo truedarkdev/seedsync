@@ -454,7 +454,7 @@ def _exercise_expired_idle_retry(
     def headers():
         if not scenario.startswith('renew-guard') or ordinary_held:
             return {}
-        claim = controller.get_retry_move_claim_observation(subject)
+        claim = controller.retry_observations.claim(subject)
         token = claim['claim_token'] or 'initial'
         return {'X-SeedSync-Retry-Move-Guard': f"{claim['incarnation']}:{subject}:{token}"}
 
@@ -529,7 +529,7 @@ def _exercise_expired_idle_retry(
                 assert controller._lftp_status.rows is not statuses_before
                 assert controller._has_current_complete_lftp_membership(controller._lftp_status.rows)
             if scenario == 'renew-stale':
-                controller._Controller__advance_transfer_lifecycle(file_id)
+                controller.transfer_lifecycle.advance(file_id)
             elif scenario == 'renew-expired':
                 command.retry_move_census_deadline = time.monotonic() - 1
             elif scenario == 'renew-stop':

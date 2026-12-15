@@ -207,7 +207,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
     harness=controller_cases.TestController(); harness.setUp(); controller=harness.controller
     fixture=model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id=pair)
     controller.__dict__.update(fixture.__dict__)
-    retained = controller._final_presentation_sources
+    retained = controller.final_publication.transient
     controller._Controller__updater = ModelUpdater(controller)
     for attr in ('_Controller__move_from_staging','_reserve_move_attempt','_release_move_attempt',
                  '_record_download_completion', '_mark_successful_final_move_handoff',
@@ -392,7 +392,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
             if case == "source_postmove_config":
                 controller._path_pair_refresh.generation += 1
             elif case == "source_postmove_lifecycle":
-                controller._Controller__advance_transfer_lifecycle(file_id)
+                controller.transfer_lifecycle.advance(file_id)
     original_publish=_AutomaticMoveBoundary.publish_no_replace
     original_bind=_AutomaticMoveBoundary.bind_move_invalidation
     fence_injected=[]
@@ -680,7 +680,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                             controller._path_pair_refresh.generation += 1
                             ModelUpdater(controller).update()
                         elif case == "source_lifecycle":
-                            controller._Controller__advance_transfer_lifecycle(file_id)
+                            controller.transfer_lifecycle.advance(file_id)
                         elif case == "source_delete":
                             (final/name).unlink()
                             controller._command_completions().delete_local(file_id, pair, name, name)

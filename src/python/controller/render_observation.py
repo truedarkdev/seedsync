@@ -121,9 +121,7 @@ class RenderObservation:
         if effective_observation is not None:
             try:
                 with controller._Controller__model_lock:
-                    after = effective_observation.live_snapshot(
-                        controller._Controller__model, getattr(controller, "_model_file_page_record_with_overlay", None),
-                    )
+                    after = effective_observation.live_snapshot(controller._Controller__model)
                 effective_observation.published(after)
             except Exception:
                 effective_observation.incomplete("terminal_effective_after")

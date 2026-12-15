@@ -1,14 +1,23 @@
 """Retain Final presentation evidence across stale Local input."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from datetime import datetime
-from typing import AbstractSet, Callable, Optional, Protocol
+from logging import Logger
+from typing import TYPE_CHECKING, Literal, AbstractSet, Callable, Optional, Protocol
 
 from model import ModelFile
 from system import SystemFile
 
 from .placement_completion import FinalPublicationReceipt, MoveBinding, MovePublicationScope
 from .scan.authority import datetime_strictly_after
+
+if TYPE_CHECKING:
+    from .model_builder import ModelBuilder
+    from .path_pair_runtime import PathPairRuntimePaths
+    from .scan.final_visibility import FinalMoveVisibility
+
 
 CurrentMoveBinding = Callable[[str, Optional[str]], Optional[MoveBinding]]
 
@@ -97,6 +106,109 @@ class FinalPresentationSources:
             # Presentation is optional. Retry on the next model turn.
             return
         self.__projection_pending = False
+
+
+
+@dataclass(frozen=True)
+class FinalMoveBindings:
+    paths: Callable[[], PathPairRuntimePaths | None]
+    refresh: Callable[[], tuple[bool, int | None]]
+    file_epoch: Callable[[str], int]
+
+
+@dataclass(frozen=True)
+class FinalMarkerReads:
+    persisted: Callable[[], AbstractSet[str]]
+    unconfirmed: Callable[[], AbstractSet[str]]
+    explicit_stage: Callable[[], bool]
+
+
+class FinalMovePublication:
+    """Publish Final visibility and retire stale transient sources through one authority."""
+
+    def __init__(
+            self, bindings: FinalMoveBindings, markers: FinalMarkerReads, *,
+            visibility: Callable[[], FinalMoveVisibility | None], builder: Callable[[], ModelBuilder | None],
+            scan_compatible: Callable[[FinalPublicationReceipt], bool], wake_active: Callable[[], None],
+            logger: Callable[[], Logger | None],
+    ) -> None:
+        self.bindings, self._markers = bindings, markers
+        self._visibility, self._builder, self._wake_active, self._logger = visibility, builder, wake_active, logger
+        self.transient = FinalPresentationSources(self._publish_sources, self.binding, scan_compatible)
+
+    def binding(self, file_id: str, pair_id: str | None, require_published: bool) -> MoveBinding | None:
+        refreshing, generation = self.bindings.refresh()
+        if refreshing:
+            return None
+        if require_published:
+            visible = getattr(self._visibility(), "published", None)
+            persisted = self._markers.persisted()
+            if (not isinstance(visible, set) or not isinstance(persisted, set)
+                    or file_id not in visible or file_id not in persisted):
+                return None
+        return self._identity(file_id, pair_id, generation)
+
+    def identity(self, file_id: str, pair_id: str | None) -> MoveBinding | None:
+        return self._identity(file_id, pair_id, self.bindings.refresh()[1])
+
+    def _identity(self, file_id: str, pair_id: str | None, generation: int | None) -> MoveBinding | None:
+        paths = self.bindings.paths()
+        if paths is None:
+            return None
+        local, _, stage = paths.fallback_paths
+        pair = paths.path_pairs.get(pair_id) if pair_id is not None else None
+        return MoveBinding(
+            self.bindings.file_epoch(file_id), generation,
+            getattr(pair, "local_path", None) if pair_id is not None else local,
+            paths.staging_paths.get(pair_id) if pair_id is not None else stage,
+        )
+
+    def _publish_sources(self, sources: dict[str, SystemFile]) -> None:
+        if (builder := self._builder()) is not None:
+            builder.set_transient_final_sources(sources)
+
+    def record(self, file_id: str) -> None:
+        visibility = self._visibility()
+        if visibility is not None:
+            visibility.published.add(file_id)
+        evict = getattr(self._builder(), "evict_active_file_ids", None)
+        if callable(evict):
+            evict({file_id})
+
+    def publish(self, file_id: str) -> None:
+        self.record(file_id)
+        # A periodic Active scan can pick up the change after a failed wake.
+        try:
+            self._wake_active()
+        except Exception:
+            if (logger := self._logger()) is not None:
+                logger.warning("Active scan request failed after final publication", exc_info=True)
+
+    def model_markers(self) -> set[str]:
+        if not self._markers.explicit_stage():
+            return set()
+        # A native marker represents completion only after journal handoff.
+        return set(self._markers.persisted()).difference(self._markers.unconfirmed())
+
+    def sync_markers(self) -> None:
+        if (builder := self._builder()) is not None:
+            builder.set_final_move_succeeded_files(self.model_markers())
+
+
+def final_presentation_sources(controller: object) -> FinalPresentationSources | None:
+    publication = getattr(controller, "final_publication", None)
+    if isinstance(publication, FinalMovePublication):
+        return publication.transient
+    return getattr(controller, "_final_presentation_sources", None)
+
+
+def final_projection(
+        controller: object, operation: Literal["sync_markers", "model_markers", "publish"], legacy: str,
+) -> Callable:
+    owner = getattr(controller, "final_publication", None)
+    if isinstance(owner, FinalMovePublication):
+        return getattr(owner, operation)
+    return getattr(controller, legacy)
 
 
 class LocalMoveScans(Protocol):

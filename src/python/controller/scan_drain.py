@@ -12,6 +12,7 @@ from common.breadcrumb_trace import trace_session_digest
 from model import ModelFile
 from system import SystemFile
 
+from .final_folder_presentation import final_presentation_sources
 from . import private_observation
 from .completion_trace import CompletionTrace
 from .model_builder import ModelBuilder
@@ -47,7 +48,7 @@ def _retire_failed_local_scan_absences(
 
     roots = builder.local_source_roots_snapshot()
     with confirmed_failed_local_absences(
-            process, accumulator, scan, roots, controller._partial_local_scan_protected_roots,
+            process, accumulator, scan, roots, controller._completion_custody().protected_roots,
     ) as retired:
         if retired:
             builder.set_local_files([root for root in roots if (root.path_pair_id, root.name) not in retired])
@@ -186,7 +187,7 @@ def _drain_progressive_scan_updates(
         return private_observation.scan_observer(side, terminal_selected)
 
     guard = getattr(controller, "_guard_native_child_local_scan", None)
-    final_sources = getattr(controller, "_final_presentation_sources", None)
+    final_sources = final_presentation_sources(controller)
     result = intake.apply(
         accumulator, binding, read_configured_pairs,
         local_guard=guard if callable(guard) else None,

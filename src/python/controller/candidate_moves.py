@@ -15,6 +15,7 @@ from common.performance_diagnostics import (
 )
 from model import ActiveProgressOverlay, Model, ModelFile
 
+from .final_folder_presentation import final_presentation_sources, final_projection
 from . import private_observation
 from .archive_trace import ArchiveTrace
 from .completion_trace import CompletionTrace
@@ -209,7 +210,7 @@ class CandidateMoves:
         if pair_name is None:
             pair_name = getattr(self.controller._Controller__get_path_pair(file.path_pair_id), "name", None)
         request_rescan = self.markers.retain(file.file_id, (file.name, file.path_pair_id, pair_name), outcome)
-        self.controller._sync_final_move_succeeded_files_to_model()
+        final_projection(self.controller, "sync_markers", "_sync_final_move_succeeded_files_to_model")()
         self.remember(file)
         if outcome is AutomaticMoveOutcome.RETRY:
             self.candidate.model_builder.set_move_failed_files(self.markers.failed_files())
@@ -225,11 +226,11 @@ class CandidateMoves:
         self.controller.download_history.completed(file)
         self.candidate.model_builder.set_move_failed_files(self.markers.clear_retry(file.file_id))
         inserted = self.markers.complete(file.file_id, outcome)
-        self.controller._sync_final_move_succeeded_files_to_model()
+        final_projection(self.controller, "sync_markers", "_sync_final_move_succeeded_files_to_model")()
         if outcome.placed:
             self.controller._final_moves.awaiting_active_scan(file.file_id)
         if outcome is AutomaticMoveOutcome.PUBLISHED_FINAL:
-            self.controller._mark_current_process_final_publication(file.file_id)
+            final_projection(self.controller, "publish", "_mark_current_process_final_publication")(file.file_id)
         if inserted:
             if file.parent is None:
                 with suppress(Exception):
@@ -384,7 +385,7 @@ class CandidateMoves:
         self.parked.add(file.file_id)
         invalidation_token = self.candidate.model_builder.set_move_failed_files(self.markers.failed_files())
         self.candidate.record_applied_token(invalidation_token, file.file_id)
-        self.controller._sync_final_move_succeeded_files_to_model()
+        final_projection(self.controller, "sync_markers", "_sync_final_move_succeeded_files_to_model")()
         file.state = ModelFile.State.MOVE_FAILED
         file.download_progress = None
         file.downloading_speed = None

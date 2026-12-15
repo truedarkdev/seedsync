@@ -1,0 +1,77 @@
+"""Configure private copy work and validate continuing Stage ownership."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from logging import Logger
+from time import monotonic
+from typing import TYPE_CHECKING
+
+from model import ModelFile
+
+from . import placement_publication
+from .move_copy_ownership import MoveCopyOwnership
+from .scan.scanner_process import ScannerProcess
+
+if TYPE_CHECKING:
+    from .placement_paths import PlacementPaths
+    from .native_child_placement import NativeChildRecovery
+    from .scan.progressive import _ProgressiveScanAccumulator
+    from .move_copy_ownership import MoveCopyAttempt
+
+
+class PlacementContinuity:
+    """Own the private copy runtime and check current native child settlements."""
+
+    def __init__(
+            self, paths: Callable[[], PlacementPaths],
+            native_children: Callable[[], NativeChildRecovery | None],
+            local_scan: Callable[[], tuple[ScannerProcess | None, _ProgressiveScanAccumulator | None]],
+            stopped: Callable[[str, str | None], bool], *,
+            wake: Callable[[], None], logger: Logger, config_path: Callable[[], str | None],
+    ) -> None:
+        self._paths, self._native_children, self._local_scan, self._stopped = paths, native_children, local_scan, stopped
+        self._wake, self._logger, self._config_path = wake, logger, config_path
+        self.copies: MoveCopyOwnership | None = None
+
+    def synchronize(self) -> None:
+        config = self._config_path()
+        if not isinstance(config, str) or not config:
+            return
+        roots = self._paths()
+        pairs = {key: (pair.local_path, roots.stage(key)) for key, pair in roots.pairs.items()}
+        if not pairs and roots.legacy_final:
+            pairs[None] = (roots.legacy_final, roots.legacy_stage)
+        if self.copies is None:
+            self.copies = MoveCopyOwnership(self._wake, placement_publication.has_linux_mountpoint_at_or_below, self._logger)
+        self.copies.configure(config, pairs)
+
+    def root_attempt(self, pair_id: str, file_id: str) -> MoveCopyAttempt | None:
+        return self.copies.root_attempt(pair_id, file_id) if self.copies is not None else None
+
+    def has_active(self, file: ModelFile, binding: tuple[object, ...], source: tuple[object, ...]) -> bool:
+        pair_id, owner = file.path_pair_id, self.copies
+        return (owner is not None and pair_id is not None and owner.has_current_root(pair_id, file.file_id, binding, source)
+                and not self._stopped(file.full_path, pair_id))
+
+    def native_current(self, file: ModelFile) -> bool:
+        pair_id = file.path_pair_id
+        owner = self._native_children()
+        scanner, scans = self._local_scan()
+        if pair_id is None or owner is None or not isinstance(scanner, ScannerProcess) or scans is None:
+            return False
+        session = scanner.session_token
+        if scans.session_token != session:
+            return False
+        now = monotonic()
+        for attempt in owner.live_child_settlements(pair_id, file.name):
+            fence, authority = attempt.fence, attempt.authority
+            if (attempt.retry_at <= now and authority is not None and fence is not None and fence.token is not None
+                    and fence.matches(scanner, session) and scans.has_pending_root_move(pair_id, file.name, fence.token)
+                    and authority.boundary._scope_epoch_current()
+                    and not self._stopped(attempt.scope.child, pair_id)):
+                return True
+        return False
+
+    def take_root_ready(self, pair_id: str | None, file_id: str) -> bool:
+        return self.copies is not None and self.copies.take_root_ready_signal(pair_id, file_id)

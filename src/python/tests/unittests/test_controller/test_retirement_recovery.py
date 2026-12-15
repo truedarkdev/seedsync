@@ -30,7 +30,7 @@ class TestRetirementRecovery(unittest.TestCase):
         return directory_merge.DirectoryMerge(
             None, tracker, self.controller.logger,
             partial(stage_publication.publish_bound_stage, mutation_tracker=tracker), self.controller._collisions,
-            held_claim=self.controller._Controller__held_retry_move_claim, claim_limit=128,
+            held_claim=self.controller.retry_observations.current_claim, claim_limit=128,
         )
 
     def setUp(self):
@@ -463,7 +463,7 @@ class TestRetirementRecovery(unittest.TestCase):
                             patch.object(retirement_journal, "write",
                                          side_effect=AssertionError("progressive child journal creation")), \
                             patch.object(self.controller, "wake_process", new=copy_ready.set):
-                        self.controller._Controller__sync_private_move_copies()
+                        self.controller.placement_continuity.synchronize()
                         result = self.controller._finalize_staging_child("item", "payload")
                         if state == "copy":
                             self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, result)
@@ -472,9 +472,9 @@ class TestRetirementRecovery(unittest.TestCase):
                             self.assertTrue(copy_ready.wait(5))
                             result = self.controller._finalize_staging_child("item", "payload")
                 finally:
-                    if self.controller._Controller__copy_ownership is not None:
-                        self.controller._Controller__copy_ownership.close()
-                        self.controller._Controller__copy_ownership = None
+                    if self.controller.placement_continuity.copies is not None:
+                        self.controller.placement_continuity.copies.close()
+                        self.controller.placement_continuity.copies = None
                 if state == "copy":
                     self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
                     self.assertEqual(b"child payload", published.read_bytes())

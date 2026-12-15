@@ -141,7 +141,7 @@ def test_final_source_retries_projection_of_last_removed_receipt():
 def test_final_source_owner_can_outlive_controller_without_retaining_it():
     controller = Controller.__new__(Controller)
     observed = ref(controller)
-    owner = controller._Controller__make_final_presentation_sources()
+    owner = controller.final_publication.transient
     del controller
     assert observed() is None
 

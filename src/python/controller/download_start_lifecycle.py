@@ -3,10 +3,12 @@
 from collections.abc import Callable, Iterable, Set
 from dataclasses import dataclass
 from datetime import datetime
+from logging import Logger
 from threading import Lock
 from typing import Literal
 
-from model import ModelFile
+from lftp import LftpJobStatus
+from model import ModelError, ModelFile
 
 from .file_event import FileEvent
 
@@ -128,3 +130,45 @@ class DownloadStartLifecycle:
                 return False
             self._transition(file_id, "notified", expected.path_pair_id)
             return True
+
+
+    def confirm_running(
+            self, statuses: Iterable[LftpJobStatus], lookup: Callable[[str], ModelFile],
+            record_start: Callable[[str], None], logger: Logger,
+    ) -> None:
+        # The caller serializes model state and recency under the existing
+        # Persist and Work locks. Capture listener payloads before re-entry.
+        listeners, candidates = self.confirmation_candidates(
+            status.file_id for status in statuses if status.state == LftpJobStatus.State.RUNNING
+        )
+        needs_snapshot = any(not isinstance(listener, DownloadStartMetadataListener) for listener in listeners)
+        needs_metadata = any(isinstance(listener, DownloadStartMetadataListener) for listener in listeners)
+        notifications: list[tuple[FileEvent | None, ModelFile | None]] = []
+        for file_id, entry in candidates:
+            try:
+                file = lookup(file_id)
+            except ModelError:
+                continue
+            if not self.confirm(file_id, entry):
+                continue
+            record_start(file.file_id)
+            if not listeners:
+                continue
+            metadata = FileEvent.capture(file) if needs_metadata else None
+            snapshot = None
+            if needs_snapshot:
+                try:
+                    snapshot = file.detached_snapshot()
+                except Exception:
+                    logger.warning("Download start listener snapshot failed", exc_info=True)
+            notifications.append((metadata, snapshot))
+        for metadata, snapshot in notifications:
+            for listener in listeners:
+                try:
+                    if isinstance(listener, DownloadStartMetadataListener):
+                        assert metadata is not None
+                        listener.notify(metadata)
+                    elif snapshot is not None:
+                        listener(snapshot)
+                except Exception:
+                    logger.warning("Download start listener failed", exc_info=True)

@@ -395,8 +395,8 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             config = Path(fixture.temp_dir) / "config"
             config.mkdir()
             controller._Controller__context.config.file_path = str(config / "settings.cfg")
-            controller._Controller__sync_private_move_copies()
-            fixture.addCleanup(controller._Controller__copy_ownership.close)
+            controller.placement_continuity.synchronize()
+            fixture.addCleanup(controller.placement_continuity.copies.close)
         fixture.addCleanup(controller._collisions.shutdown)
         persist = controller._Controller__persist
         count = Controller._Controller__MAX_MOVE_FAILURES
@@ -1720,7 +1720,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             controller.process()
                             assert not stop_after_retirement.done() and not release.is_set()
                         if handoff_stop:
-                            epochs = controller._Controller__transfer_lifecycle_epochs
+                            epochs = controller.transfer_lifecycle.epochs
                             prior_epoch = epochs.get(file_id, 0)
                             controller._pending_completions.add((name, pair, pair))
                             seed_completion_progress(controller, file_id, publications=_PendingCompletionPublication(

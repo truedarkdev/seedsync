@@ -26,7 +26,6 @@ def test_root_retry_gate(tmp_path, kind):
     from controller import Controller
     from common.path_pair import PathPair
     from tests.unittests.test_controller.test_model_updater import TestModelUpdater
-    from types import MethodType
     pair = "fixture-pair"
     target = ModelFile.build_file_id("root", pair)
     final, stage, remote, capture = (tmp_path / name for name in ("final", "stage", "remote", "capture"))
@@ -80,8 +79,6 @@ def test_root_retry_gate(tmp_path, kind):
     controller.scan_authority.remote = {pair}
     controller._Controller__local_scan_process = local_process
     controller._model_file_page_record = Controller._model_file_page_record
-    controller._model_file_progress_presentation = MethodType(Controller._model_file_progress_presentation, controller)
-    controller._model_file_page_record_with_overlay = MethodType(Controller._model_file_page_record_with_overlay, controller)
     env = {
         "SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1",
         "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture),

@@ -243,11 +243,11 @@ def test_retry_observation_rechecks_owner_after_unlocked_disk_read(tmp_path, cha
                 return lstat(path, *args, **kwargs)
 
             with patch.object(collision_claim.os, "lstat", denied):
-                observed = controller.get_retry_move_claim_observation(subject)
+                observed = controller.retry_observations.claim(subject)
             assert observed["state"] == "unknown"
             assert observed["claim_token"] is None
         with ThreadPoolExecutor(1) as pool, patch.object(collision_claim, "read_sidecar", hold):
-            pending = pool.submit(controller.get_retry_move_claim_observation, subject)
+            pending = pool.submit(controller.retry_observations.claim, subject)
             try:
                 assert entered.wait(3)
                 work = controller._Controller__work_state_lock

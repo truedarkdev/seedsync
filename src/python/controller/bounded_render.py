@@ -11,6 +11,7 @@ from lftp import LftpJobStatus
 from model import ActiveProgressOverlay, Model, ModelError, ModelFile
 from system import SystemFile
 
+from .transfer_lifecycle import read_lifecycle_epochs
 from .scan.authority_state import scan_read
 from .command_completion import owns_completion_publication
 from .lftp_status_intake import PositiveStatusRows
@@ -119,7 +120,7 @@ class OrdinaryLocalAdditionRender:
             future.add_done_callback(lambda _: controller.wake_process())
             cut = _LocalAddition(
                 source, captured_file, file_id, tokens, controller._path_pair_refresh.generation,
-                controller._Controller__transfer_lifecycle_epochs.get(file_id, 0), layout,
+                read_lifecycle_epochs(controller).get(file_id, 0), layout,
                 monotonic() + _RENDER_DEADLINE, future,
             )
             worker = Thread(target=_run_render, args=(future, renderer), kwargs={"source_layout": layout},
@@ -173,14 +174,14 @@ class OrdinaryLocalAdditionRender:
             else:
                 current = (self._scan_tokens(controller, pair) == cut.scanner_tokens
                            and self._local_root_current(controller, cut.file, cut.scanner_tokens)
-                           and controller._Controller__transfer_lifecycle_epochs.get(file_id, 0) == cut.lifecycle_epoch
+                           and read_lifecycle_epochs(controller).get(file_id, 0) == cut.lifecycle_epoch
                            and self._layout(controller, cut.file) == cut.layout and not model.has_root_file(file_id)
                            and not controller._Controller__is_explicitly_stopped(cut.file.name, pair)
                            and not controller._has_active_collision_comparison(cut.file.name, pair)
                            and builder.can_adopt_new_local_file(cut.file, model)
                            and builder.new_local_render_matches(cut.file, cut.captured_file, rendered))
                 if current:
-                    protected = controller._partial_local_scan_protected_roots(pair)
+                    protected = controller._completion_custody().protected_roots(pair)
                     if protected is None:
                         return None
                     if not protected:

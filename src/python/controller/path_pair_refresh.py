@@ -20,6 +20,7 @@ from .path_pair_runtime import PathPairProgressHandoff, PathPairRuntime
 
 if TYPE_CHECKING:
     from model import Model, ModelFile
+    from .process_shutdown import ProcessShutdown
 
 
 
@@ -120,13 +121,6 @@ class PathPairRefreshRequests:
 
 
 @dataclass(frozen=True)
-class RefreshRuntimeState:
-    started: Callable[[], bool]
-    startup_failure: Callable[[], bool]
-    startup_error: Callable[[], str | None]
-
-
-@dataclass(frozen=True)
 class RefreshWork:
     prepare_slots: tuple[Callable[[], bool], ...]
     cancel_collisions: Callable[[], bool]
@@ -151,7 +145,7 @@ class PathPairRefresh:
     """Guard path rotation and retain display evidence through a successful remap."""
 
     def __init__(
-            self, requests: PathPairRefreshRequests, activation: PathPairActivation, state: RefreshRuntimeState,
+            self, requests: PathPairRefreshRequests, activation: PathPairActivation, state: ProcessShutdown,
             work: RefreshWork, progress: RefreshProgress, wake: Callable[[], None], logger: Logger,
     ) -> None:
         self.requests, self._activation, self._state = requests, activation, state
@@ -162,11 +156,8 @@ class PathPairRefresh:
         return self._activation.available() and all(ready() for ready in self._work.prepare_slots)
 
     def refresh(self, wait: bool = False, timeout_secs: float | None = None) -> None:
-        if (error := self._state.startup_error()) is not None:
-            raise ControllerError(error)
-        if self._state.startup_failure():
-            raise ControllerError("Cannot refresh path pairs, controller startup failed")
-        if not self._state.started():
+        self._state.require_available("refresh path pairs")
+        if not self._state.started:
             self.requests.run_cold(self.apply)
         else:
             request = self.requests.request(self.available)

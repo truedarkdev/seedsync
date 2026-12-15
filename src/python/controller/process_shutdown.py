@@ -21,6 +21,10 @@ if TYPE_CHECKING:
     from .scan import ScannerProcess
 
 
+class _Worker(Protocol):
+    def propagate_exception(self) -> None: ...
+
+
 class _AuxiliaryShutdown(Protocol):
     def begin_close(self) -> None: ...
 
@@ -41,6 +45,17 @@ class _TransferBackend(Protocol):
     def exit(self) -> None: ...
 
 
+@dataclass(frozen=True)
+class WorkerHealth:
+    transfer: _TransferBackend
+    active: _Worker
+    local: _Worker
+    remote: _Worker
+    logs: _Worker
+    auxiliary: tuple[Callable[[], None], ...]
+    remote_failed: Callable[[str], None]
+
+
 @dataclass
 class ProcessShutdown:
     logger: Logger
@@ -51,6 +66,14 @@ class ProcessShutdown:
     failed: bool = field(default=False, init=False)
     startup_error: str | None = field(default=None, init=False)
     _close_lock: LockType = field(default_factory=Lock, init=False, repr=False)
+
+    def require_available(self, operation: str, *, running: bool = False) -> None:
+        if self.startup_error is not None:
+            raise ControllerError(self.startup_error)
+        if self.failed:
+            raise ControllerError(f"Cannot {operation}, controller startup failed")
+        if running and not self.started:
+            raise ControllerError(f"Cannot {operation}, controller is not started")
 
     def activate(self, prepare: Callable[[], None], start: Callable[[], None], record_started: Callable[[], None]) -> None:
         if self.startup_error is not None:
@@ -96,21 +119,21 @@ class ProcessShutdown:
         if lftp is not None:
             lftp.start()
 
-    def observe_workers(
-            self, transfer: _TransferBackend, active: ScannerProcess, local: ScannerProcess,
-            remote: ScannerProcess, *, remote_failed: Callable[[str], None],
-    ) -> None:
+    def observe_workers(self, workers: WorkerHealth) -> None:
         try:
-            transfer.raise_pending_error()
+            workers.transfer.raise_pending_error()
         except (LftpError, RcloneTransferError) as error:
             self.logger.warning("Caught transfer backend error: %s", error)
-        active.propagate_exception()
-        local.propagate_exception()
+        workers.active.propagate_exception()
+        workers.local.propagate_exception()
         try:
-            remote.propagate_exception()
+            workers.remote.propagate_exception()
         except Exception as error:
-            remote_failed(str(error))
+            workers.remote_failed(str(error))
             raise
+        workers.logs.propagate_exception()
+        for observe in workers.auxiliary:
+            observe()
 
     def mark_prepared(self) -> None:
         self.prepared = True

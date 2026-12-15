@@ -107,7 +107,7 @@ from controller.folder_write_lifecycle import FolderWrites
 from controller.download_start_lifecycle import (
     DownloadStartLifecycle, DownloadStartLifecycleEntry, DownloadStartMetadataListener,
 )
-from controller.persist_keys import KEY_SEP, discard_stopped_subtree, persist_key
+from controller.persist_keys import KEY_SEP, has_persist_marker, discard_stopped_subtree, persist_key
 from controller.stop_command import StopLaunch, StopRoute
 from common import AppError, Config, Constants, MultiprocessingLogger, PathPairError, PathPairManager
 from common.performance_diagnostics import (
@@ -167,6 +167,12 @@ def _resume_folder_commands(controller, fail):
         finish_queue=controller._queue_issuer(writes).finish,
         finish_stop=controller._stop_execution().finish,
         native_failure=controller._Controller__defer_native_directory_reply,
+    )
+
+
+def confirm_download_starts(controller, statuses):
+    controller.download_starts.confirm_running(
+        statuses, controller._Controller__model.get_file, controller.download_history.started, controller.logger,
     )
 
 
@@ -248,7 +254,6 @@ class TestController(unittest.TestCase):
         self.controller._Controller__persist.final_move_succeeded_file_names = set()
         self.controller._Controller__model = MagicMock()
         self.controller._Controller__model_builder = MagicMock()
-        self.controller._final_presentation_sources = controller._Controller__make_final_presentation_sources()
         self.controller._Controller__model_builder.has_changes.return_value = False
         self.controller._Controller__model_builder.has_complete_local_coverage.return_value = True
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = False
@@ -263,7 +268,7 @@ class TestController(unittest.TestCase):
         self.controller._path_pair_refresh = PathPairRefreshRequests(Lock())
         self.controller._path_pair_refresh.requested = False
         self.controller._path_pair_refresh.generation = 0
-        self.controller._Controller__transfer_lifecycle_epochs = {}
+        self.controller.transfer_lifecycle.epochs = {}
         self.controller._pair_work = PairWork()
         self.controller._auxiliary.starts = PendingAuxiliaryStarts()
         self.controller._Controller__work_state_lock = threading.RLock()
@@ -1929,7 +1934,7 @@ class TestController(unittest.TestCase):
         observed = []
         with ThreadPoolExecutor(max_workers=1) as executor:
             owner._executor = executor
-            with patch.object(self.controller, "_Controller__child_census_roots", side_effect=ValueError):
+            with patch.object(type(self.controller._placement_paths), "census_roots", side_effect=ValueError):
                 self.assertTrue(self.controller._Controller__submit_lftp_operation(
                     "queue", backend, "folder/leaf", 1, dispatch, lambda event, fields: observed.append(event),
                 ))
@@ -2480,8 +2485,8 @@ class TestController(unittest.TestCase):
             file.name,
             "",
         )
-        self.controller._confirm_fresh_healthy_download_starts([running])
-        self.controller._confirm_fresh_healthy_download_starts([running])
+        confirm_download_starts(self.controller, [running])
+        confirm_download_starts(self.controller, [running])
 
         listener.assert_called_once_with(file)
         self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
@@ -2527,8 +2532,8 @@ class TestController(unittest.TestCase):
             file.name,
             "",
         )
-        self.controller._confirm_fresh_healthy_download_starts([running])
-        self.controller._confirm_fresh_healthy_download_starts([running])
+        confirm_download_starts(self.controller, [running])
+        confirm_download_starts(self.controller, [running])
 
         listener.assert_called_once_with(file)
         self.controller._Controller__lftp_owner._executor.shutdown(wait=True)
@@ -2636,9 +2641,9 @@ class TestController(unittest.TestCase):
 
         started_at = datetime(2026, 1, 1, 0, 0, 2)
         with patch.object(self.controller.download_history, "clock", return_value=started_at):
-            self.controller._confirm_fresh_healthy_download_starts([queued])
-            self.controller._confirm_fresh_healthy_download_starts([running])
-            self.controller._confirm_fresh_healthy_download_starts([running])
+            confirm_download_starts(self.controller, [queued])
+            confirm_download_starts(self.controller, [running])
+            confirm_download_starts(self.controller, [running])
 
         listener.assert_called_once()
         self.assertEqual("notified", self.controller.download_starts._entries[file.file_id].state)
@@ -2666,7 +2671,7 @@ class TestController(unittest.TestCase):
             self.assertIn(file.file_id, controller._Controller__persist.downloaded_timestamps)
             controller.download_starts.remove_listener(last)
             controller.download_starts.add_listener(late)
-            controller._confirm_fresh_healthy_download_starts([running])
+            confirm_download_starts(controller, [running])
             raise RuntimeError("synthetic observer failure")
 
         controller.download_starts.add_listener(first)
@@ -2674,7 +2679,7 @@ class TestController(unittest.TestCase):
             lambda metadata: received.append(("metadata", metadata)),
         ))
         controller.download_starts.add_listener(last)
-        controller._confirm_fresh_healthy_download_starts([running])
+        confirm_download_starts(controller, [running])
 
         self.assertEqual(["first", "metadata", "last"], [name for name, _ in received])
         self.assertEqual(file.name, received[1][1].name)
@@ -2692,9 +2697,9 @@ class TestController(unittest.TestCase):
         controller.download_starts.add_listener(DownloadStartMetadataListener(metadata))
         running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
         with patch.object(ModelFile, "detached_snapshot", side_effect=RuntimeError("synthetic snapshot failure")):
-            controller._confirm_fresh_healthy_download_starts([running])
+            confirm_download_starts(controller, [running])
         timestamp = controller._Controller__persist.downloaded_timestamps[file.file_id]
-        controller._confirm_fresh_healthy_download_starts([running])
+        confirm_download_starts(controller, [running])
 
         listener.assert_not_called()
         metadata.assert_called_once()
@@ -2712,7 +2717,7 @@ class TestController(unittest.TestCase):
         self.controller.download_starts.arm(file.file_id)
         running = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
 
-        self.controller._confirm_fresh_healthy_download_starts([running])
+        confirm_download_starts(self.controller, [running])
 
         listener.assert_not_called()
         self.assertEqual("suppressed", self.controller.download_starts._entries[file.file_id].state)
@@ -2728,10 +2733,10 @@ class TestController(unittest.TestCase):
         running = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
 
         self.controller.download_starts.arm(file.file_id)
-        self.controller._confirm_fresh_healthy_download_starts([running])
+        confirm_download_starts(self.controller, [running])
         self.controller.download_starts.clear(file.file_id)
         self.controller.download_starts.arm(file.file_id)
-        self.controller._confirm_fresh_healthy_download_starts([running])
+        confirm_download_starts(self.controller, [running])
 
         self.assertEqual(2, listener.call_count)
 
@@ -2753,7 +2758,7 @@ class TestController(unittest.TestCase):
         )
         movies_status.path_pair_id = movies.path_pair_id
 
-        self.controller._confirm_fresh_healthy_download_starts([movies_status])
+        confirm_download_starts(self.controller, [movies_status])
 
         listener.assert_called_once()
         self.assertEqual("notified", self.controller.download_starts._entries[movies.file_id].state)
@@ -3925,7 +3930,7 @@ class TestController(unittest.TestCase):
         self._refresh_runtime_fallback([pair_a, pair_b])
         controller._shutdown.started = False
         controller._Controller__progress_publication_epoch = 4
-        controller._Controller__transfer_lifecycle_epochs = {}
+        controller.transfer_lifecycle.epochs = {}
         controller._lftp_status.max_age_seconds = 3
         model = controller._Controller__model = Model()
         overlays, identities = {}, {}
@@ -4519,7 +4524,7 @@ class TestController(unittest.TestCase):
         self.controller.download_starts.add_listener(listener)
         running = LftpJobStatus(0, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "")
 
-        self.controller._confirm_fresh_healthy_download_starts([running])
+        confirm_download_starts(self.controller, [running])
 
         listener.assert_not_called()
 
@@ -4759,6 +4764,20 @@ class TestController(unittest.TestCase):
         with patch.object(controller._collisions, "shutdown", side_effect=RuntimeError("collision cleanup failed")):
             with self.assertRaisesRegex(RuntimeError, "collision cleanup failed"):
                 controller.exit()
+        controller._Controller__lftp.exit.assert_called_once_with()
+        self._assert_exit_teardown()
+
+    def test_exit_early_folder_failure_still_drains_collision_and_transfer(self):
+        controller = self.controller
+        controller._shutdown.started = True
+        self._set_exit_worker_processes_not_alive()
+        with (
+            patch.object(FolderCommandWrites, "close", side_effect=RuntimeError("early cleanup")),
+            patch.object(controller._collisions, "shutdown", wraps=controller._collisions.shutdown) as shutdown,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "early cleanup"):
+                controller.exit()
+        shutdown.assert_called_once_with()
         controller._Controller__lftp.exit.assert_called_once_with()
         self._assert_exit_teardown()
 
@@ -5139,11 +5158,11 @@ class TestController(unittest.TestCase):
         controller._Controller__persist.stopped_file_names.add(stopped)
         before_stop_version = model.scope_version("first")
         with controller._Controller__model_lock:
-            controller._Controller__advance_transfer_lifecycle(stopped, explicit_stop=True)
+            controller.transfer_lifecycle.advance(stopped, explicit_stop=True)
             self.assertIsNone(model.active_progress_overlay(stopped))
             self.assertIsNone(model.published_file_job_identity(stopped))
             self.assertEqual(before_stop_version, model.scope_version("first"))
-            self.assertEqual(0, controller._Controller__transfer_lifecycle_epochs.get(peer, 0))
+            self.assertEqual(0, controller.transfer_lifecycle.epochs.get(peer, 0))
             page = controller.get_model_page("first", 10)
             reconnect = controller.get_model_page_and_add_listener(MagicMock(), "first", 10)
             self.assertEqual(page, reconnect)
@@ -5172,9 +5191,9 @@ class TestController(unittest.TestCase):
                        return_value=witness.accepted.accepted_ns + 1_000_000_000):
                 self.assertEqual({}, read_progress())
             lane._witness = witness
-            controller._Controller__transfer_lifecycle_epochs[peer] = 1
+            controller.transfer_lifecycle.epochs[peer] = 1
             self.assertEqual({}, read_progress())
-            controller._Controller__transfer_lifecycle_epochs[peer] = 0
+            controller.transfer_lifecycle.epochs[peer] = 0
             lane._witness = witness
             scan["floor"] = 3
             self.assertEqual({}, read_progress())
@@ -5213,21 +5232,21 @@ class TestController(unittest.TestCase):
         self.controller.extract_process.start.assert_not_called()
         self.controller.validate_process.start.assert_not_called()
         self.controller._Controller__mp_logger.start.assert_called_once_with()
-        self.controller._Controller__propagate_exceptions = MagicMock()
+        self.controller._shutdown.observe_workers = MagicMock()
         self.controller._Controller__cleanup_commands = MagicMock()
         self.controller._Controller__process_commands = MagicMock()
         self.controller._Controller__updater.update = MagicMock()
-        self.controller._Controller__log_memory_usage = MagicMock()
+        self.controller.periodic_memory.sample = MagicMock()
 
         with self.assertRaises(ControllerError) as error:
             self.controller.runtime_turn.run()
 
         self.assertIn("startup failed", str(error.exception))
-        self.controller._Controller__propagate_exceptions.assert_not_called()
+        self.controller._shutdown.observe_workers.assert_not_called()
         self.controller._Controller__cleanup_commands.assert_not_called()
         self.controller._Controller__process_commands.assert_not_called()
         self.controller._Controller__updater.update.assert_not_called()
-        self.controller._Controller__log_memory_usage.assert_not_called()
+        self.controller.periodic_memory.sample.assert_not_called()
         self._set_exit_worker_processes_not_alive()
         self.controller.exit()
         self._assert_exit_teardown()
@@ -5351,12 +5370,12 @@ class TestController(unittest.TestCase):
 
         self.assertFalse(self.controller._shutdown.started)
         self.assertTrue(self.controller._shutdown.failed)
-        self.controller._Controller__propagate_exceptions = MagicMock()
+        self.controller._shutdown.observe_workers = MagicMock()
         self.controller._Controller__cleanup_commands = MagicMock()
         self.controller._Controller__process_commands = MagicMock()
         self.controller.path_refresh.apply = MagicMock()
         self.controller._Controller__updater.update = MagicMock()
-        self.controller._Controller__log_memory_usage = MagicMock()
+        self.controller.periodic_memory.sample = MagicMock()
 
         with self.assertRaises(ControllerError) as refresh_error:
             self.controller.path_refresh.refresh()
@@ -5368,11 +5387,11 @@ class TestController(unittest.TestCase):
             self.controller.runtime_turn.run()
 
         self.assertIn("startup failed", str(error.exception))
-        self.controller._Controller__propagate_exceptions.assert_not_called()
+        self.controller._shutdown.observe_workers.assert_not_called()
         self.controller._Controller__cleanup_commands.assert_not_called()
         self.controller._Controller__process_commands.assert_not_called()
         self.controller._Controller__updater.update.assert_not_called()
-        self.controller._Controller__log_memory_usage.assert_not_called()
+        self.controller.periodic_memory.sample.assert_not_called()
 
     def test_process_releases_persist_before_reaping_and_memory_observation(self):
         persist = self.controller._Controller__persist = ControllerPersist()
@@ -5391,7 +5410,7 @@ class TestController(unittest.TestCase):
             self.assertFalse(thread.is_alive())
 
         self.controller._Controller__reap_idle_auxiliary_workers = lambda: observe("reap")
-        self.controller._Controller__log_memory_usage = lambda: observe("memory")
+        self.controller.periodic_memory.sample = lambda: observe("memory")
         self.controller.runtime_turn.run()
         self.assertEqual([("reap", True), ("memory", True)], observed)
 
@@ -5456,11 +5475,11 @@ class TestController(unittest.TestCase):
 
     def test_process_reapplies_lftp_settings_and_clears_pending_request(self):
         self.controller._shutdown.started = True
-        self.controller._Controller__propagate_exceptions = MagicMock()
+        self.controller._shutdown.observe_workers = MagicMock()
         self.controller._Controller__cleanup_commands = MagicMock()
         self.controller._Controller__process_commands = MagicMock()
         self.controller._Controller__updater.update = MagicMock()
-        self.controller._Controller__log_memory_usage = MagicMock()
+        self.controller.periodic_memory.sample = MagicMock()
         self.controller._Controller__context.config.general = SimpleNamespace(
             verbose=True,
             exclude_patterns="*.nfo,Season */*.nfo",
@@ -5473,22 +5492,22 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.set_verbose_logging.assert_called_once()
         self.assertEqual("*.nfo,Season */*.nfo", self.controller._transfer_settings.exclude_patterns)
         self.assertFalse(self.controller._transfer_settings.requested)
-        self.controller._Controller__propagate_exceptions.assert_called_once_with()
+        self.controller._shutdown.observe_workers.assert_called_once()
         self.controller._Controller__cleanup_commands.assert_called_once_with([])
         self.controller._Controller__process_commands.assert_called_once_with([])
         self.controller._Controller__updater.update.assert_called_once_with()
-        self.controller._Controller__log_memory_usage.assert_called_once_with()
+        self.controller.periodic_memory.sample.assert_called_once_with()
 
     def test_process_attributes_each_fixed_child_stage(self):
         diagnostics = PerformanceDiagnosticsCollector(lambda: True)
         self.controller._Controller__context.performance_diagnostics = diagnostics
         self.controller._shutdown.started = True
-        self.controller._Controller__propagate_exceptions = MagicMock()
+        self.controller._shutdown.observe_workers = MagicMock()
         self.controller._Controller__cleanup_commands = MagicMock()
         self.controller._Controller__process_commands = MagicMock()
         self.controller._Controller__updater.update = MagicMock()
         self.controller._Controller__reap_idle_auxiliary_workers = MagicMock()
-        self.controller._Controller__log_memory_usage = MagicMock()
+        self.controller.periodic_memory.sample = MagicMock()
 
         self.controller.runtime_turn.run()
 
@@ -5509,7 +5528,7 @@ class TestController(unittest.TestCase):
         controller = self.controller
         controller._shutdown.started = True
         controller._Controller__process_commands = MagicMock()
-        controller._Controller__log_memory_usage = MagicMock()
+        controller.periodic_memory.sample = MagicMock()
         file = ModelFile("example", True)
         file.complete_local_coverage = False
         controller._Controller__model.get_file.return_value = file
@@ -5568,11 +5587,11 @@ class TestController(unittest.TestCase):
 
     def test_process_clears_blank_lftp_settings_during_reconfigure(self):
         self.controller._shutdown.started = True
-        self.controller._Controller__propagate_exceptions = MagicMock()
+        self.controller._shutdown.observe_workers = MagicMock()
         self.controller._Controller__cleanup_commands = MagicMock()
         self.controller._Controller__process_commands = MagicMock()
         self.controller._Controller__updater.update = MagicMock()
-        self.controller._Controller__log_memory_usage = MagicMock()
+        self.controller.periodic_memory.sample = MagicMock()
         self.controller._Controller__context.config.general = SimpleNamespace(verbose=True)
         self.controller._Controller__context.config.lftp.rate_limit = ""
         self.controller._Controller__context.config.lftp.net_socket_buffer = ""
@@ -5589,11 +5608,11 @@ class TestController(unittest.TestCase):
 
     def test_process_keeps_lftp_reconfigure_pending_after_failure(self):
         self.controller._shutdown.started = True
-        self.controller._Controller__propagate_exceptions = MagicMock()
+        self.controller._shutdown.observe_workers = MagicMock()
         self.controller._Controller__cleanup_commands = MagicMock()
         self.controller._Controller__process_commands = MagicMock()
         self.controller._Controller__updater.update = MagicMock()
-        self.controller._Controller__log_memory_usage = MagicMock()
+        self.controller.periodic_memory.sample = MagicMock()
         self.controller._Controller__lftp.set_verbose_logging = MagicMock(side_effect=RuntimeError("boom"))
         self.controller.request_lftp_reconfigure()
 
@@ -5605,11 +5624,11 @@ class TestController(unittest.TestCase):
     def test_async_lftp_reconfigure_publishes_exclusions_only_after_success(self):
         self.controller._shutdown.started = True
         self.controller._Controller__lftp.backend_name = "lftp"
-        self.controller._Controller__propagate_exceptions = MagicMock()
+        self.controller._shutdown.observe_workers = MagicMock()
         self.controller._Controller__cleanup_commands = MagicMock()
         self.controller._Controller__process_commands = MagicMock()
         self.controller._Controller__updater.update = MagicMock()
-        self.controller._Controller__log_memory_usage = MagicMock()
+        self.controller.periodic_memory.sample = MagicMock()
         self.controller._Controller__context.config.general = SimpleNamespace(
             verbose=True,
             exclude_patterns="new-pattern",
@@ -5820,7 +5839,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__context.breadcrumb_trace.record.reset_mock()
 
         with self.assertRaises(Exception):
-            self.controller._Controller__propagate_exceptions()
+            self.controller.runtime_turn.work.observe_workers()
 
         self.controller._Controller__context.breadcrumb_trace.record.assert_any_call(
             "controller",
@@ -6409,7 +6428,7 @@ class TestController(unittest.TestCase):
         self.controller.path_refresh.refresh()
         self.controller.path_runtime.activate = MagicMock(side_effect=RuntimeError("activation failed"))
         self.controller._Controller__updater.update = MagicMock()
-        self.controller._Controller__log_memory_usage = MagicMock()
+        self.controller.periodic_memory.sample = MagicMock()
 
         self.controller.runtime_turn.run()
 
@@ -6417,7 +6436,7 @@ class TestController(unittest.TestCase):
         self.assertIn("activation failed", self.controller._Controller__context.status.server.error_msg)
         self.assertEqual(1, self.controller._path_pair_refresh.completed)
         self.controller._Controller__updater.update.assert_called_once()
-        self.controller._Controller__log_memory_usage.assert_called_once()
+        self.controller.periodic_memory.sample.assert_called_once()
 
     def test_process_marks_refresh_completed_for_consumed_generation_only(self):
         self.controller._shutdown.started = True
@@ -6428,7 +6447,7 @@ class TestController(unittest.TestCase):
 
         self.controller.path_refresh.apply = MagicMock(side_effect=bump_generation)
         self.controller._Controller__updater.update = MagicMock()
-        self.controller._Controller__log_memory_usage = MagicMock()
+        self.controller.periodic_memory.sample = MagicMock()
 
         self.controller.runtime_turn.run()
 
@@ -6450,7 +6469,7 @@ class TestController(unittest.TestCase):
             self.controller.path_runtime.capture(),
         ])
         self.controller._Controller__updater.update = MagicMock()
-        self.controller._Controller__log_memory_usage = MagicMock()
+        self.controller.periodic_memory.sample = MagicMock()
 
         self.controller.runtime_turn.run()
 
@@ -6468,14 +6487,14 @@ class TestController(unittest.TestCase):
         call_order = []
         self.controller._shutdown.started = True
         self.controller._path_pair_refresh.requested = True
-        self.controller._Controller__propagate_exceptions = MagicMock(side_effect=lambda: call_order.append("propagate"))
+        self.controller._shutdown.observe_workers = MagicMock(side_effect=lambda _: call_order.append("propagate"))
         self.controller._Controller__cleanup_commands = MagicMock(side_effect=lambda _deliveries: call_order.append("cleanup"))
         self.controller._Controller__process_commands = MagicMock(
             side_effect=lambda _deliveries: call_order.append("commands"),
         )
         self.controller.path_refresh.apply = MagicMock(side_effect=lambda: call_order.append("refresh"))
         self.controller._Controller__updater.update = MagicMock(side_effect=lambda: call_order.append("update"))
-        self.controller._Controller__log_memory_usage = MagicMock(side_effect=lambda: call_order.append("memory"))
+        self.controller.periodic_memory.sample = MagicMock(side_effect=lambda: call_order.append("memory"))
 
         self.controller.runtime_turn.run()
 
@@ -6488,10 +6507,10 @@ class TestController(unittest.TestCase):
         persist = controller._Controller__persist = ControllerPersist()
         controller._Controller__model = Model()
         controller._shutdown.started = True
-        controller._Controller__propagate_exceptions = MagicMock()
+        controller._shutdown.observe_workers = MagicMock()
         controller._Controller__cleanup_commands = MagicMock()
         controller._Controller__process_commands = MagicMock()
-        controller._Controller__log_memory_usage = MagicMock()
+        controller.periodic_memory.sample = MagicMock()
         command = Controller.Command(Controller.Command.Action.RETRY_MOVE, scope.file_id)
         rejected, later = MagicMock(), MagicMock()
         command.add_callback(rejected)
@@ -7258,11 +7277,11 @@ class TestController(unittest.TestCase):
         self.controller.validate_process.pid = 456
         self.controller._Controller__lftp.raise_pending_error.side_effect = LftpError("pending failure")
 
-        self.controller._Controller__propagate_exceptions()
+        self.controller.runtime_turn.work.observe_workers()
 
-        self.controller.logger.warning.assert_called_once_with(
-            "Caught transfer backend error: %s", self.controller._Controller__lftp.raise_pending_error.side_effect,
-        )
+        self.controller.logger.warning.assert_called_once()
+        message, *args = self.controller.logger.warning.call_args.args
+        self.assertEqual("Caught transfer backend error: pending failure", message % tuple(args))
         self.controller._Controller__active_scan_process.propagate_exception.assert_called_once_with()
         self.controller._Controller__local_scan_process.propagate_exception.assert_called_once_with()
         self.controller._Controller__remote_scan_process.propagate_exception.assert_called_once_with()
@@ -7280,7 +7299,7 @@ class TestController(unittest.TestCase):
         self.controller.extract_process.propagate_exception.side_effect = Exception("extract failed")
         self.controller.validate_process.propagate_exception.side_effect = Exception("validate failed")
 
-        self.controller._Controller__propagate_exceptions()
+        self.controller.runtime_turn.work.observe_workers()
 
         self.controller.logger.warning.assert_any_call(
             "Ignoring extract worker failure during controller loop: extract failed",
@@ -7311,8 +7330,8 @@ class TestController(unittest.TestCase):
         self.controller.extract_process.is_alive.return_value = False
         self.controller.validate_process.is_alive.return_value = False
 
-        self.controller._Controller__propagate_exceptions()
-        self.controller._Controller__propagate_exceptions()
+        self.controller.runtime_turn.work.observe_workers()
+        self.controller.runtime_turn.work.observe_workers()
 
         self.controller.logger.error.assert_any_call(
             "%s worker has died", "extract"
@@ -7336,7 +7355,7 @@ class TestController(unittest.TestCase):
         self.controller.extract_process.is_alive.return_value = True
         self.controller.validate_process.is_alive.return_value = True
 
-        self.controller._Controller__propagate_exceptions()
+        self.controller.runtime_turn.work.observe_workers()
 
         self.controller.logger.error.assert_not_called()
         self.controller.extract_process.is_alive.assert_called_once_with()
@@ -7348,7 +7367,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scan_process.propagate_exception.return_value = None
         self.controller._Controller__mp_logger.propagate_exception.return_value = None
 
-        self.controller._Controller__propagate_exceptions()
+        self.controller.runtime_turn.work.observe_workers()
 
         self.controller.extract_process.propagate_exception.assert_not_called()
         self.controller.validate_process.propagate_exception.assert_not_called()
@@ -7368,8 +7387,8 @@ class TestController(unittest.TestCase):
         self.controller.extract_process.is_alive.side_effect = AssertionError("not started")
         self.controller.validate_process.is_alive.side_effect = ValueError("already closed")
 
-        self.controller._Controller__propagate_exceptions()
-        self.controller._Controller__propagate_exceptions()
+        self.controller.runtime_turn.work.observe_workers()
+        self.controller.runtime_turn.work.observe_workers()
 
         self.controller.logger.error.assert_any_call(
             "%s worker has died", "extract"
@@ -7390,7 +7409,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__remote_scan_process.propagate_exception.side_effect = AppError("remote failed")
 
         with self.assertRaises(AppError) as ctx:
-            self.controller._Controller__propagate_exceptions()
+            self.controller.runtime_turn.work.observe_workers()
 
         self.assertEqual("remote failed", str(ctx.exception))
         self.assertIsNotNone(self.controller._Controller__context.status.controller.latest_remote_scan_time)
@@ -7414,7 +7433,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__remote_scan_process.propagate_exception.side_effect = FileNotFoundError("missing scanfs")
 
         with self.assertRaises(FileNotFoundError) as ctx:
-            self.controller._Controller__propagate_exceptions()
+            self.controller.runtime_turn.work.observe_workers()
 
         self.assertEqual("missing scanfs", str(ctx.exception))
         self.assertIsNotNone(self.controller._Controller__context.status.controller.latest_remote_scan_time)
@@ -7439,7 +7458,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__remote_scan_process.propagate_exception.side_effect = FileNotFoundError("fatal remote error")
 
         with self.assertRaises(FileNotFoundError) as ctx:
-            self.controller._Controller__propagate_exceptions()
+            self.controller.runtime_turn.work.observe_workers()
 
         self.assertEqual("fatal remote error", str(ctx.exception))
         self.assertIsNot(existing_time, self.controller._Controller__context.status.controller.latest_remote_scan_time)
@@ -11457,7 +11476,7 @@ class TestController(unittest.TestCase):
 
         controller = self.controller
         controller._shutdown.started = True
-        controller._Controller__propagate_exceptions = MagicMock()
+        controller._shutdown.observe_workers = MagicMock()
         controller._Controller__cleanup_commands = MagicMock()
         controller._Controller__model = Model()
         events = []
@@ -11911,7 +11930,7 @@ class TestController(unittest.TestCase):
                         (dev, "/backing/selected/peer", str(peer_root)),
                     ])
                 with controller._Controller__work_state_lock, mount_scope:
-                    self.assertIs(controller._pending_regular_completion_ownership_clear(file), case == "clear")
+                    self.assertIs(controller._completion_custody().regular_ownership_clear(file), case == "clear")
 
     def test_pending_completion_row_stop_consumes_without_lftp_kill(self):
         file = ModelFile("pending-recovery", False)
@@ -12661,9 +12680,9 @@ class TestController(unittest.TestCase):
                 cleanup.enter_context(patch.object(
                     controller._Controller__context.config, "file_path", str(Path(temp_dir, "settings.cfg")),
                 ))
-                cleanup.enter_context(patch.object(controller, "_Controller__copy_ownership", None))
-                controller._Controller__sync_private_move_copies()
-                cleanup.callback(controller._Controller__copy_ownership.close)
+                cleanup.enter_context(patch.object(controller.placement_continuity, "copies", None))
+                controller.placement_continuity.synchronize()
+                cleanup.callback(controller.placement_continuity.copies.close)
                 local.run_init()
                 local.run_loop()
 
@@ -12687,11 +12706,11 @@ class TestController(unittest.TestCase):
         file_name = "dup"
 
         self.controller._Controller__persist.downloaded_file_names = {f"{pair_id}:{file_name}"}
-        self.assertFalse(self.controller._Controller__is_previously_downloaded(file_name, pair_id))
+        self.assertFalse(has_persist_marker(self.controller._Controller__persist.downloaded_file_names, file_name, pair_id))
         self.controller._Controller__persist.downloaded_file_names = {f"{pair_id}{KEY_SEP}{file_name}"}
-        self.assertFalse(self.controller._Controller__is_previously_downloaded(file_name, pair_id))
+        self.assertFalse(has_persist_marker(self.controller._Controller__persist.downloaded_file_names, file_name, pair_id))
         self.controller._Controller__persist.downloaded_file_names = {ModelFile.build_file_id(file_name, pair_id)}
-        self.assertTrue(self.controller._Controller__is_previously_downloaded(file_name, pair_id))
+        self.assertTrue(has_persist_marker(self.controller._Controller__persist.downloaded_file_names, file_name, pair_id))
 
         self.controller._Controller__persist.stopped_file_names = {f"{pair_id}:{file_name}"}
         self.assertFalse(self.controller._Controller__is_explicitly_stopped(file_name, pair_id))
@@ -13791,7 +13810,7 @@ class TestController(unittest.TestCase):
         file.local_size = 10
         file.state = ModelFile.State.DEFAULT
         self.controller._Controller__persist.stopped_file_names = {file.file_id}
-        self.controller._Controller__transfer_lifecycle_epochs[file.file_id] = 2
+        self.controller.transfer_lifecycle.epochs[file.file_id] = 2
         self.controller.download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
             "notified", file.path_pair_id, datetime.now()
         )
@@ -13851,7 +13870,7 @@ class TestController(unittest.TestCase):
         file_id = ModelFile.build_file_id("file", "movies")
         peer = ModelFile.build_file_id("file", "tv")
         persist = self.controller._Controller__persist
-        self.controller._Controller__transfer_lifecycle_epochs[file_id] = 3
+        self.controller.transfer_lifecycle.epochs[file_id] = 3
         for epoch in (None, 2):
             with self.subTest(provisional_epoch=epoch):
                 persist.stopped_file_names = {file_id, peer}
@@ -14107,7 +14126,7 @@ class TestController(unittest.TestCase):
         process.terminate.return_value = None
         post_callback = self.controller._Controller__local_scan_process.force_scan
         self.controller._Controller__persist.stopped_file_names = {file.file_id}
-        self.controller._Controller__transfer_lifecycle_epochs[file.file_id] = 2
+        self.controller.transfer_lifecycle.epochs[file.file_id] = 2
         self._set_command_processes([
             Controller.CommandProcessWrapper(
                 command=command,
@@ -14417,7 +14436,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(set(files), set(by_file))
         self.assertEqual(4, len(waiting))
         self.assertTrue(all(not owner.startup.done() and not owner.startup.running() for owner in owners))
-        epochs = controller._Controller__transfer_lifecycle_epochs
+        epochs = controller.transfer_lifecycle.epochs
         delete_epochs = dict(epochs)
         self.assertIsNone(by_file[existing.file_id].provisional_stop_epoch)
         for file in (untouched, transfer, deferred):
@@ -14549,7 +14568,7 @@ class TestController(unittest.TestCase):
         rescan = MagicMock()
         owner = Controller.CommandProcessWrapper(command, "file", "file", process, rescan, True,
                                                  provisional_stop_epoch=2)
-        self.controller._Controller__transfer_lifecycle_epochs["file"] = 2
+        self.controller.transfer_lifecycle.epochs["file"] = 2
         owner.delete_local_planned_location_count = 2
         owner.delete_local_result = transport = MagicMock()
         transport.poll.return_value = False
@@ -15392,7 +15411,7 @@ class TestController(unittest.TestCase):
         controller._shutdown.started = True
         controller._Controller__persist = ControllerPersist()
         controller._Controller__cleanup_commands = MagicMock()
-        controller._Controller__log_memory_usage = MagicMock()
+        controller.periodic_memory.sample = MagicMock()
         controller._Controller__lftp.backend_name = "lftp"
         selected = ModelFile("validate.bin", False)
         selected.path_pair_id = "selected"
@@ -15631,7 +15650,7 @@ class TestController(unittest.TestCase):
         controller._Controller__persist = ControllerPersist()
         controller._shutdown.started = True
         controller._Controller__cleanup_commands = MagicMock()
-        controller._Controller__log_memory_usage = MagicMock()
+        controller.periodic_memory.sample = MagicMock()
         peer = ModelFile("peer.bin", False)
         peer.remote_size = 100
         later = ModelFile("later.bin", False)
@@ -15949,7 +15968,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_extracting_file_names = [("extract", None, None), ("extract2", None, None)]
         self._set_command_processes([MagicMock(), MagicMock()])
 
-        self.controller._Controller__log_memory_usage()
+        self.controller.periodic_memory.sample()
 
         log = self.controller._Controller__memory_monitor.log_if_due
         log.assert_called_once()
@@ -15970,13 +15989,13 @@ class TestController(unittest.TestCase):
         model = controller._Controller__model
         model.tree_file_count, model.listener_count = 11, 2
         with patch.object(type(model), "file_count", new_callable=PropertyMock, create=True, return_value=7) as root_count:
-            controller._Controller__log_memory_usage()
+            controller.periodic_memory.sample()
             root_count.assert_not_called()
             sampler.sample.assert_not_called()
             enabled[0], now[0] = True, 400
-            controller._Controller__log_memory_usage()
+            controller.periodic_memory.sample()
             now[0] += 1
-            controller._Controller__log_memory_usage()
+            controller.periodic_memory.sample()
         root_count.assert_called_once_with()
         logger.info.assert_called_once()
         self.assertEqual(7, logger.info.call_args.args[1])
@@ -15986,7 +16005,7 @@ class TestController(unittest.TestCase):
         before = tuple(registry), set(controller._Controller__persist.downloaded_file_names)
         now[0] = 900
         with patch.object(type(model), "file_count", new_callable=PropertyMock, create=True, side_effect=OSError):
-            controller._Controller__log_memory_usage()
+            controller.periodic_memory.sample()
         self.assertEqual(before, (tuple(registry), controller._Controller__persist.downloaded_file_names))
         self.assertIsNone(diagnostics.snapshot()["samples"][-1]["gauges"]["model_root_count"])
         self.assertEqual(0, diagnostics.snapshot()["samples"][-1]["gauges"]["active_download_count"])
@@ -15997,7 +16016,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model.file_count = 0
         self.controller._Controller__model.get_file_ids.return_value = []
 
-        self.controller._Controller__log_memory_usage()
+        self.controller.periodic_memory.sample()
         self.assertEqual(0, diagnostics.snapshot()["counters"]["model_full_snapshot_requests"])
 
         self.controller.get_model_files_and_add_listener(MagicMock())
@@ -16523,7 +16542,7 @@ class TestController(unittest.TestCase):
                 (source / "payload").write_bytes(b"complete source")
                 entered, release, wake = threading.Event(), threading.Event(), threading.Event()
                 ownership = MoveCopyOwnership(wake.set, lambda _: False, self.controller.logger)
-                self.controller._Controller__copy_ownership = ownership
+                self.controller.placement_continuity.copies = ownership
                 ownership.configure(str(Path(temporary, "settings.cfg")), {"pair-test": (str(final), str(staging))})
                 target = ModelFile.build_file_id(source.name, "pair-test")
                 preparation = ownership.root_attempt("pair-test", target)
@@ -16541,7 +16560,7 @@ class TestController(unittest.TestCase):
                         ("first",), admission, blocked_copy, admission.stage_is_current,
                     ))
                     self.assertTrue(entered.wait(2))
-                    self.controller._Controller__advance_transfer_lifecycle(target, explicit_stop=explicit_stop)
+                    self.controller.transfer_lifecycle.advance(target, explicit_stop=explicit_stop)
                     release.set()
                     self.assertTrue(wake.wait(2))
                     self.assertFalse(ownership.take_root_ready_signal("pair-test", target))
@@ -17165,9 +17184,9 @@ class TestController(unittest.TestCase):
                 cleanup.enter_context(patch.object(
                     controller._Controller__context.config, "file_path", str(Path(root, "settings.cfg")),
                 ))
-                cleanup.enter_context(patch.object(controller, "_Controller__copy_ownership", None))
-                controller._Controller__sync_private_move_copies()
-                cleanup.callback(controller._Controller__copy_ownership.close)
+                cleanup.enter_context(patch.object(controller.placement_continuity, "copies", None))
+                controller.placement_continuity.synchronize()
+                cleanup.callback(controller.placement_continuity.copies.close)
                 local.run_init()
                 local.run_loop()
                 self.assertGreater(local.generation, 0)
@@ -17328,7 +17347,7 @@ class TestController(unittest.TestCase):
             controller._Controller__legacy_local_path = final
             controller._Controller__context.config.file_path = os.path.join(work, "settings.cfg")
             with patch.object(controller, "wake_process", new=ready.set):
-                controller._Controller__sync_private_move_copies()
+                controller.placement_continuity.synchronize()
 
             def placement_tick():
                 with controller._Controller__work_state_lock, controller._Controller__persist.state_transaction():
@@ -17372,7 +17391,7 @@ class TestController(unittest.TestCase):
                     self.assertFalse(leaf.exists())
             finally:
                 release.set()
-                controller._Controller__copy_ownership.close()
+                controller.placement_continuity.copies.close()
 
     @unittest.skipUnless(PrivateMoveCopy.supported() and os.path.isdir("/dev/shm"),
                          "requires isolated Linux filesystems and descriptor-anchored copies")
@@ -17433,7 +17452,7 @@ class TestController(unittest.TestCase):
                 pair_id: SimpleNamespace(remote_path=str(remote), local_path=str(final)),
             }
             controller._Controller__path_pair_staging_paths = {pair_id: str(stage)}
-            controller._Controller__sync_private_move_copies()
+            controller.placement_continuity.synchronize()
             controller._Controller__model_builder = ModelBuilder()
             controller._Controller__model = Model()
             controller._Controller__model_lock = RLock()
@@ -17453,7 +17472,7 @@ class TestController(unittest.TestCase):
             if interrupt is None:
                 # The first eligible staged child may predate any command
                 # that lazily creates the controller's transfer epochs.
-                del controller._Controller__transfer_lifecycle_epochs
+                controller.__dict__.pop("transfer_lifecycle", None)
 
             def placement_ticks_until(name):
                 destination = final / root / name
@@ -17535,7 +17554,7 @@ class TestController(unittest.TestCase):
                     self.assertEqual(sum(len(payloads[name]) for name in ("a.bin", "b.bin")), parent.local_size)
                     self.assertTrue(controller.scans.reconciled(pair_id))
             finally:
-                controller._Controller__copy_ownership.close()
+                controller.placement_continuity.copies.close()
 
     @unittest.skipUnless(PrivateMoveCopy.supported() and os.path.isdir("/dev/shm"),
                          "requires isolated Linux filesystems and descriptor-anchored copies")
@@ -17572,7 +17591,7 @@ class TestController(unittest.TestCase):
                 pairs[pair_id] = SimpleNamespace(local_path=str(destination))
             controller._Controller__path_pairs_by_id = pairs
             controller._Controller__path_pair_staging_paths = staging_roots
-            controller._Controller__sync_private_move_copies()
+            controller.placement_continuity.synchronize()
             first_stage = Path(staging_roots["first"], "release", "payload.bin")
             first_final = final / "first" / "release" / "payload.bin"
             sibling_stage = first_stage.parent / "sibling" / first_stage.name
@@ -17615,11 +17634,11 @@ class TestController(unittest.TestCase):
                     self.assertFalse(release_first.is_set())
                     first_id = ModelFile.build_file_id("release/payload.bin", "first")
                     second_id = ModelFile.build_file_id("release/payload.bin", "second")
-                    first_owner = controller._automatic_root_copy_attempt("first", first_id)
+                    first_owner = controller.placement_continuity.root_attempt("first", first_id)
                     assert first_owner is not None
-                    controller._Controller__advance_transfer_lifecycle(second_id, explicit_stop=True)
+                    controller.transfer_lifecycle.advance(second_id, explicit_stop=True)
                     self.assertTrue(first_owner.owns(()))
-                    controller._Controller__advance_transfer_lifecycle(first_id, explicit_stop=True)
+                    controller.transfer_lifecycle.advance(first_id, explicit_stop=True)
                     release_first.set()
                     deadline = time.monotonic() + 2
                     while first_owner.owns(()) and time.monotonic() < deadline:
@@ -17631,7 +17650,7 @@ class TestController(unittest.TestCase):
                     self.assertFalse(sibling_final.exists())
             finally:
                 release_first.set()
-                controller._Controller__copy_ownership.close()
+                controller.placement_continuity.copies.close()
 
     def test_controller_reports_overdue_lock_before_release_and_rejects_queue(self):
         acquired = threading.Event()
@@ -17850,7 +17869,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__child_retries.failed(child_id)
         self.controller._Controller__child_retries.failed(child_id)
 
-        self.controller._Controller__advance_transfer_lifecycle("release")
+        self.controller.transfer_lifecycle.advance("release")
 
         self.assertEqual(0, self.controller._Controller__child_retries.failures(child_id))
         self.assertFalse(self.controller._Controller__child_retries.blocked(child_id))
@@ -18064,7 +18083,7 @@ class TestController(unittest.TestCase):
         retries = self.controller._Controller__child_retries
         retries.failed(child_id)
         retries.failed(peer_id)
-        self.controller._Controller__advance_transfer_lifecycle(ModelFile.build_file_id("release", "first"))
+        self.controller.transfer_lifecycle.advance(ModelFile.build_file_id("release", "first"))
         self.assertFalse(retries.blocked(child_id))
         self.assertTrue(retries.blocked(peer_id))
 
@@ -26805,7 +26824,7 @@ class TestController(unittest.TestCase):
         file_id = ModelFile.build_file_id("movie.mkv", None)
         self.controller._Controller__persist.final_move_succeeded_file_names = {file_id}
 
-        self.controller._sync_final_move_succeeded_files_to_model()
+        self.controller.final_publication.sync_markers()
 
         self.controller._Controller__model_builder.set_final_move_succeeded_files.assert_called_once_with(set())
 
@@ -26814,7 +26833,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__explicit_staging_path_configured = True
         self.controller._Controller__persist.final_move_succeeded_file_names = {file_id}
 
-        self.controller._sync_final_move_succeeded_files_to_model()
+        self.controller.final_publication.sync_markers()
 
         self.controller._Controller__model_builder.set_final_move_succeeded_files.assert_called_once_with({file_id})
 
@@ -26824,7 +26843,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__path_pairs_by_id = {"movies": MagicMock()}
         self.controller._Controller__persist.final_move_succeeded_file_names = {file_id}
 
-        self.controller._sync_final_move_succeeded_files_to_model()
+        self.controller.final_publication.sync_markers()
 
         self.controller._Controller__model_builder.set_final_move_succeeded_files.assert_called_once_with({file_id})
 
@@ -26920,7 +26939,7 @@ class TestController(unittest.TestCase):
                 waiting.remote_has_transferable_content = True
                 model.add_file(waiting)
 
-                epochs = controller._Controller__transfer_lifecycle_epochs
+                epochs = controller.transfer_lifecycle.epochs
                 updated, reason = model.publish_active_lftp_root_counters(
                     {running.file_id: ActiveProgressOverlay(80, 804000, None, None)},
                     {running.file_id: (7, 'mirror')}, lambda _: True,
@@ -32220,7 +32239,7 @@ def test_private_census_is_bound_to_actual_async_status_result():
         assert controller._get_lftp_status_snapshot() == ([], True)
         snapshot = controller._lftp_status.census
         assert snapshot[0] == () and snapshot[1:3] == (True, True)
-        controller._Controller__retire_lftp_status_future_locked()
+        controller._Controller__invalidate_transfer_status_locked()
         assert controller._lftp_status.census is None
     finally:
         fixture.doCleanups()

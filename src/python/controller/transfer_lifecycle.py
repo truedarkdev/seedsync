@@ -1,0 +1,107 @@
+"""Fence transfer replacement and revoke custody of the same root."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, MutableMapping
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+import json
+from typing import TYPE_CHECKING
+
+from model import Model, ModelFile
+
+if TYPE_CHECKING:
+    from .stop_display_progress import StopDisplayProgress
+
+
+ScopeFilter = Callable[[str], bool]
+
+
+def lifecycle_members(file_id: str) -> ScopeFilter:
+    """Match the exact root or descendants in the same legacy or pair scope."""
+    prefix = file_id + "/"
+    scoped = None
+    if file_id.startswith("["):
+        try:
+            root = json.loads(file_id)
+        except (ValueError, RecursionError):
+            root = None
+        if isinstance(root, list) and len(root) == 2 and isinstance(root[1], str):
+            scoped = root[0], root[1] + "/"
+
+    def belongs(child_id: str) -> bool:
+        if child_id == file_id or child_id.startswith(prefix):
+            return True
+        if scoped is None or not child_id.startswith("["):
+            return False
+        try:
+            child = json.loads(child_id)
+        except (ValueError, RecursionError):
+            return False
+        return (isinstance(child, list) and len(child) == 2 and child[0] == scoped[0]
+                and isinstance(child[1], str) and child[1].startswith(scoped[1]))
+
+    return belongs
+
+
+@dataclass(frozen=True)
+class TransferProgressFence:
+    lock: Callable[[], AbstractContextManager]
+    model: Callable[[], Model]
+    floors: Callable[[], MutableMapping]
+    evict: Callable[[set[str]], None]
+    stop_display: Callable[[], StopDisplayProgress | None]
+    queue_peers: Callable[[ModelFile, Callable[[str], int]], set[str]]
+    retire_status: Callable[[], None]
+
+
+class TransferLifecycle:
+    """Own canonical file epochs and the order in which old evidence is revoked."""
+
+    def __init__(
+            self, progress: TransferProgressFence, *,
+            discard_root_evidence: tuple[Callable[[str], None], ...],
+            invalidate_child_evidence: tuple[Callable[[ScopeFilter], None], ...],
+    ) -> None:
+        self.epochs: dict[str, int] = {}
+        self._progress = progress
+        self._discard_root_evidence = discard_root_evidence
+        self._invalidate_child_evidence = invalidate_child_evidence
+
+    def epoch(self, file_id: str) -> int:
+        return self.epochs.get(file_id, 0)
+
+    def advance(
+            self, file_id: str, *, explicit_stop: bool = False, queued_file: ModelFile | None = None,
+    ) -> None:
+        for discard in self._discard_root_evidence:
+            discard(file_id)
+        progress = self._progress
+        progress.floors().pop(file_id, None)
+        progress.evict({file_id})
+        with progress.lock():
+            display = progress.stop_display()
+            peers = set() if display is None else display.prepare(file_id, explicit_stop=explicit_stop)
+            model = progress.model()
+            if explicit_stop:
+                model.withdraw_folder_progress_for_stop(file_id, self.epoch(file_id))
+            elif queued_file is not None:
+                peers = progress.queue_peers(queued_file, self.epoch)
+            if peers:
+                model.clear_active_progress_overlays_except(peers)
+            else:
+                model.clear_active_progress_overlays()
+            progress.retire_status()
+        self.epochs[file_id] = self.epoch(file_id) + 1
+
+        belongs = lifecycle_members(file_id)
+        for invalidate in self._invalidate_child_evidence:
+            invalidate(belongs)
+
+
+def read_lifecycle_epochs(controller: object) -> dict[str, int]:
+    """Supply the current lifecycle to status and render consumers."""
+    lifecycle = getattr(controller, "transfer_lifecycle", None)
+    if isinstance(lifecycle, TransferLifecycle):
+        return lifecycle.epochs
+    return getattr(controller, "_Controller__transfer_lifecycle_epochs", {})

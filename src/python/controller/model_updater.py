@@ -39,6 +39,10 @@ from lftp import Lftp, LftpJobStatus
 from model import ActiveProgressOverlay, ModelFile
 from system import SystemFile
 
+from .download_start_lifecycle import DownloadStartLifecycle
+from .download_history import DownloadHistory
+from .final_folder_presentation import final_presentation_sources, final_projection
+from .transfer_lifecycle import read_lifecycle_epochs
 from .scan.authority_state import scan_read
 from . import private_observation, retirement_trace
 from .retirement_trace import Outcome as RetirementOutcome
@@ -168,7 +172,7 @@ def _checkpoint_scope(controller: object) -> CheckpointScope:
     return CheckpointScope(
         getattr(scanner, "session_token", None), getattr(scanner, "generation", None),
         getattr(controller, "_Controller__progress_publication_epoch", 0),
-        getattr(controller, "_Controller__transfer_lifecycle_epochs", {}), status.expires_at, status.retry_active,
+        read_lifecycle_epochs(controller), status.expires_at, status.retry_active,
         datetime.now(), controller._Controller__prev_downloading_file_names,
         controller._Controller__malformed_status_only_file_ids, getattr(controller, "_Controller__is_explicitly_stopped", None),
     )
@@ -784,7 +788,7 @@ class ModelUpdater:
         controller = self._controller
         if not isinstance(statuses, (list, tuple)):
             statuses = tuple(statuses)
-        final_sources = getattr(controller, "_final_presentation_sources", None)
+        final_sources = final_presentation_sources(controller)
         if final_sources:
             owners = [status for status in statuses
                       if status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)]
@@ -901,7 +905,7 @@ class ModelUpdater:
         if hasattr(persist, "final_move_succeeded_file_names"):
             controller._Controller__model_builder.set_final_move_succeeded_files(
                 model_marker_ids(
-                    controller._final_move_succeeded_files_for_model(),
+                    final_projection(controller, "model_markers", "_final_move_succeeded_files_for_model")(),
                     path_pair_ids,
                 )
             )
@@ -1445,7 +1449,7 @@ class ModelUpdater:
             ProgressAuthority(
                 current_model=lambda: controller._Controller__model is model,
                 read_epoch=lambda default: getattr(controller, "_Controller__progress_publication_epoch", default),
-                root_epoch=lambda file_id: getattr(controller, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0),
+                root_epoch=lambda file_id: read_lifecycle_epochs(controller).get(file_id, 0),
                 stopped=getattr(controller, "_Controller__is_explicitly_stopped", lambda name, pair: False),
                 ordinary_peers=getattr(getattr(controller, "stop_display", None), "overlays", None),
                 refresh_owners=getattr(getattr(controller, "path_refresh", None), "owners", None),
@@ -1554,9 +1558,10 @@ class ModelUpdater:
                     # the owner. Reuse the existing status cadence until LFTP
                     # reports a lifecycle row or scanners prove completion.
                     status_state.refresh_at(datetime.now() + timedelta(seconds=status_state.retry_seconds))
-            confirm_download_starts = getattr(controller, "_confirm_fresh_healthy_download_starts", None)
-            if callable(confirm_download_starts):
-                confirm_download_starts(lftp_statuses)
+            starts = getattr(controller, "download_starts", None)
+            history = getattr(controller, "download_history", None)
+            if isinstance(starts, DownloadStartLifecycle) and isinstance(history, DownloadHistory):
+                starts.confirm_running(lftp_statuses, controller._Controller__model.get_file, history.started, controller.logger)
         if retired_final_folder_file_ids:
             displayed_lftp_statuses = [
                 status for status in displayed_lftp_statuses
@@ -1870,14 +1875,15 @@ class ModelUpdater:
                            getattr(controller, "_Controller__progressive_local_scan_state", None)),
             provenance=partial(self._pending_completion_provenance, controller),
             receipt=partial(_pending_regular_proof_current, controller),
-            ownership_clear=getattr(controller, "_pending_regular_completion_ownership_clear", None),
+            ownership_clear=(lambda file: controller._completion_custody().regular_ownership_clear(file))
+            if hasattr(controller, "_completion_custody") else None,
             idle=lambda: bool(getattr(getattr(controller, "_lftp_status", None), "idle_authoritative", False)),
             trace=self.completion_trace, correlation=transfer.observations.correlation,
         )
         if completion_gate.needs_rebuild(
                 pending_completions, model, scan_wave.result.selected_pairs,
                 lambda name, pair: controller._Controller__is_explicitly_stopped(name, pair),
-                getattr(controller, "_take_root_copy_ready_signal", None),
+                (getattr(getattr(controller, "placement_continuity", None), "take_root_ready", None) or getattr(controller, "_take_root_copy_ready_signal", None)),
         ):
             _request_model_rebuild(
                 model_builder, diagnostics, MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING,
@@ -2149,7 +2155,7 @@ class ModelUpdater:
             with private_observation.observe_phase(selected[0], "terminal_retained_sources"):
                 with controller._Controller__model_lock:
                     snapshot = private_observation.retained_snapshot(
-                        controller._Controller__model, getattr(controller, "_model_file_page_record_with_overlay", None),
+                        controller._Controller__model, private_observation.page_reader(controller._Controller__model),
                         model_builder.retained_path_pair_sources, selected,
                     )
                 private_observation.record_retained(selected[0], snapshot, scan_wave.drain.local, scan_wave.drain.remote)

@@ -77,7 +77,7 @@ def test_native_child_requires_a_settlement_owner_before_writing_an_intent(tmp_p
         shutil.copy2(remote_file, source)
         expected = _inode_hash(source)
 
-        with patch.object(controller, "_Controller__copy_ownership", None):
+        with patch.object(controller.placement_continuity, "copies", None):
             result = controller._finalize_staging_child(ROOT, CHILD, PAIR)
             assert result is Controller.MoveFromStagingResult.DEFERRED
             assert _inode_hash(source) == expected
@@ -657,7 +657,7 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
                               persist._ControllerPersist__lock, scans[1].root_scan_admission_lock):
                     assert mutex.acquire(blocking=False), "worker retained shared authority"
                     mutex.release()
-                assert controller._Controller__copy_ownership.root_attempt(peer_pair, other_id).idle()
+                assert controller.placement_continuity.copies.root_attempt(peer_pair, other_id).idle()
                 assert _settle_request(queue, controller.process).status_code == 200
 
                 route = f"/server/model/v1/pairs/{quote(peer_pair)}/stream"
@@ -941,14 +941,14 @@ def test_held_child_settlement_cannot_replace_moving_with_stopped(tmp_path, remo
             assert not release.is_set() and _inode_hash(destination) == expected
             print("NATIVE_FOLDER_HELD_PHASE", json.dumps({"entry": entered, "held": held}))
             assert held["visible"] == "moving", held
-            assert not controller._has_current_native_child_settlement(model.get_file(peer_root_id))
-            epochs = controller._Controller__transfer_lifecycle_epochs
+            assert not controller.placement_continuity.native_current(model.get_file(peer_root_id))
+            epochs = controller.transfer_lifecycle.epochs
             with patch.dict(epochs, {target: epochs.get(target, 0) + 1}):
-                assert not controller._has_current_native_child_settlement(model.get_file(target))
-            assert controller._has_current_native_child_settlement(model.get_file(target))
+                assert not controller.placement_continuity.native_current(model.get_file(target))
+            assert controller.placement_continuity.native_current(model.get_file(target))
             persist.stopped_file_names.add(CHILD_ID)
             try:
-                assert not controller._has_current_native_child_settlement(model.get_file(target))
+                assert not controller.placement_continuity.native_current(model.get_file(target))
             finally:
                 persist.stopped_file_names.remove(CHILD_ID)
 
@@ -1793,7 +1793,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     builder = controller._Controller__model_builder
     persist.stopped_file_names.add(recovery_id)
     builder.set_stopped_files(persist.stopped_file_names)
-    controller._Controller__sync_private_move_copies()
+    controller.placement_continuity.synchronize()
 
     fixture = web_fixtures.TestControllerHandler()
     fixture.setUp()
@@ -1973,7 +1973,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                 finally:
                     release.set()
                 deadline = time.monotonic() + 2
-                while not controller._take_root_copy_ready_signal(PAIR, recovery_id):
+                while not controller.placement_continuity.take_root_ready(PAIR, recovery_id):
                     assert time.monotonic() < deadline
                     time.sleep(0.005)
             assert recovery_id not in persist.final_move_succeeded_file_names
@@ -2084,7 +2084,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                     release.set()
                 if case.endswith("refresh"):
                     deadline = time.monotonic() + 2
-                    while not controller._take_root_copy_ready_signal(PAIR, recovery_id):
+                    while not controller.placement_continuity.take_root_ready(PAIR, recovery_id):
                         assert time.monotonic() < deadline
                         time.sleep(0.005)
                     assert not permit_done.is_set()
@@ -2142,7 +2142,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                 finally:
                     release.set()
                 deadline = time.monotonic() + 2
-                while not controller._take_root_copy_ready_signal(PAIR, recovery_id):
+                while not controller.placement_continuity.take_root_ready(PAIR, recovery_id):
                     assert time.monotonic() < deadline
                     time.sleep(0.005)
                 assert recovery_id not in persist.final_move_succeeded_file_names
@@ -2284,7 +2284,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                 # The controller turn returns before the copy worker finishes its Final proof.
                 # Keep the replacement hook installed through that exact worker's result.
                 deadline = time.monotonic() + 5
-                while not controller._take_root_copy_ready_signal(PAIR, recovery_id):
+                while not controller.placement_continuity.take_root_ready(PAIR, recovery_id):
                     assert time.monotonic() < deadline, "late replacement proof did not finish"
                     time.sleep(0.005)
                 assert replaced_tail.is_set()

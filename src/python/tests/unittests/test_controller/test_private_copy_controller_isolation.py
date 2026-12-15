@@ -264,7 +264,7 @@ def test_held_preparation_keeps_folder_queue_and_scoped_progress_live(tmp_path, 
                 deadline = time.monotonic() + 2
                 invalidated = blocked_phase in ("stop_during_ticket", "source_replaced_during_ticket")
                 first_id = ModelFile.build_file_id("staged-folder/completed.bin", pairs[0])
-                first_owner = controller._automatic_root_copy_attempt(pairs[0], first_id)
+                first_owner = controller.placement_continuity.root_attempt(pairs[0], first_id)
                 assert first_owner is not None
                 while time.monotonic() < deadline:
                     scans[1].run_loop()
@@ -890,7 +890,7 @@ def test_stop_collision_custody_keeps_disjoint_queue_and_progress_live(tmp_path,
                     print(f"{held_phase} {peer_pair} queue_ms={(peer_results[0][1] - peer_queue_started) * 1000:.1f} "
                           f"scoped_progress_ms={[round(span * 1000, 1) for span in progress_times]}")
                     if held_phase == "superseded_while_restoring":
-                        controller._Controller__advance_transfer_lifecycle(target_id)
+                        controller.transfer_lifecycle.advance(target_id)
                     if held_phase == "restore_retries_after_conflict":
                         source.write_bytes(b"independent staged bytes")
                 finally:

@@ -242,8 +242,8 @@ class EffectiveBuildObservation:
         except Exception:
             self._missing_inputs("observation_failed")
 
-    def live_snapshot(self, model: Model, page_record: Callable[[ModelFile], object] | None) -> dict[str, object]:
-        leaf = _model_leaf(model, self.root_id, self._parts, page_record, api=True)
+    def live_snapshot(self, model: Model) -> dict[str, object]:
+        leaf = _model_leaf(model, self.root_id, self._parts, page_reader(model), api=True)
         if leaf["state"] == "present":
             leaf["basis"] = "child_api_live"
         return {"version": getattr(model, "version", None), "leaf": leaf}
@@ -323,6 +323,12 @@ def scan_observer(
                 })
 
     return observe
+
+
+def page_reader(model: Model) -> Callable[[ModelFile], object]:
+    from .model_query import model_page_record
+
+    return lambda file: model_page_record(file, model=model)
 
 
 def retained_snapshot(

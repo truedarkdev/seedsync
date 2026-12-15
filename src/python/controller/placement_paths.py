@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from dataclasses import dataclass
+import posixpath
 from typing import Mapping
 
 from common import (
@@ -41,6 +42,19 @@ class PlacementPaths:
             return self.overrides[pair_id]
         pair = self.pairs.get(pair_id)
         return staging_path(pair.local_path) if pair is not None else None
+
+    def transfer_roots(self) -> dict[str, tuple[str | None, str | None]]:
+        return {key: (getattr(pair, "remote_path", None), self.stage(key)) for key, pair in self.pairs.items()}
+
+    def census_roots(self) -> dict[str | None, tuple[str, str]]:
+        roots = self.transfer_roots() or {None: (self.legacy_remote, self.legacy_stage)}
+        result = {}
+        for key, (remote, stage) in roots.items():
+            if not (isinstance(remote, str) and posixpath.isabs(remote)
+                    and isinstance(stage, str) and posixpath.isabs(stage)):
+                raise ValueError("Incomplete child census roots")
+            result[key] = posixpath.normpath(remote), posixpath.normpath(stage)
+        return result
 
     def remote(self, pair_id: str | None) -> str | None:
         pair = self.pairs.get(pair_id) if pair_id else None

@@ -18,6 +18,7 @@ from common.performance_diagnostics import (
 )
 from model import Model, ModelDiff, ModelDiffUtil, ModelError, ModelFile
 
+from .final_folder_presentation import final_projection
 from .archive_trace import ArchiveTrace
 from .completion_trace import CompletionTrace
 from .model_diff_publication import (
@@ -287,7 +288,7 @@ def reconcile_history(moves: CandidateMoves) -> set[str]:
             history = CompletionHistory.reconcile(candidate.new_model, moves.markers, enabled_path_pair_ids)
             history.apply(moves.markers, candidate.model_builder)
             if history.final or history.downloaded:
-                controller._sync_final_move_succeeded_files_to_model()
+                final_projection(controller, "sync_markers", "_sync_final_move_succeeded_files_to_model")()
             if archive_trace is not None:
                 if history.deleted:
                     archive_trace.markers_removed("extracted_marker_removed", history.deleted)

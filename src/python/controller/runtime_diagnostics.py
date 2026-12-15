@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from .lftp_status_intake import LftpStatusState
     from .model_builder import ModelBuilder
     from .pair_work import PairWork
+    from .queue_dispatch_registry import PendingQueueDispatch
     from .transfer_settings import TransferSettings
 
 from .memory_monitor import ControllerMemoryMonitor
@@ -143,45 +144,113 @@ def runtime_counts(
     return dict(command_queue=queued, dispatch=dispatch, active_commands=commands, lftp_status=status, lftp_operations=lftp)
 
 
-def sample_memory_and_performance(
-        memory: ControllerMemoryMonitor, collector: PerformanceDiagnosticsCollector | None,
-        model_lock: ObservationLock, current_model: Callable[[], Model], persist: ControllerPersist,
-        path_pairs: Sized, downloads: Sized, extracts: Sized, commands: Sized,
-) -> None:
-    @cache
-    def gauges() -> dict[str, int]:
-        def capture() -> dict[str, int]:
-            model = current_model()
-            return {
-                "model_root_count": model.file_count, "model_tree_file_count": model.tree_file_count,
-                "model_listener_count": model.listener_count,
-            }
-        return {
-            **(try_observe(model_lock, capture) or {}), "path_pair_count": len(path_pairs),
-            "active_download_count": len(downloads), "active_extract_count": len(extracts),
-            "active_command_count": len(commands),
-        }
+@dataclass(frozen=True)
+class QueueRecoveryObservation:
+    enabled: Callable[[], bool]
+    pending: Callable[[], Mapping[str, PendingQueueDispatch]]
+    model: Callable[[], Model]
+    lock: Callable[[], AbstractContextManager]
+    recorder: Callable[[str, int], Callable[[str, dict[str, object]], None] | None]
 
-    def memory_counts() -> tuple[int, ...] | None:
-        current = gauges()
-        if "model_root_count" not in current:
-            return None
-        return (
-            current["model_root_count"], len(persist.downloaded_file_names), len(persist.extracted_file_names),
-            len(persist.stopped_file_names), current["active_download_count"], current["active_extract_count"],
-            current["active_command_count"],
-        )
-
-    try:
-        memory.log_if_due(memory_counts)
-    except Exception:
-        pass
-    if collector is not None:
+    def before_render(self) -> list[tuple[str, int]]:
+        if not self.enabled():
+            return []
         try:
-            collector.sample_if_due(gauges)
+            candidates = tuple(
+                (file_id, dispatch.operation_sequence) for file_id, dispatch in self.pending().items()
+                if type(dispatch.operation_sequence) is int
+            )
+            if not candidates:
+                return []
+            with self.lock():
+                model = self.model()
+                return [(file_id, sequence) for file_id, sequence in candidates
+                        if getattr(model.get_file(file_id), "file_id", None) == file_id]
+        except Exception:
+            return []
+
+    def after_render(self, roots: list[tuple[str, int]]) -> None:
+        if not roots:
+            return
+        incomplete, retired = [], []
+        try:
+            pending = self.pending()
+            with self.lock():
+                model = self.model()
+                for file_id, sequence in roots:
+                    if file_id in pending:
+                        continue
+                    file = model.get_file(file_id)
+                    state = getattr(getattr(file, "state", None), "name", None)
+                    if state == "DOWNLOADING":
+                        continue
+                    if state == "DEFAULT" and getattr(file, "complete_local_coverage", None) is False:
+                        incomplete.append((file_id, sequence))
+                    else:
+                        retired.append((file_id, sequence))
+        except Exception:
+            return
+        self._emit(incomplete, "root_default", {
+            "root_state": "default", "coverage": "incomplete", "publication_outcome": "default_incomplete",
+        })
+        self._emit(retired, "queue_retired", {"phase": "retirement", "root_state": "unknown", "coverage": "unknown"})
+
+    def _emit(self, roots: list[tuple[str, int]], event: str, fields: dict[str, object]) -> None:
+        for file_id, sequence in roots:
+            try:
+                if (record := self.recorder(file_id, sequence)) is not None:
+                    record(event, dict(fields))
+            except Exception:
+                pass
+
+
+@dataclass
+class PeriodicMemoryObservation:
+    memory: Callable[[], ControllerMemoryMonitor]
+    collector: Callable[[], PerformanceDiagnosticsCollector | None]
+    model_lock: Callable[[], ObservationLock]
+    model: Callable[[], Model]
+    persist: Callable[[], ControllerPersist]
+    path_pairs: Callable[[], Sized]
+    downloads: Callable[[], Sized]
+    extracts: Callable[[], Sized]
+    commands: Callable[[], Sized]
+
+    def sample(self) -> None:
+        @cache
+        def gauges() -> dict[str, int]:
+            def capture() -> dict[str, int]:
+                model = self.model()
+                return {
+                    "model_root_count": model.file_count, "model_tree_file_count": model.tree_file_count,
+                    "model_listener_count": model.listener_count,
+                }
+            return {
+                **(try_observe(self.model_lock(), capture) or {}), "path_pair_count": len(self.path_pairs()),
+                "active_download_count": len(self.downloads()), "active_extract_count": len(self.extracts()),
+                "active_command_count": len(self.commands()),
+            }
+
+        def memory_counts() -> tuple[int, ...] | None:
+            current = gauges()
+            if "model_root_count" not in current:
+                return None
+            persist = self.persist()
+            return (
+                current["model_root_count"], len(persist.downloaded_file_names), len(persist.extracted_file_names),
+                len(persist.stopped_file_names), current["active_download_count"], current["active_extract_count"],
+                current["active_command_count"],
+            )
+
+        try:
+            self.memory().log_if_due(memory_counts)
         except Exception:
             pass
-
+        if (collector := self.collector()) is not None:
+            try:
+                collector.sample_if_due(gauges)
+            except Exception:
+                pass
 
 
 @dataclass(frozen=True)

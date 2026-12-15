@@ -38,7 +38,7 @@ def test_fresh_download_start_copy_and_lifecycle_lock(tmp_path, monkeypatch, lis
             (directory / f"file-{index}.bin").write_bytes(b"abc")
     model = controller._Controller__model
     confirmation_copy = ModelFile.detached_snapshot
-    confirm_starts = controller._confirm_fresh_healthy_download_starts
+    confirm_starts = controller.download_starts.confirm_running
     entered, release = Event(), Event()
     copies, events, late_events, confirmation_samples = [], [], [], []
     notifier = None
@@ -52,7 +52,7 @@ def test_fresh_download_start_copy_and_lifecycle_lock(tmp_path, monkeypatch, lis
         controller.download_starts.add_listener(events.append)
 
     def observe_copy(file):
-        if file.file_id != file_id or not any(frame.function == "_confirm_fresh_healthy_download_starts"
+        if file.file_id != file_id or not any(frame.function == "confirm_running"
                                                for frame in inspect.stack(context=0)):
             return confirmation_copy(file)
         locks = (controller._Controller__work_state_lock, controller._Controller__model_lock,
@@ -75,12 +75,12 @@ def test_fresh_download_start_copy_and_lifecycle_lock(tmp_path, monkeypatch, lis
             assert release.wait(5)
         return snapshot
 
-    def observe_confirmation(statuses):
+    def observe_confirmation(statuses, *args):
         if file_id in persist.downloaded_timestamps or not any(status.file_id == file_id for status in statuses):
-            return confirm_starts(statuses)
+            return confirm_starts(statuses, *args)
         started = time.monotonic_ns()
         cpu = time.thread_time_ns()
-        confirm_starts(statuses)
+        confirm_starts(statuses, *args)
         wall_ms, cpu_ms = (time.monotonic_ns() - started) / 1e6, (time.thread_time_ns() - cpu) / 1e6
         confirmation_samples.append((wall_ms, cpu_ms))
         print(f"{listener_kind}: confirmation_wall_ms={wall_ms:.3f} confirmation_cpu_ms={cpu_ms:.3f} "
@@ -99,13 +99,13 @@ def test_fresh_download_start_copy_and_lifecycle_lock(tmp_path, monkeypatch, lis
         for scanner in scanners:
             scanner.run_init()
             scanner.run_loop()
-        controller.process()
+        controller.runtime_turn.run()
         assert all(controller.scans.reconciled(route) for route in roots)
         root = model.get_file(file_id)
         assert root.child_count == 16 and root.remote_size == 16 * 64 * 3
         assert all(group.child_count == 64 for group in root.iter_children())
         with ThreadPoolExecutor(max_workers=3) as threads:
-            assert _settle_request(threads.submit(queue, name, file_id), controller.process).status_code == 200
+            assert _settle_request(threads.submit(queue, name, file_id), controller.runtime_turn.run).status_code == 200
             assert file_id not in persist.downloaded_timestamps
             status = LftpJobStatus(1, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, name, "")
             status.path_pair_id = pair
@@ -117,12 +117,12 @@ def test_fresh_download_start_copy_and_lifecycle_lock(tmp_path, monkeypatch, lis
             controller._lftp_status.next_poll_at = None
             with monkeypatch.context() as patch:
                 patch.setattr(ModelFile, "detached_snapshot", observe_copy)
-                patch.setattr(controller, "_confirm_fresh_healthy_download_starts", observe_confirmation)
+                patch.setattr(controller.download_starts, "confirm_running", observe_confirmation)
                 if listener_kind == "listener":
-                    turn = threads.submit(controller.process)
+                    turn = threads.submit(controller.runtime_turn.run)
                     try:
                         assert entered.wait(4)
-                        registration = threads.submit(controller.add_download_start_listener, late_events.append)
+                        registration = threads.submit(controller.download_starts.add_listener, late_events.append)
                         peer_queue = threads.submit(queue, "peer", peer_id)
                         early_registration = False
                         try:
@@ -139,13 +139,13 @@ def test_fresh_download_start_copy_and_lifecycle_lock(tmp_path, monkeypatch, lis
                         release.set()
                     turn.result(timeout=4)
                     registration.result(timeout=2)
-                    assert _settle_request(peer_queue, controller.process).status_code == 200
+                    assert _settle_request(peer_queue, controller.runtime_turn.run).status_code == 200
                     assert early_registration
                 else:
-                    assert _settle_request(threads.submit(queue, "peer", peer_id), controller.process).status_code == 200
+                    assert _settle_request(threads.submit(queue, "peer", peer_id), controller.runtime_turn.run).status_code == 200
                 timestamp = persist.downloaded_timestamps[file_id]
                 controller._lftp_status.next_poll_at = None
-                controller.process()
+                controller.runtime_turn.run()
                 assert persist.downloaded_timestamps[file_id] == timestamp
             path = str(tmp_path / "controller.persist")
             persist.to_file(path)
@@ -171,7 +171,7 @@ def test_fresh_download_start_copy_and_lifecycle_lock(tmp_path, monkeypatch, lis
             peer_stage.write_bytes(b"x" * 20)
             controller._Controller__lftp.status.return_value = [status, _status(2, peer_pair, 20)]
             controller._lftp_status.next_poll_at = None
-            controller.process()
+            controller.runtime_turn.run()
             scope = app.get(f"/server/model/v1/pairs/{peer_pair}/roots").json
             peer, = (row for row in scope["records"] if row["file_id"] == peer_id)
             assert peer["transferred_size"] == 20 == peer_stage.stat().st_size

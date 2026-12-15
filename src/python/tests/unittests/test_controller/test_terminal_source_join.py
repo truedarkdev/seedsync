@@ -232,7 +232,7 @@ def test_nested_model_view_matches_actual_child_api_after_live_divergence():
     record = response.json['records'][0]
     selected = (child.file_id, pair, 'root/child.bin')
     snapshot = private_observation.retained_snapshot(
-        fixture.model, fixture.controller._model_file_page_record_with_overlay,
+        fixture.model, private_observation.page_reader(fixture.model),
         ModelBuilder().retained_path_pair_sources, selected,
     )
     assert snapshot['model_view']['basis'] == 'child_api_live'
@@ -252,7 +252,7 @@ def test_root_model_view_matches_actual_roots_api_after_live_divergence():
     root.local_size = 3
     record = fixture.client.get('/server/model/v1/pairs/pair-a/roots').json['records'][0]
     snapshot = private_observation.retained_snapshot(
-        fixture.model, fixture.controller._model_file_page_record_with_overlay,
+        fixture.model, private_observation.page_reader(fixture.model),
         ModelBuilder().retained_path_pair_sources, (root.file_id, pair, 'root.bin'),
     )
     assert snapshot['model_view']['basis'] == 'root_api_live'
@@ -563,7 +563,6 @@ def test_selected_effective_build_records_nested_source_and_publication(tmp_path
     from controller import Controller
     from common.path_pair import PathPair
     from tests.unittests.test_controller.test_model_updater import TestModelUpdater
-    from types import MethodType
     pair = "fixture-pair"
     target = ModelFile.build_file_id("root/child.bin", pair)
     final, stage, remote, capture = (tmp_path / name for name in ("final", "stage", "remote", "capture"))
@@ -599,8 +598,6 @@ def test_selected_effective_build_records_nested_source_and_publication(tmp_path
     controller.scan_authority.remote = {pair}
     controller._Controller__local_scan_process = local_process
     controller._model_file_page_record = Controller._model_file_page_record
-    controller._model_file_progress_presentation = MethodType(Controller._model_file_progress_presentation, controller)
-    controller._model_file_page_record_with_overlay = MethodType(Controller._model_file_page_record_with_overlay, controller)
     env = {
         "SEEDSYNC_PRIVATE_TERMINAL_JOIN": "0" if mode == "disabled" else "1",
         "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture),
@@ -712,7 +709,6 @@ def test_selected_regular_scanner_stat_to_publication(tmp_path, mode):
     from controller import Controller
     from common.path_pair import PathPair
     from tests.unittests.test_controller.test_model_updater import TestModelUpdater
-    from types import MethodType
     pair = "fixture-pair"
     target = ModelFile.build_file_id("root", pair)
     final, stage, remote, capture = (tmp_path / name for name in ("final", "stage", "remote", "capture"))
@@ -749,8 +745,6 @@ def test_selected_regular_scanner_stat_to_publication(tmp_path, mode):
     controller._Controller__local_scan_process = local_process
     controller._has_active_collision_comparison = lambda *_args: False
     controller._model_file_page_record = Controller._model_file_page_record
-    controller._model_file_progress_presentation = MethodType(Controller._model_file_progress_presentation, controller)
-    controller._model_file_page_record_with_overlay = MethodType(Controller._model_file_page_record_with_overlay, controller)
     env = {
         "SEEDSYNC_PRIVATE_TERMINAL_JOIN": "0" if mode == "disabled" else "1",
         "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(capture),

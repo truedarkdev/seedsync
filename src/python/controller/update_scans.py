@@ -13,7 +13,7 @@ from model import Model, ModelFile
 from system import SystemFile
 
 from . import private_observation
-from .final_folder_presentation import FinalFolderPresentationHolds
+from .final_folder_presentation import FinalFolderPresentationHolds, final_presentation_sources
 from .model_builder import ModelBuilder
 from .model_summary import model_record_visible_state
 from .scan import ScannerResult
@@ -77,7 +77,7 @@ class FolderPublication:
                 or not file.remote_present or file.explicitly_stopped or file.final_move_succeeded
                 or getattr(getattr(self.controller, "_path_pair_refresh", None), "requested", False)):
             return
-        moving = getattr(self.controller, "_has_active_root_copy", None)
+        moving = (getattr(getattr(self.controller, "placement_continuity", None), "has_active", None) or getattr(self.controller, "_has_active_root_copy", None))
         if callable(moving):
             file.final_move_active = moving(
                 file, _move_publication_binding(self.controller, file.file_id, file.path_pair_id),
@@ -93,7 +93,7 @@ class FolderPublication:
                 or (file.path_pair_id, file.name) in scans.result.remote_touched
                 or self.controller._Controller__is_explicitly_stopped(file.full_path, file.path_pair_id)):
             return
-        settling = getattr(self.controller, "_has_current_native_child_settlement", None)
+        settling = (getattr(getattr(self.controller, "placement_continuity", None), "native_current", None) or getattr(self.controller, "_has_current_native_child_settlement", None))
         if callable(settling):
             # The child owns physical publication and its journal. This
             # only keeps the existing Moving phase across a stale root diff.
@@ -154,7 +154,7 @@ def reconcile_scans(
         controller: Controller, model_builder: ModelBuilder, folders: FolderPublication,
         baseline: ScanPublicationBaseline,
 ) -> UpdateScans:
-    final_sources = getattr(controller, "_final_presentation_sources", None)
+    final_sources = final_presentation_sources(controller)
     if final_sources is not None:
         final_sources.synchronize()
 

@@ -66,7 +66,7 @@ class PerformanceDiagnosticsHandler(IHandler):
             if re.fullmatch(r"[a-f0-9]{64}", subject) is None:
                 return HTTPResponse(body="Invalid Retry Move subject", status=400)
             try:
-                payload["retry_move_claim"] = self.__controller.get_retry_move_claim_observation(subject)
+                payload["retry_move_claim"] = self.__controller.retry_observations.claim(subject)
             except Exception:
                 payload["retry_move_claim"] = {"schema": "seedsync.retry-move-claim.v1",
                                                "subject_sha256": subject, "state": "unknown",
