@@ -12,7 +12,10 @@ from controller.placement_commands import PlacementCommand, PlacementCommandScop
 from controller.placement_completion import DownloadCompletion, commit_terminal_markers
 from controller.retirement_journal import CopyRecoveryPermitUnavailable, PreparedCopyRecovery
 from controller.scan import ScannerProcess
-from controller.settled_copy_recovery import CopyRecoveryAdmission, CopyRecoveryPaths, CopyRecoveryState, SettledCopyRecovery
+from controller.settled_copy_recovery import (
+    CopyRecoveryAdmission, CopyRecoveryPaths, CopyRecoverySavedIntent, CopyRecoverySource, CopyRecoveryState,
+    SettledCopyRecovery,
+)
 from model import ModelFile
 
 
@@ -97,14 +100,16 @@ def test_terminal_marker_rules(outcome, prior_move, expected_move, retain_resume
 def test_committed_copy_projects_once_and_never_uses_a_stale_lifecycle():
     owner = SettledCopyRecovery()
     persist = ControllerPersist()
-    current = {"one", "two"}
+    current = {"one", "two", "stopped", "three"}
 
-    def fence(name):
-        file_id = ModelFile.build_file_id(name, "pair-a")
-        scope = PlacementCommandScope.retry(name, "pair-a", (name,))
+    def fence(name, pair="pair-a"):
+        file_id = ModelFile.build_file_id(name, pair)
+        scope = PlacementCommandScope.retry(name, pair, (name,))
         return PlacementFence(scope, file_id, 0, (0, 0), lambda: name in current, nullcontext)
 
     first, superseded = fence("one"), fence("two")
+    stopped = fence("stopped")
+    other_pair = fence("three", "pair-b")
     peer = ModelFile.build_file_id("peer", "pair-b")
     completed = datetime(2026, 1, 1)
     persist.move_failure_counts = {first.child_id: 1, peer: 2}
@@ -114,10 +119,26 @@ def test_committed_copy_projects_once_and_never_uses_a_stale_lifecycle():
     assert owner.commit(persist, first, lambda: completed)
     assert not owner.commit(persist, first, datetime.now)
     assert owner.commit(persist, superseded, lambda: completed)
+    assert owner.commit(persist, stopped, lambda: completed)
+    assert owner.commit(persist, other_pair, lambda: completed)
     assert owner.projection_due
     current.remove("two")
-    assert tuple(projection.fence for projection in owner.take_projection(persist)) == (first,)
-    assert not owner.projection_due and not owner.take_projection(persist)
+    persist.stopped_file_names.add(stopped.child_id)
+    with pytest.raises(RuntimeError, match="projection failed"), owner.project_next(persist) as projection:
+        assert projection.fence is first
+        assert owner.projection_due
+        with owner.project_next(persist) as reentrant:
+            assert reentrant is None
+        raise RuntimeError("projection failed")
+    for _ in (superseded, stopped):
+        with owner.project_next(persist) as projection:
+            assert projection is None
+            assert owner.projection_due
+    assert stopped.child_id in persist.final_move_succeeded_file_names
+    with owner.project_next(persist) as projection:
+        assert projection.fence is other_pair
+        assert owner.projection_due
+    assert not owner.projection_due
     assert persist.downloaded_timestamps[first.child_id] == completed.timestamp()
     assert persist.move_failure_counts == {peer: 2}
     assert persist.extracted_file_names == {peer}
@@ -125,3 +146,44 @@ def test_committed_copy_projects_once_and_never_uses_a_stale_lifecycle():
 
     owner.close()
     assert not owner.commit(persist, fence("closed"), datetime.now)
+
+
+def test_copy_recovery_owns_selected_record_and_two_sided_marker_scope():
+    file = ModelFile("release", True)
+    file.path_pair_id = "selected"
+    file.remote_size = 100
+    selected = file.file_id
+    scope = PlacementCommandScope.retry(file.name, file.path_pair_id, (file.name, "alias/release"))
+    fence = PlacementFence(scope, selected, 1, (0, 0), lambda: True, nullcontext)
+    paths = CopyRecoveryPaths("/stage/release", "/final/release", "/stage/.marker", ("/stage", "/final"), [])
+    source = CopyRecoverySource((1, "job"), 100, None)
+    saved = CopyRecoverySavedIntent("/settings/controller.json", ("source", "identity"))
+    state = CopyRecoveryState((Mock(spec=ScannerProcess), "local"), (Mock(spec=ScannerProcess), "remote"),
+                              (), True, (None, None))
+    admission = CopyRecoveryAdmission(paths, fence, lambda: state, nullcontext, lambda: True,
+                                      source=source, saved_intent=saved)
+    install = Mock()
+
+    def overlaps(owner, key):
+        return isinstance(owner, PlacementCommandScope) and owner.overlaps_path(key)
+
+    assert admission.saved_record_is_current({selected: saved.identity}, saved.path)
+    assert not admission.saved_record_is_current({selected: saved.identity}, "/another/controller.json")
+    assert not admission.saved_record_is_current({}, saved.path)
+    assert admission.matches_publication(file, source.job_identity)
+    assert not admission.matches_publication(file, (2, "other"))
+
+    nested = ModelFile.build_file_id("alias/release/child", "selected")
+    other = ModelFile.build_file_id("other", "selected")
+    reverse = PlacementCommandScope.retry("other", "selected", ("other", "release"))
+    for conflicting in ({nested: object()}, {other: reverse}, {selected: object()}):
+        with pytest.raises(CopyRecoveryPermitUnavailable):
+            admission.install_marker(conflicting, overlaps, install)
+    install.assert_not_called()
+
+    peer = ModelFile.build_file_id("alias/release/child", "peer")
+    peer_owner = object()
+    reservations = {peer: peer_owner}
+    admission.install_marker(reservations, overlaps, install)
+    install.assert_called_once_with()
+    assert reservations == {peer: peer_owner, selected: scope}

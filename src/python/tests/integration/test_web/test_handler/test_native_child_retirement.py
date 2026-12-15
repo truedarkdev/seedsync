@@ -1656,6 +1656,7 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
     ("pair-b", "stop"), (PAIR, "final-changes-after-accept"),
     (PAIR, "marker-temp-sync"), ("pair-b", "marker-parent-sync"), ("pair-b", "marker-temp-late"),
     (PAIR, "completion-proof"), ("pair-b", "completion-proof"),
+    ("pair-b", "completion-proof-projecting-refresh"),
     (PAIR, "completion-saved-intent"), ("pair-b", "completion-saved-intent"),
     (PAIR, "settling-saved-intent"), ("pair-b", "settling-saved-intent"),
     ("pair-b", "settling-saved-intent-parent-sync"),
@@ -1682,6 +1683,7 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
 ], ids=["same-pair", "cross-pair", "settled", "stage-arrives", "claim-arrives", "final-changes", "final-changes-after-read",
         "final-changes-during-marker-sync", "stop", "final-changes-after-accept",
         "marker-temp-sync", "marker-parent-sync", "marker-temp-late", "completion-proof", "completion-proof-cross-pair",
+        "completion-proof-projecting-refresh",
         "completion-saved-intent-same-pair", "completion-saved-intent-cross-pair",
         "settling-saved-intent-same-pair", "settling-saved-intent-cross-pair",
         "settling-saved-intent-parent-sync",
@@ -1751,7 +1753,9 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     saved_intent_conflict = saved_intent and not (
         saved_intent_positive or saved_intent_rewrite or saved_intent_write or saved_parent_sync or before_intent_settle
     )
-    completion_proof = (case in ("completion-proof", "settling-proof") or saved_intent_positive or saved_intent_write
+    projecting_refresh = case == "completion-proof-projecting-refresh"
+    completion_proof = (case in ("completion-proof", "settling-proof") or projecting_refresh
+                        or saved_intent_positive or saved_intent_write
                         or case.endswith("-large") or (large_proof and not late_large_replacement))
     child = multiprocessing.get_context("spawn").Process(
         target=_exit_at_copy_retirement,
@@ -2175,7 +2179,21 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                 assert not controller._Controller__path_pair_refresh_requested
                 assert controller._Controller__path_pair_refresh_generation == generation
                 assert controller._Controller__deferred_path_pair_refresh is not None
-                projection(publications)
+                if projecting_refresh:
+                    publish_file = controller._Controller__project_completed_placement
+
+                    def refresh_during_projection(file, *args, **kwargs):
+                        assert file.file_id == recovery_id
+                        with ThreadPoolExecutor(max_workers=1) as refresh_thread:
+                            refresh_thread.submit(controller.refresh_path_pairs).result(timeout=1)
+                        assert controller._Controller__path_pair_refresh_generation == generation
+                        assert not controller._Controller__path_pair_refresh_requested
+                        return publish_file(file, *args, **kwargs)
+
+                    with patch.object(controller, "_Controller__project_completed_placement", refresh_during_projection):
+                        projection(publications)
+                else:
+                    projection(publications)
                 assert not owner.projection_due
                 assert controller.has_current_process_final_publication(controller._Controller__model.get_file(recovery_id))
                 projected.append(generation)

@@ -837,6 +837,38 @@ class TestController(unittest.TestCase):
         self.assertTrue(self.controller.wait_for_process_wake(generation, 0))
         self.assertEqual(generation + 1, self.controller.process_wake_generation())
 
+    def test_automatic_copy_projection_schedules_one_receipt_per_turn(self):
+        from controller.placement_commands import PlacementCommandScope
+
+        controller = self.controller
+        persist = controller._Controller__persist = ControllerPersist()
+        owner = controller._Controller__settled_copies
+        files = ModelFile("recovered", True), ModelFile("recovered", True)
+        for file, pair in zip(files, ("selected", "peer")):
+            file.path_pair_id = pair
+            fence = controller._placement_fence(PlacementCommandScope.retry(file.name, pair, (file.name,)))
+            self.assertTrue(owner.commit(persist, fence, datetime.now))
+        controller._Controller__model.get_file.side_effect = {file.file_id: file for file in files}.__getitem__
+        wake_generation = controller.process_wake_generation()
+
+        with patch.object(controller, "_Controller__project_completed_placement") as project:
+            publications = []
+            controller._Controller__project_automatic_copy_recoveries(publications)
+            project.assert_called_once()
+            self.assertIs(project.call_args.args[0], files[0])
+            self.assertTrue(owner.projection_due)
+            for publish in publications:
+                publish()
+            self.assertEqual(wake_generation + 1, controller.process_wake_generation())
+
+            publications.clear()
+            controller._Controller__project_automatic_copy_recoveries(publications)
+            self.assertEqual([call.args[0] for call in project.call_args_list], list(files))
+            self.assertFalse(owner.projection_due)
+            for publish in publications:
+                publish()
+            self.assertEqual(wake_generation + 1, controller.process_wake_generation())
+
     def test_scheduler_stays_active_without_waiting_for_contended_state(self):
         controller = self.controller
         controller._Controller__pending_queues._pending = {}

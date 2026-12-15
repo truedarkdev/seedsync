@@ -3707,26 +3707,20 @@ class Controller:
                 self._lftp_status.idle_authoritative, (tokens["local"].get(pair_id), tokens["remote"].get(pair_id)),
             )
 
-        def claim(install: Callable[[], None]) -> Callable[[], None]:
-            if saved_intent is not None and not self.__copy_recovery_resume_is_current(scope, file_id, saved_intent):
-                raise OSError(errno.EAGAIN, "copy recovery authority changed", paths.journal)
-            if self.__copy_recovery_reservation_conflicts(fence):
-                raise retirement_journal.CopyRecoveryPermitUnavailable(errno.EAGAIN, "copy recovery path owned", paths.journal)
-            install()
-            self.__move_attempt_reservations[file_id] = scope
-            return partial(self._release_move_attempt, file_id, scope)
-
         admission = CopyRecoveryAdmission(
             paths, fence, observe, self.__try_placement_commit,
             lambda: retry_root_layout_is_disjoint(name, *paths.roots, peers, self.__linux_mountinfo_roots()),
+            source=publication_source, saved_intent=saved_intent,
         )
 
+        def claim(install: Callable[[], None]) -> Callable[[], None]:
+            if admission.saved_intent is not None and not self.__copy_recovery_resume_is_current(admission):
+                raise OSError(errno.EAGAIN, "copy recovery authority changed", paths.journal)
+            admission.install_marker(self.__move_attempt_reservations, self.__move_scope_overlaps, install)
+            return partial(self._release_move_attempt, file_id, scope)
+
         return self.__settled_copies.check(
-            lane, admission, publication_source, claim,
-            lambda controls, revoke: publication_source is not None and self.__commit_automatic_copy_recovery(
-                fence, controls, publication_source, paths, saved_intent, revoke,
-            ),
-            self.__persist, saved_intent,
+            lane, admission, claim, partial(self.__commit_automatic_copy_recovery, admission), self.__persist,
         )
 
     @property
@@ -3737,46 +3731,40 @@ class Controller:
         return owner
 
     def __commit_automatic_copy_recovery(
-            self, fence: _PlacementFence, controls: _PlacementControls, publication_source: CopyRecoverySource,
-            paths: CopyRecoveryPaths, saved_intent: CopyRecoverySavedIntent | None = None,
+            self, admission: CopyRecoveryAdmission, controls: _PlacementControls,
             revoke: Callable[[], bool] | None = None,
     ) -> bool:
         """Commit the exact no-payload result. The ordinary Controller turn projects it."""
-        file_id, scope, persist = fence.child_id, fence.scope, self.__persist
-        if ((saved_intent is None) != (revoke is None)
+        fence, paths = admission.fence, admission.paths
+        file_id, scope = fence.child_id, fence.scope
+        if ((admission.saved_intent is None) != (revoke is None)
                 or self._pair_work.reserved(scope.pair_id)
-                or not self.__copy_recovery_resume_is_current(scope, file_id, saved_intent)
+                or not self.__copy_recovery_resume_is_current(admission)
                 or self.__native_children.unresolved_root(scope.pair_id, scope.root)
                 or self.__native_children.overlaps_bound_paths(paths.source, paths.final)
-                or self.__copy_recovery_reservation_conflicts(fence)):
+                or admission.has_reservation_conflict(self.__move_attempt_reservations, self.__move_scope_overlaps)):
             return False
         if not self.__model_lock.acquire(blocking=False):
             return False
         try:
             published, job = self.__model.published_file_with_job_identity(file_id)
-            if published is None or not publication_source.matches(published, job):
+            if not admission.matches_publication(published, job):
                 return False
             if any(scope.overlaps_path(value) for value in self.__path_pair_busy_file_ids_locked(
                     scope.pair_id, ignored_pending_completion_file_id=file_id,
                     ignored_deferred_move_file_id=file_id, publication_controls=controls,
             )):
                 return False
-            return self.__settled_copies.commit(persist, fence, self._download_timestamp_clock, revoke)
+            return self.__settled_copies.commit(self.__persist, fence, self._download_timestamp_clock, revoke)
         finally:
             self.__model_lock.release()
 
-    def __copy_recovery_reservation_conflicts(self, fence: _PlacementFence) -> bool:
-        reservations = self.__move_attempt_reservations
-        return (fence.child_id in reservations or
-                any(fence.scope.overlaps_path(other) or self.__move_scope_overlaps(owner, fence.child_id)
-                    for other, owner in reservations.items()))
-
-    def __copy_recovery_resume_is_current(
-            self, scope: PlacementCommandScope, file_id: str, saved_intent: CopyRecoverySavedIntent | None,
-    ) -> bool:
-        return (self.__persist.folder_resume_intents.get(file_id) == (saved_intent.identity if saved_intent else None)
-                and (saved_intent is None or self.__persist_controller_path == saved_intent.path)
-                and not self.__has_copy_recovery_resume_owner(scope, except_saved_id=file_id if saved_intent is not None else None))
+    def __copy_recovery_resume_is_current(self, admission: CopyRecoveryAdmission) -> bool:
+        fence = admission.fence
+        except_saved = fence.child_id if admission.saved_intent is not None else None
+        return (admission.saved_record_is_current(self.__persist.folder_resume_intents,
+                                                  getattr(self, "_Controller__persist_controller_path", None))
+                and not self.__has_copy_recovery_resume_owner(fence.scope, except_saved_id=except_saved))
 
     def __has_copy_recovery_resume_owner(self, scope: PlacementCommandScope, *, except_saved_id: str | None = None) -> bool:
         if any(file_id != except_saved_id and scope.overlaps_path(file_id)
@@ -3800,10 +3788,10 @@ class Controller:
         owner = self.__settled_copies
         if not owner.projection_due:
             return
-        with self.__work_state_lock, self.__model_lock:
+        with self.__work_state_lock, self.__model_lock, ExitStack() as projection_scope:
             with self.__path_pair_refresh_lock:
-                projections = owner.take_projection(self.__persist)
-            for projection in projections:
+                projection = projection_scope.enter_context(owner.project_next(self.__persist))
+            if projection is not None:
                 fence = projection.fence
                 file_id = fence.child_id
                 try:
@@ -3819,6 +3807,8 @@ class Controller:
                     file, PlacementCompletion.durable_publication(project_history=True),
                 )
                 publications.append(partial(self.__wake_native_active_scan, self.__active_scan_process))
+        if owner.projection_due:
+            publications.append(self.wake_process)
 
     def _has_retirement_journal(self, name: str, path_pair_id: Optional[str] = None) -> bool:
         resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)

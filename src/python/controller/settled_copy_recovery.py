@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 import errno
-from typing import Callable, ContextManager, Iterator, Sized
+from typing import Callable, ContextManager, Iterator, Mapping, MutableMapping, Sized
 
 from model import ModelFile
 
@@ -66,17 +66,45 @@ class CopyRecoveryAdmission:
     def __init__(
             self, paths: CopyRecoveryPaths, fence: PlacementFence, observe: Callable[[], CopyRecoveryState],
             permit: Callable[[], ContextManager[PlacementControls | None]], layout_is_disjoint: Callable[[], bool],
+            *, source: CopyRecoverySource | None = None, saved_intent: CopyRecoverySavedIntent | None = None,
     ) -> None:
         self.paths, self.fence = paths, fence
+        self.source, self.saved_intent = source, saved_intent
         self._observe, self._permit = observe, permit
         self.layout_is_disjoint = layout_is_disjoint
         self._initial = observe()
 
-    def binding(self, source: CopyRecoverySource | None, saved_intent: CopyRecoverySavedIntent | None) -> tuple[object, ...]:
+    def binding(self) -> tuple[object, ...]:
         fence, initial = self.fence, self._initial
         return (self.paths, fence.refresh_generation, fence.lifecycle_epochs,
                 (id(initial.statuses), initial.statuses), initial.local, initial.remote,
-                initial.receipts, source, saved_intent)
+                initial.receipts, self.source, self.saved_intent)
+
+    def saved_record_is_current(self, identities: Mapping[str, tuple[str, str]], path: str | None) -> bool:
+        saved = self.saved_intent
+        return (identities.get(self.fence.child_id) == (saved.identity if saved is not None else None)
+                and (saved is None or saved.path == path))
+
+    def matches_publication(self, file: ModelFile | None, job_identity: tuple[int, str] | None) -> bool:
+        return self.source is not None and file is not None and self.source.matches(file, job_identity)
+
+    def has_reservation_conflict(
+            self, reservations: Mapping[str, object], overlaps: Callable[[object, str], bool],
+    ) -> bool:
+        fence = self.fence
+        return (fence.child_id in reservations or
+                any(fence.scope.overlaps_path(other) or overlaps(owner, fence.child_id)
+                    for other, owner in reservations.items()))
+
+    def install_marker(
+            self, reservations: MutableMapping[str, object], overlaps: Callable[[object, str], bool],
+            install: Callable[[], None],
+    ) -> None:
+        """Bind the marker reservation while the placement permit holds the map."""
+        if self.has_reservation_conflict(reservations, overlaps):
+            raise retirement_journal.CopyRecoveryPermitUnavailable(errno.EAGAIN, "copy recovery path owned", self.paths.journal)
+        install()
+        reservations[self.fence.child_id] = self.fence.scope
 
     def sessions_current(self) -> bool:
         state = self._observe()
@@ -110,20 +138,22 @@ class SettledCopyRecovery:
 
     def __init__(self) -> None:
         self._ready: dict[str, CopyRecoveryProjection] = {}
+        self._projecting: CopyRecoveryProjection | None = None
         self._closed = False
 
     @property
     def projection_due(self) -> bool:
-        return bool(self._ready)
+        return bool(self._ready) or self._projecting is not None
 
     def check(
-            self, lane: MoveCopyAttempt, admission: CopyRecoveryAdmission, source: CopyRecoverySource | None,
+            self, lane: MoveCopyAttempt, admission: CopyRecoveryAdmission,
             claim: Callable[[Callable[[], None]], Callable[[], None]],
             publish: Callable[[PlacementControls, Callable[[], bool] | None], bool],
-            persist: ControllerPersist, saved_intent: CopyRecoverySavedIntent | None,
+            persist: ControllerPersist,
     ) -> PreparedCopyRecovery | None:
         paths = admission.paths
-        key = admission.binding(source, saved_intent)
+        key = admission.binding()
+        source, saved_intent = admission.source, admission.saved_intent
         if self._closed:
             raise OSError(errno.EAGAIN, "copy recovery is closed", paths.journal)
 
@@ -208,10 +238,23 @@ class SettledCopyRecovery:
         self._ready[file_id] = CopyRecoveryProjection(fence, retired_saved_intent=revoke is not None)
         return True
 
-    def take_projection(self, persist: ControllerPersist) -> tuple[CopyRecoveryProjection, ...]:
-        ready, self._ready = self._ready, {}
-        return tuple(projection for file_id, projection in ready.items()
-                     if projection.fence.is_current() and file_id in persist.final_move_succeeded_file_names)
+    @contextmanager
+    def project_next(self, persist: ControllerPersist) -> Iterator[CopyRecoveryProjection | None]:
+        """Claim one FIFO receipt with refresh fenced through its projection."""
+        if self._closed or self._projecting is not None or not self._ready:
+            yield None
+            return
+        file_id = next(iter(self._ready))
+        projection = self._ready.pop(file_id)
+        if (not projection.fence.is_current() or file_id not in persist.final_move_succeeded_file_names
+                or file_id in persist.stopped_file_names):
+            yield None
+            return
+        self._projecting = projection
+        try:
+            yield projection
+        finally:
+            self._projecting = None
 
     def close(self) -> None:
         self._closed = True
