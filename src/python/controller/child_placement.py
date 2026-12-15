@@ -12,7 +12,7 @@ import os
 import stat
 import sys
 import time
-from typing import TYPE_CHECKING, Callable, ContextManager, Optional
+from typing import TYPE_CHECKING, Callable, Collection, ContextManager, Optional, cast
 
 from model import ModelFile
 
@@ -21,12 +21,13 @@ from .child_placement_retries import ChildPlacementRetries
 from .child_resume import ChildResume, ChildResumeGrant, ChildResumeOwner
 from .command_reply import CallbackObservation, CommandRecorder, CommandReply
 from .directory_merge import NativeMergePlan, PlannedNativeLeaf
-from .move_copy_ownership import MoveCopyOwnership
+from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
 from .native_child_placement import (
-    NativeChildAttempt, NativeChildPlacement, NativeChildRecovery, NativeChildScanFence, NativeChildScope, NativeChildStep,
+    NativeChildAttempt, NativeChildPlacement, NativeChildRecovery, NativeChildRuntime, NativeChildScanFence,
+    NativeChildScope, NativeChildStep,
 )
 from .placement_boundary import ChildPublicationBoundary, PlacementControls, PlacementFence
-from .placement_commands import PlacementCommandScope
+from .placement_commands import PlacementCommand, PlacementCommandScope
 from .placement_publication import MergedDirectorySync, NativeChildPublishStep
 from .scan import ScannerProcess
 from .scan.progressive import _ProgressiveScanAccumulator
@@ -38,6 +39,7 @@ from .storage_geometry import mkdir_if_missing, placement_path_parts
 
 
 if TYPE_CHECKING:
+    from .command import Command
     from .controller_persist import ControllerPersist
     from .model_updater import ModelUpdater
 
@@ -323,6 +325,108 @@ class NativeChildScanPublication:
             guard = confirmed_child_scan_guard(attempt, self.scanner, self.session, moved, persisted_final)
             if guard is not None:
                 self.updater.await_native_child_scan(scope.pair_id, scope.root, scope.child, self.session, fence.token, guard)
+
+
+@dataclass(frozen=True, slots=True)
+class NativePublicationState:
+    runtime: NativeChildRuntime
+    scanner: ScannerProcess
+    reservation: object | None
+    enabled: bool
+    folder_write_pending: bool
+
+
+@dataclass(frozen=True, slots=True)
+class NativePlacementPublication:
+    """Bind one verified receipt to the exact authority required at publication."""
+
+    runtime: NativeChildRuntime
+    fence: PlacementFence
+    command_scope: PlacementCommandScope
+    reservation: object
+    command: Command | None
+    local_scan: NativeChildScanFence | None
+    resume_intent: tuple[str, str] | None
+    child_boundary: ChildPublicationBoundary | None
+
+    @classmethod
+    def capture(
+            cls, attempt: NativeChildAttempt[ChildPlacementAuthority], runtime: NativeChildRuntime, fence: PlacementFence,
+            resume_intent: tuple[str, str] | None, *, refreshing: bool, folder_write_pending: bool,
+    ) -> NativePlacementPublication | NativeChildStep:
+        scope = attempt.scope
+        command, boundary = None, None
+        if scope.directory:
+            command = attempt.directory_command
+            current = attempt.directory_admission_current
+            if command is not None and current is not None and not current():
+                return NativeChildStep.SUPERSEDED
+            if refreshing or folder_write_pending:
+                return NativeChildStep.WAITING
+        else:
+            boundary = attempt.authority.boundary if attempt.authority is not None else ChildPublicationBoundary(fence)
+        assert attempt.reservation is not None
+        return cls(
+            runtime, fence,
+            PlacementCommandScope.retry(scope.child, scope.pair_id,
+                                        retry_root_logical_scopes(scope.child, *attempt.placement.binding.roots)),
+            attempt.reservation, command, attempt.fence, resume_intent, boundary,
+        )
+
+    def saved_intent_to_retire(self, attempt: NativeChildAttempt[ChildPlacementAuthority]) -> tuple[str, str] | None:
+        return self.resume_intent if self.command is not None and not attempt.resume_retirement_handled else None
+
+    def submit(
+            self, attempt: NativeChildAttempt[ChildPlacementAuthority], lane: MoveCopyAttempt,
+            commit: Callable[[NativeChildAttempt[ChildPlacementAuthority], NativePlacementPublication], NativeChildStep],
+            publications: list[Callable[[], None]] | None,
+    ) -> NativeChildStep:
+        if self.command is not None and attempt.directory_admission_current is None:
+            attempt.directory_admission_current = self.fence.is_current
+        submit = partial(attempt.placement.publish_verified, lane, partial(commit, attempt, self))
+        if publications is None:
+            submit()
+        else:
+            # The proof must not race the transaction that requested it.
+            publications.append(submit)
+        return NativeChildStep.WAITING
+
+    def commit(
+            self, attempt: NativeChildAttempt[ChildPlacementAuthority], recovery: NativeChildRecovery[ChildPlacementAuthority],
+            persist: ControllerPersist, current: NativePublicationState, controls: PlacementControls,
+            backfill_recency: Callable[[str], None],
+    ) -> NativeChildStep:
+        scope, scan = attempt.scope, self.local_scan
+        file_id = scope.file_id
+        if (not recovery.is_current(attempt) or not self.fence.is_current() or scan is None
+                or attempt.fence is not scan or not scan.matches(current.scanner, current.scanner.session_token)
+                or not current.enabled or current.runtime != self.runtime or attempt.directory_command is not self.command
+                or persist.folder_resume_intents.get(file_id) != self.resume_intent or current.reservation is not self.reservation):
+            # A child still owns physical recovery. After a Stop or refresh,
+            # one fresh proof may settle without publishing.
+            return NativeChildStep.SUPERSEDED if scope.directory else NativeChildStep.WAITING
+        # Controller lends the held command deque for the duration of this commit.
+        queued = cast(Collection[object], controls.queued)
+        if (current.folder_write_pending or len(queued) > 64
+                or any(self.command_scope.overlaps(PlacementCommand.observe(command)) for command in queued)):
+            return NativeChildStep.WAITING
+
+        if not scope.directory:
+            boundary = self.child_boundary
+            assert boundary is not None
+            if file_id not in persist.final_move_succeeded_file_names and boundary.native_completion_is_current(controls):
+                attempt.offer_projection(persist, self.fence.is_current)
+        else:
+            live_retry = self.command is not None
+            record_markers = live_retry or file_id not in persist.final_move_succeeded_file_names
+            if live_retry:
+                persist.display_progress_floors.pop(file_id, None)
+                backfill_recency(file_id)
+                persist.extracted_file_names.discard(file_id)
+            if record_markers:
+                persist.resume_source_identities.pop(file_id, None)
+            attempt.offer_projection(persist, self.fence.is_current, record_markers=record_markers)
+        return NativeChildStep.PUBLISHED
 
 
 def settle_native_child(

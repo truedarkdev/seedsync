@@ -54,7 +54,7 @@ from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, Extrac
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
 from .native_child_placement import (
     NativeChildAttempt, NativeChildInventoryChange, NativeChildPlacement, NativeChildRecovery,
-    NativeChildRuntime, NativeChildScanFence, NativeChildScope, NativeChildStep, VerifiedChildWork,
+    NativeChildRuntime, NativeChildScope, NativeChildStep, VerifiedChildWork,
 )
 from . import placement_publication, stage_publication
 from . import child_placement
@@ -275,18 +275,6 @@ class _NativeFolderRetirement:
     identity: tuple[str, str]
     refresh_generation: int
     endpoint: tuple[object, ...]
-
-
-@dataclass(frozen=True)
-class _NativePlacementPublication:
-    runtime: NativeChildRuntime
-    fence: _PlacementFence
-    controls: PlacementCommandScope
-    reservation: object
-    command: Controller.Command | None
-    local_scan: NativeChildScanFence | None
-    resume_intent: tuple[str, str] | None
-    child_boundary: _ChildPublicationBoundary | None = None
 
 
 _FolderWriteCommand = _QueueLaunch | _AcceptedGuardedFolderQueue | StopLaunch | _StopRestore | _NativeFolderRetirement
@@ -4132,56 +4120,27 @@ class Controller:
                                      self.__is_explicitly_stopped)
 
     def __try_native_publication_commit(
-            self, attempt: NativeChildAttempt[_NativeChildAuthority], expected: _NativePlacementPublication,
+            self, attempt: NativeChildAttempt[_NativeChildAuthority], expected: child_placement.NativePlacementPublication,
     ) -> NativeChildStep:
         with self.__try_placement_commit() as controls:
             if controls is None:
                 return NativeChildStep.WAITING
             scope = attempt.scope
             pair = self.__get_path_pair(scope.pair_id)
-            current = NativeChildRuntime(self.__retirement_config_path(), getattr(pair, "remote_path", None),
+            runtime = NativeChildRuntime(self.__retirement_config_path(), getattr(pair, "remote_path", None),
                                          self.__get_staging_path(scope.pair_id), getattr(pair, "local_path", None))
-            if (not self.__native_children.is_current(attempt) or not expected.fence.is_current()
-                    or attempt.fence is not expected.local_scan
-                    or expected.local_scan is None
-                    or not expected.local_scan.matches(self.__local_scan_process, self.__local_scan_process.session_token)
-                    or not getattr(pair, "enabled", False) or current != expected.runtime
-                    or attempt.directory_command is not expected.command
-                    or self.__persist.folder_resume_intents.get(scope.file_id) != expected.resume_intent
-                    or self.__move_attempt_reservations.get(scope.file_id) is not expected.reservation):
-                # A child still owns physical recovery. After a Stop or
-                # refresh, one fresh proof may settle without publishing.
-                return NativeChildStep.SUPERSEDED if scope.directory else NativeChildStep.WAITING
-            if (len(controls.queued) > 64 or any(expected.controls.overlaps(PlacementCommand.observe(command)) for command in controls.queued)
-                    or scope.file_id in getattr(self, "_Controller__folder_writes", ())):
-                return NativeChildStep.WAITING
-            live_retry = expected.command is not None
-            persist = self.__persist
-            file_id = scope.file_id
-            if not scope.directory:
-                boundary = expected.child_boundary
-                assert boundary is not None
-                if file_id not in persist.final_move_succeeded_file_names and boundary.native_completion_is_current(controls):
-                    attempt.offer_projection(persist, expected.fence.is_current)
-                return NativeChildStep.PUBLISHED
-            record_markers = live_retry or file_id not in persist.final_move_succeeded_file_names
-            if record_markers:
-                if live_retry:
-                    persist.display_progress_floors.pop(file_id, None)
-                    self.__backfill_download_completion_timestamp(file_id)
-                    persist.extracted_file_names.discard(file_id)
-                persist.resume_source_identities.pop(file_id, None)
-            # A restart can already have the durable marker while the model
-            # handoff and removal of the earlier failure are still pending.
-            attempt.offer_projection(persist, expected.fence.is_current, record_markers=record_markers)
-            return NativeChildStep.PUBLISHED
+            current = child_placement.NativePublicationState(
+                runtime, self.__local_scan_process, self.__move_attempt_reservations.get(scope.file_id),
+                bool(getattr(pair, "enabled", False)), scope.file_id in getattr(self, "_Controller__folder_writes", ()),
+            )
+            return expected.commit(attempt, self.__native_children, self.__persist, current, controls,
+                                   self.__backfill_download_completion_timestamp)
 
     def __advance_native_child_rename(
             self, attempt: NativeChildAttempt[_NativeChildAuthority], runtime: NativeChildRuntime,
             scan: child_placement.NativeChildScanPublication,
             publications: list[Callable[[], None]] | None,
     ) -> NativeChildStep:
-        move = attempt.placement
         scope = attempt.scope
         file_id = scope.file_id
         route = attempt.route_recovery(
@@ -4206,36 +4165,17 @@ class Controller:
         lane = route.lane
         if route.handed_off:
             return self.__finish_native_publication(attempt, lane)
-        prior = self.__persist.folder_resume_intents.get(file_id)
-        fence = self._placement_fence(PlacementCommandScope(scope.root, scope.child, scope.pair_id))
-        command, boundary = None, None
-        if scope.directory:
-            command = attempt.directory_command
-            if command is not None and attempt.directory_admission_current is not None and not attempt.directory_admission_current():
-                return NativeChildStep.SUPERSEDED
-            if self.__path_pair_refresh_requested or file_id in getattr(self, "_Controller__folder_writes", ()):
-                return NativeChildStep.WAITING
-            if command is not None and not attempt.resume_retirement_handled and prior is not None:
-                # The ordered writer verifies the receipt on both sides of the disk edit.
-                if self.__park_native_folder_retirement(attempt):
-                    return NativeChildStep.WAITING
-            if command is not None and attempt.directory_admission_current is None:
-                attempt.directory_admission_current = fence.is_current
-        else:
-            boundary = attempt.authority.boundary if attempt.authority is not None else _ChildPublicationBoundary(fence)
-        expected = _NativePlacementPublication(
-            runtime, fence,
-            PlacementCommandScope.retry(scope.child, scope.pair_id,
-                                        retry_root_logical_scopes(scope.child, *move.binding.roots)),
-            attempt.reservation, command, attempt.fence, prior, boundary,
+        permit = child_placement.NativePlacementPublication.capture(
+            attempt, runtime, self._placement_fence(PlacementCommandScope(scope.root, scope.child, scope.pair_id)),
+            self.__persist.folder_resume_intents.get(file_id), refreshing=self.__path_pair_refresh_requested,
+            folder_write_pending=scope.directory and file_id in getattr(self, "_Controller__folder_writes", ()),
         )
-        submit = partial(move.publish_verified, lane, partial(self.__try_native_publication_commit, attempt, expected))
-        if publications is None:
-            submit()
-        else:
-            # The proof must not race the transaction that requested it.
-            publications.append(submit)
-        return NativeChildStep.WAITING
+        if isinstance(permit, NativeChildStep):
+            return permit
+        prior = permit.saved_intent_to_retire(attempt)
+        if prior is not None and self.__park_native_folder_retirement(attempt, prior):
+            return NativeChildStep.WAITING
+        return permit.submit(attempt, lane, self.__try_native_publication_commit, publications)
 
     def __finish_native_publication(
             self, attempt: NativeChildAttempt, lane: MoveCopyAttempt,
@@ -7311,11 +7251,12 @@ class Controller:
         self._pair_work.dispatching.add(edit.file_id)
         return True
 
-    def __park_native_folder_retirement(self, attempt: NativeChildAttempt[_NativeChildAuthority]) -> bool:
+    def __park_native_folder_retirement(
+            self, attempt: NativeChildAttempt[_NativeChildAuthority], prior: tuple[str, str],
+    ) -> bool:
         file_id = attempt.scope.file_id
-        prior = self.__persist.folder_resume_intents.get(file_id)
         target = self.__persist_controller_path
-        if prior is None or target is None:
+        if target is None:
             return False
         launch = _NativeFolderRetirement(
             attempt, prior, self.__path_pair_refresh_generation, self.__folder_queue_endpoint(),

@@ -19,7 +19,7 @@ import pytest
 from controller import child_placement, native_child_placement, retirement_journal
 from controller.child_placement import ChildPlacementAuthority
 from controller.controller_persist import ControllerPersist
-from controller.placement_boundary import ChildPublicationBoundary, PlacementFence
+from controller.placement_boundary import ChildPublicationBoundary, PlacementControls, PlacementFence
 from controller.placement_commands import PlacementCommandScope
 from controller.move_copy_ownership import MoveCopyAttempt
 from controller.native_child_placement import (
@@ -824,3 +824,104 @@ def test_native_attempt_checks_settled_receipt_without_resolving_paths_again(tmp
                 assert effects == ["notified"]
     finally:
         owner.close()
+
+
+@pytest.mark.parametrize("directory", [False, True])
+@pytest.mark.parametrize("change", [
+    "none", "epoch", "scanner", "scan-fence", "reservation", "runtime", "disabled",
+    "folder-write", "saved-intent", "queued-stop", "queue-budget", "replaced-attempt", "command",
+])
+def test_native_publication_permit_rechecks_current_authority(tmp_path, directory, change):
+    scope = NativeChildScope("pair-a", "root" if directory else "root/leaf.bin")
+    runtime = NativeChildRuntime(str(tmp_path / "settings.cfg"), "/remote", str(tmp_path / "stage"), str(tmp_path / "final"))
+    binding = runtime.binding(scope)
+    assert binding is not None
+    hold = SimpleNamespace(current=True)
+    scanner = SimpleNamespace(session_token="scanner-session")
+    token = object()
+    scan_fence = NativeChildScanFence(scanner, scanner.session_token, 1)
+    attempt = NativeChildAttempt(scope, NativeChildPlacement(binding), reservation=token, fence=scan_fence)
+    recovery = NativeChildRecovery()
+    recovery.register(attempt)
+    persist = ControllerPersist()
+    fence = PlacementFence(PlacementCommandScope(scope.root, scope.child, scope.pair_id), scope.file_id,
+                           3, (0, 0), lambda: hold.current, None)
+    permit = child_placement.NativePlacementPublication.capture(
+        attempt, runtime, fence, None, refreshing=False, folder_write_pending=False,
+    )
+    assert isinstance(permit, child_placement.NativePlacementPublication)
+    current = child_placement.NativePublicationState(runtime, scanner, token, True, False)
+    queued = ()
+    if change == "epoch":
+        hold.current = False
+    elif change == "scanner":
+        current = replace(current, scanner=SimpleNamespace(session_token=scanner.session_token))
+    elif change == "scan-fence":
+        attempt.fence = replace(scan_fence)
+    elif change == "reservation":
+        current = replace(current, reservation=object())
+    elif change == "runtime":
+        current = replace(current, runtime=replace(runtime, remote="/replacement"))
+    elif change == "disabled":
+        current = replace(current, enabled=False)
+    elif change == "folder-write":
+        current = replace(current, folder_write_pending=True)
+    elif change == "saved-intent":
+        persist.folder_resume_intents[scope.file_id] = ("/remote/new", scope.file_id)
+    elif change == "queued-stop":
+        queued = (SimpleNamespace(action=SimpleNamespace(name="STOP"), filename=scope.file_id),)
+    elif change == "queue-budget":
+        queued = (object(),) * 65
+    elif change == "replaced-attempt":
+        recovery.register(NativeChildAttempt(scope, NativeChildPlacement(binding)))
+    elif change == "command":
+        attempt.directory_command = SimpleNamespace()
+    controls = PlacementControls(queued, (), (), lambda *_: False)
+    recency = []
+
+    outcome = permit.commit(attempt, recovery, persist, current, controls, recency.append)
+
+    if change == "none":
+        assert outcome is NativeChildStep.PUBLISHED
+        assert attempt.has_projection()
+        assert persist.final_move_succeeded_file_names == {scope.file_id}
+        assert persist.downloaded_file_names == {scope.file_id}
+    else:
+        retryable = change in ("folder-write", "queued-stop", "queue-budget")
+        assert outcome is (NativeChildStep.SUPERSEDED if directory and not retryable else NativeChildStep.WAITING)
+        assert not attempt.has_projection()
+        assert not persist.final_move_succeeded_file_names and not persist.downloaded_file_names
+    assert not recency
+
+
+def test_native_directory_permit_defers_verified_proof_and_binds_the_saved_intent(tmp_path):
+    scope = NativeChildScope("pair-a", "root")
+    runtime = NativeChildRuntime(str(tmp_path / "settings.cfg"), "/remote", str(tmp_path / "stage"), str(tmp_path / "final"))
+    binding = runtime.binding(scope)
+    assert binding is not None
+    command = SimpleNamespace()
+    attempt = NativeChildAttempt(scope, NativeChildPlacement(binding), reservation=object(), directory_command=command)
+    fence = PlacementFence(PlacementCommandScope(scope.root, scope.child, scope.pair_id), scope.file_id,
+                           3, (0, 0), lambda: True, None)
+    prior = ("/remote/root", scope.file_id)
+    permit = child_placement.NativePlacementPublication.capture(
+        attempt, runtime, fence, prior, refreshing=False, folder_write_pending=False,
+    )
+    assert isinstance(permit, child_placement.NativePlacementPublication)
+    assert permit.saved_intent_to_retire(attempt) == prior and attempt.directory_admission_current is None
+    attempt.resume_retirement_handled = True
+    assert permit.saved_intent_to_retire(attempt) is None
+    workers, queued = [], []
+    lane = SimpleNamespace()
+
+    def commit(*_):
+        pytest.fail("the publication proof was not run in this fixture")
+
+    with patch.object(attempt.placement, "publish_verified", side_effect=lambda *args: workers.append(args)):
+        assert permit.submit(attempt, lane, commit, queued) is NativeChildStep.WAITING
+        assert not workers
+        assert attempt.directory_admission_current is fence.is_current
+        assert len(queued) == 1
+        queued[0]()
+    assert len(workers) == 1 and workers[0][0] is lane
+    assert workers[0][1].func is commit and workers[0][1].args == (attempt, permit)
