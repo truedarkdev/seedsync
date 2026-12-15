@@ -288,8 +288,6 @@ def _folder_write_failure(result: FolderWriteResult, launch: _FolderWriteCommand
 
 
 
-_LFTP_STATUS_AUTHORITY_COUNT_LIMIT = 32
-
 _COLLISION_CLAIM_SCAN_LIMIT = 128
 
 
@@ -1452,55 +1450,8 @@ class Controller:
             self.logger.warning("Unable to settle Stop from status census", exc_info=True)
         return Controller.__publish_lftp_status_snapshot(self, result.statuses, result.healthy, correlation)
 
-    def _lftp_status_future_state(self) -> str:
-        return self.__lftp_owner.status_state()
-
     def _lftp_status_authority_context(self, poll_due: bool) -> dict[str, object]:
-        """Return bounded, identity-free Queue/LFTP poll authority context."""
-        status_future_state = self._lftp_status_future_state()
-
-        pending_dispatch_count = 0
-        lftp_queue_operation_pending_count = 0
-        lftp_queue_operation_done_count = 0
-
-        def collect_counts() -> None:
-            nonlocal pending_dispatch_count
-            nonlocal lftp_queue_operation_pending_count
-            nonlocal lftp_queue_operation_done_count
-            pending_dispatch_count = min(len(self.__pending_queues), _LFTP_STATUS_AUTHORITY_COUNT_LIMIT)
-
-            for operation in self.__lftp_owner.operations():
-                if getattr(operation, "action", None) != "queue":
-                    continue
-                future = getattr(operation, "future", None)
-                try:
-                    completed = future is not None and future.done() is True
-                except Exception:
-                    completed = False
-                if completed:
-                    if lftp_queue_operation_done_count < _LFTP_STATUS_AUTHORITY_COUNT_LIMIT:
-                        lftp_queue_operation_done_count += 1
-                elif lftp_queue_operation_pending_count < _LFTP_STATUS_AUTHORITY_COUNT_LIMIT:
-                    lftp_queue_operation_pending_count += 1
-                if (
-                    lftp_queue_operation_pending_count >= _LFTP_STATUS_AUTHORITY_COUNT_LIMIT
-                    and lftp_queue_operation_done_count >= _LFTP_STATUS_AUTHORITY_COUNT_LIMIT
-                ):
-                    break
-
-        work_state_lock = getattr(self, "_Controller__work_state_lock", None)
-        if work_state_lock is None:
-            collect_counts()
-        else:
-            with work_state_lock:
-                collect_counts()
-        return {
-            "poll_due": bool(poll_due),
-            "status_future_state": status_future_state,
-            "queue_dispatch_pending_count": pending_dispatch_count,
-            "lftp_queue_operation_pending_count": lftp_queue_operation_pending_count,
-            "lftp_queue_operation_done_count": lftp_queue_operation_done_count,
-        }
+        return self.__lftp_owner.status_observation(poll_due, len(self.__pending_queues))
 
     def _lftp_statuses_with_pending_dispatches(
             self, statuses: list[LftpJobStatus]

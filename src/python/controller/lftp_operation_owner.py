@@ -315,6 +315,31 @@ class LftpOperationOwner:
     def has_pending_work(self) -> bool:
         return self.status_state() == "pending" or any(not item.future.done() for item in self._operations)
 
+    def status_observation(self, poll_due: bool, dispatch_count: int) -> dict[str, object]:
+        """Diagnostic counts only. Capture membership before inspecting individual futures."""
+        limit = 32
+        pending = done = 0
+        for operation in tuple(self._operations):
+            if operation.action != "queue":
+                continue
+            try:
+                completed = operation.future.done() is True
+            except Exception:
+                completed = False
+            if completed:
+                done = min(limit, done + 1)
+            else:
+                pending = min(limit, pending + 1)
+            if pending == done == limit:
+                break
+        return {
+            "poll_due": bool(poll_due),
+            "status_future_state": self.status_state(),
+            "queue_dispatch_pending_count": min(dispatch_count, limit),
+            "lftp_queue_operation_pending_count": pending,
+            "lftp_queue_operation_done_count": done,
+        }
+
     def status_state(self) -> Literal["none", "pending", "done"]:
         future = self.status_future
         if future is None:

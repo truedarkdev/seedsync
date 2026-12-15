@@ -76,10 +76,7 @@ from common.performance_diagnostics import (
     MODEL_REBUILD_REASON_MOVE_RETRY_DUE,
     MODEL_REBUILD_REASON_TERMINALIZABLE_COLLISION,
 )
-from lftp import (
-    Lftp, LftpError, LftpJobStatus, LftpJobStatusParserError,
-    LFTP_STATUS_POLL_FAILURE_REASONS,
-)
+from lftp import Lftp, LftpJobStatus
 from model import ActiveProgressOverlay, Model, ModelDiff, ModelDiffUtil, ModelError, ModelFile
 from model.file import rendered_descendant_matches
 from model.file_record import MODEL_FILE_STATE_NAMES
@@ -125,6 +122,11 @@ from .completion_retirement import (
 from .model_builder import ModelBuilder, _AuthoritativePairBuild
 from .model_summary import model_record_visible_state
 from .pending_regular import RegularAuthority
+from .status_observation import (
+    COUNT_LIMIT as _LFTP_STATUS_TRACE_COUNT_LIMIT,
+    WARNING_OUTCOMES as _LFTP_STATUS_TRACE_WARNING_OUTCOMES,
+    StatusObservation, failure_reason as _lftp_status_poll_failure_reason, record_sample, trace_level,
+)
 from .pending_completion_floor import (
     CapturedCompletionFloor,
     PendingCompletionPublication as _PendingCompletionPublication,
@@ -1410,39 +1412,7 @@ def _record_lftp_poll_join_breadcrumb(
 _LFTP_STATUS_TRACE_CATEGORY = "transfer.lftp"
 _LFTP_STATUS_MEMBERSHIP_TRACE_CATEGORY = "transfer.lftp.membership"
 _LFTP_STATUS_TRACE_STAGE = "lftp_status"
-_LFTP_STATUS_TRACE_SCHEMA = "lftp_status_authority.v1"
 _LFTP_STATUS_TRACE_CORRELATION = "lftp-status-aggregate"
-_LFTP_STATUS_TRACE_COUNT_LIMIT = 128
-_LFTP_STATUS_PARSE_OUTCOMES = frozenset({
-    "complete_success", "blank_empty", "partial_queue", "hard_error", "not_attempted",
-})
-_LFTP_STATUS_TRACE_WARNING_OUTCOMES = frozenset({
-    "fresh_unhealthy", "unhealthy_empty", "cached_unhealthy",
-    "cached_error", "error_empty", "cached_retry", "retry_empty",
-})
-
-
-def _lftp_status_poll_failure_reason(
-        backend: object, error: Optional[BaseException] = None,
-) -> Optional[str]:
-    """Return a fixed, non-identifying reason for a failed status poll."""
-    backend_reason = getattr(backend, "last_status_poll_failure_reason", None)
-    if backend_reason in LFTP_STATUS_POLL_FAILURE_REASONS:
-        return backend_reason
-    if isinstance(error, LftpJobStatusParserError):
-        return "parser_error"
-    if isinstance(error, LftpError):
-        return "command_error"
-    if error is not None:
-        return "command_error"
-    return "unhealthy_snapshot"
-
-
-def _lftp_status_trace_level(source: str, healthy: bool) -> str:
-    """Select the policy level using only the completed source category."""
-    if source in {"cached_inflight", "inflight_empty"}:
-        return "debug"
-    return "warning" if source in _LFTP_STATUS_TRACE_WARNING_OUTCOMES or not healthy else "debug"
 
 
 def _lftp_status_trace_category(controller: object, level: str) -> Optional[str]:
@@ -1452,20 +1422,6 @@ def _lftp_status_trace_category(controller: object, level: str) -> Optional[str]
     if _controller_breadcrumb_effectively_enabled(controller, "transfer.lftp.status", level):
         return "transfer.lftp.status"
     return None
-
-
-def _lftp_status_parser_outcome(controller: object, source: object) -> str:
-    """Read the current parser outcome without reusing cached poll state."""
-    if not isinstance(source, str) or source not in {
-            "fresh_healthy", "fresh_unhealthy", "error_empty", "unhealthy_empty",
-    }:
-        return "not_attempted"
-    backend = getattr(controller, "_Controller__lftp", None)
-    outcome = getattr(backend, "last_status_parse_outcome", None)
-    return (
-        outcome if isinstance(outcome, str) and outcome in _LFTP_STATUS_PARSE_OUTCOMES
-        else "not_attempted"
-    )
 
 
 def _record_lftp_status_sample_lineage(
@@ -1483,29 +1439,11 @@ def _record_lftp_status_sample_lineage(
     if safe_poll_correlation is None or len(statuses) != 1:
         return
     try:
-        status = statuses[0]
-        shape = getattr(status, "record_shape", "none")
-        if shape not in {"at", "got", "none"}:
-            shape = "none"
-        presence = getattr(status, "record_field_presence", {})
-        if not isinstance(presence, Mapping):
-            presence = {}
-        job_correlation = getattr(status, "job_correlation", None)
-        if not isinstance(job_correlation, str) or not job_correlation.startswith("lftp-job:") or \
-                len(job_correlation) != len("lftp-job:") + 16:
-            job_correlation = "unknown"
-        lifecycle_epoch = getattr(controller, "_Controller__progress_publication_epoch", None)
-        if type(lifecycle_epoch) is not int or lifecycle_epoch < 0:
-            lifecycle_epoch = None
+        epoch = getattr(controller, "_Controller__progress_publication_epoch", None)
         _record_progress_lineage(
             controller, safe_poll_correlation, "status_sample", {
-                "record_shape": shape,
-                "record_has_bytes": presence.get("bytes") is True,
-                "record_has_percent": presence.get("percent") is True,
-                "record_has_speed": presence.get("speed") is True,
-                "record_has_eta": presence.get("eta") is True,
-                "job_correlation": job_correlation,
-                "lifecycle_epoch": lifecycle_epoch,
+                **record_sample(statuses[0]),
+                "lifecycle_epoch": epoch if type(epoch) is int and epoch >= 0 else None,
             },
         )
     except Exception:
@@ -1542,7 +1480,7 @@ def _record_lftp_status_breadcrumb(
     if getattr(backend, "backend_name", "lftp") == "rclone":
         return
     _record_lftp_status_sample_lineage(controller, statuses, poll_correlation)
-    level = _lftp_status_trace_level(source, healthy)
+    level = trace_level(source, healthy)
     trace_category = _lftp_status_trace_category(controller, level)
     if trace_category is None:
         return
@@ -1550,61 +1488,14 @@ def _record_lftp_status_breadcrumb(
     if not callable(recorder):
         return
     try:
-        # Keep all diagnostic-only work after the category/level gate.  The
-        # status objects may carry names and paths, so only enum cardinality
-        # is inspected and no status identity is retained or exported.
-        status_count = min(len(statuses), _LFTP_STATUS_TRACE_COUNT_LIMIT)
-        active_states = (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
-        active_count = min(
-            sum(1 for status in statuses if getattr(status, "state", None) in active_states),
-            _LFTP_STATUS_TRACE_COUNT_LIMIT,
-        )
-        if source in {"cached_inflight", "inflight_empty"}:
-            outcome = "inflight"
-        elif source == "fresh_healthy":
-            outcome = "fresh_healthy_empty" if status_count == 0 else "fresh_healthy"
-        else:
-            outcome = source
-        if failure_reason is None:
-            if outcome == "inflight":
-                failure_reason = "inflight"
-            elif outcome in {"cached_retry", "retry_empty"}:
-                failure_reason = "retry_pending"
-            elif not healthy:
-                failure_reason = _lftp_status_poll_failure_reason(
-                    backend, poll_error,
-                )
-        last_statuses = getattr(getattr(controller, "_lftp_status", None), "rows", None)
-        cache_expires_at = getattr(getattr(controller, "_lftp_status", None), "expires_at", None)
-        retry_active = getattr(getattr(controller, "_lftp_status", None), "retry_active", False)
-        idle_authoritative = getattr(getattr(controller, "_lftp_status", None), "idle_authoritative", False)
-        if source == "cached_retry" and retry_active is True:
-            # A cached row served while the failed-poll retry is active is
-            # diagnostic evidence of an unhealthy poll. Keep this correction
-            # scoped to the breadcrumb; transfer/completion logic continues to
-            # use the original poll-health value below.
-            healthy = False
-        details = {
-            "schema": _LFTP_STATUS_TRACE_SCHEMA,
-            "phase": "status_inlet",
-            "outcome": outcome,
-            "parser_outcome": _lftp_status_parser_outcome(controller, source),
-            "source": source,
-            "fresh": bool(fresh),
-            "healthy": bool(healthy),
-            "status_count": status_count,
-            "active_count": active_count,
-            "cache_present": bool(last_statuses) or cache_expires_at is not None,
-            "retry_active": retry_active is True,
-            "idle_authoritative": idle_authoritative is True,
-            "failure_reason": failure_reason,
-        }
         safe_poll_correlation = _safe_lftp_status_poll_correlation(poll_correlation)
-        if safe_poll_correlation is not None:
-            details["poll_correlation"] = safe_poll_correlation
-        if type(raw_status_count) is int and raw_status_count >= 0:
-            details["raw_status_count"] = min(raw_status_count, _LFTP_STATUS_TRACE_COUNT_LIMIT)
-            details["filtered_status_count"] = min(status_count, _LFTP_STATUS_TRACE_COUNT_LIMIT)
+        observation = StatusObservation(
+            source, fresh, healthy, safe_poll_correlation,
+            getattr(controller, "_Controller__progress_publication_epoch", None), raw_status_count,
+        )
+        details = observation.details(
+            statuses, backend, getattr(controller, "_lftp_status", None), failure_reason, poll_error,
+        )
         if poll_due is not None:
             authority_context = {
                 "poll_due": bool(poll_due),
@@ -1621,40 +1512,6 @@ def _record_lftp_status_breadcrumb(
                 if isinstance(candidate_context, dict):
                     authority_context.update(candidate_context)
             details.update(authority_context)
-        # Parser provenance is already retained on each status record. Read
-        # only a bounded sample after the status breadcrumb gate; never include
-        # names, paths, or raw counters in the diagnostic payload.
-        record_samples: list[dict[str, object]] = []
-        record_shape_counts = {"at": 0, "got": 0, "none": 0}
-        record_presence_counts = {"bytes": 0, "percent": 0, "speed": 0, "eta": 0}
-        for status in islice(statuses, 16):
-            shape = getattr(status, "record_shape", "none")
-            if shape not in record_shape_counts:
-                shape = "none"
-            record_shape_counts[shape] += 1
-            presence = getattr(status, "record_field_presence", {})
-            if not isinstance(presence, Mapping):
-                presence = {}
-            for field in record_presence_counts:
-                if presence.get(field) is True:
-                    record_presence_counts[field] += 1
-            job_correlation = getattr(status, "job_correlation", None)
-            if not isinstance(job_correlation, str) or not job_correlation.startswith("lftp-job:") or len(job_correlation) != len("lftp-job:") + 16:
-                job_correlation = "unknown"
-            record_samples.append({
-                "record_shape": shape,
-                "record_has_bytes": presence.get("bytes") is True,
-                "record_has_percent": presence.get("percent") is True,
-                "record_has_speed": presence.get("speed") is True,
-                "record_has_eta": presence.get("eta") is True,
-                "job_correlation": job_correlation,
-            })
-        details["record_shape_counts"] = record_shape_counts
-        details["record_presence_counts"] = record_presence_counts
-        details["record_samples"] = record_samples
-        lifecycle_epoch = getattr(controller, "_Controller__progress_publication_epoch", None)
-        if type(lifecycle_epoch) is int and lifecycle_epoch >= 0:
-            details["lifecycle_epoch"] = lifecycle_epoch
         corr_id = "lftp:{}".format(opaque_trace_correlation(_LFTP_STATUS_TRACE_CORRELATION))
         recorder(
             stage=_LFTP_STATUS_TRACE_STAGE,
