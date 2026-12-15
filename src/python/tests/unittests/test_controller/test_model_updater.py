@@ -15583,9 +15583,9 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(77, live_model.published_file("root").download_progress)
         self.assertTrue(builder.has_changes())
 
-    def test_same_tick_active_scan_progress_uses_projection_without_tree_build(self):
+    def _active_projection_fixture(self, *peers):
         builder = ModelBuilder()
-        builder.set_remote_files([SystemFile("root", 100, False)])
+        builder.set_remote_files([SystemFile("root", 100, False), *peers])
         initial = LftpJobStatus(1, LftpJobStatus.Type.GET, LftpJobStatus.State.RUNNING, "root", "")
         initial.total_transfer_state = LftpJobStatus.TransferState(25, 100, 25, 10, 8)
         builder.set_lftp_statuses([initial])
@@ -15603,8 +15603,42 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__lftp.status.return_value = [progressed]
         original_build = builder.build_model
         builder.build_model = MagicMock(wraps=original_build)
+        return builder, controller, live_model
 
+    def test_same_tick_active_scan_progress_uses_projection_without_tree_build(self):
+        builder, controller, live_model = self._active_projection_fixture()
         ModelUpdater(controller).update()
+
+        self.assertEqual(26, live_model.active_progress_overlay("root").transferred_size)
+        self.assertEqual(25, live_model.get_file("root").transferred_size)
+        self.assertTrue(builder.has_changes())
+        builder.build_model.assert_not_called()
+
+    def test_held_counter_projection_allows_disjoint_published_model_read(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        builder, controller, live_model = self._active_projection_fixture(SystemFile("peer", 7, False))
+        project = builder._ModelBuilder__project_running_overlay_transfer
+        observed = []
+
+        def read_peer():
+            lock = controller._Controller__model_lock
+            if not lock.acquire(timeout=1):
+                return None
+            try:
+                return live_model.published_file("peer").remote_size
+            finally:
+                lock.release()
+
+        def during_projection(*args):
+            observed.append(reader.submit(read_peer).result(timeout=3))
+            return project(*args)
+
+        with ThreadPoolExecutor(max_workers=1) as reader, patch.object(
+                builder, "_ModelBuilder__project_running_overlay_transfer", side_effect=during_projection):
+            ModelUpdater(controller).update()
+
+        self.assertEqual([7], observed)
 
         self.assertEqual(26, live_model.active_progress_overlay("root").transferred_size)
         self.assertEqual(25, live_model.get_file("root").transferred_size)

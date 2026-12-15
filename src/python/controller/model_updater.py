@@ -103,11 +103,11 @@ from .child_trace import ChildTrace, ChildTraceHistory
 from .stage_publication import request_final_move_scan
 from .active_progress_trace import ActiveProgressTrace
 from . import poll_trace
+from .direct_progress import CounterPoll, DirectProgress
 from .active_progress_publication import (
     ActiveDeltaAuthorization, active_delta_replacement_roots, rendered_active_delta_roots,
     selected_active_delta_roots,
-    admit_direct_root_counters, direct_root_status_rejection, older_counterless_overlay_ids,
-    other_roots_need_reconciliation, replacement_status_evidence, status_rows_by_file_id,
+    replacement_status_evidence, status_rows_by_file_id,
     unique_status_rows,
 )
 from .root_publication import (
@@ -6702,190 +6702,34 @@ class ModelUpdater:
         # fences.  Active scans intentionally remain builder-owned dirty work
         # for a later reconciliation tick; they cannot veto or be consumed by
         # a fresh exact LFTP root counter.
-        active_progress_overlay_applied = False
-        overlay_admission_outcome = "poll_gate"
-        direct_publish_timing: dict[str, object] = {}
-        direct_prior_overlays: dict[str, ActiveProgressOverlay] = {}
-        direct_prior_job_identities: dict[str, tuple[int, str]] = {}
-        direct_prior_base_counters: dict[str, tuple[object, object]] = {}
-        direct_published_overlays: dict[str, ActiveProgressOverlay] = {}
-        direct_published_job_identities: dict[str, tuple[int, str]] = {}
-        direct_published_target_file_id: Optional[str] = None
-        direct_target_file_id: Optional[str] = None
-        direct_job_identities: dict[str, tuple[int, str]] = {}
-        late_older_overlay_preserved_file_ids: set[str] = set()
-        late_older_overlay_reconciliation_required = False
-        # A rejected direct projection normally retires its live overlay
-        # immediately.  If this tick subsequently performs an authoritative
-        # replacement, retire it at that replacement boundary instead: an
-        # immediate clear would publish the old raw base between the prior
-        # overlay and the validated replacement model.
-        deferred_rejected_overlay_clear = False
-        active_scan_progress_inputs = getattr(
-            model_builder, "has_only_live_progress_with_active_scan", None,
-        )
-        # The direct path does not run for an empty fresh poll, but its
-        # diagnostic retirement record still needs the one model-owned prior
-        # target. Capture only the unambiguous overlay/identity pair.
-        if not lftp_statuses and fresh_healthy_status and \
-                _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
-            with controller._Controller__model_lock:
-                prior_overlays = model.active_progress_overlays_snapshot()
-                prior_identities = model.active_progress_overlay_job_identities_snapshot()
-            if isinstance(prior_overlays, dict) and isinstance(prior_identities, dict):
-                prior_targets = set(prior_overlays).intersection(prior_identities)
-                if len(prior_targets) == 1:
-                    direct_target_file_id = next(iter(prior_targets))
-                    direct_prior_overlays = prior_overlays
-                    direct_prior_job_identities = prior_identities
-        active_scan_progress_safe = False
-        if callable(active_scan_progress_inputs):
-            try:
-                active_scan_progress_safe = active_scan_progress_inputs() is True
-            except Exception:
-                active_scan_progress_safe = False
         def model_contains_root(file_id: str) -> bool:
             if isinstance(model, Model):
                 return model.has_root_file(file_id)
             return file_id in model.get_file_ids()
 
-        read_only_counter_builder = getattr(model_builder, "build_read_only_lftp_root_counter_overlays", None)
-        if fresh_healthy_status and active_scan_progress_safe and \
-                callable(read_only_counter_builder):
-            try:
-                overlay_lock_started_ns = time.monotonic_ns()
-                with controller._Controller__model_lock:
-                    prior_overlays = model.active_progress_overlays_snapshot()
-                    if isinstance(prior_overlays, dict):
-                        direct_prior_overlays = prior_overlays
-                    identity_snapshot_builder = getattr(
-                        model, "active_progress_overlay_job_identities_snapshot", None,
-                    )
-                    if callable(identity_snapshot_builder):
-                        prior_job_identities = identity_snapshot_builder()
-                        if isinstance(prior_job_identities, dict):
-                            direct_prior_job_identities = prior_job_identities
-                    direct_publish_timing["lock_wait_duration_bucket"] = duration_bucket(
-                        (time.monotonic_ns() - overlay_lock_started_ns) // 1_000_000,
-                    )
-                    direct_publish_started_ns = time.monotonic_ns()
-                    direct_outcome = direct_root_status_rejection(
-                        lftp_statuses, len(raw_status_rows), raw_lftp_status_count,
-                    )
-                    if direct_outcome is None:
-                        is_stopped = getattr(controller, "_Controller__is_explicitly_stopped", None)
+        def overlay_lifecycle_epoch(file_id: str) -> object:
+            return getattr(controller, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0)
 
-                        def remember_base_counters(file_id: str, root: ModelFile) -> None:
-                            direct_prior_base_counters[file_id] = (
-                                getattr(root, "transferred_size", None), getattr(root, "download_progress", None),
-                            )
+        def current_publication() -> bool:
+            return (controller._Controller__model is model and
+                    getattr(controller, "_Controller__progress_publication_epoch", 0) == lftp_status_publication_epoch)
 
-                        def display_transfer_safe(file_id: str) -> bool:
-                            root = model.get_file(file_id)
-                            remember_base_counters(file_id, root)
-                            return (root.display_size_total is None and root.display_transferred_size is None
-                                    and not (callable(is_stopped) and is_stopped(root.full_path, root.path_pair_id)))
-
-                        direct_overlays = read_only_counter_builder(model_contains_root, display_transfer_safe)
-                        admission = admit_direct_root_counters(
-                            lftp_statuses, direct_overlays, direct_prior_job_identities,
-                        )
-                        direct_outcome = admission.outcome
-                        direct_job_identities = admission.job_identities
-                        if direct_outcome == "accepted":
-                            candidate_targets = set(direct_overlays).intersection(
-                                direct_job_identities,
-                            )
-                            if len(candidate_targets) == 1:
-                                direct_target_file_id = next(iter(candidate_targets))
-                                if direct_target_file_id not in direct_prior_base_counters:
-                                    try:
-                                        remember_base_counters(direct_target_file_id, model.get_file(direct_target_file_id))
-                                    except (AttributeError, ModelError):
-                                        pass
-                    # An empty, fresh status poll retires the just-published
-                    # overlay before the post-boundary comparison runs. Keep
-                    # the target only when the model-owned overlay and its
-                    # existing job identity identify exactly one root; do not
-                    # infer a target from an arbitrary status row.
-                    if not lftp_statuses and direct_target_file_id is None:
-                        prior_targets = set(direct_prior_overlays).intersection(
-                            direct_prior_job_identities,
-                        )
-                        if len(prior_targets) == 1:
-                            direct_target_file_id = next(iter(prior_targets))
-                    if (direct_outcome not in {"accepted", "status_identity"}
-                            and direct_prior_overlays and lftp_statuses):
-                        eligible = older_counterless_overlay_ids(
-                            direct_prior_job_identities, direct_prior_overlays.keys(),
-                            raw_status_rows, lftp_statuses, raw_observed=bool(raw_lftp_statuses),
-                            excluded_ids=controller._Controller__malformed_status_only_file_ids,
-                        )
-                        for file_id in eligible:
-                            try:
-                                prior_file = model.get_file(file_id)
-                            except ModelError:
-                                continue
-                            if not prior_file.explicitly_stopped and not controller._Controller__is_explicitly_stopped(
-                                    prior_file.full_path, prior_file.path_pair_id,
-                            ):
-                                late_older_overlay_preserved_file_ids.add(file_id)
-                        late_older_overlay_reconciliation_required = other_roots_need_reconciliation(
-                            late_older_overlay_preserved_file_ids, direct_prior_overlays.keys(),
-                            raw_status_rows, lftp_statuses,
-                        )
-                    if direct_outcome != "accepted":
-                        deferred_rejected_overlay_clear = True
-                    else:
-                        _, direct_outcome = model.publish_active_lftp_root_counters(
-                            direct_overlays, direct_job_identities,
-                            lambda file_id: getattr(
-                                controller, "_Controller__progress_publication_epoch", 0,
-                            ) == lftp_status_publication_epoch,
-                            lambda file_id: getattr(
-                                controller, "_Controller__transfer_lifecycle_epochs", {},
-                            ).get(file_id, 0),
-                        )
-                        if direct_outcome == "accepted":
-                            accepted_overlay_snapshot = model.active_progress_overlays_snapshot()
-                            accepted_overlays = {
-                                file_id: overlay
-                                for file_id in direct_overlays
-                                if isinstance(accepted_overlay_snapshot, dict)
-                                and isinstance(overlay := accepted_overlay_snapshot.get(file_id), ActiveProgressOverlay)
-                            }
-                            record_direct_snapshot = getattr(
-                                model_builder,
-                                "record_read_only_lftp_root_counter_overlays",
-                                None,
-                            )
-                            if len(accepted_overlays) != len(direct_overlays) or \
-                                    not callable(record_direct_snapshot) or \
-                                    record_direct_snapshot(accepted_overlays) is not True:
-                                # Normalize through the Model before seeding
-                                # Builder or retaining replacement continuity.
-                                deferred_rejected_overlay_clear = True
-                                direct_outcome = "snapshot"
-                            else:
-                                direct_published_overlays = accepted_overlays
-                                direct_published_job_identities = direct_job_identities
-                                direct_published_target_file_id = direct_target_file_id
-                    direct_publish_timing["publish_duration_bucket"] = duration_bucket(
-                        (time.monotonic_ns() - direct_publish_started_ns) // 1_000_000,
-                    )
-                    overlay_admission_outcome = direct_outcome
-                    if direct_outcome == "accepted":
-                        active_progress_overlay_applied = True
-            except Exception:
-                # The established reconciliation remains the fail-closed path.
-                active_progress_overlay_applied = False
-                overlay_admission_outcome = "exception"
-                deferred_rejected_overlay_clear = True
+        direct = DirectProgress()
+        direct.publish(
+            model, model_builder, controller._Controller__model_lock,
+            CounterPoll(fresh_healthy_status, lftp_statuses, raw_status_rows, raw_lftp_status_count,
+                        controller._Controller__malformed_status_only_file_ids),
+            known=model_contains_root,
+            stopped=getattr(controller, "_Controller__is_explicitly_stopped", lambda name, pair: False),
+            current=current_publication, lifecycle=overlay_lifecycle_epoch,
+            trace_empty=not lftp_statuses and fresh_healthy_status and
+            _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"),
+        )
         if private_target:
             with private_observation.observe_phase(private_target, "terminal_overlay_admission"):
-                selected_overlay = direct_published_overlays.get(private_target)
+                selected_overlay = direct.published.get(private_target)
                 private_observation.emit_terminal(private_target, "overlay_admission", {
-                    "poll": lftp_status_poll_correlation, "outcome": overlay_admission_outcome,
+                    "poll": lftp_status_poll_correlation, "outcome": direct.outcome,
                     "selected_accepted": selected_overlay is not None,
                     "progress": getattr(selected_overlay, "download_progress", None),
                     "transferred_size": getattr(selected_overlay, "transferred_size", None),
@@ -6893,11 +6737,8 @@ class ModelUpdater:
         if _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
             _record_progress_lineage(
                 controller, lftp_status_poll_correlation, "active_progress_overlay_admission",
-                {"overlay_admission": overlay_admission_outcome},
+                {"overlay_admission": direct.outcome},
             )
-        def overlay_lifecycle_epoch(file_id: str) -> object:
-            return getattr(controller, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0)
-
         def protected_fallback_overlays() -> tuple[dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]], frozenset[str]]:
             if getattr(controller, "_Controller__progress_publication_epoch", 0) != lftp_status_publication_epoch:
                 return {}, frozenset()
@@ -6908,13 +6749,13 @@ class ModelUpdater:
                 if callable(ordinary_display):
                     protected.update(ordinary_display())
                     ordinary_peer_ids = frozenset(protected)
-            for file_id in late_older_overlay_preserved_file_ids:
+            for file_id in direct.preserve:
                 try:
                     file = model.get_file(file_id)
                 except ModelError:
                     continue
                 if not controller._Controller__is_explicitly_stopped(file.full_path, file.path_pair_id):
-                    protected[file_id] = (direct_prior_overlays[file_id], direct_prior_job_identities[file_id])
+                    protected[file_id] = (direct.prior[file_id], direct.prior_jobs[file_id])
             return protected, ordinary_peer_ids
 
         def clear_rejected_overlays(refresh_owners: Optional[dict[str, tuple[int, str]]] = None) -> None:
@@ -6944,12 +6785,10 @@ class ModelUpdater:
 
         active_transfer_delta_applied = False
         active_transfer_delta_adopted = False
-        late_older_overlay_only = bool(late_older_overlay_preserved_file_ids) and not (
-            late_older_overlay_reconciliation_required
-        )
+        late_older_overlay_only = bool(direct.preserve) and not direct.reconcile
         active_transfer_delta_rejected = late_older_overlay_only or \
-            overlay_admission_outcome in {"lifecycle_epoch", "job_identity"} or \
-            (overlay_admission_outcome == "status_identity" and not late_older_overlay_preserved_file_ids) or \
+            direct.outcome in {"lifecycle_epoch", "job_identity"} or \
+            (direct.outcome == "status_identity" and not direct.preserve) or \
             not fresh_healthy_status
         active_delta_selection_rejected = False
         active_delta_selector = getattr(model_builder, "active_transfer_delta_file_ids", None)
@@ -6963,7 +6802,7 @@ class ModelUpdater:
         active_delta_diagnostics_only = active_transfer_delta_rejected and \
             intake.source == "cached_retry" and \
             _active_delta_rejection_trace_enabled(controller)
-        if not active_progress_overlay_applied and (
+        if not direct.accepted and (
                 not active_transfer_delta_rejected or active_delta_diagnostics_only
         ) and authoritative_pair_candidate is None and callable(active_delta_pending) and bool(active_delta_pending()) and \
                 callable(active_delta_selector) and callable(active_delta_builder) and \
@@ -7151,12 +6990,12 @@ class ModelUpdater:
             (bool(active_only_change()) or (
                 unknown_overlay_only and not fresh_healthy_status
             )) and not pending_completions and not _pending_queue_attempts(controller) and \
-            overlay_admission_outcome != "status_identity"
+            direct.outcome != "status_identity"
         full_build_triggered = bool(retired_final_folder_file_ids) or candidate_lifecycle_triggered or \
-            late_older_overlay_reconciliation_required or (
+            direct.reconcile or (
             model_builder.has_changes() and (not progressive_delta_eligible or active_transfer_delta_rejected) and \
             not defer_nonfresh_active_only_inputs and \
-            not active_progress_overlay_applied
+            not direct.accepted
         )
         selected_pending = private_observation.terminal_target()
         selected_pending_id = selected_pending[0] if selected_pending is not None else None
@@ -7243,14 +7082,13 @@ class ModelUpdater:
         global_full_build_triggered = full_build_triggered and not candidate_lifecycle_triggered
         def retire_deferred_rejected_overlay() -> None:
             """Retire a rejected projection without exposing it past a failed build."""
-            nonlocal deferred_rejected_overlay_clear
-            if not deferred_rejected_overlay_clear:
+            if not direct.clear_pending:
                 return
             with controller._Controller__model_lock:
                 clear_rejected_overlays()
-            deferred_rejected_overlay_clear = False
+            direct.clear_pending = False
 
-        if deferred_rejected_overlay_clear and not full_build_triggered:
+        if direct.clear_pending and not full_build_triggered:
             # No authoritative replacement follows, so preserve the existing
             # fail-closed retirement behavior (including the older-row
             # protection narrowed above).
@@ -7427,16 +7265,15 @@ class ModelUpdater:
 
             def clear_overlays_for_replacement() -> None:
                 """Clear/rebase only after the replacement restore decision."""
-                nonlocal deferred_rejected_overlay_clear
                 refresh = refreshing_mirror_owners()
-                clear_rejected = deferred_rejected_overlay_clear or bool(refresh)
+                clear_rejected = direct.clear_pending or bool(refresh)
                 with _ModelUpdateDurationSpan(diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_CLEAR):
                     if clear_rejected:
                         clear_rejected_overlays(refresh)
                     else:
                         apply_model_replacement(lambda: model.clear_active_progress_overlays())
                 if clear_rejected:
-                    deferred_rejected_overlay_clear = False
+                    direct.clear_pending = False
 
             def adopt_rendered_model(pair_build: Optional[_AuthoritativePairBuild] = None) -> None:
                 nonlocal authoritative_pair_delta_applied, progressive_source_buckets_adopted
@@ -7805,8 +7642,8 @@ class ModelUpdater:
                         except (AttributeError, TypeError):
                             return None
                     for overlays, identities in (
-                            (direct_published_overlays, direct_published_job_identities),
-                            (direct_prior_overlays, direct_prior_job_identities),
+                            (direct.published, direct.published_jobs),
+                            (direct.prior, direct.prior_jobs),
                     ):
                         overlay = overlays.get(file.file_id)
                         identity = identities.get(file.file_id)
@@ -8444,10 +8281,10 @@ class ModelUpdater:
                             publication_identity = getattr(publication, "job_identity", None)
                             presentation_eligible = pending and (record.overlay_sourced or provenance.committed)
 
-                            overlay = direct_published_overlays.get(file_id) or \
-                                direct_prior_overlays.get(file_id) or getattr(publication, "overlay", None)
-                            overlay_identity = direct_published_job_identities.get(file_id) or \
-                                direct_prior_job_identities.get(file_id) or publication_identity
+                            overlay = direct.published.get(file_id) or \
+                                direct.prior.get(file_id) or getattr(publication, "overlay", None)
+                            overlay_identity = direct.published_jobs.get(file_id) or \
+                                direct.prior_jobs.get(file_id) or publication_identity
                             overlay_identity_valid = completion_job_identity(overlay_identity) is not None
                             local_scan_failed = getattr(latest_local_scan, "failed", None) \
                                 if latest_local_scan is not None else None
@@ -8966,21 +8803,18 @@ class ModelUpdater:
                         final_overlays = snapshot
                 except AttributeError:
                     final_overlays = {}
-                if direct_target_file_id is not None:
+                if direct.target is not None:
                     try:
-                        final_file = controller._Controller__model.get_file(direct_target_file_id)
-                        final_base_counters[direct_target_file_id] = (
+                        final_file = controller._Controller__model.get_file(direct.target)
+                        final_base_counters[direct.target] = (
                             getattr(final_file, "transferred_size", None),
                             getattr(final_file, "download_progress", None),
                         )
                     except (AttributeError, ModelError):
                         pass
-            comparison_target_file_id = direct_published_target_file_id \
-                if direct_published_target_file_id is not None else direct_target_file_id
-            comparison_prior_overlays = direct_published_overlays \
-                if direct_published_target_file_id is not None else direct_prior_overlays
-            comparison_job_identities = direct_published_job_identities \
-                if direct_published_target_file_id is not None else direct_job_identities
+            comparison_target_file_id = direct.target
+            comparison_prior_overlays = direct.published or direct.prior or direct.retired
+            comparison_job_identities = direct.jobs
             target_overlay_before = (
                 comparison_prior_overlays.get(comparison_target_file_id)
                 if comparison_target_file_id is not None else None
@@ -8989,11 +8823,11 @@ class ModelUpdater:
                 final_overlays.get(comparison_target_file_id)
                 if comparison_target_file_id is not None else None
             )
-            prior_base = direct_prior_base_counters.get(comparison_target_file_id, (None, None))
+            prior_base = direct.base.get(comparison_target_file_id, (None, None))
             final_base = final_base_counters.get(comparison_target_file_id, (None, None))
             prior_source = (
                 "overlay" if target_overlay_before is not None else
-                "base" if comparison_target_file_id in direct_prior_base_counters else "unknown"
+                "base" if comparison_target_file_id in direct.base else "unknown"
             )
             new_source = (
                 "overlay" if target_overlay_after is not None else
@@ -9015,13 +8849,13 @@ class ModelUpdater:
             job_match = None
             epoch_match = None
             if comparison_target_file_id is not None:
-                if overlay_admission_outcome == "job_identity":
+                if direct.outcome == "job_identity":
                     job_match = False
-                elif overlay_admission_outcome == "accepted" and comparison_target_file_id in comparison_job_identities:
+                elif direct.outcome == "accepted" and comparison_target_file_id in comparison_job_identities:
                     job_match = True
-                if overlay_admission_outcome == "lifecycle_epoch":
+                if direct.outcome == "lifecycle_epoch":
                     epoch_match = False
-                elif overlay_admission_outcome == "accepted" and comparison_target_file_id in comparison_job_identities:
+                elif direct.outcome == "accepted" and comparison_target_file_id in comparison_job_identities:
                     epoch_match = True
             direct_relation_details = {
                 "target_correlation": (
@@ -9042,10 +8876,10 @@ class ModelUpdater:
             _record_progress_lineage(
                 controller, lftp_status_poll_correlation, "direct_root_counter_publish",
                 {
-                    "outcome": overlay_admission_outcome,
+                    "outcome": direct.outcome,
                     "active_scan_equivalence": "model_owned",
                     **direct_relation_details,
-                    **direct_publish_timing,
+                    **direct.timing,
                 },
             )
         if selected_pending_join is not None and selected_pending is not None:
@@ -9128,8 +8962,8 @@ class ModelUpdater:
                     publication_flow_ids = _queue_flow_ids_for_files(
                         controller,
                         lifecycle_publication_subject_ids or (
-                            [direct_target_file_id]
-                            if isinstance(direct_target_file_id, str) else []
+                            [direct.target]
+                            if isinstance(direct.target, str) else []
                         ),
                     )
                     correlation = "model_version:{}".format(model_version)
