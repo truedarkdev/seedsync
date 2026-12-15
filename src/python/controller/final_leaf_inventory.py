@@ -1,6 +1,7 @@
 """Portable Final-tree proof for Queue and split-root transfer credit."""
 
-from typing import Literal, NamedTuple
+from dataclasses import dataclass
+from typing import Callable, ClassVar, Literal, NamedTuple
 
 from system.file import SystemFile
 
@@ -11,6 +12,17 @@ _MtimeCategory = Literal["exact", "raw_mismatch", "portable_second_match", "miss
 class FinalLeafInventory(NamedTuple):
     paths: tuple[str, ...]
     byte_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class PortableFinalLeaf:
+    """Immutable identity of a regular leaf verified in Final."""
+
+    size: int
+    mtime_ns: int
+    is_dir: ClassVar[bool] = False
+    is_staging: ClassVar[bool] = False
+    has_staging_collision: ClassVar[bool] = False
 
 
 def final_mtime_category(remote_ns: int | None, local_ns: int | None) -> _MtimeCategory:
@@ -24,12 +36,12 @@ def final_mtime_category(remote_ns: int | None, local_ns: int | None) -> _MtimeC
     return "raw_mismatch"
 
 
-def _matches_final_leaf(remote: SystemFile, local: SystemFile, mtime: _MtimeCategory) -> bool:
+def _matches_final_leaf(remote: SystemFile, local: SystemFile | PortableFinalLeaf, mtime: _MtimeCategory) -> bool:
     return not local.is_staging and not local.has_staging_collision and local.size == remote.size and \
         mtime in ("exact", "portable_second_match")
 
 
-def matches_portable_final_identity(remote: SystemFile, local: SystemFile) -> bool:
+def matches_portable_final_identity(remote: SystemFile, local: SystemFile | PortableFinalLeaf) -> bool:
     """Accept exact mtimes or a Final mtime truncated by LFTP to whole seconds."""
     return not remote.is_dir and not local.is_dir and _matches_final_leaf(remote, local, final_mtime_category(remote.mtime_ns, local.mtime_ns))
 
@@ -142,8 +154,10 @@ def portable_final_inventory(
         remote_root: SystemFile | None, local_root: SystemFile | None, *,
         include_paths: bool = False, observations: QueueExclusionObservations | None = None,
         ancestor_has_collision: bool = False,
+        accepted_leaf: Callable[[str, SystemFile], None] | None = None,
 ) -> FinalLeafInventory:
     paths: set[str] | None = set() if include_paths else None
+    needs_relative_path = include_paths or accepted_leaf is not None
 
     def visit(remote: SystemFile, local: SystemFile, relative: str, collision: bool) -> int:
         if remote.is_dir != local.is_dir:
@@ -160,6 +174,8 @@ def portable_final_inventory(
                 return 0
             if paths is not None:
                 paths.add(relative)
+            if accepted_leaf is not None:
+                accepted_leaf(relative, local)
             return remote.size
         if collision and observations is None:
             return 0
@@ -179,7 +195,7 @@ def portable_final_inventory(
                 if observations is not None:
                     observations.ambiguous_path()
                 continue
-            child_path = (f"{relative}/{name}" if relative else name) if paths is not None else ""
+            child_path = (f"{relative}/{name}" if relative else name) if needs_relative_path else ""
             byte_count += visit(remote_child, local_child, child_path, collision)
         if observations is not None:
             for name in remote_children.keys() - local_children.keys():

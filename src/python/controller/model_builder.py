@@ -73,6 +73,7 @@ from .final_leaf_inventory import (
     FinalLeafInventory, QueueExclusionObservations, matches_portable_final_identity, portable_final_inventory,
 )
 from .local_library_inventory import LocalInventory, LocalLibraryInventory
+from .mirror_final_credit import MirrorFinalCredit
 from .pending_completion_floor import completion_job_identity
 from .retained_transfer_progress import (
     _RecentLiveTransferSnapshot, _TransferState, RetainedProgressEviction,
@@ -270,7 +271,7 @@ class ModelBuilder:
         self.__final_move_succeeded_files: set[str] = set()
         self.__unknown_local_path_pair_ids: set[Optional[str]] = set()
         self.__local_root_scan_proofs: dict[str, tuple[str, int, SystemFile]] = {}
-        self.__verified_mirror_final_views: OrderedDict[str, SystemFile] = OrderedDict()
+        self.__mirror_final_credit = MirrorFinalCredit()
         self.__verified_staged_placement_views: OrderedDict[str, tuple[SystemFile, SystemFile, str]] = OrderedDict()
         # This is only the input key for the cached render; proof eligibility
         # is rechecked against the current proof map and exact source each use.
@@ -583,10 +584,7 @@ class ModelBuilder:
                 if key is not None:
                     counts[key] = counts.get(key, 0) + 1
         self.__local_root_name_counts = counts
-        for file_id in tuple(self.__verified_mirror_final_views):
-            current = self.__local_file(file_id)
-            if current is None or not current.is_dir:
-                self.__verified_mirror_final_views.pop(file_id, None)
+        self.__mirror_final_credit.forget_missing(self.__local_file, self.__remote_file)
 
     def __adjust_local_root_name_count(
             self, local_file: SystemFile, path_pair_id: Optional[str], delta: int,
@@ -2226,7 +2224,7 @@ class ModelBuilder:
                         next_local_staging_paths.get(pair_id) != self.__local_staging_paths.get(pair_id):
                     self.clear_startup_folder_progress(file_id)
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_ROOT_PATHS)
-            self.__verified_mirror_final_views.clear()
+            self.__mirror_final_credit.clear()
             self.__verified_staged_placement_views.clear()
         self.__local_root_paths = next_local_root_paths
         self.__local_staging_paths = next_local_staging_paths
@@ -2573,75 +2571,18 @@ class ModelBuilder:
             type(remote_mtime_ns) is int and \
             local_mtime_ns // 1_000_000_000 == remote_mtime_ns // 1_000_000_000
 
-    def __remember_verified_mirror_final_view(self, file_id: str, scanned: SystemFile) -> None:
-        self.__verified_mirror_final_views[file_id] = scanned
-        self.__verified_mirror_final_views.move_to_end(file_id)
-        while len(self.__verified_mirror_final_views) > 16:
-            self.__verified_mirror_final_views.popitem(last=False)
-
     def __running_mirror_final_bytes(
             self, file_id: str, remote: Optional[SystemFile], status: Optional[LftpJobStatus],
             *, verify_counterless: bool = False,
     ) -> Optional[int]:
-        if status is None or status.type != LftpJobStatus.Type.MIRROR or \
-                status.state != LftpJobStatus.State.RUNNING or status.file_id != file_id or \
-                status.path_pair_id is None or not status.mirror_exclusion_patterns:
-            return None
-
-        scanned = self.__local_file(file_id)
-        if remote is None or not remote.is_dir or scanned is None or not scanned.is_dir:
-            return 0
-        raw_bytes, reported_total = status.total_transfer_state[:2]
-        # A whole-root report needs the proof only if Final can raise its floor.
-        if not mirror_reports_subset(reported_total, remote.size) and not (
-            verify_counterless if raw_bytes is None else raw_bytes < scanned.size
-        ):
-            return 0
-
-        local_refreshing = status.path_pair_id in self.__unknown_local_path_pair_ids
-        verified = self.__verified_mirror_final_views.get(file_id)
-        if local_refreshing and verified is None:
-            return 0
-        # A progressive scan can replace the root while the pair is still
-        # reconciling. Retain only excluded leaves that both trees prove.
-        compare_previous = local_refreshing and verified is not scanned
-
-        patterns = status.mirror_exclusion_patterns
-
-        def credit(source: SystemFile, final: SystemFile,
-                   active: Optional[SystemFile], relative: str,
-                   previous: Optional[SystemFile]) -> int:
-            if source.is_dir != final.is_dir or final.has_staging_collision or \
-                    (active is not None and (active.has_staging_collision or not source.is_dir or
-                                             not active.is_dir)):
-                return 0
-            if compare_previous and (previous is None or previous.is_dir != final.is_dir or
-                                     previous.has_staging_collision):
-                return 0
-            if not source.is_dir:
-                if f"^{re.escape(relative)}$" in patterns and not final.status_sidecar_ready and \
-                        self.__leaf_matches_remote_queue_exclusion_identity(source, final) and \
-                        (not compare_previous or (
-                            previous is not None and not previous.status_sidecar_ready and
-                            self.__leaf_matches_remote_queue_exclusion_identity(source, previous)
-                        )):
-                    return source.size
-                return 0
-            source_children = {child.name: child for child in source.iter_children()}
-            active_children = {child.name: child for child in active.iter_children()} if active else {}
-            previous_children = {child.name: child for child in previous.iter_children()} \
-                if compare_previous and previous is not None else {}
-            prefix = relative + "/" if relative else ""
-            return sum(
-                credit(source_children[child.name], child, active_children.get(child.name),
-                       prefix + child.name, previous_children.get(child.name))
-                for child in final.iter_children() if child.name in source_children
-            )
-
-        verified_bytes = credit(remote, scanned, self.__active_files.get(file_id), "", verified)
-        if verified_bytes and not local_refreshing:
-            self.__remember_verified_mirror_final_view(file_id, scanned)
-        return verified_bytes
+        pair_id = status.path_pair_id if status is not None else None
+        local_roots = self.__local_files_by_pair.get(pair_id)
+        return self.__mirror_final_credit.running_bytes(
+            file_id, remote, local_roots.get(file_id) if local_roots is not None else None,
+            self.__active_files.get(file_id), status,
+            local_refreshing=pair_id in self.__unknown_local_path_pair_ids,
+            verify_counterless=verify_counterless,
+        )
 
     @staticmethod
     def __combine_split_root_transfer_state(transfer_state: _TransferState,
@@ -2913,11 +2854,9 @@ class ModelBuilder:
         inventory = FinalLeafInventory((), 0)
         if remote_root is not None and local_root is not None and remote_root.is_dir and local_root.is_dir:
             if not unknown_local:
-                inventory = portable_final_inventory(
-                    remote_root, local_root, include_paths=True, observations=observations,
+                inventory = self.__mirror_final_credit.queue_inventory(
+                    file_id, remote_root, local_root, observations=observations,
                 )
-                if inventory.paths:
-                    self.__remember_verified_mirror_final_view(file_id, local_root)
             elif observations is not None:
                 observations.remote_subtree(remote_root, "not_ready")
         if observations is not None:
@@ -4454,6 +4393,7 @@ class ModelBuilder:
                     )
                     if path_segments is None:
                         continue
+                    self.__mirror_final_credit.forget_path(root_file_id, path_segments)
                     updated_root = root.without_confirmed_path(path_segments)
                     if updated_root is not None and updated_root is not root:
                         local_bucket[root_file_id] = updated_root
@@ -5011,6 +4951,7 @@ class ModelBuilder:
             # Invalidate the cache
             if next_remote_files != self.__remote_files_by_pair:
                 self.__remote_files_by_pair = next_remote_files
+                self.__mirror_final_credit.forget_missing(self.__local_file, self.__remote_file)
                 # Unchanged scanner roots retain their admitted object. A
                 # different source needs a new validated staging proof.
                 for file_id, progress in tuple(self.__startup_folder_progress.items()):
@@ -5041,7 +4982,6 @@ class ModelBuilder:
     def __new_partial_builder(self) -> "ModelBuilder":
         """Use the same ownership and tracing context for each partial render."""
         partial = ModelBuilder(publish_rendered_roots=self.__publish_rendered_roots)
-        partial.__verified_mirror_final_views = self.__verified_mirror_final_views.copy()
         partial.__current_child_ownership = set(self.__current_child_ownership)
         partial.__current_child_directories = set(self.__current_child_directories)
         partial.logger = self.logger
@@ -5062,6 +5002,7 @@ class ModelBuilder:
             *, status_pair_ids: Optional[Set[Optional[str]]] = None, detach_snapshots: bool = False,
     ) -> None:
         """Bind retained counters and lifecycle inputs after selecting source roots."""
+        partial.__mirror_final_credit = self.__mirror_final_credit.copy_for_roots(root_ids)
         partial.__recent_live_transfer_snapshots = {
             file_id: snapshot for file_id, snapshot in self.__recent_live_transfer_snapshots.items()
             if file_id in root_ids or snapshot.root_file_id in root_ids
@@ -5527,6 +5468,7 @@ class ModelBuilder:
             self.__remote_files_by_pair[pair_id] = dict(pair_build.remote_files)
         else:
             self.__remote_files_by_pair.pop(pair_id, None)
+        self.__mirror_final_credit.forget_missing(self.__local_file, self.__remote_file)
         affected_ids = set(old_sources).union(next_sources)
         for file_id in affected_ids:
             if not local_source_changed and \
