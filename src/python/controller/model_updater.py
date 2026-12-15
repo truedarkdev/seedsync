@@ -111,8 +111,7 @@ from .active_progress_publication import (
 from .root_publication import (
     StructuralRootInstall, current_tree_file_count, rendered_node_count, selected_root_membership,
 )
-from .controller_persist import ControllerPersist
-from .extract import ExtractCompletedResult, ExtractFailedResult, ExtractStatus
+from .extract.observations import ExtractionBatch, trace_results
 from .final_folder_presentation import ChildScanWait, FinalFolderPresentationHolds
 from .bounded_render import OrdinaryLocalAdditionRender
 from .child_finalization import (
@@ -5687,9 +5686,9 @@ class ModelUpdater:
         latest_extract_statuses = controller.extract_process.pop_latest_statuses()
         latest_validation_statuses = controller.validate_process.pop_latest_statuses()
 
-        # Grab the latest extracted file names.
-        latest_extracted_results = controller.extract_process.pop_completed()
-        latest_failed_results = controller.extract_process.pop_failed()
+        extraction = ExtractionBatch.observe(
+            latest_extract_statuses, controller.extract_process.pop_completed(), controller.extract_process.pop_failed(),
+        )
         previous_malformed_status_only_file_ids = set(controller._Controller__malformed_status_only_file_ids)
         if latest_active_scan is not None:
             controller._Controller__malformed_status_only_file_ids.update(latest_active_scan.malformed_status_only_file_ids)
@@ -6063,13 +6062,8 @@ class ModelUpdater:
         controller._Controller__active_downloading_file_names = current_downloading_file_names
         if controller._Controller__malformed_status_only_file_ids != previous_malformed_status_only_file_ids:
             status_state.refresh_at()
-        if latest_extract_statuses is not None:
-            controller._Controller__active_extracting_file_names = [
-                controller._Controller__active_extracting_file_tuple(s)
-                for s in latest_extract_statuses.statuses
-                if s.state == ExtractStatus.State.EXTRACTING
-                and not controller._Controller__extract_status_matches_failed_result(s, latest_failed_results)
-            ]
+        if extraction.statuses is not None:
+            controller._Controller__active_extracting_file_names = extraction.active(lambda pair: controller._Controller__get_path_pair(pair))
         controller._Controller__temp_diag(
             "update_model",
             lftp_status_source=intake.source,
@@ -6666,29 +6660,18 @@ class ModelUpdater:
             model_builder.evict_recent_live_transfer_snapshots_missing_roots(
                 {status.file_id for status in lftp_statuses}
             )
-        if latest_extract_statuses is not None:
-            model_builder.set_extract_statuses(latest_extract_statuses.statuses)
-            extract_trace_enabled = _controller_breadcrumb_effectively_enabled(
-                controller, "extract.result", "info",
-            )
-            if extract_trace_enabled:
+        if extraction.statuses is not None:
+            model_builder.set_extract_statuses(extraction.statuses)
+            if _controller_breadcrumb_effectively_enabled(controller, "extract.result", "info"):
                 controller._Controller__record_breadcrumb(
-                    stage="extract",
-                    message="extract_status_result",
-                    details={
-                        "status_count": len(latest_extract_statuses.statuses),
-                        "extracting_count": len([
-                            s for s in latest_extract_statuses.statuses if s.state == ExtractStatus.State.EXTRACTING
-                        ]),
-                    },
-                    event_type="state_transition",
-                    category="extract.result",
-                    level="info",
-                    corr_id="extract:aggregate",
-                    trace_scope="aggregate",
+                    stage="extract", message="extract_status_result",
+                    details={"status_count": len(extraction.statuses),
+                             "extracting_count": len(controller._Controller__active_extracting_file_names)},
+                    event_type="state_transition", category="extract.result", level="info",
+                    corr_id="extract:aggregate", trace_scope="aggregate",
                 )
             if self.__archive_trace is not None and self.__archive_trace.enabled():
-                for status in latest_extract_statuses.statuses:
+                for status in extraction.statuses:
                     self.__archive_trace.extraction(controller._Controller__model, status.name, status.is_dir, state=status.state)
         if latest_validation_statuses is not None:
             model_builder.set_validation_statuses(latest_validation_statuses.statuses)
@@ -6699,102 +6682,24 @@ class ModelUpdater:
             recorder = getattr(controller, "_record_worker_terminal_ids", None)
             if callable(recorder) and terminal_validation_ids:
                 recorder(set(), terminal_validation_ids)
-        def _is_known_extract_result_pair(
-            result: ExtractCompletedResult | ExtractFailedResult, result_kind: str
-        ) -> bool:
-            path_pair_id = getattr(result, "path_pair_id", None)
-            if path_pair_id is None:
-                return True
-            if controller._Controller__get_path_pair(path_pair_id) is not None:
-                return True
-            controller.logger.warning(
-                "Ignoring extract %s for '%s': pair '%s' no longer exists",
-                result_kind,
-                result.name,
-                path_pair_id,
+        if extraction.completed or extraction.failed:
+            completed, failed = extraction.apply_results(
+                persist.extracted_file_names, lambda pair: controller._Controller__get_path_pair(pair),
+                lambda *args: controller.logger.warning(*args),
             )
-            return False
-
-        if latest_extracted_results:
-            known_extracted_results: list[ExtractCompletedResult] = []
-            extract_trace_enabled = _controller_breadcrumb_effectively_enabled(
-                controller, "extract.result", "info",
-            )
-            extracted_result_summaries: Optional[list[dict[str, object]]] = [] \
-                if extract_trace_enabled else None
-            for result in latest_extracted_results:
-                if not _is_known_extract_result_pair(result, "completion"):
-                    continue
-                known_extracted_results.append(result)
-                extracted_file_id = result.file_id
-                if (
-                    extracted_file_id is None
-                    or ControllerPersist._canonical_file_id(extracted_file_id, None) != extracted_file_id
-                ):
-                    extracted_file_id = ModelFile.build_file_id(result.name, result.path_pair_id)
-                persist.extracted_file_names.add(extracted_file_id)
-                if extracted_result_summaries is not None:
-                    extracted_result_summaries.append({
-                        "name": result.name,
-                        "file_id": result.file_id,
-                        "is_dir": result.is_dir,
-                        "path_pair_id": result.path_pair_id,
-                    })
+            if extraction.completed:
                 if self.__archive_trace is not None:
-                    self.__archive_trace.extraction(controller._Controller__model, result.name, result.is_dir, file_id=result.file_id)
-            model_builder.set_extracted_files(persist.extracted_file_names)
-            if known_extracted_results and extract_trace_enabled:
-                controller._Controller__record_breadcrumb(
-                    stage="extract",
-                    message="extract_completed",
-                    details={
-                        "result_count": len(known_extracted_results),
-                        "results": extracted_result_summaries or [],
-                    },
-                    event_type="state_transition",
-                    category="extract.result",
-                    level="info",
-                    corr_id=controller._Controller__trace_corr_id_from_files(known_extracted_results, "extract"),
-                )
-        if latest_failed_results:
-            known_failed_results: list[ExtractFailedResult] = []
-            extract_trace_enabled = _controller_breadcrumb_effectively_enabled(
-                controller, "extract.result", "info",
-            )
-            failed_result_summaries: Optional[list[dict[str, object]]] = [] \
-                if extract_trace_enabled else None
-            for result in latest_failed_results:
-                if not _is_known_extract_result_pair(result, "failure"):
-                    continue
-                known_failed_results.append(result)
-                if failed_result_summaries is not None:
-                    failed_result_summaries.append({
-                        "name": result.name,
-                        "file_id": result.file_id,
-                        "is_dir": result.is_dir,
-                        "path_pair_id": result.path_pair_id,
-                    })
-            if known_failed_results and extract_trace_enabled:
-                controller._Controller__record_breadcrumb(
-                    stage="extract",
-                    message="extract_failed",
-                    details={
-                        "result_count": len(known_failed_results),
-                        "results": failed_result_summaries or [],
-                    },
-                    event_type="failure",
-                    category="extract.result",
-                    level="info",
-                    corr_id=controller._Controller__trace_corr_id_from_files(known_failed_results, "extract"),
-                )
-        terminal_extract_ids = {
-            result.file_id if isinstance(getattr(result, "file_id", None), str)
-            else ModelFile.build_file_id(result.name, result.path_pair_id)
-            for result in latest_extracted_results + latest_failed_results
-        }
-        recorder = getattr(controller, "_record_worker_terminal_ids", None)
-        if callable(recorder) and terminal_extract_ids:
-            recorder(terminal_extract_ids, set())
+                    for result in completed:
+                        self.__archive_trace.extraction(
+                            controller._Controller__model, result.name, result.is_dir, file_id=result.file_id,
+                        )
+                model_builder.set_extracted_files(persist.extracted_file_names)
+            recorder = getattr(controller, "_record_worker_terminal_ids", None)
+            if callable(recorder):
+                recorder(extraction.terminal_ids(), set())
+            if (completed or failed) and _controller_breadcrumb_effectively_enabled(controller, "extract.result", "info"):
+                trace_results(completed, failed, controller._Controller__record_breadcrumb,
+                              controller._Controller__trace_corr_id_from_files)
         model_builder.set_stopped_files(
             model_marker_ids(
                 persist.stopped_file_names,

@@ -23400,6 +23400,42 @@ class TestModelUpdater(unittest.TestCase):
         assert len(releases) == 1
         assert releases[0] == expected
 
+    def test_extract_failure_and_retry_choose_the_same_owner_for_model_and_active_scan(self):
+        from controller.extract import ExtractFailedResult, ExtractStatus, ExtractStatusResult
+
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                name = "archive.zip"
+                builder = ModelBuilder()
+                local, statuses = [], []
+                for pair in ("pair-a", "pair-b"):
+                    row = SystemFile(name, 10, False)
+                    row.path_pair_id = pair
+                    local.append(row)
+                    statuses.append(ExtractStatus(
+                        name, False, ExtractStatus.State.EXTRACTING, ModelFile.build_file_id(name, pair), pair,
+                    ))
+                builder.set_local_files(local)
+                controller, _ = self._make_progressive_update_controller(
+                    None, local_scan=None, model_builder=builder, model=builder.build_model(),
+                )
+                controller._Controller__get_path_pair.side_effect = lambda pair: SimpleNamespace(name=pair)
+                controller._Controller__lftp.status.return_value = []
+                first = datetime.now() - timedelta(seconds=1)
+                last = datetime.now()
+                worker = controller.extract_process
+                worker.pop_latest_statuses.return_value = ExtractStatusResult(last if retry else first, statuses)
+                worker.pop_failed.return_value = [
+                    ExtractFailedResult(first if retry else last, name, False, statuses[0].file_id, "pair-a")
+                ]
+                ModelUpdater(controller).update()
+                expected = {"pair-a", "pair-b"} if retry else {"pair-b"}
+                active = {pair for _, pair, _ in controller._Controller__active_extracting_file_names}
+                model = controller._Controller__model
+                published = {s.path_pair_id for s in statuses if model.get_file(s.file_id).state == ModelFile.State.EXTRACTING}
+                self.assertEqual(expected, published)
+                self.assertEqual(expected, active)
+
     def test_fresh_empty_lftp_poll_releases_valid_partial_pget_to_resumable_default(self):
         """A sidecar-backed partial is resumable, never an inferred Stop."""
         file_name = "pending.bin"

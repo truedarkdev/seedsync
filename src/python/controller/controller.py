@@ -50,7 +50,7 @@ from .file_event import FileEvent
 from .download_start_lifecycle import (
     DownloadStartLifecycle, DownloadStartListener, DownloadStartMetadataListener,
 )
-from .extract import ExtractFailedResult, ExtractProcess, ExtractRequest, ExtractStatus
+from .extract import ExtractProcess, ExtractRequest
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
 from .native_child_placement import (
     NativeChildAttempt, NativeChildInventoryChange, NativeChildPlacement, NativeChildRecovery,
@@ -3548,38 +3548,6 @@ class Controller:
                 if file_id is not None:
                     return file_id
         return fallback
-
-    def __extract_status_matches_failed_result(
-        self, status: ExtractStatus, failed_results: list[ExtractFailedResult]
-    ) -> bool:
-        status_file_id = getattr(status, "file_id", None)
-        status_path_pair_id = getattr(status, "path_pair_id", None)
-        for result in failed_results or []:
-            result_file_id = getattr(result, "file_id", None)
-            if status_file_id is not None and result_file_id is not None:
-                if status_file_id == result_file_id:
-                    return True
-                continue
-
-            result_path_pair_id = getattr(result, "path_pair_id", None)
-            if status_path_pair_id is not None and result_path_pair_id is not None:
-                if status_path_pair_id == result_path_pair_id and status.name == result.name:
-                    return True
-                continue
-
-            if status_path_pair_id is None and result_path_pair_id is None and status.name == result.name:
-                return True
-        return False
-
-    def __active_extracting_file_tuple(
-        self, status: ExtractStatus
-    ) -> tuple[str, Optional[str], Optional[str]]:
-        path_pair_id = getattr(status, "path_pair_id", None)
-        path_pair_name = getattr(status, "path_pair_name", None)
-        if path_pair_name is None:
-            path_pair = self.__get_path_pair(path_pair_id)
-            path_pair_name = getattr(path_pair, "name", None)
-        return status.name, path_pair_id, path_pair_name
 
     def __temp_diag(self, stage: str, file_id: Optional[str] = None, **payload: object) -> None:
         self.__record_breadcrumb(
@@ -8174,8 +8142,6 @@ class Controller:
                 teardown=self._shutdown.stop,
             ).run(active, deliveries)
 
-    _Controller__active_extracting_file_tuple = __active_extracting_file_tuple
-    _Controller__extract_status_matches_failed_result = __extract_status_matches_failed_result
     _Controller__get_path_pair = __get_path_pair
     _Controller__is_explicitly_stopped = __is_explicitly_stopped
     _Controller__move_from_staging = __move_from_staging
