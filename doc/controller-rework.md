@@ -98,12 +98,17 @@ R07 and R09 can proceed alongside Phase 1 when their inputs are settled.
   startup, status and reply owners. Stop, Delete and Retry Move own their
   execution. Tests cover duplicate sends, stale Stop, rollback, refusals,
   callback failure and mounted staged-folder Queue during a status poll.
-- [ ] R08 **Finish Controller.** After R07, give runtime owners responsibility
+- [x] R08 **Finish Controller.** After R07, give runtime owners responsibility
   for path-pair activation and rollback, worker start and shutdown, and
   draining pending operations. Controller wires services, schedules work
   and exposes entry points. Verify failed refresh restores the previous
   mapping and shutdown settles outstanding work. Cap the module at 3,500
   lines and the Controller class at 150 directly declared methods.
+  Accepted in c0ede28a7, 1bd8e75e1 and 10f4e1774. PathPairActivation,
+  RuntimeTurn and RuntimeShutdown own activation, execution and draining.
+  StageExecution, PlacementAuthority, NativeRecovery and CopyRecoveryExecution
+  own placement. Controller has 2,279 lines and 142 methods. The final focused
+  run passed 58 checks and 10 subtests including failed refresh and shutdown.
 - [x] R09 **Finish ModelBuilder.** After R02, separate source selection,
   child rendering and root state policy. A full rebuild and a scoped rebuild
   produce the same selected rows without changing peers. Test diagnostics
