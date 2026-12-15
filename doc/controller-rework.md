@@ -95,11 +95,16 @@ R07 and R09 can proceed alongside Phase 1 when their inputs are settled.
   and exposes entry points. Verify failed refresh restores the previous
   mapping and shutdown settles outstanding work. Cap the module at 3,500
   lines and the Controller class at 150 directly declared methods.
-- [ ] R09 **Finish ModelBuilder.** After R02, separate source selection,
+- [x] R09 **Finish ModelBuilder.** After R02, separate source selection,
   child rendering and root state policy. A full rebuild and a scoped rebuild
   produce the same selected rows without changing peers. Test diagnostics
   off, enabled and failing. Cap the build entry point at 150 lines and the
   module at 3,500.
+  Accepted in 7106b257a. Source owners select roots from scan and transfer
+  evidence. Independent root and child renderers produce rows, with a single
+  Final leaf proof. Builder and scan checks passed 540 tests and 196 subtests
+  including scoped invalidation, peer identity and diagnostics. The module
+  has 3,481 lines and the entry point has 92.
 
 The size limits are guardrails against leaving a monolith. Measure physical
 lines with Python `splitlines()`, method spans from `def` through the final
