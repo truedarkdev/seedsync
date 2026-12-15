@@ -7,6 +7,7 @@ import logging
 from controller.transfer_progress_publication import apply_pending_floor
 from controller.delete.auto_purge import AutoPurgeCandidates
 from controller.pending_completion import PendingCompletions
+from controller.completion_history import CompletionHistory
 from controller.transfer_settings import TransferSettings
 from controller.pair_work import PairWork
 from controller.root_move_retries import RootMoveRetries
@@ -11131,7 +11132,7 @@ class TestModelUpdater(unittest.TestCase):
         fresh_controller._Controller__path_pairs_by_id = {path_pair_id: MagicMock()}
         fresh_controller._reserve_move_attempt = MagicMock(return_value=False)
 
-        with patch.object(ModelUpdater, "_rendered_descendant_file_ids",
+        with patch.object(CompletionHistory, "_descendants",
                           side_effect=AssertionError("present nested marker requires no census")):
             ModelUpdater(fresh_controller).update()
 
@@ -11164,8 +11165,8 @@ class TestModelUpdater(unittest.TestCase):
         persist.downloaded_timestamps = {absent_child_id: 1.0}
         persist.final_move_succeeded_file_names = {absent_child_id}
 
-        with patch.object(ModelUpdater, "_rendered_descendant_file_ids",
-                          wraps=ModelUpdater._rendered_descendant_file_ids) as descendant_census:
+        with patch.object(CompletionHistory, "_descendants",
+                          wraps=CompletionHistory._descendants) as descendant_census:
             ModelUpdater(controller).update()
 
         descendant_census.assert_called_once()
@@ -11209,7 +11210,7 @@ class TestModelUpdater(unittest.TestCase):
             retained_failure_id: controller._Controller__MAX_MOVE_FAILURES,
         }
 
-        with patch("controller.model_updater.stale_marker_ids", wraps=stale_marker_ids) as stale:
+        with patch("controller.completion_history.stale_marker_ids", wraps=stale_marker_ids) as stale:
             ModelUpdater(controller).update()
 
         marker_snapshots = [call.args[0] for call in stale.call_args_list]
@@ -21550,9 +21551,9 @@ class TestModelUpdater(unittest.TestCase):
         malformed = json.dumps(["pair-a", child.full_path])
         markers = {root.file_id, child.file_id, other_pair, disabled, pending, malformed, child.full_path}
 
-        with patch.object(ModelUpdater, "_rendered_descendant_file_ids",
-                          wraps=ModelUpdater._rendered_descendant_file_ids) as descendant_census:
-            found = ModelUpdater._rendered_lifecycle_marker_ids(model, markers, active, {pending}, pairs)
+        with patch.object(CompletionHistory, "_descendants",
+                          wraps=CompletionHistory._descendants) as descendant_census:
+            found = CompletionHistory.rendered_ids(model, markers, active, {pending}, pairs)
 
         descendant_census.assert_called_once_with(model, {other_pair})
         self.assertEqual({child.file_id}, found)
@@ -21573,15 +21574,15 @@ class TestModelUpdater(unittest.TestCase):
         markers = {child.file_id, joined_name.file_id, os.path.join("release", "missing.bin")}
         adapter = SimpleNamespace(get_file_ids=model.get_file_ids, get_file=model.get_file)
 
-        with patch.object(ModelUpdater, "_rendered_descendant_file_ids",
-                          wraps=ModelUpdater._rendered_descendant_file_ids) as descendant_census:
-            found = ModelUpdater._rendered_lifecycle_marker_ids(model, markers, active, set(), set())
+        with patch.object(CompletionHistory, "_descendants",
+                          wraps=CompletionHistory._descendants) as descendant_census:
+            found = CompletionHistory.rendered_ids(model, markers, active, set(), set())
             self.assertEqual({child.file_id, joined_name.file_id}, found)
             descendant_census.assert_called_once_with(model, markers - {child.file_id})
             descendant_census.reset_mock()
             self.assertEqual(
                 found,
-                ModelUpdater._rendered_lifecycle_marker_ids(adapter, markers, active, set(), set()),
+                CompletionHistory.rendered_ids(adapter, markers, active, set(), set()),
             )
             descendant_census.assert_called_once_with(adapter, markers)
 
@@ -21593,9 +21594,9 @@ class TestModelUpdater(unittest.TestCase):
         model.add_file(root)
         markers = {os.path.join(root.name, f"leaf-{i}.bin") for i in range(4)}
 
-        with patch.object(ModelUpdater, "_rendered_descendant_file_ids",
-                          wraps=ModelUpdater._rendered_descendant_file_ids) as descendant_census:
-            found = ModelUpdater._rendered_lifecycle_marker_ids(model, markers, {root.file_id}, set(), set())
+        with patch.object(CompletionHistory, "_descendants",
+                          wraps=CompletionHistory._descendants) as descendant_census:
+            found = CompletionHistory.rendered_ids(model, markers, {root.file_id}, set(), set())
 
         self.assertEqual(markers, found)
         descendant_census.assert_called_once()
@@ -21614,9 +21615,9 @@ class TestModelUpdater(unittest.TestCase):
         exact._ModelFile__name = wrong_pair.name
         model.add_file(root)
 
-        with patch.object(ModelUpdater, "_rendered_descendant_file_ids",
-                          wraps=ModelUpdater._rendered_descendant_file_ids) as descendant_census:
-            found = ModelUpdater._rendered_lifecycle_marker_ids(
+        with patch.object(CompletionHistory, "_descendants",
+                          wraps=CompletionHistory._descendants) as descendant_census:
+            found = CompletionHistory.rendered_ids(
                 model, {exact.file_id}, {root.file_id}, set(), {"pair-a", "pair-b"},
             )
 

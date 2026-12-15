@@ -14,7 +14,6 @@ from contextlib import ExitStack, closing, nullcontext, suppress
 import copy
 import hashlib
 import json
-import os
 import time
 from collections import Counter
 from functools import cache, partial
@@ -23,7 +22,7 @@ from types import SimpleNamespace
 from enum import Enum
 from threading import Lock
 from datetime import datetime, timedelta, timezone
-from typing import AbstractSet, Callable, Iterable, Mapping, Optional, Sequence, TYPE_CHECKING, cast
+from typing import Callable, Iterable, Mapping, Optional, Sequence, TYPE_CHECKING, cast
 
 from common.breadcrumb_trace import model_trace_enabled as _breadcrumb_effectively_enabled
 from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
@@ -44,9 +43,6 @@ from common.performance_diagnostics import (
     CANDIDATE_PAIR_FALLBACK_REASON_EXCEPTION,
     CANDIDATE_PAIR_FALLBACK_REASON_MISSING_MODEL,
     CANDIDATE_PAIR_FALLBACK_REASON_PREREQUISITES,
-    CANDIDATE_UNRELATED_LIFECYCLE_REASON_MULTIPLE,
-    CANDIDATE_UNRELATED_LIFECYCLE_REASON_PENDING_COMPLETION,
-    CANDIDATE_UNRELATED_LIFECYCLE_REASON_RETRY,
     COUNTER_CANDIDATE_LIFECYCLE_FALLBACK,
     COUNTER_CANDIDATE_PAIR_FALLBACK,
     COUNTER_UNRELATED_CANDIDATE_LIFECYCLE_DEFERRED,
@@ -77,7 +73,6 @@ from common.performance_diagnostics import (
 )
 from lftp import Lftp, LftpJobStatus
 from model import ActiveProgressOverlay, Model, ModelDiff, ModelDiffUtil, ModelError, ModelFile
-from model.file import rendered_descendant_matches
 from model.file_record import MODEL_FILE_STATE_NAMES
 from system import SystemFile
 
@@ -87,7 +82,7 @@ from . import private_observation, retirement_trace
 from .retirement_trace import Outcome as RetirementOutcome
 from .root_move_retries import RootMoveRetries
 from .archive_trace import ArchiveTrace
-from .child_reconciliation import ChildReconciliation
+from .child_reconciliation import ChildCandidates, ChildReconciliation
 from .delete.auto_purge import AutoPurgeCandidates
 from .completion_trace import CompletionTrace
 from .model_diff_publication import (
@@ -109,9 +104,7 @@ from .root_publication import (
 from .extract.observations import ExtractionBatch, trace_results
 from .final_folder_presentation import ChildScanWait, FinalFolderPresentationHolds
 from .bounded_render import OrdinaryLocalAdditionRender
-from .child_finalization import (
-    active_child_transfers, normalize_child_candidates,
-)
+from .child_finalization import active_child_transfers
 from .lftp_status_intake import (
     LFTP_STATUS_SOURCES as _COMPLETION_GATE_LFTP_SOURCES,
     LftpStatusObservation, observe_status_poll,
@@ -138,7 +131,7 @@ from .completion_floor_selection import select_floor
 from .completion_gate import CompletionGate, CompletionPoll
 from .pending_completion_proof import (
     CompletionCandidateSources, CompletionPlacement,
-    CompletionRoute, TERMINAL_COMPLETION_STATES,
+    CompletionRoute,
     pending_completion_subject,
 )
 from .checkpoint_release import CheckpointSources
@@ -170,7 +163,10 @@ from .scan.source_settlement import (
     OverlayScans, PairSourceAdoption, RemoteRefreshOverlay, SourceSettlementWave,
     collect_local_root_sources,
 )
-from .persist_keys import model_marker_ids, model_marker_parts, stale_marker_ids
+from .persist_keys import model_marker_ids, model_marker_parts
+from .collision_admission import CollisionAdmission
+from .completion_history import CompletionHistory, completed_scopes
+from .placement_cycle import PlacementCycle
 from .startup_resume import StartupStageBinding, StartupStageReads
 from .automatic_move import AutomaticMoveAttempts, AutomaticMoveMarkers, AutomaticMoveOutcome, MoveExecution, MoveReservationDenial
 from .move_copy_ownership import AutomaticCopyPlacement, MoveCopyAttempt
@@ -3363,63 +3359,6 @@ class ModelUpdater:
                 )
             )
 
-    @classmethod
-    def _rendered_lifecycle_marker_ids(
-            cls,
-            model: Model,
-            markers: set[str],
-            active_model_ids: set[str],
-            pending_ids: AbstractSet[str],
-            path_pair_ids: set[str],
-    ) -> set[str]:
-        present: set[str] = set()
-        unresolved: set[str] = set()
-        # Child iterators scan siblings linearly. Bound all probes in the
-        # batch before falling back to one walk for the remaining markers.
-        remaining_child_probes = 256
-        for marker in markers:
-            if marker in active_model_ids or marker in pending_ids:
-                continue
-            parts = model_marker_parts(marker, path_pair_ids)
-            if parts is None:
-                continue
-            if type(model) is Model and remaining_child_probes:
-                pair_id, path = parts
-                root_name, sep, tail = path.partition(os.sep)
-                root_id = ModelFile.build_file_id(root_name, pair_id)
-                if sep and model.has_root_file(root_id):
-                    found, remaining_child_probes = rendered_descendant_matches(
-                        model.get_file(root_id), tail.split(os.sep), marker, require_unique=False,
-                        child_probes=remaining_child_probes,
-                    )
-                    if found:
-                        present.add(marker)
-                        continue
-            # An indexed miss does not prove absence for irregular rendered paths.
-            unresolved.add(marker)
-        if unresolved:
-            present.update(cls._rendered_descendant_file_ids(model, unresolved))
-        return present
-
-    @staticmethod
-    def _rendered_descendant_file_ids(model: Model, unresolved: set[str]) -> set[str]:
-        """Check unresolved marker identities together in one tree walk."""
-        present: set[str] = set()
-        frontier = [
-            child
-            for root_file_id in model.get_file_ids()
-            for child in model.get_file(root_file_id).get_children()
-        ]
-        while frontier:
-            file = frontier.pop()
-            file_id = file.file_id
-            if file_id in unresolved:
-                present.add(file_id)
-                if len(present) == len(unresolved):
-                    break
-            frontier.extend(file.get_children())
-        return present
-
     def _evict_completed_snapshot_batch(
             self, model_builder: ModelBuilder, batch: CompletionSnapshotEviction, *,
             reason: str, poll_correlation: str | None,
@@ -4994,90 +4933,19 @@ class ModelUpdater:
                     diagnostics,
                     MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING,
                 )
-        collision_trace_remaining = 16
-
-        def collision_trace_enabled():
-            try:
-                return self.completion_trace.enabled()
-            except Exception:
-                return False
-
-        def record_collision_decision(file_id, site, disposition, candidate=None,
-                                      lifecycle=None, terminalizable=True, live=None,
-                                      stopped=None, maximum=None, comparison=None):
-            nonlocal collision_trace_remaining
-            try:
-                if collision_trace_remaining <= 0 or not collision_trace_enabled():
-                    return
-                collision_trace_remaining -= 1
-                def known_bool(value):
-                    return value if type(value) is bool else None
-                self.completion_trace.record(file_id, "staging_collision_admission", {
-                    "schema": "staging_collision_admission.v1",
-                    "site": site,
-                    "status_source": intake.source if intake.source in
-                    _COMPLETION_GATE_LFTP_SOURCES else "unknown",
-                    "status_healthy": known_bool(lftp_status_poll_healthy),
-                    "status_fresh": known_bool(lftp_status_snapshot_fresh),
-                    "local_reconciled": known_bool(getattr(controller,
-                        "_Controller__last_local_reconciliation_healthy", None)),
-                    "remote_reconciled": known_bool(getattr(controller,
-                        "_Controller__last_remote_reconciliation_healthy", None)),
-                    "candidate_member": candidate,
-                    "lifecycle_allowed": lifecycle,
-                    "terminalizable_member": terminalizable,
-                    "live_owner": live,
-                    "explicit_stop": stopped,
-                    "max_failures": maximum,
-                    "comparison_active": comparison,
-                    "disposition": disposition,
-                })
-            except Exception:
-                pass
-
-        if collision_trace_enabled() and not fresh_healthy_status:
-            try:
-                for collision_file_id in model_builder.get_terminalizable_staging_collision_file_ids():
-                    record_collision_decision(collision_file_id, "cached_rebuild_gate",
-                        "skip_status_unhealthy" if not lftp_status_poll_healthy else
-                        "skip_status_not_fresh")
-                    if collision_trace_remaining <= 0:
-                        break
-            except Exception:
-                pass
-        if fresh_healthy_status:
-            live_lftp_file_ids = {status.file_id for status in (lftp_statuses or [])}
-            for collision_file_id in model_builder.get_terminalizable_staging_collision_file_ids():
-                if collision_file_id in live_lftp_file_ids or \
-                        persist.move_failure_counts.get(collision_file_id, 0) >= \
-                        controller._Controller__MAX_MOVE_FAILURES:
-                    record_collision_decision(collision_file_id, "cached_rebuild_gate",
-                        "skip_live_owner" if collision_file_id in live_lftp_file_ids else
-                        "skip_max_failures", live=collision_file_id in live_lftp_file_ids)
-                    continue
-                try:
-                    with controller._Controller__model_lock:
-                        collision_file = model.get_file(collision_file_id)
-                except ModelError:
-                    record_collision_decision(collision_file_id, "cached_rebuild_gate", "skip_model_missing")
-                    continue
-                if collision_file.state == ModelFile.State.MOVE_FAILED or \
-                        controller._Controller__is_explicitly_stopped(
-                            collision_file.full_path,
-                            collision_file.path_pair_id,
-                        ):
-                    record_collision_decision(collision_file_id, "cached_rebuild_gate",
-                        "skip_terminal_state" if collision_file.state == ModelFile.State.MOVE_FAILED
-                        else "skip_explicit_stop")
-                    continue
-                _request_model_rebuild(
-                    model_builder,
-                    diagnostics,
-                    MODEL_REBUILD_REASON_TERMINALIZABLE_COLLISION,
-                )
-                record_collision_decision(collision_file_id, "cached_rebuild_gate", "rebuild_requested",
-                    live=False, stopped=False, maximum=False)
-                break
+        collisions = CollisionAdmission(
+            {status.file_id for status in lftp_statuses} if fresh_healthy_status else set(),
+            persist.move_failure_counts, getattr(controller, "_Controller__MAX_MOVE_FAILURES", 4),
+            lambda path, pair: controller._Controller__is_explicitly_stopped(path, pair), intake,
+            getattr(controller, "_Controller__last_local_reconciliation_healthy", None),
+            getattr(controller, "_Controller__last_remote_reconciliation_healthy", None),
+            self.completion_trace,
+        )
+        if collisions.needs_rebuild(
+            lambda: model_builder.get_terminalizable_staging_collision_file_ids(),
+            model, controller._Controller__model_lock,
+        ):
+            _request_model_rebuild(model_builder, diagnostics, MODEL_REBUILD_REASON_TERMINALIZABLE_COLLISION)
 
         due_retry_ids = controller._root_retries.due_ids(
             persist.move_failure_counts,
@@ -5821,16 +5689,6 @@ class ModelUpdater:
                 model_builder, authoritative_pair_build, current_local_scan_authority_kwargs,
             )
 
-            def candidate_terminalizable_collision_file_ids() -> set[str]:
-                cached = model_builder.get_terminalizable_staging_collision_file_ids()
-                if authoritative_pair_build is None:
-                    return cached
-                # Cached collisions are owned by lifecycle maintenance before
-                # candidate selection. A selected pair supplies its staged
-                # cache directly; unchanged unrelated cache entries cannot
-                # become candidate work in the same serialized update.
-                return set(authoritative_pair_build.terminalizable_staging_collision_file_ids)
-
             def candidate_lifecycle_allows(file_id: str) -> bool:
                 return authoritative_pair_build is None or \
                     candidate_pair_id(file_id) == authoritative_pair_build.path_pair_id
@@ -5976,21 +5834,6 @@ class ModelUpdater:
                 )
                 return bool(actionable_ids)
 
-            unrelated_candidate_lifecycle_work_deferred = False
-            unrelated_candidate_lifecycle_deferred_reasons: set[str] = set()
-
-            def defer_unrelated_candidate_lifecycle_work(reason: str) -> None:
-                nonlocal unrelated_candidate_lifecycle_work_deferred
-                if authoritative_pair_build is None or unrelated_candidate_lifecycle_work_deferred:
-                    if authoritative_pair_build is not None:
-                        unrelated_candidate_lifecycle_deferred_reasons.add(reason)
-                    return
-                # Reused unrelated roots must not receive unversioned in-place
-                # lifecycle mutations. Keep their established global path
-                # dirty after this selected pair publishes.
-                unrelated_candidate_lifecycle_work_deferred = True
-                unrelated_candidate_lifecycle_deferred_reasons.add(reason)
-
             resolve_folder = getattr(controller, "_Controller__resolve_safe_final_move_paths", None)
             staged_partial = staged_partial_folders(
                 new_model, pending_completions.snapshot().file_ids - retirement_recovery_ids,
@@ -6014,6 +5857,11 @@ class ModelUpdater:
             move_markers = AutomaticMoveMarkers(
                 persist, controller._root_retries, pending_completions, controller._final_moves,
                 controller._Controller__MAX_MOVE_FAILURES, controller._Controller__MOVE_RETRY_DELAYS,
+            )
+            placements = PlacementCycle(
+                new_model, move_markers, moves, retirement_recovery_ids,
+                candidate_lifecycle_allows, candidate_has_actionable_unrelated_retry,
+                lambda path, pair: controller._Controller__is_explicitly_stopped(path, pair),
             )
             with _CandidateLifecycleFallback(
                     model_builder, authoritative_pair_build, pair_fallback_committer,
@@ -6129,12 +5977,9 @@ class ModelUpdater:
                         with suppress(Exception):
                             self.__archive_trace.file_event("downloaded_marker_added", file)
 
-                prepublication_deferred_file_ids: set[str] = set()
-
                 def record_prepublication_completion_deferred(
                         file: ModelFile, reason: str,
                 ) -> None:
-                    prepublication_deferred_file_ids.add(file.file_id)
                     selected_pending_event(file.file_id, "candidate", "deferred", reason, "prepublication")
                     if completion_trace_enabled:
                         try:
@@ -6282,75 +6127,14 @@ class ModelUpdater:
                         file.file_id,
                     )
 
-                # A collision can be invisible to ModelDiff when the last
-                # rendered model is already otherwise identical.  Examine
-                # pending roots plus the collision identities cached during
-                # this normal model build, not every root or a rebuilt
-                # effective-local tree per candidate, before diffing so the
-                # MOVE_FAILED mutation itself becomes visible to listeners.
-                pending_file_ids = pending_completions.snapshot().file_ids
-                terminalizable_collision_file_ids = candidate_terminalizable_collision_file_ids()
-                terminal_collision_candidate_ids = {
-                    file_id for file_id in pending_file_ids.union(
-                        terminalizable_collision_file_ids
-                    ) if candidate_lifecycle_allows(file_id)
-                }
-                if collision_trace_enabled():
-                    for collision_file_id in pending_file_ids.union(terminalizable_collision_file_ids):
-                        if collision_file_id not in terminal_collision_candidate_ids:
-                            record_collision_decision(collision_file_id, "candidate_park_gate",
-                                "skip_not_lifecycle_candidate", candidate=True, lifecycle=False,
-                                terminalizable=collision_file_id in terminalizable_collision_file_ids)
-                        elif not fresh_healthy_status:
-                            record_collision_decision(collision_file_id, "candidate_park_gate",
-                                "skip_status_unhealthy" if not lftp_status_poll_healthy else
-                                "skip_status_not_fresh", candidate=True, lifecycle=True,
-                                terminalizable=collision_file_id in terminalizable_collision_file_ids)
-                        if collision_trace_remaining <= 0:
-                            break
-                if fresh_healthy_status:
-                    live_lftp_file_ids = {
-                        status.file_id for status in (lftp_statuses or [])
-                    }
-                    for pending_file_id in terminal_collision_candidate_ids:
-                        if pending_file_id not in terminalizable_collision_file_ids or \
-                                persist.move_failure_counts.get(pending_file_id, 0) >= \
-                                controller._Controller__MAX_MOVE_FAILURES:
-                            record_collision_decision(pending_file_id, "candidate_park_gate",
-                                "skip_not_terminalizable" if pending_file_id not in
-                                terminalizable_collision_file_ids else "skip_max_failures",
-                                candidate=True, lifecycle=True,
-                                terminalizable=pending_file_id in terminalizable_collision_file_ids)
-                            continue
-                        try:
-                            pending_file = new_model.get_file(pending_file_id)
-                        except ModelError:
-                            record_collision_decision(pending_file_id, "candidate_park_gate",
-                                "skip_model_missing", candidate=True, lifecycle=True)
-                            continue
-                        collision_stopped = controller._Controller__is_explicitly_stopped(
-                                pending_file.full_path,
-                                pending_file.path_pair_id,
-                        )
-                        if collision_stopped:
-                            record_collision_decision(pending_file_id, "candidate_park_gate",
-                                "skip_explicit_stop", candidate=True, lifecycle=True, stopped=True)
-                            continue
-                        if pending_file_id in live_lftp_file_ids:
-                            record_collision_decision(pending_file_id, "candidate_park_gate",
-                                "skip_live_owner", candidate=True, lifecycle=True, stopped=False, live=True)
-                            continue
-                        if controller._has_active_collision_comparison(
-                                    pending_file.name, pending_file.path_pair_id,
-                                ):
-                            record_collision_decision(pending_file_id, "candidate_park_gate",
-                                "skip_collision_comparison", candidate=True, lifecycle=True,
-                                stopped=False, live=False, comparison=True)
-                            continue
-                        terminalize_unresolved_staging_collision(pending_file)
-                        record_collision_decision(pending_file_id, "candidate_park_gate", "parked",
-                            candidate=True, lifecycle=True, live=False, stopped=False,
-                            maximum=False, comparison=False)
+                # Candidate collisions must be visible to the diff even on a quiet tick.
+                collisions.park(
+                    new_model, model_builder.get_terminalizable_staging_collision_file_ids()
+                    if authoritative_pair_build is None else set(authoritative_pair_build.terminalizable_staging_collision_file_ids),
+                    pending_completions.snapshot().file_ids, selected=candidate_lifecycle_allows,
+                    comparing=lambda name, pair: controller._has_active_collision_comparison(name, pair),
+                    apply=terminalize_unresolved_staging_collision,
+                )
 
                 # Release only retired jobs with physical proof, before diffing the candidate.
                 releases = CheckpointSources(
@@ -6478,34 +6262,7 @@ class ModelUpdater:
                                 poll_correlation=lftp_status_poll_correlation,
                             )
 
-                for retirement_file_id in retirement_recovery_ids:
-                    try:
-                        retirement_file = new_model.get_file(retirement_file_id)
-                    except ModelError:
-                        continue
-                    pending_completions.add((
-                        retirement_file.name, retirement_file.path_pair_id, retirement_file.path_pair_name,
-                    ))
-
-                for file_id, count in persist.move_failure_counts.items():
-                    if not candidate_lifecycle_allows(file_id):
-                        if 0 < count < controller._Controller__MAX_MOVE_FAILURES and \
-                                candidate_has_actionable_unrelated_retry(file_id):
-                            defer_unrelated_candidate_lifecycle_work(
-                                CANDIDATE_UNRELATED_LIFECYCLE_REASON_RETRY,
-                            )
-                        continue
-                    if count <= 0 or count >= controller._Controller__MAX_MOVE_FAILURES:
-                        continue
-                    try:
-                        restart_file = new_model.get_file(file_id)
-                    except ModelError:
-                        continue
-                    pending_completions.add((
-                        restart_file.name,
-                        restart_file.path_pair_id,
-                        restart_file.path_pair_name,
-                    ))
+                placements.restore()
 
                 def timed_model_diff_application():
                     with _ModelFinalizationBreadcrumbSpan(
@@ -6549,40 +6306,16 @@ class ModelUpdater:
                             new_file.file_id == selected_pending_id:
                         selected_pending_join["diff_visited"] = True
 
-                    # A pending completion may arrive as a terminal model diff
-                    # before the normal completion block below.  Admit and
-                    # reserve that exact root before listeners can observe it;
-                    # otherwise its complete candidate would briefly publish as
-                    # Downloaded while the staging move is still pending.
-                    if change in (ModelDiff.Change.ADDED, ModelDiff.Change.UPDATED) and \
-                            isinstance(new_file, ModelFile) and new_file.parent is None and \
-                            candidate_lifecycle_allows(new_file.file_id) and \
-                            pending_completions.contains_scope(new_file.full_path, new_file.path_pair_id) and \
-                            not new_file.explicitly_stopped and \
-                            not new_file.final_move_succeeded and \
-                            new_file.file_id not in persist.final_move_succeeded_file_names and \
-                            candidate_local_source(new_file.file_id, new_file)[0] != "final":
-                        candidate_is_terminal = new_file.state in TERMINAL_COMPLETION_STATES or (
-                            new_file.state == ModelFile.State.DEFAULT and new_file.complete_local_coverage is True
-                        )
-                        if candidate_is_terminal and not controller._Controller__is_explicitly_stopped(
-                                new_file.full_path, new_file.path_pair_id,
-                        ):
-                            route = pending_completion_route(new_file.file_id, trace_pending_decision=completion_trace_enabled)
-                            if route is None:
-                                record_prepublication_completion_deferred(new_file, "completion_authority_missing")
-                                return None
-                            if controller._root_retries.blockers(
-                                    new_file.file_id, persist.move_failure_counts, controller._Controller__MAX_MOVE_FAILURES,
-                            ) is not None:
-                                record_prepublication_completion_deferred(new_file, "retry_or_failure_limit")
-                                return None
-                            denial = moves.pre_admit(new_file, route)
-                            if denial is not None:
-                                record_prepublication_completion_deferred(new_file, denial.value)
-                                return None
-                            if selected_pending_join is not None and new_file.file_id == selected_pending_id:
-                                selected_pending_join["pre_admitted"] = True
+                    reason = placements.before_publication(
+                        change, new_file, origin=candidate_local_source,
+                        route=partial(pending_completion_route, trace_pending_decision=completion_trace_enabled),
+                    )
+                    if reason is not None:
+                        record_prepublication_completion_deferred(new_file, reason)
+                        return None
+                    if (selected_pending_join is not None and new_file is not None
+                            and new_file.file_id == selected_pending_id and moves.pre_admitted(new_file.file_id)):
+                        selected_pending_join["pre_admitted"] = True
 
                     if isinstance(new_file, ModelFile):
                         annotate_folder_move(new_file, old_file if isinstance(old_file, ModelFile) else None)
@@ -6642,15 +6375,8 @@ class ModelUpdater:
                     if not pending:
                         run_reserved_automatic_move(new_file, route)
                         return
-                    try:
-                        retry_blockers = None if new_file.file_id in retirement_recovery_ids else controller._root_retries.blockers(
-                            new_file.file_id, persist.move_failure_counts, controller._Controller__MAX_MOVE_FAILURES,
-                        )
-                    except Exception:
-                        moves.cancel_pre_admission(new_file)
-                        raise
+                    retry_blockers = placements.after_publication(new_file)
                     if retry_blockers is not None:
-                        moves.cancel_pre_admission(new_file)
                         if completion_trace_enabled:
                             self.completion_trace.record(
                                 new_file.file_id, "completion_gate_move_deferred",
@@ -6670,7 +6396,7 @@ class ModelUpdater:
                     nonlocal stale_diff_rebuild_requested
                     if prepared:
                         moves.cancel_pre_admission(file)
-                    prepublication_deferred_file_ids.add(file.file_id)
+                    placements.deferred.add(file.file_id)
                     if not stale_diff_rebuild_requested:
                         with suppress(Exception):
                             model_builder.request_rebuild()
@@ -6691,233 +6417,41 @@ class ModelUpdater:
                     retain=retain_diff, prepare=prepare_model_diff, finish=completion.finish, stale=stale_diff,
                 )
 
-                # A pending file often has no subsequent model diff. Drive its
-                # initial attempt and retry budget from the durable pending
-                # identity instead of relying on incidental scan changes.
-                for file_id in pending_completions.snapshot().file_ids:
-                    if file_id not in pending_completions:
-                        continue
+                def visit_pending(file_id: str) -> None:
                     if selected_pending_join is not None and file_id == selected_pending_id:
                         selected_pending_join["candidate_visited"] = True
-                        selected_pending_join["pre_admitted"] = bool(selected_pending_join["pre_admitted"]) or \
-                            moves.pre_admitted(file_id)
-                    if file_id in prepublication_deferred_file_ids:
-                        selected_pending_event(file_id, "candidate", "skipped", "prepublication_deferred", "candidate_scope")
-                        continue
-                    if not candidate_lifecycle_allows(file_id):
-                        failure_count = persist.move_failure_counts.get(file_id, 0)
-                        # A pending LFTP completion is authoritative work in
-                        # its own right. A selected-pair candidate may not
-                        # mutate an unrelated root, but it must request the
-                        # ordinary global lifecycle even before a first move
-                        # failure has created retry state.
-                        authority_available = pending_completion_route(file_id, trace_pending_decision=True) is not None
-                        if authority_available or (
-                                (failure_count > 0 or
-                                 file_id in controller._root_retries.deferred) and
-                                 candidate_has_actionable_unrelated_retry(file_id)
-                        ):
-                            if authority_available:
-                                record_pending_completion_move_decision(
-                                    file_id, "candidate", "deferred",
-                                    "candidate_pair_unselected", "candidate_scope",
-                                )
-                            defer_unrelated_candidate_lifecycle_work(
-                                CANDIDATE_UNRELATED_LIFECYCLE_REASON_PENDING_COMPLETION,
-                            )
-                        continue
-                    if moves.attempted(file_id):
-                        record_pending_completion_move_decision(
-                            file_id, "candidate", "skipped", "already_attempted",
-                            "candidate_scope",
-                        )
-                        continue
-                    retry_blockers = None if file_id in retirement_recovery_ids else controller._root_retries.blockers(
-                        file_id, persist.move_failure_counts, controller._Controller__MAX_MOVE_FAILURES,
-                    )
-                    if retry_blockers is not None:
-                        record_pending_completion_move_decision(
-                            file_id, "candidate", "skipped", retry_blockers.reason, "candidate_scope",
-                        )
-                        continue
-                    pending_file = pending_completion_subject(pending_completions, new_model, file_id)
-                    if pending_file is None:
-                        pending_completions.invalidate_authority(file_id)
-                        record_pending_completion_move_decision(
-                            file_id, "candidate", "skipped", "model_missing", "model_lookup",
-                        )
-                        continue
-                    # A stop is an explicit cancellation boundary, including
-                    # for a completion whose first move was deferred until a
-                    # quiet no-diff model build.
-                    if controller._Controller__is_explicitly_stopped(
-                            pending_file.full_path, pending_file.path_pair_id,
-                    ):
-                        discard_pending_completion_file(file_id)
-                        record_pending_completion_move_decision(
-                            file_id, "candidate", "cancelled", "explicit_stop", "explicit_stop",
-                        )
-                        continue
-                    # Durable retry state alone must not re-authorize a move:
-                    # the current effective local tree can have gained an
-                    # active-only branch or collision since the last attempt.
-                    # Leave pending/retry state intact until coverage is
-                    # proven again.
-                    route = moves.pre_admitted_route(pending_file) or pending_completion_route(
-                        file_id, trace_pending_decision=True, observed=pending_file,
-                    )
-                    if route is not None:
-                        run_reserved_automatic_move(pending_file, route, quiet=True)
+                        selected_pending_join["pre_admitted"] = bool(selected_pending_join["pre_admitted"]) or moves.pre_admitted(file_id)
+
+                for pending_file, route in placements.pending_moves(
+                    route=pending_completion_route, discard=discard_pending_completion_file,
+                    decision=record_pending_completion_move_decision,
+                    visit=visit_pending if selected_pending_join is not None else None,
+                ):
+                    run_reserved_automatic_move(pending_file, route, quiet=True)
 
                 if model_diff:
                     controller._auto_purge.observe(model_diff, controller._Controller__should_auto_purge_local_file)
 
 
-                # Prune the extracted files list of any files that were deleted locally.
-                # This prevents these files from going to EXTRACTED state if they are re-downloaded.
-                remove_extracted_file_names: set[str] = set()
-                # Marker cleanup is a property of the candidate that was
-                # just reconciled, not of the root collection captured when
-                # this tick began.  This is material for a pair candidate
-                # whose selected root was removed.
-                active_model_ids = new_model.get_file_ids()
                 if reconciliation_healthy:
-                    for extracted_file_name in persist.extracted_file_names:
-                        if extracted_file_name in active_model_ids:
-                            file = new_model.get_file(extracted_file_name)
-                            if file.state == ModelFile.State.DELETED:
-                                remove_extracted_file_names.add(extracted_file_name)
-                if remove_extracted_file_names:
-                    controller.logger.info("Removing from extracted list: {}".format(remove_extracted_file_names))
-                    persist.extracted_file_names.difference_update(remove_extracted_file_names)
-                    if self.__archive_trace is not None:
-                        self.__archive_trace.markers_removed("extracted_marker_removed", remove_extracted_file_names)
-                    model_builder.set_extracted_files(persist.extracted_file_names)
-
-                if reconciliation_healthy:
-                    enabled_path_pair_ids = set(
-                        getattr(controller, "_Controller__path_pairs_by_id", {}).keys()
+                    enabled_path_pair_ids = completed_scopes(
+                        set(getattr(controller, "_Controller__path_pairs_by_id", {})),
+                        latest_remote_scan, latest_local_scan,
                     )
-                    if bool(getattr(latest_remote_scan, "is_progress", False)):
-                        enabled_path_pair_ids &= set(
-                            getattr(latest_remote_scan, "completed_path_pair_ids", set())
-                        )
-                    if bool(getattr(latest_local_scan, "is_progress", False)):
-                        enabled_path_pair_ids &= set(
-                            getattr(latest_local_scan, "completed_path_pair_ids", set())
-                        )
-                    pending_ids = pending_completions.snapshot().file_ids
-                    lifecycle_marker_ids = set(persist.downloaded_file_names)
-                    lifecycle_marker_ids.update(getattr(persist, "downloaded_timestamps", {}))
-                    lifecycle_marker_ids.update(persist.final_move_succeeded_file_names)
-                    rendered_marker_ids = self._rendered_lifecycle_marker_ids(
-                        new_model, lifecycle_marker_ids, active_model_ids, pending_ids, enabled_path_pair_ids,
-                    )
-                    lifecycle_active_model_ids = active_model_ids.union(rendered_marker_ids) \
-                        if rendered_marker_ids else active_model_ids
                     with _ModelFinalizationBreadcrumbSpan(
-                            controller, "marker_reconciliation", lftp_status_poll_correlation,
+                        controller, "marker_reconciliation", lftp_status_poll_correlation,
                     ), _ModelUpdateDurationSpan(
-                            diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
+                        diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
                     ):
-                        stale_move_failure_ids = stale_marker_ids(
-                            set(persist.move_failure_counts),
-                            active_model_ids,
-                            pending_ids,
-                            enabled_path_pair_ids,
-                        )
-                    if stale_move_failure_ids:
-                        for file_id in stale_move_failure_ids:
-                            controller._clear_move_retry_state(file_id)
-                        model_builder.set_move_failed_files(move_markers.failed_files())
-                    with _ModelFinalizationBreadcrumbSpan(
-                            controller, "marker_reconciliation", lftp_status_poll_correlation,
-                    ), _ModelUpdateDurationSpan(
-                            diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
-                    ):
-                        remove_downloaded_file_names = stale_marker_ids(
-                            set(persist.downloaded_file_names),
-                            lifecycle_active_model_ids,
-                            pending_ids,
-                            enabled_path_pair_ids,
-                        )
-                    if remove_downloaded_file_names:
-                        controller.logger.info("Removing from downloaded list: {}".format(remove_downloaded_file_names))
-                        persist.downloaded_file_names.difference_update(remove_downloaded_file_names)
-                        downloaded_timestamps = getattr(persist, "downloaded_timestamps", {})
-                        for file_id in remove_downloaded_file_names:
-                            downloaded_timestamps.pop(file_id, None)
-                        persist.final_move_succeeded_file_names.difference_update(remove_downloaded_file_names)
-                        controller._sync_final_move_succeeded_files_to_model()
+                        history = CompletionHistory.reconcile(new_model, move_markers, enabled_path_pair_ids)
+                        history.apply(move_markers, model_builder)
+                        if history.final or history.downloaded:
+                            controller._sync_final_move_succeeded_files_to_model()
                         if self.__archive_trace is not None:
-                            self.__archive_trace.markers_removed("downloaded_marker_removed", remove_downloaded_file_names)
-                        model_builder.set_downloaded_files(persist.downloaded_file_names)
-                        model_builder.set_downloaded_timestamps({
-                            file_id: timestamp
-                            for file_id, timestamp in downloaded_timestamps.items()
-                            if model_marker_parts(file_id, enabled_path_pair_ids) is not None
-                        })
-
-                    downloaded_timestamps = getattr(persist, "downloaded_timestamps", {})
-                    with _ModelFinalizationBreadcrumbSpan(
-                            controller, "marker_reconciliation", lftp_status_poll_correlation,
-                    ), _ModelUpdateDurationSpan(
-                            diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
-                    ):
-                        stale_downloaded_timestamp_ids = stale_marker_ids(
-                            set(downloaded_timestamps),
-                            lifecycle_active_model_ids,
-                            pending_ids,
-                            enabled_path_pair_ids,
-                        )
-                    if stale_downloaded_timestamp_ids:
-                        for file_id in stale_downloaded_timestamp_ids:
-                            downloaded_timestamps.pop(file_id, None)
-                        model_builder.set_downloaded_timestamps({
-                            file_id: timestamp
-                            for file_id, timestamp in downloaded_timestamps.items()
-                            if model_marker_parts(file_id, enabled_path_pair_ids) is not None
-                        })
-
-                    with _ModelFinalizationBreadcrumbSpan(
-                            controller, "marker_reconciliation", lftp_status_poll_correlation,
-                    ), _ModelUpdateDurationSpan(
-                            diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
-                    ):
-                        stale_extracted_file_names = stale_marker_ids(
-                            set(persist.extracted_file_names),
-                            active_model_ids,
-                            pending_ids,
-                            enabled_path_pair_ids,
-                        )
-                    if stale_extracted_file_names:
-                        controller.logger.info(
-                            "Removing stale extracted markers: %s",
-                            stale_extracted_file_names,
-                        )
-                        persist.extracted_file_names.difference_update(stale_extracted_file_names)
-                        model_builder.set_extracted_files(persist.extracted_file_names)
-
-                    with _ModelFinalizationBreadcrumbSpan(
-                            controller, "marker_reconciliation", lftp_status_poll_correlation,
-                    ), _ModelUpdateDurationSpan(
-                            diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
-                    ):
-                        stale_final_move_succeeded_file_names = stale_marker_ids(
-                            set(persist.final_move_succeeded_file_names),
-                            lifecycle_active_model_ids,
-                            pending_ids,
-                            enabled_path_pair_ids,
-                        )
-                    if stale_final_move_succeeded_file_names:
-                        controller.logger.info(
-                            "Removing stale final-move markers: %s",
-                            stale_final_move_succeeded_file_names,
-                        )
-                        persist.final_move_succeeded_file_names.difference_update(
-                            stale_final_move_succeeded_file_names
-                        )
-                        controller._sync_final_move_succeeded_files_to_model()
+                            if history.deleted:
+                                self.__archive_trace.markers_removed("extracted_marker_removed", history.deleted)
+                            if history.downloaded:
+                                self.__archive_trace.markers_removed("downloaded_marker_removed", history.downloaded)
 
             # The shared lifecycle has now applied its selected-root diff.
             # Markers can be added while resolving completion, so sample this
@@ -6971,13 +6505,9 @@ class ModelUpdater:
             # only authoritative final scan in a temporary candidate.
             if authoritative_pair_build is not None:
                 adopt_rendered_model(authoritative_pair_build)
-                if unrelated_candidate_lifecycle_work_deferred:
-                    # This is deliberately after scoped adoption: otherwise
-                    # the staged-token cleanup would consume the deferred
-                    # unrelated-work rebuild together with the selected pair.
-                    reason = next(iter(unrelated_candidate_lifecycle_deferred_reasons)) \
-                        if len(unrelated_candidate_lifecycle_deferred_reasons) == 1 \
-                        else CANDIDATE_UNRELATED_LIFECYCLE_REASON_MULTIPLE
+                reason = placements.rebuild_reason
+                if reason is not None:
+                    # Rebuild after adoption so token cleanup cannot consume this request.
                     record_candidate_attribution(
                         COUNTER_UNRELATED_CANDIDATE_LIFECYCLE_DEFERRED,
                         "unrelated_candidate_lifecycle_deferred",
@@ -7445,61 +6975,26 @@ class ModelUpdater:
                 getattr(controller, "_Controller__progress_publication_epoch", None),
             )
             active_leaf_transfers = active_child_transfers(raw_lftp_statuses)
-            active_leaf_file_ids = {
-                status.file_id for status in active_leaf_transfers
-                if isinstance(getattr(status, "file_id", None), str)
-            }
             omitted = child_trace.gates(
                 getattr(model_builder, "get_finalizable_staging_leaf_candidate_reason", None),
                 active_leaf_transfers, lambda: controller._pending_completions.snapshot().entries,
                 source=intake.source if intake.source in _COMPLETION_GATE_LFTP_SOURCES else "unknown",
                 fresh=bool(lftp_status_snapshot_fresh), healthy=bool(lftp_status_poll_healthy),
             )
-            candidate_discovery_reason = "available"
-            try:
-                candidates = leaf_candidates()
-            except Exception:
-                candidates = ()
-                candidate_discovery_reason = "provider_exception"
-            if not isinstance(candidates, tuple):
-                candidate_discovery_reason = "invalid_collection"
-            parsed_candidates = normalize_child_candidates(candidates)
-            candidate_file_ids = {candidate.file_id for candidate in parsed_candidates}
-            child_trace.discovery(
-                candidate_discovery_reason, len(candidates) if isinstance(candidates, tuple) else 0,
-                len(candidate_file_ids), omitted,
-            )
-            prune_child_retry = getattr(controller, "_prune_child_finalization_retry_state", None)
-            if callable(prune_child_retry):
-                prune_child_retry(candidate_file_ids)
+            candidates = ChildCandidates.read(leaf_candidates, active_leaf_transfers)
+            child_trace.discovery(candidates.reason, candidates.observed, len(candidates.file_ids), omitted)
             proof = getattr(controller, "_child_placement_source_proof", None)
-            self.__children.prepare(
-                getattr(controller, "_Controller__path_pairs_by_id", ()), parsed_candidates, active_leaf_file_ids,
-                proof if callable(proof) and isinstance(controller._Controller__local_scan_process, ScannerProcess) else None,
+            self.__children.dispatch(
+                candidates, finalize_child, pairs=getattr(controller, "_Controller__path_pairs_by_id", ()),
+                proof=proof if callable(proof) and isinstance(controller._Controller__local_scan_process, ScannerProcess) else None,
+                reconciled=lambda pair: (
+                    pair in controller._Controller__reconciled_local_path_pair_ids,
+                    pair in controller._Controller__reconciled_remote_path_pair_ids,
+                ),
+                resume=getattr(controller, "_has_retired_child_resume_route", None),
+                prune=getattr(controller, "_prune_child_finalization_retry_state", None),
+                stopped=getattr(controller, "_Controller__is_explicitly_stopped", None), trace=child_trace,
             )
-            for candidate in parsed_candidates:
-                path_pair_id = candidate.path_pair_id
-                admission = self.__children.admit(
-                    candidate, finalize_child, local=path_pair_id in controller._Controller__reconciled_local_path_pair_ids,
-                    remote=path_pair_id in controller._Controller__reconciled_remote_path_pair_ids,
-                    active=candidate.file_id in active_leaf_file_ids,
-                    resume=getattr(controller, "_has_retired_child_resume_route", None),
-                )
-                child_trace.authority(candidate, admission.authority)
-                if admission.place is None:
-                    continue
-                started = child_trace.clock()
-                try:
-                    result = admission.place()
-                except Exception:
-                    returned = child_trace.clock()
-                    result, failed = None, True
-                    controller.logger.debug("Ignoring independent child finalization failure", exc_info=True)
-                else:
-                    returned, failed = child_trace.clock(), False
-                child_trace.result(
-                    candidate, result, failed, started, returned, getattr(controller, "_Controller__is_explicitly_stopped", None),
-                )
         persisted_floors_getter = getattr(model_builder, "persisted_display_progress_floors", None)
         if callable(persisted_floors_getter):
             # This is intentionally a presentation handoff only.  Harvesting

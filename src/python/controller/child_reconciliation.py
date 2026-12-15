@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import logging
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from functools import partial
 
+from lftp import LftpJobStatus
+
 from .child_finalization import (
     ChildFinalizationAuthority, ChildFinalizationCandidate, child_batch_candidates, child_finalization_authority,
+    normalize_child_candidates,
 )
 from .child_placement import ChildPlacementSource
+from .child_trace import ChildTrace
 from .scan.authority import ScanToken
+
+_LOG = logging.getLogger(__name__)
 
 
 _Child = tuple[str, str]
@@ -32,6 +39,33 @@ class _Batch:
 class ChildAdmission:
     authority: ChildFinalizationAuthority
     place: Callable[[], object] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ChildCandidates:
+    rows: tuple[ChildFinalizationCandidate, ...]
+    active: set[str]
+    reason: str
+    observed: int
+
+    @property
+    def complete(self) -> bool:
+        return self.reason == "available"
+
+    @property
+    def file_ids(self) -> set[str]:
+        return {candidate.file_id for candidate in self.rows}
+
+    @classmethod
+    def read(cls, discover: Callable[[], object], active: Iterable[LftpJobStatus]) -> ChildCandidates:
+        ids = {row.file_id for row in active if isinstance(getattr(row, "file_id", None), str)}
+        try:
+            rows = discover()
+        except Exception:
+            return cls((), ids, "provider_exception", 0)
+        if not isinstance(rows, tuple):
+            return cls((), ids, "invalid_collection", 0)
+        return cls(normalize_child_candidates(rows), ids, "available", len(rows))
 
 
 class ChildReconciliation:
@@ -130,3 +164,37 @@ class ChildReconciliation:
             defer_completed_scan=partial(self._placed, pair, batch, child),
             batch_authority_current=partial(self._current, pair, batch),
         ))
+
+    def dispatch(
+            self, candidates: ChildCandidates, finalize: Callable[..., object], *,
+            pairs: Collection[str], proof: _SourceProof | None,
+            reconciled: Callable[[str | None], tuple[bool, bool]],
+            resume: Callable[[str, str, str | None], bool] | None,
+            prune: Callable[[set[str]], None] | None,
+            stopped: Callable[[str, str | None], bool] | None,
+            trace: ChildTrace,
+    ) -> None:
+        """A missing discovery result cannot retire retry state for an unseen leaf."""
+        if candidates.complete and callable(prune):
+            prune(candidates.file_ids)
+        self.prepare(pairs, candidates.rows, candidates.active, proof)
+        for candidate in candidates.rows:
+            # Finalization can yield the work lock. Read authority again for each leaf.
+            local, remote = reconciled(candidate.path_pair_id)
+            admission = self.admit(
+                candidate, finalize, local=local, remote=remote,
+                active=candidate.file_id in candidates.active, resume=resume,
+            )
+            trace.authority(candidate, admission.authority)
+            if admission.place is None:
+                continue
+            started = trace.clock()
+            try:
+                result = admission.place()
+            except Exception:
+                returned = trace.clock()
+                result, failed = None, True
+                _LOG.debug("Ignoring independent child finalization failure", exc_info=True)
+            else:
+                returned, failed = trace.clock(), False
+            trace.result(candidate, result, failed, started, returned, stopped)

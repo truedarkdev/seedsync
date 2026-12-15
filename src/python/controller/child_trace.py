@@ -1,6 +1,6 @@
 """Bounded observation of staging leaf discovery and placement.
 
-The updater owns dispatch. This module receives observations only, and keeps
+ChildReconciliation owns dispatch. This module receives observations only, and keeps
 candidate events local to one update until the work lock has been released.
 """
 

@@ -4,7 +4,7 @@ from unittest.mock import Mock, call
 
 from controller.child_finalization import ChildFinalizationCandidate
 from controller.child_placement import ChildPlacementSource
-from controller.child_reconciliation import ChildReconciliation
+from controller.child_reconciliation import ChildCandidates, ChildReconciliation
 from model import ModelFile
 
 
@@ -75,3 +75,37 @@ def test_explicit_resume_needs_remote_authority_and_never_joins_the_batch():
     resume.assert_called_once_with("folder", "folder/one", "left")
     resume.side_effect = RuntimeError("no current evidence")
     assert admit(owner, candidate, local=False, resume=resume).place is None
+
+
+def test_discovery_failure_cannot_prune_retry_ownership():
+    owner = ChildReconciliation(lambda _: None, Mock())
+    prune, finalize = Mock(), Mock()
+    def dispatch(discover):
+        owner.dispatch(ChildCandidates.read(discover, []), finalize, pairs={"a"}, proof=None,
+                       reconciled=lambda _: (True, True), resume=None, prune=prune, stopped=None, trace=Mock())
+
+    dispatch(Mock(side_effect=OSError()))
+    dispatch(lambda: [])
+    prune.assert_not_called()
+    finalize.assert_not_called()
+    dispatch(lambda: ())
+    prune.assert_called_once_with(set())
+
+
+def test_each_leaf_rechecks_pair_after_prior_placement_and_skips_active_transfer():
+    owner = ChildReconciliation(lambda _: None, Mock())
+    seen, pairs = [], {"a", "b"}
+    def place(root, path, pair):
+        seen.append((root, path, pair))
+        pairs.discard("a")
+        if path == "first":
+            raise OSError("test failure")
+
+    keys = [(ModelFile.build_file_id("folder", pair), path) for pair, path in (
+        ("a", "first"), ("a", "later"), ("b", "active"), ("b", "independent"),
+    )]
+    active = Mock(file_id=child("b", "active").file_id)
+    candidates = ChildCandidates.read(lambda: tuple(keys), [active])
+    owner.dispatch(candidates, place, pairs={"a", "b"}, proof=None,
+                   reconciled=lambda pair: (pair in pairs, True), resume=None, prune=None, stopped=None, trace=Mock())
+    assert seen == [("folder", "first", "a"), ("folder", "independent", "b")]
