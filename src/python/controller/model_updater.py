@@ -165,13 +165,11 @@ from .scan.source_settlement import (
 )
 from .persist_keys import model_marker_ids, model_marker_parts, stale_marker_ids
 from .startup_resume import StartupStageBinding, StartupStageReads
-from .automatic_move import AutomaticMoveAttempts, MoveReservationDenial
+from .automatic_move import AutomaticMoveAttempts, AutomaticMoveMarkers, AutomaticMoveOutcome, MoveExecution, MoveReservationDenial
 from .move_copy_ownership import AutomaticCopyPlacement, MoveCopyAttempt
 from .placement_boundary import AutomaticPlacementAuthority, AutomaticPublicationGate
 from .placement_commands import AutomaticPlacementScope
-from .placement_completion import (
-    DownloadCompletion, FinalPublicationReceipt, MoveBinding, MoveFence, MovePublicationScope, commit_terminal_markers,
-)
+from .placement_completion import FinalPublicationReceipt, MoveBinding, MoveFence, MovePublicationScope
 from .placement_manifest import TreeManifest
 from .retry_move import MoveFromStagingResult
 from .settled_copy_recovery import CopyRecoverySource
@@ -2791,6 +2789,10 @@ class _AutomaticMoveBoundary:
 
     def pending_regular_proof(self) -> Optional[dict[str, object]]:
         return self.__pending_regular
+
+    def lifecycle_current(self) -> bool:
+        current = _move_publication_binding(self.__controller, self.__file.file_id, self.__file.path_pair_id)
+        return current.lifecycle_epoch == self.__publication_binding.lifecycle_epoch
 
     def bind_move_invalidation(self, pair_id: object, root_name: str, generation: int, token: int) -> None:
         """Bind only this move's pre-mutation fence to its captured witness."""
@@ -9040,6 +9042,11 @@ class ModelUpdater:
                 release_move if callable(release_move) else None,
                 publish_final_move_pending, lambda file_id: model.get_file(file_id),
                 lambda name, pair_id: controller._Controller__is_explicitly_stopped(name, pair_id),
+                persist.final_move_succeeded_file_names,
+            )
+            move_markers = AutomaticMoveMarkers(
+                persist, controller._root_retries, pending_completions, controller._final_moves,
+                controller._Controller__MAX_MOVE_FAILURES, controller._Controller__MOVE_RETRY_DELAYS,
             )
             with _CandidateLifecycleFallback(
                     model_builder, authoritative_pair_build, pair_fallback_committer,
@@ -9133,68 +9140,39 @@ class ModelUpdater:
                     )
                     completion_progress.remember(file.file_id, current, overlay_sourced=overlay is not None)
 
-                def keep_completion_pending_after_failed_staging_move(file: ModelFile, consume_budget: bool):
-                    deferred_moves = controller._root_retries.deferred
-                    request_rescan = consume_budget or file.file_id not in deferred_moves
-                    persist.final_move_succeeded_file_names.discard(file.file_id)
-                    controller._final_moves.revoke(file.file_id)
+                def retain_pending_move(file: ModelFile, outcome: AutomaticMoveOutcome) -> None:
+                    pair_name = file.path_pair_name
+                    if pair_name is None:
+                        pair_name = getattr(controller._Controller__get_path_pair(file.path_pair_id), "name", None)
+                    request_rescan = move_markers.retain(file.file_id, (file.name, file.path_pair_id, pair_name), outcome)
                     controller._sync_final_move_succeeded_files_to_model()
-                    path_pair_name = file.path_pair_name
-                    if path_pair_name is None:
-                        path_pair = controller._Controller__get_path_pair(file.path_pair_id)
-                        path_pair_name = getattr(path_pair, "name", None)
-                    pending_completions.add((
-                        file.name,
-                        file.path_pair_id,
-                        path_pair_name,
-                    ))
                     remember_pending_completion_floor(file)
-                    if consume_budget:
-                        controller._root_retries.failed(
-                            file.file_id, persist.move_failure_counts, controller._Controller__MAX_MOVE_FAILURES,
-                            controller._Controller__MOVE_RETRY_DELAYS, datetime.now(),
-                        )
-                        model_builder.set_move_failed_files({
-                            file_id for file_id, failures in persist.move_failure_counts.items()
-                            if failures >= controller._Controller__MAX_MOVE_FAILURES
-                        })
-                    else:
-                        deferred_moves.add(file.file_id)
+                    if outcome is AutomaticMoveOutcome.RETRY:
+                        model_builder.set_move_failed_files(move_markers.failed_files())
                     if request_rescan:
-                        # A scan can rebuild the model while the same move is
-                        # still deferred. Keep the pending move and let later
-                        # authority changes retry it without another scan loop.
-                        controller.logger.warning(
-                            "Keeping download completion pending after failed staging move: %s",
-                            file.file_id,
-                        )
-                        if file.path_pair_id is None:
-                            force_scan_with_caller(controller._Controller__local_scan_process, caller="failed_completion_move")
-                        else:
-                            force_scan_with_caller(controller._Controller__local_scan_process, file.path_pair_id, caller="failed_completion_move")
+                        with suppress(Exception):
+                            controller.logger.warning(
+                                "Keeping download completion pending after failed staging move: %s", file.file_id,
+                            )
+                        scope = () if file.path_pair_id is None else (file.path_pair_id,)
+                        force_scan_with_caller(controller._Controller__local_scan_process, *scope, caller="failed_completion_move")
 
-                def publish_completed_download(
-                        file: ModelFile, final_move_succeeded: bool,
-                        current_process_publication: bool = False):
+                def publish_completed_download(file: ModelFile, outcome: AutomaticMoveOutcome) -> None:
                     controller._record_download_completion(file)
-                    controller._clear_move_retry_state(file.file_id)
-                    model_builder.set_move_failed_files({
-                        file_id for file_id, failures in persist.move_failure_counts.items()
-                        if failures >= controller._Controller__MAX_MOVE_FAILURES
-                    })
-                    outcome = DownloadCompletion.PLACED if final_move_succeeded else DownloadCompletion.LOCAL
-                    inserted = commit_terminal_markers(persist, file.file_id, outcome)
+                    model_builder.set_move_failed_files(move_markers.clear_retry(file.file_id))
+                    inserted = move_markers.complete(file.file_id, outcome)
                     controller._sync_final_move_succeeded_files_to_model()
-                    if final_move_succeeded:
+                    if outcome.placed:
                         controller._mark_successful_final_move_handoff(file.file_id)
-                    if current_process_publication:
+                    if outcome is AutomaticMoveOutcome.PUBLISHED_FINAL:
                         controller._mark_current_process_final_publication(file.file_id)
                     if inserted:
                         if file.parent is None:
-                            controller._record_completion_scan_join_breadcrumb(
-                                file.file_id, "downloaded_marker_added",
-                                {"marker_mutation": "inserted", "captured_monotonic_ns": time.monotonic_ns()},
-                            )
+                            with suppress(Exception):
+                                controller._record_completion_scan_join_breadcrumb(
+                                    file.file_id, "downloaded_marker_added",
+                                    {"marker_mutation": "inserted", "captured_monotonic_ns": time.monotonic_ns()},
+                                )
                         invalidation_token = model_builder.set_downloaded_files(
                             persist.downloaded_file_names
                         )
@@ -9203,9 +9181,10 @@ class ModelUpdater:
                             applied_builder_invalidation_tokens.add(invalidation_token)
                     controller._download_starts.complete(file.file_id)
                     controller.clear_extracted_marker(file)
-                    if self.__archive_trace is not None:
-                        self.__archive_trace.file_event("downloaded_marker_added", file)
                     discard_pending_completion_file(file.file_id)
+                    if self.__archive_trace is not None:
+                        with suppress(Exception):
+                            self.__archive_trace.file_event("downloaded_marker_added", file)
 
                 prepublication_deferred_file_ids: set[str] = set()
 
@@ -9237,14 +9216,14 @@ class ModelUpdater:
 
                 def execute_automatic_move(
                         file: ModelFile, route: CompletionRoute, trace_completion_gate: bool, quiet: bool,
-                ) -> MoveFromStagingResult | None:
+                ) -> MoveExecution:
                     assert callable(move_from_staging)
                     if trace_completion_gate:
-                        self._record_completion_gate_breadcrumb(
-                            file.file_id, "completion_gate_move_attempted",
-                            {"attempted": True},
-                            poll_correlation=lftp_status_poll_correlation,
-                        )
+                        with suppress(Exception):
+                            self._record_completion_gate_breadcrumb(
+                                file.file_id, "completion_gate_move_attempted", {"attempted": True},
+                                poll_correlation=lftp_status_poll_correlation,
+                            )
                     move_callable = getattr(move_from_staging, "__func__", move_from_staging)
                     boundary = None
                     if retirement_discovery_unknown:
@@ -9303,7 +9282,7 @@ class ModelUpdater:
                         except Exception:
                             # Optional result metadata cannot change move ownership.
                             pass
-                    return move_result
+                    return MoveExecution(move_result, boundary is None or boundary.lifecycle_current())
 
                 def run_reserved_automatic_move(
                         file: ModelFile, route: CompletionRoute, trace_completion_gate: bool = False, *, quiet: bool = False,
@@ -9315,15 +9294,13 @@ class ModelUpdater:
                         retirement_known=not retirement_discovery_unknown, recovering=file.file_id in retirement_recovery_ids,
                     )
                     if existing_final is not None:
-                        publish_completed_download(
-                            file, existing_final is DownloadCompletion.PLACED or file.file_id in persist.final_move_succeeded_file_names,
-                        )
+                        publish_completed_download(file, existing_final)
                         publish_final_move_pending(file, False)
                         return
                     place = partial(execute_automatic_move, file, route, trace_completion_gate, quiet)
-                    with moves.execute(file, place, count_as_attempt=not quiet) as result:
-                        if isinstance(result, MoveReservationDenial):
-                            reason = result.value
+                    with moves.execute(file, place, quiet=quiet) as outcome:
+                        if isinstance(outcome, MoveReservationDenial):
+                            reason = outcome.value
                             if trace_completion_gate:
                                 self._record_completion_gate_breadcrumb(
                                     file.file_id, "completion_gate_move_deferred", {"reason": reason},
@@ -9336,40 +9313,19 @@ class ModelUpdater:
                             elif file.file_id == selected_pending_id:
                                 selected_pending_event(file.file_id, "move", "skipped", reason, "move_reservation")
                             return
-                        if result is None:
-                            return
-                        failed = result in (MoveFromStagingResult.FAILED, MoveFromStagingResult.CONFLICT)
-                        if failed or result is MoveFromStagingResult.DEFERRED:
-                            keep_completion_pending_after_failed_staging_move(file, failed)
-                        else:
-                            placed = result is MoveFromStagingResult.COMPLETED
-                            same_path = quiet and result is MoveFromStagingResult.NO_MOVE_APPLICABLE
-                            if same_path:
-                                persist.resume_source_identities.pop(file.file_id, None)
-                            publish_completed_download(
-                                file, placed or (not same_path and file.file_id in persist.final_move_succeeded_file_names),
-                                placed,
-                            )
+                        if outcome in (AutomaticMoveOutcome.DEFER, AutomaticMoveOutcome.RETRY):
+                            retain_pending_move(file, outcome)
+                        elif outcome is not None:
+                            publish_completed_download(file, outcome)
 
                 terminalized_collision_file_ids: set[str] = set()
 
                 def terminalize_unresolved_staging_collision(file: ModelFile) -> None:
                     """Park an unprovable split-root collision for manual retry."""
-                    persist.move_failure_counts[file.file_id] = controller._Controller__MAX_MOVE_FAILURES
-                    persist.final_move_succeeded_file_names.discard(file.file_id)
-                    controller._final_moves.revoke(file.file_id)
-                    controller._root_retries.reset(file.file_id)
+                    move_markers.park_collision(file.file_id, (file.name, file.path_pair_id, file.path_pair_name))
                     self._clear_pending_completion_progress_floor(controller, file.file_id)
                     terminalized_collision_file_ids.add(file.file_id)
-                    pending_completions.add((
-                        file.name,
-                        file.path_pair_id,
-                        file.path_pair_name,
-                    ))
-                    invalidation_token = model_builder.set_move_failed_files({
-                        file_id for file_id, failures in persist.move_failure_counts.items()
-                        if failures >= controller._Controller__MAX_MOVE_FAILURES
-                    })
+                    invalidation_token = model_builder.set_move_failed_files(move_markers.failed_files())
                     if isinstance(invalidation_token, int) and callable(token_matches_file) and \
                             token_matches_file(invalidation_token, file.file_id):
                         applied_builder_invalidation_tokens.add(invalidation_token)
@@ -10163,10 +10119,7 @@ class ModelUpdater:
                     if stale_move_failure_ids:
                         for file_id in stale_move_failure_ids:
                             controller._clear_move_retry_state(file_id)
-                        model_builder.set_move_failed_files({
-                            file_id for file_id, failures in persist.move_failure_counts.items()
-                            if failures >= controller._Controller__MAX_MOVE_FAILURES
-                        })
+                        model_builder.set_move_failed_files(move_markers.failed_files())
                     with _ModelFinalizationBreadcrumbSpan(
                             controller, "marker_reconciliation", lftp_status_poll_correlation,
                     ), _ModelUpdateDurationSpan(

@@ -65,6 +65,24 @@ def test_final_source_handoff_requires_markers_on_reconcile_and_honors_scope(fin
     assert not projected and not owner
 
 
+def test_stale_or_wrong_root_receipt_leaves_current_final_source_intact(final_sources):
+    owner, record, projected, published, _, incompatible = final_sources
+    file_id, current = record(PAIR_ID)
+    published.add(file_id)
+    peer_id, peer = record(PAIR_ID, "another")
+    published.add(peer_id)
+    stale_fence = FENCE._replace(token=FENCE.token - 1)
+    incompatible.add(stale_fence)
+    stale = FinalPublicationReceipt(MovePublicationScope(stale_fence, BINDING), SystemFile(ROOT_NAME, 4), STAMP)
+
+    owner.record(file_id, stale)
+    owner.record(file_id, peer)
+    owner.synchronize()
+
+    assert owner.get(file_id) is current
+    assert projected == {file_id: current.source, peer_id: peer.source}
+
+
 def test_final_source_retires_only_on_newer_unprotected_local_pair(final_sources):
     owner, record, projected, published, _, _ = final_sources
     own_id, own = record(PAIR_ID)

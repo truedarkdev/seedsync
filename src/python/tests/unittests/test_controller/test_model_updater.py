@@ -166,6 +166,8 @@ def _load_breadcrumb_spool_capture_modules():
 
 
 class _SynchronousStatusController(SimpleNamespace):
+    _Controller__MAX_MOVE_FAILURES = Controller._Controller__MAX_MOVE_FAILURES
+    _Controller__MOVE_RETRY_DELAYS = Controller._Controller__MOVE_RETRY_DELAYS
     _clear_move_retry_state = Controller._clear_move_retry_state
     _Controller__clear_lftp_status_authority = Controller._Controller__clear_lftp_status_authority
 
@@ -18976,6 +18978,36 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual("downloaded", Controller._model_record_visible_state(model.get_file(file_id)))
         self.assertNotIn(file_id, controller._root_retries.deferred)
 
+    def test_completed_move_settles_once_when_the_active_scan_request_fails(self):
+        controller = self._make_v092_pending_completion_controller()
+        updater = ModelUpdater(controller)
+        controller._record_completion_scan_join_breadcrumb = MagicMock()
+        file_id = ModelFile.build_file_id("pending.bin", None)
+        controller._mark_current_process_final_publication = Controller._mark_current_process_final_publication.__get__(controller)
+        controller._Controller__record_current_process_final_publication = (
+            Controller._Controller__record_current_process_final_publication.__get__(controller)
+        )
+
+        def request_scan():
+            if file_id in controller._final_moves.published:
+                raise RuntimeError("active scanner unavailable after placement")
+
+        controller._Controller__active_scan_process.force_scan.side_effect = request_scan
+        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+            updater.update()
+            controller._Controller__model_builder.request_rebuild()
+            updater.update()
+
+        controller._Controller__active_scan_process.force_scan.assert_called()
+        controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
+        controller._record_download_completion.assert_called_once()
+        controller._download_starts.complete.assert_called_once_with(file_id)
+        controller._release_move_attempt.assert_called_once_with(file_id, True)
+        self.assertIn(file_id, controller._final_moves.published)
+        self.assertIn(file_id, controller._Controller__persist.downloaded_file_names)
+        self.assertNotIn(file_id, controller._pending_completions)
+        self.assertEqual("downloaded", Controller._model_record_visible_state(controller._Controller__model.get_file(file_id)))
+
     def test_v092_pending_completion_publishes_moving_through_unlocked_copy(self):
         controller = self._make_v092_pending_completion_controller()
         model = controller._Controller__model
@@ -19452,10 +19484,22 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(1, controller._release_move_attempt.call_count)
 
     def test_v092_pending_completion_clear_preserves_current_stop_during_copy(self):
+        self._assert_pending_move_keeps_current_stop(Controller.MoveFromStagingResult.COMPLETED)
+
+    def test_retired_move_cannot_rearm_retry_after_current_stop(self):
+        for result in (Controller.MoveFromStagingResult.DEFERRED, Controller.MoveFromStagingResult.FAILED):
+            with self.subTest(result=result):
+                self._assert_pending_move_keeps_current_stop(result)
+
+    def test_retired_move_cannot_settle_over_a_queue_after_stop(self):
+        self._assert_pending_move_keeps_current_stop(Controller.MoveFromStagingResult.DEFERRED, requeued=True)
+
+    def _assert_pending_move_keeps_current_stop(self, result: Controller.MoveFromStagingResult, *, requeued=False) -> None:
         controller = self._make_v092_pending_completion_controller()
         model = controller._Controller__model
         file_id = ModelFile.build_file_id("pending.bin", None)
         controller._record_completion_scan_join_breadcrumb = MagicMock()
+        controller._Controller__transfer_lifecycle_epochs = {file_id: 0}
         copy_started = Event()
         allow_copy_to_finish = Event()
 
@@ -19468,7 +19512,11 @@ class TestModelUpdater(unittest.TestCase):
                     raise TimeoutError("test copy was not released")
 
             automatic_move_boundary.copy_placement.copy_private(wait_for_copy)
-            return Controller.MoveFromStagingResult.COMPLETED
+            if result is not Controller.MoveFromStagingResult.COMPLETED:
+                self.assertFalse(automatic_move_boundary.publish_no_replace(
+                    lambda: self.fail("stopped move reached physical publication"),
+                ))
+            return result
 
         bind_automatic_placement_observation(controller)
         blocked_move.__qualname__ = "Controller.__move_from_staging"
@@ -19498,12 +19546,24 @@ class TestModelUpdater(unittest.TestCase):
                 stopped_file.complete_local_coverage = False
                 stopped_file.explicitly_stopped = True
                 model.update_file(stopped_file)
+                controller._Controller__is_explicitly_stopped.return_value = True
+                controller._Controller__transfer_lifecycle_epochs[file_id] = 1
+                if result is not Controller.MoveFromStagingResult.COMPLETED:
+                    controller._pending_completions.discard(file_id)
 
                 current = model.get_file(file_id)
                 self.assertTrue(current.final_move_pending)
                 self.assertTrue(current.explicitly_stopped)
                 self.assertFalse(current.complete_local_coverage)
                 self.assertEqual(4, current.local_size)
+                if requeued:
+                    controller._Controller__is_explicitly_stopped.return_value = False
+                    controller._Controller__transfer_lifecycle_epochs[file_id] = 2
+                    queued_file = copy(current)
+                    queued_file.explicitly_stopped = False
+                    queued_file.final_move_pending = False
+                    queued_file.state = ModelFile.State.QUEUED
+                    model.update_file(queued_file)
             finally:
                 allow_copy_to_finish.set()
                 worker.join(5)
@@ -19512,12 +19572,22 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual([], worker_errors)
         final_file = model.get_file(file_id)
         self.assertFalse(final_file.final_move_pending)
-        self.assertEqual(ModelFile.State.DEFAULT, final_file.state)
-        self.assertTrue(final_file.explicitly_stopped)
+        self.assertEqual(ModelFile.State.QUEUED if requeued else ModelFile.State.DEFAULT, final_file.state)
+        self.assertEqual(not requeued, final_file.explicitly_stopped)
         self.assertFalse(final_file.complete_local_coverage)
         self.assertEqual(4, final_file.local_size)
-        self.assertEqual("stopped", Controller._model_record_visible_state(final_file))
+        self.assertEqual("queued" if requeued else "stopped", Controller._model_record_visible_state(final_file))
         controller._release_move_attempt.assert_called_once_with(file_id, True)
+        if result is not Controller.MoveFromStagingResult.COMPLETED:
+            self.assertNotIn(file_id, controller._pending_completions)
+            self.assertNotIn(file_id, controller._root_retries.deferred)
+            self.assertNotIn(file_id, controller._Controller__persist.move_failure_counts)
+            self.assertNotIn(file_id, controller._Controller__persist.downloaded_file_names)
+            controller._record_download_completion.assert_not_called()
+        else:
+            self.assertIn(file_id, controller._Controller__persist.downloaded_file_names)
+            controller._record_download_completion.assert_called_once()
+            controller._download_starts.complete.assert_called_once_with(file_id)
 
     def test_v092_pending_completion_no_move_clears_resume_source_binding(self):
         controller = self._make_v092_pending_completion_controller()

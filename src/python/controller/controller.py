@@ -3113,7 +3113,12 @@ class Controller:
 
     def _mark_current_process_final_publication(self, file_id: str) -> None:
         self.__record_current_process_final_publication(file_id)
-        self.__active_scan_process.force_scan()
+        # Final is already published. A periodic Active scan can pick up
+        # the change if the immediate wake fails during scanner shutdown.
+        try:
+            self.__active_scan_process.force_scan()
+        except Exception:
+            self.logger.warning("Active scan request failed after final publication", exc_info=True)
 
     def __record_current_process_final_publication(self, file_id: str) -> None:
         self._final_moves.published.add(file_id)

@@ -40,9 +40,13 @@ class FinalPresentationSources:
         return tuple(self.__receipts)
 
     def record(self, file_id: str, receipt: FinalPublicationReceipt) -> None:
+        fence = receipt.scope.fence
+        if ModelFile.build_file_id(fence.name, fence.pair_id) != file_id or not self.__current(
+                file_id, receipt, require_published=False):
+            return
         self.__receipts[file_id] = receipt
         # A successful move hands off its source before the terminal markers publish.
-        self.__reconcile(require_published=False)
+        self.__reconcile(require_published=False, admitted=file_id)
 
     def discard(self, file_id: str) -> None:
         if self.__receipts.pop(file_id, None) is not None:
@@ -72,16 +76,17 @@ class FinalPresentationSources:
             del self.__receipts[file_id]
         return bool(obsolete)
 
-    def __reconcile(self, *, require_published: bool = True) -> None:
-        def obsolete(file_id: str, receipt: FinalPublicationReceipt) -> bool:
-            binding = receipt.scope.binding
-            return (type(binding.lifecycle_epoch) is not int or type(binding.refresh_generation) is not int
-                    or not isinstance(binding.final_root, str) or not binding.final_root
-                    or not isinstance(binding.staging_root, str) or not binding.staging_root
-                    or self.__current_binding(file_id, receipt.scope.fence.pair_id, require_published) != binding
-                    or not self.__compatible_fence(receipt))
+    def __current(self, file_id: str, receipt: FinalPublicationReceipt, *, require_published: bool) -> bool:
+        binding = receipt.scope.binding
+        return (type(binding.lifecycle_epoch) is int and type(binding.refresh_generation) is int
+                and isinstance(binding.final_root, str) and bool(binding.final_root)
+                and isinstance(binding.staging_root, str) and bool(binding.staging_root)
+                and self.__current_binding(file_id, receipt.scope.fence.pair_id, require_published) == binding
+                and self.__compatible_fence(receipt))
 
-        self.__remove(obsolete)
+    def __reconcile(self, *, require_published: bool = True, admitted: str | None = None) -> None:
+        self.__remove(lambda file_id, receipt: file_id != admitted and
+                      not self.__current(file_id, receipt, require_published=require_published))
         self.__project()
 
     def __project(self) -> None:
@@ -177,7 +182,9 @@ class FinalFolderPresentationHolds:
         local: Optional[SystemFile], move: MovePublicationScope, scans: LocalMoveScans,
     ) -> None:
         session = scans.session_token
-        if (session and scans.awaits_post_move_scan(*move.fence)
+        fence = move.fence
+        if (session and ModelFile.build_file_id(fence.name, fence.pair_id) == file_id
+                and scans.awaits_post_move_scan(*fence)
                 and isinstance(remote, SystemFile) and remote.is_dir
                 and published is not None and _published_folder_complete(published, file_id)):
             self.__held[file_id] = _HeldFolder(
