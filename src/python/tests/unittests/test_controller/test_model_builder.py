@@ -12886,7 +12886,7 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_stop_resume_trace_breadcrumb(collector.create_emitter())
 
         with patch("controller.child_source_plan.RootCoverageObservation") as observed, patch(
-                "controller.model_builder.opaque_trace_correlation",
+                "controller.root_decision_trace.opaque_trace_correlation",
                 side_effect=AssertionError("disabled mixed-root trace correlated"),
         ):
             model = self.model_builder.build_model()
@@ -13797,9 +13797,9 @@ class TestModelBuilder(unittest.TestCase):
 
         baseline = build(False)
         diagnostic_failures = (
-            "_ModelBuilder__mixed_root_type_relations",
-            "_ModelBuilder__mixed_root_freshness",
-            "_ModelBuilder__mixed_root_size_relation",
+            "controller.root_decision_trace._SourceFacts.capture",
+            "controller.root_decision_trace.RootDecisionObservation._shape_mixed_context",
+            "controller.root_decision_trace._promotion_rejection",
         )
         for method_name in diagnostic_failures:
             with self.subTest(method=method_name):
@@ -13815,8 +13815,7 @@ class TestModelBuilder(unittest.TestCase):
                     policy={"default": "off", "rules": {"model.mixed_root": "info"}},
                 )
                 builder.set_stop_resume_trace_breadcrumb(collector.create_emitter())
-                with patch.object(
-                        builder,
+                with patch(
                         method_name,
                         side_effect=RuntimeError("diagnostic input exploded"),
                 ):
@@ -13838,7 +13837,7 @@ class TestModelBuilder(unittest.TestCase):
             )
             builder.set_stop_resume_trace_breadcrumb(collector.create_emitter())
             with patch(
-                    "controller.model_builder.opaque_trace_correlation",
+                    "controller.root_decision_trace.opaque_trace_correlation",
                     side_effect=RuntimeError("correlation input exploded"),
             ):
                 model = builder.build_model()

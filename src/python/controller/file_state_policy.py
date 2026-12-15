@@ -159,20 +159,6 @@ def credit_independent_stage_placement(
     return True
 
 
-def rejected_root_promotion(
-        initial: _State, completion: RootCompletion, *, explicitly_stopped: bool,
-) -> str:
-    if explicitly_stopped:
-        return "explicit_stop"
-    if initial is _State.QUEUED:
-        return "queued"
-    if completion is RootCompletion.INCOMPLETE_CHILDREN:
-        return "child_incomplete"
-    if initial is _State.DOWNLOADING:
-        return "completion_unproven"
-    return "not_eligible"
-
-
 def persisted_download_state(state: _State, *, local_present: bool, local_unknown: bool,
                              downloaded_marker: bool) -> _State:
     if state is _State.DEFAULT and not local_present and not local_unknown and downloaded_marker:

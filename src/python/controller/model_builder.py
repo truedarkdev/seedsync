@@ -81,9 +81,9 @@ from .final_leaf_inventory import (
     matches_portable_final_identity, portable_final_inventory,
 )
 from .file_state_policy import (
-    ExtractWarning, LeafCompletion, RootCompletion, credit_independent_stage_placement,
+    ExtractWarning, LeafCompletion, credit_independent_stage_placement,
     extraction_state, has_authoritative_root_bytes, is_authoritative_local_file, persisted_download_state,
-    rejected_root_promotion, settle_root_completion, stage_completion_eligible, terminal_state,
+    settle_root_completion, stage_completion_eligible, terminal_state,
 )
 from .input_arbitration_witness import (
     InputArbitrationWitness, InputWitnessSources, InputWitnessTelemetry, RootInputWitness,
@@ -100,8 +100,8 @@ from .retained_transfer_progress import (
     evict_scoped_transfer_snapshots, normalize_download_progress,
     retained_progress_without_counters, snapshot_matches_job,
 )
-from .root_render_evidence import RootCoverageObservation
-from .root_render_plan import RootRenderInput, RootRenderPlan
+from .root_decision_trace import ROOT_DEFAULT_CATEGORY, TRACE_SIGNATURE_LIMIT, RootDecisionTrace, TraceSignatureHistory
+from .root_render_plan import RootRenderPlan
 from .root_transfer_selection import (
     RootTransferAdmission, RootTransferSelection, admit_root_transfer, counterless_transfer, observed_stop,
     queued_transfer, running_transfer, status_without_observation, stopped_without_status, transfer_without_status,
@@ -241,13 +241,11 @@ class ModelBuilder:
     # stages for each retained subject. Keep enough signatures for the whole
     # bounded breadcrumb window so stable subjects do not churn the cache and
     # evict the rare transition being diagnosed.
-    __STOP_RESUME_TRACE_SIGNATURE_CACHE_SIZE = 1024
+    __STOP_RESUME_TRACE_SIGNATURE_CACHE_SIZE = TRACE_SIGNATURE_LIMIT
 
     __QUEUE_EXCLUSION_TRACE_SCHEMA = "fractional_mtime_redownload.queue_exclusion.v2"
     __MODEL_PRESENTATION_TRACE_SCHEMA = "model_builder.model_presentation.v1"
     __MODEL_PRESENTATION_TRACE_COUNT_MAX = 256
-    __MIXED_ROOT_TRACE_CATEGORY = "model.mixed_root"
-    __MIXED_ROOT_TRACE_SCHEMA = "model_builder.mixed_root.v1"
     __LOCAL_SOURCE_ADOPTION_TRACE_SCHEMA = "model_builder.local_source_adoption.v1"
 
     def __init__(self, *, publish_rendered_roots: bool = True):
@@ -350,7 +348,7 @@ class ModelBuilder:
         self.__stop_resume_trace_cycle_id: Optional[int] = None
         self.__stop_resume_trace_cycle_context: dict[str, object] = {}
         self.__stop_resume_trace_breadcrumb: Optional[BreadcrumbTraceEmitter] = None
-        self.__stop_resume_trace_last_signatures: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self.__stop_resume_trace_last_signatures = TraceSignatureHistory()
         self.__stop_resume_trace_last_enabled = False
         self.__model_publication_trace_last_enabled = False
         self.__model_publication_trace_epoch = 0
@@ -1205,219 +1203,6 @@ class ModelBuilder:
             return "move_succeeded"
         return ModelBuilder.__state_category(model_file)
 
-    def __is_mixed_root_trace_enabled(self) -> bool:
-        """Read the mixed-root category gate before diagnostic tree work."""
-        try:
-            return _breadcrumb_effectively_enabled(
-                self.__stop_resume_trace_breadcrumb,
-                self.__MIXED_ROOT_TRACE_CATEGORY,
-                "info",
-            )
-        except Exception:
-            return False
-
-    @staticmethod
-    def __mixed_root_type_relation(
-            left: Optional[SystemFile], right: Optional[SystemFile],
-    ) -> str:
-        if left is None or right is None:
-            return "unknown"
-        return "match" if left.is_dir == right.is_dir else "mismatch"
-
-    @staticmethod
-    def __mixed_root_size_relation(
-            remote: Optional[SystemFile], local: Optional[SystemFile],
-    ) -> str:
-        if remote is None or local is None or remote.is_dir != local.is_dir:
-            return "unknown"
-        if local.size < remote.size:
-            return "local_smaller"
-        if local.size > remote.size:
-            return "local_larger"
-        return "equal"
-
-    def __mixed_root_freshness(
-            self,
-            remote: Optional[SystemFile],
-            local: Optional[SystemFile],
-            status: Optional[LftpJobStatus] = None,
-    ) -> dict[str, object]:
-        path_pair_id = remote.path_pair_id if remote is not None else \
-            local.path_pair_id if local is not None else \
-            getattr(status, "path_pair_id", None) if status is not None else None
-        inventory = self.__local_inventory.get(path_pair_id)
-        inventory_state = getattr(inventory, "state", None)
-        return {
-            "scan": "unknown" if local is None else
-                "staging" if local.is_staging else "authoritative",
-            "inventory": inventory_state if isinstance(inventory_state, str) else "unknown",
-            "scope": "path_pair" if path_pair_id is not None else "unknown",
-        }
-
-    def __mixed_root_type_relations(
-            self,
-            remote: Optional[SystemFile],
-            local: Optional[SystemFile],
-            status: Optional[LftpJobStatus],
-    ) -> dict[str, str]:
-        status_is_dir: Optional[bool] = None
-        if status is not None:
-            try:
-                status_is_dir = status.type == LftpJobStatus.Type.MIRROR
-            except (AttributeError, TypeError):
-                status_is_dir = None
-        return {
-            "root_local": self.__mixed_root_type_relation(remote, local),
-            "root_status": "unknown" if remote is None or status_is_dir is None else
-                "match" if remote.is_dir == status_is_dir else "mismatch",
-            "local_status": "unknown" if local is None or status_is_dir is None else
-                "match" if local.is_dir == status_is_dir else "mismatch",
-        }
-
-    def __mixed_root_reason(
-            self,
-            decision_kind: str,
-            outcome: bool,
-            remote: Optional[SystemFile],
-            local: Optional[SystemFile],
-            status: Optional[LftpJobStatus],
-            counts: dict[str, int],
-            type_relations: dict[str, str],
-            promotion_reason: Optional[str] = None,
-    ) -> str:
-        if decision_kind == "promotion" and not outcome and promotion_reason is not None and \
-                promotion_reason.startswith("queued"):
-            return promotion_reason
-        if decision_kind == "promotion" and not outcome and promotion_reason == "explicit_stop":
-            return promotion_reason
-        if remote is None:
-            return "remote_absent"
-        if local is None:
-            return "local_absent"
-        if any(value == "mismatch" for value in type_relations.values()):
-            return "type_mismatch"
-        if counts["collision"]:
-            return "unmatched_collision"
-        if counts["partial"]:
-            return "partial"
-        if counts["missing"]:
-            return "missing"
-        if counts["extra_staging"]:
-            return "extra_staging"
-        if outcome:
-            return "complete"
-        if decision_kind == "promotion" and promotion_reason is not None:
-            return promotion_reason
-        if status is not None and decision_kind == "promotion":
-            return "promotion_rejected"
-        return "coverage_incomplete"
-
-    def __record_mixed_root_decision(
-            self,
-            file_id: str,
-            decision_kind: str,
-            outcome: bool,
-            remote: Optional[SystemFile],
-            local: Optional[SystemFile],
-            status: Optional[LftpJobStatus],
-            counts: dict[str, int],
-            promotion_reason: Optional[str] = None,
-    ) -> None:
-        """Emit one decision using facts from the child render."""
-        try:
-            type_relations = self.__mixed_root_type_relations(remote, local, status)
-            if decision_kind == "promotion" and not outcome and promotion_reason == "queued":
-                status_state = getattr(status, "state", None) if status is not None else None
-                promotion_reason = "queued_status" if status_state == LftpJobStatus.State.QUEUED \
-                    else "queued_without_status" if status is None else "queued"
-            reason = self.__mixed_root_reason(
-                decision_kind,
-                outcome,
-                remote,
-                local,
-                status,
-                counts,
-                type_relations,
-                promotion_reason,
-            )
-            stage = "mixed_root_{}".format(decision_kind)
-            correlation = opaque_trace_correlation(file_id)
-            freshness = self.__mixed_root_freshness(remote, local, status)
-            path_pair_id = remote.path_pair_id if remote is not None else \
-                local.path_pair_id if local is not None else \
-                getattr(status, "path_pair_id", None) if status is not None else None
-            inventory = self.__local_inventory.get(path_pair_id)
-            details: dict[str, object] = {
-                "schema": self.__MIXED_ROOT_TRACE_SCHEMA,
-                "version": 1,
-                "decision_kind": decision_kind,
-                "outcome": "accepted" if outcome else "rejected",
-                "reason": reason,
-                "presence": {
-                    "root": remote is not None,
-                    "local": local is not None,
-                    "status": status is not None,
-                },
-                "type_relation": type_relations,
-                "freshness": freshness,
-                "counts": counts,
-                "size_relation": self.__mixed_root_size_relation(remote, local),
-                "scope": freshness["scope"],
-                "versions": {
-                    "model": "unknown",
-                    "inventory": self.__local_inventory.revision
-                    if inventory is not None else "unknown",
-                    "cycle": self.__stop_resume_trace_cycle_id
-                    if self.__stop_resume_trace_cycle_id is not None else "unknown",
-                },
-            }
-            # Context/version fields are useful evidence but must not turn a
-            # stable decision into a new event on every scan cycle.
-            decision_signature = json.dumps({
-                "decision_kind": decision_kind,
-                "outcome": details["outcome"],
-                "reason": reason,
-                "presence": details["presence"],
-                "type_relation": type_relations,
-                "counts": counts,
-                "size_relation": details["size_relation"],
-            }, sort_keys=True, separators=(",", ":"))
-            signature_key = ("mixed-root:" + correlation, stage)
-            previous = self.__stop_resume_trace_last_signatures.get(signature_key)
-            unchanged_retained = previous == "retained:" + decision_signature
-            changed_result = previous is not None and not unchanged_retained
-            if outcome and not changed_result:
-                self.__remember_trace_signature(signature_key, decision_signature, True)
-                return
-
-            breadcrumb = self.__stop_resume_trace_breadcrumb
-            if breadcrumb is None or not callable(getattr(breadcrumb, "record", None)):
-                self.__remember_trace_signature(signature_key, decision_signature, True)
-                return
-            record_outcome = breadcrumb.record(
-                "model_builder",
-                "mixed_root_decision",
-                details,
-                stage=stage,
-                event_type="diagnostic",
-                category=self.__MIXED_ROOT_TRACE_CATEGORY,
-                level="info",
-                corr_id=correlation,
-                trace_scope="aggregate",
-                # Include the opaque root and stage so a different root or
-                # decision stage cannot coalesce this evidence accidentally.
-                _coalesce_key=opaque_trace_correlation(
-                    "{}|{}|{}".format(correlation, stage, decision_signature),
-                ),
-            )
-            self.__remember_trace_signature(
-                signature_key,
-                decision_signature,
-                record_outcome == "retained",
-            )
-        except Exception:
-            self.logger.debug("Ignoring mixed-root breadcrumb failure", exc_info=True)
-
     def __record_model_presentation_anomaly(self, model_file: ModelFile) -> None:
         """Emit identity-free evidence for a raw/visible or root/child split."""
         if not self.__is_model_presentation_trace_enabled():
@@ -1494,157 +1279,11 @@ class ModelBuilder:
         except Exception:
             self.logger.debug("Ignoring model presentation breadcrumb failure", exc_info=True)
 
-    @staticmethod
-    def __root_trace_reason(
-            remote_present: bool, local_present: bool, type_mismatch: bool,
-            presentation_coverage: bool, strict_lifecycle_proof: bool,
-            explicit_stop: bool, marker_present: bool, move_failed: bool,
-            transfer_hint_present: bool,
-            collision_count: int, unmatched_staging_count: int,
-    ) -> str:
-        """Return a bounded reason enum for a default-root diagnostic."""
-        if type_mismatch:
-            return "type_mismatch"
-        if not remote_present:
-            return "remote_absent"
-        if not local_present:
-            return "local_absent"
-        if explicit_stop:
-            return "explicit_stop"
-        if move_failed:
-            return "move_failed"
-        if collision_count:
-            return "staging_collision"
-        if unmatched_staging_count:
-            return "unmatched_staging"
-        if not presentation_coverage:
-            return "presentation_coverage_incomplete"
-        if not strict_lifecycle_proof:
-            return "strict_lifecycle_unproven"
-        if marker_present:
-            return "lifecycle_marker"
-        if transfer_hint_present:
-            return "transfer_hint"
-        return "ordinary_default"
-
     def __has_root_lifecycle_marker(self, file_id: str) -> bool:
         return (
             file_id in (self.__downloaded_files or ()) or file_id in self.__final_move_succeeded_files
             or file_id in self.__extracted_files or file_id in self.__move_failed_files
         )
-
-    def __trace_root_coverage_and_promotion(
-            self, inputs: RootRenderInput, row: ModelFile, initial: ModelFile.State,
-            completion: RootCompletion, coverage: RootCoverageObservation,
-    ) -> None:
-        try:
-            file_id, remote, local, status = inputs
-            counts = coverage.mixed_counts()
-            self.__record_mixed_root_decision(
-                file_id, "coverage", row.complete_local_coverage, remote, local, status, counts,
-            )
-            if initial in (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING, ModelFile.State.QUEUED):
-                promoted = row.state == ModelFile.State.DOWNLOADED
-                reason = None if promoted else rejected_root_promotion(
-                    initial, completion, explicitly_stopped=row.explicitly_stopped,
-                )
-                self.__record_mixed_root_decision(
-                    file_id, "promotion", promoted, remote, local, status, counts, reason,
-                )
-        except Exception:
-            self.logger.debug("Ignoring root coverage breadcrumb failure", exc_info=True)
-
-    def __record_root_default_decision(
-            self,
-            inputs: RootRenderInput,
-            row: ModelFile,
-            coverage: RootCoverageObservation,
-            *,
-            transfer_hint_present: bool,
-    ) -> None:
-        """Emit bounded, private evidence for an ordinary root decision."""
-        try:
-            file_id, remote, local, status = inputs
-            marker_present = self.__has_root_lifecycle_marker(file_id)
-            strict_lifecycle_proof = coverage.effective_tree_proof
-            root_state = self.__state_category(row)
-            move_failed = root_state == "move_failed" or file_id in self.__move_failed_files
-            presentation_coverage = row.complete_local_coverage
-            is_stopped = row.explicitly_stopped
-            if (presentation_coverage and strict_lifecycle_proof and not is_stopped
-                    and not move_failed and not marker_present):
-                return
-            remote_present = remote is not None
-            local_present = local is not None
-            type_mismatch = coverage.type_mismatch or (
-                remote is not None and local is not None and remote.is_dir != local.is_dir
-            ) or (
-                status is not None and remote is not None and
-                (status.type == LftpJobStatus.Type.MIRROR) != remote.is_dir
-            ) or (
-                status is not None and local is not None and
-                (status.type == LftpJobStatus.Type.MIRROR) != local.is_dir
-            )
-            collision_count = coverage.collision
-            unmatched_staging_count = coverage.unmatched_staging
-            reason = self.__root_trace_reason(
-                remote_present,
-                local_present,
-                type_mismatch,
-                presentation_coverage,
-                strict_lifecycle_proof,
-                is_stopped,
-                marker_present,
-                move_failed,
-                transfer_hint_present,
-                collision_count,
-                unmatched_staging_count,
-            )
-            correlation = opaque_trace_correlation(file_id)
-            details: dict[str, object] = {
-                "schema": "model_builder.root_default_decision.v2",
-                "reason": reason,
-                "presence": {
-                    "remote": remote_present,
-                    "local": local_present,
-                    "status": status is not None,
-                },
-                "type": {
-                    "mismatch": type_mismatch,
-                },
-                "coverage": {
-                    "presentation": presentation_coverage,
-                    "effective_tree_proof": strict_lifecycle_proof,
-                    "remote_leaves_present": coverage.remote_leaves > 0,
-                    "covered_remote_leaves_present": coverage.covered_remote_leaves > 0,
-                },
-                "lifecycle": {
-                    "explicit_stop": is_stopped,
-                    "marker_present": marker_present,
-                    "move_failed": move_failed,
-                    "transfer_hint_present": transfer_hint_present,
-                },
-                "staging": {
-                    "collision": collision_count > 0,
-                    "unmatched": unmatched_staging_count > 0,
-                },
-                "root_state": root_state,
-            }
-            breadcrumb = self.__stop_resume_trace_breadcrumb
-            if breadcrumb is not None:
-                breadcrumb.record(
-                    "model_builder",
-                    "root_default_decision",
-                    details,
-                    stage="model_root_default_decision",
-                    event_type="diagnostic",
-                    category="queue.exclusion",
-                    level="info",
-                    corr_id=correlation,
-                    trace_scope="flow",
-                )
-        except Exception:
-            self.logger.debug("Ignoring root default decision breadcrumb failure", exc_info=True)
 
     def __record_lifecycle_persist_breadcrumb(
             self, event: str, model_file: ModelFile, details: dict[str, object],
@@ -2219,12 +1858,7 @@ class ModelBuilder:
             self, signature_key: tuple[str, str], signature: str, retained: bool,
     ) -> None:
         """Bound signature bookkeeping; only retained entries suppress retries."""
-        self.__stop_resume_trace_last_signatures[signature_key] = (
-            "retained:" if retained else "enqueued:"
-        ) + signature
-        self.__stop_resume_trace_last_signatures.move_to_end(signature_key)
-        while len(self.__stop_resume_trace_last_signatures) > self.__STOP_RESUME_TRACE_SIGNATURE_CACHE_SIZE:
-            self.__stop_resume_trace_last_signatures.popitem(last=False)
+        self.__stop_resume_trace_last_signatures.remember(signature_key, signature, retained)
 
     def __trace_target_arbitration(self,
                                    model_file: ModelFile,
@@ -4222,7 +3856,7 @@ class ModelBuilder:
         partial.__stop_resume_trace_cycle_context = dict(self.__stop_resume_trace_cycle_context)
         partial.__stop_resume_trace_breadcrumb = self.__stop_resume_trace_breadcrumb
         partial.__numeric_progress_trace = getattr(self, "_ModelBuilder__numeric_progress_trace", None)
-        partial.__stop_resume_trace_last_signatures = OrderedDict(self.__stop_resume_trace_last_signatures)
+        partial.__stop_resume_trace_last_signatures = TraceSignatureHistory(self.__stop_resume_trace_last_signatures)
         partial.__stop_resume_trace_last_enabled = self.__stop_resume_trace_last_enabled
         partial.__model_publication_trace_last_enabled = self.__model_publication_trace_last_enabled
         partial.__model_publication_trace_epoch = self.__model_publication_trace_epoch
@@ -6291,9 +5925,9 @@ class ModelBuilder:
         # Model publication is a high-volume diagnostic. Snapshot its explicit
         # opt-in once so a disabled build does not enter per-node trace code.
         model_publication_trace_enabled = self.__is_model_publication_trace_enabled()
-        trace_mixed_root = self.__is_mixed_root_trace_enabled()
-        trace_root_default = _breadcrumb_effectively_enabled(
-            self.__stop_resume_trace_breadcrumb, "queue.exclusion", "info",
+        root_trace = RootDecisionTrace.begin(
+            self.__stop_resume_trace_breadcrumb, self.__stop_resume_trace_last_signatures,
+            self.__local_inventory, self.__stop_resume_trace_cycle_id,
         )
         input_witness = self.__begin_input_witness(diagnostic_target_root_ids)
         private_selection = None
@@ -6342,7 +5976,7 @@ class ModelBuilder:
             # retains its separate staging-root size fallback.
             child_sources = ChildSourcePlan(
                 remote, local, root_path=name, pair_id=path_pair_id, active=self.__active_files,
-                observe_coverage=trace_mixed_root or trace_root_default,
+                observe_coverage=root_trace is not None,
             )
             local_origin, collided = child_sources.local_origin()
             if collided:
@@ -6404,12 +6038,17 @@ class ModelBuilder:
                     file_id, status.file_id if status is not None else model_file.file_id,
                 )
             arbitration_source = completion_projection.arbitration_source or transfer.source
-            coverage_trace = child_sources.coverage_observation
-            if trace_mixed_root and coverage_trace is not None:
-                self.__trace_root_coverage_and_promotion(
-                    root_input, model_file, completion_projection.initial_state, completion_projection.completion,
-                    coverage_trace,
+            root_observation = None
+            if root_trace is not None and child_sources.coverage_observation is not None:
+                root_observation = root_trace.observe(
+                    root_input, child_sources.coverage_observation,
+                    presentation_coverage=model_file.complete_local_coverage, explicitly_stopped=is_stopped,
                 )
+                if root_observation is not None:
+                    root_observation.coverage(self.__stop_resume_trace_breadcrumb)
+                    root_observation.promotion(
+                        self.__stop_resume_trace_breadcrumb, completion_projection, model_file.state,
+                    )
             awaiting_child_placement = credit_independent_stage_placement(
                 model_file, remote, staged=local_origin == "staging",
                 placement_blocked=(
@@ -6442,10 +6081,12 @@ class ModelBuilder:
             self.__apply_current_child_presentation(model_file)
             if input_witness is not None:
                 input_witness.record_root(root_witness, model_file)
-            if self.__is_stop_resume_trace_enabled("queue.exclusion", "info") and coverage_trace is not None:
-                self.__record_root_default_decision(
-                    root_input, model_file, coverage_trace,
-                    transfer_hint_present=status is not None or transfer.displayed is not None,
+            if self.__is_stop_resume_trace_enabled(ROOT_DEFAULT_CATEGORY, "info") and root_observation is not None:
+                root_observation.default(
+                    self.__stop_resume_trace_breadcrumb, model_file.state,
+                    lifecycle_marker=self.__has_root_lifecycle_marker(file_id),
+                    move_failed_marker=file_id in self.__move_failed_files,
+                    transfer_hint=status is not None or transfer.displayed is not None,
                 )
             model_file.is_stoppable = self.__is_stoppable_model_file(
                 model_file,
