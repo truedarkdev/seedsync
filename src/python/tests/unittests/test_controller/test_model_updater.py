@@ -6723,6 +6723,7 @@ class TestModelUpdater(unittest.TestCase):
                 status=SimpleNamespace(controller=status, server=SimpleNamespace()),
                 breadcrumb_trace=SimpleNamespace(
                     is_effectively_enabled=lambda category, level="info": True,
+                    record=lambda *args, **kwargs: None,
                 ),
             ),
             logger=MagicMock(),
