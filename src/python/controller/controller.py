@@ -5138,16 +5138,22 @@ class Controller:
     ) -> int:
         """Apply the shared metadata transition after a confirmed local delete."""
         self.__advance_transfer_lifecycle(file_id)
-        confirm_local_delete = getattr(
-            getattr(self, "_Controller__updater", None), "confirm_local_delete", None,
-        )
-        if callable(confirm_local_delete):
-            confirm_local_delete(file_id, path_pair_id)
+        updater = getattr(self, "_Controller__updater", None)
+        scan_cut = None
+        if isinstance(updater, ModelUpdater) and getattr(self, "_Controller__progressive_joint_mode", False):
+            scan_cut = updater.confirm_local_delete_cut(file_id, path_pair_id)
+        else:
+            confirm_local_delete = getattr(updater, "confirm_local_delete", None)
+            if callable(confirm_local_delete):
+                confirm_local_delete(file_id, path_pair_id)
         confirm_local_deletions = getattr(
             self.__model_builder, "confirm_local_deletions", None,
         )
         if callable(confirm_local_deletions):
-            confirm_local_deletions({file_id})
+            if scan_cut is None:
+                confirm_local_deletions({file_id})
+            else:
+                confirm_local_deletions({file_id}, scan_cut=scan_cut)
         self._clear_move_retry_state(file_id)
         self.__consume_pending_completion_transaction(file_id)
         self.__persist.final_move_succeeded_file_names.discard(file_id)

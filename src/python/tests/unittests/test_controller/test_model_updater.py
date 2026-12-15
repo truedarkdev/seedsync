@@ -919,11 +919,11 @@ class TestModelUpdater(unittest.TestCase):
             )
             updater = ModelUpdater(controller)
             file_id = ModelFile.build_file_id("example-root/payload.bin", "pair")
-            self.assertTrue(updater.confirm_local_delete(file_id, "pair"))
+            self.assertIs(updater.confirm_local_delete(file_id, "pair"), True)
             children = accumulator.snapshot()[("pair", "example-root")].iter_children()
             self.assertEqual({"keep.bin"}, {child.name for child in children})
             controller._Controller__local_scan_process.generation = None
-            self.assertFalse(updater.confirm_local_delete(file_id, "pair"))
+            self.assertIs(updater.confirm_local_delete(file_id, "pair"), False)
             controller._Controller__local_scan_process.generation = 8
             controller._Controller__local_scan_process.session_token = None
             self.assertFalse(updater.confirm_local_delete(file_id, "pair"))
@@ -8581,7 +8581,6 @@ class TestModelUpdater(unittest.TestCase):
         )
         builder.build_progressive_roots = MagicMock(wraps=builder.build_progressive_roots)
         builder.build_model = MagicMock(wraps=builder.build_model)
-        builder.set_local_files = MagicMock(wraps=builder.set_local_files)
         builder.set_remote_files = MagicMock(wraps=builder.set_remote_files)
         local_map_before = builder._ModelBuilder__local_files_by_pair
         local_roots_before = {
@@ -8592,8 +8591,9 @@ class TestModelUpdater(unittest.TestCase):
             for pair_id, roots in local_roots_before.items()
             for root in roots.values()
         }
-        local_proofs_before = builder._ModelBuilder__local_root_scan_proofs
-        local_proof_values_before = dict(local_proofs_before)
+        local_proof_values_before = {
+            key: builder.local_root_scan_proof_generation(key) for key in local_roots_by_id_before
+        }
         cached_model_before = builder._ModelBuilder__cached_model
         dirty_before = builder.has_changes()
         model_version_before = model.version
@@ -8602,18 +8602,14 @@ class TestModelUpdater(unittest.TestCase):
         builder.build_authoritative_pair_roots.assert_not_called()
         builder.build_progressive_roots.assert_not_called()
         builder.build_model.assert_not_called()
-        builder.set_local_files.assert_called_once()
         builder.set_remote_files.assert_not_called()
-        local_roots_by_id_incoming = {
-            ModelFile.build_file_id(root.name, root.path_pair_id): root
-            for root in builder.set_local_files.call_args.args[0]
-        }
-        self.assertEqual(set(local_roots_by_id_before), set(local_roots_by_id_incoming))
         for file_id, root in local_roots_by_id_before.items():
-            self.assertIs(root, local_roots_by_id_incoming[file_id])
+            self.assertIs(root, builder.get_local_source_root(file_id))
         self.assertIs(local_map_before, builder._ModelBuilder__local_files_by_pair)
         self.assertEqual(local_roots_before, builder._ModelBuilder__local_files_by_pair)
-        self.assertEqual(local_proof_values_before, builder._ModelBuilder__local_root_scan_proofs)
+        self.assertEqual(local_proof_values_before, {
+            key: builder.local_root_scan_proof_generation(key) for key in local_roots_by_id_before
+        })
         self.assertIs(cached_model_before, builder._ModelBuilder__cached_model)
         self.assertEqual(dirty_before, builder.has_changes())
         self.assertFalse(dirty_before)
@@ -18751,16 +18747,13 @@ class TestModelUpdater(unittest.TestCase):
                 "builder": "match", "expected": "not_checked",
             }, stale["local_root_proof_checks"])
 
-            class RaisingProofMap(dict):
-                def get(self, key, default=None):
-                    raise RuntimeError("proof lookup unavailable")
-
             process.generation = 4
             adopt_proof()
-            saved_proofs = builder._ModelBuilder__local_root_scan_proofs
-            builder._ModelBuilder__local_root_scan_proofs = RaisingProofMap(saved_proofs)
             controller._lftp_status.next_poll_at = None
-            updater.update()
+            with patch.object(
+                    builder._ModelBuilder__local_sources, "proof", side_effect=RuntimeError("proof lookup unavailable"),
+            ):
+                updater.update()
             failed = wakes()[-1]["details"]
             self.assertTrue(failed["local_root_proof_checker_available"])
             self.assertEqual("unknown", failed["local_root_proof_result"])
@@ -18768,7 +18761,6 @@ class TestModelUpdater(unittest.TestCase):
                 "entry": "unknown", "run": "unknown", "generation": "unknown",
                 "builder": "unknown", "expected": "not_checked",
             }, failed["local_root_proof_checks"])
-            builder._ModelBuilder__local_root_scan_proofs = saved_proofs
 
             original_record = trace.record
             rejected_wakes = []

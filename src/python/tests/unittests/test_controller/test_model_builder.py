@@ -2167,7 +2167,7 @@ class TestModelBuilder(unittest.TestCase):
                     self.assertTrue(any(reason == MODEL_BUILDER_INVALIDATION_LOCAL_FILES and
                         affected == frozenset({root_id}) for reason, affected in tokens.values()))
                 else:
-                    self.assertNotIn(root_id, builder._ModelBuilder__local_root_scan_proofs)
+                    self.assertIsNone(builder.local_root_scan_proof_generation(root_id))
                 self.assertEqual(0, publish(0, 2).transferred_size)
 
     def test_changed_checkpoint_leaf_does_not_rearm_unchanged_sibling_coverage(self):
@@ -2842,9 +2842,12 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_remote_files(roots)
         self.model_builder.set_local_files(local_roots)
         self.model_builder.set_lftp_statuses(statuses)
-        for name in ("_ModelBuilder__local_files_by_pair", "_ModelBuilder__remote_files_by_pair"):
-            buckets = getattr(self.model_builder, name)
-            setattr(self.model_builder, name, {pair: IndexedSources(sources) for pair, sources in buckets.items()})
+        local = self.model_builder._ModelBuilder__local_sources
+        local.buckets = {pair: IndexedSources(sources) for pair, sources in local.buckets.items()}
+        remote = self.model_builder._ModelBuilder__remote_files_by_pair
+        self.model_builder._ModelBuilder__remote_files_by_pair = {
+            pair: IndexedSources(sources) for pair, sources in remote.items()
+        }
 
         selected = {status.file_id for status in statuses}
         partial = self.model_builder.build_active_transfer_roots(selected).model
@@ -13314,15 +13317,13 @@ class TestModelBuilder(unittest.TestCase):
         }, absent)
         self.assertFalse(builder.has_current_local_root_scan_proof(file_id, "private-session", 4))
 
-        proofs = builder._ModelBuilder__local_root_scan_proofs
-        proofs[file_id] = ("private-session",)
-        self.assertIsNone(builder.local_root_scan_proof_generation(file_id))
-        malformed = builder.local_root_scan_proof_comparison_details(file_id, "private-session", 4)
-        self.assertEqual("malformed", malformed["entry"])
-        self.assertEqual("unknown", malformed["run"])
-        self.assertFalse(builder.has_current_local_root_scan_proof(file_id, "private-session", 4))
+        with patch.object(builder, "_ModelBuilder__local_root_proof", return_value=("private-session",)):
+            self.assertIsNone(builder.local_root_scan_proof_generation(file_id))
+            malformed = builder.local_root_scan_proof_comparison_details(file_id, "private-session", 4)
+            self.assertEqual("malformed", malformed["entry"])
+            self.assertEqual("unknown", malformed["run"])
+            self.assertFalse(builder.has_current_local_root_scan_proof(file_id, "private-session", 4))
 
-        proofs.pop(file_id)
         builder.adopt_local_root_scan_sources({file_id: (root, "private-session", 4)})
         self.assertEqual(4, builder.local_root_scan_proof_generation(file_id))
         matched = builder.local_root_scan_proof_comparison_details(
@@ -13335,16 +13336,12 @@ class TestModelBuilder(unittest.TestCase):
         self.assertTrue(builder.has_current_local_root_scan_proof(
             file_id, "private-session", 4, expected_source=root,
         ))
-        proofs = builder._ModelBuilder__local_root_scan_proofs
-        proofs[file_id] = ("private-session", True, root)
-        self.assertIsNone(builder.local_root_scan_proof_generation(file_id))
-        proofs[file_id] = ("private-session", 2**63, root)
-        self.assertIsNone(builder.local_root_scan_proof_generation(file_id))
-        proofs[file_id] = (None, 4, root)
-        self.assertIsNone(builder.local_root_scan_proof_generation(file_id))
-        proofs[file_id] = ("private-session", 4, object())
-        self.assertIsNone(builder.local_root_scan_proof_generation(file_id))
-        proofs[file_id] = ("private-session", 4, root)
+        for invalid in (
+            ("private-session", True, root), ("private-session", 2**63, root),
+            (None, 4, root), ("private-session", 4, object()),
+        ):
+            with patch.object(builder, "_ModelBuilder__local_root_proof", return_value=invalid):
+                self.assertIsNone(builder.local_root_scan_proof_generation(file_id))
         self.assertEqual("mismatch", builder.local_root_scan_proof_comparison_details(
             file_id, "other-session", 4,
         )["run"])
@@ -13352,15 +13349,13 @@ class TestModelBuilder(unittest.TestCase):
             file_id, "private-session", 5,
         )["generation"])
 
-        replacement = SystemFile("private-root", 4, True)
+        replacement = SystemFile("private-root", 5, True)
         replacement.path_pair_id = "pair-a"
-        builder._ModelBuilder__local_files_by_pair["pair-a"][file_id] = replacement
-        stale_source = builder.local_root_scan_proof_comparison_details(file_id, "private-session", 4)
-        self.assertEqual("mismatch", stale_source["builder"])
+        builder.set_local_files([replacement])
+        self.assertEqual("absent", builder.local_root_scan_proof_comparison_details(
+            file_id, "private-session", 4,
+        )["entry"])
         self.assertFalse(builder.has_current_local_root_scan_proof(file_id, "private-session", 4))
-        self.assertEqual("mismatch", builder.local_root_scan_proof_comparison_details(
-            file_id, "private-session", 4, expected_source=replacement,
-        )["expected"])
 
     def test_local_source_adoption_trace_emits_root_proof_only_after_binding(self):
         builder = ModelBuilder()
@@ -13454,10 +13449,8 @@ class TestModelBuilder(unittest.TestCase):
                 file_id: (equal_replacement, session_token, generation),
             })
 
-        # The two root/descendant equality calls belong to the existing source
-        # replacement and proof-binding predicates; the diagnostic comparison
-        # must add no further recursive equality call.
-        self.assertEqual({"root": 2, "descendant": 2}, equality_calls)
+        # Source comparison happens once; the admitted identity binds the proof.
+        self.assertEqual({"root": 1, "descendant": 1}, equality_calls)
         self.assertTrue(builder.has_current_local_root_scan_proof(
             file_id, session_token, generation, expected_source=equal_replacement,
         ))

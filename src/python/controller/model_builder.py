@@ -89,6 +89,7 @@ from .input_arbitration_witness import (
     InputArbitrationWitness, InputWitnessSources, InputWitnessTelemetry, RootInputWitness,
 )
 from .local_library_inventory import LocalInventory, LocalLibraryInventory
+from .local_scan_sources import LocalRootProof, LocalScanSources, LocalScanToken, SourceBuckets
 from .mirror_final_credit import MirrorFinalCredit
 from .pending_completion_floor import completion_job_identity
 from .recent_transfer_evidence import (
@@ -258,7 +259,7 @@ class ModelBuilder:
         # pair merely to discover removals.  These are the only local/remote
         # source maps; full reconciliation deliberately flattens them at its
         # existing global-build boundary.
-        self.__local_files_by_pair: dict[Optional[str], dict[str, SystemFile]] = {}
+        self.__local_sources = LocalScanSources()
         # Verified current-process final publications, used only for rendering
         # while local scan authority catches up; never used by move proofs.
         self.__transient_final_sources: dict[str, SystemFile] = {}
@@ -295,7 +296,6 @@ class ModelBuilder:
         self.__move_failed_files: set[str] = set()
         self.__final_move_succeeded_files: set[str] = set()
         self.__unknown_local_path_pair_ids: set[Optional[str]] = set()
-        self.__local_root_scan_proofs: dict[str, tuple[str, int, SystemFile]] = {}
         self.__mirror_final_credit = MirrorFinalCredit()
         self.__verified_staged_placement_views: OrderedDict[str, tuple[SystemFile, SystemFile, str]] = OrderedDict()
         # This is only the input key for the cached render; proof eligibility
@@ -412,8 +412,15 @@ class ModelBuilder:
             for file_id, file in files.items()
         }
 
+    @property
+    def __local_files_by_pair(self) -> SourceBuckets:
+        return self.__local_sources.buckets
+
     def __local_file(self, file_id: str) -> Optional[SystemFile]:
-        return self.__local_files_by_pair.get(self.__file_id_path_pair_id(file_id), {}).get(file_id)
+        return self.__local_sources.get(self.__file_id_path_pair_id(file_id), file_id)
+
+    def __local_root_proof(self, file_id: str) -> LocalRootProof | None:
+        return self.__local_sources.proof(self.__file_id_path_pair_id(file_id), file_id)
 
     def __remote_file(self, file_id: str) -> Optional[SystemFile]:
         return self.__remote_files_by_pair.get(self.__file_id_path_pair_id(file_id), {}).get(file_id)
@@ -2069,101 +2076,85 @@ class ModelBuilder:
             verified_mirror_subset=verified_mirror_subset, mirror_stage_floor=mirror_stage_floor,
         )
 
-    def adopt_local_root_scan_sources(self, sources: object) -> None:
-        """Adopt current root data and bind directory proofs to exact source objects."""
-        # Clear first so a failed bucket update cannot leave proof attached to
-        # a retained source from an earlier scan generation.
-        previous_proofs = self.__local_root_scan_proofs
-        self.__local_root_scan_proofs = {}
-        accepted: dict[str, tuple[SystemFile, str, int]] = {}
-        if isinstance(sources, dict):
-            for file_id, source in sources.items():
-                if not isinstance(file_id, str) or not isinstance(source, tuple) or len(source) != 3:
-                    continue
-                root, session_token, generation = source
-                if not isinstance(root, SystemFile) or \
-                        not isinstance(session_token, str) or type(generation) is not int or generation < 0 or \
-                        ModelFile.build_file_id(root.name, root.path_pair_id) != file_id:
-                    continue
-                accepted[file_id] = (root, session_token, generation)
-
-        previous_local = self.__local_files_by_pair
-        # A published pair can already own all these roots. Rebind the proofs
-        # directly and keep the global merge for new sources and legacy aliases.
-        if not accepted or None in previous_local or any(
-                previous_local.get(root.path_pair_id, {}).get(file_id) is not root
-                for file_id, (root, _, _) in accepted.items()):
-            roots_by_id = {
-                ModelFile.build_file_id(root.name, root.path_pair_id): root
-                for root in self.local_source_roots_snapshot()
-            }
-            roots_by_id.update({file_id: source[0] for file_id, source in accepted.items()})
-            self.set_local_files(list(roots_by_id.values()))
-        committed_local = self.__local_files_by_pair
-
-        bound_proofs: dict[str, tuple[str, int, SystemFile]] = {}
-        for file_id, (scanned_root, session_token, generation) in accepted.items():
-            adopted_root = self.__local_file(file_id)
-            if adopted_root is not scanned_root and isinstance(adopted_root, SystemFile) and adopted_root == scanned_root:
-                # Equal scan contents preserve semantic caches, but the proof
-                # must own this generation's actual accepted source object.
-                self.__local_files_by_pair[scanned_root.path_pair_id][file_id] = scanned_root
-                adopted_root = scanned_root
-            if isinstance(adopted_root, SystemFile) and adopted_root.is_dir and adopted_root is scanned_root:
-                bound_proofs[file_id] = (session_token, generation, adopted_root)
-        self.__local_root_scan_proofs = bound_proofs
+    def adopt_local_root_scan_sources(
+            self, sources: object, *,
+            completed_pair_token: Callable[[Optional[str]], tuple[str, int] | None] | None = None,
+    ) -> None:
+        """Adopt exact Local sources and invalidate consumers of changed scan proof."""
+        trace_enabled = _breadcrumb_effectively_enabled(
+            self.__stop_resume_trace_breadcrumb, "scan.root_shape", "info",
+        )
+        cached_authority = self.__cached_model_local_scan_authority
         try:
-            trace_enabled = bool(bound_proofs) and _breadcrumb_effectively_enabled(
-                self.__stop_resume_trace_breadcrumb, "scan.root_shape", "info",
+            adoption = self.__local_sources.adopt(
+                sources, publish_sources=self.__publish_adopted_local_sources,
+                observe_proof_changes=trace_enabled or (self.__cached_model is not None and cached_authority is not None),
+                completed_pair_token=completed_pair_token,
             )
         except Exception:
-            trace_enabled = False
-        cached_authority = self.__cached_model_local_scan_authority
-        changed_proof_ids = set()
-        if trace_enabled or (self.__cached_model is not None and cached_authority is not None):
-            for file_id in set(previous_proofs).union(bound_proofs):
-                previous_proof = previous_proofs.get(file_id)
-                bound_proof = bound_proofs.get(file_id)
-                if previous_proof is None or bound_proof is None:
-                    changed = previous_proof is not bound_proof
-                else:
-                    changed = previous_proof[0] != bound_proof[0] or \
-                        previous_proof[1] != bound_proof[1] or previous_proof[2] is not bound_proof[2]
-                if changed:
-                    changed_proof_ids.add(file_id)
-        if self.__cached_model is not None and cached_authority is not None and changed_proof_ids:
-            reconciled_remote_ids = cached_authority[2]
-            proof_changed_for_eligible_pair = any(
-                (proof := proof_map.get(file_id)) is not None and
-                proof[2].path_pair_id in self.__unknown_local_path_pair_ids and
-                proof[2].path_pair_id in reconciled_remote_ids
-                for file_id in changed_proof_ids
-                for proof_map in (previous_proofs, bound_proofs)
-            )
-            if proof_changed_for_eligible_pair:
-                # A same-content scan can rebind or clear the exact proof
-                # source without changing the local tree value. Do not keep
-                # a cached merge whose proof was tied to that older object.
-                self.__invalidate_cache(
-                    MODEL_BUILDER_INVALIDATION_LOCAL_FILES,
-                    affected_file_ids=changed_proof_ids,
-                )
-        if changed_proof_ids and trace_enabled:
-            changed_pair_ids = set()
-            for file_id in changed_proof_ids:
-                for proof in (previous_proofs.get(file_id), bound_proofs.get(file_id)):
-                    if isinstance(proof, tuple) and len(proof) == 3 and isinstance(proof[2], SystemFile):
-                        changed_pair_ids.add(proof[2].path_pair_id)
-            incoming_proof_roots: dict[Optional[str], dict[str, SystemFile]] = {}
-            for file_id, (root, _, _) in accepted.items():
-                if root.path_pair_id in changed_pair_ids:
-                    incoming_proof_roots.setdefault(root.path_pair_id, {})[file_id] = root
+            self.__local_sources.revoke_proofs()
+            if self.__cached_model is not None and cached_authority is not None:
+                self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES)
+            raise
+        if self.__cached_model is not None and cached_authority is not None:
+            affected = {
+                file_id
+                for pair, file_ids in adoption.changed_proofs.items()
+                if pair in self.__unknown_local_path_pair_ids and pair in cached_authority[2]
+                for file_id in file_ids
+            }
+            if affected:
+                self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=affected)
+        if trace_enabled and adoption.changed_proofs and any(
+            root.is_dir for roots in adoption.incoming.values() for root in roots.values()
+        ):
+            pairs = adoption.changed_proofs
             self.__record_local_source_adoption(
-                {pair_id: previous_local.get(pair_id, {}) for pair_id in changed_pair_ids},
-                {pair_id: incoming_proof_roots.get(pair_id, {}) for pair_id in changed_pair_ids},
-                {pair_id: committed_local.get(pair_id, {}) for pair_id in changed_pair_ids},
+                {pair: adoption.previous.get(pair, {}) for pair in pairs},
+                {pair: adoption.incoming.get(pair, {}) for pair in pairs},
+                {pair: self.__local_files_by_pair.get(pair, {}) for pair in pairs},
                 "root_scan_proof_adoption",
             )
+
+    def __publish_adopted_local_sources(
+            self, previous: SourceBuckets, removed: SourceBuckets, added: SourceBuckets,
+    ) -> None:
+        """Publish Builder-owned dependency changes for the roots already adopted."""
+        changed_pairs = removed.keys() | added.keys()
+        if None in previous or None in self.__local_files_by_pair:
+            self.__refresh_source_name_counts()
+            self.__refresh_local_root_name_counts()
+        else:
+            for pair in changed_pairs:
+                old, new = removed.get(pair, {}), added.get(pair, {})
+                remote = self.__remote_files_by_pair.get(pair, {})
+                for file_id in old.keys() | new.keys():
+                    before, after = old.get(file_id), new.get(file_id)
+                    if before is not None:
+                        self.__adjust_local_root_name_count(before, pair, -1)
+                    if after is not None:
+                        self.__adjust_local_root_name_count(after, pair, 1)
+                    if file_id not in remote and (before is None) != (after is None):
+                        source = before if before is not None else after
+                        assert source is not None
+                        count = self.__source_name_counts.get(source.name, 0) + (1 if after is not None else -1)
+                        if count > 0:
+                            self.__source_name_counts[source.name] = count
+                        else:
+                            self.__source_name_counts.pop(source.name, None)
+                    self.__update_status_only_name_count(file_id)
+                    self.__update_active_only_name_count(file_id)
+            self.__mirror_final_credit.forget_missing(self.__local_file, self.__remote_file)
+        changed_checkpoints = self.__changed_checkpoint_leaf_ids(
+            removed, added, self.__remote_files_by_pair, sources_already_compared=True,
+        )
+        self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=changed_checkpoints)
+        self.__record_local_source_adoption(
+            {pair: previous.get(pair, {}) for pair in changed_pairs},
+            {pair: self.__local_files_by_pair.get(pair, {}) for pair in changed_pairs},
+            {pair: self.__local_files_by_pair.get(pair, {}) for pair in changed_pairs},
+            "local_files_set",
+        )
 
     def has_current_regular_local_root_source(self, file_id: str, expected_source: SystemFile) -> bool:
         """Check the exact adopted regular source; grants no directory/Queue proof."""
@@ -2175,17 +2166,14 @@ class ModelBuilder:
             *, expected_source: Optional[SystemFile] = None,
     ) -> bool:
         """Check scanner token and exact builder-owned source for one root proof."""
-        proof = self.__local_root_scan_proofs.get(file_id)
-        return isinstance(session_token, str) and type(generation) is int and generation >= 0 and \
-            isinstance(proof, tuple) and len(proof) == 3 and \
-            proof[0] == session_token and proof[1] == generation and \
-            self.__local_file(file_id) is proof[2] and \
-            (expected_source is None or proof[2] is expected_source)
+        return self.__local_sources.has_proof(
+            self.__file_id_path_pair_id(file_id), file_id, session_token, generation, expected_source,
+        )
 
     def local_root_scan_proof_generation(self, file_id: str) -> Optional[int]:
         """Read a bounded stored proof generation for optional diagnostics only."""
         try:
-            proof = self.__local_root_scan_proofs.get(file_id)
+            proof = self.__local_root_proof(file_id)
         except Exception:
             return None
         if not isinstance(proof, tuple) or len(proof) != 3 or \
@@ -2204,12 +2192,11 @@ class ModelBuilder:
             "entry": "unknown", "run": "unknown", "generation": "unknown",
             "builder": "unknown", "expected": "not_checked" if expected_source is None else "unknown",
         }
-        missing = object()
         try:
-            proof = self.__local_root_scan_proofs.get(file_id, missing)
+            proof = self.__local_root_proof(file_id)
         except Exception:
             return details
-        if proof is missing:
+        if proof is None:
             details["entry"] = "absent"
             if expected_source is None:
                 details["expected"] = "not_checked"
@@ -3286,7 +3273,7 @@ class ModelBuilder:
             return None
         return segments
 
-    def confirm_local_deletions(self, file_ids: Set[str]) -> None:
+    def confirm_local_deletions(self, file_ids: Set[str], *, scan_cut: LocalScanToken | None = None) -> None:
         """Apply exact local absence after a successful delete process.
 
         The delete worker is authoritative for the concrete target it just
@@ -3298,25 +3285,12 @@ class ModelBuilder:
         changed_file_ids: set[str] = set()
         for file_id in file_ids:
             pair_id = self.__file_id_path_pair_id(file_id)
-            local_bucket = self.__local_files_by_pair.get(pair_id)
-            local_root = local_bucket.pop(file_id, None) if local_bucket is not None else None
-            if local_root is not None:
+            target_path, _ = self.__completion_file_path(file_id)
+            local_changed, removed_paths = self.__local_sources.confirm_delete(pair_id, file_id, target_path, scan_cut)
+            if local_changed:
                 changed_file_ids.add(file_id)
-            elif local_bucket is not None:
-                for root_file_id, root in tuple(local_bucket.items()):
-                    path_segments = self.__completion_relative_path_segments(
-                        file_id, root, pair_id,
-                    )
-                    if path_segments is None:
-                        continue
-                    self.__mirror_final_credit.forget_path(root_file_id, path_segments)
-                    updated_root = root.without_confirmed_path(path_segments)
-                    if updated_root is not None and updated_root is not root:
-                        local_bucket[root_file_id] = updated_root
-                        changed_file_ids.add(file_id)
-                        break
-            if local_bucket is not None and not local_bucket:
-                self.__local_files_by_pair.pop(pair_id, None)
+            for root_file_id, path_segments in removed_paths:
+                self.__mirror_final_credit.forget_path(root_file_id, path_segments)
 
             active_root = self.__active_files.pop(file_id, None)
             if active_root is not None:
@@ -3404,14 +3378,8 @@ class ModelBuilder:
         pair_id = root.path_pair_id
         if authority is None or pair_id is None or pair_id not in authority[2]:
             return False
-        scope, proof = authority[3].get(pair_id), self.__local_root_scan_proofs.get(file_id)
-        if scope is None or proof is None:
-            return False
-        session, upper, floor = scope
-        proof_session, generation, _ = proof
         # A newer scan in another pair cannot revoke this root's accepted proof.
-        return session == authority[0] and proof_session == session and floor <= generation <= upper and \
-            self.has_current_local_root_scan_proof(file_id, session, generation, expected_source=root)
+        return self.__local_sources.has_scoped_proof(pair_id, file_id, root, authority[0], authority[3].get(pair_id))
 
     def __has_independently_placeable_staging(
             self, file_id: str, remote: SystemFile, authority: Optional[_LocalScanAuthority],
@@ -3531,9 +3499,7 @@ class ModelBuilder:
             effective_local_files = self.__local_files()
             active_files = self.__active_files.items()
         else:
-            # Keep the same last-bucket precedence as the flattened library.
-            retained = next((files[only_file_id] for files in reversed(self.__local_files_by_pair.values())
-                             if only_file_id in files), None)
+            retained = self.__local_sources.render_source(self.__file_id_path_pair_id(only_file_id), only_file_id)
             effective_local_files = {only_file_id: retained} if retained is not None else {}
             active = self.__active_files.get(only_file_id)
             active_files = ((only_file_id, active),) if active is not None else ()
@@ -3578,7 +3544,9 @@ class ModelBuilder:
         return effective_local_files
 
     @staticmethod
-    def __changed_checkpoint_leaf_ids(previous: dict, current: dict, remote: dict) -> Set[str]:
+    def __changed_checkpoint_leaf_ids(
+            previous: dict, current: dict, remote: dict, *, sources_already_compared: bool = False,
+    ) -> Set[str]:
         changed: Set[str] = set()
 
         def visit(remote_file, old, new, path, pair_id, old_collision=False, new_collision=False):
@@ -3602,7 +3570,7 @@ class ModelBuilder:
             previous_files = previous.get(pair_id, {})
             for file_id, source in files.items():
                 old = previous_files.get(file_id)
-                if source == old:
+                if not sources_already_compared and source == old:
                     continue
                 visit(remote.get(pair_id, {}).get(file_id), old, source, source.name, pair_id)
         return changed
@@ -3660,7 +3628,7 @@ class ModelBuilder:
             # Invalidate the cache
             changed = next_local_files != previous_local_files
             if changed:
-                self.__local_files_by_pair = next_local_files
+                self.__local_sources.replace_snapshot(next_local_files)
                 self.__refresh_source_name_counts()
                 self.__refresh_local_root_name_counts()
                 changed_checkpoints = self.__changed_checkpoint_leaf_ids(
@@ -3668,10 +3636,6 @@ class ModelBuilder:
                 )
                 self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES,
                     affected_file_ids=changed_checkpoints)
-                self.__local_root_scan_proofs = {
-                    file_id: proof for file_id, proof in self.__local_root_scan_proofs.items()
-                    if len(proof) == 3 and self.__local_file(file_id) is proof[2]
-                }
             if changed and trace_enabled:
                 self.__record_local_source_adoption(
                     previous_local_files,
@@ -3699,7 +3663,7 @@ class ModelBuilder:
     ) -> bool:
         """Report whether a committed direct root still has an exact scan proof."""
         for file_id, source in files_by_id.items():
-            proof = self.__local_root_scan_proofs.get(file_id)
+            proof = self.__local_root_proof(file_id)
             if isinstance(proof, tuple) and len(proof) == 3 and \
                     isinstance(proof[0], str) and type(proof[1]) is int and proof[1] >= 0 and \
                     proof[2] is source:
@@ -3932,7 +3896,7 @@ class ModelBuilder:
             for file in local_files + remote_files
         }
 
-        partial.__local_files_by_pair = partial.__bucket_files(local_files)
+        partial.__local_sources.replace_snapshot(partial.__bucket_files(local_files))
         partial.__transient_final_sources = {
             key: source for key, source in self.__transient_final_sources.items() if key in selected_file_ids
         }
@@ -4081,7 +4045,7 @@ class ModelBuilder:
         partial = self.__new_partial_builder()
         partial.__archive_trace = copy(self.__archive_trace)
         partial.__performance_diagnostics = self.__performance_diagnostics
-        partial.__local_files_by_pair = {path_pair_id: dict(next_local)}
+        partial.__local_sources.replace_pair(path_pair_id, next_local)
         partial.__transient_final_sources = {
             key: source for key, source in self.__transient_final_sources.items()
             if source.path_pair_id == path_pair_id and key in selected_root_ids
@@ -4137,8 +4101,9 @@ class ModelBuilder:
     ) -> bool:
         """Recheck staged source identity and live roots immediately before publication."""
         pair_id = pair_build.path_pair_id
-        if self.__local_files_by_pair.get(pair_id, {}) != pair_build.previous_local_files or \
-                self.__remote_files_by_pair.get(pair_id, {}) != pair_build.previous_remote_files:
+        if not self.__same_source_bucket_by_identity(
+                self.__local_files_by_pair.get(pair_id, {}), pair_build.previous_local_files,
+        ) or self.__remote_files_by_pair.get(pair_id, {}) != pair_build.previous_remote_files:
             return False
         if frozenset(self.__pending_invalidation_tokens) != pair_build.invalidation_tokens:
             return False
@@ -4318,10 +4283,7 @@ class ModelBuilder:
             self.__adjust_local_root_name_count(local_file, pair_id, -1)
         for local_file in pair_build.local_files.values():
             self.__adjust_local_root_name_count(local_file, pair_id, 1)
-        if pair_build.local_files:
-            self.__local_files_by_pair[pair_id] = dict(pair_build.local_files)
-        else:
-            self.__local_files_by_pair.pop(pair_id, None)
+        self.__local_sources.replace_pair(pair_id, pair_build.local_files)
         if pair_build.remote_files:
             self.__remote_files_by_pair[pair_id] = dict(pair_build.remote_files)
         else:
@@ -4965,7 +4927,7 @@ class ModelBuilder:
                 selected[pair_id] = {file_id: file for file_id, file in files.items() if file_id in root_file_ids}
             return selected
 
-        partial.__local_files_by_pair = selected_sources(self.__local_files_by_pair)
+        partial.__local_sources.replace_snapshot(selected_sources(self.__local_files_by_pair))
         partial.__transient_final_sources = {
             key: source for key, source in self.__transient_final_sources.items() if key in root_file_ids
         }
@@ -5596,7 +5558,7 @@ class ModelBuilder:
         self.__verified_staged_placement_views.clear()
         self.__active_transfer_delta_selector_failure = None
         self.__active_transfer_delta_status_missing_match = None
-        self.__local_files_by_pair.clear()
+        self.__local_sources.clear()
         self.__transient_final_sources.clear()
         self.__local_inventory.clear()
         self.__active_files.clear()
@@ -5747,7 +5709,7 @@ class ModelBuilder:
         renderer.__local_root_paths = dict(self.__local_root_paths)
         renderer.__local_staging_paths = dict(self.__local_staging_paths)
         renderer.__downloaded_timestamp_overlay_generation = self.__downloaded_timestamp_overlay_generation
-        renderer.__local_files_by_pair[pair] = {file_id: captured}
+        renderer.__local_sources.replace_pair(pair, {file_id: captured})
         renderer.__refresh_local_root_name_counts()
         return renderer, captured
 
@@ -5758,7 +5720,7 @@ class ModelBuilder:
         previous = self.__local_files_by_pair.get(pair, {})
         current = dict(previous)
         current[file_id] = source
-        self.__local_files_by_pair[pair] = current
+        self.__local_sources.replace_pair(pair, current)
         self.__source_name_counts[source.name] = 1
         self.__adjust_local_root_name_count(source, pair, 1)
         self.__local_inventory.add_regular_file(pair, source.size)
@@ -5866,7 +5828,7 @@ class ModelBuilder:
         try:
             return InputArbitrationWitness(
                 self.__stop_resume_trace_breadcrumb, target_ids,
-                InputWitnessSources(self.__local_file, self.__active_files, self.__local_root_scan_proofs),
+                InputWitnessSources(self.__local_file, self.__active_files, self.__local_root_proof),
                 InputWitnessTelemetry(
                     self.__stop_resume_trace_cycle_context, getattr(self, "_ModelBuilder__numeric_progress_trace", None),
                     self.__lftp_statuses.get, self.__direct_progress_deferred_active_scan_root_file_ids,

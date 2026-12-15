@@ -34,7 +34,7 @@ def _rows(rows, phase):
 def _new_witness(targets, local, proofs, *, numeric=None):
     sink, rows = _emitter()
     observer = InputArbitrationWitness(
-        sink, targets, InputWitnessSources(local.get, {}, proofs),
+        sink, targets, InputWitnessSources(local.get, {}, proofs.get),
         InputWitnessTelemetry({}, numeric, lambda file_id: None, set(), False),
     )
     return observer, rows

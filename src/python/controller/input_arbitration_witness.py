@@ -40,7 +40,7 @@ class RenderedInput(Protocol):
 class InputWitnessSources:
     local: Callable[[str], SystemFile | None]
     active: Mapping[str, SystemFile]
-    proofs: Mapping[str, object]
+    proof: Callable[[str], object]
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,7 +282,7 @@ class InputArbitrationWitness:
                     "local_selected" if local is not None else "active_selected" if active is not None else "absent",
                 )
             return RootInputWitness(
-                file_id, digest, _SourceIdentity.observe(local, self._sources.proofs.get(file_id)), selection,
+                file_id, digest, _SourceIdentity.observe(local, self._sources.proof(file_id)), selection,
                 observed, inputs, NumericInputCredit(file_id) if self._telemetry.numeric is not None else None,
             )
         except Exception:
@@ -293,7 +293,7 @@ class InputArbitrationWitness:
             try:
                 digest = opaque_trace_correlation(file_id)
                 self._select_numeric(digest)
-                identity = _SourceIdentity.observe(self._sources.local(file_id), self._sources.proofs.get(file_id))
+                identity = _SourceIdentity.observe(self._sources.local(file_id), self._sources.proof(file_id))
                 self._emit_source(digest, digest, identity)
             except Exception:
                 continue

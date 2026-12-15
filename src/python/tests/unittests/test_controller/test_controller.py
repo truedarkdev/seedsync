@@ -24749,14 +24749,13 @@ class TestController(unittest.TestCase):
                 event.failed and unreadable_pair_id in event.unknown_path_pair_ids
                 for event in queued_local_events
             ))
-            # Root sources are adopted after an update's normal build; the
-            # following ordinary cycle is the publication boundary.
+            # Track accepted root adoption through the actual updater caller.
             builder_adoption_inputs = []
             original_adopter = builder.adopt_local_root_scan_sources
 
-            def record_adoption_input(sources):
+            def record_adoption_input(sources, *, completed_pair_token=None):
                 builder_adoption_inputs.append(dict(sources) if isinstance(sources, dict) else sources)
-                return original_adopter(sources)
+                return original_adopter(sources, completed_pair_token=completed_pair_token)
 
             healthy_id = ModelFile.build_file_id("healthy-local.bin", pair_id)
             cycle_observations = []
@@ -24874,6 +24873,7 @@ class TestController(unittest.TestCase):
             self.assertIn(healthy_id, accepted_sources)
             self.assertTrue(builder_adoption_inputs)
             self.assertIn(healthy_id, builder_adoption_inputs[-1])
+            self.assertTrue(builder.has_current_regular_local_root_source(healthy_id, accepted_sources[healthy_id][0]))
 
             serialized = SerializeModel().model(list(live_model.iter_files()))
             serialized_data = json.loads(next(
@@ -25298,7 +25298,9 @@ class TestController(unittest.TestCase):
                     self.assertTrue(any(has_fresh_target(event) for event in queued_events))
 
                 if fail_adoption:
-                    with patch.object(builder, "set_local_files", side_effect=RuntimeError("adoption failed")):
+                    with patch.object(
+                            builder._ModelBuilder__local_sources, "adopt", side_effect=RuntimeError("adoption failed"),
+                    ):
                         ModelUpdater(controller).update()
                 else:
                     ModelUpdater(controller).update()

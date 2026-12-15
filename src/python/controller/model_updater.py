@@ -121,6 +121,7 @@ from .lftp_status_intake import (
 from .completion_retirement import (
     CompletionEntry, CompletionRetirement, CompletionSnapshotEviction, resolve_retired_jobs,
 )
+from .local_scan_sources import LocalScanToken
 from .model_builder import ModelBuilder, _AuthoritativePairBuild
 from .model_summary import model_record_visible_state
 from .pending_regular import RegularAuthority
@@ -3143,22 +3144,26 @@ class ModelUpdater:
 
     def confirm_local_delete(self, file_id: str, path_pair_id: Optional[str]) -> bool:
         """Fence one confirmed delete against the scanner's current session/work."""
+        return self.confirm_local_delete_cut(file_id, path_pair_id) is not None
+
+    def confirm_local_delete_cut(self, file_id: str, path_pair_id: Optional[str]) -> LocalScanToken | None:
+        """Return the actual scanner cut only after fencing the confirmed delete."""
         process = getattr(self._controller, "_Controller__local_scan_process", None)
         session_token = getattr(process, "session_token", None)
         generation = getattr(process, "generation", None)
 
-        def observed(result: bool) -> bool:
+        def observed(cut: LocalScanToken | None) -> LocalScanToken | None:
             try:
                 if not self.completion_trace.enabled():
-                    return result
+                    return cut
                 identity = json.loads(file_id)
                 if not isinstance(identity, list) or len(identity) != 2 or \
                         identity[0] != path_pair_id or not isinstance(identity[1], str) or \
                         ModelFile.build_file_id(identity[1], identity[0]) != file_id:
-                    return result
+                    return cut
                 segments = identity[1].replace("\\", "/").split("/")
                 if any(segment in ("", ".", "..") for segment in segments):
-                    return result
+                    return cut
                 known_generation = type(generation) is int and generation >= 0
                 self.completion_trace.record(
                     ModelFile.build_file_id(segments[0], path_pair_id),
@@ -3166,7 +3171,7 @@ class ModelUpdater:
                     {
                         "schema": "confirmed_local_delete_source.v1",
                         "delete_confirmed": True,
-                        "fence_result": result,
+                        "fence_result": cut is not None,
                         "target_scope": "exact_root" if len(segments) == 1 else "nested_path",
                         "local_scan_binding_known": isinstance(session_token, str) and bool(session_token),
                         "local_generation_known": known_generation,
@@ -3175,20 +3180,20 @@ class ModelUpdater:
                 )
             except Exception:
                 pass
-            return result
+            return cut
 
         try:
             identity = json.loads(file_id)
         except (TypeError, ValueError):
-            return observed(False)
+            return observed(None)
         if not isinstance(identity, list) or len(identity) != 2 or \
                 identity[0] != path_pair_id or not isinstance(identity[1], str) or \
                 ModelFile.build_file_id(identity[1], identity[0]) != file_id:
-            return observed(False)
+            return observed(None)
         relative_path = identity[1].replace("\\", "/")
         path_segments = tuple(relative_path.split("/"))
         if not path_segments or any(segment in ("", ".", "..") for segment in path_segments):
-            return observed(False)
+            return observed(None)
         root_name = path_segments[0]
         descendant_segments = path_segments[1:]
         existing_accumulator = getattr(
@@ -3206,11 +3211,12 @@ class ModelUpdater:
 
         if not isinstance(session_token, str) or not session_token or \
                 type(generation) is not int or generation < 0:
-            return observed(False)
+            return observed(None)
         accumulator = _ensure_progressive_scan_state(self._controller, "local")
-        return observed(accumulator.confirm_local_deletion(
+        confirmed = accumulator.confirm_local_deletion(
             path_pair_id, root_name, descendant_segments, generation, session_token,
-        ))
+        )
+        return observed(LocalScanToken(session_token, generation) if confirmed else None)
 
     @staticmethod
     def _apply_pending_completion_progress_floor(
@@ -7540,18 +7546,29 @@ class ModelUpdater:
         local_root_source_adopter = getattr(model_builder, "adopt_local_root_scan_sources", None)
         if callable(local_root_source_adopter):
             pending_local_addition = local_source_render.pending
+            local_accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
             # The root proof writer may also adopt regular sources. Exclude
             # the exact source already reserved by detached Local addition.
             proof_inputs = collect_local_root_sources(
-                progressive_mode, getattr(controller, "_Controller__progressive_local_scan_state", None),
+                progressive_mode, local_accumulator,
                 pending_local_addition.file_id if pending_local_addition is not None else None,
             )
             local_root_sources = proof_inputs.sources
+
+            def adopt_local_root_sources() -> None:
+                if type(model_builder) is ModelBuilder and proof_inputs.input_known and \
+                        isinstance(local_accumulator, _ProgressiveScanAccumulator):
+                    model_builder.adopt_local_root_scan_sources(
+                        local_root_sources, completed_pair_token=local_accumulator.completed_pair_token,
+                    )
+                else:
+                    local_root_source_adopter(local_root_sources)
+
             try:
                 with controller._Controller__model_lock:
                     _run_local_root_proof_writer(
                         controller, model_builder, "adopt_local_root_scan_sources", proof_inputs.route,
-                        lambda: local_root_source_adopter(local_root_sources),
+                        adopt_local_root_sources,
                         target_ids=lambda: diagnostic_target_root_ids(
                             local_root_sources.keys(), root_proof=True,
                             current_active_ids=completion_poll.active,
