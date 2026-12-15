@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from multiprocessing.queues import Queue
 
     from model import ActiveProgressOverlay, Model
-    from .bounded_render import _PositiveStatusRows
+    from .lftp_status_intake import PositiveStatusRows
     from common.performance_diagnostics import PerformanceDiagnosticsCollector
 
 
@@ -186,13 +186,13 @@ class PathPairRuntimePaths:
 class PathPairProgressHandoff:
     """Keep a published mirror's counters until the refreshed STATUS settles."""
 
-    evidence: _PositiveStatusRows
+    evidence: PositiveStatusRows
     expires_ns: int
     overlays: dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]]
 
     @classmethod
     def capture(
-            cls, evidence: _PositiveStatusRows, expires_ns: int, model: Model,
+            cls, evidence: PositiveStatusRows, expires_ns: int, model: Model,
             old: PathPairRuntimePaths, new: PathPairRuntimePaths,
     ) -> PathPairProgressHandoff:
         overlays = {}

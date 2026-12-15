@@ -10,6 +10,7 @@ from webtest import TestApp as _WebTestApp
 from web import WebAppBuilder
 from web.handler.controller import ControllerHandler
 from controller import Controller
+from controller.lftp_status_intake import StatusReceipt
 from controller.controller import _LftpOperation
 from controller.controller_persist import ControllerPersist
 from controller.stop_settlement import StopAdmission, StopSettlement
@@ -278,7 +279,7 @@ def test_real_parser_and_status_gate_stop_membership(frame, settles, outcome):
         ) as child_observer:
             snapshot = controller._get_lftp_status_snapshot()
         assert snapshot is not None
-        census = controller._Controller__private_status_census_snapshot
+        census = controller._lftp_status.census
         child_observer.assert_called_once()
         assert child_observer.call_args.args[0] is snapshot[0]
         assert child_observer.call_args.args[1] is census
@@ -290,7 +291,7 @@ def test_real_parser_and_status_gate_stop_membership(frame, settles, outcome):
             assert snapshot == ([], True)  # Preserve the existing general status contract.
         if 'unexpected-command' in frame and outcome == 'complete_success':
             assert snapshot[1] is True and len(snapshot[0]) == 1
-            assert controller._Controller__private_status_census_snapshot[2] is False
+            assert controller._lftp_status.census[2] is False
         assert (received == ['success']) is settles
     finally:
         controller._Controller__lftp_owner._executor.shutdown(wait=True)
@@ -665,7 +666,7 @@ def test_actual_stop_pending_completion_requires_current_idle_census(proof, expe
     controller._Controller__lftp.kill.return_value = False
     controller._Controller__progress_publication_epoch = 4
     controller._lftp_status.idle_authoritative = proof
-    controller._Controller__private_status_census_snapshot = ((), True, True, 4 if proof else 3, None)
+    controller._lftp_status.latest = StatusReceipt([], 4, None, ((), True, True, 4 if proof else 3, None))
     app = WebAppBuilder(ht.context, controller, ht.auto_queue_persist, ht.auth_store).build()
     client = _WebTestApp(app, extra_environ={'HTTP_AUTHORIZATION': 'Bearer ' + ht.integration_admin_secret})
     replies = []

@@ -1862,18 +1862,15 @@ def _record_lftp_status_membership_transition(
 def _status_input_provenance(controller: object) -> dict[str, object]:
     """Diagnostic cache identity; evaluation polls never acquire old credit."""
     try:
-        origin = getattr(controller, "_Controller__status_diagnostic_cache", None)
         epoch = getattr(controller, "_Controller__progress_publication_epoch", None)
-        cached = getattr(getattr(controller, "_lftp_status", None), "rows", None)
-        if not isinstance(origin, dict) or origin.get("statuses") is not cached or origin.get("epoch") != epoch:
-            controller._Controller__status_diagnostic_cache = None
-            return {"input_correlation": None, "status_age_ms": None, "input_epoch": None}
-        acquired = origin.get("accepted_monotonic_ns")
-        return {"input_correlation": _safe_lftp_status_poll_correlation(origin.get("poll")),
-                "status_age_ms": max(0, (time.monotonic_ns() - acquired) // 1_000_000) if type(acquired) is int else None,
-                "input_epoch": epoch}
+        origin = controller._lftp_status.origin(epoch)
+        if origin is not None:
+            return {"input_correlation": _safe_lftp_status_poll_correlation(origin.poll),
+                    "status_age_ms": max(0, (time.monotonic_ns() - origin.accepted_ns) // 1_000_000),
+                    "input_epoch": epoch}
     except Exception:
-        return {"input_correlation": None, "status_age_ms": None, "input_epoch": None}
+        pass
+    return {"input_correlation": None, "status_age_ms": None, "input_epoch": None}
 
 
 def _record_root_progress_status(
@@ -5847,12 +5844,6 @@ class ModelUpdater:
                     )
                 except Exception:
                     lftp_status_poll_correlation = None
-            try:
-                diagnostic_snapshot = getattr(controller, "_Controller__status_diagnostic_snapshot", None)
-                if isinstance(diagnostic_snapshot, dict) and diagnostic_snapshot.get("statuses") is controller._lftp_status.rows:
-                    controller._Controller__status_diagnostic_cache = dict(diagnostic_snapshot)
-            except Exception:
-                pass
             _record_lftp_poll_join_breadcrumb(
                 controller, lftp_status_poll_correlation,
                 "status_consumed",

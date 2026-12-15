@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 from common import BreadcrumbTraceCollector, Config, PerformanceDiagnosticsCollector
 from common.breadcrumb_trace import BreadcrumbDurableSpool
+from controller.lftp_status_intake import StatusReceipt
 from controller.transfer_settings import TransferSettings
 from controller.pair_work import PairWork
 from controller.command_cleanup import CommandProcesses
@@ -184,10 +185,9 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
                      for status in statuses)
         poll = "synthetic-poll"
         census = (rows, True, True, 0, poll)
-        controller._Controller__private_status_census_snapshot = census
-        controller._Controller__status_diagnostic_snapshot = {
-            "statuses": statuses, "poll": poll, "epoch": 0, "membership_census": census,
-        }
+        controller._lftp_status.latest = StatusReceipt(
+            statuses, 0, poll, census,
+        )
 
         fresh = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
         self.assertTrue(fresh["known"])
@@ -215,10 +215,9 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         statuses = controller._lftp_status.rows
         poll = "idle-poll"
         census = ((), True, True, 7, poll)
-        controller._Controller__private_status_census_snapshot = census
-        controller._Controller__status_diagnostic_snapshot = {
-            "statuses": statuses, "poll": poll, "epoch": 7, "membership_census": census,
-        }
+        controller._lftp_status.latest = StatusReceipt(
+            statuses, 7, poll, census,
+        )
 
         def status():
             return controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
@@ -253,24 +252,21 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
         controller._lftp_status.rows = statuses
         controller._Controller__progress_publication_epoch = 4
         census = (rows, True, True, 4, "large-poll")
-        controller._Controller__private_status_census_snapshot = census
-        controller._Controller__status_diagnostic_snapshot = {
-            "statuses": statuses, "poll": "large-poll", "epoch": 4, "membership_census": census,
-        }
+        controller._lftp_status.latest = StatusReceipt(
+            statuses, 4, 'large-poll', census,
+        )
         counts = controller.get_performance_diagnostic_runtime_counts()["lftp_status"]
         self.assertEqual("status_count_scan_limit_exceeded", counts["reason"])
         self.assertIsNone(counts["queued"])
         self.assertIsNone(counts["running"])
         self.assertTrue(controller._has_current_complete_lftp_membership(statuses))
-        origin = controller._Controller__status_diagnostic_snapshot
-        origin["statuses"] = list(statuses)
+        state = controller._lftp_status
+        state.latest = StatusReceipt(list(statuses), 4, "large-poll", census)
         self.assertFalse(controller._has_current_complete_lftp_membership(statuses))
-        origin["statuses"] = statuses
-        origin.pop("membership_census")
+        state.latest = StatusReceipt(statuses, 4, "large-poll")
         self.assertFalse(controller._has_current_complete_lftp_membership(statuses))
         invalid = ((rows[0][:-1], *rows[1:]), True, True, 4, "large-poll")
-        origin["membership_census"] = invalid
-        controller._Controller__private_status_census_snapshot = invalid
+        state.latest = StatusReceipt(statuses, 4, "large-poll", invalid)
         self.assertFalse(controller._has_current_complete_lftp_membership(statuses))
 
 

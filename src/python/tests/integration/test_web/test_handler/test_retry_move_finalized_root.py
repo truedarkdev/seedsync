@@ -448,7 +448,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
         if case == "expired-unknown":
             controller._lftp_status.idle_authoritative = False
         elif case == "lost-census":
-            controller._Controller__private_status_census_snapshot = None
+            controller._lftp_status.latest = None
         elif case in ("pending-child", "unrelated-owner"):
             work = child_id if case == "pending-child" else ModelFile.build_file_id("Another root", pair)
             controller._pair_work.validating.add(work)

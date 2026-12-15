@@ -2,7 +2,8 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Callable, Literal, NamedTuple, Sequence
+import time
+from typing import Callable, Iterator, Literal, NamedTuple, Sequence
 
 from lftp import LftpError, LftpJobStatusParserError
 from lftp.job_status import LftpJobStatus
@@ -92,6 +93,45 @@ class LftpStatusIntake(NamedTuple):
         return self.observation.completed and self.fresh_healthy
 
 
+class LftpStatusResult(NamedTuple):
+    statuses: list[LftpJobStatus]
+    healthy: bool
+    complete: bool = False
+    rows: tuple = ()
+    positive: bool = False
+
+
+@dataclass(frozen=True)
+class PositiveStatusRows:
+    statuses: list[LftpJobStatus]
+    identities: tuple
+    publication_epoch: int
+    accepted_ns: int = field(default_factory=lambda: time.monotonic_ns())
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class StatusReceipt:
+    """One accepted poll. Keep native membership bound to the exact returned list."""
+
+    statuses: list[LftpJobStatus]
+    epoch: int
+    poll: str | None
+    census: tuple | None = None
+    accepted_ns: int = field(default_factory=lambda: time.monotonic_ns())
+
+    def membership_states(self, statuses: list[LftpJobStatus] | None, epoch: int) -> Iterator[LftpJobStatus.State | None] | None:
+        census = self.census
+        if (self.epoch != epoch or self.statuses is not statuses or not isinstance(statuses, list)
+                or not isinstance(census, tuple) or len(census) != 5 or census[1] is not True
+                or census[2] is not True or census[3:] != (epoch, self.poll)):
+            return None
+        rows = census[0]
+        if not isinstance(rows, tuple) or len(rows) != len(statuses):
+            return None
+        return (row[5] if isinstance(row, tuple) and len(row) == 7
+                and row[0] == status.file_id and row[5] is status.state else None for row, status in zip(rows, statuses))
+
+
 @dataclass
 class LftpStatusState:
     """Keep poll deadlines and adopted status together on the Controller turn."""
@@ -104,6 +144,41 @@ class LftpStatusState:
     retry_seconds: int = 1
     max_age_seconds: int = 3
     healthy_lease: tuple[datetime | None, int] | None = None
+
+    latest: StatusReceipt | None = None
+    adopted: StatusReceipt | None = None
+    positive: PositiveStatusRows | None = None
+
+    @property
+    def census(self) -> tuple | None:
+        return self.latest.census if self.latest is not None else None
+
+    def begin_poll(self, *, asynchronous: bool) -> None:
+        # Positive evidence can still support peer progress during a pending
+        # poll. Absence of a job requires a new complete native census.
+        self.latest = None
+        if not asynchronous:
+            self.positive = None
+
+    def retire(self) -> None:
+        self.latest = self.positive = self.adopted = None
+
+    def accept_native(self, result: LftpStatusResult, epoch: int, poll: str | None) -> tuple:
+        census = (result.rows if result.complete else (), result.healthy, result.complete, epoch, poll)
+        self.positive = (PositiveStatusRows(result.statuses, result.rows, epoch)
+                         if result.healthy is True and result.positive is True else None)
+        self.latest = StatusReceipt(result.statuses, epoch, poll, census)
+        return census
+
+    def membership_states(self, statuses: list[LftpJobStatus] | None, epoch: int) -> Iterator[LftpJobStatus.State | None] | None:
+        receipt = self.latest
+        return receipt.membership_states(statuses, epoch) if receipt is not None else None
+
+    def origin(self, epoch: int) -> StatusReceipt | None:
+        receipt = self.adopted
+        if receipt is None or receipt.statuses is not self.rows or receipt.epoch != epoch:
+            return None
+        return receipt
 
     def configure(self, interval_ms: int) -> None:
         self.retry_seconds = max(1, int(interval_ms / 1000))
@@ -153,6 +228,8 @@ class LftpStatusState:
         if kind == "healthy":
             recovered = self.retry_active
             self.rows, self.expires_at = rows, expiry
+            receipt = self.latest
+            self.adopted = receipt if receipt is not None and receipt.statuses is rows and receipt.epoch == epoch else None
             self.healthy_lease = (expiry, epoch)
             self.idle_authoritative = not rows
             self.retry_active = False

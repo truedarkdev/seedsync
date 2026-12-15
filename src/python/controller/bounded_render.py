@@ -2,7 +2,7 @@
 
 from concurrent.futures import Future
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import posixpath
 from threading import Thread, get_ident
 from time import monotonic, monotonic_ns
@@ -11,6 +11,7 @@ from lftp import LftpJobStatus
 from model import ActiveProgressOverlay, Model, ModelError, ModelFile
 from system import SystemFile
 
+from .lftp_status_intake import PositiveStatusRows
 from .model_builder import ModelBuilder
 from .scan.intake import fallback_side_scan_token
 from .scan.scanner_process import ScannerProcess
@@ -25,14 +26,6 @@ class _AcceptedStatuses:
     rows: list[LftpJobStatus]
     publication_epoch: int
     accepted_ns: int
-
-
-@dataclass(frozen=True)
-class _PositiveStatusRows:
-    statuses: list[LftpJobStatus]
-    identities: tuple
-    publication_epoch: int
-    accepted_ns: int = field(default_factory=monotonic_ns)
 
 
 @dataclass(frozen=True)
@@ -143,7 +136,7 @@ class OrdinaryStopPeerProgress:
         self._scan = None
         self._witness = None
 
-    def accept_status(self, statuses, evidence: _PositiveStatusRows | None):
+    def accept_status(self, statuses, evidence: PositiveStatusRows | None):
         self._accepted = self._witness = None
         controller = self._controller
         epoch = controller._Controller__progress_publication_epoch

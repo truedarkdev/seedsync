@@ -127,21 +127,19 @@ class ActiveProgressTrace:
         if not cohort:
             return
         before_epoch, before_version, before = _model_snapshot(controller, cohort)
-        receipt = getattr(controller, "_Controller__status_diagnostic_cache", None)
+        receipt = controller._lftp_status.origin(epoch)
         input_poll, age = None, None
-        if isinstance(receipt, dict) and receipt.get("epoch") == epoch and \
-                receipt.get("statuses") is controller._lftp_status.rows:
-            input_poll = _poll(receipt.get("poll"))
-            stamp = receipt.get("accepted_monotonic_ns")
+        if receipt is not None:
+            input_poll = _poll(receipt.poll)
+            stamp = receipt.accepted_ns
             if input_poll is not None and type(stamp) is int and 0 <= stamp // 1_000_000 <= now:
                 age = now - stamp // 1_000_000
         poll = _poll(correlation)
-        polled_receipt = getattr(controller, "_Controller__status_diagnostic_snapshot", None)
+        polled_receipt = controller._lftp_status.latest
         census = "unavailable"
-        if poll is not None and polled is not None and isinstance(polled_receipt, dict) and \
-                polled_receipt.get("statuses") is polled and polled_receipt.get("epoch") == epoch and \
-                polled_receipt.get("poll") == poll:
-            membership = polled_receipt.get("membership_census")
+        if (poll is not None and polled is not None and polled_receipt is not None
+                and polled_receipt.statuses is polled and polled_receipt.epoch == epoch and polled_receipt.poll == poll):
+            membership = polled_receipt.census
             if isinstance(membership, tuple) and len(membership) == 5 and membership[3:] == (epoch, poll):
                 census = "complete" if membership[1] is True and membership[2] is True else "incomplete"
         if fresh and polled is raw:

@@ -7,15 +7,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from logging import Logger
 from time import monotonic_ns
-from typing import TYPE_CHECKING, Callable, Iterator, Literal, NamedTuple
+from typing import TYPE_CHECKING, Callable, Iterator, Literal
 
 import pexpect
 
-from lftp import Lftp, LftpError, LftpJobStatus, LftpJobStatusParserError
+from lftp import Lftp, LftpError, LftpJobStatusParserError
 from lftp.job_status_parser import LftpRunningRowProvenance
 
 from .lftp_operation_settlement import LftpCompletion, LftpOperation, LftpSettlementActions, drain_lftp_operations
-from .lftp_status_intake import LftpStatusState
+from .lftp_status_intake import LftpStatusResult, LftpStatusState
 
 if TYPE_CHECKING:
     from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
@@ -49,30 +49,6 @@ def _emit(callback: Callable[..., None], *args: object, **kwargs: object) -> Non
         callback(*args, **kwargs)
     except Exception:
         pass
-
-
-class LftpStatusResult(NamedTuple):
-    statuses: list[LftpJobStatus]
-    healthy: bool
-    complete: bool = False
-    rows: tuple = ()
-    positive: bool = False
-
-
-def complete_membership_states(
-        statuses: list[LftpJobStatus] | None, census: object, origin: object, epoch: int,
-) -> Iterator[LftpJobStatus.State | None] | None:
-    """Bind the same native census and exact rows used by transfer authority."""
-    if (not isinstance(census, tuple) or len(census) != 5 or census[1] is not True or census[2] is not True
-            or census[3] != epoch or not isinstance(origin, dict) or origin.get("epoch") != epoch
-            or origin.get("poll") != census[4] or origin.get("statuses") is not statuses
-            or origin.get("membership_census") is not census):
-        return None
-    rows = census[0]
-    if not isinstance(rows, tuple) or not isinstance(statuses, list) or len(rows) != len(statuses):
-        return None
-    return (row[5] if isinstance(row, tuple) and len(row) == 7
-            and row[0] == status.file_id and row[5] is status.state else None for row, status in zip(rows, statuses))
 
 
 def poll_lftp_status(backend, *, private_census: bool, command_correlation: str | None,
@@ -112,6 +88,16 @@ class LftpStatusPoll:
     future: Future[object]
     epoch: int | None = None
     correlation: str | None = None
+
+    def read(self) -> LftpStatusResult | Exception:
+        """Read outside the model lock. A retired failure has no authority either."""
+        try:
+            result = self.future.result()
+            if isinstance(result, LftpStatusResult):
+                return result
+            return ValueError("Invalid LFTP status result")
+        except Exception as error:
+            return error
 
 
 def lftp_executor_exception_family(error: object) -> str:
@@ -295,7 +281,7 @@ class LftpOperationOwner:
 
     def completed_status(self) -> LftpStatusPoll | None:
         poll = self._status
-        return poll if poll is not None and poll.future.done() else None
+        return poll if poll is not None and poll.future.done() and self._status is poll else None
 
     def take_status(self, completed: LftpStatusPoll, epoch: int) -> Literal["accepted", "retired", "epoch_rejected"]:
         """Consume only the completed receipt still owned at the publication fence."""

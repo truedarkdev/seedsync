@@ -130,11 +130,12 @@ def test_numeric_progress_actual_pipeline_finalized_identity_and_credit(tmp_path
             builder.set_numeric_progress_trace(tracer)
             poll = "lftp-poll:0123456789abcdef"
             controller_for_origin = web.controller
-            controller_for_origin._Controller__last_lftp_statuses = [status]
+            from controller.lftp_status_intake import LftpStatusState, StatusReceipt
+            controller_for_origin._lftp_status = LftpStatusState(rows=[status])
             controller_for_origin._Controller__progress_publication_epoch = 2
-            controller_for_origin._Controller__status_diagnostic_cache = {
-                "statuses": controller_for_origin._Controller__last_lftp_statuses, "poll": poll,
-                "accepted_monotonic_ns": time.monotonic_ns() - 2_000_000_000, "epoch": 2}
+            controller_for_origin._lftp_status.adopted = StatusReceipt(
+                controller_for_origin._lftp_status.rows, 2, poll, accepted_ns=time.monotonic_ns() - 2_000_000_000,
+            )
             from controller.model_updater import _status_input_provenance
             input_provenance = _status_input_provenance(controller_for_origin)
             builder.set_stop_resume_trace_cycle_context({"lftp_poll_correlation": poll,

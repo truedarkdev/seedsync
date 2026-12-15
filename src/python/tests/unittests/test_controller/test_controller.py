@@ -40,7 +40,8 @@ from controller.delete.delete_plan import LocalDeleteMode, LocalDeleteScope
 from controller.auxiliary_process import AuxiliaryProcess, PendingAuxiliaryStarts
 from controller import retirement_journal, stop_trace
 from controller import AutoQueue, AutoQueuePersist, Controller, ControllerPersist, ModelBuilder
-from controller.bounded_render import OrdinaryStopPeerProgress, _PositiveStatusRows
+from controller.bounded_render import OrdinaryStopPeerProgress
+from controller.lftp_status_intake import PositiveStatusRows, StatusReceipt
 from controller.pending_completion_floor import PendingFloorEvidence
 from controller.model_updater import (
     ModelUpdater, _AutomaticMoveBoundary, _ModelUpdateTimedModelLock,
@@ -3741,7 +3742,7 @@ class TestController(unittest.TestCase):
             backend._Lftp__annotate_status_path_pairs(rows)
             census = tuple((row.file_id, row.path_pair_id, row.remote_path, row.local_path,
                             row.type, row.state, row.job_correlation) for row in rows)
-            return _PositiveStatusRows(rows, census, 4)
+            return PositiveStatusRows(rows, census, 4)
 
         for destination, bound in ((f"{stage_a}/same-name", True), (f"{stage_a}/wrong/", False),
                                    (f"{stage_a}/same-name/", False)):
@@ -3754,7 +3755,7 @@ class TestController(unittest.TestCase):
         evidence = accepted_status(f"{stage_a}/")
         rows = controller._lftp_status.rows = evidence.statuses
         self.assertEqual([keep, changed], [row.file_id for row in rows])
-        controller._Controller__positive_status_rows = evidence
+        controller._lftp_status.positive = evidence
         version_before = model.scope_version(pair_a.id)
 
         def rebind_runtime(*, active_files):
@@ -4711,11 +4712,11 @@ class TestController(unittest.TestCase):
                       status.type, status.state, status.job_correlation) for status in statuses)
         lane.accept_status(statuses, None)
         self.assertIsNone(lane._accepted)
-        lane.accept_status(statuses, _PositiveStatusRows(statuses, rows, 3))
+        lane.accept_status(statuses, PositiveStatusRows(statuses, rows, 3))
         self.assertIsNone(lane._accepted)
-        lane.accept_status(statuses, _PositiveStatusRows(list(statuses), rows, 4))
+        lane.accept_status(statuses, PositiveStatusRows(list(statuses), rows, 4))
         self.assertIsNone(lane._accepted)
-        lane.accept_status(statuses, _PositiveStatusRows(statuses, rows, 4))
+        lane.accept_status(statuses, PositiveStatusRows(statuses, rows, 4))
         lane.accept_active_scan(controller._Controller__active_scan_process,
                                 SimpleNamespace(failed=False, session_token="active", generation=2, files=active))
         read_progress = controller._ordinary_stop_display_overlays
@@ -10266,10 +10267,9 @@ class TestController(unittest.TestCase):
                     active.path_pair_id = "pair-b"
                     statuses = [active]
                 census = ((), True, case != "incomplete_census", 2 if case == "old_census" else 3, "poll")
-                owner._Controller__private_status_census_snapshot = census
-                owner._Controller__status_diagnostic_snapshot = {
-                    "epoch": 3, "poll": "poll", "statuses": statuses, "membership_census": census,
-                }
+                owner._lftp_status.latest = StatusReceipt(
+                    statuses, 3, 'poll', census,
+                )
                 retired = set()
                 with patch.object(owner, "is_path_pair_reconciled", return_value=True), \
                         patch.object(owner, "_Controller__is_explicitly_stopped", return_value=case == "explicit_stop"), \
@@ -11490,13 +11490,9 @@ class TestController(unittest.TestCase):
                 statuses = [status]
                 rows = ((status.file_id, status.path_pair_id, status.name, status.id, status.type, status.state, None),)
                 census = (rows, True, case != "incomplete", epoch, poll)
-                controller._Controller__private_status_census_snapshot = census
-                controller._Controller__status_diagnostic_snapshot = {
-                    "statuses": list(statuses) if case == "wrong_snapshot" else statuses,
-                    "epoch": epoch,
-                    "poll": poll,
-                    "membership_census": census,
-                }
+                controller._lftp_status.latest = StatusReceipt(
+                    list(statuses) if case == 'wrong_snapshot' else statuses, epoch, poll, census,
+                )
                 controller._lftp_status.rows = statuses
                 controller._Controller__progress_publication_epoch = epoch + (case == "wrong_epoch")
                 controller._lftp_status.expires_at = (
@@ -11540,9 +11536,8 @@ class TestController(unittest.TestCase):
         file.state = ModelFile.State.DOWNLOADING
         self._seed_pending_completion_command_recovery(file)
         self.controller._lftp_status.idle_authoritative = True
-        self.controller._Controller__private_status_census_snapshot = (
-            (), True, True, getattr(self.controller, "_Controller__progress_publication_epoch", 0), None,
-        )
+        epoch = getattr(self.controller, "_Controller__progress_publication_epoch", 0)
+        self.controller._lftp_status.latest = StatusReceipt([], epoch, None, ((), True, True, epoch, None))
         callback = MagicMock()
         command = Controller.Command(Controller.Command.Action.STOP, file.file_id)
         command.add_callback(callback)
@@ -11925,9 +11920,8 @@ class TestController(unittest.TestCase):
         self.assertIn(file.file_id, completion_progress_field(self.controller, 'publications'))
 
         self.controller._lftp_status.idle_authoritative = True
-        self.controller._Controller__private_status_census_snapshot = (
-            (), True, True, getattr(self.controller, "_Controller__progress_publication_epoch", 0), None,
-        )
+        epoch = getattr(self.controller, "_Controller__progress_publication_epoch", 0)
+        self.controller._lftp_status.latest = StatusReceipt([], epoch, None, ((), True, True, epoch, None))
         self.controller.queue_command(Controller.Command(Controller.Command.Action.STOP, file.file_id))
         self.controller._Controller__process_commands()
 
@@ -16755,7 +16749,7 @@ class TestController(unittest.TestCase):
                 controller._Controller__scan_authority_tokens = {"local": {pair_id: local_token}, "remote": {pair_id: remote_token}}
                 controller._Controller__lftp.last_status_poll_healthy = True
                 controller._Controller__progress_publication_epoch = census[3]
-                controller._Controller__private_status_census_snapshot = census
+                controller._lftp_status.latest = StatusReceipt(statuses, census[3], census[4], census)
                 controller._lftp_status.rows = statuses
                 controller._lftp_status.expires_at = now + timedelta(seconds=10)
                 controller._Controller__progressive_local_scan_state = SimpleNamespace(
@@ -31662,9 +31656,42 @@ def test_private_census_is_bound_to_actual_async_status_result():
         assert controller._get_lftp_status_snapshot() is None
         controller._Controller__lftp_owner._executor.shutdown(wait=True)
         assert controller._get_lftp_status_snapshot() == ([], True)
-        snapshot = controller._Controller__private_status_census_snapshot
+        snapshot = controller._lftp_status.census
         assert snapshot[0] == () and snapshot[1:3] == (True, True)
         controller._Controller__retire_lftp_status_future_locked()
-        assert controller._Controller__private_status_census_snapshot is None
+        assert controller._lftp_status.census is None
+    finally:
+        fixture.doCleanups()
+
+
+def test_reconfigure_during_status_read_rejects_the_previous_transport_result():
+    from tests.unittests.test_lftp.test_lftp import TestLftp
+    from lftp.job_status_parser import LftpJobStatusParser
+
+    fixture = TestController()
+    fixture.setUp()
+    controller = fixture.controller
+    backend = TestLftp._build_status_poll_test_lftp()
+    backend._Lftp__job_status_parser = LftpJobStatusParser()
+    backend._Lftp__run_command = MagicMock(return_value="")
+    controller._Controller__lftp = backend
+    try:
+        assert controller._get_lftp_status_snapshot() is None
+        controller._Controller__lftp_owner._executor.shutdown(wait=True)
+        completed = controller._Controller__lftp_owner.status_future
+        read = completed.result
+
+        def reconfigure():
+            result = read()
+            controller.request_lftp_reconfigure()
+            return result
+
+        with patch.object(completed, "result", side_effect=reconfigure) as consume, \
+                patch.object(controller, "_Controller__settle_stops_from_snapshot") as settle:
+            assert controller._get_lftp_status_snapshot() is None
+            consume.assert_called_once()
+            assert controller._lftp_status.latest is None
+            assert controller._lftp_status.positive is None
+            settle.assert_not_called()
     finally:
         fixture.doCleanups()

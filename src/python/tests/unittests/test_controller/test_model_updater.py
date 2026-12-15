@@ -27,7 +27,7 @@ from unittest.mock import MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
 from controller.child_placement_retries import ChildPlacementRetries
-from controller.lftp_status_intake import LftpStatusState
+from controller.lftp_status_intake import LftpStatusState, StatusReceipt
 from controller.child_resume import ChildResumeOwner
 from controller import placement_publication
 from controller import retirement_journal
@@ -169,7 +169,6 @@ class _SynchronousStatusController(SimpleNamespace):
     _Controller__MAX_MOVE_FAILURES = Controller._Controller__MAX_MOVE_FAILURES
     _Controller__MOVE_RETRY_DELAYS = Controller._Controller__MOVE_RETRY_DELAYS
     _clear_move_retry_state = Controller._clear_move_retry_state
-    _Controller__clear_lftp_status_authority = Controller._Controller__clear_lftp_status_authority
 
     def __init__(self, **attributes):
         attributes.setdefault("_pending_completions", PendingCompletions())
@@ -7301,10 +7300,9 @@ class TestModelUpdater(unittest.TestCase):
             rows = []
             epoch = controller._Controller__progress_publication_epoch
             census = ((), True, complete, epoch, "poll")
-            controller._Controller__private_status_census_snapshot = census
-            controller._Controller__status_diagnostic_snapshot = {
-                "epoch": epoch, "poll": "poll", "statuses": rows, "membership_census": census,
-            }
+            controller._lftp_status.latest = StatusReceipt(
+                rows, epoch, 'poll', census,
+            )
             return rows, True
 
         controller._get_lftp_status_snapshot = snapshot
@@ -20062,11 +20060,11 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual("sample-root", statuses[0].name)
             self.assertEqual(25, statuses[0].total_transfer_state.size_local)
             status = statuses[0]
-            origin = owner.controller._Controller__status_diagnostic_snapshot
-            self.assertIs(origin["statuses"], statuses)
-            poll_a = origin["poll"]
+            origin = owner.controller._lftp_status.latest
+            self.assertIs(origin.statuses, statuses)
+            poll_a = origin.poll
             controller._Controller__progress_publication_epoch = 3
-            controller._Controller__status_diagnostic_snapshot = origin
+            controller._lftp_status.latest = origin
             controller._take_lftp_status_poll_correlation = lambda: poll_a
             controller._Controller__lftp.status.return_value = statuses
             controller._get_lftp_status_snapshot = lambda: (statuses, True)
@@ -20101,7 +20099,7 @@ class TestModelUpdater(unittest.TestCase):
                 self.assertEqual("scan.authority", next(row["category"] for row in rows if row["details"].get("phase") == "active_scan"))
             controller._Controller__progress_publication_epoch = 4
             self.assertIsNone(_status_input_provenance(controller)["input_correlation"])
-            self.assertIsNone(controller._Controller__status_diagnostic_cache)
+            self.assertIsNone(controller._lftp_status.origin(4))
         self.assertEqual(shapes[0], shapes[1])
         self.assertEqual(shapes[0], shapes[2])
 

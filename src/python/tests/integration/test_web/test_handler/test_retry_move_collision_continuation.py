@@ -470,7 +470,7 @@ def _exercise_expired_idle_retry(
         if comparison_before is not None and ordinary_held:
             late_local_transition()
             if scenario == 'renew-guard-held-late-incomplete-census':
-                controller._Controller__private_status_census_snapshot = None
+                controller._lftp_status.latest = None
         original_queue(command)
         controller._Controller__process_commands()
         if not callback.wait(0) and controller._Controller__retry_moves.census_owner is command:
