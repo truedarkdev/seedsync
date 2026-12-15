@@ -119,6 +119,7 @@ from .retry_collision_admission import (
     RetryCollisionAdmission, RetryCollisionPaths, collision_sources, collision_sources_match,
 )
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock, defer_lock_observations
+from .pair_activity import PairActivity
 from .pair_work import PairWork, pair_path, scoped_id
 from .path_pair_runtime import (
     ActiveScannerRuntime, LocalScannerRuntime, PathPairProgressHandoff, PathPairRelocation, PathPairRuntime,
@@ -2159,20 +2160,12 @@ class Controller:
             ignored_deferred_move_file_id: Optional[str] = None,
             publication_controls: Optional[_PlacementControls] = None) -> set[str]:
         """Snapshot parent-owned dispatch and worker state without reading subprocess queues."""
-        file_ids: set[str] = set()
-        for name, entry_pair_id, _ in (
-            list(self.__active_downloading_file_names) +
-            list(self.__active_extracting_file_names)
-        ):
-            if entry_pair_id == pair_id:
-                file_ids.add(ModelFile.build_file_id(name, entry_pair_id))
-        for (name, entry_pair_id, _), file_id in self._pending_completions.snapshot().targets.items():
-            if entry_pair_id == pair_id and file_id != ignored_pending_completion_file_id and (
-                    pending_completion_scope is None or
-                    self.__pending_completion_overlaps_scope(name, pending_completion_scope)):
-                file_ids.add(file_id)
-        file_ids.update(key for key in chain(self.__pending_queues, self._pair_work.owners(ignored_dispatch_file_id))
-                        if pair_path(key, pair_id) is not None)
+        activity = PairActivity(pair_id)
+        activity.running(chain(tuple(self.__active_downloading_file_names), tuple(self.__active_extracting_file_names)),
+                         self._lftp_status.rows or ())
+        activity.completing(self._pending_completions.snapshot(), pending_completion_scope,
+                            ignored_pending_completion_file_id)
+        activity.include(chain(self.__pending_queues, self._pair_work.owners(ignored_dispatch_file_id)))
         # A detached publication has already acquired these locks together.
         with self.__move_attempt_lock if publication_controls is None else nullcontext():
             pending_ids = {file_id for file_id, owner in self.__move_attempt_reservations.items()
@@ -2180,39 +2173,22 @@ class Controller:
             pending_ids.update(file_id for file_id in self._root_retries.deferred
                                if file_id != ignored_deferred_move_file_id)
             pending_ids.update(self._auto_purge.pending(pair_id))
-        file_ids.update(file_id for file_id in pending_ids if pair_path(file_id, pair_id) is not None)
-        for status in self._lftp_status.rows or []:
-            if getattr(status, "path_pair_id", None) == pair_id and getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
-                file_ids.add(status.file_id)
+        activity.include(pending_ids)
         with self.__command_state_lock() if publication_controls is None else nullcontext():
             processes = self.__command_processes
-            for wrapper in processes:
-                if getattr(wrapper.event_file, "path_pair_id", None) == pair_id or pair_path(wrapper.file_id, pair_id) is not None:
-                    file_ids.add(wrapper.file_id)
+            activity.workers(processes)
             if publication_controls is None:
                 with self.__command_queue.mutex:
                     queued = tuple(self.__command_queue.queue)
             else:
                 queued = publication_controls.queued
             deferred = processes.admissions.parked_commands() if publication_controls is None else publication_controls.deferred
-            for command in chain(queued, deferred):
-                target = command.delete_identity if command.action in DELETE_ACTIONS else command.filename
-                if self.__command_targets_path_pair(target, pair_id):
-                    file_ids.add(target)
-        return file_ids
+            activity.commands(chain(queued, deferred), lambda key: self.__model.get_file(key))
+        return activity.ids
 
     def _record_worker_terminal_ids(self, extract_ids: set[str], validation_ids: set[str]) -> None:
         with self.__work_state_lock:
             self._pair_work.finish_workers(extract_ids, validation_ids)
-
-    def __command_targets_path_pair(self, target: str, pair_id: Optional[str]) -> bool:
-        if pair_path(target, pair_id) is not None:
-            return True
-        try:
-            file = self.__model.get_file(target)
-        except Exception:
-            return False
-        return getattr(file, "path_pair_id", None) == pair_id
 
     def refresh_path_pairs(self, wait: bool = False, timeout_secs: Optional[float] = None):
         startup_validation_error = getattr(self, "_Controller__startup_validation_error", None)
@@ -4902,24 +4878,11 @@ class Controller:
         if self.__path_pair_refresh_requested or self._pair_work.reserved(pair_id) or \
                 not self.__has_current_lftp_ownership_census():
             return None
-        busy = self.__path_pair_busy_file_ids_locked(pair_id)
+        activity = PairActivity(pair_id, collected=self.__path_pair_busy_file_ids_locked(pair_id))
         final_sources = getattr(self, "_final_presentation_sources", None)
-        for file_ids in (self.__deferred_queue_intents, self.__child_resumes,
-                         final_sources.file_ids() if final_sources else (), self._root_retries.due):
-            busy.update(file_id for file_id in file_ids if pair_path(file_id, pair_id) is not None)
-        for file_id in self.__lftp_owner.non_status_file_ids():
-            if file_id is None:
-                return None
-            if pair_path(file_id, pair_id) is not None:
-                busy.add(file_id)
-
-        protected = set()
-        for file_id in busy:
-            path = pair_path(file_id, pair_id)
-            if not path:
-                return None
-            protected.add(path.replace("\\", "/").split("/", 1)[0])
-        return protected
+        activity.include(chain(self.__deferred_queue_intents, self.__child_resumes,
+                               final_sources.file_ids() if final_sources else (), self._root_retries.due))
+        return activity.protected_roots(self.__lftp_owner.non_status_file_ids())
 
     def __finalized_retry_has_live_owner(
             self, file: ModelFile, names: tuple[str, ...],

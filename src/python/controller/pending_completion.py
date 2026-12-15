@@ -16,6 +16,7 @@ class PendingCompletionSnapshot:
     entries: frozenset[CompletionEntry]
     file_ids: frozenset[str]
     targets: Mapping[CompletionEntry, str]
+    by_pair: Mapping[str | None, Mapping[str, str]]
 
 
 @dataclass(slots=True)
@@ -53,8 +54,19 @@ class PendingCompletions:
         # A diagnostic reader can run beside a persisted lifecycle edit.
         # Copy the index once and flatten only its immutable buckets.
         by_id = self._by_id.copy()
-        targets = {entry: file_id for file_id, entries in by_id.items() for entry in entries}
-        cache.value = PendingCompletionSnapshot(frozenset(targets), frozenset(by_id), MappingProxyType(targets))
+        targets = {}
+        by_pair: dict[str | None, dict[str, str]] = {}
+        for file_id, entries in by_id.items():
+            for entry in entries:
+                targets[entry] = file_id
+                name, pair, _ = entry
+                # Labels can differ for one logical target. Never infer the
+                # pair from the encoded ID, which can itself be a legacy name.
+                by_pair.setdefault(pair, {})[name] = file_id
+        cache.value = PendingCompletionSnapshot(
+            frozenset(targets), frozenset(by_id), MappingProxyType(targets),
+            MappingProxyType({pair: MappingProxyType(paths) for pair, paths in by_pair.items()}),
+        )
         return cache.value
 
     def add(self, entry: CompletionEntry) -> None:
