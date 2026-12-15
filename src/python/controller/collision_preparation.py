@@ -4,36 +4,36 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
-from typing import Callable, Iterator, Mapping
-from queue import Queue
-from datetime import datetime
 import errno
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
+from queue import Queue
+from typing import Callable, Iterator, Mapping
 
-# my libs
-from . import collision_claim
-from .collision_work import (
-    CollisionWork, CollisionPreparation, RetryFirstClaim,
+from common import (
+    PathPair,
 )
-from . import placement_publication
+
+from . import collision_claim, placement_publication
+from .collision_work import (
+    CollisionPreparation,
+    CollisionWork,
+    RetryFirstClaim,
+)
+from .command import Command as ControllerCommand
 from .placement_commands import (
-    PlacementCommand, PlacementCommandScope, retry_paths_overlap,
+    PlacementCommand,
+    PlacementCommandScope,
+    retry_paths_overlap,
 )
 from .placement_observation import _MoveMutationTracker
 from .queue_retry import (
     DeferredQueueIntent,
 )
 from .storage_geometry import (
-    linux_mountinfo_roots, retry_root_layout_is_disjoint,
-)
-from .command import Command as ControllerCommand
-from common import (
-    PathPair,
-)
-from .errors import ModelPageBusyError as ModelPageBusyError
-from .model_query import (
-    MODEL_LEGACY_SCOPE_ID as MODEL_LEGACY_SCOPE_ID,
+    linux_mountinfo_roots,
+    retry_root_layout_is_disjoint,
 )
 
 

@@ -156,6 +156,14 @@ class TestController(unittest.TestCase):
         Controller._Controller__bind_model_reads(self.controller)
         self.controller.logger = MagicMock()
         controller._shutdown = ProcessShutdown(controller.logger)
+        from controller.native_child_placement import NativeChildRecovery
+        from controller.settled_copy_recovery import SettledCopyRecovery
+        from controller.collision_work import CollisionWork
+        from controller.auxiliary_process import AuxiliaryCommands
+        controller._Controller__native_children = NativeChildRecovery(lambda: controller.wake_process())
+        controller._Controller__settled_copies = SettledCopyRecovery()
+        controller._collisions = CollisionWork(lambda: controller.wake_process(), controller.logger)
+        controller._auxiliary = AuxiliaryCommands()
         sampler = controller._stop_samples = stop_trace.BoundarySampler()
 
         def finish_boundary_samples():
@@ -176,6 +184,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__retry_moves = self.controller._Controller__make_retry_moves()
         self.controller._Controller__command_queue = Queue()
         self.controller._Controller__deferred_queue_intents = DeferredQueueOwner()
+        from controller.command_drain import CommandSequence
+        self.controller._command_sequence = CommandSequence()
         self.controller._Controller__command_flow_lock = Lock()
         self._set_command_processes([])
         self.controller._Controller__active_downloading_file_names = []
@@ -259,8 +269,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__updater = MagicMock()
         self.controller._Controller__archive_trace = ArchiveTrace(MagicMock(), "controller")
         self.controller._Controller__archive_trace.selector = None
-        self.controller._Controller__temp_diag_file_id = None
-        self.controller._Controller__temp_diag_last_signature = None
+        from controller.controller_events import ControllerEvents
+        self.controller.events = ControllerEvents(lambda: getattr(self.controller._Controller__context, "breadcrumb_trace", None))
         self.controller._Controller__staging_path = "/local/incomplete"
         self.controller._Controller__explicit_staging_path_configured = False
         self.controller._Controller__path_pairs_by_id = {}
@@ -454,7 +464,7 @@ class TestController(unittest.TestCase):
                 if entry["details"].get("event") == "status_membership"
             )
             self.assertEqual(
-                self.controller._Controller__fractional_queue_flow_id(file.file_id, 1),
+                self.controller.events.flow(file.file_id, 1),
                 membership["flow_id"],
             )
             self.assertEqual("healthy", membership["details"]["status_health"])
@@ -728,7 +738,7 @@ class TestController(unittest.TestCase):
         flow_ids = {entry["flow_id"] for entry in entries}
         self.assertEqual(1, len(flow_ids))
         self.assertEqual(
-            self.controller._Controller__fractional_queue_flow_id("new", 1),
+            self.controller.events.flow("new", 1),
             next(iter(flow_ids)),
         )
         self.assertTrue(all(entry["details"]["event"] in {"queue_admitted", "executor_error"} for entry in entries))
@@ -758,8 +768,8 @@ class TestController(unittest.TestCase):
             and entry.get("details", {}).get("phase") == "status"
         ]
         self.assertEqual(
-            {self.controller._Controller__fractional_queue_flow_id(first, 1),
-             self.controller._Controller__fractional_queue_flow_id(second, 1)},
+            {self.controller.events.flow(first, 1),
+             self.controller.events.flow(second, 1)},
             {entry["flow_id"] for entry in status_entries},
         )
 
@@ -1196,7 +1206,7 @@ class TestController(unittest.TestCase):
             local_base_dir_path="/local/pair-a/incomplete",
             allow_resume=True,
             expected_size=10,
-            trace_flow_id=self.controller._Controller__fractional_queue_flow_id(file.file_id, 1),
+            trace_flow_id=self.controller.events.flow(file.file_id, 1),
             diagnostic_recorder=ANY,
         )
 
@@ -1704,7 +1714,7 @@ class TestController(unittest.TestCase):
             [("submit", "accepted"), ("worker_start", "started"), ("worker_terminal", "returned")],
             [(entry["details"]["phase"], entry["details"]["outcome"]) for entry in entries],
         )
-        expected_flow = self.controller._Controller__fractional_queue_flow_id(file_id, 1)
+        expected_flow = self.controller.events.flow(file_id, 1)
         self.assertTrue(all(entry["flow_id"] == expected_flow for entry in entries))
         self.assertTrue(all(entry["corr_id"] == expected_flow for entry in entries))
         submit = entries[0]["details"]
@@ -1796,13 +1806,13 @@ class TestController(unittest.TestCase):
         self.assertTrue(trace.is_effectively_enabled("queue.lifecycle", "info"))
         self.assertIsNone(self.controller._Controller__queue_executor_info_emitter)
         self.assertEqual(before_disabled, len(after_entries))
-        disabled_flow = self.controller._Controller__fractional_queue_flow_id("private-disabled-id", 3)
+        disabled_flow = self.controller.events.flow("private-disabled-id", 3)
         self.assertEqual([], [entry for entry in after_entries if entry["flow_id"] == disabled_flow])
 
         entries = [entry for entry in after_entries
                    if entry.get("message") == "queue_executor_edge"]
-        error_flow = self.controller._Controller__fractional_queue_flow_id("private-error-id", 1)
-        cancel_flow = self.controller._Controller__fractional_queue_flow_id("private-cancel-id", 2)
+        error_flow = self.controller.events.flow("private-error-id", 1)
+        cancel_flow = self.controller.events.flow("private-cancel-id", 2)
         errors = [entry for entry in entries if entry["flow_id"] == error_flow]
         cancels = [entry for entry in entries if entry["flow_id"] == cancel_flow]
         self.assertEqual(["submit", "worker_start", "worker_terminal"],
@@ -2903,7 +2913,7 @@ class TestController(unittest.TestCase):
                     seen.append((command, file, admissions.matches(command, file.file_id)))
 
                 controller.queue_command(delete)
-                with patch.object(controller, "_Controller__record_command_breadcrumb", side_effect=record), \
+                with patch.object(controller.events, "command", side_effect=record), \
                         patch.object(controller, "_Controller__process_delete_local", side_effect=dispatch), \
                         patch.object(controller, "_Controller__process_delete_remote", side_effect=dispatch):
                     controller._Controller__process_commands()
@@ -2952,7 +2962,7 @@ class TestController(unittest.TestCase):
                         model.add_file(replacement)
                         raise OSError("command diagnostic unavailable")
 
-                with patch.object(controller, "_Controller__temp_diag", side_effect=update_model), \
+                with patch.object(controller.events, "temporary", side_effect=update_model), \
                         patch.object(QueueCommand, "receive", autospec=True, return_value=None) as dispatch:
                     controller._Controller__process_commands()
 
@@ -3010,7 +3020,7 @@ class TestController(unittest.TestCase):
                 raise OSError("command diagnostic unavailable")
 
         with patch.object(QueueRetryScheduler, "prepare", return_value=retries), \
-                patch.object(controller, "_Controller__record_command_breadcrumb", side_effect=reenter), \
+                patch.object(controller.events, "command", side_effect=reenter), \
                 patch.object(controller, "_Controller__dispatch_queue_command") as dispatch:
             controller._Controller__process_commands()
 
@@ -4083,7 +4093,7 @@ class TestController(unittest.TestCase):
                 return int(self) + other
 
         thread_count = 16
-        self.controller._Controller__command_flow_sequence = SlowSequence(0)
+        self.controller._command_sequence.value = SlowSequence(0)
 
         commands = [Controller.Command(Controller.Command.Action.QUEUE, "dup") for _ in range(thread_count)]
         errors = []
@@ -4566,7 +4576,7 @@ class TestController(unittest.TestCase):
         datetime_mock.now.return_value = now
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__model_builder.has_changes.return_value = False
-        self.controller._Controller__temp_diag = MagicMock()
+        self.controller.events.temporary = MagicMock()
 
         self.controller._Controller__update_model()
         self.controller._Controller__update_model()
@@ -4576,10 +4586,10 @@ class TestController(unittest.TestCase):
         self.assertEqual(1, self.controller._Controller__lftp.status.call_count)
         self.assertEqual(
             "cached_idle",
-            self.controller._Controller__temp_diag.call_args_list[-1].kwargs["lftp_status_source"],
+            self.controller.events.temporary.call_args_list[-1].kwargs["lftp_status_source"],
         )
-        self.assertTrue(self.controller._Controller__temp_diag.call_args_list[-1].kwargs["lftp_status_poll_healthy"])
-        self.assertFalse(self.controller._Controller__temp_diag.call_args_list[-1].kwargs["lftp_status_snapshot_fresh"])
+        self.assertTrue(self.controller.events.temporary.call_args_list[-1].kwargs["lftp_status_poll_healthy"])
+        self.assertFalse(self.controller.events.temporary.call_args_list[-1].kwargs["lftp_status_snapshot_fresh"])
         self.controller._Controller__model_builder.build_model.assert_not_called()
 
     def test_queue_keeps_status_poll_active_when_idle_completion_is_unproven(self):
@@ -5031,7 +5041,7 @@ class TestController(unittest.TestCase):
         controller._Controller__model_builder = builder
         controller._Controller__model = model
         controller._Controller__progress_publication_epoch = 4
-        controller._Controller__command_flow_sequence = 3
+        controller._command_sequence.value = 3
         controller._Controller__path_pair_refresh_generation = 2
         controller._collisions.epoch = 1
         controller._lftp_status.max_age_seconds = 3
@@ -6559,13 +6569,13 @@ class TestController(unittest.TestCase):
             self.assertEqual(expected, (status.retry_seconds, status.max_age_seconds))
 
     def test_temp_diag_dedupes_repeated_payloads(self):
-        self.controller._Controller__temp_diag_file_id = "rf"
-        self.controller._Controller__temp_diag_last_signature = None
+        self.controller.events.selected = "rf"
+        self.controller.events.last_signature = None
 
         with patch("builtins.print") as print_mock:
-            self.controller._Controller__temp_diag("update_model", lftp_status_source="cached_error")
-            self.controller._Controller__temp_diag("update_model", lftp_status_source="cached_error")
-            self.controller._Controller__temp_diag("update_model", lftp_status_source="fresh_healthy")
+            self.controller.events.temporary("update_model", lftp_status_source="cached_error")
+            self.controller.events.temporary("update_model", lftp_status_source="cached_error")
+            self.controller.events.temporary("update_model", lftp_status_source="fresh_healthy")
 
         self.assertEqual(2, print_mock.call_count)
         self.assertTrue(print_mock.call_args_list[0].args[0].startswith("TEMP_DIAG "))
@@ -9655,7 +9665,7 @@ class TestController(unittest.TestCase):
                 model.update_file(current_file)
 
         self.controller.queue_command(Controller.Command(Controller.Command.Action.QUEUE, stale_file.file_id))
-        with patch.object(self.controller, "_Controller__temp_diag", side_effect=publish_current):
+        with patch.object(self.controller.events, "temporary", side_effect=publish_current):
             self.controller._Controller__process_commands()
 
         self.controller._Controller__lftp.queue.assert_not_called()
@@ -9680,7 +9690,7 @@ class TestController(unittest.TestCase):
         callback = MagicMock()
         command.add_callback(callback)
         controller.queue_command(command)
-        with patch.object(controller, "_Controller__temp_diag", side_effect=rebind):
+        with patch.object(controller.events, "temporary", side_effect=rebind):
             controller._Controller__process_commands()
 
         callback.on_failure.assert_called_once_with("File 'same-name' not found", 404)
@@ -10807,7 +10817,7 @@ class TestController(unittest.TestCase):
         self.assertEqual("error", retirement["details"]["command_outcome"])
         self.assertEqual(
             {entry["flow_id"] for entry in entries},
-            {self.controller._Controller__fractional_queue_flow_id(file.file_id, 1)},
+            {self.controller.events.flow(file.file_id, 1)},
         )
 
     def test_queue_callback_and_retirement_share_flow_after_pending_dispatch_retirement(self):
@@ -14245,7 +14255,7 @@ class TestController(unittest.TestCase):
         queue_callback.on_success.assert_called_once_with()
         delete_callback.on_success.assert_called_once_with()
         controller._Controller__command_processes.close(
-            controller._shutdown.stop, controller._Controller__command_state_lock(),
+            controller._shutdown.stop, controller._Controller__command_flow_lock,
         )
 
     def test_unconfirmed_delete_disposal_retains_exact_scope_until_retry(self):
@@ -14273,7 +14283,7 @@ class TestController(unittest.TestCase):
         fail = MagicMock()
         with patch.object(controller._Controller__command_processes, "launch") as launch:
             delete = DeleteCommand(later, file, controller._Controller__command_processes,
-                                   controller._Controller__command_state_lock(), deferred, controller.logger, fail)
+                                   controller._Controller__command_flow_lock, deferred, controller.logger, fail)
             controller._Controller__launch_delete_worker(delete, proof=MagicMock())
         launch.assert_not_called()
         self.assertEqual([later], deferred)
@@ -14481,7 +14491,7 @@ class TestController(unittest.TestCase):
                 dispatch = executor.submit(process_commands)
                 try:
                     self.assertTrue(constructed.wait(3))
-                    owners.begin_close(controller._Controller__command_state_lock())
+                    owners.begin_close(controller._Controller__command_flow_lock)
                 finally:
                     release.set()
                 dispatch.result(timeout=5)
@@ -14689,7 +14699,7 @@ class TestController(unittest.TestCase):
                 command = Controller.Command(action, file.file_id)
                 fail = MagicMock()
                 delete = DeleteCommand(command, file, controller._Controller__command_processes,
-                                       controller._Controller__command_state_lock(), [], controller.logger, fail)
+                                       controller._Controller__command_flow_lock, [], controller.logger, fail)
                 controller._Controller__launch_delete_worker(delete, proof)
                 fail.assert_called_once_with(command, "Delete target could not be verified", 409, file)
             launch.assert_not_called()
@@ -14856,15 +14866,17 @@ class TestController(unittest.TestCase):
             process.propagate_exception.return_value = None
             delete_local_process.return_value = process
             handler = ControllerHandler(self.controller, local_path="/local")
-            command_state_lock = self.controller._Controller__command_state_lock()
-            original_state_lock = self.controller._Controller__command_state_lock
+            command_state_lock = self.controller._Controller__command_flow_lock
+            class ObservedAdmission:
+                def __enter__(self):
+                    flow_attempted.set()
+                    return command_state_lock.__enter__()
 
-            def observed_state_lock():
-                flow_attempted.set()
-                return original_state_lock()
+                def __exit__(self, *exc):
+                    return command_state_lock.__exit__(*exc)
 
             command_state_lock.acquire()
-            with patch.object(self.controller, "_Controller__command_state_lock", side_effect=observed_state_lock):
+            with patch.object(self.controller, "_Controller__command_flow_lock", ObservedAdmission()):
                 handler_thread = threading.Thread(target=lambda: handler_results.append(
                     handler._ControllerHandler__execute_action(
                         Controller.Command.Action.DELETE_LOCAL,
@@ -15123,13 +15135,13 @@ class TestController(unittest.TestCase):
             )
             self.controller._Controller__context.breadcrumb_trace = trace
             command = Controller.Command(Controller.Command.Action.QUEUE, "private-file-sentinel")
-            command.queue_trace_flow_id = self.controller._Controller__fractional_queue_flow_id(
+            command.queue_trace_flow_id = self.controller.events.flow(
                 "private-file-sentinel", 7,
             )
             self.assertRegex(command.queue_trace_flow_id, r"^fractional-queue:[0-9a-f]{16}$")
 
             for message in ("command_dispatched", "command_finished"):
-                self.controller._Controller__record_command_breadcrumb(
+                self.controller.events.command(
                     command,
                     message,
                     {"command": "QUEUE", "mode": "lftp_queue"},
@@ -23715,7 +23727,8 @@ class TestController(unittest.TestCase):
                 controller._collisions.shutdown()
                 # The ambiguous fixture remains quarantined; it belongs to
                 # this subtest and must not become the next fixture's claim.
-                del controller._collisions
+                from controller.collision_work import CollisionWork
+                controller._collisions = CollisionWork(controller.wake_process, controller.logger)
                 controller._Controller__deferred_queue_intents.discard(intent)
                 controller._Controller__persist.stopped_file_names.discard(root.file_id)
 
@@ -23744,7 +23757,7 @@ class TestController(unittest.TestCase):
     def test_fractional_queue_trace_carries_opaque_operation_flow_id(self):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
         self.controller._Controller__context.breadcrumb_trace = trace
-        flow_id = self.controller._Controller__fractional_queue_flow_id("sample-file", 7)
+        flow_id = self.controller.events.flow("sample-file", 7)
 
         self.assertIsNotNone(flow_id)
         self.controller._Controller__queue_trace().exclusion(
@@ -23806,7 +23819,7 @@ class TestController(unittest.TestCase):
         )
         self.controller._Controller__context.breadcrumb_trace = disabled
         details = MagicMock(side_effect=AssertionError("disabled breadcrumb built details"))
-        self.controller._Controller__record_breadcrumb(
+        self.controller.events.record(
             stage="controller_test",
             message="controller_test",
             details=details,
@@ -23816,7 +23829,7 @@ class TestController(unittest.TestCase):
 
         enabled = BreadcrumbTraceCollector(lambda: True, max_entries=16)
         self.controller._Controller__context.breadcrumb_trace = enabled
-        self.controller._Controller__record_breadcrumb(
+        self.controller.events.record(
             stage="controller_test",
             message="controller_test",
             details=lambda: {"sentinel": "emitted"},

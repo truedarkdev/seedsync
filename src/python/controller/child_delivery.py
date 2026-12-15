@@ -4,40 +4,36 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import partial
 from typing import Callable, Optional
-from dataclasses import dataclass
 
-# my libs
-from .scan import (
-    ScannerProcess,
+from common.completion_trace import CompletionTrace
+from model import ModelFile
+
+from . import child_placement
+from .child_placement_retries import ChildPlacementRetries
+from .child_resume import (
+    ChildResume,
+    ChildResumeOwner,
 )
+from .controller_persist import ControllerPersist
+from .model_builder import ModelBuilder
 from .move_copy_ownership import MoveCopyOwnership
 from .native_child_placement import (
     NativeChildRecovery,
     NativeChildScope,
 )
-from . import child_placement
 from .placement_commands import (
     PlacementCommandScope,
 )
-from .child_placement_retries import ChildPlacementRetries
-from .child_resume import (
-    ChildResume, ChildResumeOwner,
-)
+from .placement_paths import PlacementPaths
 from .retry_move import (
     MoveFromStagingResult,
 )
-from .model_builder import ModelBuilder
-from common.completion_trace import CompletionTrace
-from model import ModelFile
-from .errors import ModelPageBusyError as ModelPageBusyError
-from .model_query import (
-    MODEL_LEGACY_SCOPE_ID as MODEL_LEGACY_SCOPE_ID,
+from .scan import (
+    ScannerProcess,
 )
-from .controller_persist import ControllerPersist
-
-from .placement_paths import PlacementPaths
 
 
 @dataclass(frozen=True)

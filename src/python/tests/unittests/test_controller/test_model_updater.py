@@ -4,6 +4,7 @@ import builtins
 import importlib.util
 import unittest
 import logging
+from controller.controller_events import ControllerEvents
 from controller.transfer_progress_publication import apply_pending_floor
 from controller.delete.auto_purge import AutoPurgeCandidates
 from controller.pending_completion import PendingCompletions
@@ -162,12 +163,9 @@ def _load_breadcrumb_spool_capture_modules():
 
 class _SynchronousStatusController(SimpleNamespace):
     _Controller__has_final_folder_queue_proof = Controller._Controller__has_final_folder_queue_proof
-    _Controller__publish_saved_folder_progress = Controller._Controller__publish_saved_folder_progress
-    _Controller__fractional_queue_flow_id = Controller._Controller__fractional_queue_flow_id
     _Controller__incoming_recovery_flow_recorder = Controller._Controller__incoming_recovery_flow_recorder
     _Controller__park_stop_restore = Controller._Controller__park_stop_restore
     _Controller__rollback_stop_admission = Controller._Controller__rollback_stop_admission
-    _Controller__settle_stop_callbacks = Controller._Controller__settle_stop_callbacks
     _Controller__retire_startup_folder_presentation = Controller._Controller__retire_startup_folder_presentation
     _Controller__MAX_MOVE_FAILURES = Controller._Controller__MAX_MOVE_FAILURES
     _Controller__MOVE_RETRY_DELAYS = Controller._Controller__MOVE_RETRY_DELAYS
@@ -183,6 +181,7 @@ class _SynchronousStatusController(SimpleNamespace):
         super().__init__(**attributes)
         if hasattr(self, "_Controller__persist"):
             self._Controller__folder_writes = FolderWrites(self._Controller__persist, lambda: None, self.logger)
+        self.events.flow = ControllerEvents(lambda: self._Controller__context.breadcrumb_trace).flow
         self._download_starts = DownloadStartLifecycle()
         self._Controller__child_resumes = ChildResumeOwner()
         self._Controller__child_retries = ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS)
@@ -1000,7 +999,8 @@ class TestModelUpdater(unittest.TestCase):
                 trace_scope=kwargs.get("trace_scope", "flow"),
             )
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events = SimpleNamespace()
+        controller.events.record = record_breadcrumb
         return controller
 
     def test_selected_root_scan_join_matches_pending_pair_and_persists_opaque_envelope(self):
@@ -1021,7 +1021,8 @@ class TestModelUpdater(unittest.TestCase):
                 details = values.pop("details")
                 trace.record("controller", message, details, **values)
 
-            controller._Controller__record_breadcrumb = record_breadcrumb
+            controller.events = SimpleNamespace()
+            controller.events.record = record_breadcrumb
             controller._record_completion_scan_join_breadcrumb = lambda file_id, message, details: \
                 Controller._record_completion_scan_join_breadcrumb(
                     controller, file_id, message, details,
@@ -1540,7 +1541,7 @@ class TestModelUpdater(unittest.TestCase):
                 updater._update_once = lambda **kwargs: True
                 callback_blocked = Event()
                 resume_callback = Event()
-                original_recorder = controller._Controller__record_breadcrumb
+                original_recorder = controller.events.record
 
                 def blocking_recorder(**kwargs):
                     details = kwargs["details"]
@@ -1550,7 +1551,7 @@ class TestModelUpdater(unittest.TestCase):
                         self.assertTrue(resume_callback.wait(2))
                     original_recorder(**kwargs)
 
-                controller._Controller__record_breadcrumb = blocking_recorder
+                controller.events.record = blocking_recorder
                 worker = Thread(target=updater.update)
                 worker.start()
                 self.assertTrue(callback_blocked.wait(2))
@@ -1697,7 +1698,9 @@ class TestModelUpdater(unittest.TestCase):
             lock = Lock()
             controller = SimpleNamespace(
                 _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
-                _Controller__record_breadcrumb=recorder,
+                events=SimpleNamespace(
+                    record=recorder,
+                ),
                 logger=MagicMock(),
             )
             with _ModelUpdateTimedModelLock(lock, None, controller):
@@ -1737,7 +1740,9 @@ class TestModelUpdater(unittest.TestCase):
 
                 controller = SimpleNamespace(
                     _Controller__context=SimpleNamespace(breadcrumb_trace=Trace()),
-                    _Controller__record_breadcrumb=recorder,
+                    events=SimpleNamespace(
+                        record=recorder,
+                    ),
                     logger=MagicMock(),
                 )
                 errors = []
@@ -1772,7 +1777,9 @@ class TestModelUpdater(unittest.TestCase):
                     is_effectively_enabled=lambda category, level: False,
                 ),
             ),
-            _Controller__record_breadcrumb=recorder,
+            events=SimpleNamespace(
+                record=recorder,
+            ),
             logger=MagicMock(),
         )
         lock = ThreadLock()
@@ -1793,7 +1800,9 @@ class TestModelUpdater(unittest.TestCase):
 
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=Gate()),
-            _Controller__record_breadcrumb=MagicMock(), logger=MagicMock(),
+            events=SimpleNamespace(
+                record=MagicMock(),
+            ), logger=MagicMock(),
         )
         measured = _ModelUpdateTimedModelLock(lock, None, controller)
         with measured:
@@ -2046,13 +2055,13 @@ class TestModelUpdater(unittest.TestCase):
             controller._Controller__stop_resume_trace_cycle_id = 0
             controller._Controller__work_state_lock = lock
             updater = ModelUpdater(controller)
-            original_recorder = controller._Controller__record_breadcrumb
+            original_recorder = controller.events.record
 
             def assert_unlocked_recorder(**kwargs):
                 self.assertFalse(lock.held)
                 original_recorder(**kwargs)
 
-            controller._Controller__record_breadcrumb = assert_unlocked_recorder
+            controller.events.record = assert_unlocked_recorder
             return updater
 
         acquire_error = OperationFailure("acquire")
@@ -2197,9 +2206,11 @@ class TestModelUpdater(unittest.TestCase):
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
             _pending_queue_attempts=lambda: {file.file_id: dispatch},
-            _Controller__fractional_queue_flow_id=lambda file_id, sequence: flow_id,
-            _Controller__record_breadcrumb=lambda **kwargs: trace.record(
-                "model_updater", kwargs.pop("message"), kwargs.pop("details"), **kwargs,
+            events=SimpleNamespace(
+                flow=lambda file_id, sequence: flow_id,
+                record=lambda **kwargs: trace.record(
+                    "model_updater", kwargs.pop("message"), kwargs.pop("details"), **kwargs,
+                ),
             ),
             logger=MagicMock(),
         )
@@ -2232,7 +2243,8 @@ class TestModelUpdater(unittest.TestCase):
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
         )
-        controller._Controller__record_breadcrumb = lambda **kwargs: trace.record(
+        controller.events = SimpleNamespace()
+        controller.events.record = lambda **kwargs: trace.record(
             "controller", kwargs.pop("message"), kwargs.pop("details"), **kwargs,
         )
 
@@ -2277,7 +2289,9 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__context=SimpleNamespace(
                 breadcrumb_trace=BreadcrumbTraceCollector(lambda: True, policy={"default": "off"}),
             ),
-            _Controller__record_breadcrumb=MagicMock(),
+            events=SimpleNamespace(
+                record=MagicMock(),
+            ),
         )
 
         _record_scan_adoption_breadcrumb(
@@ -2290,7 +2304,7 @@ class TestModelUpdater(unittest.TestCase):
             builder_roots=Roots(),
             model_roots=Roots(),
         )
-        controller._Controller__record_breadcrumb.assert_not_called()
+        controller.events.record.assert_not_called()
 
     def test_scan_adoption_breadcrumb_bounds_root_samples_and_records_noop(self):
         roots = []
@@ -2304,7 +2318,8 @@ class TestModelUpdater(unittest.TestCase):
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
         )
-        controller._Controller__record_breadcrumb = lambda **kwargs: trace.record(
+        controller.events = SimpleNamespace()
+        controller.events.record = lambda **kwargs: trace.record(
             "controller", kwargs.pop("message"), kwargs.pop("details"), **kwargs,
         )
 
@@ -3309,7 +3324,7 @@ class TestModelUpdater(unittest.TestCase):
             details = values.pop("details")
             trace.record("controller", message, details, **values)
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events.record = record_breadcrumb
         controller._record_completion_scan_join_breadcrumb = lambda file_id, message, details: \
             Controller._record_completion_scan_join_breadcrumb(
                 controller, file_id, message, details,
@@ -3612,7 +3627,7 @@ class TestModelUpdater(unittest.TestCase):
                 **metadata,
             )
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events.record = record_breadcrumb
         ModelUpdater(controller).update()
 
         all_entries = trace.snapshot()["entries"]
@@ -3714,7 +3729,7 @@ class TestModelUpdater(unittest.TestCase):
         model_builder.local_library_inventory_snapshot.return_value = (0, {})
         model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
         _bind_model_summary(controller)
-        controller._Controller__record_breadcrumb = MagicMock()
+        controller.events.record = MagicMock()
         def publish(snapshot):
             model_builder.adopt_local_root_scan_sources.assert_called()
             return Controller._publish_scan_authority_snapshot(controller, snapshot)
@@ -3737,7 +3752,7 @@ class TestModelUpdater(unittest.TestCase):
         ModelUpdater(controller).update()
 
         authority_call = next(
-            call for call in controller._Controller__record_breadcrumb.call_args_list
+            call for call in controller.events.record.call_args_list
             if call.kwargs.get("message") == "scan_authority"
         )
         details = authority_call.kwargs["details"]
@@ -3773,12 +3788,12 @@ class TestModelUpdater(unittest.TestCase):
                 return category != "scan.authority"
 
         controller._Controller__context.breadcrumb_trace = CategoryGate()
-        controller._Controller__record_breadcrumb = MagicMock()
+        controller.events.record = MagicMock()
 
         ModelUpdater(controller).update()
 
         authority_calls = [
-            call for call in controller._Controller__record_breadcrumb.call_args_list
+            call for call in controller.events.record.call_args_list
             if call.kwargs.get("message") == "scan_authority"
         ]
         self.assertEqual([], authority_calls)
@@ -3786,7 +3801,7 @@ class TestModelUpdater(unittest.TestCase):
             "publication_id",
             str([
                 call.kwargs.get("details")
-                for call in controller._Controller__record_breadcrumb.call_args_list
+                for call in controller.events.record.call_args_list
             ]),
         )
 
@@ -3829,7 +3844,7 @@ class TestModelUpdater(unittest.TestCase):
                         if mode == "throwing":
                             raise OSError("scan diagnostic sink failed")
 
-                controller._Controller__record_breadcrumb = record
+                controller.events.record = record
                 updater = ModelUpdater(controller)
                 updater.update()
                 publication = dict(controller._Controller__scan_authority_snapshot)
@@ -3865,7 +3880,7 @@ class TestModelUpdater(unittest.TestCase):
         controller, _ = self._make_progressive_update_controller(
             first_remote, local_scan=None, authoritative=True,
         )
-        controller._Controller__record_breadcrumb = MagicMock()
+        controller.events.record = MagicMock()
         controller.notify_model_summary_changed = MagicMock()
         updater = ModelUpdater(controller)
 
@@ -3932,14 +3947,14 @@ class TestModelUpdater(unittest.TestCase):
         model_builder.local_library_inventory_snapshot.return_value = (0, {})
         model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
         _bind_model_summary(controller)
-        controller._Controller__record_breadcrumb = MagicMock()
+        controller.events.record = MagicMock()
         updater = ModelUpdater(controller)
 
         updater.update()
         updater.update()
 
         authority_calls = [
-            call for call in controller._Controller__record_breadcrumb.call_args_list
+            call for call in controller.events.record.call_args_list
             if call.kwargs.get("message") == "scan_authority"
         ]
         self.assertEqual(2, len(authority_calls))
@@ -4008,7 +4023,7 @@ class TestModelUpdater(unittest.TestCase):
         model_builder.local_library_inventory_snapshot.return_value = (0, {})
         model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
         _bind_model_summary(controller)
-        controller._Controller__record_breadcrumb = MagicMock()
+        controller.events.record = MagicMock()
         updater = ModelUpdater(controller)
 
         updater.update()
@@ -4018,7 +4033,7 @@ class TestModelUpdater(unittest.TestCase):
         updater.update()
 
         authority_calls = [
-            call for call in controller._Controller__record_breadcrumb.call_args_list
+            call for call in controller.events.record.call_args_list
             if call.kwargs.get("message") == "scan_authority"
         ]
         self.assertEqual(2, len(authority_calls))
@@ -4050,7 +4065,7 @@ class TestModelUpdater(unittest.TestCase):
                 return category != "scan.result"
 
         controller._Controller__context.breadcrumb_trace = CategoryGate()
-        controller._Controller__trace_corr_id_from_files = MagicMock(
+        controller.events.correlation = MagicMock(
             side_effect=AssertionError("disabled scan correlation was built"),
         )
 
@@ -4060,7 +4075,7 @@ class TestModelUpdater(unittest.TestCase):
             call.kwargs.get("message") in {
                 "remote_scan_result", "local_scan_result", "active_scan_result",
             }
-            for call in controller._Controller__record_breadcrumb.call_args_list
+            for call in controller.events.record.call_args_list
         ))
 
     def test_scan_result_verbosity_gate_skips_payload_and_correlation_work(self):
@@ -4075,7 +4090,7 @@ class TestModelUpdater(unittest.TestCase):
                 return level == "debug"
 
         controller._Controller__context.breadcrumb_trace = VerbosityGate()
-        controller._Controller__trace_corr_id_from_files = MagicMock(
+        controller.events.correlation = MagicMock(
             side_effect=AssertionError("disabled scan correlation was built"),
         )
 
@@ -4083,7 +4098,7 @@ class TestModelUpdater(unittest.TestCase):
 
         self.assertFalse(any(
             call.kwargs.get("message") == "remote_scan_result"
-            for call in controller._Controller__record_breadcrumb.call_args_list
+            for call in controller.events.record.call_args_list
         ))
 
     def test_effective_breadcrumb_gate_fails_closed_without_legacy_fallback(self):
@@ -4169,7 +4184,7 @@ class TestModelUpdater(unittest.TestCase):
                 **metadata,
             )
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events.record = record_breadcrumb
 
         ModelUpdater(controller).update()
         controller.get_model_global_version = lambda: controller._Controller__model.version
@@ -6845,10 +6860,12 @@ class TestModelUpdater(unittest.TestCase):
                 ),
             ),
             logger=MagicMock(),
-            _Controller__temp_diag=MagicMock(),
+            events=SimpleNamespace(
+                temporary=MagicMock(),
+                record=MagicMock(),
+                correlation=MagicMock(return_value="progressive-test"),
+            ),
             _Controller__set_active_scanner_files=MagicMock(),
-            _Controller__record_breadcrumb=MagicMock(),
-            _Controller__trace_corr_id_from_files=MagicMock(return_value="progressive-test"),
             _startup_recovery=_finished_startup_recovery(),
             _Controller__startup_recovery_owners=StartupRecoveryOwners(),
             _Controller__pending_completion_progress=new_completion_progress(),
@@ -7669,7 +7686,7 @@ class TestModelUpdater(unittest.TestCase):
         updater.update()
 
         records = [
-            call.kwargs["details"] for call in controller._Controller__record_breadcrumb.call_args_list
+            call.kwargs["details"] for call in controller.events.record.call_args_list
             if call.kwargs.get("message") == "scan_adoption"
         ]
         source = next(record for record in records if record["phase"] == "source_accepted")
@@ -7706,7 +7723,7 @@ class TestModelUpdater(unittest.TestCase):
         ModelUpdater(controller).update()
 
         records = [
-            call.kwargs["details"] for call in controller._Controller__record_breadcrumb.call_args_list
+            call.kwargs["details"] for call in controller.events.record.call_args_list
             if call.kwargs.get("message") == "scan_adoption"
         ]
         published = next(record for record in records if record["phase"] == "published")
@@ -7725,7 +7742,8 @@ class TestModelUpdater(unittest.TestCase):
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
         )
-        controller._Controller__record_breadcrumb = lambda **kwargs: trace.record(
+        controller.events = SimpleNamespace()
+        controller.events.record = lambda **kwargs: trace.record(
             "controller", kwargs.pop("message"), kwargs.pop("details"), **kwargs,
         )
 
@@ -7762,7 +7780,8 @@ class TestModelUpdater(unittest.TestCase):
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
         )
-        controller._Controller__record_breadcrumb = lambda **kwargs: trace.record(
+        controller.events = SimpleNamespace()
+        controller.events.record = lambda **kwargs: trace.record(
             "controller", kwargs.pop("message"), kwargs.pop("details"), **kwargs,
         )
 
@@ -9327,7 +9346,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual({pair_id}, controller._Controller__reconciled_remote_path_pair_ids)
 
         authority_calls = [
-            call for call in controller._Controller__record_breadcrumb.call_args_list
+            call for call in controller.events.record.call_args_list
             if call.kwargs.get("message") == "scan_authority"
         ]
         self.assertEqual(2, len(authority_calls))
@@ -9458,7 +9477,7 @@ class TestModelUpdater(unittest.TestCase):
                 "controller", kwargs["message"], kwargs.get("details"), **metadata,
             )
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events.record = record_breadcrumb
         updater = ModelUpdater(controller)
         authority_seen = 0
 
@@ -10412,7 +10431,7 @@ class TestModelUpdater(unittest.TestCase):
         )
         self.addCleanup(trace.close)
         controller._Controller__context.breadcrumb_trace = trace
-        recorder_mock = controller._Controller__record_breadcrumb
+        recorder_mock = controller.events.record
 
         def record_breadcrumb(**kwargs):
             recorder_mock(**kwargs)
@@ -10425,7 +10444,7 @@ class TestModelUpdater(unittest.TestCase):
             if kwargs["message"] == "model_publication_retry":
                 raise RuntimeError("optional breadcrumb failure")
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events.record = record_breadcrumb
         publication_error = RuntimeError("candidate lifecycle failure")
         live_model.add_file = MagicMock(side_effect=publication_error)
         updater = ModelUpdater(controller)
@@ -10617,7 +10636,7 @@ class TestModelUpdater(unittest.TestCase):
         )
         self.addCleanup(trace.close)
         controller._Controller__context.breadcrumb_trace = trace
-        controller._Controller__record_breadcrumb = Controller._Controller__record_breadcrumb.__get__(controller)
+        controller.events.record = ControllerEvents(lambda: trace).record
         def finish_recovery(_roots, **_kwargs):
             controller._startup_recovery = _finished_startup_recovery({pair_id})
 
@@ -11404,7 +11423,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(1, counters["model_rebuild_terminalizable_collision"])
         self.assertEqual(1, counters[COUNTER_CANDIDATE_PAIR_FALLBACK])
         fallback_calls = [
-            call for call in controller._Controller__record_breadcrumb.call_args_list
+            call for call in controller.events.record.call_args_list
             if call.kwargs.get("message") == "candidate_pair_fallback"
         ]
         self.assertEqual(1, len(fallback_calls))
@@ -11413,7 +11432,7 @@ class TestModelUpdater(unittest.TestCase):
             fallback_calls[0].kwargs["details"]["reason"],
         )
         authority_calls = [
-            call for call in controller._Controller__record_breadcrumb.call_args_list
+            call for call in controller.events.record.call_args_list
             if call.kwargs.get("message") == "scan_authority"
         ]
         self.assertEqual(1, len(authority_calls))
@@ -11530,7 +11549,7 @@ class TestModelUpdater(unittest.TestCase):
         counters = controller._Controller__context.performance_diagnostics.snapshot()["counters"]
         self.assertEqual(1, counters[COUNTER_UNRELATED_CANDIDATE_LIFECYCLE_DEFERRED])
         deferred_calls = [
-            call for call in controller._Controller__record_breadcrumb.call_args_list
+            call for call in controller.events.record.call_args_list
             if call.kwargs.get("message") == "unrelated_candidate_lifecycle_deferred"
         ]
         self.assertEqual(1, len(deferred_calls))
@@ -12405,7 +12424,9 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
-            _Controller__record_breadcrumb=MagicMock(),
+            events=SimpleNamespace(
+                record=MagicMock(),
+            ),
             _lftp_status_authority_context=MagicMock(
                 side_effect=AssertionError("disabled trace must not inspect authority state")
             ),
@@ -12425,7 +12446,7 @@ class TestModelUpdater(unittest.TestCase):
             poll_due=True,
         )
 
-        controller._Controller__record_breadcrumb.assert_not_called()
+        controller.events.record.assert_not_called()
         controller._lftp_status_authority_context.assert_not_called()
         self.assertEqual([], trace.snapshot()["entries"])
 
@@ -12433,9 +12454,11 @@ class TestModelUpdater(unittest.TestCase):
     def _membership_trace_controller(trace):
         return SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
-            _Controller__record_breadcrumb=lambda **kwargs: trace.record(
-                "model_updater", kwargs["message"], kwargs["details"],
-                **{key: value for key, value in kwargs.items() if key not in {"message", "details"}},
+            events=SimpleNamespace(
+                record=lambda **kwargs: trace.record(
+                    "model_updater", kwargs["message"], kwargs["details"],
+                    **{key: value for key, value in kwargs.items() if key not in {"message", "details"}},
+                ),
             ),
         )
 
@@ -12547,7 +12570,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._pending_queue_attempts = lambda: {
             pending_file_id: PendingQueueDispatch(0.0, pending_file_id, None, False, 7),
         }
-        controller._Controller__fractional_queue_flow_id = (
+        controller.events.flow = (
             lambda file_id, sequence: "fractional-queue:0123456789abcdef"
         )
         statuses = [
@@ -12679,7 +12702,7 @@ class TestModelUpdater(unittest.TestCase):
             lambda: True, policy={"default": "off", "rules": {"transfer.lftp.membership": "info"}},
         )
         controller = self._membership_trace_controller(trace)
-        controller._Controller__record_breadcrumb = MagicMock(side_effect=RuntimeError("trace sink"))
+        controller.events.record = MagicMock(side_effect=RuntimeError("trace sink"))
         status = SimpleNamespace(
             file_id="private-target", job_correlation="lftp-job:0123456789abcdef",
             state=LftpJobStatus.State.RUNNING,
@@ -12795,9 +12818,11 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
-            _Controller__record_breadcrumb=lambda **kwargs: trace.record(
-                "model_updater", kwargs["message"], kwargs["details"],
-                **{key: value for key, value in kwargs.items() if key not in {"message", "details"}},
+            events=SimpleNamespace(
+                record=lambda **kwargs: trace.record(
+                    "model_updater", kwargs["message"], kwargs["details"],
+                    **{key: value for key, value in kwargs.items() if key not in {"message", "details"}},
+                ),
             ),
             _lftp_status_authority_context=lambda poll_due: {
                 "poll_due": poll_due,
@@ -12840,10 +12865,12 @@ class TestModelUpdater(unittest.TestCase):
                 )
                 controller = SimpleNamespace(
                     _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
-                    _Controller__record_breadcrumb=lambda **kwargs: trace.record(
-                        "model_updater", kwargs["message"], kwargs["details"],
-                        **{key: value for key, value in kwargs.items()
-                           if key not in {"message", "details"}},
+                    events=SimpleNamespace(
+                        record=lambda **kwargs: trace.record(
+                            "model_updater", kwargs["message"], kwargs["details"],
+                            **{key: value for key, value in kwargs.items()
+                               if key not in {"message", "details"}},
+                        ),
                     ),
                     _Controller__lftp=SimpleNamespace(
                         backend_name="lftp", last_status_parse_outcome=parser_outcome,
@@ -12879,10 +12906,12 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
-            _Controller__record_breadcrumb=lambda **kwargs: trace.record(
-                "model_updater", kwargs["message"], kwargs["details"],
-                **{key: value for key, value in kwargs.items()
-                   if key not in {"message", "details"}},
+            events=SimpleNamespace(
+                record=lambda **kwargs: trace.record(
+                    "model_updater", kwargs["message"], kwargs["details"],
+                    **{key: value for key, value in kwargs.items()
+                       if key not in {"message", "details"}},
+                ),
             ),
             _Controller__lftp=SimpleNamespace(
                 backend_name="lftp", last_status_parse_outcome="complete_success",
@@ -12913,9 +12942,11 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
-            _Controller__record_breadcrumb=lambda **kwargs: trace.record(
-                "model_updater", kwargs["message"], kwargs["details"],
-                **{key: value for key, value in kwargs.items() if key not in {"message", "details"}},
+            events=SimpleNamespace(
+                record=lambda **kwargs: trace.record(
+                    "model_updater", kwargs["message"], kwargs["details"],
+                    **{key: value for key, value in kwargs.items() if key not in {"message", "details"}},
+                ),
             ),
             _Controller__lftp=SimpleNamespace(backend_name="lftp"),
             _lftp_status=LftpStatusState(),
@@ -12972,7 +13003,9 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
             _Controller__lftp=SimpleNamespace(backend_name="lftp"),
             _Controller__progress_publication_epoch=5,
-            _Controller__record_breadcrumb=MagicMock(),
+            events=SimpleNamespace(
+                record=MagicMock(),
+            ),
             logger=MagicMock(),
         )
         status = LftpJobStatus(
@@ -12989,7 +13022,7 @@ class TestModelUpdater(unittest.TestCase):
         sample = next(step for step in span["steps"] if step["phase"] == "status_sample")
         self.assertEqual("at", sample["details"]["record_shape"])
         self.assertEqual(5, sample["details"]["lifecycle_epoch"])
-        controller._Controller__record_breadcrumb.assert_not_called()
+        controller.events.record.assert_not_called()
 
     def test_lftp_status_breadcrumb_cached_retry_uses_warning_policy_level(self):
         trace = BreadcrumbTraceCollector(
@@ -13000,7 +13033,7 @@ class TestModelUpdater(unittest.TestCase):
 
         controller, _ = self._make_progressive_update_controller(None, local_scan=None)
         controller._Controller__context.breadcrumb_trace = trace
-        controller._Controller__record_breadcrumb = lambda **kwargs: trace.record(
+        controller.events.record = lambda **kwargs: trace.record(
             "model_updater", kwargs["message"], kwargs["details"],
             **{key: value for key, value in kwargs.items() if key not in {"message", "details"}},
         )
@@ -13036,7 +13069,9 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
-            _Controller__record_breadcrumb=MagicMock(),
+            events=SimpleNamespace(
+                record=MagicMock(),
+            ),
             _Controller__lftp=SimpleNamespace(backend_name="rclone"),
             logger=MagicMock(),
         )
@@ -13049,7 +13084,7 @@ class TestModelUpdater(unittest.TestCase):
             healthy=True,
         )
 
-        controller._Controller__record_breadcrumb.assert_not_called()
+        controller.events.record.assert_not_called()
         self.assertEqual([], trace.snapshot()["entries"])
 
     def test_root_progress_status_trace_covers_rclone_without_legacy_lftp_breadcrumb(self):
@@ -13060,7 +13095,9 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
-            _Controller__record_breadcrumb=MagicMock(),
+            events=SimpleNamespace(
+                record=MagicMock(),
+            ),
             _Controller__lftp=SimpleNamespace(backend_name="rclone"),
             logger=MagicMock(),
         )
@@ -13080,7 +13117,7 @@ class TestModelUpdater(unittest.TestCase):
             healthy=True,
         )
 
-        controller._Controller__record_breadcrumb.assert_not_called()
+        controller.events.record.assert_not_called()
         entries = trace.snapshot(category="model.progress")["entries"]
         self.assertEqual(1, len(entries))
         self.assertEqual("status", entries[0]["stage"].replace("root_progress_", ""))
@@ -13102,7 +13139,9 @@ class TestModelUpdater(unittest.TestCase):
 
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
-            _Controller__record_breadcrumb=record_breadcrumb,
+            events=SimpleNamespace(
+                record=record_breadcrumb,
+            ),
             _lftp_status=LftpStatusState(),
             logger=MagicMock(),
         )
@@ -13166,7 +13205,8 @@ class TestModelUpdater(unittest.TestCase):
         active_entry = ("sample-transfer.bin", None, None)
         controller = self._make_lftp_completion_controller({active_entry})
         controller._Controller__context = SimpleNamespace(breadcrumb_trace=trace)
-        controller._Controller__record_breadcrumb = lambda **kwargs: trace.record(
+        controller.events = SimpleNamespace()
+        controller.events.record = lambda **kwargs: trace.record(
             "model_updater", kwargs["message"], kwargs["details"],
             **{key: value for key, value in kwargs.items() if key not in {"message", "details"}},
         )
@@ -13244,7 +13284,7 @@ class TestModelUpdater(unittest.TestCase):
             },
         )
         controller._Controller__context.breadcrumb_trace = trace
-        controller._Controller__record_breadcrumb = lambda **kwargs: trace.record(
+        controller.events.record = lambda **kwargs: trace.record(
             "model_updater", kwargs["message"], kwargs["details"],
             **{key: value for key, value in kwargs.items() if key not in {"message", "details"}},
         )
@@ -16250,7 +16290,7 @@ class TestModelUpdater(unittest.TestCase):
         )
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
         controller._Controller__context.breadcrumb_trace = trace
-        controller._Controller__record_breadcrumb = MagicMock()
+        controller.events.record = MagicMock()
         controller._Controller__lftp.status.return_value = [running]
         controller._finalize_staging_child = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED,
@@ -16332,7 +16372,7 @@ class TestModelUpdater(unittest.TestCase):
 
                 controller._finalize_staging_child.assert_not_called()
                 authority_calls = [
-                    call.kwargs for call in controller._Controller__record_breadcrumb.call_args_list
+                    call.kwargs for call in controller.events.record.call_args_list
                     if call.kwargs.get("message") == "child_finalization_authority"
                 ]
                 self.assertEqual(1, len(authority_calls))
@@ -16345,7 +16385,7 @@ class TestModelUpdater(unittest.TestCase):
         )
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=32)
         controller._Controller__context.breadcrumb_trace = trace
-        controller._Controller__record_breadcrumb = MagicMock()
+        controller.events.record = MagicMock()
         model_builder.get_finalizable_staging_leaf_candidates.return_value = ()
         model_builder.get_finalizable_staging_leaf_candidate_reason.side_effect = [
             "match", "mtime", "mtime",
@@ -16420,7 +16460,7 @@ class TestModelUpdater(unittest.TestCase):
         )
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=8)
         controller._Controller__context.breadcrumb_trace = trace
-        controller._Controller__record_breadcrumb = MagicMock()
+        controller.events.record = MagicMock()
         model_builder.get_finalizable_staging_leaf_candidates.return_value = ()
         model_builder.get_finalizable_staging_leaf_candidate_reason.side_effect = RuntimeError(
             "diagnostic query unavailable",
@@ -16453,7 +16493,7 @@ class TestModelUpdater(unittest.TestCase):
                 durable_enabled=True, durable_path=path,
             )
             controller._Controller__context.breadcrumb_trace = trace
-            controller._Controller__record_breadcrumb = MagicMock()
+            controller.events.record = MagicMock()
             model_builder.get_finalizable_staging_leaf_candidates.return_value = ()
             model_builder.get_finalizable_staging_leaf_candidate_reason.return_value = "match"
             controller._finalize_staging_child = MagicMock()
@@ -16516,7 +16556,7 @@ class TestModelUpdater(unittest.TestCase):
                 trace_scope=kwargs.get("trace_scope", "flow"),
             )
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events.record = record_breadcrumb
         controller._finalize_staging_child = MagicMock()
         model_builder.get_finalizable_staging_leaf_candidates.return_value = ()
         model_builder.get_finalizable_staging_leaf_candidate_reason.return_value = "match"
@@ -16653,7 +16693,7 @@ class TestModelUpdater(unittest.TestCase):
                 "controller", kwargs["message"], kwargs["details"], **metadata,
             )
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events.record = record_breadcrumb
         ModelUpdater(controller).update()
 
         events = trace.query_events(
@@ -16756,7 +16796,7 @@ class TestModelUpdater(unittest.TestCase):
                     trace_scope=kwargs.get("trace_scope", "flow"),
                 )
 
-            controller._Controller__record_breadcrumb = record_breadcrumb
+            controller.events.record = record_breadcrumb
             with patch(
                 "controller.child_trace.monotonic_ns",
                 side_effect=[101, 102, 103],
@@ -16843,7 +16883,7 @@ class TestModelUpdater(unittest.TestCase):
                 trace_scope=kwargs.get("trace_scope", "flow"),
             )
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events.record = record_breadcrumb
         with patch(
             "controller.child_trace.monotonic_ns",
             side_effect=[11, 12],
@@ -16888,7 +16928,7 @@ class TestModelUpdater(unittest.TestCase):
                 trace_scope=kwargs.get("trace_scope", "flow"),
             )
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events.record = record_breadcrumb
         with patch(
             "controller.child_trace.monotonic_ns",
             side_effect=[100, 101, 102, 103],
@@ -16954,7 +16994,7 @@ class TestModelUpdater(unittest.TestCase):
                 trace_scope=kwargs.get("trace_scope", "flow"),
             )
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events.record = record_breadcrumb
         updater = ModelUpdater(controller)
         updater.update()
         for _ in range(64):
@@ -17009,7 +17049,7 @@ class TestModelUpdater(unittest.TestCase):
                 trace_scope=kwargs.get("trace_scope", "flow"),
             )
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events.record = record_breadcrumb
         updater = ModelUpdater(controller)
         updater.update()
         updater.update()
@@ -17063,7 +17103,7 @@ class TestModelUpdater(unittest.TestCase):
         model_builder.get_finalizable_staging_leaf_candidate_reason.assert_not_called()
         self.assertFalse(any(
             call.kwargs.get("category") == "finalization.child"
-            for call in controller._Controller__record_breadcrumb.call_args_list
+            for call in controller.events.record.call_args_list
         ))
 
     def test_child_finalization_disabled_verbosity_skips_trace_only_work(self):
@@ -17094,7 +17134,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._finalize_staging_child.assert_called_once_with(
             "private-root", "private-child.bin", "private-pair",
         )
-        self.assertFalse(controller._Controller__record_breadcrumb.called)
+        self.assertFalse(controller.events.record.called)
 
     def test_child_finalization_warning_only_policy_skips_info_correlations(self):
         controller, model_builder = self._make_progressive_update_controller(
@@ -17137,7 +17177,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(2, controller._finalize_staging_child.call_count)
         self.assertFalse(any(
             call.kwargs.get("category") == "finalization.child"
-            for call in controller._Controller__record_breadcrumb.call_args_list
+            for call in controller.events.record.call_args_list
         ))
 
     def test_child_finalization_failed_result_is_attempt_failure_at_retry_boundaries(self):
@@ -17174,7 +17214,7 @@ class TestModelUpdater(unittest.TestCase):
                         trace_scope=kwargs.get("trace_scope", "flow"),
                     )
 
-                controller._Controller__record_breadcrumb = record_breadcrumb
+                controller.events.record = record_breadcrumb
                 ModelUpdater(controller).update()
 
                 result = next(event for event in trace.query_events(
@@ -17728,7 +17768,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._lftp_status.retry_active = False
         controller._lftp_status.next_poll_at = datetime.now() + timedelta(minutes=1)
         controller._Controller__context.breadcrumb_trace = trace
-        controller._Controller__record_breadcrumb = lambda **kwargs: trace.record(
+        controller.events.record = lambda **kwargs: trace.record(
             "model_updater", kwargs["message"], kwargs["details"],
             **{key: value for key, value in kwargs.items() if key not in {"message", "details"}},
         )
@@ -17814,7 +17854,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._lftp_status.retry_active = False
         controller._lftp_status.next_poll_at = datetime.now() + timedelta(minutes=1)
         controller._Controller__context.breadcrumb_trace = trace
-        controller._Controller__record_breadcrumb = lambda **kwargs: trace.record(
+        controller.events.record = lambda **kwargs: trace.record(
             "model_updater", kwargs["message"], kwargs["details"],
             **{key: value for key, value in kwargs.items() if key not in {"message", "details"}},
         )
@@ -17913,7 +17953,7 @@ class TestModelUpdater(unittest.TestCase):
             policy={"default": "off", "rules": {"transfer.lftp": "debug"}},
         )
         controller._Controller__context.breadcrumb_trace = trace
-        controller._Controller__record_breadcrumb = lambda **kwargs: trace.record(
+        controller.events.record = lambda **kwargs: trace.record(
             "model_updater", kwargs["message"], kwargs["details"],
             **{key: value for key, value in kwargs.items() if key not in {"message", "details"}},
         )
@@ -18012,7 +18052,7 @@ class TestModelUpdater(unittest.TestCase):
             details = values.pop("details")
             trace.record("controller", message, details, **values)
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events.record = record_breadcrumb
         controller._record_completion_scan_join_breadcrumb = lambda file_id, message, details: \
             Controller._record_completion_scan_join_breadcrumb(
                 controller, file_id, message, details,
@@ -19094,16 +19134,17 @@ class TestModelUpdater(unittest.TestCase):
                     placement_publication.settle_retirement_journal(
                         str(source_path), str(payload), journal_file, context, roots,
                     )
-                controller._retirement_recovery_file_ids = (
+                controller._retirement_journals = SimpleNamespace()
+                controller._retirement_journals.recovering = (
                     MagicMock(return_value=None) if journal_state == "unknown"
-                    else durable._retirement_recovery_file_ids
+                    else durable._retirement_journals.recovering
                 )
-                confirm_settled = durable._settled_regular_retirement_final_outcome
+                confirm_settled = durable._retirement_journals.settled
                 expected_proof = {
                     "settled": True, "unknown": True, "rebased_inode": False, "settled_legacy": False,
                 }.get(journal_state)
                 self.assertIs(expected_proof, confirm_settled(name, pair_id, len(data), original_mtime_ns))
-                controller._settled_regular_retirement_final_outcome = MagicMock(wraps=confirm_settled)
+                controller._retirement_journals.settled = MagicMock(wraps=confirm_settled)
             local = MultiPathLocalScanner([
                 LocalScanner(str(final), True, str(staging), path_pair_id=pair_id),
             ])
@@ -19154,7 +19195,7 @@ class TestModelUpdater(unittest.TestCase):
                 controller._reserve_move_attempt.assert_called_once_with(file_id)
                 if journal_state == "unknown":
                     controller._Controller__move_from_staging.assert_not_called()
-                    controller._settled_regular_retirement_final_outcome.assert_not_called()
+                    controller._retirement_journals.settled.assert_not_called()
                 else:
                     controller._Controller__move_from_staging.assert_called_once_with(name, pair_id)
             self.assertEqual(journal_state == "settled",
@@ -19957,7 +19998,7 @@ class TestModelUpdater(unittest.TestCase):
         listener.file_updated.assert_called_once()
         self.assertEqual(25, live_model.get_file("root").transferred_size)
         authority_calls = [
-            call for call in controller._Controller__record_breadcrumb.call_args_list
+            call for call in controller.events.record.call_args_list
             if call.kwargs.get("message") == "scan_authority"
         ]
         self.assertEqual(1, len(authority_calls))
@@ -20000,7 +20041,7 @@ class TestModelUpdater(unittest.TestCase):
                     if fault == "record" and fields.get("message") == "active_transfer_delta_rejected":
                         raise RuntimeError("record failed")
 
-                controller._Controller__record_breadcrumb = MagicMock(side_effect=record)
+                controller.events.record = MagicMock(side_effect=record)
                 builder.build_model = MagicMock(wraps=builder.build_model)
                 ModelUpdater(controller).update()
                 builder.build_model.assert_called_once()
@@ -20211,7 +20252,7 @@ class TestModelUpdater(unittest.TestCase):
             details = values.pop("details")
             trace.record("controller", message, details, **values)
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events.record = record_breadcrumb
         controller._record_completion_scan_join_breadcrumb = lambda file_id, message, details: \
             Controller._record_completion_scan_join_breadcrumb(controller, file_id, message, details)
         controller._take_lftp_status_poll_correlation = lambda: "lftp-poll:0123456789abcdef"
@@ -20336,7 +20377,7 @@ class TestModelUpdater(unittest.TestCase):
             controller._Controller__lftp.status.return_value = statuses
             controller._get_lftp_status_snapshot = lambda: (statuses, True)
             controller._Controller__lftp.backend_name = "lftp"
-            controller._Controller__record_breadcrumb = lambda **kw: trace.record("controller",kw.pop("message"),kw.pop("details"),**kw)
+            controller.events.record = lambda **kw: trace.record("controller",kw.pop("message"),kw.pop("details"),**kw)
             with patch.object(tracer, "record_numeric", side_effect=RuntimeError("synthetic diagnostic failure")) if mode == "fault" else patch.object(tracer, "record_numeric", wraps=tracer.record_numeric):
                 updater = ModelUpdater(controller)
                 updater.update()
@@ -20396,7 +20437,7 @@ class TestModelUpdater(unittest.TestCase):
             details = values.pop("details")
             trace.record("controller", message, details, **values)
 
-        controller._Controller__record_breadcrumb = record_breadcrumb
+        controller.events.record = record_breadcrumb
         controller._record_completion_scan_join_breadcrumb = lambda file_id, message, details: \
             Controller._record_completion_scan_join_breadcrumb(controller, file_id, message, details)
         controller._take_lftp_status_poll_correlation = lambda: "lftp-poll:0123456789abcdef"
@@ -21252,8 +21293,8 @@ class TestModelUpdater(unittest.TestCase):
                 },
             )
             controller._Controller__context.breadcrumb_trace = trace
-            controller._Controller__record_breadcrumb = (
-                self._model_finalization_trace_controller(trace)._Controller__record_breadcrumb
+            controller.events.record = (
+                self._model_finalization_trace_controller(trace).events.record
             )
             record = trace.record
             admission_ns = []
@@ -21661,10 +21702,12 @@ class TestModelUpdater(unittest.TestCase):
                 ),
             ),
             logger=MagicMock(),
-            _Controller__temp_diag=MagicMock(),
+            events=SimpleNamespace(
+                temporary=MagicMock(),
+                record=MagicMock(),
+                correlation=MagicMock(return_value="remote-scan-corr"),
+            ),
             _Controller__set_active_scanner_files=MagicMock(),
-            _Controller__record_breadcrumb=MagicMock(),
-            _Controller__trace_corr_id_from_files=MagicMock(return_value="remote-scan-corr"),
             _startup_recovery=_finished_startup_recovery(),
             _Controller__pending_completion_progress=new_completion_progress(),
             _pending_completions=PendingCompletions(),
@@ -21697,7 +21740,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(["Season 1", "keep.mkv"], [file.name for file in filtered_files[0].children])
         self.assertEqual(103, filtered_files[0].children[0].size)
         self.assertEqual(["episode1.mkv", "notes.txt"], [file.name for file in filtered_files[0].children[0].children])
-        controller._Controller__record_breadcrumb.assert_any_call(
+        controller.events.record.assert_any_call(
             stage="scan",
             message="remote_scan_result",
             details={
@@ -21775,10 +21818,12 @@ class TestModelUpdater(unittest.TestCase):
                 status=SimpleNamespace(controller=SimpleNamespace(), server=SimpleNamespace()),
             ),
             logger=logging.getLogger("model-updater-cache-test"),
-            _Controller__temp_diag=MagicMock(),
+            events=SimpleNamespace(
+                temporary=MagicMock(),
+                record=MagicMock(),
+                correlation=MagicMock(return_value="cache-test"),
+            ),
             _Controller__set_active_scanner_files=MagicMock(),
-            _Controller__record_breadcrumb=MagicMock(),
-            _Controller__trace_corr_id_from_files=MagicMock(return_value="cache-test"),
             _Controller__should_auto_purge_local_file=MagicMock(return_value=False),
             _startup_recovery=_finished_startup_recovery(),
             _Controller__pending_completion_progress=new_completion_progress(),
@@ -22667,8 +22712,8 @@ class TestModelUpdater(unittest.TestCase):
             policy={"default": "off", "rules": {"completion.gate": "info"}},
         )
         controller._Controller__context.breadcrumb_trace = trace
-        controller._Controller__record_breadcrumb = (
-            self._model_finalization_trace_controller(trace)._Controller__record_breadcrumb
+        controller.events.record = (
+            self._model_finalization_trace_controller(trace).events.record
         )
         updater = ModelUpdater(controller)
         file_id = ModelFile.build_file_id("pending.bin", None)
@@ -23738,7 +23783,7 @@ class TestModelUpdater(unittest.TestCase):
             policy={"default": "off", "rules": {"completion.gate": "info"}},
         )
         controller._Controller__context.breadcrumb_trace = trace
-        controller._Controller__record_breadcrumb = lambda **kwargs: trace.record(
+        controller.events.record = lambda **kwargs: trace.record(
             "model_updater", kwargs["message"], kwargs["details"],
             **{key: value for key, value in kwargs.items() if key not in {"message", "details"}},
         )

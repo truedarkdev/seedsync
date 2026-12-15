@@ -1001,7 +1001,7 @@ def test_pending_stop_waiter_cap_does_not_block_unrelated_requests():
             for thread in threads[:8]: thread.join(2)
             assert all(replies[index].status_code == 504 for index in range(8))
             operation = controller._Controller__lftp_owner._operations[0]
-            controller._Controller__settle_stop_callbacks(operation, False, "Stop unavailable", 503)
+            controller._stop_observer().settle(operation, False, "Stop unavailable", 503)
             assert operation.stop.callbacks is None
             assert all(replies[index].status_code == 504 for index in range(8))
     finally:

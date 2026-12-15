@@ -235,7 +235,7 @@ class _ModelFinalizationBreadcrumbSpan:
     ) -> None:
         controller = self.__controller
         try:
-            recorder = getattr(controller, "_Controller__record_breadcrumb", None)
+            recorder = getattr(getattr(controller, "events", None), "record", None)
         except BaseException:
             return
         if not callable(recorder):

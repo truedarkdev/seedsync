@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from queue import Empty, Queue
 from threading import Event
@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Callable, ContextManager, Generic, Iterable, I
 
 from model import ModelFile
 
-from .observed_lock import ObservedLock
+from .observed_lock import HOLD_LIMIT_NS, ObservedLock
+from .queue_trace import readiness_fields
 
 from . import command_trace
 from .auxiliary_process import auxiliary_unavailable
@@ -313,8 +314,17 @@ def ingress_refusal(command: Command, startup_error: str | None, runtime_error: 
 
 
 
+@dataclass
+class CommandSequence:
+    """A monotonic invalidation witness shared by admission and peer progress."""
+
+    value: int = 0
+
+
 @dataclass(frozen=True)
 class CommandIngress:
+    sequence: CommandSequence
+    lock: ContextManager
     queue: Queue[Command]
     work: PairWork
     deletes: DeleteAdmissions
@@ -325,15 +335,20 @@ class CommandIngress:
 
     def admit(
             self, command: Command, timing: dict[str, object] | None, *,
-            next_flow: Callable[[Command], str | None], read_target: Callable[[str], ModelFile],
-            acquire: Callable[[Command], ContextManager[bool]], inserted: Callable[[Command, dict[str, object] | None], int | None],
+            read_target: Callable[[str], ModelFile],
+            phase: Callable, readiness: Callable,
             wake: Callable[[], None], record: CommandRecorder,
             trace_reply: Callable[[CallbackObservation], None],
     ) -> None:
         if getattr(command, "flow_id", None) is None:
-            command.flow_id = next_flow(command)
-            if command.flow_id is None:
-                return
+            command_trace.stamp(timing, "flow_id_lock_attempt_ns")
+            with self._admission(command, trace_reply) as admitted:
+                if not admitted:
+                    return
+                command_trace.stamp(timing, "flow_id_lock_acquired_ns")
+                self.sequence.value += 1
+                action = getattr(command.action, "name", str(command.action)).lower()
+                command.flow_id = f"cmd:{action}:{command.filename}:{self.sequence.value}"
         deletion = command.action in DELETE_ACTIONS
         identity = canonical_delete_identity(command, read_target) if deletion else command.filename
         scope = scoped_id(identity)
@@ -342,7 +357,7 @@ class CommandIngress:
             return
         if deletion:
             command_trace.stamp(timing, "flow_lock_attempt_ns")
-            with acquire(command) as admitted:
+            with self._admission(command, trace_reply) as admitted:
                 if not admitted:
                     return
                 command_trace.stamp(timing, "flow_lock_acquired_ns")
@@ -350,7 +365,7 @@ class CommandIngress:
                     command, identity, waiter_limit=self.waiter_limit, backlog_limit=self.backlog_limit,
                 )
                 if decision.kind is DeleteAdmissionKind.ENQUEUE:
-                    depth = self._put(command, timing, inserted)
+                    depth = self._put(command, timing, phase, readiness)
             if decision.kind is not DeleteAdmissionKind.ENQUEUE:
                 command_trace.stamp(timing, "admission_complete_ns")
                 if command.auto_purge is not None and decision.kind is DeleteAdmissionKind.BACKLOG_FULL:
@@ -358,7 +373,7 @@ class CommandIngress:
                 publish_delete_ingress_decision(command, decision, self._size, self.logger, record)
                 return
         else:
-            depth = self._put(command, timing, inserted)
+            depth = self._put(command, timing, phase, readiness)
         command_trace.stamp(timing, "admission_complete_ns")
         wake()
         with suppress(Exception):
@@ -367,20 +382,48 @@ class CommandIngress:
                 "queue_size": depth,
             })
 
+    @contextmanager
+    def _admission(self, command: Command, trace_reply: Callable[[CallbackObservation], None]) -> Iterator[bool]:
+        if not command.callbacks or not isinstance(self.lock, ObservedLock):
+            with self.lock:
+                yield True
+            return
+        if not self.lock.acquire(timeout=HOLD_LIMIT_NS / 1_000_000_000):
+            CommandReply("Controller is busy", 503).notify(command, trace_reply)
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            self.lock.release()
+
     def _size(self) -> int | None:
         with suppress(NotImplementedError, AttributeError):
             return self.queue.qsize()
         return None
 
     def _put(self, command: Command, timing: dict[str, object] | None,
-             inserted: Callable[[Command, dict[str, object] | None], int | None]) -> None:
+             phase: Callable, readiness: Callable) -> int | None:
         if command.action is Command.Action.STOP:
             # Placement checks the captured identity while holding queue.mutex.
             _ = command.placement_command
         command_trace.stamp(timing, "queue_put_start_ns")
         self.queue.put(command)
         try:
-            return inserted(command, timing)
+            queued = command.action is Command.Action.QUEUE
+            if queued:
+                with suppress(BaseException):
+                    phase(getattr(command, "queue_ingress_token", None), "queue_put")
+            command_trace.stamp(timing, "queue_put_ns")
+            depth = self._size()
+            if queued:
+                with command_trace.recording(timing, "queue_readiness"):
+                    readiness(command.filename, "queue_admission", readiness_fields(
+                        "admission", origin="auto_queue" if command.origin == "auto_queue" else "manual",
+                        accepted=True, queue_depth=depth if type(depth) is int else 0,
+                        queue_depth_known=type(depth) is int,
+                    ))
+            return depth
         except Exception:
             return self._size()
 

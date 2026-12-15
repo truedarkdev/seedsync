@@ -4,23 +4,19 @@
 
 from __future__ import annotations
 
-from typing import Optional
 from threading import Lock
+from typing import Optional
 
-# my libs
+from .pair_work import pair_path
 from .placement_boundary import (
     ManualRetryMove as _ManualRetryMove,
 )
 from .placement_commands import (
-    PlacementCommandScope, retry_paths_overlap,
+    PlacementCommandScope,
+    retry_paths_overlap,
 )
-from .pair_work import pair_path
 from .retry_root_proof import (
     RootProofAuthority,
-)
-from .errors import ModelPageBusyError as ModelPageBusyError
-from .model_query import (
-    MODEL_LEGACY_SCOPE_ID as MODEL_LEGACY_SCOPE_ID,
 )
 
 

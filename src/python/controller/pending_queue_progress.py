@@ -1,0 +1,125 @@
+# Copyright 2017, Inderpreet Singh, All rights reserved.
+
+"""Apply saved progress to the same Queue dispatch until its source changes."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Callable, Optional
+
+from lftp import LftpJobStatus
+from model import Model, ModelError, ModelFile
+
+from .model_builder import ModelBuilder
+from .queue_dispatch_registry import (
+    PendingQueueDispatch,
+    QueueDispatchRegistry,
+)
+from .startup_resume import (
+    FolderResumeProgress,
+    SavedFolderQueueStatus,
+    SavedFolderRequest,
+    VerifiedSavedFolderProgress,
+)
+
+
+@dataclass(frozen=True)
+class PendingQueueProgress:
+    """Present unacknowledged Queue work and invalidate saved bytes when evidence changes."""
+
+    pending: QueueDispatchRegistry
+    builder: ModelBuilder
+    model: Model
+    request: Callable[[ModelFile], SavedFolderRequest | None]
+    sessions: Callable
+    accepted: Callable
+
+    def publish(
+        self,
+        file_id: str,
+        dispatch: PendingQueueDispatch,
+        resume: FolderResumeProgress,
+    ) -> None:
+        source = self.builder.get_remote_source_root(file_id)
+        if source is not resume.source:
+            accepted = self.accepted(dispatch.path_pair_id, dispatch.name)
+            if accepted is None or accepted[0] is not source or accepted[1] != resume.fingerprint:
+                return
+        progress = self.current(file_id, dispatch)
+        self.builder.set_startup_folder_progress(
+            file_id,
+            source,
+            resume.fingerprint,
+            resume.stage_bytes,
+            queued_final_bytes=progress.final_bytes if progress is not None else 0,
+        )
+
+    def overlay(
+        self,
+        statuses: list[LftpJobStatus],
+        stopped: Callable,
+        pair: Callable,
+    ) -> list[LftpJobStatus]:
+        """Make accepted queue intent visible before LFTP can acknowledge its prompt."""
+        result = list(statuses)
+        seen = {status.file_id for status in result}
+        for file_id, dispatch in self.pending.items():
+            if file_id in seen or stopped(dispatch.name, dispatch.path_pair_id):
+                continue
+            if dispatch.startup_folder_recovery:
+                progress = self.current(file_id, dispatch)
+                status = SavedFolderQueueStatus(dispatch.operation_sequence, dispatch.name, progress)
+            else:
+                status = LftpJobStatus(
+                    -dispatch.operation_sequence,
+                    LftpJobStatus.Type.MIRROR if dispatch.is_dir else LftpJobStatus.Type.PGET,
+                    LftpJobStatus.State.QUEUED,
+                    dispatch.name,
+                    "",
+                )
+            status.path_pair_id = dispatch.path_pair_id
+            path_pair = pair(dispatch.path_pair_id)
+            status.path_pair_name = path_pair.name if path_pair is not None else None
+            result.append(status)
+        return result
+
+    def current(
+        self,
+        file_id: str,
+        dispatch: PendingQueueDispatch,
+    ) -> VerifiedSavedFolderProgress | None:
+        progress = dispatch.startup_folder_verified_progress
+        if progress is None:
+            return None
+        if dispatch.path_pair_id is None and self.builder.get_local_source_root(file_id) is not progress.local:
+            dispatch.startup_folder_verified_progress = None
+            return None
+        try:
+            file = self.model.get_file(file_id)
+        except ModelError:
+            return None
+        current = self.request(file)
+        if (
+            current is None
+            or not progress.request.matches_binding(current)
+            or progress.request.scans != self.sessions()
+        ):
+            dispatch.startup_folder_verified_progress = None
+            return None
+        # A new scan can temporarily lose its completed token while the same
+        # exact Remote source, physical proof and scanner sessions still stand.
+        if current.scans is None:
+            return progress if current.source.source is progress.request.source.source else None
+        if current.source.source is not progress.request.source.source:
+            progress = replace(progress, request=current)
+            dispatch.startup_folder_verified_progress = progress
+        return progress
+
+    def revoke(self, changed_roots: set[tuple[Optional[str], str]]) -> None:
+        if not changed_roots:
+            return
+        for dispatch in self.pending.values():
+            if dispatch.startup_folder_recovery and (dispatch.path_pair_id, dispatch.name) in changed_roots:
+                dispatch.startup_folder_source_changed = True
+                dispatch.startup_folder_verified_progress = None
+        self.builder.revoke_changed_startup_folder_final_progress(changed_roots)

@@ -197,7 +197,7 @@ def adopt_sources(
                 pending_targets=pending_completions.snapshot().entries,
             )
         if update_timing._controller_breadcrumb_effectively_enabled(controller, "scan.result", "info"):
-            controller._Controller__record_breadcrumb(
+            controller.events.record(
                 stage="scan",
                 message="remote_scan_result",
                 details={
@@ -218,7 +218,7 @@ def adopt_sources(
                 event_type="failure" if remote_scan_failed else "state_transition",
                 category="scan.result",
                 level="info",
-                corr_id=controller._Controller__trace_corr_id_from_files(remote_files, "remote_scan"),
+                corr_id=controller.events.correlation(remote_files, "remote_scan"),
             )
     if scan_wave.drain.local is not None:
         record_scan_result_attribution(diagnostics, "local", scan_wave.drain.local)
@@ -297,7 +297,7 @@ def adopt_sources(
                 ]
             persist.extracted_file_names.update(recovered_extracted_file_ids)
         if update_timing._controller_breadcrumb_effectively_enabled(controller, "scan.result", "info"):
-            controller._Controller__record_breadcrumb(
+            controller.events.record(
                 stage="scan",
                 message="local_scan_result",
                 details={
@@ -317,7 +317,7 @@ def adopt_sources(
                 event_type="state_transition",
                 category="scan.result",
                 level="info",
-                corr_id=controller._Controller__trace_corr_id_from_files(scan_wave.drain.local.files, "local_scan"),
+                corr_id=controller.events.correlation(scan_wave.drain.local.files, "local_scan"),
             )
         unknown_local_ids = scan_wave.result.unknown if scan_wave.intake.progressive else set(
             getattr(scan_wave.drain.local, "unknown_path_pair_ids", set())

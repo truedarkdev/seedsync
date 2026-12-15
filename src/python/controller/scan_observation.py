@@ -562,7 +562,7 @@ def _record_scan_adoption_breadcrumb(
     correlation = opaque_trace_correlation(
         "scan.adoption|{}".format(generation)
     )
-    controller._Controller__record_breadcrumb(
+    controller.events.record(
         stage="scan_adoption", message="scan_adoption", event_type="state_transition",
         category=_SCAN_ADOPTION_TRACE_CATEGORY, level="info", trace_scope="aggregate",
         corr_id="scan-adoption:{}".format(correlation), flow_id="scan-adoption:{}".format(correlation),
@@ -881,7 +881,7 @@ def _record_scan_marker_breadcrumb(
             controller, _SCAN_MARKER_TRACE_CATEGORY, "info",
     ):
         return
-    recorder = getattr(controller, "_Controller__record_breadcrumb", None)
+    recorder = getattr(getattr(controller, "events", None), "record", None)
     if not callable(recorder):
         return
     try:

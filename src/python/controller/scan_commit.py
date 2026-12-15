@@ -290,6 +290,6 @@ def record_scan_publication(controller: Controller, model_builder: ModelBuilder,
             local_process=getattr(controller, "_Controller__local_scan_process", None),
             remote_process=getattr(controller, "_Controller__remote_scan_process", None),
             recovery_gates=startup_recovery_gates,
-            record=lambda **fields: controller._Controller__record_breadcrumb(**fields),
+            record=lambda **fields: controller.events.record(**fields),
             logger=getattr(controller, "logger", None),
         )

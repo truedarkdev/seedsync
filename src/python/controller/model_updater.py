@@ -1122,7 +1122,7 @@ class ModelUpdater:
         controller = self._controller
         child_trace = ChildTrace(
             self.__child_history, getattr(getattr(controller, "_Controller__context", None), "breadcrumb_trace", None),
-            getattr(controller, "_Controller__record_breadcrumb", None), self.__trace_emitter,
+            getattr(getattr(controller, "events", None), "record", None), self.__trace_emitter,
         )
         diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
         model_builder = controller._Controller__model_builder
@@ -1632,7 +1632,7 @@ class ModelUpdater:
             status_state.refresh_at()
         if extraction.statuses is not None:
             controller._Controller__active_extracting_file_names = extraction.active(lambda pair: controller._Controller__get_path_pair(pair))
-        controller._Controller__temp_diag(
+        controller.events.temporary(
             "update_model",
             lftp_status_source=intake.source,
             lftp_status_poll_healthy=lftp_status_poll_healthy,
@@ -1726,7 +1726,7 @@ class ModelUpdater:
             if callable(accept_display_scan):
                 accept_display_scan(scan_wave.drain.active)
             if update_timing._controller_breadcrumb_effectively_enabled(controller, "scan.result", "info"):
-                controller._Controller__record_breadcrumb(
+                controller.events.record(
                     stage="scan",
                     message="active_scan_result",
                     details={
@@ -1736,7 +1736,7 @@ class ModelUpdater:
                     event_type="state_transition",
                     category="scan.result",
                     level="info",
-                    corr_id=controller._Controller__trace_corr_id_from_files(scan_wave.drain.active.files, "active_scan"),
+                    corr_id=controller.events.correlation(scan_wave.drain.active.files, "active_scan"),
                 )
         if transfer.evictions is not None:
             self._evict_completed_snapshot_batch(
@@ -1751,7 +1751,7 @@ class ModelUpdater:
         if auxiliary.extraction.statuses is not None:
             model_builder.set_extract_statuses(auxiliary.extraction.statuses)
             if update_timing._controller_breadcrumb_effectively_enabled(controller, "extract.result", "info"):
-                controller._Controller__record_breadcrumb(
+                controller.events.record(
                     stage="extract", message="extract_status_result",
                     details={"status_count": len(auxiliary.extraction.statuses),
                              "extracting_count": len(controller._Controller__active_extracting_file_names)},
@@ -1786,8 +1786,8 @@ class ModelUpdater:
             if callable(recorder):
                 recorder(auxiliary.extraction.terminal_ids(), set())
             if (completed or failed) and update_timing._controller_breadcrumb_effectively_enabled(controller, "extract.result", "info"):
-                trace_results(completed, failed, controller._Controller__record_breadcrumb,
-                              controller._Controller__trace_corr_id_from_files)
+                trace_results(completed, failed, controller.events.record,
+                              controller.events.correlation)
         model_builder.set_stopped_files(
             model_marker_ids(
                 persist.stopped_file_names,

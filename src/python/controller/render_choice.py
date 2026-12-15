@@ -239,7 +239,7 @@ def record_candidate_attribution(controller, diagnostics,
             controller, "model.candidate", "info",
     ):
         return
-    recorder = getattr(controller, "_Controller__record_breadcrumb", None)
+    recorder = getattr(getattr(controller, "events", None), "record", None)
     if callable(recorder):
         try:
             recorder(
@@ -434,7 +434,7 @@ def select_render(
         with suppress(Exception):
             if trace.enabled():
                 reader = getattr(model_builder, "active_transfer_delta_diagnostics", None)
-                controller._Controller__record_breadcrumb(
+                controller.events.record(
                     stage="model_delta", message="active_transfer_delta_rejected",
                     details=reader() if callable(reader) else {}, event_type="diagnostic",
                     category="completion.gate", level="info", corr_id="model_update:aggregate",

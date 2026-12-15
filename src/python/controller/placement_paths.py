@@ -4,24 +4,21 @@
 
 from __future__ import annotations
 
-from typing import Mapping
+from collections.abc import Collection
 from dataclasses import dataclass
+from typing import Mapping
 
-# my libs
-from . import retirement_journal
+from common import (
+    PathPair,
+)
+from model import Model, ModelFile
+
+from . import placement_publication, retirement_journal
 from .path_pair_runtime import (
     staging_path,
 )
 from .storage_geometry import (
     resolve_placement_paths,
-)
-from common import (
-    PathPair,
-)
-from model import ModelFile
-from .errors import ModelPageBusyError as ModelPageBusyError
-from .model_query import (
-    MODEL_LEGACY_SCOPE_ID as MODEL_LEGACY_SCOPE_ID,
 )
 
 
@@ -80,3 +77,45 @@ class PlacementPaths:
     def peers(self, pair_id: str) -> tuple[str | None, ...]:
         return tuple(root for key, pair in self.pairs.items() if key != pair_id and getattr(pair, "enabled", True)
                      for root in (self.stage(key), pair.local_path))
+
+
+@dataclass(frozen=True)
+class RetirementJournals:
+    """Discover and settle journals against one captured placement layout."""
+
+    paths: PlacementPaths
+    finalized: Collection[str]
+
+    def recovering(self, model: Model) -> set[str] | None:
+        keys = retirement_journal.names(self.paths.config)
+        if not keys:
+            return None if keys is None else set()
+        return {key for key in model.get_file_ids()
+                if key not in self.finalized and retirement_journal.marker_name(key) in keys}
+
+    def _binding(self, name: str, pair_id: str | None):
+        resolved = self.paths.resolve(name, pair_id)
+        if resolved is None:
+            return None
+        src, dst = resolved[2:]
+        path, context = self.paths.journal(name, pair_id, src, dst, resolved[:2])
+        return src, dst, path, context, resolved[:2]
+
+    def exists(self, name: str, pair_id: str | None = None) -> bool:
+        binding = self._binding(name, pair_id)
+        return binding is not None and retirement_journal.path_exists(binding[2])
+
+    def settled(self, name: str, path_pair_id: str | None, size: int,
+                scanned_final_mtime_ns: int | None) -> bool | None:
+        try:
+            binding = self._binding(name, path_pair_id)
+            if binding is not None:
+                return retirement_journal.settled_regular_final(*binding, size, scanned_final_mtime_ns)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return None
+        return None
+
+    def reset(self, name: str, pair_id: str | None) -> None:
+        binding = self._binding(name, pair_id)
+        if binding is not None:
+            retirement_journal.reset_settled(binding[2], binding[3], placement_publication.sync_directory_if_supported)

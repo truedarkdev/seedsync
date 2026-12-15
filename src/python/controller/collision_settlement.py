@@ -4,18 +4,21 @@
 
 from __future__ import annotations
 
-from functools import partial
-from typing import Callable
-from queue import Queue
 import time
 from dataclasses import dataclass
+from functools import partial
+from queue import Queue
+from typing import Callable
 
-# my libs
-from . import collision_claim
+from model import ModelError
+
+from . import collision_claim, placement_publication
 from .collision_work import (
-    CollisionWork, PendingSettlement,
+    CollisionWork,
+    PendingSettlement,
 )
-from . import placement_publication
+from .command import Command as ControllerCommand
+from .move_reservations import MoveReservations
 from .placement_artifacts import StagingArtifactBlocked
 from .retry_move import (
     RetryCollisionSettlement,
@@ -26,14 +29,6 @@ from .retry_root_proof import (
 from .storage_geometry import (
     retry_root_layout_is_disjoint,
 )
-from .command import Command as ControllerCommand
-from model import ModelError
-from .errors import ModelPageBusyError as ModelPageBusyError
-from .model_query import (
-    MODEL_LEGACY_SCOPE_ID as MODEL_LEGACY_SCOPE_ID,
-)
-
-from .move_reservations import MoveReservations
 
 
 @dataclass(frozen=True)

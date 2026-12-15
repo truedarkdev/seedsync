@@ -2067,7 +2067,7 @@ class TestControllerMultiPath(unittest.TestCase):
                 duplicate = executor.submit(app.delete, f"/server/command/delete_local/{name}?{selected_query}")
                 deadline = time.monotonic() + 2
                 while time.monotonic() < deadline:
-                    with self.controller._Controller__command_state_lock():
+                    with self.controller._Controller__command_flow_lock:
                         processes = self.controller._Controller__command_processes
                         pending = ([owner.command for owner in processes]
                                    if native_start else processes.admissions.parked_commands())
@@ -2603,8 +2603,8 @@ class TestControllerMultiPath(unittest.TestCase):
                 initial = next_summary()
                 self.assertEqual("200 OK", response[0])
                 self.assertEqual(initial, app.get("/server/model/v1/summary").json)
-                with patch.object(self.controller, "_Controller__record_breadcrumb",
-                                  wraps=self.controller._Controller__record_breadcrumb) as recorder:
+                with patch.object(self.controller.events, "record",
+                                  wraps=self.controller.events.record) as recorder:
                     self._write_file(self.remote_tv, name, size)
                     self.controller._Controller__remote_scan_process.force_scan(pair)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from functools import partial
 import time
 from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Optional, Protocol, Sequence
 
@@ -246,6 +247,27 @@ class StopObserver:
     current: Callable[[LftpOperation], bool]
     expire: Callable[[LftpOperation], None]
     settle: Callable[[LftpOperation, bool, str, int], None]
+
+
+    @classmethod
+    def bind(
+            cls, pending: QueueDispatchRegistry, logger: Logger, consume_completion: Callable[[str], None],
+    ) -> StopObserver:
+        """One settlement path for poll, command rollback, timeout and shutdown."""
+        def settle(operation: LftpOperation, success: bool, message: str = "", status: int = 409) -> None:
+            if operation.stop is None:
+                return
+            finalize = (partial(consume_completion, operation.file_id)
+                        if success and operation.file_id is not None else None)
+            operation.stop.settle(logger, success, message, status, finalize_completion=finalize)
+
+        def expire(operation: LftpOperation) -> None:
+            dispatch = operation.stop.admission.dispatch
+            if dispatch is not None and operation.file_id is not None:
+                pending.restore(operation.file_id, dispatch)
+            settle(operation, False, "Stop outcome remains unknown; retry Stop", 504)
+
+        return cls(pending.operation_is_current, expire, settle)
 
     def waiting(self, operation: LftpOperation) -> bool:
         stop = getattr(operation, "stop", None)

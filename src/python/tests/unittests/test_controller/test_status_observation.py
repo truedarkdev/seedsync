@@ -16,7 +16,8 @@ def test_status_breadcrumb_emits_while_work_state_is_held():
     trace = BreadcrumbTraceCollector(lambda: True, policy={"default": "off", "rules": {"transfer.lftp": "debug"}})
     controller = Controller.__new__(Controller)
     controller._Controller__context = SimpleNamespace(breadcrumb_trace=trace)
-    controller._Controller__record_breadcrumb = lambda **e: trace.record(
+    controller.events = SimpleNamespace()
+    controller.events.record = lambda **e: trace.record(
         "model_updater", e["message"], e["details"],
         **{k: v for k, v in e.items() if k not in ("message", "details")},
     )
@@ -24,6 +25,7 @@ def test_status_breadcrumb_emits_while_work_state_is_held():
     controller._Controller__lftp = SimpleNamespace(backend_name="lftp")
     owner = controller._Controller__lftp_owner = LftpOperationOwner(lambda: None)
     controller._Controller__pending_queues = QueueDispatchRegistry()
+    controller._Controller__bind_transfer_status()
     owner._operations = [LftpOperation("queue", Future())]
     with ThreadPoolExecutor(max_workers=1) as pool:
         with controller._Controller__work_state_lock:

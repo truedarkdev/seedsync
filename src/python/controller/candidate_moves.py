@@ -64,7 +64,8 @@ class CandidateMoves:
         self.sources = CompletionCandidateSources(
             candidate.model_builder, candidate.choice.pair.build, candidate.evidence.local_scope,
         )
-        retirement_reader = getattr(controller, "_retirement_recovery_file_ids", None)
+        journals = getattr(controller, "_retirement_journals", None)
+        retirement_reader = getattr(journals, "recovering", None)
         retirement_recovery_ids = retirement_reader(new_model) if callable(retirement_reader) else set()
         retirement_discovery_unknown = retirement_recovery_ids is None
         if retirement_discovery_unknown:
@@ -85,7 +86,7 @@ class CandidateMoves:
         self.move_from_staging = move_from_staging = getattr(controller, "_Controller__move_from_staging", None)
         reserve_move = getattr(controller, "_reserve_move_attempt", None)
         release_move = getattr(controller, "_release_move_attempt", None)
-        self.confirm_retirement = getattr(controller, "_settled_regular_retirement_final_outcome", None)
+        self.confirm_retirement = getattr(journals, "settled", None)
         self.attempts = moves = AutomaticMoveAttempts(
             reserve_move if callable(reserve_move) and callable(move_from_staging) else None,
             release_move if callable(release_move) else None,

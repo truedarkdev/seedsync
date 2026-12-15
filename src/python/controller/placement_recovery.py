@@ -4,37 +4,35 @@
 
 from __future__ import annotations
 
-from functools import partial
-from typing import Callable
 import time
 from dataclasses import dataclass
+from functools import partial
+from typing import Callable
 
-# my libs
-from .scan import (
-    ScannerProcess,
-)
-from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
-from .native_child_placement import (
-    NativeChildAttempt, NativeChildInventoryChange, NativeChildRecovery,
-    NativeChildRuntime, NativeChildStep, VerifiedChildWork,
-)
 from . import child_placement
 from .child_placement import ChildPlacementAuthority as _NativeChildAuthority
+from .command_reply import terminal_replies
+from .controller_persist import ControllerPersist
+from .model_updater import ModelUpdater
+from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
+from .native_child_placement import (
+    NativeChildAttempt,
+    NativeChildInventoryChange,
+    NativeChildRecovery,
+    NativeChildRuntime,
+    NativeChildStep,
+    VerifiedChildWork,
+)
 from .placement_commands import (
     PlacementCommandScope,
 )
+from .placement_paths import PlacementPaths
 from .retry_move import (
     MoveFromStagingResult,
 )
-from .command_reply import terminal_replies
-from .model_updater import ModelUpdater
-from .errors import ModelPageBusyError as ModelPageBusyError
-from .model_query import (
-    MODEL_LEGACY_SCOPE_ID as MODEL_LEGACY_SCOPE_ID,
+from .scan import (
+    ScannerProcess,
 )
-from .controller_persist import ControllerPersist
-
-from .placement_paths import PlacementPaths
 
 
 @dataclass(frozen=True)

@@ -148,7 +148,7 @@ class PublicationRetry:
                     controller, "model.candidate", "info",
             ):
                 return
-            recorder = getattr(controller, "_Controller__record_breadcrumb", None)
+            recorder = getattr(getattr(controller, "events", None), "record", None)
             if callable(recorder):
                 recorder(
                     stage="model",

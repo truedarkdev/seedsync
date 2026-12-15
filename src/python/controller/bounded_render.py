@@ -97,7 +97,7 @@ def _prepare_stop_peer(controller, model, builder, stopped_id, accepted, jobs, *
     if current:
         return _StopPeerProgress(
             peer_id, pair, jobs[peer_id], overlay, accepted, source_tokens, peer_custody,
-            controller._Controller__command_flow_sequence, controller._Controller__path_pair_refresh_generation,
+            controller._command_sequence.value, controller._Controller__path_pair_refresh_generation,
             controller._collisions.epoch,
         )
     return None
@@ -105,7 +105,7 @@ def _prepare_stop_peer(controller, model, builder, stopped_id, accepted, jobs, *
 def _current_stop_peer(controller, model, builder, witness, *, allow_counterless_base=False):
     """Validate the existing carry until a new status poll or a changed authority."""
     if (witness is None or witness.accepted.rows is not controller._lftp_status.rows
-            or witness.command_sequence != controller._Controller__command_flow_sequence
+            or witness.command_sequence != controller._command_sequence.value
             or witness.path_generation != controller._Controller__path_pair_refresh_generation
             or witness.collision_epoch != controller._collisions.epoch
             or not 0 <= monotonic_ns() - witness.accepted.accepted_ns < 1_000_000_000):

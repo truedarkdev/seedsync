@@ -17,6 +17,7 @@ from controller.pending_completion import PendingCompletions
 from controller import directory_merge, placement_publication, stage_publication
 from controller import retirement_journal
 from controller import Controller, ControllerPersist
+from controller.placement_paths import RetirementJournals
 from tests.unittests.test_controller import test_controller as controller_tests
 
 
@@ -144,7 +145,7 @@ class TestRetirementRecovery(unittest.TestCase):
             self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                              self.controller._Controller__move_from_staging("item"))
             self.assertEqual(b"new operation", (source / "new").read_bytes())
-            self.controller._Controller__reset_settled_retirement("item", None)
+            self.controller._retirement_journals.reset("item", None)
             self.assertFalse(journal.exists())
             self.assertEqual(b"new operation", (source / "new").read_bytes())
 
@@ -163,7 +164,7 @@ class TestRetirementRecovery(unittest.TestCase):
             payload = source / "new"
             payload.write_bytes(b"new operation")
 
-            self.controller._Controller__reset_settled_retirement("item", None)
+            self.controller._retirement_journals.reset("item", None)
 
             self.assertEqual(record, json.loads(journal.read_text(encoding="utf-8")))
             self.assertEqual(b"new operation", payload.read_bytes())
@@ -218,7 +219,7 @@ class TestRetirementRecovery(unittest.TestCase):
                 self.controller._Controller__path_pair_refresh_requested = False
                 self.controller._Controller__path_pair_refresh_generation = 0
                 self.controller._Controller__is_explicitly_stopped.return_value = cancellation
-                self.assertEqual({"item"}, self.controller._retirement_recovery_file_ids(self.controller._Controller__model), (self.controller._Controller__model.get_file_ids(), list(Path(root).iterdir())))
+                self.assertEqual({"item"}, self.controller._retirement_journals.recovering(self.controller._Controller__model), (self.controller._Controller__model.get_file_ids(), list(Path(root).iterdir())))
                 if not cancellation:
                     original_scandir = os.scandir
                     for error_number in (errno.EIO, errno.EACCES):
@@ -230,7 +231,7 @@ class TestRetirementRecovery(unittest.TestCase):
                         with patch("controller.controller.os.scandir", side_effect=fail_discovery), \
                                 patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]), \
                                 patch.object(placement_publication, "settle_retirement_journal") as settle:
-                            self.assertIsNone(self.controller._retirement_recovery_file_ids(self.controller._Controller__model))
+                            self.assertIsNone(self.controller._retirement_journals.recovering(self.controller._Controller__model))
                             ModelUpdater(self.controller).update()
                             settle.assert_not_called()
                         self.assertNotIn("item", self.controller._Controller__persist.downloaded_file_names)
@@ -401,7 +402,7 @@ class TestRetirementRecovery(unittest.TestCase):
                     self.assertEqual(Controller.MoveFromStagingResult.DEFERRED,
                                      self.controller._Controller__move_from_staging("item"))
                     with self.assertRaises(OSError):
-                        self.controller._has_retirement_journal("item")
+                        self.controller._retirement_journals.exists("item")
                 self.assertTrue((claim / ".busy").exists())
                 self.assertNotIn("item", self.controller._Controller__persist.downloaded_file_names)
 
@@ -452,7 +453,7 @@ class TestRetirementRecovery(unittest.TestCase):
                 try:
                     with patch.object(placement_publication, "rename_no_replace",
                                       side_effect=OSError(errno.EXDEV, "forced child copy")), \
-                            patch.object(Controller, "_has_retirement_journal",
+                            patch.object(RetirementJournals, "exists",
                                          side_effect=AssertionError("progressive child journal lookup")), \
                             patch.object(retirement_journal, "read",
                                          side_effect=AssertionError("progressive child journal read")), \

@@ -248,7 +248,7 @@ def _queue_flow_ids_for_files(
 ) -> list[str]:
     """Resolve opaque Queue flows from currently pending Queue dispatches."""
     pending = _pending_queue_attempts(controller)
-    flow_factory = getattr(controller, "_Controller__fractional_queue_flow_id", None)
+    flow_factory = getattr(getattr(controller, "events", None), "flow", None)
     if not pending or not callable(flow_factory):
         return []
     result: list[str] = []
@@ -290,7 +290,7 @@ def _record_pending_queue_overlay_publications(
     if not update_timing._controller_breadcrumb_effectively_enabled(controller, category, "info"):
         return
     pending = _pending_queue_attempts(controller)
-    recorder = getattr(controller, "_Controller__record_breadcrumb", None)
+    recorder = getattr(getattr(controller, "events", None), "record", None)
     if not pending or not callable(recorder):
         return
     authoritative_ids = {
@@ -304,7 +304,7 @@ def _record_pending_queue_overlay_publications(
     }
     if not synthetic_ids:
         return
-    flow_factory = getattr(controller, "_Controller__fractional_queue_flow_id", None)
+    flow_factory = getattr(getattr(controller, "events", None), "flow", None)
     for file_id in islice(synthetic_ids, 128):
         dispatch = pending.get(file_id)
         if dispatch is None:
@@ -389,7 +389,7 @@ def _record_lftp_poll_join_breadcrumb(
     if safe_correlation is None or not update_timing._controller_breadcrumb_effectively_enabled(controller, category, "info"):
         return
     try:
-        controller._Controller__record_breadcrumb(
+        controller.events.record(
             stage="lftp_status",
             message=message,
             details=dict(details),
@@ -477,7 +477,7 @@ def _record_lftp_status_breadcrumb(
     trace_category = _lftp_status_trace_category(controller, level)
     if trace_category is None:
         return
-    recorder = getattr(controller, "_Controller__record_breadcrumb", None)
+    recorder = getattr(getattr(controller, "events", None), "record", None)
     if not callable(recorder):
         return
     try:
@@ -541,7 +541,7 @@ def _record_lftp_status_membership_transition(
     ):
         return
     try:
-        recorder = getattr(controller, "_Controller__record_breadcrumb", None)
+        recorder = getattr(getattr(controller, "events", None), "record", None)
         def view(statuses: Sequence[object], malformed_ids: set[str]) -> dict[object, list[object]]:
             rows: dict[object, list[object]] = {}
             for status in statuses:

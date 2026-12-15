@@ -197,7 +197,7 @@ class RenderObservation:
                         "model_root_count": getattr(controller._Controller__model, "file_count", 0),
                         "model_tree_file_count": getattr(controller._Controller__model, "tree_file_count", 0),
                     }
-                    controller._Controller__record_breadcrumb(
+                    controller.events.record(
                         stage="model_update",
                         message="model_build_completed",
                         details=details,
