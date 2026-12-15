@@ -143,7 +143,7 @@ def test_regular_root_pending_gate_rejects_stale_or_unsafe_evidence():
             status.path_pair_id = pair
             status.total_transfer_state = LftpJobStatus.TransferState(1, 10, 10, 1, 9)
             controller._Controller__lftp.status.return_value = [status]
-        with patch('controller.model_updater.ModelDiffUtil.diff_models', return_value=[]):
+        with patch('controller.candidate_diff.ModelDiffUtil.diff_models', return_value=[]):
             ModelUpdater(controller).update()
         if case == 'current':
             controller._Controller__move_from_staging.assert_called_once_with(name, pair)

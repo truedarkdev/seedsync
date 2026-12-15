@@ -143,7 +143,7 @@ def test_actual_transition_probe_reads_before_and_after_without_reacquiring_mode
         return CompletionDiffProbe(guarded_read, *args, **kwargs)
 
     with patch.object(harness, "_make_progressive_update_controller", side_effect=observe_controller), \
-            patch("controller.model_updater.CompletionDiffProbe", side_effect=observe_probe):
+            patch("controller.candidate_diff.CompletionDiffProbe", side_effect=observe_probe):
         harness.test_model_update_records_completion_gate_presentation_transition_before_pending_clear()
 
     assert depths == [1, 1]

@@ -228,7 +228,7 @@ class TestRetirementRecovery(unittest.TestCase):
                             return original_scandir(path)
                         builder.request_rebuild()
                         with patch("controller.controller.os.scandir", side_effect=fail_discovery), \
-                                patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]), \
+                                patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]), \
                                 patch.object(placement_publication, "settle_retirement_journal") as settle:
                             self.assertIsNone(self.controller._retirement_recovery_file_ids(self.controller._Controller__model))
                             ModelUpdater(self.controller).update()
@@ -239,7 +239,7 @@ class TestRetirementRecovery(unittest.TestCase):
                     self.controller._reserve_move_attempt.reset_mock()
                     self.controller._release_move_attempt.reset_mock()
                 builder.request_rebuild()
-                with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+                with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
                     ModelUpdater(self.controller).update()
                 self.assertNotIn("item", self.controller._Controller__persist.final_move_succeeded_file_names)
                 self.assertNotIn("item", self.controller._Controller__persist.downloaded_file_names)
@@ -259,7 +259,7 @@ class TestRetirementRecovery(unittest.TestCase):
                     return original_fsync(descriptor)
                 self.controller._lftp_status.next_poll_at = None
                 builder.request_rebuild()
-                with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]), \
+                with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]), \
                         patch("controller.controller.os.fsync", side_effect=unsupported_journal_sync):
                     ModelUpdater(self.controller).update()
                 self.assertNotIn("item", self.controller._Controller__persist.downloaded_file_names)
@@ -267,7 +267,7 @@ class TestRetirementRecovery(unittest.TestCase):
                 self.assertTrue(claim.exists())
                 self.controller._lftp_status.next_poll_at = None
                 builder.request_rebuild()
-                with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+                with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
                     ModelUpdater(self.controller).update()
                 self.assertIn("item", self.controller._Controller__persist.downloaded_file_names)
                 self.assertIn("item", self.controller._Controller__persist.final_move_succeeded_file_names)

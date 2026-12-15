@@ -1,0 +1,394 @@
+# Copyright 2017, Inderpreet Singh, All rights reserved.
+
+"""Prepare row changes, publish once, and reconcile the committed lifecycle."""
+
+from __future__ import annotations
+
+from contextlib import closing, suppress
+
+from functools import partial
+from typing import Callable, Optional, Sequence, TYPE_CHECKING
+
+from common.performance_diagnostics import (
+    COUNTER_UNRELATED_CANDIDATE_LIFECYCLE_DEFERRED,
+    DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF,
+    DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF_APPLICATION,
+    DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF_CONSTRUCTION,
+    DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
+)
+from model import Model, ModelDiff, ModelDiffUtil, ModelError, ModelFile
+
+from .archive_trace import ArchiveTrace
+from .completion_trace import CompletionTrace
+from .model_diff_publication import (
+    CompletionDiffProbe, ModelDiffCompletion, ModelDiffPublisher, PreparedDiff, prepare_diff_floor,
+)
+from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
+from .build_route import BuildRoute
+from .pending_folder import FolderEvidence, retains_activity
+from .pending_completion_proof import (
+    CompletionRoute,
+)
+from .checkpoint_release import CheckpointSources
+from .scan.scanner_process import force_scan_with_caller
+from .completion_history import CompletionHistory, completed_scopes
+
+from .update_timing import _ModelFinalizationBreadcrumbSpan
+
+from .update_scans import FolderPublication, UpdateScans
+from .transfer_update import TransferUpdate
+from .render_choice import RebuildEvidence
+from .render_choice import record_candidate_attribution
+
+from .render_choice import RenderChoice
+from .source_update import SourceUpdate
+from .candidate_publication import CandidatePublication, clear_floor, _CandidateLifecycleFallback
+from .candidate_moves import CandidateMoves
+from .render_observation import RenderObservation, trace_candidates
+
+if TYPE_CHECKING:
+    pass
+
+
+class CandidateDiff:
+    """Prepare ordered row changes and fence obsolete move reservations."""
+
+    def __init__(self, moves: CandidateMoves):
+        self.moves = moves
+        self.candidate = moves.candidate
+        self.rebuild_requested = False
+
+    def prepare(self,
+            change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile],
+    ) -> Optional[PreparedDiff]:
+        folder_missing_from_scan = (
+            isinstance(new_file, ModelFile) and new_file.parent is None and new_file.is_dir
+            and new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None
+            and self.candidate.allows(new_file.file_id)
+            and self.moves.controller._pending_completions.contains_scope(new_file.full_path, new_file.path_pair_id)
+            and new_file.file_id not in self.moves.recovering
+        )
+        folder_evidence = (
+            FolderEvidence.read(new_file, self.moves.resolve_folder) if folder_missing_from_scan else FolderEvidence.UNKNOWN
+        )
+        if retains_activity(
+            old_file, new_file, folder_evidence,
+            new_file is not None and new_file.file_id in self.moves.staged_partial
+            and new_file.file_id not in self.moves.parked
+            and self.moves.controller._pending_completions.contains_scope(new_file.full_path, new_file.path_pair_id),
+            lambda path, pair: self.moves.controller._Controller__is_explicitly_stopped(path, pair),
+        ):
+            new_file.state = ModelFile.State.DOWNLOADING
+
+        floor_disposition, floor_reset = prepare_diff_floor(
+            change, old_file, new_file, terminalized=self.moves.parked,
+            remember=self.moves.remember, clear=partial(clear_floor, self.moves.controller),
+            apply=self.candidate.transfer.progress.apply_floor,
+        )
+
+        if self.moves.pending.join is not None and isinstance(new_file, ModelFile) and \
+                new_file.file_id == self.moves.pending.file_id:
+            self.moves.pending.join["diff_visited"] = True
+
+        reason = self.moves.placements.before_publication(
+            change, new_file, origin=self.candidate.local_source,
+            route=partial(self.moves.route, trace_pending_decision=self.moves.tracing),
+        )
+        if reason is not None:
+            self.moves.deferred(new_file, reason)
+            return None
+        if (self.moves.pending.join is not None and new_file is not None
+                and new_file.file_id == self.moves.pending.file_id and self.moves.attempts.pre_admitted(new_file.file_id)):
+            self.moves.pending.join["pre_admitted"] = True
+
+        if isinstance(new_file, ModelFile):
+            self.candidate.annotate_move(new_file, old_file if isinstance(old_file, ModelFile) else None)
+        return PreparedDiff(
+            floor_disposition, floor_reset,
+            folder_missing_from_scan and folder_evidence is not FolderEvidence.ABSENT,
+        )
+
+    def metadata(self, change: ModelDiff.Change, file: ModelFile, floor: str):
+        if change == ModelDiff.Change.ADDED:
+            return self.candidate.transfer.progress.structural_identity(file), None
+        try:
+            identity = self.candidate.transfer.progress.replacement_identity(
+                file, lambda root: self.candidate.source_roots(root)[0],
+                remote_session_replaced=lambda: bool(getattr(self.moves.controller, "_Controller__progressive_remote_scan_session_changed", False)),
+                remote_changed=self.candidate.scan_wave.result.remote_touched, remote_incomplete=self.candidate.scan_wave.remote_incomplete,
+            )
+            return identity, self.candidate.transfer.progress.floor_context(file, "full_diff", identity, floor)
+        except Exception:
+            self.moves.attempts.cancel_pre_admission(file)
+            raise
+
+    def read(self, file_id: str):
+        read = getattr(self.candidate.folders.model, "published_file", None)
+        # Publication already holds timed_model_lock at both read points.
+        if not callable(read):
+            raise ModelError("Published root is unavailable")
+        return read(file_id), getattr(self.candidate.folders.model, "version", None)
+
+    def details(self) -> dict[str, object]:
+        local_failed = getattr(self.candidate.scan_wave.drain.local, "failed", None)
+        remote_failed = getattr(self.candidate.scan_wave.drain.remote, "failed", None)
+        return {
+            "status_snapshot_fresh": self.candidate.transfer.rows.intake.fresh,
+            "status_healthy": self.candidate.transfer.rows.intake.healthy,
+            "local_scan_present": self.candidate.scan_wave.drain.local is not None,
+            "remote_scan_present": self.candidate.scan_wave.drain.remote is not None,
+            "local_scan_healthy": not local_failed if type(local_failed) is bool else None,
+            "remote_scan_healthy": not remote_failed if type(remote_failed) is bool else None,
+            "local_scan_final_relevant": self.candidate.scan_wave.intake.local.final,
+            "remote_scan_final_relevant": self.candidate.scan_wave.intake.remote.final,
+            "joint_reconciliation_final": self.candidate.scan_wave.result.plan.final,
+        }
+
+    def retain(self, change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile]) -> bool:
+        # Preserve the committed terminal row until Local catches up.
+        return (change == ModelDiff.Change.UPDATED and isinstance(old_file, ModelFile)
+                and isinstance(new_file, ModelFile) and new_file.file_id in self.candidate.folders.holds
+                and self.candidate.folders.retain(old_file, new_file, *self.candidate.source_roots(new_file)))
+
+    def after(self, new_file: ModelFile, route: CompletionRoute, pending: bool) -> None:
+        if not pending:
+            self.moves.run(new_file, route)
+            return
+        retry_blockers = self.moves.placements.after_publication(new_file)
+        if retry_blockers is not None:
+            if self.moves.tracing:
+                self.moves.trace.record(
+                    new_file.file_id, "completion_gate_move_deferred",
+                    {
+                        "reason": "retry_or_failure_limit",
+                        "failure_limit_reached": retry_blockers.failure_limit_reached,
+                        "retry_waiting": retry_blockers.retry_waiting,
+                    },
+                    poll_correlation=self.candidate.transfer.observations.correlation,
+                )
+            return
+        self.moves.run(new_file, route, trace_completion_gate=self.moves.tracing)
+
+    def stale(self, file: ModelFile, prepared: bool) -> None:
+        if prepared:
+            self.moves.attempts.cancel_pre_admission(file)
+        self.moves.placements.deferred.add(file.file_id)
+        if not self.rebuild_requested:
+            with suppress(Exception):
+                self.candidate.model_builder.request_rebuild()
+                self.rebuild_requested = True
+
+    def apply(self, model_diff: Sequence[ModelDiff], pending_candidate_file_ids: set[str], warnings: bool) -> None:
+        controller = self.moves.controller
+        transfer = self.candidate.transfer
+        model = self.candidate.folders.model
+        diagnostics = self.candidate.diagnostics
+        trace = self.moves.trace
+        pending_completions = controller._pending_completions
+        completion_progress = controller._Controller__pending_completion_progress
+        persist = controller._Controller__persist
+        self.moves.placements.restore()
+
+        def timed_model_diff_application():
+            with _ModelFinalizationBreadcrumbSpan(
+                    controller, "diff_application", transfer.observations.correlation,
+            ), _ModelUpdateDurationSpan(
+                    diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF_APPLICATION,
+            ):
+                yield from model_diff
+
+        publication_probe = CompletionDiffProbe(
+            self.read, trace, pending_completions, completion_progress,
+            transfer.progress.direct, self.details, transfer.observations.correlation,
+        ) if self.moves.tracing or warnings else None
+        publisher = ModelDiffPublisher(model, self.moves.replace, self.metadata, publication_probe)
+        completion = ModelDiffCompletion(
+            pending_completions, self.moves.attempts, self.moves.recovering,
+            downloaded=lambda file_id: file_id in persist.downloaded_file_names,
+            discard=self.moves.discard,
+            stopped=lambda path, pair: controller._Controller__is_explicitly_stopped(path, pair),
+            route=self.moves.route, move=self.after,
+            trace=trace if self.moves.tracing else None,
+            trace_candidates=pending_candidate_file_ids, poll_correlation=transfer.observations.correlation,
+            local_scan_present=self.candidate.scan_wave.drain.local is not None,
+        )
+        publisher.apply_ordered(
+            timed_model_diff_application(), model_current=lambda: controller._Controller__model is model,
+            retain=self.retain, prepare=self.prepare, finish=completion.finish, stale=self.stale,
+        )
+
+
+def release_retired(moves: CandidateMoves, evict_snapshots: Callable) -> None:
+    candidate = moves.candidate
+    controller = moves.controller
+    trace = moves.trace
+    evidence = candidate.evidence
+    transfer = candidate.transfer
+    scan_wave = candidate.scan_wave
+    model_builder = candidate.model_builder
+    new_model = candidate.new_model
+    completion_progress = controller._Controller__pending_completion_progress
+    pending_completions = controller._pending_completions
+    # Candidate collisions must be visible to the diff even on a quiet tick.
+    evidence.collisions.park(
+        new_model, model_builder.get_terminalizable_staging_collision_file_ids()
+        if candidate.choice.pair.build is None else set(candidate.choice.pair.build.terminalizable_staging_collision_file_ids),
+        pending_completions.snapshot().file_ids, selected=candidate.allows,
+        comparing=lambda name, pair: controller._has_active_collision_comparison(name, pair),
+        apply=moves.park_collision,
+    )
+
+    # Release only retired jobs with physical proof, before diffing the candidate.
+    releases = CheckpointSources(
+        new_model, model_builder, scan_wave.drain.active, evidence.gate.current_scan()[0],
+        getattr(controller, "_Controller__progressive_local_scan_state", None), evidence.remote_pairs,
+    ).releases(
+        pending_completions, completion_progress, transfer.retired.identities,
+        transfer.rows.raw_index, transfer.rows.displayed,
+    )
+    for key in releases:
+        had_floor = completion_progress.record(key).counters is not None if moves.tracing else None
+        clear_floor(controller, key, invalidate=True)
+        if moves.tracing:
+            trace.floor(
+                key, "invalidated", "lifecycle_release", had_floor,
+                poll_correlation=transfer.observations.correlation,
+            )
+    if releases:
+        evict = getattr(model_builder, "evict_recent_live_transfer_snapshots_for_completed_file_ids", None)
+        if callable(evict):
+            evict_snapshots(
+                evict, set(releases), reason="lifecycle_release",
+                poll_correlation=transfer.observations.correlation, retired_identity_sources=transfer.retired.sources,
+                checkpoint_scan=scan_wave.drain.active,
+                checkpoint_retired_at={k: item.retired_at for k, item in releases.items()},
+                retired_job_identities={k: item.identity for k, item in releases.items()},
+                release_resumable_checkpoint_file_ids=set(releases),
+            )
+        for release in releases.values():
+            release.clear_live_progress()
+
+
+def reconcile_history(moves: CandidateMoves) -> set[str]:
+    candidate = moves.candidate
+    controller = moves.controller
+    enabled_path_pair_ids = candidate.evidence.enabled
+    archive_trace = moves.archive_trace
+    if candidate.evidence.healthy:
+        enabled_path_pair_ids = completed_scopes(
+            set(getattr(controller, "_Controller__path_pairs_by_id", {})),
+            candidate.scan_wave.drain.remote, candidate.scan_wave.drain.local,
+        )
+        with _ModelFinalizationBreadcrumbSpan(
+            controller, "marker_reconciliation", candidate.transfer.observations.correlation,
+        ), _ModelUpdateDurationSpan(
+            candidate.diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
+        ):
+            history = CompletionHistory.reconcile(candidate.new_model, moves.markers, enabled_path_pair_ids)
+            history.apply(moves.markers, candidate.model_builder)
+            if history.final or history.downloaded:
+                controller._sync_final_move_succeeded_files_to_model()
+            if archive_trace is not None:
+                if history.deleted:
+                    archive_trace.markers_removed("extracted_marker_removed", history.deleted)
+                if history.downloaded:
+                    archive_trace.markers_removed("downloaded_marker_removed", history.downloaded)
+    return enabled_path_pair_ids
+
+
+def publish_candidate(candidate: CandidatePublication, observation: RenderObservation, evict_snapshots: Callable,
+                      trace: CompletionTrace, archive_trace: ArchiveTrace | None,
+                      tracing: bool, warnings: bool) -> set[str]:
+    """Apply one ordered diff. A failed candidate never becomes the next baseline."""
+    controller = candidate.folders.controller
+    diagnostics = candidate.diagnostics
+    model = candidate.folders.model
+    model_builder = candidate.model_builder
+    new_model = candidate.new_model
+    choice = candidate.choice
+    transfer = candidate.transfer
+    pending_completions = controller._pending_completions
+    moves = CandidateMoves(candidate, observation.pending, trace, archive_trace, tracing)
+    with _CandidateLifecycleFallback(
+            model_builder, choice.pair.build, choice.pair.commit,
+            candidate.fallback,
+    ), moves.lock, _ModelUpdateDurationSpan(
+            diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF,
+    ), closing(moves.attempts):
+        release_retired(moves, evict_snapshots)
+        # Diff the new model with old model.
+        with _ModelFinalizationBreadcrumbSpan(
+                controller, "diff_construction", transfer.observations.correlation,
+        ), _ModelUpdateDurationSpan(
+                diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF_CONSTRUCTION,
+        ):
+            model_diff = ModelDiffUtil.diff_models(model, new_model)
+        pending_candidate_file_ids = pending_completions.snapshot().file_ids
+        if tracing:
+            trace_candidates(candidate, trace, moves.sources, model_diff, pending_candidate_file_ids)
+        CandidateDiff(moves).apply(model_diff, pending_candidate_file_ids, warnings)
+        moves.settle_pending()
+        if model_diff:
+            controller._auto_purge.observe(model_diff, controller._Controller__should_auto_purge_local_file)
+        enabled = reconcile_history(moves)
+    observation.capture(candidate)
+    # Commit candidate authority before later external queues/status
+    # work, so an unrelated post-lifecycle failure cannot strand the
+    # only authoritative final scan in a temporary candidate.
+    if choice.pair.build is not None:
+        candidate.adopt(choice.pair.build)
+        reason = moves.placements.rebuild_reason
+        if reason is not None:
+            # Rebuild after adoption so token cleanup cannot consume this request.
+            record_candidate_attribution(controller, diagnostics,
+                COUNTER_UNRELATED_CANDIDATE_LIFECYCLE_DEFERRED,
+                "unrelated_candidate_lifecycle_deferred",
+                reason,
+                staged_pair_count=1,
+            )
+            model_builder.request_rebuild()
+    return enabled
+
+
+def finish_adoption(candidate: CandidatePublication | None, sources: SourceUpdate,
+                    folders: FolderPublication, evidence: RebuildEvidence,
+                    scan_wave: UpdateScans, transfer: TransferUpdate, choice: RenderChoice) -> None:
+    controller = folders.controller
+    model = folders.model
+    if controller._auto_purge and evidence.purge_pairs:
+        for file in controller._auto_purge.ready(
+                evidence.purge_pairs, model.get_file, controller._Controller__should_auto_purge_local_file,
+        ):
+            controller._Controller__queue_delete_local_process(
+                file,
+                lambda path_pair_id=file.path_pair_id: (
+                    force_scan_with_caller(controller._Controller__local_scan_process, caller="auto_purge")
+                    if path_pair_id is None
+                    else force_scan_with_caller(controller._Controller__local_scan_process, path_pair_id, caller="auto_purge")
+                ),
+            )
+
+    # Update the controller status.
+    if scan_wave.drain.remote is not None:
+        remote_scan_failed = bool(getattr(scan_wave.drain.remote, "failed", False))
+        controller._Controller__context.status.controller.latest_remote_scan_time = scan_wave.drain.remote.timestamp
+        controller._Controller__context.status.controller.latest_remote_scan_failed = remote_scan_failed
+        controller._Controller__context.status.controller.latest_remote_scan_error = scan_wave.drain.remote.error_message
+    if scan_wave.drain.local is not None:
+        controller._Controller__context.status.controller.latest_local_scan_time = scan_wave.drain.local.timestamp
+    if choice.route is BuildRoute.FULL:
+        assert candidate is not None
+        candidate.adopt()
+        # The full candidate owns the completed buckets. A disjoint Local
+        # presence wave can still update the live model from its own proof.
+        if (not choice.roots.eligible and isinstance(model, Model)
+                and any(adoption.remote is not None for adoption in sources.adoptions.values())
+                and scan_wave.drain.local is not None and not scan_wave.drain.local.failed and not scan_wave.drain.local.is_scan_final):
+            peer_keys = {
+                (pair_id, name) for pair_id, name in scan_wave.result.disjoint_local_presence(sources.adoptions)
+                if ModelFile.build_file_id(name, pair_id) not in transfer.rows.active_ids
+                and name not in evidence.poll.unscoped
+            }
+            if peer_keys:
+                choice.roots.publish(peer_keys, folders=folders, scan_wave=scan_wave, transfer=transfer,
+                                 model_builder=candidate.model_builder, evidence=evidence, after_full_build=True)

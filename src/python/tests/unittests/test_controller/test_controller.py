@@ -4442,7 +4442,7 @@ class TestController(unittest.TestCase):
 
         self.assertEqual(protected_ids, set(self.controller._download_starts._entries))
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_transient_removal_preserves_notified_download_start_lifecycle(self, diff_models):
         file = ModelFile("a", False)
         self.controller._download_starts._entries[file.file_id] = DownloadStartLifecycleEntry(
@@ -6500,7 +6500,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__context.status.controller.latest_remote_scan_error
         )
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[])
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[])
     def test_update_model_failed_remote_scan_preserves_snapshot_and_next_healthy_scan_reconciles(self, _):
         self.controller._Controller__persist.downloaded_file_names = {"existing"}
         self.controller._Controller__model_builder.has_changes.return_value = True
@@ -7339,7 +7339,7 @@ class TestController(unittest.TestCase):
             ("dup", "movies", "Movies")
         ])
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[])
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[])
     def test_update_model_prunes_stale_downloaded_file_names(self, _):
         keep_id = ModelFile.build_file_id("keep", None)
         stale_id = ModelFile.build_file_id("stale", None)
@@ -7372,7 +7372,7 @@ class TestController(unittest.TestCase):
         self.assertEqual({keep_id: 10.0}, self.controller._Controller__persist.downloaded_timestamps)
         self.controller._Controller__model_builder.set_downloaded_files.assert_called_once_with({keep_id})
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[])
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[])
     def test_update_model_prunes_stale_extracted_and_final_move_markers(self, _):
         keep_id = ModelFile.build_file_id("keep", None)
         stale_id = ModelFile.build_file_id("stale", None)
@@ -7401,7 +7401,7 @@ class TestController(unittest.TestCase):
         self.assertEqual({keep_id}, self.controller._Controller__persist.extracted_file_names)
         self.assertEqual({keep_id}, self.controller._Controller__persist.final_move_succeeded_file_names)
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[])
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[])
     def test_update_model_failed_local_scan_preserves_snapshot_and_history(self, _):
         self.controller._Controller__persist.downloaded_file_names = {"existing"}
         self.controller._Controller__persist.extracted_file_names = {"existing"}
@@ -7424,7 +7424,7 @@ class TestController(unittest.TestCase):
         self.assertEqual({"existing"}, self.controller._Controller__persist.extracted_file_names)
         self.assertEqual({"existing"}, self.controller._Controller__persist.final_move_succeeded_file_names)
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[])
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[])
     def test_update_model_prunes_ambiguous_and_stale_markers_with_multiple_pairs(self, _):
         self.controller._Controller__path_pairs_by_id = {"movies": MagicMock(), "tv": MagicMock()}
         self.controller._Controller__persist.downloaded_file_names = {
@@ -7458,7 +7458,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(set(), self.controller._Controller__persist.extracted_file_names)
         self.assertEqual(set(), self.controller._Controller__persist.final_move_succeeded_file_names)
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[])
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[])
     def test_update_model_prunes_preboundary_scoped_persist_keys(self, _):
         uuid_pair = "12345678-1234-1234-1234-123456789abc"
         self.controller._Controller__path_pairs_by_id = {"movies": MagicMock(), uuid_pair: MagicMock()}
@@ -7494,7 +7494,7 @@ class TestController(unittest.TestCase):
         for attr in ("downloaded_file_names", "extracted_file_names", "final_move_succeeded_file_names"):
             self.assertEqual(set(), getattr(self.controller._Controller__persist, attr))
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[])
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[])
     def test_update_model_preserves_disabled_canonical_markers_and_prunes_preboundary_forms(self, _):
         self.controller._Controller__path_pairs_by_id = {"movies": MagicMock()}
         stale_movie_key = persist_key("movies", "stale.mkv")
@@ -7533,7 +7533,7 @@ class TestController(unittest.TestCase):
         for attr in ("downloaded_file_names", "extracted_file_names", "final_move_succeeded_file_names"):
             self.assertEqual({unknown_canonical}, getattr(self.controller._Controller__persist, attr))
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[])
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[])
     def test_path_pair_refresh_invalidates_reconciliation_authority_until_healthy_scans(self, _):
         stale_key = persist_key("movies", "stale.mkv")
         self.controller._Controller__path_pairs_by_id = {"movies": MagicMock()}
@@ -7583,7 +7583,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__update_model()
         self.assertEqual(set(), self.controller._Controller__persist.downloaded_file_names)
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[])
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[])
     def test_update_model_reconciles_v086_fixture_markers_after_healthy_empty_scans(self, _):
         fixture_path = Path(__file__).parents[2] / "fixtures" / "upgrade_v086_ff2a" / "controller.persist"
         persisted = json.loads(fixture_path.read_text(encoding="utf-8"))
@@ -7607,7 +7607,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(set(), self.controller._Controller__persist.extracted_file_names)
         self.assertEqual(set(), self.controller._Controller__persist.final_move_succeeded_file_names)
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[])
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[])
     def test_update_model_prunes_stale_terminal_move_metadata_after_remote_reconciliation(self, _):
         keep_id = ModelFile.build_file_id("keep", None)
         stale_id = ModelFile.build_file_id("stale", None)
@@ -7640,7 +7640,7 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__model_builder.set_stopped_files.assert_called_once_with({"stopped-id"})
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_does_not_fabricate_startup_timestamp_for_persisted_download(self, diff_models):
         persisted_file = ModelFile("restart.mkv", False)
         persisted_file.path_pair_id = "movies"
@@ -7669,7 +7669,7 @@ class TestController(unittest.TestCase):
                     self.controller._Controller__persist.downloaded_timestamps,
                 )
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_keeps_observed_start_timestamp_when_redownload_completes(self, diff_models):
         old_file = ModelFile("redownload.mkv", False)
         old_file.path_pair_id = "movies"
@@ -7736,7 +7736,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__model_builder.set_downloaded_files.call_args_list[-1][0][0]
         )
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_removes_stale_extracted_file_names_when_new_download_completes(self, diff_models):
         added_file = ModelFile("archive.zip", False)
         added_file.path_pair_id = "movies"
@@ -7774,7 +7774,7 @@ class TestController(unittest.TestCase):
         self.assertNotIn(added_file.file_id, self.controller._download_starts._entries)
         self.controller._Controller__model_builder.set_extracted_files.assert_called_with(set())
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_handles_removed_diff_without_new_file(self, diff_models):
         old_file = ModelFile("removed.bin", False)
         old_file.path_pair_id = "movies"
@@ -7811,7 +7811,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(set(), self.controller._Controller__model.get_file_ids())
         self.assertEqual(set(), self.controller._pending_completions.snapshot().entries)
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_keeps_pending_completion_until_local_completion_proof(self, diff_models):
         completion_entry = ("movie.mkv", "movies", "Movies")
         completion_file_id = ModelFile.build_file_id("movie.mkv", "movies")
@@ -7886,7 +7886,7 @@ class TestController(unittest.TestCase):
         self.assertEqual({completion_file_id}, self.controller._Controller__persist.downloaded_file_names)
         self.assertEqual(set(), self.controller._pending_completions.snapshot().entries)
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_pending_completion_listener_keeps_progress_floor_through_terminal_move_state(self, diff_models):
         completion_entry = ("movie.mkv", "movies", "Movies")
         completion_file_id = ModelFile.build_file_id("movie.mkv", "movies")
@@ -7988,7 +7988,7 @@ class TestController(unittest.TestCase):
         )
         self.assertEqual(0, other_pair_file.download_progress)
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_pending_completion_listener_never_publishes_incomplete_candidate_after_local_only(self, diff_models):
         """Local Only 100% reaches its terminal handoff without a lower listener row."""
         completion_entry = ("movie.mkv", "movies", "Movies")
@@ -8057,7 +8057,7 @@ class TestController(unittest.TestCase):
             self.assertEqual("downloading", Controller._model_record_visible_state(published))
             self.assertNotEqual("stopped", Controller._model_record_visible_state(published))
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_pending_completion_reset_does_not_retain_stale_progress(self, diff_models):
         completion_entry = ("movie.mkv", "movies", "Movies")
         completion_file_id = ModelFile.build_file_id("movie.mkv", "movies")
@@ -8138,7 +8138,7 @@ class TestController(unittest.TestCase):
         self.assertGreaterEqual(new_file.download_progress, 0)
         self.assertLessEqual(new_file.download_progress, 100)
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_pending_completion_reappearance_keeps_floor_after_transient_model_removal(self, diff_models):
         completion_entry = ("movie.mkv", "movies", "Movies")
         completion_file_id = ModelFile.build_file_id("movie.mkv", "movies")
@@ -8221,7 +8221,7 @@ class TestController(unittest.TestCase):
 
         self.assertEqual({}, completion_progress_field(self.controller, 'counters'))
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_direct_download_move_failure_seeds_floor_for_next_move_failed_update(self, diff_models):
         completion_entry = ("movie.mkv", "movies", "Movies")
         completion_file_id = ModelFile.build_file_id("movie.mkv", "movies")
@@ -8535,7 +8535,7 @@ class TestController(unittest.TestCase):
         self.assertFalse(changed_update.complete_local_coverage)
         self.assertEqual("stopped", Controller._model_record_visible_state(changed_update))
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_applies_pending_completion_side_effects_once_for_terminal_update(self, diff_models):
         completion_entry = ("movie.mkv", "movies", "Movies")
         completion_file_id = ModelFile.build_file_id("movie.mkv", "movies")
@@ -8605,7 +8605,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__move_from_staging.assert_called_once_with("movie.mkv", "movies")
         self.controller._Controller__model_builder.set_downloaded_files.assert_called_once_with({completion_file_id})
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_leaves_downloaded_aliases_untouched_when_staging_move_fails(self, diff_models):
         completion_entry = ("movie.mkv", "movies", "Movies")
         completion_file_id = ModelFile.build_file_id("movie.mkv", "movies")
@@ -8680,7 +8680,7 @@ class TestController(unittest.TestCase):
             completion_file_id,
         )
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_keeps_direct_download_transition_pending_when_staging_move_fails(self, diff_models):
         completion_entry = ("movie.mkv", "movies", "Movies")
         completion_file_id = ModelFile.build_file_id("movie.mkv", "movies")
@@ -8730,7 +8730,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__local_scan_process.force_scan.assert_called_once_with("movies")
         self.controller.clear_extracted_marker.assert_not_called()
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_does_not_mark_stopped_disappearing_download_as_downloaded(self, diff_models):
         stopped_entry = ("movie.mkv", "movies", "Movies")
         stopped_file_id = ModelFile.build_file_id("movie.mkv", "movies")
@@ -8770,7 +8770,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(set(), self.controller._pending_completions.snapshot().entries)
         self.controller._Controller__active_scanner.set_active_files.assert_called_with([])
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_does_not_mark_partial_disappearing_download_as_downloaded(self, diff_models):
         completion_entry = ("movie.mkv", "movies", "Movies")
 
@@ -8814,7 +8814,7 @@ class TestController(unittest.TestCase):
         self.assertEqual({completion_entry}, self.controller._pending_completions.snapshot().entries)
         self.controller._Controller__active_scanner.set_active_files.assert_called_with(["movie.mkv"])
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_clears_pending_completion_when_default_file_has_no_local_size(self, diff_models):
         completion_entry = ("movie.mkv", "movies", "Movies")
         other_pending_entry = ("movie.mkv", "tv", "TV")
@@ -8931,7 +8931,7 @@ class TestController(unittest.TestCase):
         )
         self.assertNotIn(file.file_id, persist.extracted_file_names)
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_keeps_staging_only_completed_markers_from_repromoting_snapshot(self, diff_models):
         self.controller._Controller__persist.downloaded_file_names = {"archive.zip"}
         self.controller._Controller__persist.extracted_file_names = {"archive.zip"}
@@ -8955,7 +8955,7 @@ class TestController(unittest.TestCase):
         self.assertEqual({"archive.zip"}, self.controller._Controller__persist.downloaded_file_names)
         self.assertEqual({"archive.zip"}, self.controller._Controller__persist.extracted_file_names)
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_reconsiders_pending_zero_byte_local_only_file_after_remote_reconciliation(self, diff_models):
         file = ModelFile("stale", False)
         file.path_pair_id = "movies"
@@ -9000,7 +9000,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(1, len(self.controller._Controller__command_processes))
         self.assertEqual(file.file_id, tuple(self.controller._Controller__command_processes)[0].file_id)
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_releases_pending_zero_byte_auto_purge_only_for_covered_remote_pair(self, diff_models):
         file = ModelFile("stale", False)
         file.path_pair_id = "pair-b"
@@ -9137,7 +9137,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__persist.downloaded_file_names = {file.file_id}
         self.assertFalse(self.controller._Controller__should_auto_purge_local_file(file))
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_update_model_skips_auto_purge_for_queued_delete_command(self, diff_models):
         file = ModelFile("stale", False)
         file.path_pair_id = "movies"
@@ -26839,7 +26839,7 @@ class TestController(unittest.TestCase):
             self.controller._release_move_attempt(file.file_id, token)
         self.assertEqual(409, callback.on_failure.call_args.args[1])
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_automatic_move_uses_initial_plus_three_retries_and_backoff(self, diff_models):
         completion_entry = ("movie.mkv", None, None)
         active = ModelFile("movie.mkv", False)
@@ -26907,7 +26907,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(5, self.controller._Controller__move_from_staging.call_count)
         self.assertNotIn(terminal.file_id, self.controller._root_retries.due)
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_automatic_move_conflict_stays_pending_and_consumes_failure_budget(self, diff_models):
         completion_entry = ("movie.mkv", None, None)
         active = ModelFile("movie.mkv", False)
@@ -26943,7 +26943,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(2, self.controller._Controller__persist.move_failure_counts[terminal.file_id])
         self.assertNotIn(terminal.file_id, self.controller._Controller__persist.downloaded_file_names)
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_automatic_move_deferred_then_completed_does_not_consume_failure_budget(self, diff_models):
         completion_entry = ("movie.mkv", None, None)
         active = ModelFile("movie.mkv", False)
@@ -27345,7 +27345,7 @@ class TestController(unittest.TestCase):
             self.assertGreater(self.controller.next_process_delay_seconds(active=False), 0)
 
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[])
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[])
     def test_model_updater_retries_deferred_pending_after_fresh_healthy_poll_without_model_diff(
             self, diff_models):
         for initial_count in (0, 1):
@@ -28101,7 +28101,7 @@ class TestController(unittest.TestCase):
             self.controller._collisions.shutdown()
             temp_dir.cleanup()
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
+    @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_automatic_already_completed_does_not_earn_success_marker(self, diff_models):
         old_file = ModelFile("movie.mkv", False)
         old_file.remote_size = 100; old_file.local_size = 90
@@ -32025,7 +32025,7 @@ def test_move_reservation_token_rejects_stale_release():
     finally:
         fixture.doCleanups()
 
-@patch('controller.model_updater.ModelDiffUtil.diff_models', return_value=[])
+@patch('controller.candidate_diff.ModelDiffUtil.diff_models', return_value=[])
 def test_stale_cleanup_cannot_retire_live_move_reservation(_diff):
     fixture = TestController()
     fixture.setUp()

@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
+from .scan.publication import scan_pair_count
+
 import json
 import time
 from itertools import islice
@@ -905,3 +908,17 @@ def _record_scan_marker_breadcrumb(
                 logger.debug("Ignoring unchanged-root marker breadcrumb failure", exc_info=True)
             except Exception:
                 pass
+
+
+def record_scan_result_attribution(diagnostics, source: str, result: ScannerResult) -> None:
+    if source not in ("local", "remote", "active") or diagnostics is None:
+        return
+    with suppress(Exception):
+        if diagnostics.is_enabled():
+            diagnostics.increment(f"{source}_scan_result_observations")
+            diagnostics.set_gauges({
+                f"{source}_scan_result_root_count": len(result.files),
+                f"{source}_scan_result_scanned_pair_count": scan_pair_count(result, "scanned_path_pair_ids"),
+                f"{source}_scan_result_completed_pair_count": scan_pair_count(result, "completed_path_pair_ids"),
+                f"{source}_scan_result_unknown_pair_count": scan_pair_count(result, "unknown_path_pair_ids"),
+            })

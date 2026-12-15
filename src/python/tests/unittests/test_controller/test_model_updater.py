@@ -6998,7 +6998,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._pending_completions = PendingCompletions((
             ("pending.bin", None, "Former label"), ("pending.bin", None, "Current label"),
         ))
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
         controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
@@ -8975,7 +8975,8 @@ class TestModelUpdater(unittest.TestCase):
                 )
 
             if selector_mode in ("sample_local_roots", "sample_update_roots"):
-                with patch("controller.model_updater." + selector_mode, side_effect=RuntimeError("optional selector")) as sample:
+                owner = "update_scans" if selector_mode == "sample_local_roots" else "model_updater"
+                with patch(f"controller.{owner}." + selector_mode, side_effect=RuntimeError("optional selector")) as sample:
                     ModelUpdater(controller).update()
                 sample.assert_called()
             else:
@@ -10991,7 +10992,7 @@ class TestModelUpdater(unittest.TestCase):
 
         # The candidate itself changes the selected root, but the pending
         # completion owner must not require a ModelDiff to attempt its move.
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
         controller._Controller__move_from_staging.assert_called_once_with("release.bin", "pair-a")
@@ -16135,7 +16136,7 @@ class TestModelUpdater(unittest.TestCase):
         # Exact local coverage can keep the rendered state Downloaded before
         # and after status retirement. The production failure is precisely
         # the quiet ModelDiff path, so exercise it explicitly here.
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]) as diff_models:
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]) as diff_models:
             ModelUpdater(controller).update()
 
         diff_models.assert_called_once()
@@ -17243,7 +17244,7 @@ class TestModelUpdater(unittest.TestCase):
         diagnostics = PerformanceDiagnosticsCollector(lambda: True)
         controller._Controller__context.performance_diagnostics = diagnostics
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
         file_id = ModelFile.build_file_id("pending.bin", None)
@@ -17511,7 +17512,7 @@ class TestModelUpdater(unittest.TestCase):
             datetime.now(), [SystemFile("pending.bin", 10, False)], scanned_path_pair_ids={None},
         )
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
         self.assertNotIn(None, controller._Controller__reconciled_local_path_pair_ids)
@@ -17532,7 +17533,7 @@ class TestModelUpdater(unittest.TestCase):
                     scanned_path_pair_ids={None}, failed=failed, unknown_path_pair_ids={None},
                 )
 
-                with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+                with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
                     ModelUpdater(controller).update()
 
                 self.assertIn(None, controller._Controller__reconciled_local_path_pair_ids)
@@ -17564,7 +17565,7 @@ class TestModelUpdater(unittest.TestCase):
             datetime.now(), [remote], scanned_path_pair_ids={path_pair_id}, is_scan_final=True,
         )
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
         self.assertEqual({path_pair_id}, controller._Controller__reconciled_local_path_pair_ids)
@@ -17605,7 +17606,7 @@ class TestModelUpdater(unittest.TestCase):
                     SystemFile("pending.bin", 10, False, is_staging=True, mtime_ns=mtime_ns),
                 ])
 
-                with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+                with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
                     ModelUpdater(controller).update()
 
                 self.assertTrue(
@@ -17644,7 +17645,7 @@ class TestModelUpdater(unittest.TestCase):
         sidecar_backed_target.status_sidecar_ready = True
         controller._Controller__model_builder.set_local_files([sidecar_backed_target])
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
         file_id = ModelFile.build_file_id("pending.bin", None)
@@ -17919,7 +17920,7 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller._Controller__lftp.backend_name = "lftp"
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
             # The retry interval serves the same cached row without polling;
@@ -17975,7 +17976,7 @@ class TestModelUpdater(unittest.TestCase):
                     controller._lftp_status.next_poll_at = datetime.now() + timedelta(minutes=1)
                     controller._lftp_status.idle_authoritative = True
 
-                    with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+                    with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
                         ModelUpdater(controller).update()
 
                     controller._Controller__move_from_staging.assert_not_called()
@@ -17996,7 +17997,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._lftp_status.next_poll_at = datetime.now() + timedelta(minutes=1)
         controller._lftp_status.idle_authoritative = True
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
         controller._Controller__move_from_staging.assert_called_once_with("pending.bin", "pair-b")
@@ -18028,7 +18029,7 @@ class TestModelUpdater(unittest.TestCase):
                     if event["message"] == "pending_completion_move_decision"]
 
         with patch.object(builder, "request_rebuild", wraps=builder.request_rebuild) as request_rebuild, \
-                patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+                patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             updater.update()
             self.assertEqual(0, request_rebuild.call_count)
             self.assertEqual(0, controller._Controller__move_from_staging.call_count)
@@ -18135,7 +18136,7 @@ class TestModelUpdater(unittest.TestCase):
             return original_getattr(obj, name, *args)
 
         with patch.object(builtins, "getattr", new=reject_move_result_name), \
-                patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+                patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             updater.update()
 
         self.assertEqual([], name_reads)
@@ -18171,7 +18172,7 @@ class TestModelUpdater(unittest.TestCase):
             return original_getattr(obj, name, *args)
 
         with patch.object(builtins, "getattr", new=fail_move_result_name), \
-                patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+                patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             updater.update()
 
         self.assertEqual(["name"], name_reads)
@@ -18216,7 +18217,7 @@ class TestModelUpdater(unittest.TestCase):
             return [event for event in trace.snapshot()["entries"]
                     if event["message"] == "pending_completion_move_decision"]
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             updater.update()
             first = move_decisions()
             self.assertEqual(1, len(first))
@@ -18328,7 +18329,7 @@ class TestModelUpdater(unittest.TestCase):
                                            LftpJobStatus.State.RUNNING, "pending.bin", "")
                     active.total_transfer_state = LftpJobStatus.TransferState(1, 10, 10, 1, 9)
                     controller._Controller__lftp.status.return_value = [active]
-                with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+                with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
                     ModelUpdater(controller).update()
                 if case == "current":
                     controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
@@ -18444,7 +18445,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._lftp_status.next_poll_at = None
         file_id = ModelFile.build_file_id("pending.bin", None)
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
         event = next(
@@ -18470,7 +18471,7 @@ class TestModelUpdater(unittest.TestCase):
                 patch.object(builder, "local_root_scan_proof_comparison_details",
                              wraps=builder.local_root_scan_proof_comparison_details) as proof_details, \
                 patch.object(updater.completion_trace, "record") as record, \
-                patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+                patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             updater.update()
         record.assert_not_called()
         proof_check.assert_not_called()
@@ -18520,7 +18521,7 @@ class TestModelUpdater(unittest.TestCase):
                     )
                     reader.start()
                     reader_started = True
-                with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+                with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
                     updater.update()
                 if reader is not None:
                     self.assertTrue(trace.flush_durable(2.0))
@@ -18671,7 +18672,7 @@ class TestModelUpdater(unittest.TestCase):
 
         failing_trace.record = fail_wake_record
         controller._Controller__model_builder.request_rebuild()
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
         self.assertEqual(["pending_completion_move_decision"], rejected_messages)
         self.assertIn(
@@ -18701,7 +18702,7 @@ class TestModelUpdater(unittest.TestCase):
                 ),
             })
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             adopt_proof()
             updater.update()
             current = wakes()[-1]["details"]
@@ -18818,7 +18819,7 @@ class TestModelUpdater(unittest.TestCase):
 
         with patch.object(builder, "request_rebuild", wraps=builder.request_rebuild) as request_rebuild, \
                 patch.object(builder, "build_model", side_effect=build_after_idle_authority_is_lost), \
-                patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+                patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
             self.assertEqual(1, request_rebuild.call_count)
@@ -18844,7 +18845,7 @@ class TestModelUpdater(unittest.TestCase):
         file_id = ModelFile.build_file_id("pending.bin", None)
 
         with patch.object(builder, "request_rebuild", wraps=builder.request_rebuild) as request_rebuild, \
-                patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+                patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
             self.assertEqual(1, request_rebuild.call_count)
             controller._Controller__move_from_staging.assert_not_called()
@@ -18883,7 +18884,7 @@ class TestModelUpdater(unittest.TestCase):
         ]
         file_id = ModelFile.build_file_id("pending.bin", None)
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
         self.assertEqual(1, controller._Controller__move_from_staging.call_count)
         self.assertEqual(1, controller._Controller__persist.move_failure_counts[file_id])
@@ -18892,12 +18893,12 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual("moving", Controller._model_record_visible_state(current))
         self.assertTrue(current.final_move_pending)
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
         self.assertEqual(1, controller._Controller__move_from_staging.call_count)
 
         controller._root_retries.due[file_id] = datetime.now() - timedelta(seconds=1)
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
         self.assertEqual(2, controller._Controller__move_from_staging.call_count)
         self.assertEqual(set(), controller._pending_completions.snapshot().entries)
@@ -19177,8 +19178,8 @@ class TestModelUpdater(unittest.TestCase):
         file_id = ModelFile.build_file_id("pending.bin", None)
         updater = ModelUpdater(controller)
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]), \
-                patch("controller.model_updater.force_scan_with_caller") as scan_request:
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]), \
+                patch("controller.candidate_moves.force_scan_with_caller") as scan_request:
             updater.update()
             self.assertIn(file_id, controller._root_retries.deferred)
             self.assertEqual("moving", Controller._model_record_visible_state(model.get_file(file_id)))
@@ -19223,7 +19224,7 @@ class TestModelUpdater(unittest.TestCase):
                 raise RuntimeError("active scanner unavailable after placement")
 
         controller._Controller__active_scan_process.force_scan.side_effect = request_scan
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             updater.update()
             controller._Controller__model_builder.request_rebuild()
             updater.update()
@@ -19295,7 +19296,7 @@ class TestModelUpdater(unittest.TestCase):
 
         worker = Thread(target=update_model)
         with patch.object(builder, "build_model", side_effect=capture_build_candidate), \
-                patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+                patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             worker.start()
             try:
                 self.assertTrue(copy_started.wait(5), "automatic copy did not reach its unlocked phase")
@@ -19575,7 +19576,8 @@ class TestModelUpdater(unittest.TestCase):
             )
 
         controller._release_move_attempt.side_effect = observe_release
-        with patch("controller.model_updater.getattr", new=fail_move_result_name, create=True):
+        with patch("controller.candidate_moves.getattr", new=fail_move_result_name, create=True), \
+                patch("controller.pending_observation.getattr", new=fail_move_result_name, create=True):
             ModelUpdater(controller).update()
 
         self.assertEqual(["name"], name_reads)
@@ -19760,7 +19762,7 @@ class TestModelUpdater(unittest.TestCase):
                 worker_errors.append(error)
 
         worker = Thread(target=update_model)
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             worker.start()
             try:
                 self.assertTrue(copy_started.wait(5), "automatic copy did not reach its unlocked phase")
@@ -19826,7 +19828,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__persist.resume_source_identities = {file_id: (10, 1)}
         controller._Controller__move_from_staging.return_value = Controller.MoveFromStagingResult.NO_MOVE_APPLICABLE
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
         self.assertEqual({}, controller._Controller__persist.resume_source_identities)
@@ -19839,7 +19841,7 @@ class TestModelUpdater(unittest.TestCase):
         # (which correctly avoids registering stopped work in the first place).
         controller._pending_completions = PendingCompletions({("pending.bin", None, None)})
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
         controller._Controller__move_from_staging.assert_not_called()
@@ -19890,7 +19892,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertIs(controller._Controller__model.get_file(child_id), old_child)
 
         with patch(
-                "controller.model_updater.ModelDiffUtil.diff_models",
+                "controller.candidate_diff.ModelDiffUtil.diff_models",
                 return_value=[ModelDiff(ModelDiff.Change.UPDATED, old_child, new_child)],
         ):
             ModelUpdater(controller).update()
@@ -19913,7 +19915,7 @@ class TestModelUpdater(unittest.TestCase):
         downloaded_file.state = ModelFile.State.DOWNLOADED
 
         with patch(
-                "controller.model_updater.ModelDiffUtil.diff_models",
+                "controller.candidate_diff.ModelDiffUtil.diff_models",
                 return_value=[ModelDiff(ModelDiff.Change.UPDATED, old_file, downloaded_file)],
         ):
             ModelUpdater(controller).update()
@@ -20091,7 +20093,7 @@ class TestModelUpdater(unittest.TestCase):
         peer = Thread(target=read_peer, daemon=True)
         peer.start()
         try:
-            with patch("controller.model_updater._active_delta_status_match_evidence", side_effect=delayed_evidence):
+            with patch("controller.render_choice._active_delta_status_match_evidence", side_effect=delayed_evidence):
                 ModelUpdater(controller).update()
         finally:
             peer.join(2)
@@ -22690,7 +22692,7 @@ class TestModelUpdater(unittest.TestCase):
                 if entry["message"] == "completion_retirement_not_detected"
             ]
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             updater.update()
             first = retirement_rows()
             self.assertEqual(1, len(first))
@@ -22778,7 +22780,7 @@ class TestModelUpdater(unittest.TestCase):
                 ),
             ]
             controller._Controller__lftp.last_status_poll_healthy = True
-            with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+            with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
                 ModelUpdater(controller).update()
             health = trace.close()
             with open(os.path.join(spool_path, "breadcrumbs.jsonl"), encoding="utf-8") as handle:
@@ -22836,7 +22838,7 @@ class TestModelUpdater(unittest.TestCase):
             Controller._lftp_statuses_with_pending_dispatches.__get__(controller, Controller)
         )
 
-        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
         event = next(
@@ -25465,7 +25467,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__malformed_status_only_file_ids = {file_id}
 
         with patch(
-                "controller.model_updater.ModelDiffUtil.diff_models",
+                "controller.candidate_diff.ModelDiffUtil.diff_models",
                 return_value=[ModelDiff(ModelDiff.Change.UPDATED, live_model.get_file(file_id), replacement)],
         ):
             ModelUpdater(controller).update()

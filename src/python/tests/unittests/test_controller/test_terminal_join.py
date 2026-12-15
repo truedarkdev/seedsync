@@ -319,7 +319,7 @@ def test_selected_pending_join_preserves_move_decisions_and_records_gate(tmp_pat
         controller._record_download_completion.side_effect = lambda *_: order.append("complete")
         controller._release_move_attempt.side_effect = lambda *_: order.append("release")
         updater = ModelUpdater(controller)
-        with patch.dict(os.environ, env), patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+        with patch.dict(os.environ, env), patch("controller.candidate_diff.ModelDiffUtil.diff_models", return_value=[]):
             updater.update()
             first_moves = controller._Controller__move_from_staging.call_count
             controller._Controller__reconciled_remote_path_pair_ids.add(pair)
