@@ -162,12 +162,30 @@ There is no total project line reduction quota.
   were 329 and 403 ms, worst 817 and 883 ms. Restart gaps of 14.9 and 10.0 s
   included startup checks. One rounded counter corrected downward on
   reconnect without loss of staged data.
-- [ ] R12 **Deliver and stop.** Integrate the qualified tree into local
+- [x] R12 **Deliver and stop.** Integrate the qualified tree into local
   master, verify the delivered source and browser assets and install the
   accepted build through the existing service update route. Confirm service
   health against the pre-update baseline, normal folder Queue through
   completion and unchanged unrelated services. Preserve evidence, retire
   disposable resources and close the task. No Git remote publication.
+  Accepted on local master at 227222489, tree f899bd967. The normal
+  folder Queue exposed two defects. Pending transfers now trigger fresh
+  observations and Local scans (17d2fe767). An untouched file can retry
+  after intermediate destination directories change identity (227222489).
+  The mounted recovery run passed 312 tests and 66 subtests. Two local
+  browser transfers resumed across replacement with matching hashes,
+  preserved files, empty staging and no observed false Stop. Mean updates
+  were 331 and 409 ms, worst 849 and 802 ms, excluding restart gaps of
+  9.0 and 11.8 s. A rounded reconnect correction did not lose staged data.
+  The installed build matched 335 backend files and 76 browser assets.
+  Service configuration and unrelated containers were unchanged. Scan
+  health matched baseline, including one previously stale Local scope.
+  The live folder completed across updates without a second Queue or
+  manual move. All four additions matched source hashes, prior files were
+  unchanged and staging had no files. The first terminal browser check
+  timed out. A fresh check confirmed stable Downloaded at 100%. This was
+  not an uninterrupted live run. Large-folder lock holds and publication
+  delay remain separate follow-up work.
 
 At 12 of 12, end this rework. New feature requests and optional improvements
 belong to separately prioritized tasks.
