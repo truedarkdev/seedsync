@@ -353,6 +353,105 @@ class TestControllerMultiPath(unittest.TestCase):
                     self.assertEqual(bytes([255]) * size, payload.read())
         self.assertEqual([self.remote_movies, self.remote_tv], dispatched)
 
+    def test_relocation_refusal_releases_the_deferred_queue_carrier(self):
+        name, leaf = "relocation-collision", "retained.bin"
+        pair, peer = self.movies_pair_id, self.tv_pair_id
+        file_id, peer_id = (ModelFile.build_file_id(name, key) for key in (pair, peer))
+        peer_size = 2 * 1024 * 1024
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self._start_controller()
+        controller = self.controller
+        stage = Path(controller._Controller__get_staging_path(pair), name, leaf)
+        final = Path(self.local_movies, name, leaf)
+        source = Path(self.remote_movies, name, leaf)
+        content = b"identical verified collision bytes"
+        timestamp = 1_700_000_000_000_000_000
+        for entry in (stage, final, source):
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.write_bytes(content)
+            os.utime(entry, ns=(timestamp, timestamp))
+        self._write_file(source.parent, "remaining.bin", 4096)
+        peer_source = Path(self.remote_tv, name, "payload.bin")
+        peer_source.parent.mkdir()
+        self._write_file(peer_source.parent, peer_source.name, peer_size)
+        for root in (self.remote_movies, self.remote_tv):
+            self._allow_group_access(root)
+        builder = controller._Controller__model_builder
+        self._process_until(lambda: all(controller.is_path_pair_reconciled(key) for key in (pair, peer))
+                            and builder.has_unresolved_staging_collision(file_id),
+                            "Local and Remote scanners did not establish the selected Collision")
+        self.context.args.html_path = self.temp_dir
+        store = ApiKeyStore(file_path=os.path.join(self.work_dir, "relocation-keys.json"))
+        key = store.create_api_key("relocation", ["admin"])
+        app = WebTestApp(WebAppBuilder(self.context, controller, AutoQueuePersist(), store).build(),
+                         extra_environ={"HTTP_AUTHORIZATION": "Bearer " + key["secret"]})
+        entered, release = Event(), Event()
+        compare = Controller._Controller__compare_collision_leaf_job
+        queue = Lftp.queue
+        native_roots = []
+
+        def held_comparison(*args):
+            if args[1] == str(final) and not entered.is_set():
+                entered.set()
+                self.assertTrue(release.wait(10))
+            return compare(*args)
+
+        def observe_queue(backend, target, is_dir, **kwargs):
+            if target == name:
+                native_roots.append(kwargs["remote_base_dir_path"])
+            return queue(backend, target, is_dir, **kwargs)
+
+        def post(selected_pair, selected_id):
+            query = urlencode({"file_id": selected_id, "path_pair_id": selected_pair})
+            return app.post(f"/server/command/queue/{name}?{query}", expect_errors=True)
+
+        alias = Path(self.temp_dir, "selected-alias")
+        alias.symlink_to(self.local_movies, target_is_directory=True)
+        existing = self.context.path_pair_manager.get_pair_by_id(pair)
+        updated = PathPair(id=pair, name=existing.name, remote_path=existing.remote_path,
+                           local_path=str(alias), enabled=True, auto_queue=False)
+        peer_stage = Path(controller._Controller__get_staging_path(peer), name, peer_source.name)
+        reserved = False
+        with ThreadPoolExecutor(max_workers=2) as http, patch.object(
+                Controller, "_Controller__compare_collision_leaf_job", side_effect=held_comparison,
+        ), patch.object(Lftp, "queue", observe_queue):
+            selected = http.submit(post, pair, file_id)
+            try:
+                self._process_until(entered.is_set, "The selected Queue did not reach actual collision comparison")
+                intents = controller._Controller__deferred_queue_intents_map()
+                self.assertEqual("collision", intents[file_id].phase)
+                self.assertFalse(selected.done())
+                controller.reserve_path_pair_relocation(existing, updated)
+                reserved = True
+                peer_request = http.submit(post, peer, peer_id)
+                self._process_until(peer_request.done, "Disjoint Queue did not settle with the selected reservation held")
+                self.assertEqual(200, peer_request.result().status_int)
+                self._process_until(lambda: peer_stage.is_file() and 0 < peer_stage.stat().st_size < peer_size,
+                                    "The disjoint transfer did not progress")
+                release.set()
+                self._process_until(selected.done, "The deferred Queue did not meet the relocation barrier")
+                self.assertEqual(409, selected.result().status_int)
+                self.assertIn("Path pair relocation is in progress", selected.result().text)
+                self.assertEqual([self.remote_tv], native_roots)
+                self.assertNotIn(file_id, intents, "The already-refused Queue is still eligible for retry")
+                self.assertEqual(content, stage.read_bytes())
+            finally:
+                release.set()
+                if reserved:
+                    controller.release_path_pair_relocation(pair)
+            retry = http.submit(post, pair, file_id)
+            self._process_until(retry.done, "A fresh Queue did not settle after the relocation reservation was released")
+            self.assertEqual(200, retry.result().status_int)
+            remaining = final.with_name("remaining.bin")
+            other_final = Path(self.local_tv, name, peer_source.name)
+            self._process_until(lambda: remaining.is_file() and other_final.is_file(), "The selected and peer transfers did not reach Final")
+            self.assertEqual(content, final.read_bytes())
+            self.assertEqual(bytes([255]) * 4096, remaining.read_bytes())
+            self.assertEqual(bytes([255]) * peer_size, other_final.read_bytes())
+            self.assertEqual([self.remote_tv, self.remote_movies], native_roots)
+
+
     def _process_until(self, predicate, message: str):
         for _ in range(400):
             self.controller.process()

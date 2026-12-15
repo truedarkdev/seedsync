@@ -16105,6 +16105,8 @@ class Controller:
                     # exact claim settlement is still pending.  Mark it so a
                     # later restoration turn cannot notify the same waiter.
                     deferred_intent.failure_notified = True
+                    if not deferred_intent.stop_requested and _command not in joined_queue_commands:
+                        self.__retire_deferred_queue_intent(_file.file_id, "queue_command_rejected", _error_code)
             joined_handoff = joined_queue_commands.get(_command)
             if joined_handoff is not None:
                 intent, _ = joined_handoff
