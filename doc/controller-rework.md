@@ -145,13 +145,23 @@ There is no total project line reduction quota.
   passed. The same-pair and cross-pair peers both advanced on disk and in
   authenticated model reads during every hold. The contended operation
   returned 503 in 192 ms and the overdue error arrived before release.
-- [ ] R11 **Qualify the integrated candidate.** Record the candidate
+- [x] R11 **Qualify the integrated candidate.** Record the candidate
   tree used for R10 and run the full suite and mounted transfer checks. Resolve failures
   and account for skips. Upgrade during two normal browser folder downloads.
   Verify automatic resume, hashes, retained files, empty completed staging,
   correct terminal status and no false Stop or lost progress. Report mean
   update interval, worst gap and restart gap separately. Investigate stalls
   over a second. Treat 100 ms as an aspiration.
+  Accepted on 9dd81f54d, tree 673b1d61a. The full run passed 6,596 tests
+  and 1,585 subtests. Of 254 skips, 128 are in the multi-path and final
+  Retry groups exercised separately. The rest concern optional controller
+  and transport fixtures, platform or permissions. Separate mounted runs
+  passed 646 placement cases and all 71 multi-path cases with the test
+  fixes in 97506e5bf. Both browser downloads resumed with matching hashes,
+  preserved files, empty staging and no observed false Stop. Mean intervals
+  were 329 and 403 ms, worst 817 and 883 ms. Restart gaps of 14.9 and 10.0 s
+  included startup checks. One rounded counter corrected downward on
+  reconnect without loss of staged data.
 - [ ] R12 **Deliver and stop.** Integrate the qualified tree into local
   master, verify the delivered source and browser assets and install the
   accepted build through the existing service update route. Confirm service
