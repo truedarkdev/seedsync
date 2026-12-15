@@ -70,18 +70,20 @@ class PendingQueueDispatch:
         guard, self.queue_guard = self.queue_guard, None
         return guard
 
+    def take_startup_progress(self) -> FolderResumeProgress | None:
+        progress, self.startup_folder_progress = self.startup_folder_progress, None
+        self.startup_folder_ack_pending = False
+        return progress
+
 
 @dataclass(frozen=True)
-class QueueStatusObservation:
+class QueueStatusSettlement:
     file_id: str
     dispatch: PendingQueueDispatch
-    revision: int
     disposition: QueueDisposition
     future_outcome: str
-    membership_status: LftpJobStatus | None
-    membership_count: int
     startup_status: LftpJobStatus | None = None
-    publish_saved_progress: bool = False
+    saved_progress: FolderResumeProgress | None = None
 
 
 class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
@@ -257,20 +259,34 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
         dispatch.status_lifecycle_recorded = True
         return True
 
-    def acknowledge_final_folder(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
-        if dispatch.final_folder is not None and self.owns(file_id, dispatch):
+    def acknowledge_queue(
+            self, file_id: str, dispatch: PendingQueueDispatch, completion: LftpCompletion,
+    ) -> FolderResumeProgress | None:
+        if completion.failed:
+            return None
+        if completion.prompt_timed_out:
+            # Keep this attempt's receipt for a matching MIRROR, even if an
+            # in-flight Stop has temporarily detached the dispatch.
+            dispatch.startup_folder_ack_pending = dispatch.startup_folder_progress is not None
+            return None
+        if not self.owns(file_id, dispatch):
+            return None
+        if dispatch.final_folder is not None:
             dispatch.final_folder.acknowledged = True
+        return dispatch.take_startup_progress()
 
     def record_final_folder_child(self, root_file_id: str) -> None:
         dispatch = self._pending.get(root_file_id)
         if dispatch is not None and dispatch.final_folder is not None and self.owns(root_file_id, dispatch):
             dispatch.final_folder.child_placed = True
 
-    def observe(
+    def reconcile_status(
             self, poll: QueueStatusPoll, operations: Iterable[LftpOperation], proven: set[str] | None, *,
             recovering: Container[str] = (),
             final_folder_proven: Callable[[str, PendingQueueDispatch, PendingFinalFolderQueue], bool] | None = None,
-    ) -> Iterator[QueueStatusObservation]:
+            record_membership: Callable[[str, int, LftpJobStatus | None, int], None] | None = None,
+    ) -> Iterator[QueueStatusSettlement]:
+        """Settle current attempts for one poll before handing effects to the caller."""
         statuses, membership = poll.operational, poll.membership
 
         # A reentrant observer must not make an older poll current for a
@@ -282,7 +298,7 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
             return queue_operations_by_attempt(operations)
 
         for file_id, dispatch, revision in snapshot:
-            if isinstance(dispatch.queue_guard, StagingQueueGuard):
+            if isinstance(dispatch.queue_guard, StagingQueueGuard) or not self.owns(file_id, dispatch, revision=revision):
                 continue
             rows = statuses.get(file_id)
             status = rows[-1] if rows else None
@@ -311,25 +327,27 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
                     and final_folder_proven(file_id, dispatch, folder)):
                 disposition = QueueDisposition.IDLE_FINAL_FOLDER
             startup = status if (disposition is QueueDisposition.RUNNING and file_id in recovering and member_count == 1) else None
-            publish = False
+            progress = None
             if (startup is not None and startup.type is LftpJobStatus.Type.MIRROR
                     and dispatch.startup_folder_progress is not None):
-                publish = dispatch.startup_folder_ack_pending
-                if not publish:
+                acknowledged = dispatch.startup_folder_ack_pending
+                if not acknowledged:
                     matches = [operation for operation in native_receipts().get(key, ())
                                if getattr(operation, "pending_dispatch", None) is dispatch]
-                    publish = len(matches) == 1 and matches[0].future.done() and not LftpCompletion.harvest(matches[0]).failed
-            yield QueueStatusObservation(file_id, dispatch, revision, disposition, future, member_status,
-                                         member_count or int(rows is not None), startup, publish)
-
-    def settle_status(
-            self, observation: QueueStatusObservation, publish: Callable[[QueueStatusObservation], None] | None = None,
-    ) -> bool:
-        file_id, dispatch = observation.file_id, observation.dispatch
-        if not self.owns(file_id, dispatch, revision=observation.revision):
-            return False
-        if not observation.disposition.retires_dispatch:
-            return True
-        if publish is not None:
-            publish(observation)
-        return self.sequence(file_id) == observation.revision and self.retire(file_id, dispatch)
+                    acknowledged = (len(matches) == 1 and matches[0].future.done()
+                                    and not LftpCompletion.harvest(matches[0]).failed)
+                if acknowledged:
+                    progress = dispatch.startup_folder_progress
+            if record_membership is not None:
+                with suppress(Exception):
+                    record_membership(file_id, dispatch.operation_sequence, member_status,
+                                      member_count or int(rows is not None))
+            if not self.owns(file_id, dispatch, revision=revision):
+                continue
+            if startup is not None and file_id not in recovering:
+                startup = None
+            progress = (dispatch.take_startup_progress() if startup is not None and progress is not None
+                        and progress is dispatch.startup_folder_progress else None)
+            if disposition.retires_dispatch:
+                self.retire(file_id, dispatch)
+            yield QueueStatusSettlement(file_id, dispatch, disposition, future, startup, progress)

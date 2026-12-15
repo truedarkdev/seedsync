@@ -1108,7 +1108,7 @@ class TestController(unittest.TestCase):
                     )
                     builder.confirm_startup_folder_progress.assert_called_once_with(file_id, mirror)
                     self.assertIsNone(dispatch.startup_folder_progress)
-                    controller._Controller__publish_saved_folder_progress(file_id, dispatch)
+                    controller._Controller__drain_lftp_operations()
                     self.assertEqual(builder.set_startup_folder_progress.call_count, 1)
                 else:
                     builder.set_startup_folder_progress.assert_not_called()
@@ -2325,24 +2325,26 @@ class TestController(unittest.TestCase):
         prior = PendingQueueDispatch(0.0, "movie.mkv", operation_sequence=registry.next_sequence(file_id))
         registry.admit(file_id, prior)
         running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, prior.name, "")
-        old_status, = registry.observe(QueueStatusPoll.capture([running], None), (), None)
-
-        self.assertIs(registry.detach(file_id), prior)
         callback = MagicMock()
-        stop = _LftpOperation(
-            "stop", Future(), file_id, registry.next_sequence(file_id),
-            stop=StopSettlement([callback], StopAdmission(False, dispatch=prior)),
-        )
-        controller._Controller__lftp_owner._operations = [stop]
-        current = PendingQueueDispatch(1.0, prior.name, operation_sequence=registry.next_sequence(file_id))
-        registry.admit(file_id, current)
-        stop.future.set_result(False)
 
-        controller._Controller__drain_lftp_operations()
-        controller._Controller__drain_lftp_operations()
-        self.assertFalse(registry.settle_status(old_status))
+        def replace_before_acknowledgement(*_args):
+            registry.detach(file_id)
+            stop = _LftpOperation(
+                "stop", Future(), file_id, registry.next_sequence(file_id),
+                stop=StopSettlement([callback], StopAdmission(False, dispatch=prior)),
+            )
+            controller._Controller__lftp_owner._operations = [stop]
+            current = PendingQueueDispatch(1.0, prior.name, operation_sequence=registry.next_sequence(file_id))
+            registry.admit(file_id, current)
+            stop.future.set_result(False)
+            controller._Controller__drain_lftp_operations()
+            controller._Controller__drain_lftp_operations()
+
+        self.assertEqual([], list(registry.reconcile_status(
+            QueueStatusPoll.capture([running], None), (), None, record_membership=replace_before_acknowledgement,
+        )))
         self.assertFalse(registry.record_membership(file_id, prior.operation_sequence))
-        self.assertIs(registry[file_id], current)
+        self.assertEqual(prior.operation_sequence + 2, registry[file_id].operation_sequence)
         callback.on_failure.assert_called_once_with("Stop was superseded", 409)
         callback.on_success.assert_not_called()
 
@@ -10583,6 +10585,7 @@ class TestController(unittest.TestCase):
         for file in (ModelFile("first", False), ModelFile("peer", False)):
             sequence = registry.next_sequence(file.file_id)
             dispatch = PendingQueueDispatch(0.0, file.name, None, False, sequence)
+            dispatch.final_folder = PendingFinalFolderQueue(SystemFile(file.name, 0, True), None, 0)
             registry.admit(file.file_id, dispatch)
             self.assertTrue(controller._Controller__submit_lftp_operation(
                 "queue", lambda: True, file.file_id, sequence, pending_dispatch=dispatch,
@@ -10597,9 +10600,8 @@ class TestController(unittest.TestCase):
                 raise RuntimeError("gate unavailable")
 
         controller._Controller__context.breadcrumb_trace = BrokenGate()
-        with patch.object(registry, "acknowledge_final_folder", wraps=registry.acknowledge_final_folder) as acknowledge:
-            controller._Controller__drain_lftp_operations()
-        self.assertEqual(dispatches, [call.args for call in acknowledge.call_args_list])
+        controller._Controller__drain_lftp_operations()
+        self.assertTrue(all(dispatch.final_folder.acknowledged for _, dispatch in dispatches))
         self.assertTrue(all(registry.owns(*attempt) for attempt in dispatches))
 
     def test_queue_future_trace_captures_prompt_timeout_before_later_command(self):
