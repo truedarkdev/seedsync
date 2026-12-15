@@ -1,0 +1,118 @@
+# Controller Rework finish checklist
+
+This is the remaining work from local `controller-rework` at `ff786ffde`.
+The finish line is **12 of 12 accepted**. Start this checklist at 0 of 12.
+Earlier work is already in the baseline. The former 60% and 70% estimates
+are retired. The count measures accepted outcomes, without predicting hours.
+
+## How to run it
+
+- The Manager owns this list. Two workers take the first independent open
+  items, initially R01 and R02. One owner edits each boundary. The Manager
+  reviews the actual diff, integrates locally and owns the shared verification.
+- Mark a box only on the integrated branch. Put the accepted commit, test or
+  receipt reference and result directly beneath it. Record the current owner,
+  blocker and next action in Tasklist under `controller-rebuild`.
+- Report accepted count, items in progress and next item. No partial credit
+  for commits, line reductions, branch-only work, builds or test volume.
+  Reopen a box if its check regresses. Keep the denominator fixed.
+- For R01–R09, name the state and decisions that left the old owner, the
+  narrow input and result, and the duplicated logic removed. Exercise each
+  owner without a Controller, then test the real caller and a failure case.
+  Forwarding wrappers, mixins, a generic context or a second giant coordinator
+  do not qualify. Keep unrelated file and pair state independent.
+- Use focused checks per change. Share the broad run across the combined
+  candidate. Rerun affected checks after a correction. Review progress at
+  least every two hours and redirect work that has no tested result.
+- Fix defects that invalidate a box within that box. Track optional cleanup,
+  extra instrumentation and unrelated stable fixes separately. Only an
+  explicit maintainer scope change can add work to this checklist.
+
+## Phase 1 — Split the update loop
+
+- [ ] R01 **Publish model differences.** A publication owner applies an
+  ordered diff and owns completion, removal and callback ordering. Remove
+  the per-diff decision loop from the updater. Verify that a stale candidate
+  cannot change the current model or notify twice.
+- [ ] R02 **Own local scan sources.** One store controls root selection,
+  replacement, invalidation and proof expiry. Replaying a captured map after
+  deletion or a newer scan cannot restore the old root or its Queue proof.
+  A same-name peer retains its valid evidence.
+- [ ] R03 **Reconcile scan results.** One intake path turns active, local and
+  remote generations into scoped accepted changes and unknown scopes.
+  Remove scanner draining and pair reconciliation policy from the update
+  method. Failed, partial and late scans cannot retire valid peer state.
+- [ ] R04 **Publish transfer progress.** One owner chooses between fresh
+  transport rows, cached evidence, active deltas and full rebuilds. Remove
+  competing overlay and progress-floor decisions from the update method.
+  Verify monotonic progress within an attempt, replacement jobs, Stop and
+  rejection of late counters.
+- [ ] R05 **Settle completion and placement.** Route folder and leaf outcomes
+  through the existing completion and placement owners. Remove duplicate
+  move, retry and marker decisions from the update method. Exercise a stale
+  scanner receipt, a partial download, a stopped sibling, a failed move and
+  recovery with exact Stage and Final contents.
+- [ ] R06 **Reduce the update loop to orchestration.** After R01–R05, one
+  update selects the phases, passes typed results and publishes once. No
+  nested business-policy functions or direct filesystem work. The update
+  entry point is at most 150 lines and its module at most 2,500. Exercise
+  both the incremental and full-rebuild routes through the normal entry.
+
+## Phase 2 — Leave coordination at the application boundary
+
+R07 and R09 can proceed alongside Phase 1 when their inputs are settled.
+
+- [ ] R07 **Finish command ownership.** Command admission, Queue, Stop,
+  Delete Local, Remove Remote and Retry Move owners handle their own
+  acceptance, cancellation and terminal replies. Controller routes commands.
+  Verify duplicate Queue sends once, Stop wins against stale work, refused
+  operations preserve files and each caller gets exactly one terminal reply.
+- [ ] R08 **Finish Controller.** After R07, give runtime owners responsibility
+  for path-pair activation and rollback, worker start and shutdown, and
+  draining pending operations. Controller wires services, schedules work
+  and exposes entry points. Verify failed refresh restores the previous
+  mapping and shutdown settles outstanding work. Cap the module at 3,500
+  lines and the Controller class at 150 directly declared methods.
+- [ ] R09 **Finish ModelBuilder.** After R02, separate source selection,
+  child rendering and root state policy. A full rebuild and a scoped rebuild
+  produce the same selected rows without changing peers. Test diagnostics
+  off, enabled and failing. Cap the build entry point at 150 lines and the
+  module at 3,500.
+
+The size limits are guardrails against leaving a monolith. Measure physical
+lines with Python `splitlines()`, method spans from `def` through the final
+statement using Python AST line numbers, and methods directly in the class
+body including properties. Apply the same limits to renamed replacements.
+There is no total project line reduction quota.
+
+| Baseline at ff786ffde | Module lines | Entry or class |
+| --- | ---: | --- |
+| Controller | 7,603 | 407 methods |
+| ModelUpdater | 8,161 | 4,317 lines in the update method |
+| ModelBuilder | 6,812 | 346 lines in the build method |
+
+## Phase 3 — Verify and deliver
+
+- [ ] R10 **Prove isolation.** After R01–R09, hold a copy, scanner read and
+  remote request in turn. Use the candidate reconciled with local master.
+  For each, demonstrate a normal Queue action and
+  observable progress on a disjoint same-pair file and a different-pair
+  file before release. Conflicting paths stay fenced. Verify contention
+  logging, an error during a hold over one second and prompt retryable
+  refusal where an operation cannot proceed.
+- [ ] R11 **Qualify the integrated candidate.** Record the candidate
+  tree used for R10 and run the full suite and mounted transfer checks. Resolve failures
+  and account for skips. Upgrade during two normal browser folder downloads.
+  Verify automatic resume, hashes, retained files, empty completed staging,
+  correct terminal status and no false Stop or lost progress. Report mean
+  update interval, worst gap and restart gap separately. Investigate stalls
+  over a second. Treat 100 ms as an aspiration.
+- [ ] R12 **Deliver and stop.** Integrate the qualified tree into local
+  master, verify the delivered source and browser assets and install the
+  accepted build through the existing service update route. Confirm service
+  health against the pre-update baseline, normal folder Queue through
+  completion and unchanged unrelated services. Preserve evidence, retire
+  disposable resources and close the task. No Git remote publication.
+
+At 12 of 12, end this rework. New feature requests and optional improvements
+belong to separately prioritized tasks.
