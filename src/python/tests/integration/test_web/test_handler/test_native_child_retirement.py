@@ -2262,6 +2262,14 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                     turn.result(timeout=2)
                     _settle_request(queue, controller.process)
             turn.result(timeout=2)
+            if late_large_replacement:
+                # The controller turn returns before the copy worker finishes its Final proof.
+                # Keep the replacement hook installed through that exact worker's result.
+                deadline = time.monotonic() + 5
+                while not controller._take_root_copy_ready_signal(PAIR, recovery_id):
+                    assert time.monotonic() < deadline, "late replacement proof did not finish"
+                    time.sleep(0.005)
+                assert replaced_tail.is_set()
             controller._Controller__lftp.status.return_value = []
             controller._lftp_status.next_poll_at = None
             if parent_sync:
