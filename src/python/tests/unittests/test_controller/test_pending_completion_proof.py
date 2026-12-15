@@ -1,18 +1,20 @@
 from copy import deepcopy
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from controller.model_builder import ModelBuilder
+from controller.pending_completion import PendingCompletions
 from controller.pending_completion_proof import (
-    ActiveCheckpoints, CompletionBlocker, CompletionScope, LocalScanCohort,
-    describe_local_completion_proof, has_mirror_checkpoint,
+    ActiveCheckpoints, CompletionAuthority, CompletionBlocker, CompletionCandidateSources, CompletionDiff,
+    CompletionRoute, CompletionScope, LocalScanCohort, RegularSourceProof,
+    describe_local_completion_proof, has_mirror_checkpoint, pending_completion_subject,
 )
 from controller.scan import ScannerResult
 from controller.scan.progressive import _ProgressiveScanAccumulator
-from model import ModelFile
+from model import Model, ModelFile
 from system import SystemFile
 
 
@@ -43,6 +45,69 @@ def test_context_gates_before_physical_completion(overrides, journal, blocker, r
     assert actual.blocker is blocker
     assert calls == reads
     assert actual.peer_proof is (receipt if blocker is None and "peer" in reads else None)
+
+
+def test_subject_requires_exact_pair_and_accepts_equivalent_label_aliases():
+    file = ModelFile("same-name", False)
+    file.path_pair_id, file.path_pair_name = "pair", "new label"
+    model = Model()
+    model.add_file(file)
+    pending = PendingCompletions((
+        (file.name, None, None), (file.name, "pair", "old label"),
+    ))
+    assert model.get_file(file.name) is file
+    assert pending_completion_subject(pending, model, file.name) is None
+    assert pending_completion_subject(pending, model, file.file_id) is file
+    pending.discard(file.file_id)
+    pending.add((file.file_id, None, None))
+    assert file.file_id in pending
+    assert pending_completion_subject(pending, model, file.file_id) is None
+
+
+def test_completion_route_is_derived_from_current_proof_and_scope_only():
+    pending = PendingCompletions((("item", None, None),))
+    builder = Mock(spec=ModelBuilder)
+    sources = CompletionCandidateSources(builder, None, {})
+    receipt = {"root": SystemFile("item", 10)}
+    idle = CompletionAuthority(None)
+    allowed = sources.placement(pending, "item", idle, RegularSourceProof(receipt, True), receipt, recovering=False)
+    assert allowed.route is CompletionRoute.REGULAR
+    builder.has_verified_complete_staging_remote_identity.assert_not_called()
+
+    builder.has_verified_complete_staging_remote_identity.return_value = True
+    builder.has_complete_local_coverage.return_value = True
+    assert sources.placement(pending, "item", idle, RegularSourceProof(None, False), None,
+                             recovering=False).route is CompletionRoute.ORDINARY
+    assert sources.placement(pending, "item", CompletionAuthority(None, receipt), None, receipt,
+                             recovering=False).route is CompletionRoute.PEER
+    assert pending.authority_rebuilt("item")
+    refusal = sources.placement(pending, "item", CompletionAuthority(CompletionBlocker.EXACT_OWNER),
+                                RegularSourceProof(receipt, True), receipt, recovering=True)
+    assert refusal.route is None and refusal.reason == "active_exact_owner"
+    assert not pending.authority_rebuilt("item")
+    assert sources.placement(pending, "item", idle, None, None, recovering=True).route is CompletionRoute.JOURNAL
+    builder.has_verified_complete_staging_remote_identity.assert_called_once_with("item")
+
+
+def test_pending_diff_distinguishes_unseen_folder_discard_stop_and_reservation():
+    folder = ModelFile("root", True)
+    prior = ModelFile("root", True)
+    prior.remote_size = 100
+
+    def decide(**overrides):
+        scope = dict(reserved=False, stopped=False, folder_waiting=False, recovering=False)
+        scope.update(overrides)
+        return CompletionDiff.classify(folder, prior, **scope)
+
+    assert decide() is CompletionDiff.LOCAL_MISSING
+    assert decide(folder_waiting=True) is CompletionDiff.FOLDER_WAITING
+    assert decide(recovering=True) is CompletionDiff.EVIDENCE_MISSING
+    assert decide(reserved=True) is CompletionDiff.LOCAL_BYTES
+    assert decide(reserved=True, stopped=True) is CompletionDiff.STOPPED
+    folder.local_size = 100
+    assert decide() is CompletionDiff.LOCAL_BYTES
+    folder.state = ModelFile.State.DOWNLOADED
+    assert decide() is CompletionDiff.TERMINAL
 
 
 def test_active_checkpoint_receipt_is_exact_pair_and_fresh():

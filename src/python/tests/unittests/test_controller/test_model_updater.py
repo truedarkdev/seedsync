@@ -6896,6 +6896,51 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual({"pending.bin"}, controller._Controller__persist.downloaded_file_names)
         self.assertFalse(controller._pending_completions)
 
+    def test_completion_diff_with_exact_bytes_checks_staging_authority_once(self):
+        controller = self._make_v092_pending_completion_controller(complete=False)
+        builder = controller._Controller__model_builder
+        file_id = ModelFile.build_file_id("pending.bin", None)
+        controller._pending_completions = PendingCompletions({("pending.bin", None, None)})
+        controller._Controller__prev_downloading_file_names.clear()
+        builder.set_local_files([SystemFile("pending.bin", 10, False, is_staging=True, mtime_ns=1)])
+        build_model = builder.build_model
+        identity = builder.has_verified_complete_staging_remote_identity
+
+        def candidate_while_retiring(*args, **kwargs):
+            candidate = build_model(*args, **kwargs)
+            root = candidate.get_file(file_id)
+            self.assertEqual(10, root.local_size)
+            root.state = ModelFile.State.DOWNLOADING
+            return candidate
+
+        with patch.object(builder, "build_model", side_effect=candidate_while_retiring), \
+                patch.object(builder, "has_verified_complete_staging_remote_identity", wraps=identity) as verified:
+            ModelUpdater(controller).update()
+
+        controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
+        self.assertEqual({file_id}, controller._Controller__persist.downloaded_file_names)
+        verified.assert_called_once()
+
+    def test_terminal_candidate_uses_pending_scope_after_pair_label_changes(self):
+        pair, name = "selected", "pending.bin"
+        controller = self._make_v092_pending_completion_controller(complete=False, path_pair_id=pair)
+        builder, model = controller._Controller__model_builder, controller._Controller__model
+        controller._pending_completions = PendingCompletions({(name, pair, "Former label")})
+        controller._Controller__prev_downloading_file_names.clear()
+        complete = SystemFile(name, 10, False, is_staging=True, mtime_ns=1)
+        complete.path_pair_id, complete.path_pair_name = pair, "Current label"
+        builder.set_local_files([complete])
+        listener = MagicMock()
+        model.add_listener(listener)
+
+        ModelUpdater(controller).update()
+
+        controller._Controller__move_from_staging.assert_called_once_with(name, pair)
+        states = [Controller._model_record_visible_state(call.args[1]) for call in listener.file_updated.call_args_list]
+        self.assertEqual("moving", states[0])
+        self.assertEqual("downloaded", states[-1])
+        self.assertFalse(controller._pending_completions)
+
     def _make_active_delta_lineage_fixture(self):
         builder = ModelBuilder()
         builder.set_remote_files([SystemFile("root", 100, False)])
@@ -17048,7 +17093,8 @@ class TestModelUpdater(unittest.TestCase):
         remote.add_child(SystemFile("full.bin", 10))
         builder.set_remote_files([remote])
         controller._Controller__model_builder = builder
-        controller._pending_completions = PendingCompletions({("pending.bin", None, None)})
+        pending_entry = ("pending.bin", None, "Former label")
+        controller._pending_completions = PendingCompletions({pending_entry})
         controller._Controller__local_scan_process.pop_latest_result.return_value = ScannerResult(
             datetime.now(), [], scanned_path_pair_ids={None}, is_scan_final=True,
         )
@@ -17067,7 +17113,7 @@ class TestModelUpdater(unittest.TestCase):
             ModelUpdater(controller).update()
 
             controller._Controller__resolve_safe_final_move_paths.assert_called_once_with("pending.bin", None)
-            self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
+            self.assertIn(pending_entry, controller._pending_completions.snapshot().entries)
             controller._Controller__move_from_staging.assert_not_called()
             published = controller._Controller__model.get_file(file_id)
             self.assertEqual(published.state, ModelFile.State.DOWNLOADING)
@@ -20816,7 +20862,9 @@ class TestModelUpdater(unittest.TestCase):
 
     def test_pending_completion_trace_reports_when_no_model_build_runs(self):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=8)
-        controller, _ = self._make_progressive_update_controller(None, local_scan=None)
+        model = Model()
+        model.add_file(ModelFile("private-root", False))
+        controller, _ = self._make_progressive_update_controller(None, local_scan=None, model=model)
         controller._Controller__context.breadcrumb_trace = trace
         controller._pending_completions = PendingCompletions({("private-root", None, None)})
 
@@ -20838,9 +20886,9 @@ class TestModelUpdater(unittest.TestCase):
                 "schema": "pending_completion_authority_wake.v1",
                 "decision": "blocked",
                 "reason": "local_scope_unreconciled",
-                "local_root_proof_shape": "unknown",
+                "local_root_proof_shape": "non_directory",
                 "local_root_proof_inputs_known": "unknown",
-                "local_root_proof_checker_available": "unknown",
+                "local_root_proof_checker_available": True,
                 "local_root_proof_result": "unknown",
                 "local_root_scan_start_relation": "unknown",
             },

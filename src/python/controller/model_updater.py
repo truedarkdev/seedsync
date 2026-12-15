@@ -133,8 +133,9 @@ from .pending_completion_floor import (
     completion_job_identity, project_pending_completion_floor, published_completion_floor_reason,
 )
 from .pending_completion_proof import (
-    ActiveCheckpoints, CompletionAuthority, CompletionScope, LocalScanCohort, RegularSourceProof,
-    describe_local_completion_proof, has_mirror_checkpoint, read_local_completion_root,
+    ActiveCheckpoints, CompletionAuthority, CompletionCandidateSources, CompletionDiff, CompletionPlacement,
+    CompletionRoute, CompletionScope, LocalScanCohort, RegularSourceProof, TERMINAL_COMPLETION_STATES,
+    describe_local_completion_proof, has_mirror_checkpoint, pending_completion_subject, read_local_completion_root,
 )
 from .scan import ScannerProcess, ScannerResult
 from .scan.authority import ScanToken, datetime_strictly_after as _datetime_strictly_after
@@ -7281,11 +7282,6 @@ class ModelUpdater:
         # change while the candidate is being built, and acknowledging the
         # wake early would suppress the one later build that sees its stable
         # authority snapshot.
-        pending_snapshot = pending_completions.snapshot()
-        current_pending_completion_pairs = {
-            pending_snapshot.targets[entry]: entry[1] for entry in pending_snapshot.entries
-        }
-
         reconciled_local_path_pair_ids = set(getattr(
             controller, "_Controller__reconciled_local_path_pair_ids", set()
         ))
@@ -7435,23 +7431,23 @@ class ModelUpdater:
 
         take_copy_ready = getattr(controller, "_take_root_copy_ready_signal", None)
         authority_wake_ids: set[str] = set()
-        for file_id, path_pair_id in current_pending_completion_pairs.items():
-            try:
-                pending_file = model.get_file(file_id)
-            except ModelError:
+        for file_id in pending_completions.snapshot().file_ids:
+            pending_file = pending_completion_subject(pending_completions, model, file_id)
+            if pending_file is None:
+                reason = "model_missing"
+            else:
+                authority, _ = read_pending_authority(pending_file, file_id)
+                reason = authority.blocker.value[0] if authority.blocker is not None else None
+                if reason is None and controller._Controller__is_explicitly_stopped(
+                        pending_file.full_path, pending_file.path_pair_id,
+                ):
+                    reason = "explicit_stop"
+            if reason is not None:
                 pending_completions.invalidate_authority(file_id)
-                record_pending_completion_authority_wake(file_id, "blocked", "model_missing")
+                record_pending_completion_authority_wake(file_id, "blocked", reason, pending_file)
                 continue
-            decision, _ = read_pending_authority(pending_file, file_id)
-            if decision.blocker is not None:
-                pending_completions.invalidate_authority(file_id)
-                record_pending_completion_authority_wake(file_id, "blocked", decision.blocker.value[0], pending_file)
-                continue
-            if controller._Controller__is_explicitly_stopped(pending_file.full_path, pending_file.path_pair_id):
-                pending_completions.invalidate_authority(file_id)
-                record_pending_completion_authority_wake(file_id, "blocked", "explicit_stop")
-                continue
-            preparation_ready = callable(take_copy_ready) and take_copy_ready(path_pair_id, file_id) is True
+            assert pending_file is not None
+            preparation_ready = callable(take_copy_ready) and take_copy_ready(pending_file.path_pair_id, file_id) is True
             if not pending_completions.authority_rebuilt(file_id) or preparation_ready:
                 record_pending_completion_authority_wake(
                     file_id, "wake_allowed", "authority_available", pending_file
@@ -8817,39 +8813,9 @@ class ModelUpdater:
                 mtime = mtimes.get(file_id) if isinstance(mtimes, dict) else None
                 return origin, mtime if type(mtime) is int else None
 
-            def candidate_complete_local_coverage(file_id: str) -> bool:
-                if authoritative_pair_build is not None and \
-                        candidate_pair_id(file_id) == authoritative_pair_build.path_pair_id:
-                    return file_id in authoritative_pair_build.complete_local_coverage_file_ids
-                return model_builder.has_complete_local_coverage(
-                    file_id, **current_local_scan_authority_kwargs,
-                )
-
-            def candidate_verified_staging_identity(file_id: str) -> bool:
-                """Read physical completion proof from the candidate's source.
-
-                Pair candidates intentionally defer source adoption until their
-                lifecycle side effects have succeeded.  Looking only at the
-                live builder here would test the previous scan and strand an
-                otherwise authoritative selected-pair completion until a later
-                update.  Keep the existing proof, but point it at the staged
-                source for that exact selected Path Pair.
-                """
-                if authoritative_pair_build is not None and \
-                        candidate_pair_id(file_id) == authoritative_pair_build.path_pair_id:
-                    candidate_identity_proof = getattr(
-                        model_builder,
-                        "has_verified_complete_staging_remote_identity_for_authoritative_pair",
-                        None,
-                    )
-                    return callable(candidate_identity_proof) and \
-                        candidate_identity_proof(file_id, authoritative_pair_build) is True
-                identity_proof = getattr(
-                    model_builder, "has_verified_complete_staging_remote_identity", None,
-                )
-                return callable(identity_proof) and identity_proof(
-                    file_id, **current_local_scan_authority_kwargs,
-                ) is True
+            completion_sources = CompletionCandidateSources(
+                model_builder, authoritative_pair_build, current_local_scan_authority_kwargs,
+            )
 
             active_checkpoints: Optional[ActiveCheckpoints] = None
 
@@ -8959,9 +8925,6 @@ class ModelUpdater:
             elif not isinstance(retirement_recovery_ids, set):
                 retirement_recovery_ids = set()
 
-            independent_authorized_ids: set[str] = set()
-            peer_authorized_regular_ids: set[str] = set()
-
             def selected_completion_proof_path(file_id: str, path: str,
                                                evaluated_proof: object = None) -> None:
                 """Describe the selected branch using existing evaluated evidence only."""
@@ -9000,100 +8963,40 @@ class ModelUpdater:
                             type(getattr(process, "generation", None)) is int else None,
                     }, deduplicate=True)
 
-            def pending_completion_move_authorized(
-                    file_id: str, trace_pending_decision: bool = False,
-            ) -> bool:
+            def pending_completion_route(
+                    file_id: str, trace_pending_decision: bool = False, *, observed: ModelFile | None = None,
+            ) -> CompletionRoute | None:
                 with _ModelFinalizationBreadcrumbSpan(
                         controller, "completion_gate", lftp_status_poll_correlation,
                 ), _ModelUpdateDurationSpan(
                         diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_COMPLETION_GATE_PHYSICAL_PROOF,
                 ):
-                    return _pending_completion_move_authorized(file_id, trace_pending_decision)
-
-            def _pending_completion_move_authorized(
-                    file_id: str, trace_pending_decision: bool = False,
-            ) -> bool:
-                """Require current end-to-end authority before an automatic move.
-
-                The pending identity survives LFTP retirement specifically so a
-                quiet model build can finish it.  It is not, however, durable
-                proof that the cached local tree is still current.  A complete
-                staging root becomes move-authoritative only after both scan
-                sides reconciled its exact Path Pair and the LFTP census
-                authorizes completion. A verified retired regular file can
-                use scoped ownership for native publication. In
-                particular, a legacy (``None``) scope is not a wildcard: both
-                sides must have reconciled that exact legacy scope.
-                """
-                if selected_pending_join is not None and file_id == selected_pending_id:
-                    selected_pending_join["authority_visited"] = True
-                def record_authority(stage: str, decision: str, reason: str, proof: str) -> None:
-                    if trace_pending_decision:
-                        record_pending_completion_move_decision(file_id, stage, decision, reason, proof)
+                    if selected_pending_join is not None and file_id == selected_pending_id:
+                        selected_pending_join["authority_visited"] = True
+                    file = observed if observed is not None else pending_completion_subject(pending_completions, new_model, file_id)
+                    recovering = file_id in retirement_recovery_ids
+                    if file is None:
+                        pending_completions.invalidate_authority(file_id)
+                        placement = CompletionPlacement(None, "model_missing", "model_lookup")
                     else:
-                        selected_pending_event(file_id, stage, decision, reason, proof)
-                try:
-                    pending_file = new_model.get_file(file_id)
-                except ModelError:
-                    pending_completions.invalidate_authority(file_id)
-                    if trace_pending_decision or file_id == selected_pending_id:
-                        record_authority(
-                            "authority", "skipped", "model_missing", "model_lookup",
+                        authority, regular = read_pending_authority(file, file_id, journal_recovery=recovering)
+                        receipt = None
+                        if authority.blocker is None and not recovering:
+                            receipt = regular.receipt if regular is not None else _pending_regular_proof_current(controller, file_id)
+                        placement = completion_sources.placement(
+                            pending_completions, file_id, authority, regular, receipt, recovering=recovering,
                         )
-                    return False
-                authority, regular = read_pending_authority(
-                    pending_file, file_id, journal_recovery=file_id in retirement_recovery_ids,
-                )
-                if authority.blocker is not None:
-                    pending_completions.invalidate_authority(file_id)
-                    if trace_pending_decision or file_id == selected_pending_id:
-                        _, reason, proof = authority.blocker.value
-                        record_authority("authority", "skipped", reason, proof)
-                    return False
-                peer_proof = authority.peer_proof
-                # This is the sole acknowledgement point for the wake. It
-                # records that this candidate evaluated a stable completion
-                # authority snapshot; identity and coverage are deliberately
-                # separate physical-move gates. Otherwise an authoritative
-                # but incomplete staging tree would request a rebuild on
-                # every quiet update instead of waiting for fresh scan input.
-                pending_completions.acknowledge_authority(file_id)
-                # A journal replaces only physical staging proof. All current
-                # pair, scanner, idle and owner authority above remains required;
-                # the move itself validates exact roots/Final/claim under its
-                # ordinary reservation and mutation guard.
-                if file_id in retirement_recovery_ids:
-                    selected_completion_proof_path(file_id, "journal")
-                    selected_pending_event(file_id, "authority", "allowed", "retirement_journal", "retirement_recovery")
-                    return True
-                independent = regular.receipt if regular is not None else _pending_regular_proof_current(controller, file_id)
-                independent_complete = peer_proof is not None or (
-                    authoritative_pair_build is None and (
-                        regular.verified if regular is not None else independent is not None and
-                        model_builder.has_verified_pending_regular_source(file_id, independent["root"]) is True
-                    )
-                )
-                if not independent_complete and not candidate_verified_staging_identity(file_id):
-                    if trace_pending_decision or file_id == selected_pending_id:
-                        record_authority(
-                            "authority", "skipped", "staging_identity_unverified",
-                            "staging_remote_identity",
-                        )
-                    return False
-                if not independent_complete and not candidate_complete_local_coverage(file_id):
-                    if trace_pending_decision or file_id == selected_pending_id:
-                        record_authority(
-                            "authority", "skipped", "local_coverage_incomplete",
-                            "complete_local_coverage",
-                        )
-                    return False
-                if independent_complete:
-                    independent_authorized_ids.add(file_id)
-                if peer_proof is not None:
-                    peer_authorized_regular_ids.add(file_id)
-                selected_completion_proof_path(file_id, "independent" if independent_complete else "ordinary", independent)
-                selected_pending_event(file_id, "authority", "allowed", "staging_authorized", "staging_remote_identity")
-                return True
+                    route, reason, proof, receipt = placement
+                    if route is None:
+                        if trace_pending_decision:
+                            record_pending_completion_move_decision(file_id, "authority", "skipped", reason, proof)
+                        else:
+                            selected_pending_event(file_id, "authority", "skipped", reason, proof)
+                    else:
+                        path = "independent" if route is CompletionRoute.PEER else route.value
+                        selected_completion_proof_path(file_id, path, receipt)
+                        selected_pending_event(file_id, "authority", "allowed", reason, proof)
+                    return route
 
             def candidate_has_actionable_unrelated_retry(file_id: str) -> bool:
                 """Keep a stale durable marker from invalidating a pair candidate.
@@ -9333,7 +9236,7 @@ class ModelUpdater:
                             pass
 
                 def execute_automatic_move(
-                        file: ModelFile, trace_completion_gate: bool, quiet: bool,
+                        file: ModelFile, route: CompletionRoute, trace_completion_gate: bool, quiet: bool,
                 ) -> MoveFromStagingResult | None:
                     assert callable(move_from_staging)
                     if trace_completion_gate:
@@ -9348,7 +9251,7 @@ class ModelUpdater:
                         move_result = MoveFromStagingResult.DEFERRED
                     elif getattr(move_callable, "__qualname__", "").endswith(
                             "Controller.__move_from_staging"):
-                        require_pending_regular = file.file_id in independent_authorized_ids
+                        require_pending_regular = route in (CompletionRoute.REGULAR, CompletionRoute.PEER)
                         if selected_pending_join is not None and file.file_id == selected_pending_id:
                             try:
                                 private_observation.emit_terminal(file.file_id, "completion_move_boundary", {
@@ -9361,7 +9264,7 @@ class ModelUpdater:
                             self, controller, timed_model_lock, file,
                             lftp_status_poll_correlation,
                             require_pending_regular=require_pending_regular,
-                            native_only=file.file_id in peer_authorized_regular_ids,
+                            native_only=route is CompletionRoute.PEER,
                         )
                         move_result = move_from_staging(file.name, file.path_pair_id, automatic_move_boundary=boundary)
                     else:
@@ -9403,7 +9306,7 @@ class ModelUpdater:
                     return move_result
 
                 def run_reserved_automatic_move(
-                        file: ModelFile, trace_completion_gate: bool = False, *, quiet: bool = False,
+                        file: ModelFile, route: CompletionRoute, trace_completion_gate: bool = False, *, quiet: bool = False,
                 ) -> None:
                     if selected_pending_join is not None and file.file_id == selected_pending_id:
                         selected_pending_join["move_visited"] = True
@@ -9417,7 +9320,7 @@ class ModelUpdater:
                         )
                         publish_final_move_pending(file, False)
                         return
-                    place = partial(execute_automatic_move, file, trace_completion_gate, quiet)
+                    place = partial(execute_automatic_move, file, route, trace_completion_gate, quiet)
                     with moves.execute(file, place, count_as_attempt=not quiet) as result:
                         if isinstance(result, MoveReservationDenial):
                             reason = result.value
@@ -9668,7 +9571,7 @@ class ModelUpdater:
                             live_file = model.get_file(pending_file_id)
                         except ModelError:
                             live_file = None
-                        coverage = candidate_complete_local_coverage(pending_file_id)
+                        coverage = completion_sources.complete_coverage(pending_file_id)
                         self._record_completion_gate_breadcrumb(
                             pending_file_id,
                             "completion_gate_candidate",
@@ -9812,7 +9715,7 @@ class ModelUpdater:
                         isinstance(new_file, ModelFile) and new_file.parent is None and new_file.is_dir
                         and new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None
                         and candidate_lifecycle_allows(new_file.file_id)
-                        and pending_completions.contains_entry((new_file.name, new_file.path_pair_id, new_file.path_pair_name))
+                        and pending_completions.contains_scope(new_file.full_path, new_file.path_pair_id)
                         and new_file.file_id not in retirement_recovery_ids
                     )
                     staging_directory, folder_absent = (
@@ -9859,46 +9762,32 @@ class ModelUpdater:
                     if diff.change in (ModelDiff.Change.ADDED, ModelDiff.Change.UPDATED) and \
                             isinstance(new_file, ModelFile) and new_file.parent is None and \
                             candidate_lifecycle_allows(new_file.file_id) and \
-                            pending_completions.contains_entry((new_file.name, new_file.path_pair_id, new_file.path_pair_name)) and \
+                            pending_completions.contains_scope(new_file.full_path, new_file.path_pair_id) and \
                             not new_file.explicitly_stopped and \
                             not new_file.final_move_succeeded and \
                             new_file.file_id not in persist.final_move_succeeded_file_names and \
                             candidate_local_source(new_file.file_id, new_file)[0] != "final":
-                        candidate_is_terminal = new_file.state in (
-                            ModelFile.State.DOWNLOADED,
-                            ModelFile.State.EXTRACTED,
-                            ModelFile.State.DELETED,
-                        ) or (
-                            new_file.state == ModelFile.State.DEFAULT and
-                            new_file.complete_local_coverage is True
+                        candidate_is_terminal = new_file.state in TERMINAL_COMPLETION_STATES or (
+                            new_file.state == ModelFile.State.DEFAULT and new_file.complete_local_coverage is True
                         )
-                        if candidate_is_terminal:
-                            if controller._Controller__is_explicitly_stopped(
-                                    new_file.full_path, new_file.path_pair_id,
-                            ):
-                                pass
-                            elif not pending_completion_move_authorized(
-                                    new_file.file_id,
-                                    trace_pending_decision=completion_trace_enabled,
-                            ):
-                                record_prepublication_completion_deferred(
-                                    new_file, "completion_authority_missing",
-                                )
+                        if candidate_is_terminal and not controller._Controller__is_explicitly_stopped(
+                                new_file.full_path, new_file.path_pair_id,
+                        ):
+                            route = pending_completion_route(new_file.file_id, trace_pending_decision=completion_trace_enabled)
+                            if route is None:
+                                record_prepublication_completion_deferred(new_file, "completion_authority_missing")
                                 continue
-                            else:
-                                if controller._root_retries.blockers(
-                                        new_file.file_id, persist.move_failure_counts, controller._Controller__MAX_MOVE_FAILURES,
-                                ) is not None:
-                                    record_prepublication_completion_deferred(
-                                        new_file, "retry_or_failure_limit",
-                                    )
-                                    continue
-                                denial = moves.pre_admit(new_file)
-                                if denial is not None:
-                                    record_prepublication_completion_deferred(new_file, denial.value)
-                                    continue
-                                if selected_pending_join is not None and new_file.file_id == selected_pending_id:
-                                    selected_pending_join["pre_admitted"] = True
+                            if controller._root_retries.blockers(
+                                    new_file.file_id, persist.move_failure_counts, controller._Controller__MAX_MOVE_FAILURES,
+                            ) is not None:
+                                record_prepublication_completion_deferred(new_file, "retry_or_failure_limit")
+                                continue
+                            denial = moves.pre_admit(new_file, route)
+                            if denial is not None:
+                                record_prepublication_completion_deferred(new_file, denial.value)
+                                continue
+                            if selected_pending_join is not None and new_file.file_id == selected_pending_id:
+                                selected_pending_join["pre_admitted"] = True
 
                     if isinstance(new_file, ModelFile):
                         annotate_folder_move(new_file, old_file if isinstance(old_file, ModelFile) else None)
@@ -10016,63 +9905,37 @@ class ModelUpdater:
                     ):
                         discard_pending_completion_file(old_file.file_id)
 
-                    completion_proved = False
-                    completion_reason = "not_pending"
-                    completion_candidate = new_file is not None and \
-                        new_file.file_id in pending_completions and \
-                        (old_file is not None or moves.pre_admitted(new_file.file_id))
-                    try:
-                        explicitly_stopped = completion_candidate and \
-                            controller._Controller__is_explicitly_stopped(
-                                new_file.full_path,
-                                new_file.path_pair_id,
+                    completion = CompletionDiff.INACTIVE
+                    route = None
+                    explicitly_stopped = False
+                    if new_file is not None and new_file.file_id in pending_completions:
+                        file_id = new_file.file_id
+                        pre_admitted = moves.pre_admitted_route(new_file)
+                        if old_file is not None or pre_admitted is not None:
+                            try:
+                                explicitly_stopped = controller._Controller__is_explicitly_stopped(
+                                    new_file.full_path, new_file.path_pair_id,
+                                )
+                            except Exception:
+                                moves.cancel_pre_admission(new_file)
+                                raise
+                            completion = CompletionDiff.classify(
+                                new_file, old_file, reserved=pre_admitted is not None, stopped=explicitly_stopped,
+                                folder_waiting=folder_missing_from_scan and not folder_absent,
+                                recovering=file_id in retirement_recovery_ids,
                             )
-                    except Exception:
-                        if new_file is not None:
-                            moves.cancel_pre_admission(new_file)
-                        raise
-                    if completion_candidate and explicitly_stopped:
-                        moves.cancel_pre_admission(new_file)
-                        discard_pending_completion_file(new_file.file_id)
-                        completion_reason = "explicitly_stopped"
-                    elif completion_candidate and moves.pre_admitted(new_file.file_id):
-                        completion_proved = True
-                        completion_reason = (
-                            "terminal_state" if new_file.state in (
-                                ModelFile.State.DOWNLOADED,
-                                ModelFile.State.EXTRACTED,
-                                ModelFile.State.DELETED,
-                            ) else "complete_local_coverage"
-                        )
-                    elif completion_candidate:
-                        if folder_missing_from_scan and not folder_absent:
-                            completion_reason = "folder_local_evidence_pending"
-                        elif new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None and \
-                                new_file.file_id not in retirement_recovery_ids:
-                            discard_pending_completion_file(new_file.file_id)
-                            completion_reason = "discarded_missing_local"
-                        if new_file.state in (
-                            ModelFile.State.DOWNLOADED,
-                            ModelFile.State.EXTRACTED,
-                            ModelFile.State.DELETED,
-                        ):
-                            completion_proved = True
-                            completion_reason = "terminal_state"
-                        elif (
-                            old_file.remote_size is not None
-                            and new_file.local_size is not None
-                            and new_file.local_size >= old_file.remote_size
-                            and pending_completion_move_authorized(new_file.file_id)
-                        ):
-                            completion_proved = True
-                            completion_reason = "complete_local_coverage"
-                        elif completion_reason == "not_pending":
-                            completion_reason = "completion_evidence_missing"
-
-                        if completion_proved and not moves.pre_admitted(new_file.file_id) and \
-                                not pending_completion_move_authorized(new_file.file_id):
-                            completion_proved = False
+                            if completion in (CompletionDiff.STOPPED, CompletionDiff.LOCAL_MISSING):
+                                moves.cancel_pre_admission(new_file)
+                                discard_pending_completion_file(file_id)
+                            elif completion in (CompletionDiff.TERMINAL, CompletionDiff.LOCAL_BYTES):
+                                route = pre_admitted or pending_completion_route(file_id)
+                    completion_reason = completion.value
+                    if route is None:
+                        if completion is CompletionDiff.TERMINAL:
                             completion_reason = "completion_authority_missing"
+                        elif completion is CompletionDiff.LOCAL_BYTES:
+                            completion_reason = CompletionDiff.EVIDENCE_MISSING.value
+                    completion_proved = route is not None
 
                     if completion_trace_enabled and new_file is not None and \
                             new_file.file_id in pending_candidate_file_ids:
@@ -10097,7 +9960,7 @@ class ModelUpdater:
                             poll_correlation=lftp_status_poll_correlation,
                         )
 
-                    if completion_proved and new_file is not None:
+                    if route is not None and new_file is not None:
                         try:
                             retry_blockers = None if new_file.file_id in retirement_recovery_ids else controller._root_retries.blockers(
                                 new_file.file_id, persist.move_failure_counts, controller._Controller__MAX_MOVE_FAILURES,
@@ -10118,7 +9981,7 @@ class ModelUpdater:
                                     poll_correlation=lftp_status_poll_correlation,
                                 )
                             continue
-                        run_reserved_automatic_move(new_file, trace_completion_gate=completion_trace_enabled)
+                        run_reserved_automatic_move(new_file, route, trace_completion_gate=completion_trace_enabled)
 
                     # Detect if a file was just downloaded through a direct state transition.
                     # Pending-completion files are handled above so disappearance does not
@@ -10152,15 +10015,12 @@ class ModelUpdater:
                                 new_file.full_path, new_file.path_pair_id,
                         ):
                             continue
-                        run_reserved_automatic_move(new_file)
+                        run_reserved_automatic_move(new_file, CompletionRoute.ORDINARY)
 
                 # A pending file often has no subsequent model diff. Drive its
                 # initial attempt and retry budget from the durable pending
                 # identity instead of relying on incidental scan changes.
-                lifecycle_snapshot = pending_completions.snapshot()
-                for entry in lifecycle_snapshot.entries:
-                    file_name, path_pair_id, _ = entry
-                    file_id = lifecycle_snapshot.targets[entry]
+                for file_id in pending_completions.snapshot().file_ids:
                     if file_id not in pending_completions:
                         continue
                     if selected_pending_join is not None and file_id == selected_pending_id:
@@ -10177,9 +10037,7 @@ class ModelUpdater:
                         # mutate an unrelated root, but it must request the
                         # ordinary global lifecycle even before a first move
                         # failure has created retry state.
-                        authority_available = pending_completion_move_authorized(
-                            file_id, trace_pending_decision=True,
-                        )
+                        authority_available = pending_completion_route(file_id, trace_pending_decision=True) is not None
                         if authority_available or (
                                 (failure_count > 0 or
                                  file_id in controller._root_retries.deferred) and
@@ -10208,9 +10066,9 @@ class ModelUpdater:
                             file_id, "candidate", "skipped", retry_blockers.reason, "candidate_scope",
                         )
                         continue
-                    try:
-                        pending_file = new_model.get_file(file_id)
-                    except ModelError:
+                    pending_file = pending_completion_subject(pending_completions, new_model, file_id)
+                    if pending_file is None:
+                        pending_completions.invalidate_authority(file_id)
                         record_pending_completion_move_decision(
                             file_id, "candidate", "skipped", "model_missing", "model_lookup",
                         )
@@ -10231,10 +10089,11 @@ class ModelUpdater:
                     # active-only branch or collision since the last attempt.
                     # Leave pending/retry state intact until coverage is
                     # proven again.
-                    if not moves.pre_admitted(file_id) and \
-                            not pending_completion_move_authorized(file_id, trace_pending_decision=True):
-                        continue
-                    run_reserved_automatic_move(pending_file, quiet=True)
+                    route = moves.pre_admitted_route(pending_file) or pending_completion_route(
+                        file_id, trace_pending_decision=True, observed=pending_file,
+                    )
+                    if route is not None:
+                        run_reserved_automatic_move(pending_file, route, quiet=True)
 
                 for diff in model_diff:
                     new_file = getattr(diff, "new_file", None)

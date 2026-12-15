@@ -3,6 +3,7 @@ from contextlib import closing
 import pytest
 
 from controller.automatic_move import AutomaticMoveAttempts, MoveReservationDenial
+from controller.pending_completion_proof import CompletionRoute
 from controller.placement_completion import DownloadCompletion
 from controller.retry_move import MoveFromStagingResult
 from model import ModelFile
@@ -38,12 +39,17 @@ def placements():
 
 def test_pre_admission_becomes_one_live_reservation_and_never_advertises_moving_twice(placements):
     moves, file, peer, owners, changes, releases, _ = placements
-    assert moves.pre_admit(file) is None
+    assert moves.pre_admit(file, CompletionRoute.PEER) is None
+    assert moves.pre_admitted_route(file) is CompletionRoute.PEER
+    replacement = ModelFile(file.name, False)
+    replacement.path_pair_id = file.path_pair_id
+    assert replacement.file_id == file.file_id and moves.pre_admitted_route(replacement) is None
     assert moves.pre_admitted(file.file_id) and file.final_move_pending
     token = owners[file.file_id]
 
     def placement():
         assert not moves.pre_admitted(file.file_id)
+        assert moves.pre_admitted_route(file) is None
         assert owners[file.file_id] is token
         with moves.execute(file, lambda: pytest.fail("overlapping placement ran"), count_as_attempt=True) as blocked:
             assert blocked is MoveReservationDenial.OWNED
@@ -63,14 +69,14 @@ def test_pre_admission_becomes_one_live_reservation_and_never_advertises_moving_
 
 def test_cancel_before_publication_and_failed_execution_release_the_exact_token(placements):
     moves, file, peer, owners, changes, releases, _ = placements
-    assert moves.pre_admit(file) is None
+    assert moves.pre_admit(file, CompletionRoute.ORDINARY) is None
     prior = owners[file.file_id]
     moves.cancel_pre_admission(file)
     moves.cancel_pre_admission(file)
     assert releases == [(file.file_id, prior)]
     assert changes == [(file.file_id, False)]
     assert not file.final_move_pending
-    assert moves.pre_admit(peer) is None
+    assert moves.pre_admit(peer, CompletionRoute.ORDINARY) is None
     peer_token = owners[peer.file_id]
     offered = []
 
@@ -170,6 +176,6 @@ def test_existing_final_uses_exact_candidate_and_journal_proof(placements, recov
 
     assert moves.existing_final(file, lambda *_: pytest.fail("unknown journal inventory"), journal,
                                 retirement_known=False, recovering=recovering) is None
-    assert moves.pre_admit(file) is None
+    assert moves.pre_admit(file, CompletionRoute.ORDINARY) is None
     assert moves.existing_final(file, lambda *_: pytest.fail("reserved placement was bypassed"), journal,
                                 retirement_known=True, recovering=recovering) is None

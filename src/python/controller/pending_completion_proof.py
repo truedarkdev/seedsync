@@ -1,18 +1,21 @@
 """Read scoped scan evidence and decide whether pending completion may proceed."""
 
+from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Callable, NamedTuple, TYPE_CHECKING
+from typing import Callable, Mapping, NamedTuple, TYPE_CHECKING
 
-from model import ModelFile
+from model import Model, ModelError, ModelFile
 from system import SystemFile
 
+from .pending_completion import PendingCompletions
 from .pending_completion_floor import PendingCompletionPublication, PendingFloorProvenance
+from .persist_keys import canonical_scoped_parts
 from .scan.authority import datetime_strictly_after
 from .scan.progressive import _ProgressiveScanAccumulator
 
 if TYPE_CHECKING:
-    from .model_builder import ModelBuilder
+    from .model_builder import ModelBuilder, _AuthoritativePairBuild
 
 
 class CompletionBlocker(Enum):
@@ -32,6 +35,120 @@ class CompletionAuthority(NamedTuple):
 class RegularSourceProof(NamedTuple):
     receipt: dict[str, object] | None
     verified: bool
+
+
+class CompletionRoute(Enum):
+    ORDINARY = "ordinary"
+    REGULAR = "independent"
+    PEER = "peer"
+    JOURNAL = "journal"
+
+
+class CompletionPlacement(NamedTuple):
+    route: CompletionRoute | None
+    reason: str
+    proof: str
+    regular_receipt: dict[str, object] | None = None
+
+
+def pending_completion_subject(pending: PendingCompletions, model: Model, file_id: str) -> ModelFile | None:
+    if file_id not in pending:
+        return None
+    try:
+        file = model.get_file(file_id)
+    except ModelError:
+        return None
+    # A bare Model lookup may resolve a same-name root from another pair.
+    return file if isinstance(file, ModelFile) and file.file_id == file_id and pending.contains_scope(
+        file.full_path, file.path_pair_id,
+    ) else None
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionCandidateSources:
+    builder: "ModelBuilder"
+    pair_build: "_AuthoritativePairBuild | None"
+    local_scope: Mapping[str, object]
+
+    def _selected_pair(self, file_id: str) -> "_AuthoritativePairBuild | None":
+        if self.pair_build is None:
+            return None
+        parts = canonical_scoped_parts(file_id)
+        return self.pair_build if parts is not None and parts[0] == self.pair_build.path_pair_id else None
+
+    def complete_coverage(self, file_id: str) -> bool:
+        pair = self._selected_pair(file_id)
+        if pair is not None:
+            return file_id in pair.complete_local_coverage_file_ids
+        return self.builder.has_complete_local_coverage(file_id, **self.local_scope)
+
+    def placement(
+            self, pending: PendingCompletions, file_id: str, authority: CompletionAuthority,
+            regular: RegularSourceProof | None, receipt: dict[str, object] | None, *, recovering: bool,
+    ) -> CompletionPlacement:
+        if authority.blocker is not None:
+            pending.invalidate_authority(file_id)
+            _, reason, proof = authority.blocker.value
+            return CompletionPlacement(None, reason, proof)
+        # A candidate can acknowledge scope authority before its physical
+        # source is complete. A later source change can wake it again.
+        pending.acknowledge_authority(file_id)
+        if recovering:
+            return CompletionPlacement(CompletionRoute.JOURNAL, "retirement_journal", "retirement_recovery")
+        if authority.peer_proof is not None:
+            route = CompletionRoute.PEER
+        elif self.pair_build is None and (
+                regular.verified if regular is not None else receipt is not None and
+                self.builder.has_verified_pending_regular_source(file_id, receipt["root"]) is True):
+            route = CompletionRoute.REGULAR
+        else:
+            if not self._verified_staging(file_id):
+                return CompletionPlacement(None, "staging_identity_unverified", "staging_remote_identity")
+            if not self.complete_coverage(file_id):
+                return CompletionPlacement(None, "local_coverage_incomplete", "complete_local_coverage")
+            route = CompletionRoute.ORDINARY
+        return CompletionPlacement(route, "staging_authorized", "staging_remote_identity", receipt)
+
+    def _verified_staging(self, file_id: str) -> bool:
+        pair = self._selected_pair(file_id)
+        if pair is not None:
+            check = getattr(self.builder, "has_verified_complete_staging_remote_identity_for_authoritative_pair", None)
+            return callable(check) and check(file_id, pair) is True
+        check = getattr(self.builder, "has_verified_complete_staging_remote_identity", None)
+        return callable(check) and check(file_id, **self.local_scope) is True
+
+
+TERMINAL_COMPLETION_STATES = (ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED, ModelFile.State.DELETED)
+
+
+class CompletionDiff(Enum):
+    INACTIVE = "not_pending"
+    STOPPED = "explicitly_stopped"
+    FOLDER_WAITING = "folder_local_evidence_pending"
+    LOCAL_MISSING = "discarded_missing_local"
+    EVIDENCE_MISSING = "completion_evidence_missing"
+    TERMINAL = "terminal_state"
+    LOCAL_BYTES = "complete_local_coverage"
+
+    @classmethod
+    def classify(
+            cls, file: ModelFile, prior: ModelFile | None, *, reserved: bool, stopped: bool,
+            folder_waiting: bool, recovering: bool,
+    ) -> "CompletionDiff":
+        if stopped:
+            return cls.STOPPED
+        if file.state in TERMINAL_COMPLETION_STATES:
+            return cls.TERMINAL
+        if reserved:
+            return cls.LOCAL_BYTES
+        if folder_waiting:
+            return cls.FOLDER_WAITING
+        if file.state == ModelFile.State.DEFAULT and file.local_size is None and not recovering:
+            return cls.LOCAL_MISSING
+        if (prior is not None and prior.remote_size is not None and file.local_size is not None
+                and file.local_size >= prior.remote_size):
+            return cls.LOCAL_BYTES
+        return cls.EVIDENCE_MISSING
 
 
 class CompletionScope(NamedTuple):

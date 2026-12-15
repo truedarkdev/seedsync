@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from enum import Enum
-from typing import Callable, Iterator
+from typing import Callable, Iterator, NamedTuple
 
 from model import ModelError, ModelFile
 
+from .pending_completion_proof import CompletionRoute
 from .placement_completion import DownloadCompletion
 from .retry_move import MoveFromStagingResult
 
@@ -20,6 +21,12 @@ class MoveReservationDenial(Enum):
 _FAILED = (MoveFromStagingResult.FAILED, MoveFromStagingResult.CONFLICT)
 
 
+class _PreAdmission(NamedTuple):
+    token: object
+    candidate: ModelFile
+    route: CompletionRoute
+
+
 class AutomaticMoveAttempts:
     """Track admissions and physical attempts for a model update."""
 
@@ -30,7 +37,7 @@ class AutomaticMoveAttempts:
     ) -> None:
         self._reserve, self._release = reserve, release
         self._publish_pending, self._current_file, self._stopped = publish_pending, current_file, stopped
-        self._pre_admissions: dict[str, object] = {}
+        self._pre_admissions: dict[str, _PreAdmission] = {}
         self._attempted: set[str] = set()
 
     @property
@@ -39,6 +46,10 @@ class AutomaticMoveAttempts:
 
     def pre_admitted(self, file_id: str) -> bool:
         return file_id in self._pre_admissions
+
+    def pre_admitted_route(self, file: ModelFile) -> CompletionRoute | None:
+        admission = self._pre_admissions.get(file.file_id)
+        return admission.route if admission is not None and admission.candidate is file else None
 
     def attempted(self, file_id: str) -> bool:
         return file_id in self._attempted
@@ -68,19 +79,19 @@ class AutomaticMoveAttempts:
             return MoveReservationDenial.UNAVAILABLE
         return self._reserve(file_id) or MoveReservationDenial.OWNED
 
-    def pre_admit(self, file: ModelFile) -> MoveReservationDenial | None:
+    def pre_admit(self, file: ModelFile, route: CompletionRoute) -> MoveReservationDenial | None:
         token = self._new_token(file.file_id)
         if isinstance(token, MoveReservationDenial):
             return token
-        self._pre_admissions[file.file_id] = token
+        self._pre_admissions[file.file_id] = _PreAdmission(token, file, route)
         file.final_move_pending = True
         return None
 
     def cancel_pre_admission(self, file: ModelFile) -> None:
         file_id = file.file_id
-        token = self._pre_admissions.pop(file_id, None)
-        if token is not None:
-            self._finish(file, file_id, token, None)
+        admission = self._pre_admissions.pop(file_id, None)
+        if admission is not None:
+            self._finish(file, file_id, admission.token, None)
 
     @contextmanager
     def execute(
@@ -89,7 +100,7 @@ class AutomaticMoveAttempts:
         """Keep the reservation until the caller applies the physical result."""
         file_id = file.file_id
         pre_admitted = self._pre_admissions.pop(file_id, None)
-        token = pre_admitted if pre_admitted is not None else self._new_token(file_id)
+        token = pre_admitted.token if pre_admitted is not None else self._new_token(file_id)
         if isinstance(token, MoveReservationDenial):
             yield token
             return
@@ -136,5 +147,5 @@ class AutomaticMoveAttempts:
         pending, self._pre_admissions = self._pre_admissions, {}
         if self._release is not None:
             with ExitStack() as release:
-                for file_id, token in pending.items():
-                    release.callback(self._release, file_id, token)
+                for file_id, admission in pending.items():
+                    release.callback(self._release, file_id, admission.token)
