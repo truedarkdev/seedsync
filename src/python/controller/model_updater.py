@@ -2164,6 +2164,14 @@ class _ModelFinalizationBreadcrumbSpan:
         if pending_terminal is not None:
             self.__emit(*pending_terminal)
 
+    def continuation(self, stage: str) -> "_ModelFinalizationBreadcrumbSpan":
+        """Reuse the gate resolved before the original acquire for a later lock segment."""
+        span = _ModelFinalizationBreadcrumbSpan(self.__controller, stage, self.__correlation, defer_recording=True)
+        span.__prepared = True
+        span.__enabled = self.__enabled
+        span.__effective_correlation = self.__effective_correlation
+        return span
+
     def set_correlation_snapshot(self, value: object) -> None:
         """Sanitize a raw boundary snapshot after leaving the sensitive lock."""
         self.__effective_correlation = _safe_lftp_status_poll_correlation(value)
@@ -2272,9 +2280,6 @@ class _ModelUpdateTimedModelLock:
             controller: object | None = None, correlation: Optional[str] = None,
     ) -> None:
         self.__model_lock = model_lock
-        self.__diagnostics = diagnostics
-        self.__controller = controller
-        self.__correlation = correlation
         self.__wait_breadcrumb = _ModelFinalizationBreadcrumbSpan(
             controller, "model_lock_wait", correlation,
             defer_recording=True, eager_entry=True,
@@ -2335,16 +2340,6 @@ class _ModelUpdateTimedModelLock:
             raise
         return entered
 
-    def __new_hold_breadcrumb(self) -> Optional[_ModelFinalizationBreadcrumbSpan]:
-        if self.__controller is None:
-            return None
-        span = _ModelFinalizationBreadcrumbSpan(
-            self.__controller, "model_lock_hold", self.__correlation,
-            defer_recording=True,
-        )
-        span.prepare()
-        return span
-
     def run_unlocked(self, operation: Callable[[], object]) -> object:
         """Run only private work outside the model lock, then reacquire it.
 
@@ -2367,11 +2362,9 @@ class _ModelUpdateTimedModelLock:
                 pass
             self.__deferred_breadcrumbs.append(hold_breadcrumb)
             self.__hold_breadcrumb = None
-        try:
-            self.__model_lock.__exit__(None, None, None)
-            self.__owns_lock = False
-        except BaseException:
-            raise
+        # Relinquish this segment exactly once, even if post-release reporting fails.
+        self.__owns_lock = False
+        self.__model_lock.__exit__(None, None, None)
 
         operation_error: Optional[BaseException] = None
         result: object = None
@@ -2404,13 +2397,9 @@ class _ModelUpdateTimedModelLock:
             wait_ended_cpu_ns = cpu_clock() if callable(cpu_clock) else None
         except BaseException:
             pass
-        if self.__controller is not None:
+        if self.__release_breadcrumb is not None:
             try:
-                wait_breadcrumb = _ModelFinalizationBreadcrumbSpan(
-                    self.__controller, "model_lock_wait", self.__correlation,
-                    defer_recording=True,
-                )
-                wait_breadcrumb.prepare()
+                wait_breadcrumb = self.__release_breadcrumb.continuation("model_lock_wait")
                 wait_breadcrumb.__enter__(
                     boundary_ns=wait_started_ns, boundary_cpu_ns=wait_started_cpu_ns,
                 )
@@ -2426,8 +2415,8 @@ class _ModelUpdateTimedModelLock:
         except BaseException:
             pass
         try:
-            self.__hold_breadcrumb = self.__new_hold_breadcrumb()
-            if self.__hold_breadcrumb is not None:
+            if self.__release_breadcrumb is not None:
+                self.__hold_breadcrumb = self.__release_breadcrumb.continuation("model_lock_hold")
                 self.__hold_breadcrumb.__enter__()
         except BaseException:
             self.__hold_breadcrumb = None

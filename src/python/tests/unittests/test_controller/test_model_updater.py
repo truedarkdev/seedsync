@@ -1778,6 +1778,51 @@ class TestModelUpdater(unittest.TestCase):
         lock.release()
         recorder.assert_not_called()
 
+    def test_timed_lock_reentry_evaluates_trace_gates_without_model_lock(self):
+        lock = ThreadLock()
+        gate_ownership = []
+
+        class Gate:
+            def is_effectively_enabled(self, category, level):
+                gate_ownership.append(lock.locked())
+                return True
+
+        controller = SimpleNamespace(
+            _Controller__context=SimpleNamespace(breadcrumb_trace=Gate()),
+            _Controller__record_breadcrumb=MagicMock(), logger=MagicMock(),
+        )
+        measured = _ModelUpdateTimedModelLock(lock, None, controller)
+        with measured:
+            measured.run_unlocked(lambda: None)
+        self.assertTrue(gate_ownership)
+        self.assertFalse(any(gate_ownership), gate_ownership)
+
+    def test_timed_lock_release_error_cannot_release_another_owner(self):
+        lock = ThreadLock()
+        released = []
+
+        class ReportingLock:
+            def __enter__(self):
+                lock.acquire()
+
+            def __exit__(self, *exc):
+                lock.release()
+                released.append(True)
+                if len(released) == 1:
+                    lock.acquire()  # A successor acquired the now-free raw lock.
+                    raise RuntimeError("release report failed")
+
+        measured = _ModelUpdateTimedModelLock(ReportingLock(), None)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "release report failed"):
+                with measured:
+                    measured.run_unlocked(lambda: self.fail("unsafe copy"))
+            self.assertEqual([True], released)
+            self.assertTrue(lock.locked())
+        finally:
+            if lock.locked():
+                lock.release()
+
     def test_timed_model_lock_private_copy_yield_releases_only_measured_hold_segment(self):
         lock = ThreadLock()
         hold_durations = []
