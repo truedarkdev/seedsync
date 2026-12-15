@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Literal, NamedTuple
+from typing import AbstractSet, Literal, NamedTuple
 
 from model import ActiveProgressOverlay, ModelFile
 
@@ -145,7 +145,7 @@ class PendingCompletionProgress:
             else:
                 self._records[file_id] = retained
 
-    def prune(self, pending_file_ids: set[str]) -> None:
+    def prune(self, pending_file_ids: AbstractSet[str]) -> None:
         for file_id, record in tuple(self._records.items()):
             if file_id not in pending_file_ids:
                 del self._records[file_id]

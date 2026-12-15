@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from controller.pending_completion import PendingCompletions
 from controller import directory_merge, placement_publication, stage_publication
 from controller import retirement_journal
 from controller import Controller, ControllerPersist
@@ -211,7 +212,7 @@ class TestRetirementRecovery(unittest.TestCase):
                 builder.request_rebuild()
                 self.controller._Controller__model = builder.build_model()
                 self.controller._Controller__prev_downloading_file_names = set()
-                self.controller._Controller__pending_completion_file_names = set()
+                self.controller._pending_completions = PendingCompletions()
                 self.controller._Controller__persist.move_failure_counts["item"] = 4
                 self.controller._Controller__path_pair_refresh_lock = threading.RLock()
                 self.controller._Controller__path_pair_refresh_requested = False
@@ -246,7 +247,7 @@ class TestRetirementRecovery(unittest.TestCase):
                 if cancellation:
                     self.controller._reserve_move_attempt.assert_not_called()
                     continue
-                self.assertIn(("item", None, None), self.controller._Controller__pending_completion_file_names)
+                self.assertIn(("item", None, None), self.controller._pending_completions.snapshot().entries)
                 (claim / ".busy").unlink()
                 original_fsync = os.fsync
                 journal_parent_stat = os.stat(root)
@@ -270,7 +271,7 @@ class TestRetirementRecovery(unittest.TestCase):
                     ModelUpdater(self.controller).update()
                 self.assertIn("item", self.controller._Controller__persist.downloaded_file_names)
                 self.assertIn("item", self.controller._Controller__persist.final_move_succeeded_file_names)
-                self.assertNotIn(("item", None, None), self.controller._Controller__pending_completion_file_names)
+                self.assertNotIn(("item", None, None), self.controller._pending_completions.snapshot().entries)
                 self.assertEqual(3, self.controller._reserve_move_attempt.call_count)
                 self.assertEqual(3, self.controller._release_move_attempt.call_count)
 

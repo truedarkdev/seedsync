@@ -374,7 +374,7 @@ def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer
                             response = _settle_request(http.submit(command, action, ROOT, target_id), controller.process)
                             assert response.status_code == 409
                             assert "awaiting durable settlement" in response.text
-                        controller._Controller__pending_completion_file_names.add((ROOT, PAIR, PAIR))
+                        controller._pending_completions.add((ROOT, PAIR, PAIR))
                         seed_completion_progress(controller, target_id, publications=_PendingCompletionPublication(
                             ActiveProgressOverlay(100, 100, None, None), (3, "MIRROR"),
                         ))
@@ -728,7 +728,7 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
                     # The unrelated failed root has no live job. Exercise the
                     # existing retired-job Stop route with an exact owned receipt.
                     assert _settle_request(http.submit(post_stop), controller.process).status_code == 409
-                    controller._Controller__pending_completion_file_names.add((ROOT, PAIR, PAIR))
+                    controller._pending_completions.add((ROOT, PAIR, PAIR))
                     seed_completion_progress(controller, target_id, publications=_PendingCompletionPublication(
                         ActiveProgressOverlay(100, 100, None, None), (3, "MIRROR"),
                     ))
@@ -917,7 +917,7 @@ def test_held_child_settlement_cannot_replace_moving_with_stopped(tmp_path, remo
             moving.state = ModelFile.State.DOWNLOADED
             moving.final_move_pending = moving.complete_local_coverage = True
             model.update_file(moving)
-            controller._Controller__pending_completion_file_names.add((ROOT, PAIR, baseline.path_pair_name))
+            controller._pending_completions.add((ROOT, PAIR, baseline.path_pair_name))
             controller._Controller__pending_completion_progress.remember(
                 target, (100, moving.remote_size), overlay_sourced=False,
             )
@@ -1639,7 +1639,7 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
             assert persist.downloaded_timestamps[file_id] == receipt["timestamp"]
         assert persist.move_failure_counts[peer_id] == 1
         assert not any(name == "recovered" and pair == PAIR for name, pair, _ in
-                       controller._Controller__pending_completion_file_names)
+                       controller._pending_completions.snapshot().entries)
         assert not (tmp_path / "stage" / "recovered").exists()
         assert retirement_journal.read(marker) == dict(receipt["marker"], phase="settled")
         assert _inode_hash(tmp_path / "final" / "recovered" / "nested" / "payload") == receipt["inode_hash"]
@@ -2751,7 +2751,7 @@ def test_native_child_retirement_keeps_the_existing_publication_permit(tmp_path,
                     app = WebTestApp(web.build(), extra_environ={
                         "HTTP_AUTHORIZATION": "Bearer " + web_fixture.integration_admin_secret,
                     })
-                    controller._Controller__pending_completion_file_names.add((ROOT, PAIR, PAIR))
+                    controller._pending_completions.add((ROOT, PAIR, PAIR))
                     seed_completion_progress(controller, ROOT_ID, publications=_PendingCompletionPublication(
                         ActiveProgressOverlay(100, 100, None, None), (3, "MIRROR"),
                     ))

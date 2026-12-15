@@ -429,7 +429,7 @@ def _exercise_expired_idle_retry(
         assert all(mirror[group]['known'] is True for group in ('command_queue', 'dispatch', 'active_commands'))
     if scenario == 'renew-guard-terminal-markers':
         pair, name = json.loads(file_id)
-        controller._Controller__pending_completion_file_names.add((name, pair, None))
+        controller._pending_completions.add((name, pair, None))
         controller._root_retries.deferred.add(ModelFile.build_file_id(name + '/marker.bin', pair))
         controller._root_retries.deferred.add(ModelFile.build_file_id('unrelated', 'another-pair'))
         controller._root_retries.deferred.add(json.dumps([pair, None]))
@@ -440,13 +440,14 @@ def _exercise_expired_idle_retry(
     if sibling_scenario or scenario == 'renew-guard-same-id-reserved':
         sibling_markers = {(name + ' extra', pair, None), (name + 's/episode.bin', pair, None),
                            ('Other release', pair, None)}
-        controller._Controller__pending_completion_file_names.update(sibling_markers)
+        for entry in sibling_markers:
+            controller._pending_completions.add(entry)
         if scenario == 'renew-guard-same-id-reserved':
             reserved_id = ModelFile.build_file_id('Other release', pair)
             reservation = controller._reserve_move_attempt(reserved_id)
             assert reservation is not None
     if scenario == 'renew-guard-pending-overlap-case':
-        controller._Controller__pending_completion_file_names.add((name.swapcase() + '/season/episode.bin', pair, None))
+        controller._pending_completions.add((name.swapcase() + '/season/episode.bin', pair, None))
 
     subject = hashlib.sha256(file_id.encode()).hexdigest()
 
@@ -539,7 +540,7 @@ def _exercise_expired_idle_retry(
                 late_local_transition()
                 assert controller._collisions.claim is comparison_before
                 if scenario == 'renew-guard-held-late-overlap-scan':
-                    controller._Controller__pending_completion_file_names.add((name + '/season', pair, None))
+                    controller._pending_completions.add((name + '/season', pair, None))
             if comparison_before is not None and scenario == 'renew-guard-held-rotated':
                 controller._Controller__retry_move_incarnation = 'f' * 32
             if comparison_before is not None and scenario == 'renew-guard-held-late-stale-scan':
@@ -649,7 +650,7 @@ def _exercise_expired_idle_retry(
         else:
             backend._status_with_private_census.assert_called_once()
         backend.queue.assert_not_called()
-        assert sibling_markers <= controller._Controller__pending_completion_file_names
+        assert sibling_markers <= controller._pending_completions.snapshot().entries
         assert all((final / relative).read_bytes() == payload for relative, payload in expected.items())
     finally:
         if reservation is not None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Iterable, NamedTuple
+from typing import AbstractSet, Iterable, NamedTuple
 
 
 _Marker = tuple[int, datetime | None]
@@ -56,7 +56,7 @@ class RootMoveRetries:
         return self._take(self._issued, counts, counts, 1, limit, now)
 
     def deferred_recovery_ids(
-            self, counts: dict[str, int], pending: set[str], limit: int, now: datetime,
+            self, counts: dict[str, int], pending: AbstractSet[str], limit: int, now: datetime,
     ) -> list[str]:
         # A deferred move may not have consumed any failure budget yet.
         return self._take(self._recovery, counts, self.deferred.intersection(pending), 0, limit, now)

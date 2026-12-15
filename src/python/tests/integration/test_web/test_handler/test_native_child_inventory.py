@@ -165,7 +165,7 @@ def test_held_native_inventory_read_does_not_block_independent_stage_growth(tmp_
                     remove = _settle_request(requests.submit(command, "delete_local", ROOT, alias), controller.process)
                     assert remove.status_code == 409 and "awaiting durable settlement" in remove.text
                 if control == "stop":
-                    controller._Controller__pending_completion_file_names.add((ROOT, PAIR, PAIR))
+                    controller._pending_completions.add((ROOT, PAIR, PAIR))
                     seed_completion_progress(controller, target, publications=_PendingCompletionPublication(
                         ActiveProgressOverlay(100, 100, None, None), (3, "MIRROR"),
                     ))

@@ -6,6 +6,7 @@ import threading
 from unittest.mock import patch
 
 from common.path_pair import PathPair
+from controller.pending_completion import PendingCompletions
 from controller.model_updater import ModelUpdater, _PendingCompletionPublication
 from controller.scan.local_scanner import LocalScanner
 from controller.scan.scanner_process import ScannerProcess
@@ -130,7 +131,7 @@ def test_regular_root_pending_gate_rejects_stale_or_unsafe_evidence():
         controller._Controller__reconciled_local_path_pair_ids = set()
         controller._Controller__reconciled_remote_path_pair_ids = {pair}
         controller._Controller__prev_downloading_file_names = set()
-        controller._Controller__pending_completion_file_names = {(name, pair, None)}
+        controller._pending_completions = PendingCompletions({(name, pair, None)})
         identity = (1, 'pget')
         seed_completion_progress(controller, floor_identities={
             file_id: (2, 'pget') if case == 'changed_identity' else identity})
@@ -247,7 +248,7 @@ def test_enumerated_regular_root_disappearing_before_observation_never_grants_mo
     controller._Controller__reconciled_local_path_pair_ids = set()
     controller._Controller__reconciled_remote_path_pair_ids = {pair}
     controller._Controller__prev_downloading_file_names = set()
-    controller._Controller__pending_completion_file_names = {(name, pair, None)}
+    controller._pending_completions = PendingCompletions({(name, pair, None)})
     identity = (1, 'pget')
     seed_completion_progress(controller, floor_identities={file_id: identity})
     seed_completion_progress(controller, publications={
@@ -277,7 +278,7 @@ def test_enumerated_regular_root_disappearing_before_observation_never_grants_mo
         assert pair in accumulator._ProgressiveScanAccumulator__incomplete_pairs
         assert accumulator.current_regular_root_observation(pair, name, process.session_token, process.generation) is None
         controller._Controller__move_from_staging.assert_not_called()
-        assert (name, pair, None) in controller._Controller__pending_completion_file_names
+        assert (name, pair, None) in controller._pending_completions.snapshot().entries
     finally:
         process.close_queues()
 

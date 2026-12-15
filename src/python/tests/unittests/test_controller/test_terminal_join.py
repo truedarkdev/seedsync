@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from controller.pending_completion import PendingCompletions
 from controller import ModelBuilder
 from controller.model_updater import ModelUpdater
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess, ScannerResult
@@ -324,7 +325,7 @@ def test_selected_pending_join_preserves_move_decisions_and_records_gate(tmp_pat
             controller._Controller__reconciled_remote_path_pair_ids.add(pair)
             updater.update()
             outcomes.append((first_moves, controller._Controller__move_from_staging.call_count,
-                             bool(controller._Controller__pending_completion_file_names), tuple(order),
+                             bool(controller._pending_completions.snapshot().entries), tuple(order),
                              builder.has_verified_complete_staging_remote_identity.call_count,
                              builder.has_complete_local_coverage.call_count))
         paths = list(private_capture_paths(directory))
@@ -352,7 +353,7 @@ def test_selected_pending_join_reports_no_build_without_visiting_gate(tmp_path):
     pair, name = "pair-a", "pending-root"
     target = ModelFile.build_file_id(name, pair)
     controller, _ = model_updater_cases.TestModelUpdater()._make_progressive_update_controller(None, local_scan=None)
-    controller._Controller__pending_completion_file_names = {(name, pair, None)}
+    controller._pending_completions = PendingCompletions({(name, pair, None)})
     env = {"SEEDSYNC_PRIVATE_TERMINAL_JOIN": "1", "SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID": target,
            "SEEDSYNC_PRIVATE_STATUS_JOIN_DIR": str(tmp_path)}
     reset_private_capture()

@@ -48,7 +48,7 @@ def test_planned_merge_keeps_ownership_across_repeated_scanner_batches(tmp_path,
         while not owner.merge_plan(PAIR, name) and (staging / name).exists() and time.monotonic() < deadline:
             row = current(name)
             with controller._Controller__persist.state_transaction(), controller._Controller__work_state_lock, timed:
-                controller._Controller__pending_completion_file_names.add((name, PAIR, row.path_pair_name))
+                controller._pending_completions.add((name, PAIR, row.path_pair_name))
                 boundary = _AutomaticMoveBoundary(controller._Controller__updater, controller, timed, row, None)
                 controller._Controller__move_from_staging(name, PAIR, automatic_move_boundary=boundary)
             controller.process()

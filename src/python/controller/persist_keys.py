@@ -85,7 +85,7 @@ def model_marker_ids(keys: Iterable[str], enabled_pair_ids: AbstractSet[str]) ->
     return {key for key in keys if model_marker_parts(key, enabled_pair_ids) is not None}
 
 
-def stale_marker_ids(markers: set[str], active_ids: set[str], pending_ids: set[str],
+def stale_marker_ids(markers: set[str], active_ids: set[str], pending_ids: AbstractSet[str],
                      enabled_pair_ids: AbstractSet[str]) -> set[str]:
     """Retire missing model history after the caller has proved scan authority."""
     stale: set[str] = set()

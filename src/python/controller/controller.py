@@ -185,6 +185,7 @@ from .final_leaf_inventory import FinalLeafInventory
 from .model_builder import ModelBuilder
 from . import queue_staging
 from .queue_staging import QueueStagingLeaf
+from .pending_completion import PendingCompletions
 from .pending_completion_floor import PendingCompletionProgress
 from .memory_monitor import ControllerMemoryMonitor
 from .runtime_diagnostics import observe_cycle, runtime_counts, sample_memory_and_performance, status_counts
@@ -373,8 +374,7 @@ class Controller:
     __active_downloading_file_names: list[tuple[str, Optional[str], Optional[str]]]
     __active_extracting_file_names: list[tuple[str, Optional[str], Optional[str]]]
     __prev_downloading_file_names: set[tuple[str, Optional[str], Optional[str]]]
-    __pending_completion_file_names: set[tuple[str, Optional[str], Optional[str]]]
-    __pending_completion_authority_rebuild_ids: set[str]
+    _pending_completions: PendingCompletions
     __pending_completion_progress: PendingCompletionProgress
     _root_retries: RootMoveRetries
     __move_attempt_reservations: dict[str, object]
@@ -404,8 +404,6 @@ class Controller:
     _Controller__active_downloading_file_names: list[tuple[str, Optional[str], Optional[str]]]
     _Controller__active_extracting_file_names: list[tuple[str, Optional[str], Optional[str]]]
     _Controller__prev_downloading_file_names: set[tuple[str, Optional[str], Optional[str]]]
-    _Controller__pending_completion_file_names: set[tuple[str, Optional[str], Optional[str]]]
-    _Controller__pending_completion_authority_rebuild_ids: set[str]
     _Controller__pending_completion_progress: PendingCompletionProgress
     _Controller__move_attempt_lock: Lock
     __copy_ownership: Optional[MoveCopyOwnership] = None
@@ -720,8 +718,7 @@ class Controller:
         self._final_moves = FinalMoveVisibility()
         # Keep completed transfers visible until the model reaches a terminal state.
         self.__prev_downloading_file_names = set()
-        self.__pending_completion_file_names = set()
-        self.__pending_completion_authority_rebuild_ids = set()
+        self._pending_completions = PendingCompletions()
         self.__pending_completion_progress = PendingCompletionProgress()
         self._root_retries = RootMoveRetries()
         self.__child_retries = ChildPlacementRetries(self.__MOVE_RETRY_DELAYS)
@@ -1953,8 +1950,7 @@ class Controller:
             or "/" in file.name or "\\" in file.name
             or file.state != ModelFile.State.DEFAULT or file.local_size is not None or file.local_present
             or not file.remote_has_transferable_content or file.explicitly_stopped or file.final_move_pending
-            or (file.name, pair_id, file.path_pair_name) in
-            getattr(self, "_Controller__pending_completion_file_names", ())
+            or self._pending_completions.contains_entry((file.name, pair_id, file.path_pair_name))
             or pair_id not in getattr(self, "_Controller__reconciled_remote_path_pair_ids", ())
             or os.stat not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
         ):
@@ -2251,13 +2247,11 @@ class Controller:
         ):
             if entry_pair_id == pair_id:
                 file_ids.add(ModelFile.build_file_id(name, entry_pair_id))
-        for name, entry_pair_id, _ in list(self.__pending_completion_file_names):
-            if entry_pair_id == pair_id and (
+        for (name, entry_pair_id, _), file_id in self._pending_completions.snapshot().targets.items():
+            if entry_pair_id == pair_id and file_id != ignored_pending_completion_file_id and (
                     pending_completion_scope is None or
                     self.__pending_completion_overlaps_scope(name, pending_completion_scope)):
-                file_id = ModelFile.build_file_id(name, entry_pair_id)
-                if file_id != ignored_pending_completion_file_id:
-                    file_ids.add(file_id)
+                file_ids.add(file_id)
         file_ids.update(key for key in chain(self.__pending_queues, self._pair_work.owners(ignored_dispatch_file_id))
                         if pair_path(key, pair_id) is not None)
         # A detached publication has already acquired these locks together.
@@ -2440,7 +2434,7 @@ class Controller:
         """Prefer the active cadence when a worker is changing its state."""
         try:
             if busy(self.__work_state_lock, lambda: (
-                    self.__pending_completion_file_names or self.__pending_queues or
+                    self._pending_completions or self.__pending_queues or
                     self._pair_work.pending() or self.__move_attempt_reservations)):
                 return True
             if (self.__active_downloading_file_names or self.__active_extracting_file_names
@@ -2605,7 +2599,7 @@ class Controller:
             active_files = list(
                 getattr(self, "_Controller__active_downloading_file_names", []) +
                 getattr(self, "_Controller__active_extracting_file_names", []) +
-                list(getattr(self, "_Controller__pending_completion_file_names", []))
+                list(self._pending_completions.snapshot().entries)
             )
         try:
             previous_runtime = self.__refresh_path_pair_runtime_state(active_files=active_files)
@@ -3033,11 +3027,7 @@ class Controller:
                 file.state != ModelFile.State.DEFAULT or \
                 self.__is_explicitly_stopped(file.full_path, file.path_pair_id):
             return False
-        pending_completion = getattr(self, "_Controller__pending_completion_file_names", set())
-        if not any(
-                ModelFile.build_file_id(name, path_pair_id) == file.file_id
-                for name, path_pair_id, _ in pending_completion
-        ):
+        if file.file_id not in self._pending_completions:
             return False
         work_state_lock = getattr(self, "_Controller__work_state_lock", None)
         if work_state_lock is None:
@@ -4908,10 +4898,9 @@ class Controller:
     def _prune_child_finalization_retry_state(self, candidate_file_ids: set[str]) -> None:
         """Forget retry state once scanner proof no longer names the child."""
         if self.__copy_ownership is not None:
-            pending_ids = {ModelFile.build_file_id(name, pair_id) for name, pair_id, _ in
-                           self.__pending_completion_file_names}
+            pending_ids = self._pending_completions.snapshot().file_ids
             manual_ids = {attempt.authority.target.file_id for attempt in self.__manual_retry_moves()}
-            self.__copy_ownership.retain(pending_ids | candidate_file_ids | manual_ids)
+            self.__copy_ownership.retain(candidate_file_ids | manual_ids | pending_ids)
             self.__native_children.retain_merge_plans(pending_ids)
         self.__child_retries.invalidate(lambda file_id: file_id not in candidate_file_ids)
 
@@ -5769,7 +5758,7 @@ class Controller:
             self.__model_builder.set_extracted_files(self.__persist.extracted_file_names)
         elif history is _PlacementHistory.CLEAR_EXTRACTED:
             self.clear_extracted_marker(file)
-        self._discard_pending_completion_admission(file.file_id)
+        self._pending_completions.discard(file.file_id)
         self.__pending_completion_progress.clear_completed_presentation(file.file_id)
         self.__model_builder.set_downloaded_files(self.__persist.downloaded_file_names)
         self._sync_final_move_succeeded_files_to_model()
@@ -5843,27 +5832,14 @@ class Controller:
 
     def __has_pending_completion_transaction(self, file_id: str) -> bool:
         """Whether one exact retired-job publication still owns this row."""
-        if not isinstance(file_id, str):
-            return False
-        pending = getattr(self, "_Controller__pending_completion_file_names", set())
-        return isinstance(pending, set) and self.__pending_completion_progress.record(file_id).publication is not None and \
-            any(ModelFile.build_file_id(entry[0], entry[1]) == file_id for entry in pending)
-
-    def _discard_pending_completion_admission(self, file_id: str) -> None:
-        """Forget this exact pending file and its authority-rebuild request."""
-        pending = getattr(self, "_Controller__pending_completion_file_names", set())
-        if isinstance(pending, set):
-            self.__pending_completion_file_names = {
-                entry for entry in pending
-                if ModelFile.build_file_id(entry[0], entry[1]) != file_id
-            }
-        getattr(self, "_Controller__pending_completion_authority_rebuild_ids", set()).discard(file_id)
+        return (isinstance(file_id, str) and file_id in self._pending_completions
+                and self.__pending_completion_progress.record(file_id).publication is not None)
 
     def __consume_pending_completion_transaction(self, file_id: str) -> None:
         """Clear exact retired-job lifecycle state at an explicit reset boundary."""
         if not isinstance(file_id, str):
             return
-        self._discard_pending_completion_admission(file_id)
+        self._pending_completions.discard(file_id)
         # Floors are generic retired-job lifecycle state.  The updater reads
         # any paired publication identity before clearing Model provenance, so
         # a later job's Model-owned overlay cannot be removed by this reset.
@@ -6345,9 +6321,10 @@ class Controller:
             # last tick's active names through that retirement handoff.
             recovery_owners.retain(chain(
                 pending, membership_rows, filtered_status_file_ids or (),
+                self._pending_completions.snapshot().file_ids,
                 (file_id for file_id in self.__lftp_owner.non_status_file_ids() if file_id is not None),
                 (ModelFile.build_file_id(name, pair_id) for name, pair_id, _ in chain(
-                    self.__active_downloading_file_names, self.__pending_completion_file_names, retired_without_running,
+                    self.__active_downloading_file_names, retired_without_running,
                 )),
             ))
         return retired_without_running
@@ -8511,9 +8488,7 @@ class Controller:
                     subtree += 1
             return {"total": len(ids), "same_pair": same_pair, "below_target": subtree, "exact": file_id in ids}
 
-        pending_completion = {
-            ModelFile.build_file_id(name, pair) for name, pair, _ in self.__pending_completion_file_names
-        }
+        pending_completion = self._pending_completions.snapshot().file_ids
         with self.__move_attempt_lock:
             move_reservations = set(self.__move_attempt_reservations)
             deferred_moves = set(self._root_retries.deferred)
@@ -8666,8 +8641,8 @@ class Controller:
                     snapshot_container("builder_retained_transfer_snapshots", getattr(builder, "_ModelBuilder__retained_stopped_transfer_snapshots", None)),
                     snapshot_container("controller_active_downloads", getattr(self, "_Controller__active_downloading_file_names", None)),
                     snapshot_container("controller_active_extracts", getattr(self, "_Controller__active_extracting_file_names", None)),
-                    snapshot_container("controller_pending_completion", getattr(self, "_Controller__pending_completion_file_names", None)),
-                    snapshot_container("controller_pending_completion_authority_rebuild", getattr(self, "_Controller__pending_completion_authority_rebuild_ids", None)),
+                    snapshot_container("controller_pending_completion", self._pending_completions.snapshot().entries),
+                    snapshot_container("controller_pending_completion_authority_rebuild", self._pending_completions.authority_snapshot()),
                     snapshot_container("controller_pending_extract", self._pair_work.extracting),
                     snapshot_container("controller_pending_validation", self._pair_work.validating),
                     snapshot_container("controller_move_retries", self._root_retries.due),

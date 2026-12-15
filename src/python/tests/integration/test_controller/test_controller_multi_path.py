@@ -1267,7 +1267,7 @@ class TestControllerMultiPath(unittest.TestCase):
                                         "Admitted folder did not settle to Final")
                     self.assertEqual(bytes([255]) * size, Path(local, name, leaf).read_bytes())
                 self.assertNotIn(selected, owner._pending_queue_attempts())
-                self.assertNotIn((name, self.tv_pair_id, "TV"), owner._Controller__pending_completion_file_names)
+                self.assertNotIn((name, self.tv_pair_id, "TV"), owner._pending_completions.snapshot().entries)
             finally:
                 release_first_queue.set()
                 final_ready.set()

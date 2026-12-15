@@ -1677,7 +1677,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert stage.stat().st_ino == original_inode and not final.exists()
                             assert file_id not in persist.final_move_succeeded_file_names
                         if fallback_proof_stop:
-                            controller._Controller__pending_completion_file_names.add((name, pair, pair))
+                            controller._pending_completions.add((name, pair, pair))
                             seed_completion_progress(controller, file_id, publications=_PendingCompletionPublication(
                                 ActiveProgressOverlay(100, 100, None, None), (3, "MIRROR"),
                             ))
@@ -1721,7 +1721,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         if handoff_stop:
                             epochs = controller._Controller__transfer_lifecycle_epochs
                             prior_epoch = epochs.get(file_id, 0)
-                            controller._Controller__pending_completion_file_names.add((name, pair, pair))
+                            controller._pending_completions.add((name, pair, pair))
                             seed_completion_progress(controller, file_id, publications=_PendingCompletionPublication(
                                 ActiveProgressOverlay(100, 100, None, None), (3, "MIRROR"),
                             ))

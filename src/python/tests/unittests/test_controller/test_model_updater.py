@@ -4,6 +4,7 @@ import builtins
 import importlib.util
 import unittest
 import logging
+from controller.pending_completion import PendingCompletions
 from controller.transfer_settings import TransferSettings
 from controller.pair_work import PairWork
 from controller.root_move_retries import RootMoveRetries
@@ -166,10 +167,10 @@ def _load_breadcrumb_spool_capture_modules():
 
 class _SynchronousStatusController(SimpleNamespace):
     _clear_move_retry_state = Controller._clear_move_retry_state
-    _discard_pending_completion_admission = Controller._discard_pending_completion_admission
     _Controller__clear_lftp_status_authority = Controller._Controller__clear_lftp_status_authority
 
     def __init__(self, **attributes):
+        attributes.setdefault("_pending_completions", PendingCompletions())
         super().__init__(**attributes)
         self._download_starts = DownloadStartLifecycle()
         self._Controller__child_resumes = ChildResumeOwner()
@@ -345,7 +346,7 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual(ModelFile.State.DOWNLOADING, model.get_file(file_id).state)
             self.assertEqual(20, model.published_file(file_id).transferred_size)
             self.assertEqual((None, None, None, None, None), builder._ModelBuilder__lftp_statuses[file_id].total_transfer_state)
-            self.assertNotIn(("sample.bin", None, None), controller._Controller__pending_completion_file_names)
+            self.assertNotIn(("sample.bin", None, None), controller._pending_completions.snapshot().entries)
             self.assertEqual((20, 100, 20, 1, 1), first.total_transfer_state)
             controller._Controller__move_from_staging.assert_not_called()
 
@@ -358,7 +359,7 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual((None, None, None, None, None), builder._ModelBuilder__lftp_statuses[file_id].total_transfer_state)
             self.assertEqual(20, model.published_file(file_id).transferred_size)
             self.assertEqual((99, 100, 99, 9, 9), suspect.total_transfer_state)
-            self.assertNotIn(("sample.bin", None, None), controller._Controller__pending_completion_file_names)
+            self.assertNotIn(("sample.bin", None, None), controller._pending_completions.snapshot().entries)
 
             (Path(directory) / "sample.bin.lftp").write_bytes(b"x" * 20)
             sidecar.write_text("size=100\n0.pos=20\n", encoding="utf-8")
@@ -487,7 +488,7 @@ class TestModelUpdater(unittest.TestCase):
             updater.update()
             file_id = ModelFile.build_file_id("sample.bin", None)
             self.assertIn(file_id, controller._Controller__malformed_status_only_file_ids)
-            self.assertNotIn(("sample.bin", None, None), controller._Controller__pending_completion_file_names)
+            self.assertNotIn(("sample.bin", None, None), controller._pending_completions.snapshot().entries)
             sanitized = builder._ModelBuilder__lftp_statuses[file_id]
             self.assertIsNot(sanitized, suspect)
             self.assertEqual((None, None, None, None, None), sanitized.total_transfer_state)
@@ -525,7 +526,7 @@ class TestModelUpdater(unittest.TestCase):
             self.assertNotIn(file_id, controller._Controller__malformed_status_only_file_ids)
             self.assertEqual(suspect.total_transfer_state,
                              builder._ModelBuilder__lftp_statuses[file_id].total_transfer_state)
-            self.assertNotIn(("sample.bin", None, None), controller._Controller__pending_completion_file_names)
+            self.assertNotIn(("sample.bin", None, None), controller._pending_completions.snapshot().entries)
 
     def test_malformed_recheck_requires_bound_fresh_positive_evidence(self):
         for case in ("positive", "orphan", "wrong_session", "failed", "empty", "invalid_sidecar",
@@ -669,7 +670,7 @@ class TestModelUpdater(unittest.TestCase):
                     else:
                         self.assertIn(file_id, controller._Controller__malformed_status_only_file_ids)
                     if case in ("expired", "unhealthy", "error", "new_job"):
-                        self.assertNotIn(("sample.bin", None, None), controller._Controller__pending_completion_file_names)
+                        self.assertNotIn(("sample.bin", None, None), controller._pending_completions.snapshot().entries)
                     controller._Controller__move_from_staging.assert_not_called()
                 finally:
                     scanner.close()
@@ -715,7 +716,7 @@ class TestModelUpdater(unittest.TestCase):
                     controller._lftp_status.next_poll_at = None
                     controller._Controller__lftp.last_status_poll_healthy = True
                     updater.update()
-                outcomes.append((set(controller._Controller__pending_completion_file_names),
+                outcomes.append((set(controller._pending_completions.snapshot().entries),
                                  set(controller._Controller__model.get_file_ids())))
                 paths = list(private_capture_paths(Path(directory)))
                 if mode != "enabled":
@@ -829,7 +830,7 @@ class TestModelUpdater(unittest.TestCase):
                 lftp_status_snapshot_fresh=True, lftp_status_poll_healthy=True,
                 lftp_status_source="fresh_healthy",
             )
-            self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+            self.assertEqual(set(), controller._pending_completions.snapshot().entries)
             controller._Controller__local_scan_process.force_scan.assert_not_called()
             for _ in range(20):
                 private_observation.emit_status(target, "test", {})
@@ -3307,7 +3308,7 @@ class TestModelUpdater(unittest.TestCase):
             opaque_trace_correlation(ModelFile.build_file_id(root.name, "scoped-pair"))
             for root in roots
         }
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         scan_rows = {
             row["corr_id"][len("completion:"):]: row
             for row in event_rows if row.get("message") == "scan_root_adopted" and
@@ -3438,7 +3439,7 @@ class TestModelUpdater(unittest.TestCase):
                 rescan_generations=((local_process.session_token, 1), (remote_process.session_token, 0)),
             ),
         }
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         origin = {
             "failure_site": "scan_had_errors", "failure_recoverable": True,
             "failure_errno": 13, "failure_exception": "permission_error",
@@ -6731,7 +6732,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__startup_recovered_path_pair_ids=set(),
             _Controller__startup_recovery_owners=StartupRecoveryOwners(),
             _Controller__pending_completion_progress=new_completion_progress(),
-            _Controller__pending_completion_file_names=set(),
+            _pending_completions=PendingCompletions(),
             _Controller__prev_downloading_file_names=set(),
             _Controller__malformed_status_only_file_ids=set(),
             _Controller__pending_auto_purge_file_ids=set(),
@@ -6843,6 +6844,57 @@ class TestModelUpdater(unittest.TestCase):
         controller._mark_successful_final_move_handoff = MagicMock()
         controller._mark_current_process_final_publication = MagicMock()
         return controller
+
+    def test_many_pending_completions_build_ids_linearly_during_model_refresh(self):
+        build_id = ModelFile.build_file_id
+        measured = []
+        for count in (32, 128):
+            with self.subTest(count=count):
+                names = tuple(f"pending-scale-{index}.bin" for index in range(count))
+                builder = ModelBuilder()
+                builder.set_remote_files([SystemFile(name, 100, False, mtime_ns=1) for name in names])
+                builder.set_local_files([SystemFile(name, 10, False, is_staging=True, mtime_ns=1) for name in names])
+                live = builder.build_model()
+                controller, _ = self._make_progressive_update_controller(
+                    None, local_scan=None, model_builder=builder, model=live,
+                )
+                controller._pending_completions = PendingCompletions({(name, None, None) for name in names})
+                controller._Controller__reconciled_local_path_pair_ids = {None}
+                controller._Controller__reconciled_remote_path_pair_ids = {None}
+                builder.set_local_files([SystemFile(name, 20, False, is_staging=True, mtime_ns=1) for name in names])
+                builds = 0
+
+                def count_pending_ids(name, pair):
+                    nonlocal builds
+                    if name.startswith("pending-scale-"):
+                        builds += 1
+                    return build_id(name, pair)
+
+                with patch.object(ModelFile, "build_file_id", staticmethod(count_pending_ids)):
+                    ModelUpdater(controller).update()
+
+                self.assertEqual({20}, {live.get_file(name).local_size for name in names})
+                self.assertEqual(count, len(controller._pending_completions.snapshot().entries))
+                # This also counts model rendering and diff builds. Those
+                # legitimate per-row probes should grow with the population.
+                measured.append(builds)
+                print(f"Pending completion ID constructions for {count} roots: {builds}")
+                self.assertLessEqual(builds, 80 * count, f"{count} pending roots built {builds} canonical IDs")
+        self.assertEqual(2, len(measured))
+        self.assertLessEqual(measured[1], 4 * measured[0] + 32)
+
+    def test_quiet_completion_does_not_move_a_retired_id_again_under_an_old_pair_label(self):
+        controller = self._make_v092_pending_completion_controller()
+        controller._Controller__prev_downloading_file_names.clear()
+        controller._pending_completions = PendingCompletions((
+            ("pending.bin", None, "Former label"), ("pending.bin", None, "Current label"),
+        ))
+        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+            ModelUpdater(controller).update()
+
+        controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
+        self.assertEqual({"pending.bin"}, controller._Controller__persist.downloaded_file_names)
+        self.assertFalse(controller._pending_completions)
 
     def _make_active_delta_lineage_fixture(self):
         builder = ModelBuilder()
@@ -7113,14 +7165,14 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual([], controller._lftp_status.rows)
         self.assertEqual([], controller._Controller__active_downloading_file_names)
         self.assertIn(file_id, controller._Controller__pending_queues._pending)
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         controller._Controller__move_from_staging.assert_not_called()
 
         controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
         ModelUpdater(controller).update()
 
         self.assertIn(file_id, controller._Controller__pending_queues._pending)
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
         ModelUpdater(controller).update()
 
@@ -7243,7 +7295,7 @@ class TestModelUpdater(unittest.TestCase):
 
         self.assertEqual(ModelFile.State.QUEUED, live_model.get_file(file_id).state)
         self.assertIn(file_id, controller._Controller__pending_queues._pending)
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         self.assertFalse(controller._lftp_status.idle_authoritative)
         self.assertIsNotNone(controller._lftp_status.next_poll_at)
 
@@ -7251,7 +7303,7 @@ class TestModelUpdater(unittest.TestCase):
         ModelUpdater(controller).update()
 
         self.assertIn(file_id, controller._Controller__pending_queues._pending)
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
 
     def test_v092_fast_get_stop_before_idle_remains_stopped(self):
         controller, live_model, file_id = self._make_v092_fast_get_controller(stopped=True)
@@ -7305,7 +7357,7 @@ class TestModelUpdater(unittest.TestCase):
                 controller._Controller__move_from_staging.call_args_list,
                 controller._Controller__persist.downloaded_file_names,
                 controller._Controller__persist.resume_source_identities,
-                controller._Controller__pending_completion_file_names,
+                controller._pending_completions.snapshot().entries,
                 controller._Controller__lftp.status.call_count,
             ),
         )
@@ -7322,7 +7374,7 @@ class TestModelUpdater(unittest.TestCase):
         ModelUpdater(controller).update()
 
         self.assertIn(file_id, controller._Controller__pending_queues._pending)
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         controller._Controller__move_from_staging.assert_not_called()
         self.assertEqual({}, controller._Controller__persist.resume_source_identities)
 
@@ -7345,7 +7397,7 @@ class TestModelUpdater(unittest.TestCase):
 
         self.assertEqual({file_id: (100, 1700000000)}, controller._Controller__persist.resume_source_identities)
         self.assertNotIn(file_id, controller._Controller__pending_queues._pending)
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         controller._Controller__move_from_staging.assert_not_called()
 
     def test_v092_fast_get_failed_or_cancelled_queue_future_never_registers_completion(self):
@@ -7364,7 +7416,7 @@ class TestModelUpdater(unittest.TestCase):
                 controller._Controller__drain_lftp_operations()
 
                 self.assertNotIn(file_id, controller._Controller__pending_queues._pending)
-                self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+                self.assertEqual(set(), controller._pending_completions.snapshot().entries)
                 controller._Controller__move_from_staging.assert_not_called()
                 self.assertEqual({}, controller._Controller__persist.resume_source_identities)
                 self.assertNotEqual(ModelFile.State.DOWNLOADED, live_model.get_file(file_id).state)
@@ -7450,7 +7502,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__local_scan_process = self._progressive_process(
             local_token, [[local_final], []],
         )
-        controller._Controller__pending_completion_file_names = {("root", None, None)}
+        controller._pending_completions = PendingCompletions({("root", None, None)})
         selected_events = []
         controller._record_completion_scan_join_breadcrumb = lambda file_id, message, details: \
             selected_events.append((file_id, message, details))
@@ -10736,7 +10788,7 @@ class TestModelUpdater(unittest.TestCase):
             final_remote, local_scan=final_local, model_builder=builder, model=live_model,
         )
         controller._Controller__path_pairs_by_id = {"pair-a": MagicMock()}
-        controller._Controller__pending_completion_file_names = {("old.bin", "pair-a", None)}
+        controller._pending_completions = PendingCompletions({("old.bin", "pair-a", None)})
         controller._reserve_move_attempt = MagicMock(return_value=False)
 
         ModelUpdater(controller).update()
@@ -10772,7 +10824,7 @@ class TestModelUpdater(unittest.TestCase):
             final_remote, local_scan=final_local, model_builder=builder, model=live_model,
         )
         controller._Controller__path_pairs_by_id = {"pair-a": MagicMock()}
-        controller._Controller__pending_completion_file_names = {("release.bin", "pair-a", None)}
+        controller._pending_completions = PendingCompletions({("release.bin", "pair-a", None)})
         controller.MoveFromStagingResult = Controller.MoveFromStagingResult
         controller._reserve_move_attempt = MagicMock(return_value=True)
         controller._release_move_attempt = MagicMock()
@@ -10795,7 +10847,7 @@ class TestModelUpdater(unittest.TestCase):
             ModelUpdater(controller).update()
 
         controller._Controller__move_from_staging.assert_called_once_with("release.bin", "pair-a")
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         self.assertEqual(
             {release_id},
             controller._Controller__persist.downloaded_file_names,
@@ -11372,7 +11424,7 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller._Controller__path_pairs_by_id = {"pair-a": MagicMock(), "pair-b": MagicMock()}
         controller._Controller__is_explicitly_stopped = MagicMock(return_value=False)
-        controller._Controller__pending_completion_file_names = {("pending.bin", "pair-b", None)}
+        controller._pending_completions = PendingCompletions({("pending.bin", "pair-b", None)})
         controller._Controller__context.performance_diagnostics = PerformanceDiagnosticsCollector(lambda: True)
         controller.MoveFromStagingResult = Controller.MoveFromStagingResult
         controller._reserve_move_attempt = MagicMock(return_value=True)
@@ -11390,7 +11442,7 @@ class TestModelUpdater(unittest.TestCase):
         ModelUpdater(controller).update()
 
         self.assertIn(ModelFile.build_file_id("new.bin", "pair-a"), live_model.get_file_ids())
-        self.assertIn(("pending.bin", "pair-b", None), controller._Controller__pending_completion_file_names)
+        self.assertIn(("pending.bin", "pair-b", None), controller._pending_completions.snapshot().entries)
         builder.build_model.assert_not_called()
         # ``has_complete_local_coverage`` deliberately ignores the unknown
         # bucket; a candidate for pair-a must therefore not turn pair-b's
@@ -11403,7 +11455,7 @@ class TestModelUpdater(unittest.TestCase):
         # evidence until both scan sides reconcile that exact Path Pair.
         ModelUpdater(controller).update()
         controller._Controller__move_from_staging.assert_not_called()
-        self.assertIn(("pending.bin", "pair-b", None), controller._Controller__pending_completion_file_names)
+        self.assertIn(("pending.bin", "pair-b", None), controller._pending_completions.snapshot().entries)
         self.assertNotIn(pending_id, controller._Controller__persist.downloaded_file_names)
 
     def test_multi_pair_final_with_new_duplicate_basenames_uses_global_build(self):
@@ -11672,13 +11724,13 @@ class TestModelUpdater(unittest.TestCase):
             local_scan=partial,
             authoritative=False,
         )
-        controller._Controller__pending_completion_file_names = {
+        controller._pending_completions = PendingCompletions({
             ("pending-{}".format(index), None, None) for index in range(4)
-        }
+        })
         controller._Controller__prev_downloading_file_names = {
             ("active-{}".format(index), None, None) for index in range(5)
         }
-        pending_before = set(controller._Controller__pending_completion_file_names)
+        pending_before = set(controller._pending_completions.snapshot().entries)
         current_active_statuses = [
             LftpJobStatus(
                 index + 1,
@@ -11693,7 +11745,7 @@ class TestModelUpdater(unittest.TestCase):
 
         ModelUpdater(controller).update()
 
-        self.assertEqual(pending_before, controller._Controller__pending_completion_file_names)
+        self.assertEqual(pending_before, controller._pending_completions.snapshot().entries)
         self.assertEqual(
             {
                 (status.name, status.path_pair_id, status.path_pair_name)
@@ -11741,7 +11793,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertNotIn(deferred_id, {
             ModelFile.build_file_id(file.name, file.path_pair_id) for file in partial.files
         })
-        self.assertFalse(controller._Controller__pending_completion_file_names)
+        self.assertFalse(controller._pending_completions.snapshot().entries)
         self.assertFalse(controller._Controller__prev_downloading_file_names)
 
         class BrokenKeysView:
@@ -15180,7 +15232,7 @@ class TestModelUpdater(unittest.TestCase):
                 live_model, file_id, controller = run_replacement(mutate)
                 self.assertIsNone(live_model.active_progress_overlay(file_id))
                 self.assertNotIn(file_id, controller._Controller__persist.downloaded_file_names)
-                self.assertFalse(controller._Controller__pending_completion_file_names)
+                self.assertFalse(controller._pending_completions.snapshot().entries)
 
     def test_candidate_replacement_fail_closed_for_ambiguous_or_stale_status(self):
         """A replacement never restores a projection without fresh identity authority."""
@@ -15775,7 +15827,7 @@ class TestModelUpdater(unittest.TestCase):
         ModelUpdater(controller).update()
 
         builder.build_model.assert_called_once()
-        self.assertTrue(controller._Controller__pending_completion_file_names)
+        self.assertTrue(controller._pending_completions.snapshot().entries)
         entries = trace.snapshot()["entries"]
         messages = [entry["message"] for entry in entries]
         self.assertIn("completion_pending_registered", messages)
@@ -15878,7 +15930,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(30, published_file.remote_size)
         self.assertEqual(30, published_file.transferred_size)
         self.assertEqual(100, published_file.download_progress)
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         self.assertEqual({"generic"}, controller._Controller__persist.downloaded_file_names)
         self.assertEqual({"generic"}, controller._Controller__persist.final_move_succeeded_file_names)
 
@@ -15916,7 +15968,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._finalize_staging_child.assert_called_once_with("release", "complete.bin", None)
         self.assertEqual(set(), controller._Controller__persist.downloaded_file_names)
         self.assertEqual(set(), controller._Controller__persist.final_move_succeeded_file_names)
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
 
     def test_queued_directory_mirror_dispatches_verified_completed_child_while_sibling_downloads(self):
         remote_root = SystemFile("release", 20, True)
@@ -16112,7 +16164,7 @@ class TestModelUpdater(unittest.TestCase):
         updater.update()
         self.assertIn(
             ("root/child.bin", "pair-a", None),
-            controller._Controller__pending_completion_file_names,
+            controller._pending_completions.snapshot().entries,
         )
         all_rows = [
             event for event in trace.query_events(
@@ -16916,7 +16968,7 @@ class TestModelUpdater(unittest.TestCase):
         for frame, superseded in ((terminal_notice, False), ("", True), ("", False)):
             with self.subTest(frame=frame, superseded=superseded):
                 controller = self._make_v092_pending_completion_controller()
-                controller._Controller__pending_completion_file_names = set(pending)
+                controller._pending_completions = PendingCompletions(set(pending))
                 controller._Controller__progress_publication_epoch = 3
                 backend = TestLftp._build_status_poll_test_lftp()
                 backend._Lftp__job_status_parser = LftpJobStatusParser()
@@ -16953,7 +17005,7 @@ class TestModelUpdater(unittest.TestCase):
                 self.assertEqual(not frame, backend._Lftp__job_status_parser.last_census_complete)
                 if frame or superseded:
                     self.assertFalse(controller._lftp_status.idle_authoritative)
-                    self.assertEqual(pending, controller._Controller__pending_completion_file_names)
+                    self.assertEqual(pending, controller._pending_completions.snapshot().entries)
                     self.assertNotIn(file_id, controller._Controller__persist.downloaded_file_names)
                     controller._reserve_move_attempt.assert_not_called()
                     controller._Controller__move_from_staging.assert_not_called()
@@ -16963,7 +17015,7 @@ class TestModelUpdater(unittest.TestCase):
                     controller._reserve_move_attempt.assert_called_once_with(file_id)
                     controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
                     self.assertIn(file_id, controller._Controller__persist.downloaded_file_names)
-                    self.assertFalse(controller._Controller__pending_completion_file_names)
+                    self.assertFalse(controller._pending_completions.snapshot().entries)
 
     def test_v092_pending_completion_waits_for_authoritative_local_coverage(self):
         controller = self._make_v092_pending_completion_controller(complete=False)
@@ -16975,7 +17027,7 @@ class TestModelUpdater(unittest.TestCase):
 
         file_id = ModelFile.build_file_id("pending.bin", None)
         controller._Controller__move_from_staging.assert_not_called()
-        self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
         self.assertNotIn(file_id, controller._Controller__persist.downloaded_file_names)
         self.assertEqual(
             1,
@@ -16996,7 +17048,7 @@ class TestModelUpdater(unittest.TestCase):
         remote.add_child(SystemFile("full.bin", 10))
         builder.set_remote_files([remote])
         controller._Controller__model_builder = builder
-        controller._Controller__pending_completion_file_names = {("pending.bin", None, None)}
+        controller._pending_completions = PendingCompletions({("pending.bin", None, None)})
         controller._Controller__local_scan_process.pop_latest_result.return_value = ScannerResult(
             datetime.now(), [], scanned_path_pair_ids={None}, is_scan_final=True,
         )
@@ -17015,7 +17067,7 @@ class TestModelUpdater(unittest.TestCase):
             ModelUpdater(controller).update()
 
             controller._Controller__resolve_safe_final_move_paths.assert_called_once_with("pending.bin", None)
-            self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+            self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
             controller._Controller__move_from_staging.assert_not_called()
             published = controller._Controller__model.get_file(file_id)
             self.assertEqual(published.state, ModelFile.State.DOWNLOADING)
@@ -17048,7 +17100,7 @@ class TestModelUpdater(unittest.TestCase):
         }
         file_id = ModelFile.build_file_id("pending.bin", None)
         identity = (running.id, running.type.value)
-        controller._Controller__pending_completion_file_names = {("pending.bin", None, None)}
+        controller._pending_completions = PendingCompletions({("pending.bin", None, None)})
         seed_completion_progress(controller, counters={file_id: (99, 99)})
         seed_completion_progress(controller, floor_identities={file_id: identity})
         seed_completion_progress(controller, overlay_ids={file_id})
@@ -17082,7 +17134,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(ModelFile.State.DOWNLOADING, file.state)
         self.assertEqual(99, file.transferred_size)
         self.assertEqual(99, file.download_progress)
-        self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
         controller._Controller__move_from_staging.assert_not_called()
         self.assertNotIn("pending.bin", controller._Controller__persist.downloaded_file_names)
         captures = [
@@ -17119,7 +17171,7 @@ class TestModelUpdater(unittest.TestCase):
         }
         file_id = ModelFile.build_file_id("pending.bin", None)
         identity = (running.id, running.type.value)
-        controller._Controller__pending_completion_file_names = {("pending.bin", None, None)}
+        controller._pending_completions = PendingCompletions({("pending.bin", None, None)})
         seed_completion_progress(controller, counters={file_id: (99, 99)})
         seed_completion_progress(controller, floor_identities={file_id: identity})
         seed_completion_progress(controller, overlay_ids={file_id})
@@ -17184,7 +17236,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertNotIn(None, controller._Controller__reconciled_local_path_pair_ids)
         self.assertIn(None, controller._Controller__reconciled_remote_path_pair_ids)
         controller._Controller__move_from_staging.assert_not_called()
-        self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
 
     def test_v092_pending_completion_defers_when_remote_scan_is_unknown_or_failed(self):
         for failed in (False, True):
@@ -17205,7 +17257,7 @@ class TestModelUpdater(unittest.TestCase):
                 self.assertIn(None, controller._Controller__reconciled_local_path_pair_ids)
                 self.assertNotIn(None, controller._Controller__reconciled_remote_path_pair_ids)
                 controller._Controller__move_from_staging.assert_not_called()
-                self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+                self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
 
     def test_v092_pending_path_pair_moves_only_after_both_final_scans_reconcile_it(self):
         path_pair_id = "pair-b"
@@ -17257,7 +17309,7 @@ class TestModelUpdater(unittest.TestCase):
                             and call.kwargs == gate_authority
                             for call in builder.has_verified_complete_staging_remote_identity.call_args_list))
         controller._Controller__move_from_staging.assert_called_once_with("pending.bin", path_pair_id)
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
 
     def test_v092_pending_completion_requires_exact_staging_source_identity(self):
         for mtime_ns in (1_000_000_001, None):
@@ -17286,7 +17338,7 @@ class TestModelUpdater(unittest.TestCase):
                     )
                 )
                 controller._Controller__move_from_staging.assert_not_called()
-                self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+                self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
                 move_decisions = [
                     event for event in trace.snapshot()["entries"]
                     if event["message"] == "pending_completion_move_decision"
@@ -17322,7 +17374,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__move_from_staging.assert_not_called()
         self.assertEqual(set(), controller._Controller__persist.downloaded_file_names)
         self.assertEqual(set(), controller._Controller__persist.final_move_succeeded_file_names)
-        self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
 
     def test_v092_real_pget_sidecar_parser_keeps_running_completion_pending(self):
         """A parsed resumable map must not turn a 100% PGET row into a move."""
@@ -17382,7 +17434,7 @@ class TestModelUpdater(unittest.TestCase):
         controller = self._make_v092_pending_completion_controller(
             complete=False, sidecar_ready=True,
         )
-        controller._Controller__pending_completion_file_names = {("pending.bin", None, None)}
+        controller._pending_completions = PendingCompletions({("pending.bin", None, None)})
         controller._Controller__model_builder.set_local_files([parsed_local])
         running = LftpJobStatus(
             1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "pending.bin", "",
@@ -17411,7 +17463,7 @@ class TestModelUpdater(unittest.TestCase):
             ModelFile.build_file_id("pending.bin", None),
             controller._Controller__persist.stopped_file_names,
         )
-        self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
         entries = trace.snapshot()["entries"]
         status_events = [entry for entry in entries if entry["message"] == "lftp_status_poll"]
         self.assertEqual(1, len(status_events))
@@ -17462,7 +17514,7 @@ class TestModelUpdater(unittest.TestCase):
         controller = self._make_v092_pending_completion_controller(
             complete=False, sidecar_ready=True,
         )
-        controller._Controller__pending_completion_file_names = {("pending.bin", None, None)}
+        controller._pending_completions = PendingCompletions({("pending.bin", None, None)})
         controller._Controller__model_builder.set_local_files([parsed_local])
         pending_file_id = ModelFile.build_file_id("pending.bin", None)
         model_local = controller._Controller__model_builder._ModelBuilder__local_file(pending_file_id)
@@ -17497,7 +17549,7 @@ class TestModelUpdater(unittest.TestCase):
             pending_file_id,
             controller._Controller__persist.stopped_file_names,
         )
-        self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
         serialized = str(trace.snapshot()["entries"])
         self.assertNotIn("pending.bin", serialized)
         self.assertNotIn(temp_dir, serialized)
@@ -17522,7 +17574,7 @@ class TestModelUpdater(unittest.TestCase):
         controller = self._make_v092_pending_completion_controller(
             complete=True, sidecar_ready=True,
         )
-        controller._Controller__pending_completion_file_names = {("pending.bin", None, None)}
+        controller._pending_completions = PendingCompletions({("pending.bin", None, None)})
         controller._Controller__model_builder.set_local_files([parsed_local])
         pending_file_id = ModelFile.build_file_id("pending.bin", None)
         model_local = controller._Controller__model_builder._ModelBuilder__local_file(pending_file_id)
@@ -17547,7 +17599,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(set(), controller._Controller__persist.downloaded_file_names)
         self.assertEqual(set(), controller._Controller__persist.final_move_succeeded_file_names)
         self.assertNotIn(pending_file_id, controller._Controller__persist.stopped_file_names)
-        self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
 
     def test_v092_late_terminal_cached_retry_keeps_sidecar_completion_pending(self):
         """Keep a late, ambiguous PGET terminal from finalizing staged data."""
@@ -17556,7 +17608,7 @@ class TestModelUpdater(unittest.TestCase):
             path_pair_id=path_pair_id, sidecar_ready=True,
         )
         pending_entry = ("pending.bin", path_pair_id, None)
-        controller._Controller__pending_completion_file_names = {pending_entry}
+        controller._pending_completions = PendingCompletions({pending_entry})
 
         # A status row without a Path Pair is intentionally ambiguous with the
         # scoped pending source.  Its complete transfer counters do not prove
@@ -17606,7 +17658,7 @@ class TestModelUpdater(unittest.TestCase):
             ModelFile.build_file_id("pending.bin", path_pair_id),
             controller._Controller__persist.stopped_file_names,
         )
-        self.assertIn(pending_entry, controller._Controller__pending_completion_file_names)
+        self.assertIn(pending_entry, controller._pending_completions.snapshot().entries)
 
         entries = trace.snapshot()["entries"]
         self.assertEqual(
@@ -17650,7 +17702,7 @@ class TestModelUpdater(unittest.TestCase):
                     self.assertEqual(set(), controller._Controller__persist.final_move_succeeded_file_names)
                     self.assertIn(
                         ("pending.bin", "pair-b", None),
-                        controller._Controller__pending_completion_file_names,
+                        controller._pending_completions.snapshot().entries,
                     )
 
     def test_v092_scoped_pending_completion_ignores_unscoped_active_other_name(self):
@@ -17700,7 +17752,7 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual(0, request_rebuild.call_count)
             self.assertEqual(0, controller._Controller__move_from_staging.call_count)
             self.assertIn(
-                ("pending.bin", None, None), controller._Controller__pending_completion_file_names,
+                ("pending.bin", None, None), controller._pending_completions.snapshot().entries,
             )
             first_wake = [
                 event for event in trace.snapshot()["entries"]
@@ -17750,7 +17802,7 @@ class TestModelUpdater(unittest.TestCase):
 
         request_rebuild.assert_called_once_with()
         controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         self.assertEqual({file_id}, controller._Controller__persist.downloaded_file_names)
         self.assertNotIn(file_id, controller._Controller__persist.stopped_file_names)
         wakes = [
@@ -17810,7 +17862,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._release_move_attempt.assert_called_once_with(
             ModelFile.build_file_id("pending.bin", None), True,
         )
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         self.assertEqual(
             {ModelFile.build_file_id("pending.bin", None)},
             controller._Controller__persist.downloaded_file_names,
@@ -17846,7 +17898,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._release_move_attempt.assert_called_once_with(
             ModelFile.build_file_id("pending.bin", None), True,
         )
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         self.assertEqual(
             {ModelFile.build_file_id("pending.bin", None)},
             controller._Controller__persist.downloaded_file_names,
@@ -17930,7 +17982,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual("move_completed", results[-1]["details"]["reason"])
         self.assertEqual("completed", results[-1]["details"]["move_result"])
         self.assertEqual(1, controller._Controller__move_from_staging.call_count)
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         self.assertNotIn("pending.bin", json.dumps(results))
 
     def test_pending_mixed_root_move_uses_current_root_scope_and_keeps_other_guards(self):
@@ -17979,7 +18031,7 @@ class TestModelUpdater(unittest.TestCase):
                 controller._Controller__reconciled_remote_path_pair_ids = {None}
                 controller._Controller__local_scan_process.generation = 5 if case == "stale" else 4
                 controller._Controller__prev_downloading_file_names = set()
-                controller._Controller__pending_completion_file_names = {("pending.bin", None, None)}
+                controller._pending_completions = PendingCompletions({("pending.bin", None, None)})
                 controller._Controller__is_explicitly_stopped = \
                     Controller._Controller__is_explicitly_stopped.__get__(controller, Controller)
                 controller._record_completion_scan_join_breadcrumb = \
@@ -17999,7 +18051,7 @@ class TestModelUpdater(unittest.TestCase):
                     ModelUpdater(controller).update()
                 if case == "current":
                     controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
-                    self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+                    self.assertEqual(set(), controller._pending_completions.snapshot().entries)
                 else:
                     controller._Controller__move_from_staging.assert_not_called()
 
@@ -18034,7 +18086,7 @@ class TestModelUpdater(unittest.TestCase):
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
             _Controller__pending_completion_progress=new_completion_progress(),
-            _Controller__pending_completion_file_names={("private-name", None, None)},
+            _pending_completions=PendingCompletions({("private-name", None, None)}),
         )
         builder = SimpleNamespace(local_root_scan_proof_comparison_details=MagicMock(return_value={
             "entry": "absent", "builder": "unknown", "expected": "not_checked",
@@ -18068,7 +18120,7 @@ class TestModelUpdater(unittest.TestCase):
         controller = SimpleNamespace(
             _Controller__context=SimpleNamespace(breadcrumb_trace=trace),
             _Controller__pending_completion_progress=new_completion_progress(),
-            _Controller__pending_completion_file_names=set(),
+            _pending_completions=PendingCompletions(),
         )
 
         builder = ModelBuilder()
@@ -18097,7 +18149,7 @@ class TestModelUpdater(unittest.TestCase):
 
     def test_local_root_proof_transition_selects_active_root_before_pending(self):
         controller = self._make_v092_pending_completion_controller(directory_root=True)
-        controller._Controller__pending_completion_file_names = set()
+        controller._pending_completions = PendingCompletions()
         trace = BreadcrumbTraceCollector(
             lambda: True, max_entries=16,
             policy={"default": "off", "rules": {"scan.root_shape": "info"}},
@@ -18144,7 +18196,7 @@ class TestModelUpdater(unittest.TestCase):
         proof_details.assert_not_called()
         self.assertEqual({}, updater._ModelUpdater__completion_gate_trace_signatures)
         self.assertIn(
-            ("pending.bin", None, None), controller._Controller__pending_completion_file_names,
+            ("pending.bin", None, None), controller._pending_completions.snapshot().entries,
         )
 
         with tempfile.TemporaryDirectory() as spool_path:
@@ -18342,7 +18394,7 @@ class TestModelUpdater(unittest.TestCase):
             ModelUpdater(controller).update()
         self.assertEqual(["pending_completion_move_decision"], rejected_messages)
         self.assertIn(
-            ("pending.bin", None, None), controller._Controller__pending_completion_file_names,
+            ("pending.bin", None, None), controller._pending_completions.snapshot().entries,
         )
         controller._Controller__move_from_staging.assert_not_called()
 
@@ -18441,7 +18493,7 @@ class TestModelUpdater(unittest.TestCase):
             updater.update()
             self.assertEqual(["pending_completion_authority_wake"], rejected_wakes)
             self.assertIn(
-                ("pending.bin", None, None), controller._Controller__pending_completion_file_names,
+                ("pending.bin", None, None), controller._pending_completions.snapshot().entries,
             )
             controller._Controller__move_from_staging.assert_not_called()
             trace.record = original_record
@@ -18467,7 +18519,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertTrue(all(entry["category"] == "completion.gate" for entry in wakes()))
         self.assertNotIn("pending.bin", json.dumps(wakes()))
         self.assertIn(
-            ("pending.bin", None, None), controller._Controller__pending_completion_file_names,
+            ("pending.bin", None, None), controller._pending_completions.snapshot().entries,
         )
 
     def test_v092_pending_completion_wake_is_acknowledged_after_candidate_authority(self):
@@ -18495,7 +18547,7 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual(1, request_rebuild.call_count)
             controller._Controller__move_from_staging.assert_not_called()
             self.assertNotIn(
-                file_id, controller._Controller__pending_completion_authority_rebuild_ids,
+                file_id, controller._pending_completions.authority_snapshot(),
             )
 
             # The next stable idle authority observation needs exactly one
@@ -18505,7 +18557,7 @@ class TestModelUpdater(unittest.TestCase):
 
         self.assertEqual(2, request_rebuild.call_count)
         controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         self.assertEqual({file_id}, controller._Controller__persist.downloaded_file_names)
 
     def test_v092_pending_completion_authority_wake_waits_for_new_physical_proof(self):
@@ -18520,7 +18572,7 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual(1, request_rebuild.call_count)
             controller._Controller__move_from_staging.assert_not_called()
             self.assertIn(
-                file_id, controller._Controller__pending_completion_authority_rebuild_ids,
+                file_id, controller._pending_completions.authority_snapshot(),
             )
 
             # The same authority snapshot with an incomplete physical tree is
@@ -18533,7 +18585,7 @@ class TestModelUpdater(unittest.TestCase):
             controller._Controller__reconciled_local_path_pair_ids = set()
             ModelUpdater(controller).update()
             self.assertNotIn(
-                file_id, controller._Controller__pending_completion_authority_rebuild_ids,
+                file_id, controller._pending_completions.authority_snapshot(),
             )
 
             controller._Controller__reconciled_local_path_pair_ids = {None}
@@ -18542,7 +18594,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(2, request_rebuild.call_count)
         controller._Controller__move_from_staging.assert_not_called()
         self.assertIn(
-            ("pending.bin", None, None), controller._Controller__pending_completion_file_names,
+            ("pending.bin", None, None), controller._pending_completions.snapshot().entries,
         )
 
     def test_v092_pending_completion_failure_retries_after_existing_delay(self):
@@ -18558,7 +18610,7 @@ class TestModelUpdater(unittest.TestCase):
             ModelUpdater(controller).update()
         self.assertEqual(1, controller._Controller__move_from_staging.call_count)
         self.assertEqual(1, controller._Controller__persist.move_failure_counts[file_id])
-        self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
         current = controller._Controller__model.get_file(file_id)
         self.assertEqual("moving", Controller._model_record_visible_state(current))
         self.assertTrue(current.final_move_pending)
@@ -18571,7 +18623,7 @@ class TestModelUpdater(unittest.TestCase):
         with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
         self.assertEqual(2, controller._Controller__move_from_staging.call_count)
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         self.assertEqual({file_id}, controller._Controller__persist.downloaded_file_names)
         self.assertFalse(controller._Controller__model.get_file(file_id).final_move_pending)
 
@@ -18656,7 +18708,7 @@ class TestModelUpdater(unittest.TestCase):
                     self.assertEqual(failure, persist.move_failure_counts[file_id])
                     self.assertNotIn(file_id, persist.downloaded_file_names)
                     self.assertNotIn(file_id, persist.final_move_succeeded_file_names)
-                    self.assertIn((name, pair_id, None), controller._Controller__pending_completion_file_names)
+                    self.assertIn((name, pair_id, None), controller._pending_completions.snapshot().entries)
                     self.assertNotIn("downloaded", visible_phases)
                     if failure < limit:
                         self.assertEqual("moving", Controller._model_record_visible_state(model.get_file(file_id)))
@@ -19111,7 +19163,7 @@ class TestModelUpdater(unittest.TestCase):
         file_id = ModelFile.build_file_id("pending.bin", None)
         live_file = model.get_file(file_id)
         self.assertFalse(live_file.complete_local_coverage)
-        self.assertFalse(controller._Controller__pending_completion_file_names)
+        self.assertFalse(controller._pending_completions.snapshot().entries)
         builder.set_local_files([
             SystemFile("pending.bin", 10, False, is_staging=True, mtime_ns=1),
         ])
@@ -19124,7 +19176,7 @@ class TestModelUpdater(unittest.TestCase):
 
         def blocked_move(_name, _path_pair_id, automatic_move_boundary=None):
             self.assertIsNotNone(automatic_move_boundary)
-            self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+            self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
             moving = model.get_file(file_id)
             self.assertTrue(moving.final_move_pending)
             self.assertEqual("moving", Controller._model_record_visible_state(moving))
@@ -19184,7 +19236,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertFalse(final_file.final_move_pending)
         self.assertEqual("downloaded", Controller._model_record_visible_state(final_file))
         self.assertEqual(1, controller._release_move_attempt.call_count)
-        self.assertFalse(controller._Controller__pending_completion_file_names)
+        self.assertFalse(controller._pending_completions.snapshot().entries)
 
     def test_pending_completion_diff_result_diagnostic_failure_preserves_completion(self):
         controller = self._make_v092_pending_completion_controller(complete=False)
@@ -19211,7 +19263,7 @@ class TestModelUpdater(unittest.TestCase):
         def observe_release(_file_id, _token):
             releases_after_completion.append(
                 file_id in controller._Controller__persist.downloaded_file_names
-                and not controller._Controller__pending_completion_file_names
+                and not controller._pending_completions.snapshot().entries
             )
 
         controller._release_move_attempt.side_effect = observe_release
@@ -19246,7 +19298,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertFalse(current.complete_local_coverage)
         self.assertNotEqual("downloaded", Controller._model_record_visible_state(current))
         self.assertFalse(controller._Controller__move_from_staging.called)
-        self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
         self.assertFalse(any(
             Controller._model_record_visible_state(call.args[1]) == "downloaded"
             for call in listener.file_updated.call_args_list
@@ -19305,7 +19357,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(1, controller._reserve_move_attempt.call_count)
         self.assertEqual(1, controller._release_move_attempt.call_count)
         self.assertFalse(model.get_file(file_id).final_move_pending)
-        self.assertNotIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+        self.assertNotIn(("pending.bin", None, None), controller._pending_completions.snapshot().entries)
 
     def test_prepublication_base_exception_unwinds_reservation(self):
         controller = self._make_v092_pending_completion_controller(complete=False)
@@ -19439,13 +19491,13 @@ class TestModelUpdater(unittest.TestCase):
         # Cover an already-registered completion whose stop arrives before
         # the quiet finalization pass, rather than the earlier LFTP detector
         # (which correctly avoids registering stopped work in the first place).
-        controller._Controller__pending_completion_file_names = {("pending.bin", None, None)}
+        controller._pending_completions = PendingCompletions({("pending.bin", None, None)})
 
         with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
             ModelUpdater(controller).update()
 
         controller._Controller__move_from_staging.assert_not_called()
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         self.assertEqual(set(), controller._Controller__persist.downloaded_file_names)
         self.assertEqual(set(), controller._Controller__persist.final_move_succeeded_file_names)
 
@@ -19474,9 +19526,9 @@ class TestModelUpdater(unittest.TestCase):
         new_nested.add_child(new_child)
         new_root.add_child(new_nested)
         self.assertEqual(child_id, new_child.file_id)
-        controller._Controller__pending_completion_file_names = {
+        controller._pending_completions = PendingCompletions({
             (full_path, path_pair_id, None),
-        }
+        })
         controller._Controller__prev_downloading_file_names = set()
         controller._Controller__is_explicitly_stopped = MagicMock(
             side_effect=lambda name, pair_id: (name, pair_id) == (full_path, path_pair_id),
@@ -19498,14 +19550,14 @@ class TestModelUpdater(unittest.TestCase):
 
         controller._Controller__is_explicitly_stopped.assert_any_call(full_path, path_pair_id)
         controller._Controller__move_from_staging.assert_not_called()
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         self.assertNotIn(child_id, controller._Controller__persist.downloaded_file_names)
         self.assertNotIn(child_id, controller._Controller__persist.final_move_succeeded_file_names)
 
     def test_v092_stop_cancels_pending_completion_before_downloaded_diff_can_finalize(self):
         controller = self._make_v092_pending_completion_controller()
         controller._Controller__is_explicitly_stopped.return_value = True
-        controller._Controller__pending_completion_file_names = {("pending.bin", None, None)}
+        controller._pending_completions = PendingCompletions({("pending.bin", None, None)})
         old_file = controller._Controller__model.get_file("pending.bin")
         downloaded_file = ModelFile("pending.bin", False)
         downloaded_file.remote_size = 10
@@ -19786,7 +19838,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__lftp.status.return_value = [status]
         updater.update()
 
-        self.assertFalse(controller._Controller__pending_completion_file_names)
+        self.assertFalse(controller._pending_completions.snapshot().entries)
         file_id = ModelFile.build_file_id("active.bin", None)
         self.assertIn(file_id, {item.file_id for item in controller._lftp_status.rows})
         self.assertTrue(any(
@@ -19810,7 +19862,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__active_scan_process.pop_latest_result.return_value = scan
         updater.update()
 
-        self.assertFalse(controller._Controller__pending_completion_file_names)
+        self.assertFalse(controller._pending_completions.snapshot().entries)
         self.assertEqual(2, controller._Controller__lftp.status.call_count)
         self.assertFalse(controller._lftp_status.rows)
         self.assertFalse(any(
@@ -20495,7 +20547,7 @@ class TestModelUpdater(unittest.TestCase):
         updater = ModelUpdater(controller)
         updater.update()
         controller._Controller__active_extracting_file_names = [("active.bin", None, None)]
-        controller._Controller__pending_completion_file_names = {("active.bin", None, None)}
+        controller._pending_completions = PendingCompletions({("active.bin", None, None)})
         controller._Controller__active_scan_process.pop_latest_result.return_value = ScannerResult(
             datetime.now(), [SystemFile("active.bin", 100, False)],
         )
@@ -20766,7 +20818,7 @@ class TestModelUpdater(unittest.TestCase):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=8)
         controller, _ = self._make_progressive_update_controller(None, local_scan=None)
         controller._Controller__context.breadcrumb_trace = trace
-        controller._Controller__pending_completion_file_names = {("private-root", None, None)}
+        controller._pending_completions = PendingCompletions({("private-root", None, None)})
 
         ModelUpdater(controller).update()
 
@@ -20899,7 +20951,7 @@ class TestModelUpdater(unittest.TestCase):
         controller = SimpleNamespace(
             _Controller__prev_downloading_file_names=set(prev_downloading_file_names or []),
             _Controller__pending_completion_progress=new_completion_progress(),
-            _Controller__pending_completion_file_names=set(),
+            _pending_completions=PendingCompletions(),
             _Controller__model_builder=MagicMock(),
             _Controller__is_explicitly_stopped=MagicMock(return_value=False),
             _Controller__local_scan_process=MagicMock(),
@@ -21228,7 +21280,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__trace_corr_id_from_files=MagicMock(return_value="remote-scan-corr"),
             _Controller__startup_recovery_done=True,
             _Controller__pending_completion_progress=new_completion_progress(),
-            _Controller__pending_completion_file_names=set(),
+            _pending_completions=PendingCompletions(),
             _Controller__prev_downloading_file_names=set(),
             _Controller__malformed_status_only_file_ids=set(),
             _Controller__pending_auto_purge_file_ids=set(),
@@ -21343,7 +21395,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__should_auto_purge_local_file=MagicMock(return_value=False),
             _Controller__startup_recovery_done=True,
             _Controller__pending_completion_progress=new_completion_progress(),
-            _Controller__pending_completion_file_names=set(),
+            _pending_completions=PendingCompletions(),
             _Controller__prev_downloading_file_names=set(),
             _Controller__malformed_status_only_file_ids=set(),
             _Controller__pending_auto_purge_file_ids=set(),
@@ -21408,7 +21460,7 @@ class TestModelUpdater(unittest.TestCase):
         )
         self.assertEqual(
             {completion_entry},
-            controller._Controller__pending_completion_file_names,
+            controller._pending_completions.snapshot().entries,
         )
         controller._Controller__model_builder.evict_recent_live_transfer_snapshots_for_completed_file_ids \
             .assert_called_once_with(
@@ -21769,7 +21821,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertFalse(event["details"]["remote_scan_final_relevant"])
         self.assertFalse(event["details"]["joint_reconciliation_final"])
         self.assertNotIn(file_name, json.dumps(event))
-        self.assertIn((file_name, None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn((file_name, None, None), controller._pending_completions.snapshot().entries)
         trace.close()
 
     def test_model_update_warns_for_incomplete_zero_progress_when_info_is_disabled(self):
@@ -22426,7 +22478,7 @@ class TestModelUpdater(unittest.TestCase):
                 )
                 self.assertNotIn("sample-blocked.mkv", str(entries))
                 self.assertNotIn("path-pair-a", str(entries))
-                self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+                self.assertEqual(set(), controller._pending_completions.snapshot().entries)
                 controller._Controller__local_scan_process.force_scan.assert_not_called()
 
     def test_lftp_completion_retirement_breadcrumb_records_explicit_stop_exclusion(self):
@@ -22453,7 +22505,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertFalse(entries[0]["details"]["local_scan_forced"])
         self.assertNotIn("sample-stopped.mkv", str(entries))
         self.assertNotIn("path-pair-a", str(entries))
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         controller._Controller__local_scan_process.force_scan.assert_not_called()
 
     def test_lftp_completion_retirement_breadcrumb_respects_category_gate_and_privacy(self):
@@ -22477,7 +22529,7 @@ class TestModelUpdater(unittest.TestCase):
 
         self.assertEqual([], trace.snapshot()["entries"])
         self.assertEqual(
-            {entry}, controller._Controller__pending_completion_file_names,
+            {entry}, controller._pending_completions.snapshot().entries,
         )
         controller._Controller__local_scan_process.force_scan.assert_called_once_with("path-pair-a")
 
@@ -22515,7 +22567,7 @@ class TestModelUpdater(unittest.TestCase):
                 entry["message"] == "completion_retirement_not_detected"
                 for entry in trace_entries
             ))
-            self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+            self.assertEqual(set(), controller._pending_completions.snapshot().entries)
             controller._Controller__local_scan_process.force_scan.assert_not_called()
 
         with self.subTest(decision="blocked"):
@@ -22538,7 +22590,7 @@ class TestModelUpdater(unittest.TestCase):
                 for entry in trace_entries
             ))
             self.assertEqual(entries, controller._Controller__prev_downloading_file_names)
-            self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+            self.assertEqual(set(), controller._pending_completions.snapshot().entries)
             controller._Controller__local_scan_process.force_scan.assert_not_called()
 
         with self.subTest(decision="explicit_stop_exclusion"):
@@ -22567,7 +22619,7 @@ class TestModelUpdater(unittest.TestCase):
             )
             self.assertEqual(
                 {("same-name.mkv", "path-pair-a", "Path Pair A")},
-                controller._Controller__pending_completion_file_names,
+                controller._pending_completions.snapshot().entries,
             )
             controller._Controller__local_scan_process.force_scan.assert_called_once_with(
                 "path-pair-a"
@@ -22602,7 +22654,7 @@ class TestModelUpdater(unittest.TestCase):
                     }
                 },
             )
-            self.assertEqual(entries, controller._Controller__pending_completion_file_names)
+            self.assertEqual(entries, controller._pending_completions.snapshot().entries)
             self.assertEqual(
                 [call()],
                 controller._Controller__local_scan_process.force_scan.call_args_list,
@@ -22619,7 +22671,7 @@ class TestModelUpdater(unittest.TestCase):
             {previous_entry},
             controller._Controller__prev_downloading_file_names,
         )
-        self.assertEqual(set(), controller._Controller__pending_completion_file_names)
+        self.assertEqual(set(), controller._pending_completions.snapshot().entries)
         controller._Controller__local_scan_process.force_scan.assert_not_called()
         controller._Controller__model_builder.evict_recent_live_transfer_snapshots_for_completed_file_ids \
             .assert_not_called()
@@ -22715,7 +22767,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertIsNone(published_file.eta)
         self.assertIn(
             (file_name, path_pair_id, "Movies"),
-            controller._Controller__pending_completion_file_names,
+            controller._pending_completions.snapshot().entries,
         )
         self.assertNotIn(file_id, completion_progress_field(controller, 'publications'))
         controller._Controller__local_scan_process.force_scan.assert_called_once_with(path_pair_id)
@@ -22755,7 +22807,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(99, published.transferred_size)
         self.assertEqual(99, published.download_progress)
         self.assertEqual(ModelFile.State.DOWNLOADING, published.state)
-        self.assertIn((file_name, None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn((file_name, None, None), controller._pending_completions.snapshot().entries)
         self.assertEqual(
             (99, 99),
             completion_progress_field(controller, 'counters')[file_id],
@@ -22827,7 +22879,7 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual(ModelFile.State.DOWNLOADING, published.state)
             self.assertEqual(99, published.download_progress)
             self.assertIn(file_id, completion_progress_field(controller, 'publications'))
-            self.assertIn((file_name, None, None), controller._Controller__pending_completion_file_names)
+            self.assertIn((file_name, None, None), controller._pending_completions.snapshot().entries)
             self.assertNotIn(file_id, controller._Controller__persist.stopped_file_names)
 
     def test_pending_completion_overlay_survives_matching_proofless_pair_scans(self):
@@ -22868,9 +22920,9 @@ class TestModelUpdater(unittest.TestCase):
             (pair_b, file_name): SystemFile(file_name, 80, False),
         }
         controller._Controller__prev_downloading_file_names = {(file_name, pair_a, "Pair A")}
-        controller._Controller__pending_completion_file_names = {
+        controller._pending_completions = PendingCompletions({
             (file_name, pair_a, "Pair A"),
-        }
+        })
         seed_completion_progress(controller, counters={file_id: (99, 99)})
         seed_completion_progress(controller, floor_identities={
             file_id: (running.id, running.type.value),
@@ -23197,7 +23249,7 @@ class TestModelUpdater(unittest.TestCase):
         published = controller._Controller__model.get_file(file_id)
         self.assertEqual(ModelFile.State.DEFAULT, published.state)
         self.assertIsNone(published.download_progress)
-        self.assertIn((file_name, None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn((file_name, None, None), controller._pending_completions.snapshot().entries)
         self.assertNotIn(file_id, controller._Controller__persist.stopped_file_names)
         controller._Controller__lftp.queue.assert_not_called()
         pending = [
@@ -23218,7 +23270,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertIsNone(retired.transferred_size)
         self.assertIsNone(retired.download_progress)
         self.assertEqual([], controller._Controller__active_downloading_file_names)
-        self.assertIn((file_name, None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn((file_name, None, None), controller._pending_completions.snapshot().entries)
         self.assertNotIn(file_id, controller._Controller__persist.stopped_file_names)
         controller._Controller__lftp.queue.assert_not_called()
         self.assertEqual("default", Controller._model_record_visible_state(retired))
@@ -23308,7 +23360,7 @@ class TestModelUpdater(unittest.TestCase):
                     self.assertEqual(ModelFile.State.DOWNLOADING, published.state)
                     self.assertEqual(9, published.transferred_size)
                     self.assertFalse(controller._lftp_status.idle_authoritative)
-                    self.assertNotIn(("sample.bin", None, None), controller._Controller__pending_completion_file_names)
+                    self.assertNotIn(("sample.bin", None, None), controller._pending_completions.snapshot().entries)
                     self.assertFalse(snapshot[1])
 
     def test_unsynchronized_lftp_response_preserves_updater_running_owner(self):
@@ -23345,7 +23397,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual((ModelFile.State.DOWNLOADING, 90), (published.state, published.download_progress))
         self.assertEqual([running], controller._lftp_status.rows)
         self.assertFalse(controller._lftp_status.idle_authoritative)
-        self.assertNotIn((name, None, None), controller._Controller__pending_completion_file_names)
+        self.assertNotIn((name, None, None), controller._pending_completions.snapshot().entries)
         self.assertNotIn(file_id, controller._Controller__persist.stopped_file_names)
 
     def test_unhealthy_parser_membership_does_not_retire_a_running_partial(self):
@@ -23379,7 +23431,7 @@ class TestModelUpdater(unittest.TestCase):
         published = controller._Controller__model.get_file(file_id)
         self.assertEqual(ModelFile.State.DOWNLOADING, published.state)
         self.assertEqual(90, published.download_progress)
-        self.assertNotIn((file_name, None, None), controller._Controller__pending_completion_file_names)
+        self.assertNotIn((file_name, None, None), controller._pending_completions.snapshot().entries)
         self.assertNotIn(file_id, controller._Controller__persist.stopped_file_names)
         controller._Controller__lftp.queue.assert_not_called()
 
@@ -23415,7 +23467,7 @@ class TestModelUpdater(unittest.TestCase):
         published = controller._Controller__model.get_file(file_id)
         self.assertNotEqual(ModelFile.State.DOWNLOADING, published.state)
         self.assertEqual([], controller._Controller__active_downloading_file_names)
-        self.assertNotIn((file_name, None, None), controller._Controller__pending_completion_file_names)
+        self.assertNotIn((file_name, None, None), controller._pending_completions.snapshot().entries)
 
     def test_active_scan_force_retries_at_checkpoint_cadence_with_long_scan_interval(self):
         controller = SimpleNamespace(
@@ -23722,7 +23774,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertNotIn(file_id, completion_progress_field(controller, 'counters'))
         self.assertNotIn(file_id, completion_progress_field(controller, 'overlay_ids'))
         self.assertNotIn(file_id, completion_progress_field(controller, 'publications'))
-        self.assertIn(("release", None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn(("release", None, None), controller._pending_completions.snapshot().entries)
 
     def test_completion_retirement_promotes_committed_local_only_publication(self):
         """A Local Only 100% publication protects the next incomplete candidate."""
@@ -24160,7 +24212,7 @@ class TestModelUpdater(unittest.TestCase):
             model_with_overlay(identity), identity, FailingTrace(),
         )
         self.assertEqual((90, 900), completion_progress_field(failing_controller, 'counters')[file_id])
-        self.assertIn((file_name, None, None), failing_controller._Controller__pending_completion_file_names)
+        self.assertIn((file_name, None, None), failing_controller._pending_completions.snapshot().entries)
 
         disabled_trace = BreadcrumbTraceCollector(lambda: False, max_entries=8)
         disabled_controller = self._run_completion_floor_capture(
@@ -24248,7 +24300,7 @@ class TestModelUpdater(unittest.TestCase):
             model, snapshot_identity, FailingTrace(), model_builder=builder,
         )
         self.assertEqual({}, builder.recent_live_transfer_snapshot_identities({file_id}))
-        self.assertIn((file_name, None, None), failing_controller._Controller__pending_completion_file_names)
+        self.assertIn((file_name, None, None), failing_controller._pending_completions.snapshot().entries)
 
         builder, _, _, snapshot_identity = self._completion_mirror_eviction_fixture()
         failing_controller = SimpleNamespace(
@@ -24459,7 +24511,7 @@ class TestModelUpdater(unittest.TestCase):
         # The later candidate pass still remembers the existing live overlay;
         # the failed identity-aware capture does not erase that established path.
         self.assertEqual((25, 25), completion_progress_field(controller, 'counters')[file_id])
-        self.assertIn((file_name, None, None), controller._Controller__pending_completion_file_names)
+        self.assertIn((file_name, None, None), controller._pending_completions.snapshot().entries)
         self.assertNotIn("private identity lookup sentinel", json.dumps(event))
         self.assertNotIn(file_name, json.dumps(event))
         trace.close()
@@ -24871,7 +24923,7 @@ class TestModelUpdater(unittest.TestCase):
         controller, _ = self._make_progressive_update_controller(
             None, local_scan=None, model_builder=builder, model=live_model,
         )
-        controller._Controller__pending_completion_file_names = {(file_name, None, None)}
+        controller._pending_completions = PendingCompletions({(file_name, None, None)})
         seed_completion_progress(controller, counters={file_id: (93, 930)})
         seed_completion_progress(controller, floor_identities={
             file_id: (7, LftpJobStatus.Type.PGET.value),
@@ -25113,7 +25165,7 @@ class TestModelUpdater(unittest.TestCase):
                     "transferred": root.transferred_size,
                     "local_size": root.local_size,
                     "published_identity": model.published_file_job_identity("root"),
-                    "pending": set(controller._Controller__pending_completion_file_names),
+                    "pending": set(controller._pending_completions.snapshot().entries),
                     "floors": dict(completion_progress_field(controller, 'counters')),
                     "floor_identity_ids": set(completion_progress_field(controller, 'floor_identities')),
                     "publication_ids": set(completion_progress_field(controller, 'publications')),

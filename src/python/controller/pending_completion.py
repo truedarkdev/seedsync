@@ -1,0 +1,97 @@
+"""Index pending completion subjects and their authority acknowledgements."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+
+from model import ModelFile
+
+from .completion_retirement import CompletionEntry
+
+
+@dataclass(frozen=True, slots=True)
+class PendingCompletionSnapshot:
+    entries: frozenset[CompletionEntry]
+    file_ids: frozenset[str]
+    targets: Mapping[CompletionEntry, str]
+
+
+@dataclass(slots=True)
+class _SnapshotCache:
+    value: PendingCompletionSnapshot | None = None
+
+
+class PendingCompletions:
+    """Serialize edits through the controller's existing state transactions."""
+
+    def __init__(self, entries: Iterable[CompletionEntry] = ()) -> None:
+        self._by_id: dict[str, frozenset[CompletionEntry]] = {}
+        self._cache = _SnapshotCache()
+        self._authority_rebuilt: set[str] = set()
+        self.register_retirements({entry: ModelFile.build_file_id(entry[0], entry[1]) for entry in entries})
+
+    def __bool__(self) -> bool:
+        return bool(self._by_id)
+
+    def __contains__(self, file_id: str) -> bool:
+        return file_id in self._by_id
+
+    def contains_entry(self, entry: CompletionEntry) -> bool:
+        entries = self._by_id.get(ModelFile.build_file_id(entry[0], entry[1]))
+        return entries is not None and entry in entries
+
+    def contains_scope(self, name: str, pair_id: str | None) -> bool:
+        entries = self._by_id.get(ModelFile.build_file_id(name, pair_id), ())
+        return any(entry[:2] == (name, pair_id) for entry in entries)
+
+    def snapshot(self) -> PendingCompletionSnapshot:
+        cache = self._cache
+        if cache.value is not None:
+            return cache.value
+        # A diagnostic reader can run beside a persisted lifecycle edit.
+        # Copy the index once and flatten only its immutable buckets.
+        by_id = self._by_id.copy()
+        targets = {entry: file_id for file_id, entries in by_id.items() for entry in entries}
+        cache.value = PendingCompletionSnapshot(frozenset(targets), frozenset(by_id), MappingProxyType(targets))
+        return cache.value
+
+    def add(self, entry: CompletionEntry) -> None:
+        file_id = ModelFile.build_file_id(entry[0], entry[1])
+        entries = self._by_id.get(file_id, frozenset())
+        if entry not in entries:
+            self._by_id[file_id] = entries | {entry}
+            self._cache = _SnapshotCache()
+
+    def register_retirements(self, targets: Mapping[CompletionEntry, str]) -> None:
+        """Use the canonical IDs already established by retirement selection."""
+        changed: dict[str, set[CompletionEntry]] = {}
+        for entry, file_id in targets.items():
+            original = self._by_id.get(file_id, ())
+            if entry not in original:
+                if file_id not in changed:
+                    changed[file_id] = set(original)
+                changed[file_id].add(entry)
+        if changed:
+            self._by_id.update({file_id: frozenset(entries) for file_id, entries in changed.items()})
+            self._cache = _SnapshotCache()
+        self._authority_rebuilt.difference_update(targets.values())
+
+    def discard(self, file_id: str) -> None:
+        if self._by_id.pop(file_id, None) is not None:
+            self._cache = _SnapshotCache()
+        self.invalidate_authority(file_id)
+
+    def authority_rebuilt(self, file_id: str) -> bool:
+        return file_id in self._authority_rebuilt
+
+    def acknowledge_authority(self, file_id: str) -> None:
+        if file_id in self._by_id:
+            self._authority_rebuilt.add(file_id)
+
+    def invalidate_authority(self, file_id: str) -> None:
+        self._authority_rebuilt.discard(file_id)
+
+    def authority_snapshot(self) -> frozenset[str]:
+        return frozenset(self._authority_rebuilt)

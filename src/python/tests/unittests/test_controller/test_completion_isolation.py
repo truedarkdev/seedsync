@@ -10,6 +10,7 @@ from lftp import LftpJobStatus
 from datetime import datetime
 from unittest.mock import patch
 from common.path_pair import PathPair
+from controller.pending_completion import PendingCompletions
 from controller import placement_completion, placement_publication, stage_publication
 from controller.controller import Controller, _MoveMutationTracker
 import controller.model_updater as updater_module
@@ -238,7 +239,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
     assert old.active_progress_overlays_snapshot()=={}
     assert old.published_file_with_job_identity(file_id)[1] is None
     controller._Controller__prev_downloading_file_names={(name,pair,None)}
-    controller._Controller__pending_completion_file_names=set()
+    controller._pending_completions=PendingCompletions()
     entered=queue.Queue();release=threading.Event();release_early=threading.Event()
     original_scan=SystemScanner.scan_single_if_present
     def block(system_scanner,candidate):
@@ -452,7 +453,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
             ModelUpdater(controller)._handle_lftp_completion_detection([],True,retired_job_identities=retired,
                 lftp_status_poll_authoritative=True,lftp_status_snapshot_fresh=True,lftp_status_poll_healthy=True,
                 lftp_status_source='fresh_healthy')
-            assert (name,pair,None) in controller._Controller__pending_completion_file_names
+            assert (name,pair,None) in controller._pending_completions.snapshot().entries
             assert file_id not in completion_progress_field(controller, 'publications')
             # Keep the full local scanner blocked on the earlier sibling:
             # the selected root has not been observed by that scanner.

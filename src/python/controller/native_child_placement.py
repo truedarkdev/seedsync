@@ -11,7 +11,7 @@ import os
 import posixpath
 import stat
 from threading import Event, Lock, Thread
-from typing import TYPE_CHECKING, Callable, ContextManager, Generic, Iterator, Literal, TypeVar
+from typing import TYPE_CHECKING, AbstractSet, Callable, ContextManager, Generic, Iterator, Literal, TypeVar
 
 from model import ModelFile
 
@@ -716,7 +716,7 @@ class NativeChildRecovery(Generic[_Authority]):
             if PlacementCommandScope.retry(plan.root, pair, paths).overlaps_path(file_id):
                 self.finish_merge_plan(pair, plan)
 
-    def retain_merge_plans(self, pending: set[str]) -> None:
+    def retain_merge_plans(self, pending: AbstractSet[str]) -> None:
         if not self._merge_plans:
             return
         busy = {(attempt.scope.pair_id, attempt.scope.root) for attempt in self._attempts.values()}

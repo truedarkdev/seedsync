@@ -25,7 +25,7 @@ from types import SimpleNamespace
 from enum import Enum
 from threading import Lock
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Iterable, Mapping, Optional, Sequence, TYPE_CHECKING, cast
+from typing import AbstractSet, Callable, Iterable, Mapping, Optional, Sequence, TYPE_CHECKING, cast
 
 from common import Constants
 from common.breadcrumb_trace import model_trace_enabled as _breadcrumb_effectively_enabled
@@ -387,7 +387,7 @@ def _record_selected_root_scan_join(
         roots = getattr(scan, "files", None)
         if type(session_token) is not str or not session_token or type(generation) is not int or \
                 generation < 0 or not isinstance(roots, (list, tuple)) or \
-                not isinstance(pending_targets, (set, list, tuple)):
+                not isinstance(pending_targets, (set, frozenset, list, tuple)):
             return
         completed = getattr(scan, "completed_path_pair_ids", set())
         scanned = getattr(scan, "scanned_path_pair_ids", set())
@@ -1018,7 +1018,7 @@ def _completion_job_correlation(value: object) -> Optional[str]:
     return opaque_trace_correlation("{}:{}".format(identity[0], identity[1])) if identity else None
 
 
-def _pending_regular_retirement_current(controller: object, file_id: str, record: object) -> bool:
+def _pending_regular_retirement_current(controller: "Controller", file_id: str, record: object) -> bool:
     """Validate a transient exact-job binding against current owner/config state."""
     if not isinstance(record, tuple) or len(record) != 9 or record[0] != file_id:
         return False
@@ -1027,8 +1027,7 @@ def _pending_regular_retirement_current(controller: object, file_id: str, record
             type(identity[0]) is not int or identity[0] < 0 or identity[1] != "pget" or \
             not isinstance(retired_at, datetime) or type(epoch) is not int:
         return False
-    pending = getattr(controller, "_Controller__pending_completion_file_names", ())
-    if not any(entry[0] == name and entry[1] == pair_id for entry in pending):
+    if not controller._pending_completions.contains_scope(name, pair_id):
         return False
     epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
     if not isinstance(epochs, dict) or epochs.get(file_id, 0) != epoch or \
@@ -4810,17 +4809,12 @@ class ModelUpdater:
                     retirements.pop(file_id, None)
                     getattr(controller, "_Controller__pending_regular_proofs", {}).pop(file_id, None)
         progress = controller._Controller__pending_completion_progress
-        pending_ids = {
-            ModelFile.build_file_id(file_name, path_pair_id)
-            for file_name, path_pair_id, _ in getattr(
-                controller, "_Controller__pending_completion_file_names", set(),
-            )
-        }
+        pending = controller._pending_completions
         for status in statuses:
             if status.state not in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
                 continue
             file_id = getattr(status, "file_id", None)
-            if file_id not in pending_ids:
+            if file_id not in pending:
                 continue
             record = progress.record(file_id)
             retired_identity = record.floor_identity
@@ -4933,7 +4927,7 @@ class ModelUpdater:
             model: Model,
             markers: set[str],
             active_model_ids: set[str],
-            pending_ids: set[str],
+            pending_ids: AbstractSet[str],
             path_pair_ids: set[str],
     ) -> set[str]:
         present: set[str] = set()
@@ -5211,7 +5205,7 @@ class ModelUpdater:
                     local_scan_forced=True,
                     file_id=file_id,
                 )
-            controller._Controller__pending_completion_file_names.update(pending)
+            controller._pending_completions.register_retirements(pending)
             # Exact retired job authority is independent of whether a UI floor
             # or overlay happened to be available at this transition.
             retirements = getattr(controller, "_Controller__pending_regular_retirements", None)
@@ -5239,11 +5233,6 @@ class ModelUpdater:
                         continue
                     retirements[file_id] = (file_id, name, pair_id, identity, datetime.now(), epoch,
                                             final_root, staging_root, getattr(controller, "_Controller__path_pair_refresh_generation", None))
-            pending_authority_rebuild_ids = getattr(
-                controller, "_Controller__pending_completion_authority_rebuild_ids", None,
-            )
-            if isinstance(pending_authority_rebuild_ids, set):
-                pending_authority_rebuild_ids.difference_update(completed_file_ids)
             live_model = getattr(controller, "_Controller__model", None)
             overlay_snapshot_reader = getattr(live_model, "active_progress_overlays_snapshot", None)
             live_overlay_snapshot: dict[str, ActiveProgressOverlay] = {}
@@ -5761,6 +5750,7 @@ class ModelUpdater:
         persist = controller._Controller__persist
         model = controller._Controller__model
         completion_progress = controller._Controller__pending_completion_progress
+        pending_completions = controller._pending_completions
         previous_scan_authority_snapshot = getattr(
             controller, "_Controller__scan_authority_snapshot", {}
         )
@@ -5786,8 +5776,7 @@ class ModelUpdater:
                     or file.complete_local_coverage or not file.local_size
                     or model_record_visible_state(previous) != "moving"
                     or _copy_publication_source(previous) != _copy_publication_source(file)
-                    or (file.name, file.path_pair_id, file.path_pair_name)
-                    not in controller._Controller__pending_completion_file_names
+                    or not pending_completions.contains_entry((file.name, file.path_pair_id, file.path_pair_name))
                     or (latest_remote_scan is not None and not progressive_mode)
                     or (file.path_pair_id, file.name) in progressive_remote_delta_keys
                     or controller._Controller__is_explicitly_stopped(file.full_path, file.path_pair_id)):
@@ -5854,19 +5843,9 @@ class ModelUpdater:
             controller._Controller__pending_auto_purge_file_ids = set()
         if not hasattr(controller, "_Controller__prev_downloading_file_names"):
             controller._Controller__prev_downloading_file_names = set()
-        if not hasattr(controller, "_Controller__pending_completion_file_names"):
-            controller._Controller__pending_completion_file_names = set()
-        if not hasattr(controller, "_Controller__pending_completion_authority_rebuild_ids"):
-            controller._Controller__pending_completion_authority_rebuild_ids = set()
         controller._final_moves.awaiting_scan.intersection_update(persist.final_move_succeeded_file_names)
-        pending_completion_ids = {
-            ModelFile.build_file_id(file_name, path_pair_id)
-            for file_name, path_pair_id, _ in controller._Controller__pending_completion_file_names
-        }
+        pending_completion_ids = pending_completions.snapshot().file_ids
         completion_progress.prune(pending_completion_ids)
-        controller._Controller__pending_completion_authority_rebuild_ids.intersection_update(
-            pending_completion_ids
-        )
         if not hasattr(controller, "_root_retries"):
             controller._root_retries = RootMoveRetries()
         if not hasattr(controller, "_Controller__move_attempt_reservations"):
@@ -6004,7 +5983,7 @@ class ModelUpdater:
             record_reconciliation(
                 getattr(getattr(controller, "_Controller__context", None), "breadcrumb_trace", None),
                 scan, latest_local_scan, latest_remote_scan,
-                controller._Controller__pending_completion_file_names,
+                pending_completions.snapshot().entries,
                 controller._final_moves.published,
                 controller._final_moves.awaiting_scan,
             )
@@ -6353,9 +6332,6 @@ class ModelUpdater:
             try:
                 if route not in {"progressive_root", "active_delta", "full_diff"}:
                     route = "unknown"
-                pending_entries = getattr(
-                    controller, "_Controller__pending_completion_file_names", None,
-                )
                 record = completion_progress.record(file.file_id)
                 def matches(candidate: object) -> Optional[bool]:
                     valid_candidate = isinstance(candidate, tuple) and len(candidate) == 2 and \
@@ -6366,9 +6342,7 @@ class ModelUpdater:
                         isinstance(identity[1], str) and bool(identity[1])
                     return candidate == identity if valid_candidate and valid_identity else None
 
-                pending = None
-                if isinstance(pending_entries, (set, frozenset)):
-                    pending = (file.name, file.path_pair_id, file.path_pair_name) in pending_entries
+                pending = pending_completions.contains_entry((file.name, file.path_pair_id, file.path_pair_name))
                 floor_present = record.counters is not None
                 floor_identity_match = matches(record.floor_identity)
                 publication = record.publication
@@ -6396,12 +6370,6 @@ class ModelUpdater:
             except Exception:
                 return None
 
-        def pending_completion_file_ids() -> set[str]:
-            return {
-                ModelFile.build_file_id(file_name, path_pair_id)
-                for file_name, path_pair_id, _ in controller._Controller__pending_completion_file_names
-            }
-
         def diagnostic_target_root_ids(
                 extra_ids: object = (), *, root_proof: bool = False,
                 current_active_ids: Optional[Iterable[str]] = None,
@@ -6420,7 +6388,7 @@ class ModelUpdater:
                     )
                 intents = getattr(controller, "_Controller__deferred_queue_intents", None)
                 return sample_update_roots(
-                    pending_completion_file_ids(), current_active_ids, pre_poll_active_lftp_file_ids,
+                    pending_completions.snapshot().file_ids, current_active_ids, pre_poll_active_lftp_file_ids,
                     intents.keys() if isinstance(intents, Mapping) else (), extra_ids,
                     (file_id for file_id, _ in current_local_scan_root_targets()),
                     final_pairs=scoped_final_pair_ids, local=joint_local_files, remote=joint_remote_files,
@@ -6440,7 +6408,7 @@ class ModelUpdater:
             provenance = record.provenance()
             if floor is None and provenance.invalidated:
                 return "invalidated", False
-            pending = file_id in pending_completion_file_ids()
+            pending = file_id in pending_completions
             committed = pending and provenance.committed
             presentation = pending and (committed or record.overlay_sourced)
             stored = floor is not None
@@ -6756,7 +6724,7 @@ class ModelUpdater:
         controller._Controller__set_active_scanner_files(
             controller._Controller__active_downloading_file_names
             + controller._Controller__active_extracting_file_names
-            + list(controller._Controller__pending_completion_file_names)
+            + list(pending_completions.snapshot().entries)
         )
         self._force_active_scan_for_stoppability(
             controller._Controller__active_downloading_file_names,
@@ -6903,7 +6871,7 @@ class ModelUpdater:
             if not remote_scan_failed:
                 _record_selected_root_scan_join(
                     controller, latest_remote_scan, side="remote",
-                    pending_targets=controller._Controller__pending_completion_file_names,
+                    pending_targets=pending_completions.snapshot().entries,
                 )
             if _controller_breadcrumb_effectively_enabled(controller, "scan.result", "info"):
                 controller._Controller__record_breadcrumb(
@@ -6970,7 +6938,7 @@ class ModelUpdater:
                     )
                     _record_selected_root_scan_join(
                         controller, latest_local_scan, side="local",
-                        pending_targets=controller._Controller__pending_completion_file_names,
+                        pending_targets=pending_completions.snapshot().entries,
                         local_scan_mode="legacy", accepted_local_roots=accepted_local_files,
                         selected_root_targets=current_local_scan_root_targets(),
                     )
@@ -7101,8 +7069,7 @@ class ModelUpdater:
                         pair_remote_sources = [file for file in joint_remote_files if file.path_pair_id == pair_id]
                         try:
                             pair_target_ids = {
-                                ModelFile.build_file_id(name, target_pair)
-                                for name, target_pair, _ in controller._Controller__pending_completion_file_names
+                                file_id for (_, target_pair, _), file_id in pending_completions.snapshot().targets.items()
                                 if target_pair == pair_id
                             }
                             pair_target_ids.update(
@@ -7237,7 +7204,7 @@ class ModelUpdater:
                         controller, latest_active_scan,
                         pre_poll_targets=pre_poll_active_scan_targets,
                         pre_poll_targets_incomplete=pre_poll_active_scan_targets_incomplete,
-                        pending_targets=controller._Controller__pending_completion_file_names,
+                        pending_targets=pending_completions.snapshot().entries,
                         active_files=active_scan_files,
                         setter_succeeded=succeeded,
                         poll_correlation=lftp_status_poll_correlation,
@@ -7482,19 +7449,10 @@ class ModelUpdater:
         # change while the candidate is being built, and acknowledging the
         # wake early would suppress the one later build that sees its stable
         # authority snapshot.
+        pending_snapshot = pending_completions.snapshot()
         current_pending_completion_pairs = {
-            ModelFile.build_file_id(file_name, path_pair_id): path_pair_id
-            for file_name, path_pair_id, _ in controller._Controller__pending_completion_file_names
+            pending_snapshot.targets[entry]: entry[1] for entry in pending_snapshot.entries
         }
-        current_pending_completion_ids = set(current_pending_completion_pairs)
-        pending_authority_rebuild_ids = getattr(
-            controller, "_Controller__pending_completion_authority_rebuild_ids", set()
-        )
-        if not isinstance(pending_authority_rebuild_ids, set):
-            pending_authority_rebuild_ids = set()
-            controller._Controller__pending_completion_authority_rebuild_ids = \
-                pending_authority_rebuild_ids
-        pending_authority_rebuild_ids.intersection_update(current_pending_completion_ids)
 
         reconciled_local_path_pair_ids = set(getattr(
             controller, "_Controller__reconciled_local_path_pair_ids", set()
@@ -7649,28 +7607,27 @@ class ModelUpdater:
             try:
                 pending_file = model.get_file(file_id)
             except ModelError:
-                pending_authority_rebuild_ids.discard(file_id)
+                pending_completions.invalidate_authority(file_id)
                 record_pending_completion_authority_wake(file_id, "blocked", "model_missing")
                 continue
             decision, _ = read_pending_authority(pending_file, file_id)
             if decision.blocker is not None:
-                pending_authority_rebuild_ids.discard(file_id)
+                pending_completions.invalidate_authority(file_id)
                 record_pending_completion_authority_wake(file_id, "blocked", decision.blocker.value[0], pending_file)
                 continue
             if controller._Controller__is_explicitly_stopped(pending_file.full_path, pending_file.path_pair_id):
-                pending_authority_rebuild_ids.discard(file_id)
+                pending_completions.invalidate_authority(file_id)
                 record_pending_completion_authority_wake(file_id, "blocked", "explicit_stop")
                 continue
             preparation_ready = callable(take_copy_ready) and take_copy_ready(path_pair_id, file_id) is True
-            if file_id not in pending_authority_rebuild_ids or preparation_ready:
+            if not pending_completions.authority_rebuilt(file_id) or preparation_ready:
                 record_pending_completion_authority_wake(
                     file_id, "wake_allowed", "authority_available", pending_file
                     if pending_file.path_pair_id not in reconciled_local_path_pair_ids else None,
                 )
                 authority_wake_ids.add(file_id)
         scoped_pending_completion_ids = {
-            ModelFile.build_file_id(file_name, path_pair_id)
-            for file_name, path_pair_id, _ in controller._Controller__pending_completion_file_names
+            file_id for (_, path_pair_id, _), file_id in pending_completions.snapshot().targets.items()
             if path_pair_id in scoped_final_pair_ids
         } if scoped_final_pair_ids else set()
         pending_wake_covered_by_pair_candidate = bool(scoped_pending_completion_ids) and \
@@ -7839,10 +7796,7 @@ class ModelUpdater:
                 status.file_id for status in (lftp_statuses or [])
                 if status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
             }
-            protected_file_ids.update(
-                ModelFile.build_file_id(file_name, path_pair_id)
-                for file_name, path_pair_id, _ in controller._Controller__pending_completion_file_names
-            )
+            protected_file_ids.update(pending_completions.snapshot().file_ids)
             protected_file_ids.update(
                 model_marker_ids(
                     persist.stopped_file_names,
@@ -7940,7 +7894,7 @@ class ModelUpdater:
                 ):
                     return
                 publication = StructuralRootInstall(model)
-                pending = pending_completion_file_ids() if after_full_build else set()
+                pending = pending_completions.snapshot().file_ids if after_full_build else set()
                 partial_file_ids = selected_root_membership(partial_model, delta_file_ids)
                 model_file_ids = selected_root_membership(model, delta_file_ids)
 
@@ -8100,7 +8054,7 @@ class ModelUpdater:
             pair_safe = pair_build.path_pair_id is not None and \
                 not retired_final_folder_file_ids and \
                 (bool(getattr(controller, "_Controller__startup_recovery_done", False)) or
-                 bool(getattr(controller, "_Controller__pending_completion_file_names", set()))) and \
+                 bool(pending_completions)) and \
                 callable(pair_authorizer) and callable(pair_adopter)
 
             if pair_safe:
@@ -8629,9 +8583,7 @@ class ModelUpdater:
             not (scan_plan.final and scan_plan.required) and \
             (bool(active_only_change()) or (
                 unknown_overlay_only and not fresh_healthy_status
-            )) and not bool(
-                getattr(controller, "_Controller__pending_completion_file_names", set())
-            ) and not _pending_queue_attempts(controller) and \
+            )) and not pending_completions and not _pending_queue_attempts(controller) and \
             overlay_admission_outcome != "status_identity"
         full_build_triggered = bool(retired_final_folder_file_ids) or candidate_lifecycle_triggered or \
             late_older_overlay_reconciliation_required or (
@@ -8657,7 +8609,7 @@ class ModelUpdater:
                 selected_pending_join = {
                     "poll": lftp_status_poll_correlation,
                     "pending_present": private_observation.contains_pending(
-                        selected_pending, controller._Controller__pending_completion_file_names,
+                        selected_pending, pending_completions.snapshot().entries,
                     ),
                     "full_build": full_build_triggered,
                     "candidate_scope": "global" if authoritative_pair_build is None else
@@ -8713,9 +8665,10 @@ class ModelUpdater:
         completion_trace_enabled = self._completion_gate_trace_enabled()
         completion_transition_warning_enabled = self._completion_gate_trace_enabled("warning")
         if not full_build_triggered and completion_trace_enabled:
-            for file_name, path_pair_id, _ in controller._Controller__pending_completion_file_names:
+            pending_view = pending_completions.snapshot()
+            for entry in pending_view.entries:
                 self._record_completion_gate_breadcrumb(
-                    ModelFile.build_file_id(file_name, path_pair_id),
+                    pending_view.targets[entry],
                     "completion_gate_build_deferred",
                     {"build_ran": False, "reason": "no_model_build"},
                     poll_correlation=lftp_status_poll_correlation,
@@ -9250,7 +9203,7 @@ class ModelUpdater:
                 try:
                     pending_file = new_model.get_file(file_id)
                 except ModelError:
-                    pending_authority_rebuild_ids.discard(file_id)
+                    pending_completions.invalidate_authority(file_id)
                     if trace_pending_decision or file_id == selected_pending_id:
                         record_authority(
                             "authority", "skipped", "model_missing", "model_lookup",
@@ -9260,7 +9213,7 @@ class ModelUpdater:
                     pending_file, file_id, journal_recovery=file_id in retirement_recovery_ids,
                 )
                 if authority.blocker is not None:
-                    pending_authority_rebuild_ids.discard(file_id)
+                    pending_completions.invalidate_authority(file_id)
                     if trace_pending_decision or file_id == selected_pending_id:
                         _, reason, proof = authority.blocker.value
                         record_authority("authority", "skipped", reason, proof)
@@ -9272,7 +9225,7 @@ class ModelUpdater:
                 # separate physical-move gates. Otherwise an authoritative
                 # but incomplete staging tree would request a rebuild on
                 # every quiet update instead of waiting for fresh scan input.
-                pending_authority_rebuild_ids.add(file_id)
+                pending_completions.acknowledge_authority(file_id)
                 # A journal replaces only physical staging proof. All current
                 # pair, scanner, idle and owner authority above remains required;
                 # the move itself validates exact roots/Final/claim under its
@@ -9361,7 +9314,7 @@ class ModelUpdater:
             ), closing(moves):
 
                 def discard_pending_completion_file(file_id: str) -> None:
-                    controller._discard_pending_completion_admission(file_id)
+                    pending_completions.discard(file_id)
                     self._clear_pending_completion_progress_floor(controller, file_id)
 
                 def pending_folder_path_evidence(file: ModelFile) -> tuple[bool, bool]:
@@ -9433,7 +9386,7 @@ class ModelUpdater:
                     return None
 
                 def remember_pending_completion_floor(file: ModelFile) -> None:
-                    if file.file_id not in pending_completion_file_ids():
+                    if file.file_id not in pending_completions:
                         return
                     if completion_progress.record(file.file_id).invalidated:
                         return
@@ -9455,7 +9408,7 @@ class ModelUpdater:
                     if path_pair_name is None:
                         path_pair = controller._Controller__get_path_pair(file.path_pair_id)
                         path_pair_name = getattr(path_pair, "name", None)
-                    controller._Controller__pending_completion_file_names.add((
+                    pending_completions.add((
                         file.name,
                         file.path_pair_id,
                         path_pair_name,
@@ -9673,7 +9626,7 @@ class ModelUpdater:
                     controller._root_retries.reset(file.file_id)
                     self._clear_pending_completion_progress_floor(controller, file.file_id)
                     terminalized_collision_file_ids.add(file.file_id)
-                    controller._Controller__pending_completion_file_names.add((
+                    pending_completions.add((
                         file.name,
                         file.path_pair_id,
                         file.path_pair_name,
@@ -9701,7 +9654,7 @@ class ModelUpdater:
                 # this normal model build, not every root or a rebuilt
                 # effective-local tree per candidate, before diffing so the
                 # MOVE_FAILED mutation itself becomes visible to listeners.
-                pending_file_ids = pending_completion_file_ids()
+                pending_file_ids = pending_completions.snapshot().file_ids
                 terminalizable_collision_file_ids = candidate_terminalizable_collision_file_ids()
                 terminal_collision_candidate_ids = {
                     file_id for file_id in pending_file_ids.union(
@@ -9769,7 +9722,7 @@ class ModelUpdater:
                 # transfer.  Release only that exact pending transaction
                 # before diffing, so a retained Builder PGET snapshot cannot
                 # repaint it as live progress after the release decision.
-                for pending_file_id in pending_completion_file_ids():
+                for pending_file_id in pending_completions.snapshot().file_ids:
                     provenance = self._pending_completion_provenance(controller, pending_file_id)
                     if not candidate_has_resumable_checkpoint(pending_file_id, provenance):
                         continue
@@ -9853,7 +9806,7 @@ class ModelUpdater:
                         diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF_CONSTRUCTION,
                 ):
                     model_diff = ModelDiffUtil.diff_models(model, new_model)
-                pending_candidate_file_ids = pending_completion_file_ids()
+                pending_candidate_file_ids = pending_completions.snapshot().file_ids
                 diff_file_ids = {
                     candidate.file_id
                     for diff in model_diff
@@ -9947,7 +9900,7 @@ class ModelUpdater:
                         retirement_file = new_model.get_file(retirement_file_id)
                     except ModelError:
                         continue
-                    controller._Controller__pending_completion_file_names.add((
+                    pending_completions.add((
                         retirement_file.name, retirement_file.path_pair_id, retirement_file.path_pair_name,
                     ))
 
@@ -9965,7 +9918,7 @@ class ModelUpdater:
                         restart_file = new_model.get_file(file_id)
                     except ModelError:
                         continue
-                    controller._Controller__pending_completion_file_names.add((
+                    pending_completions.add((
                         restart_file.name,
                         restart_file.path_pair_id,
                         restart_file.path_pair_name,
@@ -10005,8 +9958,7 @@ class ModelUpdater:
                         and new_file.state == ModelFile.State.DEFAULT
                         and (
                             new_file.complete_local_coverage is False
-                            or (new_file.name, new_file.path_pair_id, new_file.path_pair_name)
-                            in getattr(controller, "_Controller__pending_completion_file_names", set())
+                            or pending_completions.contains_entry((new_file.name, new_file.path_pair_id, new_file.path_pair_name))
                         )
                     )
                     if publication_probe_candidate:
@@ -10028,8 +9980,7 @@ class ModelUpdater:
                         isinstance(new_file, ModelFile) and new_file.parent is None and new_file.is_dir
                         and new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None
                         and candidate_lifecycle_allows(new_file.file_id)
-                        and (new_file.name, new_file.path_pair_id, new_file.path_pair_name)
-                        in controller._Controller__pending_completion_file_names
+                        and pending_completions.contains_entry((new_file.name, new_file.path_pair_id, new_file.path_pair_name))
                         and new_file.file_id not in retirement_recovery_ids
                     )
                     staging_directory, folder_absent = (
@@ -10076,8 +10027,7 @@ class ModelUpdater:
                     if diff.change in (ModelDiff.Change.ADDED, ModelDiff.Change.UPDATED) and \
                             isinstance(new_file, ModelFile) and new_file.parent is None and \
                             candidate_lifecycle_allows(new_file.file_id) and \
-                            (new_file.name, new_file.path_pair_id, new_file.path_pair_name) in \
-                            controller._Controller__pending_completion_file_names and \
+                            pending_completions.contains_entry((new_file.name, new_file.path_pair_id, new_file.path_pair_name)) and \
                             not new_file.explicitly_stopped and \
                             not new_file.final_move_succeeded and \
                             new_file.file_id not in persist.final_move_succeeded_file_names and \
@@ -10158,14 +10108,7 @@ class ModelUpdater:
                             file_id = new_file.file_id
                             if not isinstance(published_after, ModelFile):
                                 raise ModelError("Published root is unavailable")
-                            pending_entries = getattr(
-                                controller, "_Controller__pending_completion_file_names", set(),
-                            )
-                            pending = (
-                                new_file.name,
-                                new_file.path_pair_id,
-                                new_file.path_pair_name,
-                            ) in pending_entries
+                            pending = pending_completions.contains_entry((new_file.name, new_file.path_pair_id, new_file.path_pair_name))
                             record = completion_progress.record(file_id)
                             floor = record.counters
                             provenance = record.provenance()
@@ -10237,14 +10180,14 @@ class ModelUpdater:
                         diff.change == ModelDiff.Change.REMOVED
                         and old_file is not None
                         and latest_local_scan is not None
-                        and old_file.file_id in pending_completion_file_ids()
+                        and old_file.file_id in pending_completions
                     ):
                         discard_pending_completion_file(old_file.file_id)
 
                     completion_proved = False
                     completion_reason = "not_pending"
                     completion_candidate = new_file is not None and \
-                        new_file.file_id in pending_completion_file_ids() and \
+                        new_file.file_id in pending_completions and \
                         (old_file is not None or moves.pre_admitted(new_file.file_id))
                     try:
                         explicitly_stopped = completion_candidate and \
@@ -10352,7 +10295,7 @@ class ModelUpdater:
                     if (
                         new_file is not None
                         and not completion_proved
-                        and new_file.file_id not in pending_completion_file_ids()
+                        and new_file.file_id not in pending_completions
                     ):
                         if (
                             diff.change == ModelDiff.Change.ADDED
@@ -10382,8 +10325,12 @@ class ModelUpdater:
                 # A pending file often has no subsequent model diff. Drive its
                 # initial attempt and retry budget from the durable pending
                 # identity instead of relying on incidental scan changes.
-                for file_name, path_pair_id, _ in list(controller._Controller__pending_completion_file_names):
-                    file_id = ModelFile.build_file_id(file_name, path_pair_id)
+                lifecycle_snapshot = pending_completions.snapshot()
+                for entry in lifecycle_snapshot.entries:
+                    file_name, path_pair_id, _ = entry
+                    file_id = lifecycle_snapshot.targets[entry]
+                    if file_id not in pending_completions:
+                        continue
                     if selected_pending_join is not None and file_id == selected_pending_id:
                         selected_pending_join["candidate_visited"] = True
                         selected_pending_join["pre_admitted"] = bool(selected_pending_join["pre_admitted"]) or \
@@ -10502,7 +10449,7 @@ class ModelUpdater:
                         enabled_path_pair_ids &= set(
                             getattr(latest_local_scan, "completed_path_pair_ids", set())
                         )
-                    pending_ids = pending_completion_file_ids()
+                    pending_ids = pending_completions.snapshot().file_ids
                     lifecycle_marker_ids = set(persist.downloaded_file_names)
                     lifecycle_marker_ids.update(getattr(persist, "downloaded_timestamps", {}))
                     lifecycle_marker_ids.update(persist.final_move_succeeded_file_names)
@@ -10835,7 +10782,7 @@ class ModelUpdater:
             selected_pending_id = selected_pending[0]
             with private_observation.observe_phase(selected_pending_id, "terminal_pending_outcome"):
                 selected_pending_join["pending_after"] = private_observation.contains_pending(
-                    selected_pending, controller._Controller__pending_completion_file_names,
+                    selected_pending, pending_completions.snapshot().entries,
                 )
                 selected_pending_join["move_reserved"] = selected_pending_id in getattr(
                     controller, "_Controller__move_attempt_reservations", set())
@@ -10856,7 +10803,7 @@ class ModelUpdater:
                 published = controller._Controller__model.published_file(terminal_target)
                 state = getattr(published, "state", None)
                 serialized_state = MODEL_FILE_STATE_NAMES.get(state)
-                pending = controller._Controller__pending_completion_file_names
+                pending = pending_completions.snapshot().entries
                 reservations = getattr(controller, "_Controller__move_attempt_reservations", set())
                 private_observation.emit_terminal(terminal_target, "publication", {
                     "build_kind": lifecycle_publication_build_kind,
@@ -11036,7 +10983,7 @@ class ModelUpdater:
             if progressive_mode and local_root_source_adoption_succeeded:
                 _record_selected_root_scan_join(
                     controller, latest_local_scan, side="local",
-                    pending_targets=controller._Controller__pending_completion_file_names,
+                    pending_targets=pending_completions.snapshot().entries,
                     local_scan_mode="progressive", accepted_local_roots=local_root_sources,
                     local_source=model_builder.get_local_source_root,
                     selected_root_targets=current_local_scan_root_targets() if latest_local_scan is not None else (),
@@ -11371,15 +11318,9 @@ class ModelUpdater:
                         getattr(status, "path_pair_id", None),
                         "active_GET_PGET",
                     )
-                pending_completion_subjects = getattr(
-                    controller, "_Controller__pending_completion_file_names", set(),
-                )
                 try:
-                    for pending_entry in tuple(pending_completion_subjects):
-                        if isinstance(pending_entry, tuple) and len(pending_entry) == 3:
-                            add_candidate_subject(
-                                pending_entry[0], pending_entry[1], "pending_completion",
-                            )
+                    for name, pair_id, _ in controller._pending_completions.snapshot().entries:
+                        add_candidate_subject(name, pair_id, "pending_completion")
                 except Exception:
                     pass
 
