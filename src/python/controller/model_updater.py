@@ -98,6 +98,7 @@ from .retirement_trace import Outcome as RetirementOutcome
 from .root_move_retries import RootMoveRetries
 from .archive_trace import ArchiveTrace
 from .child_reconciliation import ChildReconciliation
+from .child_trace import ChildTrace, ChildTraceHistory
 from .active_progress_trace import ActiveProgressTrace
 from . import poll_trace
 from .active_progress_publication import (
@@ -115,7 +116,7 @@ from .extract import ExtractCompletedResult, ExtractFailedResult, ExtractStatus
 from .final_folder_presentation import ChildScanWait, FinalFolderPresentationHolds
 from .bounded_render import OrdinaryLocalAdditionRender
 from .child_finalization import (
-    ChildFinalizationCandidate, active_child_transfers, normalize_child_candidates,
+    active_child_transfers, normalize_child_candidates,
 )
 from .lftp_status_intake import (
     LftpStatusObservation, observe_status_poll, positive_running_mirror_identity,
@@ -1960,110 +1961,6 @@ def details_state_is_active(status: object) -> bool:
     return state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
 
 
-_CHILD_FINALIZATION_TRACE_CATEGORY = "finalization.child"
-_CHILD_FINALIZATION_TRACE_SCHEMA = "finalization_child.v1"
-_CHILD_FINALIZATION_TRACE_COUNT_LIMIT = 4096
-_CHILD_FINALIZATION_TRACE_MAX_EPOCH = 2_147_483_647
-_CHILD_FINALIZATION_RESULT_NAMES = frozenset({
-    "completed", "already_completed", "deferred", "failed",
-    "no_move_applicable", "conflict", "exception", "unknown",
-})
-_CHILD_FINALIZATION_RESULT_REASONS = {
-    "completed": "move_completed",
-    "already_completed": "destination_already_present",
-    "deferred": "move_deferred",
-    "failed": "move_failed",
-    "no_move_applicable": "no_move_applicable",
-    "conflict": "destination_conflict",
-    "exception": "dispatch_exception",
-    "unknown": "unexpected_result",
-}
-
-
-def _bounded_child_finalization_count(value: object) -> int:
-    if type(value) is not int:
-        return 0
-    return max(0, min(value, _CHILD_FINALIZATION_TRACE_COUNT_LIMIT))
-
-
-def _bounded_child_finalization_epoch(value: object) -> Optional[int]:
-    """Return only a finite non-negative scan/reconciliation epoch."""
-    if type(value) is not int or value < 0:
-        return None
-    return min(value, _CHILD_FINALIZATION_TRACE_MAX_EPOCH)
-
-
-def _child_finalization_trace_result(result: object) -> str:
-    result_name = getattr(result, "name", None)
-    if isinstance(result_name, str):
-        result_name = result_name.lower()
-        if result_name in _CHILD_FINALIZATION_RESULT_NAMES:
-            return result_name
-    return "unknown"
-
-
-def _child_finalization_trace_identity(file_id: str) -> Optional[str]:
-    try:
-        return opaque_trace_correlation(file_id)
-    except Exception:
-        return None
-
-
-def _child_finalization_monotonic_ns() -> Optional[int]:
-    """Read a source clock for child-finalization diagnostics, fail-isolated."""
-    try:
-        value = time.monotonic_ns()
-        return value if type(value) is int and value >= 0 else None
-    except Exception:
-        return None
-
-
-def _child_finalization_trace_flow_id(child_identity: Optional[str]) -> Optional[str]:
-    """Return the exact opaque flow value used by child-finalization events."""
-    return None if child_identity is None else "child:{}".format(child_identity)
-
-
-def _record_child_finalization_breadcrumb(
-        controller: object,
-        message: str,
-        details_factory: Callable[[], dict[str, object]],
-        *,
-        level: str,
-        child_identity: Optional[str] = None,
-        trace_scope: str = "flow",
-) -> None:
-    """Record bounded child-finalization evidence without affecting dispatch."""
-    if not _controller_breadcrumb_effectively_enabled(
-            controller, _CHILD_FINALIZATION_TRACE_CATEGORY, level,
-    ):
-        return
-    recorder = getattr(controller, "_Controller__record_breadcrumb", None)
-    if not callable(recorder):
-        return
-    try:
-        # The gate deliberately precedes payload construction and correlation
-        # so disabled child tracing does not do diagnostic-only work.
-        details = details_factory()
-        corr_id = "child:aggregate" if child_identity is None else "child:{}".format(child_identity)
-        recorder(
-            stage="finalization_child",
-            message=message,
-            details=details,
-            event_type="state_transition",
-            category=_CHILD_FINALIZATION_TRACE_CATEGORY,
-            level=level,
-            corr_id=corr_id,
-            flow_id=corr_id if child_identity is not None else None,
-            trace_scope=trace_scope,
-        )
-    except Exception:
-        logger = getattr(controller, "logger", None)
-        if logger is not None:
-            try:
-                logger.debug("Ignoring child finalization breadcrumb failure", exc_info=True)
-            except Exception:
-                pass
-
 _MODEL_REBUILD_REASON_COUNTERS = {
     MODEL_REBUILD_REASON_TERMINALIZABLE_COLLISION: "model_rebuild_terminalizable_collision",
     MODEL_REBUILD_REASON_MOVE_RETRY_DUE: "model_rebuild_move_retry_due",
@@ -3332,12 +3229,7 @@ class ModelUpdater:
         # Diagnostic-only dedupe. Correlations are opaque and this cache never
         # participates in completion, scan, or model authority.
         self.__completion_gate_trace_signatures: OrderedDict[str, str] = OrderedDict()
-        # Diagnostic-only candidate discovery fingerprint. It owns no product
-        # authority and is intentionally updated only while its trace gate is
-        # enabled, so normal empty discoveries do not flood retention.
-        self.__child_finalization_candidate_trace_signature: Optional[
-            tuple[str, int, int, int, bool]
-        ] = None
+        self.__child_history = ChildTraceHistory()
         self.__publication_retry_pending = False
         self.__final_folder_presentations = FinalFolderPresentationHolds()
         self.__local_addition_render = OrdinaryLocalAdditionRender()
@@ -3544,35 +3436,6 @@ class ModelUpdater:
             return
         self.__publication_retry_pending = False
         self.__record_publication_retry("retry_adopted")
-
-    def __child_finalization_candidate_trace_is_enabled(self) -> bool:
-        emitter = self.__scan_pair_join_emitter
-        if emitter is None:
-            return False
-        try:
-            enabled = getattr(emitter, "is_effectively_enabled", None)
-            return callable(enabled) and enabled(_CHILD_FINALIZATION_TRACE_CATEGORY, "info") is True
-        except Exception:
-            return False
-
-    def __flush_child_finalization_candidate_events(
-            self, events: list[tuple[dict[str, object], Optional[str], Optional[str]]],
-    ) -> None:
-        emitter = self.__scan_pair_join_emitter
-        if emitter is None:
-            return
-        for details, child_identity, coalesce_key in events:
-            corr_id = _child_finalization_trace_flow_id(child_identity)
-            try:
-                emitter.record(
-                    "model_updater", "child_finalization_candidate_gate", details,
-                    stage="finalization_child", event_type="state_transition",
-                    category=_CHILD_FINALIZATION_TRACE_CATEGORY, level="info",
-                    corr_id=corr_id, flow_id=corr_id,
-                    _coalesce_key=coalesce_key,
-                )
-            except Exception:
-                continue
 
     def _record_scan_pair_joins(
             self, local_scan: Optional[ScannerResult], remote_scan: Optional[ScannerResult],
@@ -5289,10 +5152,10 @@ class ModelUpdater:
         """Run one model refresh bracketed by the optional trace cycle."""
         controller = self._controller
         self.__pending_fresh_lftp_ownership_witnesses = None
-        child_candidate_trace_enabled = self.__child_finalization_candidate_trace_is_enabled()
-        child_candidate_events: list[
-            tuple[dict[str, object], Optional[str], Optional[str]]
-        ] = []
+        child_trace = ChildTrace(
+            self.__child_history, getattr(getattr(controller, "_Controller__context", None), "breadcrumb_trace", None),
+            getattr(controller, "_Controller__record_breadcrumb", None), self.__scan_pair_join_emitter,
+        )
         diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
         model_builder = controller._Controller__model_builder
         trace_setup_started = None
@@ -5329,10 +5192,7 @@ class ModelUpdater:
             # coherent unit.  Hold the same outer lock across this update so
             # an alias switch cannot observe a halfway scan/status transition.
             if work_state_lock is None:
-                build_triggered = self._update_once(
-                    child_candidate_trace_enabled=child_candidate_trace_enabled,
-                    child_candidate_events=child_candidate_events,
-                )
+                build_triggered = self._update_once(child_trace=child_trace)
                 update_succeeded = True
             else:
                 wait_breadcrumb = _ModelFinalizationBreadcrumbSpan(
@@ -5403,10 +5263,7 @@ class ModelUpdater:
                     )
                     hold_breadcrumb_started = True
                     try:
-                        build_triggered = self._update_once(
-                            child_candidate_trace_enabled=child_candidate_trace_enabled,
-                            child_candidate_events=child_candidate_events,
-                        )
+                        build_triggered = self._update_once(child_trace=child_trace)
                         update_succeeded = True
                     except BaseException as error:
                         work_exception = (type(error), error, error.__traceback__)
@@ -5483,8 +5340,8 @@ class ModelUpdater:
                     self.__active_progress_trace.flush()
                 except Exception:
                     pass
-            if work_state_lock_released and child_candidate_events:
-                self.__flush_child_finalization_candidate_events(child_candidate_events)
+            if work_state_lock_released:
+                child_trace.flush()
             # Keep the no-rebuild case observable and finish only after all
             # model listeners have seen the applied diff.
             trace_finalization_started = None
@@ -5542,23 +5399,14 @@ class ModelUpdater:
                     except Exception:
                         pass
 
-    def _update_once(
-            self, *, child_candidate_trace_enabled: bool = False,
-            child_candidate_events: Optional[
-                list[tuple[dict[str, object], Optional[str], Optional[str]]]
-            ] = None,
-    ) -> bool:
+    def _update_once(self, *, child_trace: ChildTrace) -> bool:
         diagnostics = getattr(getattr(self._controller, "_Controller__context", None), "performance_diagnostics", None)
         stage_timer = StageTimer(diagnostics)
         stage_timer.switch(DURATION_MODEL_UPDATE_STATE_PREPARATION)
         succeeded = False
         try:
             self.__children.begin_update(getattr(self._controller, "_Controller__path_pairs_by_id", ()))
-            result = self._update_once_impl(
-                stage_timer,
-                child_candidate_trace_enabled=child_candidate_trace_enabled,
-                child_candidate_events=child_candidate_events,
-            )
+            result = self._update_once_impl(stage_timer, child_trace)
             if self.startup_stage_reads:
                 self.__advance_startup_stage_reads()
             succeeded = True
@@ -5570,13 +5418,7 @@ class ModelUpdater:
                 pass
             stage_timer.finish()
 
-    def _update_once_impl(
-            self, stage_timer: StageTimer, *,
-            child_candidate_trace_enabled: bool = False,
-            child_candidate_events: Optional[
-                list[tuple[dict[str, object], Optional[str], Optional[str]]]
-            ] = None,
-    ) -> bool:
+    def _update_once_impl(self, stage_timer: StageTimer, child_trace: ChildTrace) -> bool:
         controller = self._controller
         diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
         model_builder = controller._Controller__model_builder
@@ -10855,137 +10697,20 @@ class ModelUpdater:
         # exact Path Pair checks below; its scanner identity proof is already
         # independent of the root's presentation state.
         if callable(leaf_candidates) and callable(finalize_child):
-            child_trace_epochs = {
-                "scan_generation": _bounded_child_finalization_epoch(max(
-                    scan_generation(latest_local_scan), scan_generation(latest_remote_scan),
-                )),
-                "local_scan_generation": _bounded_child_finalization_epoch(
-                    scan_generation(latest_local_scan),
-                ),
-                "remote_scan_generation": _bounded_child_finalization_epoch(
-                    scan_generation(latest_remote_scan),
-                ),
-                "reconciliation_epoch": _bounded_child_finalization_epoch(
-                    getattr(controller, "_Controller__progress_publication_epoch", None),
-                ),
-            }
+            child_trace.epochs(
+                scan_generation(latest_local_scan), scan_generation(latest_remote_scan),
+                getattr(controller, "_Controller__progress_publication_epoch", None),
+            )
             active_leaf_transfers = active_child_transfers(raw_lftp_statuses)
             active_leaf_file_ids = {
                 status.file_id for status in active_leaf_transfers
                 if isinstance(getattr(status, "file_id", None), str)
             }
-            candidate_reason_query = getattr(
-                model_builder, "get_finalizable_staging_leaf_candidate_reason", None,
-            )
-            candidate_subject_sources: dict[tuple[str, str], set[str]] = {}
-
-            def add_candidate_subject(file_name: object, path_pair_id: object, source: str) -> None:
-                if not isinstance(file_name, str) or "/" not in file_name or "\\" in file_name or \
-                        path_pair_id is not None and not isinstance(path_pair_id, str):
-                    return
-                parts = file_name.split("/")
-                if len(parts) < 2 or any(not part for part in parts):
-                    return
-                root_file_id = ModelFile.build_file_id(parts[0], path_pair_id)
-                relative_path = "/".join(parts[1:])
-                subject = (root_file_id, relative_path)
-                candidate_subject_sources.setdefault(subject, set()).add(source)
-
-            if child_candidate_trace_enabled and callable(candidate_reason_query):
-                for status in active_leaf_transfers:
-                    add_candidate_subject(
-                        getattr(status, "name", None),
-                        getattr(status, "path_pair_id", None),
-                        "active_GET_PGET",
-                    )
-                try:
-                    for name, pair_id, _ in controller._pending_completions.snapshot().entries:
-                        add_candidate_subject(name, pair_id, "pending_completion")
-                except Exception:
-                    pass
-
-                subject_items = sorted(candidate_subject_sources.items())
-                query_subjects = subject_items[:8]
-                failed_subject_queries = 0
-                for (root_file_id, relative_path), sources in query_subjects:
-                    try:
-                        reason = candidate_reason_query(root_file_id, relative_path)
-                    except Exception:
-                        failed_subject_queries += 1
-                        continue
-                    if reason not in {
-                            "missing", "type", "collision", "not_staging", "sidecar",
-                            "size", "mtime", "match",
-                    }:
-                        continue
-                    source = "both" if len(sources) > 1 else next(iter(sources))
-                    active_leaf = "active_GET_PGET" in sources
-                    candidate = ChildFinalizationCandidate.from_root_id(root_file_id, relative_path)
-                    bounded_status_source = (
-                        intake.source
-                        if intake.source in _COMPLETION_GATE_LFTP_SOURCES
-                        else "unknown"
-                    )
-                    child_identity = _child_finalization_trace_identity(candidate.file_id)
-                    if child_candidate_events is not None:
-                        try:
-                            source_monotonic_ns = time.monotonic_ns()
-                        except Exception:
-                            failed_subject_queries += 1
-                            continue
-                        details = {
-                            "schema": "finalization_child_candidate.v1",
-                            "phase": "candidate_gate",
-                            "reason": reason,
-                            "subject_source": source,
-                            "active_leaf": active_leaf,
-                            "lftp_status_source": bounded_status_source,
-                            "lftp_status_fresh": bool(lftp_status_snapshot_fresh),
-                            "lftp_status_healthy": bool(lftp_status_poll_healthy),
-                            "source_monotonic_ns": source_monotonic_ns,
-                            "scan_generation": child_trace_epochs["scan_generation"],
-                            "local_scan_generation": child_trace_epochs["local_scan_generation"],
-                            "remote_scan_generation": child_trace_epochs["remote_scan_generation"],
-                            "reconciliation_epoch": child_trace_epochs["reconciliation_epoch"],
-                            "target_correlation": _child_finalization_trace_flow_id(child_identity),
-                            "correlation_reason": (
-                                "opaque_child_identity"
-                                if child_identity is not None else "target_identity_unavailable"
-                            ),
-                        }
-                        coalesce_key = (
-                            "child_candidate_gate:{}:{}:{}".format(
-                                child_identity, source, reason,
-                            ) if child_identity is not None else None
-                        )
-                        signature_key = "child_candidate_gate:{}".format(
-                            child_identity if child_identity is not None else "unknown",
-                        )
-                        signature = "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}".format(
-                            source, reason, active_leaf, bounded_status_source,
-                            bool(lftp_status_snapshot_fresh), bool(lftp_status_poll_healthy),
-                            child_trace_epochs["scan_generation"],
-                            child_trace_epochs["local_scan_generation"],
-                            child_trace_epochs["remote_scan_generation"],
-                            child_trace_epochs["reconciliation_epoch"],
-                        )
-                        if self.__completion_gate_trace_signatures.get(signature_key) == signature:
-                            continue
-                        self.__completion_gate_trace_signatures[signature_key] = signature
-                        self.__completion_gate_trace_signatures.move_to_end(signature_key)
-                        while len(self.__completion_gate_trace_signatures) > self._COMPLETION_GATE_TRACE_SIGNATURE_LIMIT:
-                            self.__completion_gate_trace_signatures.popitem(last=False)
-                        child_candidate_events.append((details, child_identity, coalesce_key))
-
-                omitted_subject_count = max(0, len(subject_items) - len(query_subjects)) + \
-                    failed_subject_queries
-            else:
-                omitted_subject_count = 0
-            child_trace_info_enabled = _controller_breadcrumb_effectively_enabled(
-                controller, _CHILD_FINALIZATION_TRACE_CATEGORY, "info",
-            )
-            child_trace_warning_enabled = _controller_breadcrumb_effectively_enabled(
-                controller, _CHILD_FINALIZATION_TRACE_CATEGORY, "warning",
+            omitted = child_trace.gates(
+                getattr(model_builder, "get_finalizable_staging_leaf_candidate_reason", None),
+                active_leaf_transfers, lambda: controller._pending_completions.snapshot().entries,
+                source=intake.source if intake.source in _COMPLETION_GATE_LFTP_SOURCES else "unknown",
+                fresh=bool(lftp_status_snapshot_fresh), healthy=bool(lftp_status_poll_healthy),
             )
             candidate_discovery_reason = "available"
             try:
@@ -10997,58 +10722,10 @@ class ModelUpdater:
                 candidate_discovery_reason = "invalid_collection"
             parsed_candidates = normalize_child_candidates(candidates)
             candidate_file_ids = {candidate.file_id for candidate in parsed_candidates}
-            candidate_trace_level = (
-                "warning" if candidate_discovery_reason == "provider_exception" else "info"
+            child_trace.discovery(
+                candidate_discovery_reason, len(candidates) if isinstance(candidates, tuple) else 0,
+                len(candidate_file_ids), omitted,
             )
-            candidate_trace_enabled = (
-                child_trace_warning_enabled
-                if candidate_discovery_reason == "provider_exception"
-                else child_trace_info_enabled
-            )
-            if candidate_trace_enabled:
-                candidate_count = len(candidates) if isinstance(candidates, tuple) else 0
-                bounded_candidate_count = _bounded_child_finalization_count(candidate_count)
-                bounded_valid_candidate_count = _bounded_child_finalization_count(
-                    len(candidate_file_ids),
-                )
-                candidate_trace_signature = (
-                    candidate_discovery_reason,
-                    bounded_candidate_count,
-                    bounded_valid_candidate_count,
-                    _bounded_child_finalization_count(omitted_subject_count),
-                    omitted_subject_count > 0,
-                )
-                if (
-                    self.__child_finalization_candidate_trace_signature
-                    != candidate_trace_signature
-                ):
-                    self.__child_finalization_candidate_trace_signature = (
-                        candidate_trace_signature
-                    )
-                    _record_child_finalization_breadcrumb(
-                        controller,
-                        "child_finalization_candidates",
-                        lambda: {
-                            "schema": _CHILD_FINALIZATION_TRACE_SCHEMA,
-                            "phase": "candidate_discovery",
-                            "outcome": "available" if candidate_discovery_reason == "available" else "failed",
-                            "reason": candidate_discovery_reason,
-                            # A discovery event may represent several targets;
-                            # its aggregate correlation cannot be reused as a
-                            # target correlation.
-                            "target_correlation": None,
-                            "correlation_reason": "aggregate_candidate_set",
-                            "candidate_count": bounded_candidate_count,
-                            "valid_candidate_count": bounded_valid_candidate_count,
-                            "omitted_subject_count": _bounded_child_finalization_count(
-                                omitted_subject_count,
-                            ),
-                            "subjects_truncated": omitted_subject_count > 0,
-                            **child_trace_epochs,
-                        },
-                        level=candidate_trace_level,
-                        trace_scope="aggregate",
-                    )
             prune_child_retry = getattr(controller, "_prune_child_finalization_retry_state", None)
             if callable(prune_child_retry):
                 prune_child_retry(candidate_file_ids)
@@ -11058,131 +10735,28 @@ class ModelUpdater:
                 proof if callable(proof) and isinstance(controller._Controller__local_scan_process, ScannerProcess) else None,
             )
             for candidate in parsed_candidates:
-                root_name, relative_path, path_pair_id = candidate.root_name, candidate.relative_path, candidate.path_pair_id
+                path_pair_id = candidate.path_pair_id
                 admission = self.__children.admit(
                     candidate, finalize_child, local=path_pair_id in controller._Controller__reconciled_local_path_pair_ids,
                     remote=path_pair_id in controller._Controller__reconciled_remote_path_pair_ids,
                     active=candidate.file_id in active_leaf_file_ids,
                     resume=getattr(controller, "_has_retired_child_resume_route", None),
                 )
-                authority = admission.authority
-                child_trace_identity = None
-                parent_correlation = None
-                if child_trace_info_enabled or child_trace_warning_enabled:
-                    try:
-                        parent_correlation = "completion:{}".format(
-                            opaque_trace_correlation(
-                                ModelFile.build_file_id(root_name, path_pair_id),
-                            ),
-                        )
-                    except Exception:
-                        parent_correlation = None
-                if child_trace_info_enabled:
-                    child_trace_identity = _child_finalization_trace_identity(candidate.file_id)
-                    source_monotonic_ns = _child_finalization_monotonic_ns()
-                    _record_child_finalization_breadcrumb(
-                        controller,
-                        "child_finalization_authority",
-                        lambda: {
-                            "schema": _CHILD_FINALIZATION_TRACE_SCHEMA,
-                            "phase": "authority",
-                            "decision": "accepted" if authority.accepted else "rejected",
-                            "reason": authority.reason,
-                            "target_correlation": _child_finalization_trace_flow_id(
-                                child_trace_identity,
-                            ),
-                            "correlation_reason": (
-                                "opaque_child_identity"
-                                if child_trace_identity is not None
-                                else "target_identity_unavailable"
-                            ),
-                            "parent_correlation": parent_correlation,
-                            "source_monotonic_ns": source_monotonic_ns,
-                            **child_trace_epochs,
-                        },
-                        level="info",
-                        child_identity=child_trace_identity,
-                    )
+                child_trace.authority(candidate, admission.authority)
                 if admission.place is None:
                     continue
-                finalize_timing_enabled = (
-                    child_trace_info_enabled or child_trace_warning_enabled
-                )
-                finalize_started_monotonic_ns = (
-                    _child_finalization_monotonic_ns()
-                    if finalize_timing_enabled else None
-                )
+                started = child_trace.clock()
                 try:
                     result = admission.place()
-                    finalize_returned_monotonic_ns = (
-                        _child_finalization_monotonic_ns()
-                        if finalize_timing_enabled else None
-                    )
                 except Exception:
-                    finalize_returned_monotonic_ns = (
-                        _child_finalization_monotonic_ns()
-                        if finalize_timing_enabled else None
-                    )
+                    returned = child_trace.clock()
+                    result, failed = None, True
                     controller.logger.debug("Ignoring independent child finalization failure", exc_info=True)
-                    result_name = "exception"
                 else:
-                    result_name = _child_finalization_trace_result(result)
-                result_level = (
-                    "warning"
-                    if result_name in {"failed", "conflict", "exception", "unknown"}
-                    else "info"
+                    returned, failed = child_trace.clock(), False
+                child_trace.result(
+                    candidate, result, failed, started, returned, getattr(controller, "_Controller__is_explicitly_stopped", None),
                 )
-                if (
-                    result_level == "info" and child_trace_info_enabled
-                ) or (
-                    result_level == "warning" and child_trace_warning_enabled
-                ):
-                    result_reason = _CHILD_FINALIZATION_RESULT_REASONS[result_name]
-                    if result_name == "deferred":
-                        # The controller deliberately returns the same
-                        # deferred result for explicit root/child Stop and
-                        # bounded retry deferral.  Additive diagnostics may
-                        # distinguish those authorities after the gate while
-                        # leaving the finalization decision untouched.
-                        stop_checker = getattr(
-                            controller, "_Controller__is_explicitly_stopped", None,
-                        )
-                        if callable(stop_checker):
-                            try:
-                                child_name = root_name.rstrip("/\\") + "/" + relative_path
-                                if bool(stop_checker(root_name, path_pair_id)):
-                                    result_reason = "explicit_stop_root"
-                                elif bool(stop_checker(child_name, path_pair_id)):
-                                    result_reason = "explicit_stop_child"
-                            except Exception:
-                                pass
-                    if child_trace_identity is None:
-                        child_trace_identity = _child_finalization_trace_identity(candidate.file_id)
-                    _record_child_finalization_breadcrumb(
-                        controller,
-                        "child_finalization_result",
-                        lambda: {
-                            "schema": _CHILD_FINALIZATION_TRACE_SCHEMA,
-                            "phase": "dispatch",
-                            "outcome": result_name,
-                            "reason": result_reason,
-                            "attempt_failure": result_level == "warning",
-                            "target_correlation": _child_finalization_trace_flow_id(
-                                child_trace_identity,
-                            ),
-                            "correlation_reason": (
-                                "opaque_child_identity"
-                                if child_trace_identity is not None
-                                else "target_identity_unavailable"
-                            ),
-                            "parent_correlation": parent_correlation,
-                            "finalize_started_monotonic_ns": finalize_started_monotonic_ns,
-                            "finalize_returned_monotonic_ns": finalize_returned_monotonic_ns,
-                            **child_trace_epochs,
-                        },
-                        level=result_level,
-                        child_identity=child_trace_identity,
-                    )
         persisted_floors_getter = getattr(model_builder, "persisted_display_progress_floors", None)
         if callable(persisted_floors_getter):
             # This is intentionally a presentation handoff only.  Harvesting

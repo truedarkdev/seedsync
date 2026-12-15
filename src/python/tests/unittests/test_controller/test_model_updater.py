@@ -51,6 +51,7 @@ from controller.private_move_copy import PrivateMoveCopy
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.pending_completion_floor import PendingFloorEvidence, published_completion_floor_reason
 from controller.archive_trace import ArchiveTrace
+from controller.child_trace import _epoch as _bounded_child_finalization_epoch
 from controller.model_updater import (
     ModelUpdater,
     _PendingCompletionPublication,
@@ -78,7 +79,6 @@ from controller.model_updater import (
     _ModelUpdateDurationSpan,
     _ModelUpdateTimedModelLock,
     _AutomaticMoveBoundary,
-    _bounded_child_finalization_epoch,
     _filter_actionable_move_retry_ids,
     _request_model_rebuild,
     _ensure_progressive_scan_state,
@@ -1940,7 +1940,7 @@ class TestModelUpdater(unittest.TestCase):
             logger=MagicMock(),
         )
         updater = ModelUpdater(controller)
-        updater._update_once = lambda *, child_candidate_trace_enabled=False, child_candidate_events=None: True
+        updater._update_once = lambda *, child_trace=None: True
 
         updater.update()
 
@@ -2015,7 +2015,7 @@ class TestModelUpdater(unittest.TestCase):
         work_lock = TrackingLock()
         work_updater = create_updater(work_lock, work_trace)
 
-        def fail_work(*, child_candidate_trace_enabled=False, child_candidate_events=None):
+        def fail_work(*, child_trace=None):
             raise work_error
 
         work_updater._update_once = fail_work
@@ -2509,7 +2509,7 @@ class TestModelUpdater(unittest.TestCase):
             logger=MagicMock(),
         )
         updater = ModelUpdater(controller)
-        def fail_after_status_consume(*, child_candidate_trace_enabled=False, child_candidate_events=None):
+        def fail_after_status_consume(*, child_trace=None):
             updater._ModelUpdater__progress_lineage_correlation = "lftp-poll:0123456789abcdef"
             raise RuntimeError("update failed")
         updater._update_once = MagicMock(side_effect=fail_after_status_consume)
@@ -2546,7 +2546,7 @@ class TestModelUpdater(unittest.TestCase):
             )
             updater = ModelUpdater(controller)
 
-            def update_once(*, child_candidate_trace_enabled=False, child_candidate_events=None):
+            def update_once(*, child_trace=None):
                 trace.record_progress_lineage(
                     correlation, "status_consume",
                     {"source": "fresh_healthy", "fresh": True, "healthy": True},
@@ -2646,7 +2646,7 @@ class TestModelUpdater(unittest.TestCase):
         updater = ModelUpdater(controller)
         callback_ran = []
 
-        def update_once(*, child_candidate_trace_enabled=False, child_candidate_events=None):
+        def update_once(*, child_trace=None):
             callback_ran.append(True)
             trace.record_progress_lineage(
                 correlation, "status_consume",
@@ -16582,7 +16582,7 @@ class TestModelUpdater(unittest.TestCase):
 
             controller._Controller__record_breadcrumb = record_breadcrumb
             with patch(
-                "controller.model_updater._child_finalization_monotonic_ns",
+                "controller.child_trace.monotonic_ns",
                 side_effect=[101, 102, 103],
             ):
                 ModelUpdater(controller).update()
@@ -16630,10 +16630,10 @@ class TestModelUpdater(unittest.TestCase):
             self.assertNotIn(pair_id, str(durable_events))
 
     def test_child_finalization_monotonic_clock_failure_is_isolated(self):
-        from controller.model_updater import _child_finalization_monotonic_ns
+        from controller.child_trace import monotonic_ns
 
-        with patch("controller.model_updater.time.monotonic_ns", side_effect=RuntimeError):
-            self.assertIsNone(_child_finalization_monotonic_ns())
+        with patch("controller.child_trace.time.monotonic_ns", side_effect=RuntimeError):
+            self.assertIsNone(monotonic_ns())
 
     def test_child_finalization_warning_only_result_keeps_parent_join(self):
         controller, model_builder = self._make_progressive_update_controller(
@@ -16669,7 +16669,7 @@ class TestModelUpdater(unittest.TestCase):
 
         controller._Controller__record_breadcrumb = record_breadcrumb
         with patch(
-            "controller.model_updater._child_finalization_monotonic_ns",
+            "controller.child_trace.monotonic_ns",
             side_effect=[11, 12],
         ):
             ModelUpdater(controller).update()
@@ -16714,7 +16714,7 @@ class TestModelUpdater(unittest.TestCase):
 
         controller._Controller__record_breadcrumb = record_breadcrumb
         with patch(
-            "controller.model_updater._child_finalization_monotonic_ns",
+            "controller.child_trace.monotonic_ns",
             side_effect=[100, 101, 102, 103],
         ):
             ModelUpdater(controller).update()
@@ -16875,10 +16875,11 @@ class TestModelUpdater(unittest.TestCase):
 
         controller._Controller__context.breadcrumb_trace = CategoryGate()
         with patch(
-            "controller.model_updater.opaque_trace_correlation",
+            "controller.child_trace.opaque_trace_correlation",
             side_effect=AssertionError("disabled child trace built a correlation"),
-        ):
+        ) as correlation:
             ModelUpdater(controller).update()
+        correlation.assert_not_called()
 
         controller._finalize_staging_child.assert_called_once_with(
             "private-root", "private-child.bin", "private-pair",
@@ -16904,14 +16905,15 @@ class TestModelUpdater(unittest.TestCase):
 
         class VerbosityGate:
             def is_effectively_enabled(self, category, level="info"):
-                return level == "debug"
+                return category == "finalization.child" and level == "debug"
 
         controller._Controller__context.breadcrumb_trace = VerbosityGate()
         with patch(
-            "controller.model_updater.opaque_trace_correlation",
+            "controller.child_trace.opaque_trace_correlation",
             side_effect=AssertionError("disabled child trace built a correlation"),
-        ):
+        ) as correlation:
             ModelUpdater(controller).update()
+        correlation.assert_not_called()
 
         controller._finalize_staging_child.assert_called_once_with(
             "private-root", "private-child.bin", "private-pair",
@@ -16946,10 +16948,11 @@ class TestModelUpdater(unittest.TestCase):
 
         controller._Controller__context.breadcrumb_trace = WarningOnlyGate()
         with patch(
-            "controller.model_updater._child_finalization_trace_identity",
+            "controller.child_trace._identity",
             side_effect=AssertionError("info-only child path built a correlation"),
-        ):
+        ) as correlation:
             ModelUpdater(controller).update()
+        correlation.assert_not_called()
 
         controller._finalize_staging_child.assert_has_calls([
             call("private-root", "private-complete.bin", "complete-pair"),
@@ -21052,7 +21055,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__stop_resume_trace_cycle_id = 0
         updater = ModelUpdater(controller)
 
-        def fail_after_poll(*, child_candidate_trace_enabled=False, child_candidate_events=None):
+        def fail_after_poll(*, child_trace=None):
             updater._ModelUpdater__progress_lineage_correlation = correlation
             raise RuntimeError("expected updater failure")
 
