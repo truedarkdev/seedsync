@@ -16,27 +16,25 @@ class CompletionSelection(NamedTuple):
     pending: dict[CompletionEntry, str]
 
 
-class CompletionRetirement(NamedTuple):
-    previous: set[CompletionEntry]
-    current: set[CompletionEntry]
+class CompletionRetirement:
+    """Compare transfer scopes across two polls, keeping display labels as metadata."""
 
-    def missing(self, queue_handoffs: Iterable[CompletionEntry]) -> set[CompletionEntry]:
-        missing = self.previous - self.current
+    def __init__(
+            self, previous: set[CompletionEntry], current: Iterable[CompletionEntry],
+            queue_handoffs: Iterable[CompletionEntry] = (),
+    ) -> None:
+        self.previous = previous
+        self.current = set(current)
+        active = {entry[:2] for entry in self.current}
+        self.continuing = {entry for entry in previous if entry[:2] in active}
+        self.missing = previous - self.continuing
         # A fast Queue with proven Stage custody may retire before RUNNING.
-        # Already-Final folders are settled before this handoff.
-        missing.update(queue_handoffs)
-        return missing
+        # A running row in this same scope still owns the transfer.
+        self.missing.update(entry for entry in queue_handoffs if entry[:2] not in active)
 
-    def select(
-            self, queue_handoffs: Iterable[CompletionEntry], is_stopped: Callable[[str, str | None], bool],
-    ) -> CompletionSelection:
-        missing = self.missing(queue_handoffs)
-        stopped = {entry for entry in missing if is_stopped(entry[0], entry[1])}
-        missing.difference_update(stopped)
-        pending = {
-            entry: ModelFile.build_file_id(entry[0], entry[1])
-            for entry in missing
-        }
+    def select(self, is_stopped: Callable[[str, str | None], bool]) -> CompletionSelection:
+        stopped = {entry for entry in self.missing if is_stopped(*entry[:2])}
+        pending = {entry: ModelFile.build_file_id(*entry[:2]) for entry in self.missing - stopped}
         return CompletionSelection(stopped, pending)
 
 

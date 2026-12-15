@@ -9,7 +9,7 @@ delegates the model refresh boundary.
 
 from __future__ import annotations
 
-from contextlib import ExitStack, closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext, suppress
 
 import copy
 import hashlib
@@ -93,7 +93,8 @@ from system import SystemFile
 
 from common.exclude_patterns import filter_excluded_files
 
-from . import private_observation
+from . import private_observation, retirement_trace
+from .retirement_trace import Outcome as RetirementOutcome
 from .root_move_retries import RootMoveRetries
 from .archive_trace import ArchiveTrace
 from .child_placement import ChildPlacementSource
@@ -156,7 +157,7 @@ from .scan.publication import (
     scan_authority_semantic_snapshot, scan_generation, scan_pair_count, scan_result_final,
     scan_side_publication, stamp_scan_authority_snapshot,
 )
-from .scan.scanner_process import _record_root_shape_breadcrumb, _scan_pair_trace_token, force_scan_with_caller
+from .scan.scanner_process import _record_root_shape_breadcrumb, force_scan_with_caller
 from .scan.source_settlement import (
     OverlayScans, PairSourceAdoption, RemoteRefreshOverlay, SourceSettlementWave,
     collect_local_root_sources, completed_pair_sources,
@@ -5017,11 +5018,12 @@ class ModelUpdater:
     ) -> CompletionSnapshotEviction | None:
         controller = self._controller
         retirement = CompletionRetirement(
-            controller._Controller__prev_downloading_file_names,
-            set(current_downloading_file_names),
+            controller._Controller__prev_downloading_file_names, current_downloading_file_names,
+            retired_queue_dispatches or (),
         )
-        queue_handoffs = retired_queue_dispatches or ()
-        completion_trace_enabled = self._completion_gate_trace_enabled()
+        completion_trace_enabled = False
+        with suppress(Exception):
+            completion_trace_enabled = self._completion_gate_trace_enabled()
         poll_authoritative = bool(
             should_process_completion_detection
             if lftp_status_poll_authoritative is None
@@ -5044,147 +5046,48 @@ class ModelUpdater:
             lftp_status_poll_correlation,
         )
 
-        def record_decision(
-                entry: CompletionEntry,
-                message: str,
-                *,
-                decision: str,
-                reason: str,
-                local_scan_forced: bool,
-                file_id: str | None = None,
-        ) -> None:
-            private_target = private_observation.status_target()
-            if private_target:
-                with private_observation.observe_phase(private_target, "completion_decision"):
-                    name, pair_id, _ = entry
-                    if file_id is None:
-                        file_id = ModelFile.build_file_id(name, pair_id)
-                    if file_id == private_target:
+        poll = retirement_trace.Poll(poll_authoritative, poll_snapshot_fresh, poll_healthy, poll_source)
+
+        def record_decision(entry: CompletionEntry, outcome: RetirementOutcome, file_id: str | None = None) -> None:
+            # Optional observations must not change registration or force a scan.
+            with suppress(Exception):
+                private_target = private_observation.status_target()
+                if not private_target and not completion_trace_enabled:
+                    return
+                name, pair_id, _ = entry
+                if file_id is None:
+                    file_id = ModelFile.build_file_id(name, pair_id)
+                activity = poll.details(outcome, entry in retirement.previous, entry in retirement.continuing)
+                if private_target == file_id:
+                    with private_observation.observe_phase(private_target, "completion_decision"):
                         private_observation.emit_status(file_id, "completion_decision", {
-                            "poll": poll_correlation, "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
-                            "pair_ref": opaque_trace_correlation(pair_id), "decision": decision,
-                            "reason": reason, "previous_active": entry in retirement.previous,
-                            "current_active": entry in retirement.current,
-                            "poll_authoritative": poll_authoritative, "poll_fresh": poll_snapshot_fresh,
-                            "poll_healthy": poll_healthy, "poll_source": poll_source,
+                            **activity, "poll": poll_correlation, "poll_authoritative": poll_authoritative,
+                            "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
+                            "pair_ref": opaque_trace_correlation(pair_id),
                         })
-            # Gate before file-id/correlation and payload work. The existing
-            # completion.gate helper owns opaque correlation, bounded dedupe,
-            # and tracer-failure isolation.
-            if not completion_trace_enabled:
-                return
-            name, path_pair_id, _ = entry
-            if file_id is None:
-                file_id = ModelFile.build_file_id(name, path_pair_id)
-            marker_observed = False
-            marker_checker = getattr(controller, "_Controller__is_explicitly_stopped", None)
-            if callable(marker_checker):
-                try:
-                    marker_observed = bool(marker_checker(name, path_pair_id))
-                except Exception:
-                    marker_observed = False
-            details = {
-                # Avoid the collector's credential-key redaction token while
-                # retaining the completion poll authority signal.
-                "poll_eligible": poll_authoritative,
-                "poll_fresh": poll_snapshot_fresh,
-                "poll_healthy": poll_healthy,
-                "poll_source": poll_source,
-                "previous_active": entry in retirement.previous,
-                "current_active": entry in retirement.current,
-                "decision": decision,
-                "reason": reason,
-                "marker_observed": marker_observed,
-                "local_scan_forced": local_scan_forced,
-                "retirement_cause": reason if reason in {
-                    "lftp_job_finished", "explicit_stop", "still_active",
-                    "completion_detection_not_authoritative",
-                } else "unknown",
-                "pending_transition": (
-                    "registered" if decision == "pending" else
-                    "cleared" if decision == "excluded" else
-                    "retained"
-                ),
-                "physical_proof": "unknown",
-                "explicit_stop": marker_observed,
-                "terminal_outcome": (
-                    "stopped" if marker_observed else
-                    "deferred" if decision in {"blocked", "pending", "no_retirement"} else
-                    "unknown"
-                ),
-                # A forced scan is only a request; no health or freshness is
-                # established until a result is consumed by a later update.
-                "scan_health": "requested" if local_scan_forced else "unknown",
-                "scan_freshness": "unknown",
-            }
-            if decision == "pending" and local_scan_forced:
-                try:
-                    details["scan_pair_ref"] = _scan_pair_trace_token(path_pair_id)
-                except Exception:
-                    # The optional join must not alter completion retirement.
-                    pass
-            if message == "completion_retirement_not_detected":
-                membership = completion_status_membership_by_file_id.get(file_id) \
-                    if isinstance(completion_status_membership_by_file_id, Mapping) else None
-                status_membership = {
-                    "schema": "completion_status_membership.v1",
-                    "provenance_available": isinstance(membership, Mapping),
-                    "raw_status_state": "unknown",
-                    "post_filter_status_state": "unknown",
-                    "displayed_status_state": "unknown",
-                    "pending_dispatch_member": False,
-                    "raw_duplicate_member": False,
-                    "duplicate_retained_running": False,
-                    "completion_consumed_running": False,
-                }
-                if isinstance(membership, Mapping):
-                    status_membership.update(membership)
-                details["status_membership"] = status_membership
-            if decision == "pending":
-                details["registration_source"] = "lftp_job_finished"
-            self._record_completion_gate_breadcrumb(
-                file_id,
-                message,
-                details,
-                poll_correlation=poll_correlation,
-            )
+                if not completion_trace_enabled:
+                    return
+                stopped = False
+                with suppress(Exception):
+                    stopped = bool(controller._Controller__is_explicitly_stopped(name, pair_id))
+                membership = (completion_status_membership_by_file_id or {}).get(file_id)
+                self._record_completion_gate_breadcrumb(
+                    file_id, outcome.value[0], poll.breadcrumb(outcome, activity, stopped, pair_id, membership),
+                    poll_correlation=poll_correlation,
+                )
 
         if not should_process_completion_detection or not poll_authoritative:
-            # Retain the existing early return and state behavior, but expose
-            # why an observed retirement could not be considered authoritative.
-            for entry in sorted(retirement.missing(queue_handoffs), key=_completion_entry_sort_key):
-                record_decision(
-                    entry,
-                    "completion_retirement_blocked",
-                    decision="blocked",
-                    reason="completion_detection_not_authoritative",
-                    local_scan_forced=False,
-                )
+            for entry in sorted(retirement.missing, key=_completion_entry_sort_key):
+                record_decision(entry, RetirementOutcome.BLOCKED)
             return None
 
-        for entry in sorted(
-                retirement.previous & retirement.current,
-                key=_completion_entry_sort_key,
-        ):
-            record_decision(
-                entry,
-                "completion_retirement_not_detected",
-                decision="no_retirement",
-                reason="still_active",
-                local_scan_forced=False,
-            )
+        for entry in sorted(retirement.continuing, key=_completion_entry_sort_key):
+            record_decision(entry, RetirementOutcome.RUNNING)
         stopped, pending = retirement.select(
-            queue_handoffs,
             lambda name, pair: controller._Controller__is_explicitly_stopped(name, pair),
         )
         for entry in sorted(stopped, key=_completion_entry_sort_key):
-            record_decision(
-                entry,
-                "completion_retirement_excluded",
-                decision="excluded",
-                reason="explicit_stop",
-                local_scan_forced=False,
-            )
+            record_decision(entry, RetirementOutcome.STOPPED)
         deferred_snapshot_eviction = None
         if pending:
             completed_path_pair_ids = {pair for _, pair, _ in pending}
@@ -5197,14 +5100,7 @@ class ModelUpdater:
                         file_id
                     )
                 )
-                record_decision(
-                    entry,
-                    "completion_pending_registered",
-                    decision="pending",
-                    reason="lftp_job_finished",
-                    local_scan_forced=True,
-                    file_id=file_id,
-                )
+                record_decision(entry, RetirementOutcome.PENDING, file_id)
             controller._pending_completions.register_retirements(pending)
             # Exact retired job authority is independent of whether a UI floor
             # or overlay happened to be available at this transition.
@@ -6550,77 +6446,13 @@ class ModelUpdater:
         )
 
         completion_status_membership_by_file_id = None
-        try:
-            # This projection is diagnostic-only and stays behind the same
-            # completion trace gate. It joins existing status containers for
-            # identities that the completion detector will actually consume.
-            if trace_retirement:
-                consumed_running_entries = set(completion_downloading_file_names)
-                previous_running_entries = getattr(
-                    controller, "_Controller__prev_downloading_file_names", set(),
+        if trace_retirement:
+            with suppress(Exception):
+                completion_status_membership_by_file_id = retirement_trace.status_membership(
+                    controller._Controller__prev_downloading_file_names, completion_downloading_file_names,
+                    raw_lftp_statuses, post_filter_lftp_statuses, displayed_lftp_statuses,
+                    _pending_queue_attempts(controller), raw_duplicate_status_file_ids,
                 )
-                pending_dispatches = _pending_queue_attempts(controller)
-
-                def status_states_by_file_id(statuses) -> dict[str, set[str]]:
-                    result: dict[str, set[str]] = {}
-                    for status in statuses:
-                        file_id = getattr(status, "file_id", None)
-                        if not isinstance(file_id, str):
-                            continue
-                        state = getattr(status, "state", None)
-                        if state == LftpJobStatus.State.RUNNING:
-                            state_name = "running"
-                        elif state == LftpJobStatus.State.QUEUED:
-                            state_name = "queued"
-                        elif isinstance(state, LftpJobStatus.State):
-                            state_name = "other"
-                        else:
-                            state_name = "unknown"
-                        result.setdefault(file_id, set()).add(state_name)
-                    return result
-
-                raw_status_states = status_states_by_file_id(raw_lftp_statuses)
-                post_filter_status_states = status_states_by_file_id(post_filter_lftp_statuses)
-                displayed_status_states = status_states_by_file_id(displayed_lftp_statuses)
-
-                def status_membership_state(states_by_file_id, file_id: str) -> str:
-                    states = states_by_file_id.get(file_id, set())
-                    if not states:
-                        return "absent"
-                    if len(states) > 1:
-                        return "mixed"
-                    return next(iter(states))
-
-                completion_status_membership_by_file_id = {}
-                for entry in previous_running_entries:
-                    if entry not in consumed_running_entries:
-                        continue
-                    name, path_pair_id, _ = entry
-                    file_id = ModelFile.build_file_id(name, path_pair_id)
-                    duplicate_running_retained = any(
-                        getattr(status, "file_id", None) == file_id and
-                        getattr(status, "state", None) == LftpJobStatus.State.RUNNING and
-                        (status.name, status.path_pair_id, status.path_pair_name)
-                        in consumed_running_entries
-                        for status in raw_lftp_statuses
-                    ) if file_id in raw_duplicate_status_file_ids else False
-                    completion_status_membership_by_file_id[file_id] = {
-                        "raw_status_state": status_membership_state(raw_status_states, file_id),
-                        "post_filter_status_state": status_membership_state(
-                            post_filter_status_states, file_id,
-                        ),
-                        "displayed_status_state": status_membership_state(
-                            displayed_status_states, file_id,
-                        ),
-                        "pending_dispatch_member": file_id in pending_dispatches,
-                        "raw_duplicate_member": file_id in raw_duplicate_status_file_ids,
-                        "duplicate_retained_running": duplicate_running_retained,
-                        "completion_consumed_running": True,
-                    }
-        except Exception:
-            # Optional diagnostic projection must never alter update behavior.
-            completion_status_membership_by_file_id = None
-            retired_identity_sources = None
         self._revoke_stale_model_published_provenance(
             replacement_statuses,
         )

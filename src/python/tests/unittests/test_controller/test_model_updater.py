@@ -21432,6 +21432,40 @@ class TestModelUpdater(unittest.TestCase):
         self.assertTrue(builder.has_changes())
         self.assertIsNot(live_model, builder.build_model())
 
+    def test_retirement_trace_failure_cannot_skip_scan_or_add_another_completion(self):
+        old = ("same.bin", "first", "Old")
+        current = ("same.bin", "first", "New")
+        peer = ("same.bin", "peer", "Old")
+        for enabled, broken in ((False, False), (True, False), (True, True)):
+            with self.subTest(enabled=enabled, broken=broken):
+                controller = self._make_lftp_completion_controller({old, peer})
+                trace = BreadcrumbTraceCollector(lambda: enabled, max_entries=8)
+                controller._Controller__context = SimpleNamespace(breadcrumb_trace=trace)
+                updater = ModelUpdater(controller)
+                fault = RuntimeError("trace unavailable") if broken else None
+                with patch.object(trace, "record", wraps=trace.record, side_effect=fault) as emit:
+                    updater._handle_lftp_completion_detection([current], True)
+                attempted = [c.args[1] for c in emit.call_args_list if c.args and c.args[0] == "model_updater"]
+                self.assertEqual(enabled, "completion_pending_registered" in attempted)
+                self.assertEqual(enabled, "completion_retirement_not_detected" in attempted)
+                self.assertEqual({peer}, controller._pending_completions.snapshot().entries)
+                controller._Controller__local_scan_process.force_scan.assert_called_once_with("peer")
+                self.assertEqual({current}, controller._Controller__prev_downloading_file_names)
+
+    def test_running_transfer_survives_label_change_until_the_scope_actually_retires(self):
+        old = ("same.bin", "first", "Old")
+        current = ("same.bin", "first", "New")
+        peer = ("same.bin", "second", "Old")
+        controller = self._make_lftp_completion_controller({old, peer})
+        updater = ModelUpdater(controller)
+        updater._handle_lftp_completion_detection([current, peer], True)
+        controller._Controller__local_scan_process.force_scan.assert_not_called()
+        controller._Controller__model_builder.evict_recent_live_transfer_snapshots_for_completed_file_ids.assert_not_called()
+        self.assertEqual({current, peer}, controller._Controller__prev_downloading_file_names)
+        updater._handle_lftp_completion_detection([current], True)
+        controller._Controller__local_scan_process.force_scan.assert_called_once_with("second")
+        self.assertEqual({current}, controller._Controller__prev_downloading_file_names)
+
     def test_handle_lftp_completion_detection_records_completed_downloads_and_forces_rescan(self):
         completion_entry = ("movie.mkv", "movies", "Movies")
         still_downloading_entry = ("episode.mkv", "tv", "TV")
