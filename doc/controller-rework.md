@@ -134,13 +134,17 @@ There is no total project line reduction quota.
 
 ## Phase 3 — Verify and deliver
 
-- [ ] R10 **Prove isolation.** After R01–R09, hold a copy, scanner read and
+- [x] R10 **Prove isolation.** After R01–R09, hold a copy, scanner read and
   remote request in turn. Use the candidate reconciled with local master.
   For each, demonstrate a normal Queue action and
   observable progress on a disjoint same-pair file and a different-pair
   file before release. Conflicting paths stay fenced. Verify contention
   logging, an error during a hold over one second and prompt retryable
   refusal where an operation cannot proceed.
+  Accepted on 9dd81f54d with master through 06cb66632. Four mounted cases
+  passed. The same-pair and cross-pair peers both advanced on disk and in
+  authenticated model reads during every hold. The contended operation
+  returned 503 in 192 ms and the overdue error arrived before release.
 - [ ] R11 **Qualify the integrated candidate.** Record the candidate
   tree used for R10 and run the full suite and mounted transfer checks. Resolve failures
   and account for skips. Upgrade during two normal browser folder downloads.
