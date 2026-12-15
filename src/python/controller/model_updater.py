@@ -101,6 +101,7 @@ from . import poll_trace
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan, MeasuredLock
 from .direct_progress import CounterPoll, DirectProgress
 from .active_delta import reconcile_active_delta
+from .build_route import BuildInputs, BuildRoute
 from .active_progress_publication import (
     replacement_status_evidence, status_rows_by_file_id,
     unique_status_rows,
@@ -5782,24 +5783,9 @@ class ModelUpdater:
             return True
 
         progressive_delta_applied = False
-        active_only_change = getattr(model_builder, "has_only_pending_active_transfer_delta", None)
-        unknown_overlay_only = False
-        unknown_overlay_checker = getattr(
-            type(model_builder), "has_only_pending_unknown_local_path_pairs", None
-        )
-        if callable(unknown_overlay_checker):
-            try:
-                unknown_overlay_only = bool(model_builder.has_only_pending_unknown_local_path_pairs())
-            except Exception:
-                unknown_overlay_only = False
-        progressive_delta_eligible = scan_plan.partial and scan_plan.allowed
-        if progressive_delta_eligible:
-            if lftp_statuses:
-                progressive_delta_eligible = callable(active_only_change) and (
-                    bool(active_only_change()) or unknown_overlay_only
-                )
-            else:
-                progressive_delta_eligible = not model_builder.has_changes() or unknown_overlay_only
+        build_inputs = BuildInputs(model_builder, scan_plan)
+        progressive_delta_eligible = build_inputs.allows_progressive(bool(lftp_statuses))
+
         def publish_progressive_roots(keys: set[tuple[Optional[str], str]], *, after_full_build: bool = False) -> None:
             nonlocal progressive_delta_applied
             progressive_local_delta_files = [
@@ -6243,19 +6229,10 @@ class ModelUpdater:
                     if delta.applied:
                         diagnostics.increment("active_transfer_delta_publications")
 
-        candidate_lifecycle_triggered = authoritative_pair_candidate is not None
-        defer_nonfresh_active_only_inputs = delta.rejected and \
-            not delta.requires_full_build and callable(active_only_change) and \
-            not (scan_plan.final and scan_plan.required) and \
-            (bool(active_only_change()) or (
-                unknown_overlay_only and not fresh_healthy_status
-            )) and not pending_completions and not _pending_queue_attempts(controller) and \
-            direct.outcome != "status_identity"
-        full_build_triggered = bool(retired_final_folder_file_ids) or candidate_lifecycle_triggered or \
-            direct.reconcile or (
-            model_builder.has_changes() and (not progressive_delta_eligible or delta.rejected) and \
-            not defer_nonfresh_active_only_inputs and \
-            not direct.accepted
+        build_route = build_inputs.select(
+            direct, delta, candidate=authoritative_pair_candidate is not None, retired=bool(retired_final_folder_file_ids),
+            progressive=progressive_delta_eligible, fresh=fresh_healthy_status,
+            has_pending=lambda: pending_completions or _pending_queue_attempts(controller),
         )
         selected_pending = private_observation.terminal_target()
         selected_pending_id = selected_pending[0] if selected_pending is not None else None
@@ -6277,7 +6254,7 @@ class ModelUpdater:
                     "pending_present": private_observation.contains_pending(
                         selected_pending, pending_completions.snapshot().entries,
                     ),
-                    "full_build": full_build_triggered,
+                    "full_build": build_route.required,
                     "candidate_scope": "global" if authoritative_pair_build is None else
                         "selected" if authoritative_pair_build.path_pair_id == selected_pair else "other_pair",
                     "local_reconciled": selected_pair in reconciled_local_path_pair_ids,
@@ -6330,7 +6307,7 @@ class ModelUpdater:
 
         completion_trace_enabled = self.completion_trace.enabled()
         completion_transition_warning_enabled = self.completion_trace.enabled("warning")
-        if not full_build_triggered and completion_trace_enabled:
+        if not build_route.required and completion_trace_enabled:
             pending_view = pending_completions.snapshot()
             for entry in pending_view.entries:
                 self.completion_trace.record(
@@ -6339,7 +6316,7 @@ class ModelUpdater:
                     {"build_ran": False, "reason": "no_model_build"},
                     poll_correlation=lftp_status_poll_correlation,
                 )
-        global_full_build_triggered = full_build_triggered and not candidate_lifecycle_triggered
+
         def retire_deferred_rejected_overlay() -> None:
             """Retire a rejected projection without exposing it past a failed build."""
             if not direct.clear_pending:
@@ -6348,70 +6325,18 @@ class ModelUpdater:
                 clear_rejected_overlays()
             direct.clear_pending = False
 
-        if direct.clear_pending and not full_build_triggered:
+        if direct.clear_pending and not build_route.required:
             # No authoritative replacement follows, so preserve the existing
             # fail-closed retirement behavior (including the older-row
             # protection narrowed above).
             retire_deferred_rejected_overlay()
-        # Emit the decision only after selection, authorization, adoption, and
-        # the final build predicate have settled.  A selected delta is not yet
-        # an active-delta outcome: it can still be rejected and fall back to a
-        # full build.
-        decision_ids = sorted(delta.file_ids or set())[:128]
-        if candidate_lifecycle_triggered:
-            self._record_root_progress_decision(
-                "model-update",
-                outcome="authoritative_pair_candidate",
-                reason="candidate_authorized",
-                decision="active_delta_or_full_build",
-                target_count=1,
-            )
-        elif delta.adopted:
-            for decision_id in decision_ids or ["model-update"]:
-                self._record_root_progress_decision(
-                    decision_id,
-                    outcome="active_delta",
-                    reason="adopted",
-                    decision="active_delta_or_full_build",
-                    target_count=len(decision_ids),
-                )
-        elif full_build_triggered:
-            if delta.rejected:
-                build_reason = "active_delta_authorization_rejected"
-            elif delta.selection_rejected:
-                build_reason = "active_delta_selector_rejected"
-            else:
-                build_reason = "pending_changes"
-            for decision_id in decision_ids or ["model-update"]:
-                self._record_root_progress_decision(
-                    decision_id,
-                    outcome="full_build",
-                    reason=build_reason,
-                    decision="active_delta_or_full_build",
-                    target_count=len(decision_ids),
-                )
-        elif delta.rejected or delta.selection_rejected:
-            self._record_root_progress_decision(
-                "model-update",
-                outcome="rejected",
-                reason=("active_delta_authorization_rejected"
-                        if delta.rejected else "active_delta_selector_rejected"),
-                decision="active_delta_or_full_build",
-            )
-        else:
-            self._record_root_progress_decision(
-                "model-update",
-                outcome="cached",
-                reason="no_pending_changes",
-                decision="active_delta_or_full_build",
-            )
+        build_route.trace(delta, self._record_root_progress_decision)
         _record_progress_lineage(
             controller, lftp_status_poll_correlation, "updater_decision",
             {
-                "decision": "full_build" if full_build_triggered else
+                "decision": "full_build" if build_route.required else
                 "active_delta" if delta.adopted else "cached",
-                "build_kind": "candidate" if candidate_lifecycle_triggered else
-                "full" if full_build_triggered else "none",
+                "build_kind": build_route.value,
                 "model_version": getattr(model, "version", None),
                 "status_count_bucket": _active_delta_status_count_bucket(len(lftp_statuses)),
             },
@@ -6419,9 +6344,9 @@ class ModelUpdater:
         lifecycle_publication_subject_ids: set[str] = set()
         lifecycle_publication_build_kind = "none"
         effective_observation = None
-        if full_build_triggered:
+        if build_route.required:
             diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
-            if candidate_lifecycle_triggered:
+            if build_route is BuildRoute.PAIR:
                 new_model = authoritative_pair_candidate
             else:
                 with _ModelFinalizationBreadcrumbSpan(
@@ -6464,7 +6389,7 @@ class ModelUpdater:
                             except Exception:
                                 pass
             lifecycle_publication_build_kind = (
-                "authoritative_pair_candidate" if candidate_lifecycle_triggered else "full_build"
+                "authoritative_pair_candidate" if build_route is BuildRoute.PAIR else "full_build"
             )
             def apply_model_replacement(
                     operation: Callable[[], object], *, reservation_file: Optional[ModelFile] = None,
@@ -7954,13 +7879,13 @@ class ModelUpdater:
                 except Exception:
                     lifecycle_join_kwargs = {}
             candidate_recorder = getattr(model_builder, "record_lifecycle_candidate_publication", None)
-            if full_build_triggered and private_target:
+            if build_route.required and private_target:
                 private_observation.record_model_join(
                     private_target, "model_candidate", new_model, controller._Controller__model,
                     poll=lftp_status_poll_correlation, epoch=getattr(controller, "_Controller__progress_publication_epoch", None),
                     build_kind=lifecycle_publication_build_kind,
                 )
-            if full_build_triggered and callable(candidate_recorder):
+            if build_route.required and callable(candidate_recorder):
                 try:
                     recorded_ids = candidate_recorder(
                         new_model, lifecycle_publication_build_kind,
@@ -8012,7 +7937,7 @@ class ModelUpdater:
             controller._Controller__context.status.controller.latest_remote_scan_error = latest_remote_scan.error_message
         if latest_local_scan is not None:
             controller._Controller__context.status.controller.latest_local_scan_time = latest_local_scan.timestamp
-        if global_full_build_triggered:
+        if build_route is BuildRoute.FULL:
             adopt_rendered_model()
             # The full candidate owns the completed buckets. A disjoint Local
             # presence wave can still update the live model from its own proof.
@@ -8063,7 +7988,7 @@ class ModelUpdater:
                 reservations = getattr(controller, "_Controller__move_attempt_reservations", set())
                 private_observation.emit_terminal(terminal_target, "publication", {
                     "build_kind": lifecycle_publication_build_kind,
-                    "full": full_build_triggered, "pair_adopted": authoritative_pair_delta_applied,
+                    "full": build_route.required, "pair_adopted": authoritative_pair_delta_applied,
                     "progressive_applied": progressive_delta_applied,
                     "active_applied": delta.applied,
                     "local_scan_arrived": latest_local_scan is not None,
@@ -8084,14 +8009,14 @@ class ModelUpdater:
                 private_observation.emit_terminal(terminal_target, "publication", {"published_present": False})
             except Exception:
                 private_observation.incomplete(terminal_target, "terminal_publication")
-        if full_build_triggered and private_target:
+        if build_route.required and private_target:
             private_observation.record_model_join(
                 private_target, "model_live_publication", new_model, controller._Controller__model,
                 poll=lftp_status_poll_correlation, epoch=getattr(controller, "_Controller__progress_publication_epoch", None),
                 adoption="pair" if authoritative_pair_delta_applied else
-                         "full" if global_full_build_triggered else "not_adopted",
+                         "full" if build_route is BuildRoute.FULL else "not_adopted",
             )
-        if full_build_triggered and lifecycle_publication_subject_ids:
+        if build_route.required and lifecycle_publication_subject_ids:
             live_recorder = getattr(model_builder, "record_lifecycle_live_publication", None)
             if callable(live_recorder):
                 try:
@@ -8099,13 +8024,13 @@ class ModelUpdater:
                         new_model, controller._Controller__model, lifecycle_publication_subject_ids,
                         lifecycle_publication_build_kind,
                         "authoritative_pair_adopted" if authoritative_pair_delta_applied else (
-                            "full_model_adopted" if global_full_build_triggered else "candidate_not_adopted"
+                            "full_model_adopted" if build_route is BuildRoute.FULL else "candidate_not_adopted"
                         ),
                         **lifecycle_join_kwargs,
                     )
                 except Exception:
                     controller.logger.debug("Ignoring lifecycle live-publication breadcrumb failure", exc_info=True)
-        if full_build_triggered and _controller_breadcrumb_effectively_enabled(
+        if build_route.required and _controller_breadcrumb_effectively_enabled(
                 controller, "model.update", "info",
         ):
             try:
@@ -8147,9 +8072,9 @@ class ModelUpdater:
                 diagnostics_enabled = False
         if diagnostics_enabled:
             try:
-                if global_full_build_triggered:
+                if build_route is BuildRoute.FULL:
                     choice = "full"
-                elif candidate_lifecycle_triggered or progressive_delta_applied or authoritative_pair_delta_applied:
+                elif build_route is BuildRoute.PAIR or progressive_delta_applied or authoritative_pair_delta_applied:
                     choice = "progressive"
                 elif delta.applied:
                     choice = "active"
@@ -8296,7 +8221,7 @@ class ModelUpdater:
                 pair="adopted" if authoritative_pair_delta_applied else
                 "candidate" if authoritative_pair_candidate is not None else "unchanged",
                 sources_adopted=progressive_source_buckets_adopted,
-                model="full" if full_build_triggered else "partial" if progressive_delta_applied else "unchanged",
+                model="full" if build_route.required else "partial" if progressive_delta_applied else "unchanged",
                 pair_fallback=authoritative_pair_fallback_reason is not None,
                 active_rejection="authorization" if delta.requires_full_build else
                 "progress" if delta.rejected else "none",
@@ -8364,7 +8289,7 @@ class ModelUpdater:
                             "Ignoring Queue authority publication breadcrumb failure", exc_info=True,
                         )
             if scan_adoption_trace_enabled and (
-                    global_full_build_triggered or authoritative_pair_delta_applied
+                    build_route is BuildRoute.FULL or authoritative_pair_delta_applied
                     or progressive_source_buckets_adopted
             ):
                 try:
@@ -8516,5 +8441,5 @@ class ModelUpdater:
                         model_builder.retained_path_pair_sources, selected,
                     )
                 private_observation.record_retained(selected[0], snapshot, latest_local_scan, latest_remote_scan)
-        return added_local_source_pair is not None or full_build_triggered or progressive_delta_applied or authoritative_pair_delta_applied or \
+        return added_local_source_pair is not None or build_route.required or progressive_delta_applied or authoritative_pair_delta_applied or \
             delta.applied
