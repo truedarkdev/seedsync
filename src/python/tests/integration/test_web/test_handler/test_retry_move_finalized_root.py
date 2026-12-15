@@ -22,6 +22,7 @@ import pytest
 
 from common.path_pair import PathPair
 from controller import placement_publication
+from controller.local_render_sources import remote_indicates_newer_content
 from controller import Controller, retirement_journal
 from controller import controller as controller_module
 from controller import stage_publication
@@ -2291,7 +2292,7 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
         assert len(tuple(overlay.iter_children())) == 1
         raw_local = next(root for root in builder.local_source_roots_snapshot() if root.name == name)
         raw_remote = builder.get_remote_source_root(file_id)
-        assert builder._ModelBuilder__remote_indicates_newer_content(raw_local, raw_remote)
+        assert remote_indicates_newer_content(raw_local, raw_remote)
         if case == "missing-proof":
             builder.adopt_local_root_scan_sources({})
         elif case == "empty-leaf":
