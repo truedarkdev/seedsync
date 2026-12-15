@@ -20135,6 +20135,49 @@ class TestController(unittest.TestCase):
         retry_callback.on_failure.assert_not_called()
         waiter_callback.on_failure.assert_not_called()
 
+    def test_queue_rescan_expiring_in_collision_preflight_cannot_repark_retired_owner(self):
+        controller = self.controller
+        file = self._seed_manual_directory_scan_readiness_fixture()
+        command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        callback = MagicMock()
+        command.add_callback(callback)
+        command.queue_deadline_monotonic = 10.0
+        clock = [0.0]
+        with patch("controller.controller.time.monotonic", side_effect=lambda: clock[0]):
+            controller.queue_command(command)
+            controller._Controller__process_commands()
+            intents = controller._Controller__deferred_queue_intents
+            intent = intents[file.file_id]
+            intent.track_joined_waiters()
+            intent.accept_scan_request("rescan", 0.0)
+            self._release_manual_directory_scan_readiness_fixture(file)
+            handoff = controller._Controller__queue_scoped_rescan_handoff
+            boundaries = []
+
+            def read(current, *args, advance=False, **kwargs):
+                if current is intent:
+                    boundaries.append(advance)
+                    clock[0] = 9.0 if advance else 10.0
+                return handoff(current, *args, advance=advance, **kwargs)
+
+            with patch.object(controller, "_Controller__queue_scoped_rescan_handoff", side_effect=read):
+                controller._Controller__process_commands()
+
+            self.assertEqual([True, False], boundaries)
+            callback.on_failure.assert_called_once_with("Queue preflight cancelled: initial_scan_authority_deadline", 409)
+            callback.on_success.assert_not_called()
+            controller._Controller__lftp.queue.assert_not_called()
+            self.assertNotIn(file.file_id, intents)
+
+            retry = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+            retry_callback = MagicMock()
+            retry.add_callback(retry_callback)
+            controller.queue_command(retry)
+            controller._Controller__process_commands()
+            retry_callback.on_success.assert_called_once_with()
+            retry_callback.on_failure.assert_not_called()
+            controller._Controller__lftp.queue.assert_called_once()
+
     def test_initial_queue_deadline_delivers_repeated_waiters_once_even_if_owner_callback_raises(self):
         file = self._seed_manual_directory_scan_readiness_fixture()
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)

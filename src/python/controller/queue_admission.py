@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 from lftp import LftpError
 from transfer import RcloneTransferError
 
-from .queue_retry import DeferredQueueIntent, DeferredQueueRetirement, DeferredQueueWaiter, StagingQueueScanWait
+from .queue_retry import StagingQueueScanWait
 
 if TYPE_CHECKING:
     from model import ModelFile
@@ -18,9 +18,7 @@ if TYPE_CHECKING:
     from .command import Command
     from .model_builder import ModelBuilder
     from .placement_boundary import ChildPublicationBoundary
-    from .queue_collision import QueueCollisionCheck
-    from .queue_dispatch_registry import QueueDispatchRegistry
-    from .queue_retry import DeferredQueueOwner
+    from .queue_retry import DeferredQueueIntent
     from .queue_staging import QueueStagingLeaf
     from .startup_resume import SavedFolderProof
 
@@ -147,90 +145,6 @@ class QueueTransportAdmission:
     new_lifecycle: bool
     local_root_proven: bool
     collision: QueueCollisionObservation
-
-
-@dataclass(frozen=True)
-class QueuePreflightHold:
-    outcome: Literal["deferred", "rejected"]
-    reason: str
-    details: dict[str, object]
-
-
-@dataclass(frozen=True)
-class QueueAdmission:
-    """One Queue turn: coalesce the carrier, select a route, then consume physical preflight evidence."""
-
-    intent: DeferredQueueIntent | None
-    ownership: QueueOwnership
-    route: QueueRoute
-    local_proof: bool | None
-    collision: QueueCollisionObservation
-
-    @staticmethod
-    def coalesce(command: Command, file_id: str, intent: DeferredQueueIntent | None, dispatches: QueueDispatchRegistry, *,
-                 stop_boundary: bool) -> DeferredQueueWaiter:
-        if stop_boundary:
-            dispatches.detach(file_id)
-        return intent.join_waiter(command, promote_manual=True) if intent is not None else DeferredQueueWaiter.OWNER
-
-    @classmethod
-    def select(cls, file: ModelFile, intent: DeferredQueueIntent | None, ownership: QueueOwnership, builder: ModelBuilder, *,
-               saved_folder: bool, read_directory: Callable[[], tuple[bool, bool]],
-               active_comparison: Callable[[], bool],
-               ) -> QueueAdmission:
-        staging = intent is not None and intent.staging_scan_wait is not None
-        collision = (observe_queue_collision(file.file_id, builder, name=file.full_path, pair_id=file.path_pair_id) if staging
-                     else QueueCollisionObservation("absent", verified_file_id=file.file_id) if saved_folder
-                     else QueueCollisionObservation())
-        route, local_proof = ownership.plan(file, read_directory)
-        if staging and (route is not QueueRoute.COLLISION_PREFLIGHT or ownership.stop_boundary
-                        or collision.state != "absent" or active_comparison()):
-            route = QueueRoute.STAGING_CHANGED
-        return cls(intent, ownership, route, local_proof, collision)
-
-    @property
-    def staging_owner(self) -> DeferredQueueIntent | None:
-        return self.intent if self.intent is not None and self.intent.staging_scan_wait is not None else None
-
-    @property
-    def collision_intent(self) -> DeferredQueueIntent | None:
-        return None if self.staging_owner is not None else self.intent
-
-    def complete_preflight(
-            self, result: QueueCollisionCheck, command: Command, file_id: str, intents: DeferredQueueOwner,
-            saved_folder: SavedFolderProof | None, *, claim_present: bool, comparison_present: bool,
-            retire: Callable[[DeferredQueueIntent | None, str], DeferredQueueRetirement],
-    ) -> tuple[QueueTransportAdmission, DeferredQueueIntent | None] | QueuePreflightHold:
-        outcome, reason, intent, observed_collision = (
-            result if isinstance(result, tuple) and len(result) == 4 else ("reject", "collision_authority_unknown", None, None)
-        )
-        observed = isinstance(observed_collision, QueueCollisionObservation)
-        collision = observed_collision if observed else self.collision
-        owned_intent = isinstance(intent, DeferredQueueIntent) and intent.file_id == file_id
-        if outcome == "deferred" and owned_intent:
-            intents.retain(intent)
-            return QueuePreflightHold("deferred", reason, collision.trace_fields(unknown_is_null=True))
-        if not (outcome == "clear" and (intent is None or owned_intent) and observed
-                and collision.verified_file_id == file_id and collision.state == "absent" and not collision.unresolved):
-            owner = intents.for_command(command, file_id)
-            phase = intent.phase if isinstance(intent, DeferredQueueIntent) else None
-            attempts = intent.scoped_rescan_attempts if isinstance(intent, DeferredQueueIntent) else None
-            reason = reason if outcome == "reject" else "collision_authority_unknown"
-            settled = retire(owner, reason) is DeferredQueueRetirement.RETIRED
-            return QueuePreflightHold("rejected", reason, {
-                **collision.trace_fields(unknown_is_null=True),
-                "intent_was_present": owner is not None,
-                "intent_phase": phase if phase in ("initial_rescan", "rescan", "collision") else "none",
-                "intent_scoped_rescan_attempts": attempts if type(attempts) is int and 0 <= attempts <= 1_000_000 else None,
-                "collision_claim_present": claim_present,
-                "collision_future_present": comparison_present,
-                "intent_settlement_succeeded": settled,
-                "intent_retired": owner is not None and settled,
-            })
-        return QueueTransportAdmission(
-            saved_folder, self.ownership.starts_lifecycle(saved_folder_resume=saved_folder is not None),
-            bool(self.local_proof), collision,
-        ), self.staging_owner or intent
 
 
 class QueueStagingPlan(NamedTuple):

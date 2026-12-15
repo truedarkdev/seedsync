@@ -868,6 +868,12 @@ class TestControllerMultiPath(unittest.TestCase):
         self._exercise_guarded_queue_during_local_scan("queue")
 
     def test_authenticated_initial_queue_joins_held_scan_without_blocking_a_peer(self):
+        self._exercise_authenticated_initial_queue_during_scan(stop=False)
+
+    def test_authenticated_stop_retires_both_initial_queue_waiters_while_peer_progresses(self):
+        self._exercise_authenticated_initial_queue_during_scan(stop=True)
+
+    def _exercise_authenticated_initial_queue_during_scan(self, *, stop):
         name, leaf = "initial-wait-folder", "transfer.bin"
         pair, peer = self.movies_pair_id, self.tv_pair_id
         selected_id, peer_id = (ModelFile.build_file_id(name, scope) for scope in (pair, peer))
@@ -906,9 +912,9 @@ class TestControllerMultiPath(unittest.TestCase):
                 sends.append(kwargs["remote_base_dir_path"])
             return native_queue(backend, target, is_dir, **kwargs)
 
-        def queue(scope, file_id):
+        def action(scope, file_id, verb="queue"):
             query = urlencode({"file_id": file_id, "path_pair_id": scope})
-            return app.post(f"/server/command/queue/{name}?{query}", expect_errors=True)
+            return app.post(f"/server/command/{verb}/{name}?{query}", expect_errors=True)
 
         def peer_is_growing():
             records = controller.get_model_root_updates(peer, [peer_id])["records"]
@@ -925,7 +931,7 @@ class TestControllerMultiPath(unittest.TestCase):
                 # in-flight targeted generation must provide the replacement evidence.
                 with controller._Controller__model_lock:
                     controller._Controller__reconciled_local_path_pair_ids.discard(pair)
-                selected = requests.submit(queue, pair, selected_id)
+                selected = requests.submit(action, pair, selected_id)
                 intents = controller._Controller__deferred_queue_intents
                 self._process_until(lambda: selected.done() or selected_id in intents, "Queue did not park for scan")
                 self.assertFalse(selected.done())
@@ -933,8 +939,8 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertEqual("initial_rescan", carrier.phase)
                 self.assertIsNone(carrier.staging_scan_wait)
                 self.assertEqual(token, carrier.joined_rescan_tokens["local"])
-                duplicate = requests.submit(queue, pair, selected_id)
-                unselected = requests.submit(queue, peer, peer_id)
+                duplicate = requests.submit(action, pair, selected_id)
+                unselected = requests.submit(action, peer, peer_id)
                 self._process_until(lambda: unselected.done() and len(carrier.command.callbacks) == 2,
                                     "Peer admission or duplicate coalescing waited for the selected scan")
                 self.assertIs(carrier, intents[selected_id])
@@ -942,19 +948,31 @@ class TestControllerMultiPath(unittest.TestCase):
                 self._process_until(peer_is_growing, "Peer did not publish progress while Local scan was held")
                 self.assertEqual([self.remote_tv], sends)
                 self.assertFalse(selected.done() or duplicate.done())
+                if stop:
+                    stopped = requests.submit(action, pair, selected_id, "stop")
+                    self._process_until(lambda: stopped.done() and selected.done() and duplicate.done(),
+                                        "Stop did not retire both waiting Queues during the selected scan")
+                    self.assertEqual(200, stopped.result().status_int)
+                    self.assertEqual([409, 409], [selected.result().status_int, duplicate.result().status_int])
+                    self.assertNotIn(selected_id, intents)
             finally:
                 release.set()
 
-            self._process_until(lambda: selected.done() and duplicate.done(), "Selected Queue did not join the scan")
-            self.assertEqual([200, 200], [selected.result().status_int, duplicate.result().status_int])
-            replay = requests.submit(queue, pair, selected_id)
-            self._process_until(replay.done, "Idempotent Queue did not settle")
-            self.assertEqual(200, replay.result().status_int)
-            self.assertEqual([self.remote_tv, self.remote_movies], sends)
-
             selected_final, peer_final = (Path(local, name, leaf) for local in (self.local_movies, self.local_tv))
-            self._process_until(lambda: selected_final.is_file() and peer_final.is_file(), "The Queues did not reach Final")
-            self.assertEqual(bytes([255]) * selected_size, selected_final.read_bytes())
+            if stop:
+                self._process_until(peer_final.is_file, "The peer Queue did not reach Final after Stop")
+                self.assertEqual([self.remote_tv], sends)
+                self.assertFalse(selected_final.exists())
+                self.assertIn(selected_id, self.controller_persist.stopped_file_names)
+            else:
+                self._process_until(lambda: selected.done() and duplicate.done(), "Selected Queue did not join the scan")
+                self.assertEqual([200, 200], [selected.result().status_int, duplicate.result().status_int])
+                replay = requests.submit(action, pair, selected_id)
+                self._process_until(replay.done, "Idempotent Queue did not settle")
+                self.assertEqual(200, replay.result().status_int)
+                self._process_until(lambda: selected_final.is_file() and peer_final.is_file(), "The Queues did not reach Final")
+                self.assertEqual([self.remote_tv, self.remote_movies], sends)
+                self.assertEqual(bytes([255]) * selected_size, selected_final.read_bytes())
             self.assertEqual(bytes([255]) * peer_size, peer_final.read_bytes())
 
     def test_guarded_queue_survives_unrelated_remote_folder_change(self):
