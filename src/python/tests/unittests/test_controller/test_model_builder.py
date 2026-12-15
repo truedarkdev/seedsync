@@ -61,6 +61,28 @@ from common.performance_diagnostics import (
 
 class TestModelBuilder(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "Requires native durable file acknowledgement")
+    def test_status_only_identity_matches_exact_job_before_and_after_scan(self):
+        builder = ModelBuilder()
+        statuses = []
+        for pair in ("first", "second"):
+            job = LftpJobStatus(7, LftpJobStatus.Type.GET, LftpJobStatus.State.RUNNING, "payload.bin", "")
+            job.path_pair_id = pair
+            job.total_transfer_state = LftpJobStatus.TransferState(250, 1000, 25, 30, 8)
+            statuses.append(job)
+        builder.set_lftp_statuses(statuses)
+        for scanned in (False, True):
+            if scanned:
+                source = SystemFile("payload.bin", 1000)
+                source.path_pair_id = "first"
+                builder.set_remote_files([source])
+            model = builder.build_model()
+            self.assertEqual({job.file_id for job in statuses}, model.get_file_ids())
+            for job in statuses:
+                row = model.get_file(job.file_id)
+                self.assertEqual(job.name, row.name)
+                self.assertTrue(row.is_stoppable)
+                self.assertEqual(job.file_id, builder._ModelBuilder__lftp_statuses[row.file_id].file_id)
+
     def test_input_arbitration_witness_retains_actual_build_call_and_fill(self):
         with tempfile.TemporaryDirectory() as path:
             collector = BreadcrumbTraceCollector(lambda: True, max_entries=128,

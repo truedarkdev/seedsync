@@ -9325,10 +9325,12 @@ class ModelBuilder:
                 (not input_witness["priority_roots"] or file_id in input_witness["priority_roots"]) else None
             status = self.__lftp_statuses.get(file_id, None)
             is_stopped = self.__is_stopped_file(file_id, remote, local)
-            name = remote.name if remote else local.name if local else file_id
             if remote is None and local is None and status is None:
                 # this should never happen, but just in case
                 raise ModelError("Zero sources have a file object")
+
+            # A scoped lookup key is already encoded. The model scopes the raw name itself.
+            name = remote.name if remote else local.name if local else status.name
 
             # sanity check between the sources
             if remote is not None:
