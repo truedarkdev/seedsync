@@ -93,6 +93,7 @@ from transfer import RcloneTransferBackend
 from common.exclude_patterns import filter_excluded_files
 
 from .active_progress_trace import ActiveProgressTrace, CATEGORY as ACTIVE_PROGRESS_TRACE_CATEGORY
+from .regular_probes import RegularProbeWindow
 from .controller_persist import ControllerPersist
 from .extract import ExtractCompletedResult, ExtractFailedResult, ExtractProcess, ExtractStatus
 from .bounded_render import DetachedRender, PreparedRenderReturn
@@ -11124,16 +11125,14 @@ class ModelUpdater(_ControllerCoreAccess):
         if isinstance(retirements, dict):
             active_process = controller._Controller__active_scan_process
             session = getattr(active_process, "session_token", None)
+            window = getattr(controller, "_Controller__regular_probe_window", None)
             admitted = getattr(controller, "_Controller__pending_regular_admitted_result", None)
-            if not isinstance(admitted, tuple) or len(admitted) != 2 or admitted[0] != session:
+            if not isinstance(window, RegularProbeWindow) or not isinstance(admitted, tuple) or \
+                    len(admitted) != 2 or admitted[0] != session:
                 stored_proofs.clear()
                 admitted = (session, 0)
                 controller._Controller__pending_regular_admitted_result = admitted
-                controller._Controller__pending_regular_request_key = None
-            for stale_id in tuple(stored_proofs):
-                if _pending_regular_proof_current(controller, stale_id) is None:
-                    stored_proofs.pop(stale_id, None)
-                    controller._Controller__pending_regular_request_key = None
+                window = controller._Controller__regular_probe_window = RegularProbeWindow()
             result_is_new = isinstance(latest_active_scan, ScannerResult) and \
                 isinstance(session, str) and bool(session) and latest_active_scan.session_token == session and \
                 type(latest_active_scan.generation) is int and \
@@ -11142,8 +11141,13 @@ class ModelUpdater(_ControllerCoreAccess):
                 # Every consumed successor supersedes the old witness, even if
                 # the successor failed or did not observe this root.
                 stored_proofs.clear()
-                controller._Controller__pending_regular_request_key = None
+                window.consumed()
                 controller._Controller__pending_regular_admitted_result = (session, latest_active_scan.generation)
+            else:
+                for stale_id in tuple(stored_proofs):
+                    if _pending_regular_proof_current(controller, stale_id) is None:
+                        stored_proofs.pop(stale_id, None)
+                        window.invalidate()
             if result_is_new and not latest_active_scan.failed:
                 incoming_proofs = getattr(latest_active_scan, "pending_regular_proofs", {})
                 if isinstance(incoming_proofs, dict):
@@ -11181,24 +11185,7 @@ class ModelUpdater(_ControllerCoreAccess):
             eligible = [record for file_id, record in sorted(retirements.items())
                         if _pending_regular_retirement_current(controller, file_id, record) and
                         file_id not in stored_proofs]
-            cursor = getattr(controller, "_Controller__pending_regular_cursor", 0)
-            if type(cursor) is not int or cursor < 0:
-                cursor = 0
-            if len(eligible) > 32 and latest_active_scan is not None:
-                cursor = (cursor + 32) % len(eligible)
-            if eligible:
-                cursor %= len(eligible)
-                requests = (eligible[cursor:] + eligible[:cursor])[:32]
-            else:
-                requests = []
-                cursor = 0
-            controller._Controller__pending_regular_cursor = cursor
-            key = tuple(requests)
-            if key != getattr(controller, "_Controller__pending_regular_request_key", None):
-                request_setter(requests)
-                controller._Controller__pending_regular_request_key = key
-                if requests:
-                    controller._Controller__active_scan_process.force_scan()
+            window.publish(eligible, request_setter, controller._Controller__active_scan_process.force_scan)
 
         stage_timer.switch(DURATION_MODEL_UPDATE_BUILDER_SYNC)
         scan_adoption_trace_enabled = _controller_breadcrumb_effectively_enabled(
@@ -14448,7 +14435,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     record = record if isinstance(record, tuple) and len(record) == 9 else None
                     proof = evaluated_proof if isinstance(evaluated_proof, dict) else None
                     stored = stored_proofs.get(file_id) if isinstance(stored_proofs, dict) else None
-                    requests = getattr(controller, "_Controller__pending_regular_request_key", None)
+                    requests = window.requests if isinstance(retirements, dict) else None
                     job = record[3] if record is not None else None
                     job_ref = None
                     if isinstance(job, tuple) and len(job) == 2 and type(job[0]) is int and \
