@@ -42,10 +42,14 @@ are retired. The count measures accepted outcomes, without predicting hours.
   replacement, invalidation and proof expiry. Replaying a captured map after
   deletion or a newer scan cannot restore the old root or its Queue proof.
   A same-name peer retains its valid evidence.
-- [ ] R03 **Reconcile scan results.** One intake path turns active, local and
+- [x] R03 **Reconcile scan results.** One intake path turns active, local and
   remote generations into scoped accepted changes and unknown scopes.
   Remove scanner draining and pair reconciliation policy from the update
   method. Failed, partial and late scans cannot retire valid peer state.
+  Accepted in `5faee1bef`. ScannerDrain and ReconciliationIntake turn
+  session-bound observations into pair changes and unknown scopes. The updater
+  consumes one plan, including deferred rendering. Controller, scan and updater
+  checks passed 1,469 tests and 625 subtests with one permission skip.
 - [ ] R04 **Publish transfer progress.** One owner chooses between fresh
   transport rows, cached evidence, active deltas and full rebuilds. Remove
   competing overlay and progress-floor decisions from the update method.
