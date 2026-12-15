@@ -261,11 +261,29 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
     first_done=threading.Event(); continue_scan=threading.Event(); scan_events=[]
     real_publish=process._ScannerProcess__publish_result
     def capture_result(result):
-        scan_events.append((result.generation, result.is_scan_final, result.failed, tuple(result.completed_path_pair_ids)))
         real_publish(result)
+        scan_events.append((result.generation, result.is_scan_final, result.failed, tuple(result.completed_path_pair_ids)))
         if result.is_scan_final and result.generation == 1:
             first_done.set(); assert continue_scan.wait(15)
     process._ScannerProcess__publish_result=capture_result
+
+    def consume_new_final():
+        # A scanner callback starts before its result is available to the
+        # updater. Require the exact new final at the real consumer boundary.
+        previous = process.generation
+        offset = len(intake["events"])
+        continue_scan.set()
+        process.force_scan(pair)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if process.has_pending_results():
+                ModelUpdater(controller).update()
+                if any(row.generation > previous and row.is_scan_final and not row.failed
+                       and pair in row.completed_path_pair_ids for row in intake["events"][offset:]):
+                    return previous
+            time.sleep(0.02)
+        pytest.fail(f"New Local final was not consumed after generation {previous}: {scan_events}")
+
     from controller.scan.multi_path_active_scanner import MultiPathActiveScanner
     active_scanner=MultiPathActiveScanner({pair:str(stage)},use_temp_file=False)
     active_process=ScannerProcess(active_scanner,1000 if case == "cadence" else 1,False)
@@ -722,14 +740,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                         replacement_path=final/"replacement.tmp"
                         replacement_path.write_bytes(b"new")
                         os.replace(replacement_path, final/name)
-                    old_generation=process.generation; continue_scan.set(); process.force_scan(pair)
-                    deadline=time.monotonic()+10
-                    while time.monotonic()<deadline and not any(g > old_generation and final and not failed
-                            for g,final,failed,_ in scan_events): time.sleep(0.02)
-                    assert any(g > old_generation and final and not failed for g,final,failed,_ in scan_events)
-                    for _ in range(8):
-                        ModelUpdater(controller).update()
-                        if not process.has_pending_results(): break
+                    consume_new_final()
                     actual=builder._ModelBuilder__local_files_by_pair.get(pair, {}).get(file_id)
                     expected_size = 3 if case in ("source_replaced", "source_partial_final") else 10
                     assert actual is not None and not actual.is_staging and actual.size == expected_size
@@ -739,15 +750,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                     if case not in ("source_replaced", "source_partial_final"): assert rendered.state == ModelFile.State.DOWNLOADED
                 (final/name).unlink()
                 assert not (final/name).exists() and not (stage/name).exists()
-                old_generation=process.generation; continue_scan.set(); process.force_scan(pair)
-                deadline=time.monotonic()+10
-                while time.monotonic()<deadline and not any(g > old_generation and final and not failed
-                        for g,final,failed,_ in scan_events):
-                    time.sleep(0.02)
-                assert any(g > old_generation and final and not failed for g,final,failed,_ in scan_events), scan_events
-                for _ in range(8):
-                    ModelUpdater(controller).update()
-                    if not process.has_pending_results(): break
+                old_generation = consume_new_final()
                 missing_file=controller._Controller__model.get_file(file_id)
                 missing_state=missing_file.state.name
                 assert missing_state in ("DEFAULT", "DELETED") and missing_file.local_size is None
