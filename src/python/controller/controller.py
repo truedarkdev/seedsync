@@ -139,7 +139,7 @@ from .storage_geometry import (
     resolve_placement_paths, retry_root_layout_is_disjoint, retry_root_logical_scopes, safe_local_candidate,
 )
 from .stop_command import StopLaunch, StopRefusal, StopRoute, dispatch_stop, idle_stop_confirmed, paired_stop_paths, plan_stop
-from .stop_settlement import StopAdmission, StopCallback, StopCensus, StopSettlement
+from .stop_settlement import StopAdmission, StopCallback, StopObserver, StopSettlement
 from .startup_config import (
     missing_startup_fields, require_runtime_int, require_runtime_path,
     runtime_int_or_default, runtime_str_or_default, startup_passwords,
@@ -943,10 +943,15 @@ class Controller:
                 and (deadline is None or time.monotonic() < deadline)
             )
 
+    def __transfer_roots(self) -> dict[str, tuple[object, object]]:
+        pairs = getattr(self, "_Controller__path_pairs_by_id", None)
+        if not isinstance(pairs, dict):
+            return {}
+        return {key: (getattr(pair, "remote_path", None), self.__get_staging_path(key))
+                for key, pair in pairs.items()}
+
     def __child_census_roots(self) -> CensusRoots:
-        pairs = self.__path_pairs_by_id
-        roots = {key: (getattr(pair, "remote_path", None), self.__get_staging_path(key))
-                 for key, pair in pairs.items()}
+        roots = Controller.__transfer_roots(self)
         if not roots:
             roots = {None: (self.__legacy_remote_path, self.__staging_path)}
         if any(not isinstance(remote, str) or not posixpath.isabs(remote) or
@@ -1268,36 +1273,17 @@ class Controller:
             self.__pending_queues.restore(operation.file_id, dispatch)
         self.__settle_stop_callbacks(operation, False, "Stop outcome remains unknown; retry Stop", 504)
 
+    def __stop_observer(self) -> StopObserver:
+        return StopObserver(
+            self.__pending_queues.operation_is_current, lambda op: self.__expire_stop_observation(op),
+            lambda op, success, message, status: self.__settle_stop_callbacks(op, success, message, status),
+        )
+
     def __settle_stops_from_snapshot(self, rows: tuple, healthy: bool,
                                      epoch: int, membership_complete: object) -> None:
-        if healthy is not True or membership_complete is not True or not isinstance(rows, tuple):
-            return
-        census = None
-        census_bound = False
-        for operation in self.__lftp_owner.operations():
-            stop = getattr(operation, "stop", None)
-            if stop is None or not stop.waiting or stop.callbacks is None:
-                continue
-            if not self.__pending_queues.operation_is_current(operation):
-                self.__settle_stop_callbacks(operation, False, "Stop was superseded", 409)
-                continue
-            if stop.expired(time.monotonic()):
-                self.__expire_stop_observation(operation)
-                continue
-            if stop.epoch is None or epoch < stop.epoch:
-                continue
-            if not rows:
-                self.__settle_stop_callbacks(operation, True)
-                continue
-            if not census_bound:
-                pairs = getattr(self, "_Controller__path_pairs_by_id", None)
-                if isinstance(pairs, dict):
-                    roots = {pair_id: (getattr(pair, "remote_path", None), self.__get_staging_path(pair_id))
-                             for pair_id, pair in pairs.items()}
-                    census = StopCensus.bind(rows, roots)
-                census_bound = True
-            if census is not None and census.proves_absence(stop):
-                self.__settle_stop_callbacks(operation, True)
+        Controller.__stop_observer(self).observe(
+            self.__lftp_owner.operations(), rows, healthy, epoch, membership_complete, partial(Controller.__transfer_roots, self),
+        )
 
     def __drain_lftp_operations(self) -> None:
         actions = LftpSettlementActions(
@@ -1309,10 +1295,7 @@ class Controller:
             accept_child=partial(Controller.__retain_lftp_child_resume, self),
             schedule_stop_poll=partial(Controller.__schedule_lftp_stop_poll, self),
             begin_stop_poll=partial(Controller.__begin_lftp_stop_poll, self),
-            expire_stop=lambda operation: self.__expire_stop_observation(operation),
-            settle_stop=lambda operation, success, message, status: self.__settle_stop_callbacks(
-                operation, success, message, status,
-            ),
+            stops=Controller.__stop_observer(self),
             rollback=partial(Controller.__rollback_lftp_operation, self),
         )
         retired = self.__lftp_owner.settle(self.__pending_queues, actions)

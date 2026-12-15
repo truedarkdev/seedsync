@@ -4,12 +4,12 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from time import monotonic
-import posixpath
 
 from common.breadcrumb_trace import breadcrumb_effectively_enabled, opaque_trace_correlation
 from lftp import LftpJobStatus
 from model import ModelFile
 
+from .transfer_inventory import TransferRoots
 from .placement_commands import PlacementCommand, PlacementCommandScope
 from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 
@@ -26,32 +26,18 @@ def child_census_inventory(statuses: object, roots: CensusRoots) -> CensusInvent
     if not isinstance(statuses, list) or not isinstance(roots, dict):
         return None
     inventory: CensusInventory = {}
+    try:
+        index = TransferRoots(roots)
+    except (ValueError, TypeError):
+        return None
     for status in statuses:
-        if not isinstance(status, LftpJobStatus) or type(status.id) is not int or status.id < 0 or \
-                status.type not in (LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET, LftpJobStatus.Type.MIRROR) or \
-                status.state not in (LftpJobStatus.State.RUNNING, LftpJobStatus.State.QUEUED):
+        if not isinstance(status, LftpJobStatus) or type(status.id) is not int or status.id < 0:
             return None
-        remote, local = status.remote_path, status.local_path
-        if not isinstance(remote, str) or not posixpath.isabs(remote) or \
-                not isinstance(local, str) or not posixpath.isabs(local):
+        match = index.match(status.file_id, status.path_pair_id, status.remote_path, status.local_path,
+                            status.type, status.state, unique_stage=True)
+        if match is None:
             return None
-        remote, local = posixpath.normpath(remote), posixpath.normpath(local)
-        try:
-            owners = [key for key, (rr, _) in roots.items()
-                      if posixpath.commonpath((remote, rr)) == rr]
-            if len(owners) != 1 or owners[0] != status.path_pair_id:
-                return None
-            rr, sr = roots[owners[0]]
-            local_owners = [key for key, (_, staging) in roots.items()
-                            if posixpath.commonpath((local, staging)) == staging]
-            if local_owners != owners or posixpath.commonpath((local, sr)) != sr:
-                return None
-            relative = posixpath.relpath(remote, rr)
-        except (TypeError, ValueError):
-            return None
-        if status.file_id != ModelFile.build_file_id(relative, owners[0]):
-            return None
-        inventory.setdefault((owners[0], relative), []).append(status)
+        inventory.setdefault((status.path_pair_id, match[1]), []).append(status)
     return inventory
 
 

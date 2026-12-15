@@ -8,7 +8,7 @@ import time
 from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 
 from .queue_admission import LftpQueueResult, QueueGuard, QueueStagingAuthority, StagingQueueGuard
-from .stop_settlement import StopSettlement
+from .stop_settlement import StopObserver, StopSettlement
 
 if TYPE_CHECKING:
     from .command import Command
@@ -122,8 +122,7 @@ class LftpSettlementActions:
     accept_child: Callable[[str, PendingQueueDispatch], None]
     schedule_stop_poll: Callable[[StopSettlement], None]
     begin_stop_poll: Callable[[StopSettlement], None]
-    expire_stop: Callable[[LftpOperation], None]
-    settle_stop: Callable[[LftpOperation, bool, str, int], None]
+    stops: StopObserver
     rollback: Callable[[LftpOperation, LftpCompletion, bool, PendingQueueDispatch | None], None]
 
 
@@ -135,13 +134,7 @@ def drain_lftp_operations(
     for operation in operations:
         stop = getattr(operation, "stop", None)
         if stop is not None and stop.waiting:
-            if stop.callbacks is None:
-                continue
-            if not registry.operation_is_current(operation):
-                actions.settle_stop(operation, False, "Stop was superseded", 409)
-            elif stop.expired(time.monotonic()):
-                actions.expire_stop(operation)
-            else:
+            if actions.stops.waiting(operation):
                 remaining.append(operation)
                 actions.schedule_stop_poll(stop)
             continue
@@ -199,7 +192,7 @@ def drain_lftp_operations(
             registry.take_failure(file_id, predecessor_sequence)
         if stop is not None and stop.callbacks is not None:
             if not registry.operation_is_current(operation):
-                actions.settle_stop(operation, False, "Stop was superseded", 409)
+                actions.stops.settle(operation, False, "Stop was superseded", 409)
             elif not completion.failed:
                 actions.begin_stop_poll(stop)
                 remaining.append(operation)
