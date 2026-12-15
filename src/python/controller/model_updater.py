@@ -56,8 +56,6 @@ from common.performance_diagnostics import (
     DURATION_MODEL_UPDATE_BUILD_FINALIZATION,
     DURATION_MODEL_UPDATE_BUILDER_SYNC,
     DURATION_MODEL_UPDATE_LIFECYCLE_MAINTENANCE,
-    DURATION_MODEL_UPDATE_LOCK_HOLD,
-    DURATION_MODEL_UPDATE_LOCK_WAIT,
     DURATION_MODEL_UPDATE_FINALIZATION_COMMAND_IDENTITY_REFRESH,
     DURATION_MODEL_UPDATE_FINALIZATION_COMPLETION_GATE_PHYSICAL_PROOF,
     DURATION_MODEL_UPDATE_FINALIZATION_FULL_ADOPTION,
@@ -65,8 +63,6 @@ from common.performance_diagnostics import (
     DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF_APPLICATION,
     DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF_CONSTRUCTION,
     DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
-    DURATION_MODEL_UPDATE_FINALIZATION_MODEL_LOCK_HOLD,
-    DURATION_MODEL_UPDATE_FINALIZATION_MODEL_LOCK_WAIT,
     DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_CLEAR,
     DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_REBASE,
     DURATION_MODEL_UPDATE_FINALIZATION_PAIR_ADOPTION,
@@ -103,6 +99,7 @@ from .child_trace import ChildTrace, ChildTraceHistory
 from .stage_publication import request_final_move_scan
 from .active_progress_trace import ActiveProgressTrace, direct_counter_details, retiring_counter
 from . import poll_trace
+from .measured_lock import DurationSpan as _ModelUpdateDurationSpan, MeasuredLock
 from .direct_progress import CounterPoll, DirectProgress
 from .active_progress_publication import (
     ActiveDeltaAuthorization, active_delta_replacement_roots, rendered_active_delta_roots,
@@ -2242,240 +2239,10 @@ class _ModelFinalizationBreadcrumbSpan:
         return correlation if correlation is not None else "model-update:aggregate"
 
 
-class _ModelUpdateDurationSpan:
-    """Best-effort fixed-name span for nested finalization attribution."""
-
-    def __init__(self, diagnostics: object | None, metric: str) -> None:
-        self.__diagnostics = diagnostics
-        self.__metric = metric
-        self.__started_at: object = None
-
-    def __enter__(self) -> "_ModelUpdateDurationSpan":
-        diagnostics = self.__diagnostics
-        if diagnostics is None:
-            return self
-        try:
-            self.__started_at = diagnostics.begin_duration(self.__metric)
-        except Exception:
-            self.__started_at = None
-        return self
-
-    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> bool:
-        diagnostics = self.__diagnostics
-        started_at = self.__started_at
-        self.__started_at = None
-        if diagnostics is not None and started_at is not None:
-            try:
-                diagnostics.finish_duration(self.__metric, started_at)
-            except Exception:
-                pass
-        return False
-
-
-class _ModelUpdateTimedModelLock:
-    """Preserve an existing lock context while timing wait and hold."""
-
-    def __init__(
-            self, model_lock: object, diagnostics: object | None,
-            controller: object | None = None, correlation: Optional[str] = None,
-    ) -> None:
-        self.__model_lock = model_lock
-        self.__wait_breadcrumb = _ModelFinalizationBreadcrumbSpan(
-            controller, "model_lock_wait", correlation,
-            defer_recording=True, eager_entry=True,
-        ) if controller is not None else None
-        self.__hold_breadcrumb = _ModelFinalizationBreadcrumbSpan(
-            controller, "model_lock_hold", correlation, defer_recording=True,
-        ) if controller is not None else None
-        self.__release_breadcrumb = _ModelFinalizationBreadcrumbSpan(
-            controller, "model_lock_release", correlation, defer_recording=True,
-        ) if controller is not None else None
-        self.__wait_span = _ModelUpdateDurationSpan(
-            diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MODEL_LOCK_WAIT,
-        )
-        self.__hold_span = _ModelUpdateDurationSpan(
-            diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MODEL_LOCK_HOLD,
-        )
-        self.__owns_lock = False
-        self.__deferred_breadcrumbs: list[_ModelFinalizationBreadcrumbSpan] = []
-
-    def __enter__(self) -> object:
-        for span in (
-                self.__wait_breadcrumb, self.__hold_breadcrumb,
-                self.__release_breadcrumb):
-            if span is not None:
-                span.prepare()
-        if self.__wait_breadcrumb is not None:
-            self.__wait_breadcrumb.__enter__()
-        self.__wait_span.__enter__()
-        try:
-            entered = self.__model_lock.__enter__()
-            self.__owns_lock = True
-        except BaseException as exc:
-            self.__wait_span.__exit__(type(exc), exc, exc.__traceback__)
-            if self.__wait_breadcrumb is not None:
-                self.__wait_breadcrumb.__exit__(type(exc), exc, exc.__traceback__)
-                self.__wait_breadcrumb.flush()
-            raise
-        try:
-            self.__wait_span.__exit__(None, None, None)
-            if self.__wait_breadcrumb is not None:
-                self.__wait_breadcrumb.__exit__(None, None, None)
-                self.__deferred_breadcrumbs.append(self.__wait_breadcrumb)
-                self.__wait_breadcrumb = None
-            self.__hold_span.__enter__()
-            if self.__hold_breadcrumb is not None:
-                self.__hold_breadcrumb.__enter__()
-        except BaseException as exc:
-            # The original raw ``with model_lock`` releases a lock it has
-            # entered even when setup immediately after entry fails.  Keep
-            # that guarantee for diagnostic control-flow failures too.
-            self.__model_lock.__exit__(type(exc), exc, exc.__traceback__)
-            if self.__hold_breadcrumb is not None:
-                self.__hold_breadcrumb.__exit__(type(exc), exc, exc.__traceback__)
-            if self.__wait_breadcrumb is not None:
-                self.__wait_breadcrumb.flush()
-            if self.__hold_breadcrumb is not None:
-                self.__hold_breadcrumb.flush()
-            raise
-        return entered
-
-    def run_unlocked(self, operation: Callable[[], object]) -> object:
-        """Run only private work outside the model lock, then reacquire it.
-
-        The outer context remains responsible for the final release.  Hold and
-        wait measurements are segmented so the yielded interval is never
-        attributed to model-lock occupancy.
-        """
-        if not self.__owns_lock:
-            raise RuntimeError("model lock is not currently owned")
-
-        hold_breadcrumb = self.__hold_breadcrumb
-        try:
-            self.__hold_span.__exit__(None, None, None)
-        except BaseException:
-            pass
-        if hold_breadcrumb is not None:
-            try:
-                hold_breadcrumb.__exit__(None, None, None)
-            except BaseException:
-                pass
-            self.__deferred_breadcrumbs.append(hold_breadcrumb)
-            self.__hold_breadcrumb = None
-        # Relinquish this segment exactly once, even if post-release reporting fails.
-        self.__owns_lock = False
-        self.__model_lock.__exit__(None, None, None)
-
-        operation_error: Optional[BaseException] = None
-        result: object = None
-        try:
-            result = operation()
-        except BaseException as error:
-            operation_error = error
-
-        wait_started_ns: Optional[int] = None
-        wait_started_cpu_ns: Optional[int] = None
-        try:
-            wait_started_ns = time.monotonic_ns()
-            cpu_clock = getattr(time, "thread_time_ns", None)
-            wait_started_cpu_ns = cpu_clock() if callable(cpu_clock) else None
-        except BaseException:
-            pass
-        try:
-            self.__model_lock.__enter__()
-            self.__owns_lock = True
-        except BaseException:
-            raise
-
-        # Restore raw lock ownership before diagnostic callbacks or caller
-        # cleanup can run, even when the private copy raised.
-        wait_ended_ns: Optional[int] = None
-        wait_ended_cpu_ns: Optional[int] = None
-        try:
-            wait_ended_ns = time.monotonic_ns()
-            cpu_clock = getattr(time, "thread_time_ns", None)
-            wait_ended_cpu_ns = cpu_clock() if callable(cpu_clock) else None
-        except BaseException:
-            pass
-        if self.__release_breadcrumb is not None:
-            try:
-                wait_breadcrumb = self.__release_breadcrumb.continuation("model_lock_wait")
-                wait_breadcrumb.__enter__(
-                    boundary_ns=wait_started_ns, boundary_cpu_ns=wait_started_cpu_ns,
-                )
-                wait_breadcrumb.__exit__(
-                    None, None, None,
-                    boundary_ns=wait_ended_ns, boundary_cpu_ns=wait_ended_cpu_ns,
-                )
-                self.__deferred_breadcrumbs.append(wait_breadcrumb)
-            except BaseException:
-                pass
-        try:
-            self.__hold_span.__enter__()
-        except BaseException:
-            pass
-        try:
-            if self.__release_breadcrumb is not None:
-                self.__hold_breadcrumb = self.__release_breadcrumb.continuation("model_lock_hold")
-                self.__hold_breadcrumb.__enter__()
-        except BaseException:
-            self.__hold_breadcrumb = None
-
-        if operation_error is not None:
-            raise operation_error
-        return result
-
-    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> bool:
-        # Capture boundaries while the original lock remains held, then emit
-        # only after its normal release so a blocked recorder cannot extend
-        # the critical section.
-        diagnostic_error: Optional[BaseException] = None
-        try:
-            self.__hold_span.__exit__(exc_type, exc_value, traceback)
-            if self.__hold_breadcrumb is not None:
-                self.__hold_breadcrumb.__exit__(exc_type, exc_value, traceback)
-        except BaseException as error:
-            diagnostic_error = error
-        finally:
-            release_breadcrumb_started = False
-            if self.__release_breadcrumb is not None:
-                try:
-                    self.__release_breadcrumb.__enter__()
-                    release_breadcrumb_started = True
-                except BaseException:
-                    # Breadcrumb setup must never block the raw lock release.
-                    pass
-            try:
-                suppressed = bool(self.__model_lock.__exit__(exc_type, exc_value, traceback)) \
-                    if self.__owns_lock else False
-                self.__owns_lock = False
-            except BaseException as error:
-                if release_breadcrumb_started:
-                    try:
-                        self.__release_breadcrumb.__exit__(type(error), error, error.__traceback__)
-                    except BaseException:
-                        pass
-                raise
-            else:
-                if release_breadcrumb_started:
-                    try:
-                        self.__release_breadcrumb.__exit__(None, None, None)
-                    except BaseException:
-                        pass
-        for span in self.__deferred_breadcrumbs:
-            try:
-                span.flush()
-            except BaseException:
-                pass
-        for span in (self.__hold_breadcrumb, self.__release_breadcrumb):
-            if span is not None:
-                try:
-                    span.flush()
-                except BaseException:
-                    pass
-        if diagnostic_error is not None:
-            raise diagnostic_error
-        return suppressed
+def _ModelUpdateTimedModelLock(model_lock, diagnostics, controller=None, correlation=None) -> MeasuredLock:
+    return MeasuredLock(
+        model_lock, diagnostics, partial(_ModelFinalizationBreadcrumbSpan, controller, correlation=correlation),
+    )
 
 
 def _move_publication_binding(controller: object, file_id: str, pair_id: Optional[str]) -> MoveBinding:
@@ -2515,7 +2282,7 @@ class _AutomaticMoveBoundary:
 
     def __init__(
             self, updater: "ModelUpdater", controller: object,
-            timed_model_lock: _ModelUpdateTimedModelLock, file: ModelFile,
+            timed_model_lock: MeasuredLock, file: ModelFile,
             poll_correlation: Optional[str], *, require_pending_regular: bool = False,
             native_only: bool = False,
     ) -> None:
@@ -4359,22 +4126,10 @@ class ModelUpdater:
         )
         diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
         model_builder = controller._Controller__model_builder
-        trace_setup_started = None
-        try:
-            trace_setup_started = diagnostics.begin_duration(DURATION_MODEL_UPDATE_TRACE_SETUP) \
-                if diagnostics is not None else None
-        except Exception:
-            pass
-        try:
+        with _ModelUpdateDurationSpan(diagnostics, DURATION_MODEL_UPDATE_TRACE_SETUP):
             cycle_id = getattr(controller, "_Controller__stop_resume_trace_cycle_id", 0) + 1
             controller._Controller__stop_resume_trace_cycle_id = cycle_id
             model_builder.begin_stop_resume_trace_cycle(cycle_id)
-        finally:
-            if diagnostics is not None:
-                try:
-                    diagnostics.finish_duration(DURATION_MODEL_UPDATE_TRACE_SETUP, trace_setup_started)
-                except Exception:
-                    pass
         build_triggered = False
         lineage_cycle_enabled = _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug")
         lineage_cycle_started_ns = time.monotonic_ns() if lineage_cycle_enabled else None
@@ -4387,181 +4142,32 @@ class ModelUpdater:
         if callable(set_publication_callback):
             set_publication_callback(None)
         work_state_lock = getattr(controller, "_Controller__work_state_lock", None)
-        work_state_lock_released = work_state_lock is None
+        # Relocation must observe a consistent scan/status transition.
+        guard = None if work_state_lock is None else MeasuredLock(
+            work_state_lock, diagnostics,
+            partial(_ModelFinalizationBreadcrumbSpan, controller, correlation=lineage_cycle_correlation),
+            work=True, correlation_at_release=lambda: getattr(getattr(controller, "_poll_trace", None), "correlation", None),
+        )
         try:
-            # Relocation snapshots treat these runtime collections as one
-            # coherent unit.  Hold the same outer lock across this update so
-            # an alias switch cannot observe a halfway scan/status transition.
-            if work_state_lock is None:
+            with guard if guard is not None else nullcontext():
                 build_triggered = self._update_once(child_trace=child_trace)
                 update_succeeded = True
-            else:
-                wait_breadcrumb = _ModelFinalizationBreadcrumbSpan(
-                    controller, "update_lock_wait", lineage_cycle_correlation,
-                    defer_recording=True, eager_entry=True,
-                )
-                hold_breadcrumb = _ModelFinalizationBreadcrumbSpan(
-                    controller, "update_lock_hold", lineage_cycle_correlation,
-                    defer_recording=True,
-                )
-                release_breadcrumb = _ModelFinalizationBreadcrumbSpan(
-                    controller, "update_lock_release", lineage_cycle_correlation,
-                    defer_recording=True,
-                )
-                for span in (wait_breadcrumb, hold_breadcrumb, release_breadcrumb):
-                    span.prepare()
-                wait_breadcrumb.__enter__()
-                lock_wait_started = None
-                try:
-                    lock_wait_started = diagnostics.begin_duration(DURATION_MODEL_UPDATE_LOCK_WAIT) \
-                        if diagnostics is not None else None
-                except Exception:
-                    pass
-                try:
-                    work_state_lock.acquire()
-                except BaseException as error:
-                    wait_breadcrumb.__exit__(type(error), error, error.__traceback__)
-                    wait_breadcrumb.flush()
-                    if diagnostics is not None:
-                        try:
-                            diagnostics.finish_duration(DURATION_MODEL_UPDATE_LOCK_WAIT, lock_wait_started)
-                        except Exception:
-                            pass
-                    raise
-                acquired_ns: Optional[int] = None
-                acquired_cpu_ns: Optional[int] = None
-                try:
-                    acquired_ns = time.monotonic_ns()
-                except BaseException:
-                    pass
-                try:
-                    thread_clock = getattr(time, "thread_time_ns", None)
-                    acquired_cpu_ns = thread_clock() if callable(thread_clock) else None
-                except BaseException:
-                    pass
-                hold_breadcrumb_started = False
-                work_exception: Optional[tuple[object, object, object]] = None
-                try:
-                    wait_breadcrumb.__exit__(
-                        None, None, None,
-                        boundary_ns=acquired_ns,
-                        boundary_cpu_ns=acquired_cpu_ns,
-                    )
-                    if diagnostics is not None:
-                        try:
-                            diagnostics.finish_duration(DURATION_MODEL_UPDATE_LOCK_WAIT, lock_wait_started)
-                        except Exception:
-                            pass
-                    lock_hold_started = None
-                    try:
-                        lock_hold_started = diagnostics.begin_duration(DURATION_MODEL_UPDATE_LOCK_HOLD) \
-                            if diagnostics is not None else None
-                    except Exception:
-                        pass
-                    hold_breadcrumb.__enter__(
-                        boundary_ns=acquired_ns,
-                        boundary_cpu_ns=acquired_cpu_ns,
-                    )
-                    hold_breadcrumb_started = True
-                    try:
-                        build_triggered = self._update_once(child_trace=child_trace)
-                        update_succeeded = True
-                    except BaseException as error:
-                        work_exception = (type(error), error, error.__traceback__)
-                        raise
-                finally:
-                    try:
-                        release_breadcrumb.__enter__()
-                    except BaseException:
-                        pass
-                    release_error: Optional[BaseException] = None
-                    release_correlation_snapshot = None
-                    released_ns: Optional[int] = None
-                    released_cpu_ns: Optional[int] = None
-                    try:
-                        release_correlation_snapshot = getattr(
-                            getattr(controller, "_poll_trace", None), "correlation", None,
-                        )
-                    except BaseException:
-                        pass
-                    try:
-                        work_state_lock.release()
-                    except BaseException as error:
-                        release_error = error
-                    if release_error is None:
-                        work_state_lock_released = True
-                        try:
-                            released_ns = time.monotonic_ns()
-                        except BaseException:
-                            released_ns = None
-                        try:
-                            thread_clock = getattr(time, "thread_time_ns", None)
-                            released_cpu_ns = thread_clock() if callable(thread_clock) else None
-                        except BaseException:
-                            released_cpu_ns = None
-                    if release_error is None:
-                        release_breadcrumb.set_correlation_snapshot(
-                            release_correlation_snapshot,
-                        )
-                        if hold_breadcrumb_started:
-                            hold_breadcrumb.__exit__(
-                                *(work_exception or (None, None, None)),
-                                boundary_ns=released_ns,
-                                boundary_cpu_ns=released_cpu_ns,
-                            )
-                        release_breadcrumb.__exit__(
-                            None, None, None,
-                            boundary_ns=released_ns,
-                            boundary_cpu_ns=released_cpu_ns,
-                        )
-                        if diagnostics is not None:
-                            if hold_breadcrumb_started:
-                                try:
-                                    diagnostics.finish_duration(DURATION_MODEL_UPDATE_LOCK_HOLD, lock_hold_started)
-                                except Exception:
-                                    pass
-                        wait_breadcrumb.flush()
-                        if hold_breadcrumb_started:
-                            hold_breadcrumb.flush()
-                        release_breadcrumb.flush()
-                    else:
-                        release_breadcrumb.__exit__(
-                            type(release_error), release_error, release_error.__traceback__,
-                        )
-                        raise release_error
         finally:
             self._checkpoint_ownership.finish(update_succeeded)
-            if work_state_lock_released:
-                try:
+            if guard is None or guard.released:
+                with suppress(Exception):
                     self.__active_progress_trace.flush()
-                except Exception:
-                    pass
-            if work_state_lock_released:
                 child_trace.flush()
             # Keep the no-rebuild case observable and finish only after all
             # model listeners have seen the applied diff.
-            trace_finalization_started = None
             try:
-                trace_finalization_started = diagnostics.begin_duration(DURATION_MODEL_UPDATE_TRACE_FINALIZATION) \
-                    if diagnostics is not None else None
+                with _ModelUpdateDurationSpan(diagnostics, DURATION_MODEL_UPDATE_TRACE_FINALIZATION):
+                    with _ModelFinalizationBreadcrumbSpan(controller, "final_publication", lineage_cycle_correlation):
+                        model_builder.finish_stop_resume_trace_cycle(controller._Controller__model, build_triggered)
             except Exception:
-                pass
-            try:
-                with _ModelFinalizationBreadcrumbSpan(
-                        controller, "final_publication", lineage_cycle_correlation,
-                ):
-                    model_builder.finish_stop_resume_trace_cycle(
-                        controller._Controller__model,
-                        build_triggered,
-                    )
-            except Exception:
-                controller.logger.debug("Ignoring stop/resume trace finalization failure", exc_info=True)
+                with suppress(Exception):
+                    controller.logger.debug("Ignoring stop/resume trace finalization failure", exc_info=True)
             finally:
-                if diagnostics is not None:
-                    try:
-                        diagnostics.finish_duration(DURATION_MODEL_UPDATE_TRACE_FINALIZATION, trace_finalization_started)
-                    except Exception:
-                            pass
                 current_lineage_correlation = self.__progress_lineage_correlation
                 if current_lineage_correlation is not None:
                     try:
