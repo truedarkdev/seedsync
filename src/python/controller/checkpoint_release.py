@@ -1,0 +1,89 @@
+"""Release retired transfer counters only for the job proved resumable by a physical scan."""
+
+from dataclasses import dataclass
+from datetime import datetime
+from itertools import chain
+from typing import Iterable, Mapping, Sequence, TYPE_CHECKING
+
+from lftp import LftpJobStatus
+from model import Model, ModelFile
+
+from .active_progress_publication import status_rows_by_file_id
+from .pending_completion import PendingCompletions
+from .pending_completion_floor import PendingCompletionProgress, completion_job_identity
+from .pending_completion_proof import ActiveCheckpoints, LocalScanCohort, has_mirror_checkpoint, pending_completion_subject
+from .scan.progressive import _ProgressiveScanAccumulator
+
+if TYPE_CHECKING:
+    from .model_builder import ModelBuilder
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointRelease:
+    file: ModelFile
+    identity: tuple[int, str]
+    retired_at: datetime | None
+
+    def clear_live_progress(self) -> None:
+        file = self.file
+        if file.state == ModelFile.State.DOWNLOADING and not file.explicitly_stopped:
+            file.state = ModelFile.State.DEFAULT
+            file.transferred_size = file.download_progress = file.downloading_speed = file.eta = None
+            file.is_stoppable = False
+
+
+def _replacement_active(rows: Iterable[LftpJobStatus], retired: tuple[int, str]) -> bool:
+    # Hidden transport rows still count. Synthetic Queue rows lack a real job identity.
+    for row in rows:
+        if getattr(row, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
+            job = completion_job_identity((getattr(row, "id", None), getattr(getattr(row, "type", None), "value", None)))
+            if job is not None and job != retired:
+                return True
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointSources:
+    model: Model
+    builder: "ModelBuilder"
+    active_scan: object
+    local_cohort: LocalScanCohort | None
+    local_roots: _ProgressiveScanAccumulator | None
+    remote_pairs: set[str | None]
+
+    def _mirror(self, file: ModelFile, key: str, retired_at: datetime | None) -> bool:
+        return (file.full_path == file.name and file.path_pair_id in self.remote_pairs
+                and isinstance(retired_at, datetime) and self.local_cohort is not None
+                and isinstance(self.local_roots, _ProgressiveScanAccumulator)
+                and has_mirror_checkpoint(file, key, retired_at, self.local_cohort, self.builder, self.local_roots))
+
+    def releases(
+            self, pending: PendingCompletions, progress: PendingCompletionProgress, retired: Mapping[str, tuple[int, str]],
+            raw: Mapping[str, Sequence[LftpJobStatus]], displayed: Iterable[LftpJobStatus],
+    ) -> dict[str, CheckpointRelease]:
+        active = visible = None
+        releases = {}
+        for key in pending.snapshot().file_ids:
+            provenance = progress.record(key).provenance()
+            identity = provenance.identity or retired.get(key)
+            if identity is None:
+                continue
+            file = pending_completion_subject(pending, self.model, key)
+            if file is None:
+                continue
+            retired_at = provenance.publication.retired_at if provenance.publication is not None else None
+            if file.is_dir:
+                # A directory needs its own retired MIRROR identity and accepted source tree.
+                if (provenance.identity is None or identity[1] != "mirror"
+                        or not self._mirror(file, key, retired_at)):
+                    continue
+            else:
+                if active is None:
+                    active = ActiveCheckpoints.from_scan(self.active_scan)
+                if not active.covers(key, retired_at):
+                    continue
+            if visible is None:
+                visible = status_rows_by_file_id(displayed)
+            if not _replacement_active(chain(raw.get(key, ()), visible.get(key, ())), identity):
+                releases[key] = CheckpointRelease(file, identity, retired_at)
+        return releases

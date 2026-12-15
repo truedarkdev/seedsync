@@ -23351,6 +23351,55 @@ class TestModelUpdater(unittest.TestCase):
                 cold.set_stopped_files({file_id})
                 self.assertEqual(10, cold.build_model().get_file(file_id).transferred_size)
 
+    def test_batch_release_of_partial_pgets_uses_one_snapshot_eviction(self):
+        names = [f"payload-{i}.bin" for i in range(32)]
+        active, jobs = [], []
+        with tempfile.TemporaryDirectory() as root:
+            scanner = SystemScanner(root)
+            for i, name in enumerate(names):
+                target = os.path.join(root, name)
+                with open(target, "wb") as stream:
+                    stream.write(b"x" * 9)
+                with open(target + ".lftp-pget-status", "w", encoding="utf-8") as stream:
+                    stream.write("size=10\n0.pos=9\n")
+                row = scanner.scan_single(name)
+                assert row is not None and row.status_sidecar_ready
+                active.append(row)
+                job = LftpJobStatus(i + 1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, name, "")
+                job.total_transfer_state = LftpJobStatus.TransferState(10, 10, 100, 1, 0)
+                jobs.append(job)
+
+        builder = ModelBuilder()
+        builder.set_remote_files([SystemFile(name, 10, False) for name in names])
+        builder.set_active_files([copy(row) for row in active])
+        builder.set_lftp_statuses(jobs)
+        controller, _ = self._make_progressive_update_controller(
+            None, local_scan=None, model_builder=builder, model=builder.build_model(),
+        )
+        controller._Controller__prev_downloading_file_names = {(name, None, None) for name in names}
+        controller._Controller__active_scan_process.pop_latest_result.return_value = ScannerResult(
+            datetime.now(), active, is_scan_final=True,
+        )
+        controller._Controller__lftp.status.return_value = []
+        releases = []
+        evict = builder.evict_recent_live_transfer_snapshots_for_completed_file_ids
+
+        def observe(ids, **kwargs):
+            if kwargs.get("release_resumable_checkpoint_file_ids"):
+                releases.append(kwargs["retired_job_identities"])
+            return evict(ids, **kwargs)
+
+        builder.evict_recent_live_transfer_snapshots_for_completed_file_ids = observe
+        ModelUpdater(controller).update()
+        expected = {job.file_id: (job.id, job.type.value) for job in jobs}
+        for key in expected:
+            file = controller._Controller__model.get_file(key)
+            assert file.state == ModelFile.State.DEFAULT and file.download_progress is None
+            assert key in controller._pending_completions
+        assert not builder.recent_live_transfer_snapshot_identities(set(expected))
+        assert len(releases) == 1
+        assert releases[0] == expected
+
     def test_fresh_empty_lftp_poll_releases_valid_partial_pget_to_resumable_default(self):
         """A sidecar-backed partial is resumable, never an inferred Stop."""
         file_name = "pending.bin"

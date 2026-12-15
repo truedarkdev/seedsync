@@ -133,10 +133,11 @@ from .pending_completion_floor import (
     completion_job_identity, project_pending_completion_floor, published_completion_floor_reason,
 )
 from .pending_completion_proof import (
-    ActiveCheckpoints, CompletionAuthority, CompletionCandidateSources, CompletionDiff, CompletionPlacement,
+    CompletionAuthority, CompletionCandidateSources, CompletionDiff, CompletionPlacement,
     CompletionRoute, CompletionScope, LocalScanCohort, RegularSourceProof, TERMINAL_COMPLETION_STATES,
-    describe_local_completion_proof, has_mirror_checkpoint, pending_completion_subject, read_local_completion_root,
+    describe_local_completion_proof, pending_completion_subject, read_local_completion_root,
 )
+from .checkpoint_release import CheckpointSources
 from .checkpoint_ownership import CheckpointOwnership, CheckpointScope
 from .scan import ScannerProcess, ScannerResult
 from .scan.authority import ScanToken, datetime_strictly_after as _datetime_strictly_after
@@ -3909,7 +3910,7 @@ class ModelUpdater:
             reason: str, poll_correlation: Optional[str] = None,
             retired_identity_sources: Optional[Mapping[str, str]] = None,
             checkpoint_scan: object = None,
-            checkpoint_retired_at: Optional[datetime] = None,
+            checkpoint_retired_at: Optional[Mapping[str, datetime | None]] = None,
             **eviction_kwargs: object,
     ) -> None:
         """Run the existing completion eviction and report its bounded evidence."""
@@ -3979,7 +3980,7 @@ class ModelUpdater:
                         }:
                             identity_source = "unknown"
                         checkpoint_state, checkpoint_freshness = self._completion_root_checkpoint(
-                            file_id, checkpoint_scan, checkpoint_retired_at,
+                            file_id, checkpoint_scan, checkpoint_retired_at.get(file_id) if checkpoint_retired_at else None,
                         )
                         if reason == "lifecycle_release" and isinstance(release_file_ids, set) and \
                                 file_id in release_file_ids:
@@ -8365,41 +8366,6 @@ class ModelUpdater:
                 model_builder, authoritative_pair_build, current_local_scan_authority_kwargs,
             )
 
-            active_checkpoints: Optional[ActiveCheckpoints] = None
-
-            def candidate_has_resumable_checkpoint(file_id: str, provenance: PendingFloorProvenance) -> bool:
-                """Require this update's physical active-scan sidecar proof.
-
-                Candidate fields can be reconstructed from a retained Builder
-                snapshot after the sidecar has disappeared.  They are useful
-                diagnostics but cannot revoke the retired-job publication.
-                """
-                nonlocal active_checkpoints
-                publication = provenance.publication
-                retired_at = publication.retired_at if publication is not None else None
-                # A directory checkpoint belongs to the accepted FINAL/STAGING
-                # source, not the active overlay or its reconstructed counters.
-                try:
-                    pending_file = new_model.get_file(file_id)
-                except ModelError:
-                    return False
-                if pending_file.is_dir:
-                    if provenance.identity is None or provenance.identity[1] != "mirror" or \
-                            not isinstance(retired_at, datetime) or \
-                            pending_file.full_path != pending_file.name or \
-                            pending_file.path_pair_id not in reconciled_remote_path_pair_ids:
-                        return False
-                    cohort = pending_local_scan_cohort()
-                    accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
-                    return cohort is not None and isinstance(accumulator, _ProgressiveScanAccumulator) and (
-                        has_mirror_checkpoint(pending_file, file_id, retired_at, cohort, model_builder, accumulator)
-                    )
-                # Keep the accepted Active scan separate from the MIRROR
-                # reconciliation. Build its exact sidecar membership once.
-                if active_checkpoints is None:
-                    active_checkpoints = ActiveCheckpoints.from_scan(latest_active_scan)
-                return active_checkpoints.covers(file_id, retired_at)
-
             def candidate_terminalizable_collision_file_ids() -> set[str]:
                 cached = model_builder.get_terminalizable_staging_collision_file_ids()
                 if authoritative_pair_build is None:
@@ -8955,86 +8921,35 @@ class ModelUpdater:
                             candidate=True, lifecycle=True, live=False, stopped=False,
                             maximum=False, comparison=False)
 
-                # A status sidecar is physical evidence of a resumable partial
-                # transfer.  Release only that exact pending transaction
-                # before diffing, so a retained Builder PGET snapshot cannot
-                # repaint it as live progress after the release decision.
-                for pending_file_id in pending_completions.snapshot().file_ids:
-                    provenance = self._pending_completion_provenance(controller, pending_file_id)
-                    if not candidate_has_resumable_checkpoint(pending_file_id, provenance):
-                        continue
-                    release_identity = provenance.identity or retired_job_identities.get(pending_file_id)
-                    # A current Builder snapshot can belong to a newer job
-                    # with the same file id. Passive sidecar release is only
-                    # safe when this pending transaction retained its own
-                    # exact retirement provenance.
-                    if release_identity is None:
-                        continue
-                    # Presentation filtering may hide a malformed-status row,
-                    # but it cannot erase a newer authoritative transport
-                    # identity. Include pending Queue display rows as well;
-                    # their synthetic identities are rejected below.
-                    replacement_active = any(
-                        getattr(status, "file_id", None) == pending_file_id and
-                        getattr(status, "state", None) in (
-                            LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING,
-                        ) and type(getattr(status, "id", None)) is int and
-                        getattr(status, "id") >= 0 and
-                        isinstance(getattr(getattr(status, "type", None), "value", None), str) and
-                        bool(getattr(status.type, "value", None)) and
-                        (status.id, status.type.value) != release_identity
-                        for status in list(raw_lftp_statuses) + list(displayed_lftp_statuses)
-                    )
-                    if replacement_active:
-                        continue
-                    # This is a lifecycle release, not a normal completed
-                    # handoff: block the old 100% record from being copied
-                    # back during the candidate diff below.
-                    checkpoint_retired_at = provenance.publication.retired_at if (
-                        self._completion_gate_trace_enabled() and provenance.publication is not None
-                    ) else None
-                    floor_present_before_release = (
-                        completion_progress.record(pending_file_id).counters is not None if completion_trace_enabled else None
-                    )
-                    self._invalidate_pending_completion_progress_floor(
-                        controller, pending_file_id,
-                    )
+                # Release only retired jobs with physical proof, before diffing the candidate.
+                releases = CheckpointSources(
+                    new_model, model_builder, latest_active_scan, pending_local_scan_cohort(),
+                    getattr(controller, "_Controller__progressive_local_scan_state", None), reconciled_remote_path_pair_ids,
+                ).releases(
+                    pending_completions, completion_progress, retired_job_identities,
+                    raw_status_rows, displayed_lftp_statuses,
+                )
+                for key in releases:
+                    had_floor = completion_progress.record(key).counters is not None if completion_trace_enabled else None
+                    self._invalidate_pending_completion_progress_floor(controller, key)
                     if completion_trace_enabled:
                         self._record_completion_floor_decision(
-                            pending_file_id, "invalidated", "lifecycle_release",
-                            floor_present_before_release,
+                            key, "invalidated", "lifecycle_release", had_floor,
                             poll_correlation=lftp_status_poll_correlation,
                         )
-                    evict_snapshots = getattr(
-                        model_builder,
-                        "evict_recent_live_transfer_snapshots_for_completed_file_ids",
-                        None,
-                    )
-                    if callable(evict_snapshots):
+                if releases:
+                    evict = getattr(model_builder, "evict_recent_live_transfer_snapshots_for_completed_file_ids", None)
+                    if callable(evict):
                         self._evict_recent_completion_snapshots(
-                            evict_snapshots,
-                            {pending_file_id},
-                            reason="lifecycle_release",
-                            poll_correlation=lftp_status_poll_correlation,
-                            retired_identity_sources=retired_identity_sources,
-                            checkpoint_scan=latest_active_scan if self._completion_gate_trace_enabled() else None,
-                            checkpoint_retired_at=checkpoint_retired_at,
-                            retired_job_identities={pending_file_id: release_identity},
-                            release_resumable_checkpoint_file_ids={pending_file_id},
+                            evict, set(releases), reason="lifecycle_release",
+                            poll_correlation=lftp_status_poll_correlation, retired_identity_sources=retired_identity_sources,
+                            checkpoint_scan=latest_active_scan,
+                            checkpoint_retired_at={k: item.retired_at for k, item in releases.items()},
+                            retired_job_identities={k: item.identity for k, item in releases.items()},
+                            release_resumable_checkpoint_file_ids=set(releases),
                         )
-                    try:
-                        recovery_file = new_model.get_file(pending_file_id)
-                    except ModelError:
-                        continue
-                    if recovery_file.state == ModelFile.State.DOWNLOADING and \
-                            not recovery_file.explicitly_stopped:
-                        recovery_file.state = ModelFile.State.DEFAULT
-                        recovery_file.transferred_size = None
-                        recovery_file.download_progress = None
-                        recovery_file.downloading_speed = None
-                        recovery_file.eta = None
-                        recovery_file.is_stoppable = False
-
+                    for release in releases.values():
+                        release.clear_live_progress()
 
                 # Diff the new model with old model.
                 with _ModelFinalizationBreadcrumbSpan(
