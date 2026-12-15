@@ -7509,7 +7509,7 @@ class Controller:
                     OwnershipRoot("builder_local_system_file_graph", tuple(builder.local_source_roots_snapshot())),
                     snapshot_container("builder_active_system_file_graph", getattr(builder, "_ModelBuilder__active_files", None)),
                     OwnershipRoot("builder_remote_system_file_graph", tuple(builder.remote_source_roots_snapshot())),
-                    snapshot_container("builder_active_file_ids", getattr(builder, "_ModelBuilder__active_file_ids", None)),
+                    builder.active_file_ids_memory_snapshot(),
                     snapshot_container("builder_lftp_statuses", getattr(builder, "_ModelBuilder__lftp_statuses", None)),
                     snapshot_container("builder_extract_statuses", getattr(builder, "_ModelBuilder__extract_statuses", None)),
                     snapshot_container("builder_validation_statuses", getattr(builder, "_ModelBuilder__validation_statuses", None)),

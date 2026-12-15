@@ -70,6 +70,26 @@ class TestMemoryOwnershipCensus(unittest.TestCase):
             )
             self.assertTrue(all(isinstance(value, (int, bool)) for value in owner.values()))
 
+    def test_active_file_id_census_tracks_nested_roots_and_exact_peer_eviction(self):
+        builder = self.controller._Controller__model_builder
+        roots = []
+        for pair in ("selected", "peer"):
+            root = SystemFile("synthetic-folder", 1, True)
+            root.path_pair_id = pair
+            root.add_child(SystemFile("synthetic-leaf", 1))
+            roots.append(root)
+        builder.set_active_files(roots)
+
+        census = self.controller.get_memory_ownership_census()
+
+        self.assertEqual(5, census["owners"]["builder_active_file_ids"]["object_count"])
+        self.assertNotIn("synthetic-folder", json.dumps(census))
+
+        builder.evict_active_file_ids({ModelFile.build_file_id("synthetic-folder", "selected")})
+
+        census = self.controller.get_memory_ownership_census()
+        self.assertEqual(3, census["owners"]["builder_active_file_ids"]["object_count"])
+
     def test_disabled_mode_returns_before_any_model_walk(self):
         self.controller._Controller__context.config.general.performance_diagnostics_enabled = False
         self.controller._Controller__model = MagicMock()

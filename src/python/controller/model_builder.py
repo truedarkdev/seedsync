@@ -75,6 +75,7 @@ from .model_render_trace import ModelRenderTrace
 from .model_row_projection import (
     _RenderedTransfer, completion_file_path, fill_model_file, staged_remote_leaf_bytes,
 )
+from .ownership_census import OwnershipRoot, snapshot_container
 from .pending_completion_floor import completion_job_identity
 from .pget_display_progress import Floor, PgetDisplayProgress
 from .recent_transfer_evidence import (
@@ -1212,6 +1213,10 @@ class ModelBuilder:
     @property
     def __active_files(self) -> dict[str, SystemFile]:
         return self.__active_sources.roots
+
+    def active_file_ids_memory_snapshot(self) -> OwnershipRoot:
+        """Capture the active identity index while the caller owns the model state lock."""
+        return snapshot_container("builder_active_file_ids", self.__active_sources.file_ids)
 
     def set_active_files(self, active_files: List[SystemFile]) -> None:
         started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_ACTIVE_FILES)
