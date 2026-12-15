@@ -3,19 +3,25 @@ from queue import Queue
 from threading import Event, Lock
 from unittest.mock import MagicMock, Mock, call
 
+import pytest
+
 from common.path_pair import PathPair
 from controller.auxiliary_process import AuxiliaryStartReceipt, PendingAuxiliaryStarts
+from controller.child_resume import ChildResumeOwner
 from controller.collision_work import CollisionWork, RetryFirstClaim
 from controller.command import Command
 from controller.command_drain import CommandDrain, MIN_BATCH_SIZE
 from controller.delete_ingress import DeleteAdmissions, DeleteAdmissionKind
 from controller.pair_work import PairWork
 from controller.path_pair_runtime import PathPairRelocation
+from controller.queue_admission import StagingQueueGuard
+from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 from model import ModelFile
 
 
-def _drain(incoming, lock, admissions, starts, read, writes=None, *, placement=None, overlap=None):
-    return CommandDrain(incoming, lock, admissions, starts, read, PairWork(), CollisionWork(Mock(), Mock()),
+def _drain(incoming, lock, admissions, starts, read, writes=None, *, generation=None, placement=None, overlap=None):
+    return CommandDrain(incoming, lock, admissions, starts, read, generation or Mock(return_value=1),
+                        PairWork(), CollisionWork(Mock(), Mock()),
                         placement or Mock(return_value=False), overlap or Mock(return_value=False), writes)
 
 
@@ -50,9 +56,9 @@ def test_finish_requeues_its_parked_delete_and_releases_only_its_active_delete()
                                       for name in ("selected", "parked", "interrupted"))
     for command in (selected, parked, interrupted):
         assert admissions.admit(command, command.filename, waiter_limit=3, backlog_limit=5).kind is DeleteAdmissionKind.ENQUEUE
-    assert outer.claim(selected, 1)
-    assert inner.claim(parked, 1)
-    assert inner.claim(interrupted, 1)
+    assert outer.claim(selected)
+    assert inner.claim(parked)
+    assert inner.claim(interrupted)
     assert admissions.park(parked, inner.deferred)
 
     inner.finish()
@@ -75,21 +81,24 @@ def test_target_read_is_scoped_to_one_command_and_one_generation():
     original.path_pair_id = renewed.path_pair_id = "selected"
     other.path_pair_id = "peer"
     read = Mock(side_effect=(original, renewed, other, None))
-    drain = _drain(incoming, Lock(), DeleteAdmissions(), PendingAuxiliaryStarts(), read)
+    generation = Mock(return_value=1)
+    drain = _drain(incoming, Lock(), DeleteAdmissions(), PendingAuxiliaryStarts(), read, generation=generation)
 
     commands = drain.commands(Mock())
     assert next(commands) == (command, None)
-    assert drain.resolve_target(1) is original
+    assert drain.resolve_target() is original
     expected = original.file_id
-    assert drain.resolve_target(1, exact=expected) is original
+    assert drain.resolve_target(exact=expected) is original
     original.path_pair_id = "changed"
-    assert drain.resolve_target(1, exact=expected) is None
-    assert drain.resolve_target(2, exact=expected) is renewed
-    assert drain.resolve_target(3, exact=expected) is None
+    assert drain.resolve_target(exact=expected) is None
+    generation.return_value = 2
+    assert drain.resolve_target(exact=expected) is renewed
+    generation.return_value = 3
+    assert drain.resolve_target(exact=expected) is None
     assert read.call_args_list == [call("requested")] * 3
     assert next(commands) == (command, None)
-    assert drain.resolve_target(3) is None
-    assert drain.resolve_target(3) is None
+    assert drain.resolve_target() is None
+    assert drain.resolve_target() is None
     assert read.call_args_list == [call("requested")] * 4
 
 
@@ -113,12 +122,66 @@ def test_folder_write_parks_exact_stop_before_claiming_delete_and_reuses_peer_ta
     commands = drain.commands(Mock())
 
     assert next(commands) == (stop, None)
-    assert not drain.claim(stop, 1)
+    assert not drain.claim(stop)
     assert next(commands) == (delete, None)
-    assert drain.claim(delete, 1)
-    assert drain.bind_target(delete, 1) == (peer, True)
+    assert drain.claim(delete)
+    assert drain.bind_target(delete, ChildResumeOwner(), QueueDispatchRegistry()) == (peer, None)
     assert writes.park.call_args_list == [call(folder.file_id, stop, stop=True), call(peer.file_id, delete, stop=False)]
     assert read.call_args_list == [call(leaf.file_id), call(peer.file_id)]
+
+
+def test_guarded_alias_preserves_child_resume_and_unresolved_request_still_revokes():
+    pending = QueueDispatchRegistry()
+    file = ModelFile("folder", True)
+    file.path_pair_id = "selected"
+    original = Command(Command.Action.QUEUE, file.file_id)
+    guard = StagingQueueGuard(original, file, False, False, Mock(), 1, None, None)
+    child_resume = Mock()
+    dispatch = PendingQueueDispatch(0.0, file.full_path, file.path_pair_id, child_source=child_resume, queue_guard=guard)
+    pending.admit(file.file_id, dispatch)
+
+    alias = Command(Command.Action.QUEUE, file.name)
+    missing = Command(Command.Action.QUEUE, "missing")
+    startup = Command(Command.Action.QUEUE, "startup", origin="startup_recovery")
+    incoming = Queue()
+    for command in (alias, missing, startup):
+        incoming.put(command)
+    drain = _drain(incoming, Lock(), DeleteAdmissions(), PendingAuxiliaryStarts(), Mock(side_effect=(file, None, None)))
+    children = Mock(spec_set=ChildResumeOwner)
+    commands = drain.commands(Mock())
+
+    assert next(commands) == (alias, None)
+    refused = ("This folder Queue is already awaiting transfer admission", 409)
+    assert drain.guarded_queue(original.filename, pending) == refused
+    assert drain.guarded_queue(alias.filename, pending) is None
+    assert drain.bind_target(alias, children, pending) == (file, refused)
+    assert not drain.work.dispatching
+    children.revoke.assert_not_called()
+    assert dispatch.child_source is child_resume
+
+    assert next(commands) == (missing, None)
+    bound, failure = drain.bind_target(missing, children, pending)
+    assert (bound, failure) == (None, None)
+    children.revoke.assert_called_once_with(pending, ("QUEUE", "missing", "missing"), None)
+    assert drain.admit_selected(missing, bound, None, Mock(), refreshing=False,
+                                runtime_error="Path pairs unavailable").failure == ("File 'missing' not found", 404)
+    assert next(commands) == (startup, None)
+    assert drain.bind_target(startup, children, pending) == (None, None)
+    children.revoke.assert_called_once()
+
+
+def test_target_binding_revokes_lexical_scope_if_interrupted_before_lookup():
+    pending = QueueDispatchRegistry()
+    command = Command(Command.Action.STOP, "folder")
+    generation, children, logger = Mock(), Mock(spec_set=ChildResumeOwner), Mock()
+    drain = _drain(Queue(), Lock(), DeleteAdmissions(), PendingAuxiliaryStarts(), Mock(), generation=generation)
+    logger.info.side_effect = KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        drain.bind_target(command, children, pending, logger=logger)
+
+    generation.assert_not_called()
+    children.revoke.assert_called_once_with(pending, ("STOP", "folder", "folder"), None)
 
 
 def test_selected_admission_parks_only_manual_folder_queue_before_claiming_work():

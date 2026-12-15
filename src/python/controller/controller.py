@@ -6789,7 +6789,8 @@ class Controller:
             work_lock_acquired_ns = command_trace.now_ns()
             drain = CommandDrain(self.__command_queue, self.__command_state_lock(),
                                  self.__command_processes.admissions, self.__auxiliary_starts,
-                                 self.__find_command_model_file, self._pair_work, self._collisions,
+                                 self.__find_command_model_file, lambda: self.__model.structure_generation,
+                                 self._pair_work, self._collisions,
                                  self.__command_placement_blocked, self._has_active_collision_comparison,
                                  getattr(self, "_Controller__folder_writes", None))
             try:
@@ -7578,62 +7579,48 @@ class Controller:
             self.__command_queue.put(continuation)
         for command, resumed_id in drain.commands(_reject_auxiliary_start):
             action = command.action
-            if not drain.claim(command, self.__model.structure_generation):
+            if not drain.claim(command):
                 continue
             if action is ControllerCommand.Action.RETRY_MOVE and \
                     not retry_moves.dequeued(command, self.__retry_move_census_current):
                 continue
-            joined_handoff = retries.handoff(command)
-            if joined_handoff is not None and not self.__deferred_queue_intents.can_resume(joined_handoff.intent):
-                continue
+            joined_handoff = None
             if action is ControllerCommand.Action.QUEUE:
-                pending = pending_queue_dispatches.get(command.filename)
-                if pending is not None and (guard := pending.queue_guard) is not None:
-                    _notify_failure(command, f"This {guard.target} Queue is already awaiting transfer admission", 409)
+                joined_handoff = retries.handoff(command)
+                if not retries.can_resume(joined_handoff):
+                    continue
+                if (failure := drain.guarded_queue(command.filename, pending_queue_dispatches)) is not None:
+                    _notify_failure(command, *failure)
                     continue
                 try:
                     self.record_queue_ingress_phase(getattr(command, "queue_ingress_token", None), "dequeued")
                 except BaseException:
                     pass
-            startup_queue = action is ControllerCommand.Action.QUEUE and command.origin == "startup_recovery"
-            ingress = (action.name, command.filename, command.delete_identity) \
-                if command_affects_transfer_paths(command) and not startup_queue else None
-            resolved = None
-            try:
-                timing = None
-                with suppress(Exception):
-                    timing = command_trace.dequeue(command, work_lock_attempt_ns, work_lock_acquired_ns)
-                with suppress(Exception):
-                    self.logger.info("Received command {} for file {}".format(str(command.action), command.filename))
-                file, bound = drain.bind_target(command, self.__model.structure_generation)
-                if bound:
-                    command_trace.stamp(timing, "model_resolved_ns")
-                    if ingress is not None and file is not None:
-                        resolved = file.full_path, file.path_pair_id
-            finally:
-                # The captured ingress aliases still revoke when resolution or Delete binding fails.
-                if ingress is not None:
-                    self.__child_resumes.revoke(pending_queue_dispatches, ingress, resolved)
-            if not bound:
-                _notify_failure(command, "Controller is busy", 503, file)
+            file, failure = drain.bind_target(
+                command, self.__child_resumes, pending_queue_dispatches,
+                logger=self.logger, work_lock=(work_lock_attempt_ns, work_lock_acquired_ns),
+            )
+            if failure is not None:
+                _notify_failure(command, *failure, file)
                 continue
             with suppress(Exception):
                 self.__record_command_breadcrumb(
                     command, "command_dequeued",
                     command_dequeued_details(command, file, self.__safe_command_queue_size()), file=file,
                 )
-            runtime_error = self.__path_pair_runtime_error
-            if file is None or runtime_error is not None:
-                reason, status = (f"File '{command.filename}' not found", 404) if file is None else (runtime_error, 503)
-                _notify_failure(command, reason, status, file)
+            if joined_handoff is not None and not retries.can_resume(joined_handoff):
                 continue
-            file_id = file.file_id
-            admission = drain.admit_selected(command, file, resumed_id, _reject_auxiliary_start, refreshing=finish_old_writes)
+            admission = drain.admit_selected(
+                command, file, resumed_id, _reject_auxiliary_start, refreshing=finish_old_writes,
+                runtime_error=self.__path_pair_runtime_error,
+            )
             if admission.deferred:
                 continue
             if admission.failure is not None:
                 _notify_failure(command, *admission.failure, file)
                 continue
+            file_id = admission.file_id
+            assert file is not None and file_id is not None
             if action is not ControllerCommand.Action.RETRY_MOVE:
                 self.__supersede_retry_root_proofs(file_id)
             if admission.cancel_retry_claim is not None:
@@ -7645,10 +7632,13 @@ class Controller:
                     remote_size=file.remote_size, is_dir=file.is_dir,
                 )
             if action is ControllerCommand.Action.QUEUE:
-                file = drain.resolve_target(self.__model.structure_generation, exact=file_id)
-                if file is None:
-                    _notify_failure(command, "File '{}' not found".format(command.filename), 404)
+                if not retries.can_resume(joined_handoff):
                     continue
+                file, failure = drain.queue_target(command, file_id, pending_queue_dispatches)
+                if failure is not None:
+                    _notify_failure(command, *failure, file)
+                    continue
+                assert file is not None
                 self.__dispatch_queue_command(command, file, joined_handoff, drain.stopped, _notify_failure)
                 continue
             elif action is ControllerCommand.Action.STOP:

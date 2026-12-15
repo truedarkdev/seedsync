@@ -464,6 +464,9 @@ class DeferredQueueRetries:
     def handoff(self, command: Command) -> JoinedQueueHandoff | None:
         return self._joined.get(command)
 
+    def can_resume(self, handoff: JoinedQueueHandoff | None) -> bool:
+        return handoff is None or self._owner.can_resume(handoff.intent)
+
     def direct_failure(self, command: Command, file_id: str | None) -> DeferredQueueIntent | None:
         """Reserve the reply and identify the standing carrier to settle or restore."""
         joined = self._joined.get(command)

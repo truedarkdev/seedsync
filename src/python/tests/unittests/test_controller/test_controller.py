@@ -10,7 +10,7 @@ from controller.transfer_settings import TransferSettings
 from controller.pair_work import PairWork
 from controller.root_move_retries import RootMoveRetries
 from controller.model_query import ModelReads
-from controller.queue_admission import ChildQueueGuard, LftpQueueResult
+from controller.queue_admission import ChildQueueGuard, LftpQueueResult, StagingQueueGuard
 from controller import private_observation
 from controller.placement_commands import PlacementCommandScope
 from contextlib import ExitStack, nullcontext
@@ -62,7 +62,7 @@ from controller.queue_dispatch_registry import (
 from controller.scan.active_demand import ActiveScanDemand
 from controller.scan.final_visibility import FinalMoveVisibility
 from controller.scan.queue_rescan import QueueScanBlocked, ScopedQueueScan
-from controller.queue_retry import DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueRetries, InitialScanWait
+from controller.queue_retry import DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueRetries, InitialScanHandoff, InitialScanWait
 from controller.startup_resume import (
     FileResumePermission, FolderResumeProgress, StartupCheckpoint, StartupRecovery, StartupRecoveryOwners, verify_folder_stage,
 )
@@ -2909,6 +2909,61 @@ class TestController(unittest.TestCase):
                 else:
                     dispatch.assert_not_called()
                     callback.on_failure.assert_called_once_with("File 'same' not found", 404)
+
+    def test_exact_guarded_queue_rejects_without_resolving_missing_model_target(self):
+        controller = self.controller
+        selected = ModelFile("folder", True)
+        selected.path_pair_id = "one"
+        controller._Controller__model = model = Model()
+        model.add_file(selected)
+        command = Controller.Command(Controller.Command.Action.QUEUE, selected.file_id)
+        callback = MagicMock()
+        command.add_callback(callback)
+        guard = StagingQueueGuard(command, selected, False, False, MagicMock(), 1, None, None)
+        controller._Controller__pending_queues.admit(
+            selected.file_id, PendingQueueDispatch(time.monotonic(), queue_guard=guard),
+        )
+        controller.queue_command(command)
+        with patch.object(controller, "_Controller__resume_folder_queue_launches",
+                          side_effect=lambda *_: model.remove_file(selected.file_id)), \
+                patch.object(controller, "_Controller__find_command_model_file") as read, \
+                patch.object(controller._Controller__child_resumes, "revoke") as revoke:
+            controller._Controller__process_commands()
+        read.assert_not_called()
+        revoke.assert_not_called()
+        callback.on_failure.assert_called_once_with("This folder Queue is already awaiting transfer admission", 409)
+        callback.on_success.assert_not_called()
+
+    def test_command_drain_does_not_dispatch_retired_joined_queue(self):
+        controller = self.controller
+        file = ModelFile("folder", True)
+        file.path_pair_id = "one"
+        controller._Controller__model = model = Model()
+        model.add_file(file)
+        command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        callback = MagicMock()
+        command.add_callback(callback)
+        owner = controller._Controller__deferred_queue_intents
+        intent = owner.park_scan(command, file)
+        intent.joined_rescan_tokens["local"] = ("local", 1)
+        retries = DeferredQueueRetries(owner, controller._Controller__command_queue)
+        self.assertTrue(retries.ready(intent, "initial_rescan", InitialScanHandoff(False)))
+
+        def reenter(_command, phase, *_args, **_kwargs):
+            if phase == "command_dequeued":
+                controller._Controller__retire_deferred_queue_intent(intent, "stopped", 409, reply=True)
+                controller._Controller__path_pair_runtime_error = "Path pairs unavailable"
+                raise OSError("command diagnostic unavailable")
+
+        with patch.object(controller, "_Controller__prepare_deferred_queue_retries", return_value=retries), \
+                patch.object(controller, "_Controller__record_command_breadcrumb", side_effect=reenter), \
+                patch.object(controller, "_Controller__dispatch_queue_command") as dispatch:
+            controller._Controller__process_commands()
+
+        dispatch.assert_not_called()
+        callback.on_success.assert_not_called()
+        callback.on_failure.assert_called_once_with("Queue preflight cancelled: stopped", 409)
+        self.assertFalse(owner.owns(intent))
 
     def test_parked_delete_protects_exact_legacy_and_configured_paths(self):
         controller = self.controller
