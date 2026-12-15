@@ -5,7 +5,7 @@ import pytest
 
 from controller.lftp_operation_settlement import LftpCompletion, LftpOperation
 from controller.queue_admission import LftpQueueResult
-from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
+from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry, pending_queue_observation
 from controller.queue_status_reconciliation import QueueDisposition, QueueStatusPoll
 from controller.startup_resume import FolderResumeProgress
 from lftp import LftpJobStatus
@@ -24,6 +24,25 @@ def _status(dispatch, state):
     row = LftpJobStatus(1, LftpJobStatus.Type.PGET, state, dispatch.name, "")
     row.path_pair_id = dispatch.path_pair_id
     return row
+
+
+def test_empty_queue_poll_requests_local_evidence_only_for_submitted_pairs():
+    registry = QueueDispatchRegistry()
+    for pair, name in (("a", "one"), ("a", "two"), ("b", "one"), ("c", "parked")):
+        file_id, dispatch = _admit(registry, pair, name)
+        if pair != "c":
+            assert registry.begin_submission(file_id, dispatch)
+
+    def observe(now, empty=True):
+        return pending_queue_observation(registry.values(), transport_empty=empty, now=now)
+
+    assert observe(0) == (0.1, set())
+    assert observe(2, empty=False) == (0.1, set())
+    assert observe(2) == (0.1, {"a", "b"})
+    assert observe(3) == (0.1, set())
+    assert observe(11) == (1.0, {"a", "b"})
+    assert observe(20) == (1.0, set())
+    assert observe(22) == (1.0, {"a", "b"})
 
 
 def test_queue_status_is_pair_scoped_and_fast_completion_is_consumed_once():

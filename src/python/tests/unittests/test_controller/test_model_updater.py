@@ -7331,6 +7331,24 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(status.job_correlation, membership["details"]["job_correlation"])
         self.assertNotIn("poll_correlation", membership["details"])
 
+    def test_idle_accepted_queue_requests_scoped_evidence_before_slow_background_scan(self):
+        controller, _, file_id = self._make_v092_fast_get_controller(local_scan=False)
+        controller._lftp_status.configure(60_000)
+        dispatch = controller._Controller__pending_queues[file_id]
+        dispatch.submission_started = True
+        updater = ModelUpdater(controller)
+        local = controller._Controller__local_scan_process
+        updater.update()
+        self.assertIn(file_id, controller._Controller__pending_queues)
+        controller._Controller__move_from_staging.assert_not_called()
+        local.force_scan.assert_called_once_with(None)
+        self.assertLessEqual(controller._lftp_status.next_poll_at, datetime.now() + timedelta(seconds=1))
+        controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
+        updater.update()
+        local.force_scan.assert_called_once_with(None)
+        self.assertIn(file_id, controller._Controller__pending_queues)
+        controller._Controller__move_from_staging.assert_not_called()
+
     def test_v092_fast_get_idle_exact_staging_finalizes_optimistic_queue(self):
         """A fast GET can finish between Queue acknowledgement and first status."""
         controller, live_model, file_id = self._make_v092_fast_get_controller(

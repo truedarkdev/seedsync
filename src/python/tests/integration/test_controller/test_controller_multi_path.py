@@ -1864,6 +1864,86 @@ class TestControllerMultiPath(unittest.TestCase):
             if child.isalive():
                 backend.force_close()
 
+    def test_authenticated_queue_polls_for_running_after_healthy_empty_with_slow_scan(self):
+        name = "pending-mirror"
+        pair = self.movies_pair_id
+        selected = ModelFile.build_file_id(name, pair)
+        source = Path(self.remote_movies, name)
+        source.mkdir()
+        self._write_file(source, "payload.bin", 4 * 1024 * 1024)
+        self._allow_group_access(self.remote_movies)
+        config = self.context.config
+        config.controller.interval_ms_downloading_scan = 60_000
+        config.controller.interval_ms_local_scan = 86_400_000
+        config.lftp.rate_limit = "512K"
+
+        self._start_controller()
+        owner = self.controller
+        self._process_until(lambda: owner.scans.reconciled(pair) and owner._lftp_status.idle_authoritative,
+                            "The exact Queue scope needs current scans and an initial idle census")
+        initial_idle = owner._lftp_status.adopted
+        self.context.args.html_path = self.temp_dir
+        store = ApiKeyStore(file_path=os.path.join(self.work_dir, "pending-mirror-api-keys.json"))
+        key = store.create_api_key("pending-mirror", ["admin"])
+        app = WebTestApp(WebAppBuilder(self.context, owner, AutoQueuePersist(), store).build(),
+                         extra_environ={"HTTP_AUTHORIZATION": "Bearer " + key["secret"]})
+
+        native_queue = Lftp.queue
+        native_snapshot = Lftp._status_with_private_census
+        deferred = []
+        sent_at = []
+        running_at = []
+
+        def accept_before_native_start(backend, target, is_dir, **kwargs):
+            # Delay issuance until after the first actual post-Queue idle read.
+            # Both idle and RUNNING are parsed by the real LFTP transport.
+            self.assertEqual((name, True, self.remote_movies),
+                             (target, is_dir, kwargs["remote_base_dir_path"]))
+            deferred.append((backend, target, is_dir, kwargs))
+
+        def poll(backend, **kwargs):
+            statuses, healthy, complete = native_snapshot(backend, **kwargs)
+            if healthy and complete and not statuses and deferred:
+                queued_backend, target, is_dir, options = deferred.pop()
+                self.assertIs(queued_backend, backend)
+                sent_at.append(time.monotonic())
+                native_queue(backend, target, is_dir, **options)
+            if healthy and complete and any(
+                row.file_id == selected and row.type is LftpJobStatus.Type.MIRROR
+                and row.state is LftpJobStatus.State.RUNNING for row in statuses
+            ):
+                running_at.append(time.monotonic())
+            return statuses, healthy, complete
+
+        with ThreadPoolExecutor(max_workers=1) as http, patch.object(Lftp, "queue", accept_before_native_start), \
+                patch.object(Lftp, "_status_with_private_census", poll):
+            query = urlencode({"file_id": selected, "path_pair_id": pair})
+            response = http.submit(app.post, f"/server/command/queue/{name}?{query}", expect_errors=True)
+            self._process_until(lambda: response.done() and bool(sent_at) and
+                                owner._lftp_status.adopted is not None and
+                                owner._lftp_status.adopted is not initial_idle and
+                                not owner._lftp_status.adopted.statuses,
+                                "No native idle census followed the authenticated Queue")
+            self.assertEqual(200, response.result().status_int)
+            self.assertEqual(1, len(sent_at))
+
+            self.assertIn(selected, owner._pending_queue_attempts())
+            deadline = sent_at[0] + 1
+            while time.monotonic() < deadline:
+                owner.process()
+                published = owner._Controller__model.published_file(selected)
+                if running_at and selected not in owner._pending_queue_attempts() and \
+                        published.state is ModelFile.State.DOWNLOADING:
+                    break
+                time.sleep(0.01)
+            self.assertTrue(running_at and running_at[0] < deadline,
+                            "The first healthy empty census delayed native MIRROR polling")
+            print(f"Native healthy empty to MIRROR/RUNNING: {running_at[0] - sent_at[0]:.3f}s")
+            self.assertNotIn(selected, owner._pending_queue_attempts())
+            self.assertEqual(ModelFile.State.DOWNLOADING, owner._Controller__model.published_file(selected).state)
+            self.assertEqual(1, len(sent_at))
+            self.assertFalse(deferred)
+
     def test_fast_folder_queue_settles_after_children_reach_final(self):
         name, leaf = "fast-folder", "part.bin"
         targets = (

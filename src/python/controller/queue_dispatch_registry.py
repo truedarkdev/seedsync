@@ -65,6 +65,7 @@ class PendingQueueDispatch:
     startup_folder_verified_progress: VerifiedSavedFolderProgress | None = None
     startup_folder_ack_pending: bool = False
     submission_started: bool = field(default=False, compare=False)
+    next_evidence_scan: float = field(default=0.0, compare=False)
 
     def take_guard(self) -> QueueGuard | None:
         guard, self.queue_guard = self.queue_guard, None
@@ -74,6 +75,29 @@ class PendingQueueDispatch:
         progress, self.startup_folder_progress = self.startup_folder_progress, None
         self.startup_folder_ack_pending = False
         return progress
+
+
+def pending_queue_observation(
+        pending: Iterable[PendingQueueDispatch], *, transport_empty: bool, now: float,
+) -> tuple[float, set[str | None]]:
+    """Schedule evidence for a pending Queue without granting completion.
+
+    An accepted mirror can finish between two polls. Observe startup promptly
+    and request Local evidence for an unseen finish. Back off full pair reads
+    independently of status checks. A filtered native row never means idle.
+    """
+    delay = 1.0
+    pairs: set[str | None] = set()
+    for dispatch in pending:
+        if not isinstance(dispatch, PendingQueueDispatch) or not dispatch.submission_started:
+            continue
+        age = now - dispatch.accepted_at_monotonic
+        if age < 10:
+            delay = 0.1
+        if transport_empty and age >= 2 and now >= dispatch.next_evidence_scan:
+            pairs.add(dispatch.path_pair_id)
+            dispatch.next_evidence_scan = now + min(30.0, max(5.0, age))
+    return delay, pairs
 
 
 @dataclass(frozen=True)

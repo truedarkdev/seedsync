@@ -52,6 +52,7 @@ from .child_reconciliation import ChildCandidates, ChildReconciliation
 from .delete.auto_purge import AutoPurgeCandidates
 from .completion_trace import CompletionTrace
 from .child_trace import ChildTrace, ChildTraceHistory
+from .queue_dispatch_registry import pending_queue_observation
 from .stage_publication import request_final_move_scan
 from .active_progress_trace import ActiveProgressTrace
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan, MeasuredLock
@@ -1554,10 +1555,12 @@ class ModelUpdater:
                         isinstance(entry[0], str)
                     }
                 if not lftp_statuses and pending_dispatches:
-                    # No completion proof means the optimistic Queue remains
-                    # the owner. Reuse the existing status cadence until LFTP
-                    # reports a lifecycle row or scanners prove completion.
-                    status_state.refresh_at(datetime.now() + timedelta(seconds=status_state.retry_seconds))
+                    delay, scan_pairs = pending_queue_observation(
+                        pending_dispatches.values(), transport_empty=not raw_lftp_statuses, now=time.monotonic(),
+                    )
+                    status_state.refresh_at(datetime.now() + timedelta(seconds=delay))
+                    for pair_id in scan_pairs:
+                        force_scan_with_caller(controller._Controller__local_scan_process, pair_id, caller="queue_rescan")
             starts = getattr(controller, "download_starts", None)
             history = getattr(controller, "download_history", None)
             if isinstance(starts, DownloadStartLifecycle) and isinstance(history, DownloadHistory):
