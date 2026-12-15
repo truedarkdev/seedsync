@@ -16156,6 +16156,15 @@ class Controller:
         self.__reconcile_queue_dispatch_pending()
         joined_queue_commands = self.__prepare_deferred_queue_retries()
         pending_queue_dispatches = self.__queue_dispatch_pending()
+
+        def reject_pending_queue(command: Controller.Command, file_id: str) -> bool:
+            pending = pending_queue_dispatches.get(file_id)
+            if pending is None or (pending.guarded_child is None and pending.guarded_staging is None):
+                return False
+            target = "child" if pending.guarded_child is not None else "folder"
+            _notify_failure(command, f"This {target} Queue is already awaiting transfer admission", 409)
+            return True
+
         stopped_queue_lifecycle_ids: set[str] = set()
         # Commands already queued keep precedence over proof and copy settlement.
         retry_moves = self.__retry_moves
@@ -16174,18 +16183,13 @@ class Controller:
                 if self.__deferred_queue_intents_map().get(joined_intent.file_id) is not joined_intent or \
                         joined_intent.stop_requested:
                     continue
-            pending_exact = pending_queue_dispatches.get(command.filename)
-            if (command.action == Controller.Command.Action.QUEUE and pending_exact is not None
-                    and (pending_exact.guarded_child is not None or pending_exact.guarded_staging is not None)):
-                target = "child" if pending_exact.guarded_child is not None else "folder"
-                _notify_failure(command, f"This {target} Queue is already awaiting transfer admission", 409)
-                continue
             if command.action == Controller.Command.Action.QUEUE:
+                if reject_pending_queue(command, command.filename):
+                    continue
                 try:
                     self.record_queue_ingress_phase(getattr(command, "queue_ingress_token", None), "dequeued")
                 except BaseException:
                     pass
-            self.__invalidate_child_resumes_for_command(command)
             timing = self.__command_timing_context(command)
             if timing is not None:
                 try:
@@ -16203,6 +16207,7 @@ class Controller:
                         (command.delete_guard_name is not None and file.name != command.delete_guard_name)):
                     raise ModelError("Delete target changed")
             except ModelError:
+                self.__invalidate_child_resumes_for_command(command)
                 self.__command_timing_stamp(timing, "model_resolved_ns")
                 self.__record_command_breadcrumb(
                     command=command,
@@ -16215,6 +16220,12 @@ class Controller:
                 )
                 _notify_failure(command, "File '{}' not found".format(command.filename), 404)
                 continue
+            # A legacy bare name can resolve to a guarded pair-qualified target.
+            # Reject it before superseding the pending command's resume ownership.
+            if (command.action == Controller.Command.Action.QUEUE and file.file_id != command.filename
+                    and reject_pending_queue(command, file.file_id)):
+                continue
+            self.__invalidate_child_resumes_for_command(command)
             self.__command_timing_stamp(timing, "model_resolved_ns")
             if command.origin != "startup_recovery" and command.action in (
                     Controller.Command.Action.QUEUE, Controller.Command.Action.STOP,
@@ -16261,6 +16272,8 @@ class Controller:
                     file = self.__get_command_model_file(command.filename)
                 except ModelError:
                     _notify_failure(command, "File '{}' not found".format(command.filename), 404)
+                    continue
+                if file.file_id != command.filename and reject_pending_queue(command, file.file_id):
                     continue
                 if joined_handoff is not None:
                     # A scanner can admit newer scoped work while this

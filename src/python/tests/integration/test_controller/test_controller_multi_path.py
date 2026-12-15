@@ -783,6 +783,108 @@ class TestControllerMultiPath(unittest.TestCase):
         self.assertIsNotNone(self._get_model_file_by_pair(self.movies_pair_id))
         self.assertIsNotNone(self._get_model_file_by_pair(self.tv_pair_id))
 
+    def test_authenticated_queue_alias_cannot_acknowledge_held_guarded_folder(self):
+        from model import ModelError
+
+        name, peer_name, complete, leaf = "guarded-alias", "guarded-peer", "complete.bin", "transfer.bin"
+        pair, peer = self.movies_pair_id, self.tv_pair_id
+        file_id = ModelFile.build_file_id(name, pair)
+        child_id = ModelFile.build_file_id(f"{name}/{complete}", pair)
+        for remote, folder in ((self.remote_movies, name), (self.remote_tv, peer_name)):
+            (root := Path(remote, folder)).mkdir()
+            self._write_file(root, leaf, 12 * 1024 * 1024)
+        content, stamp = b"guarded staging content" * 1024, 1_700_000_000_000_000_000
+        source = Path(self.remote_movies, name, complete)
+        source.write_bytes(content)
+        os.utime(source, ns=(stamp, stamp))
+        self._allow_group_access(self.remote_movies)
+        self._allow_group_access(self.remote_tv)
+        self.context.config.controller.interval_ms_local_scan = 10_000
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.lftp.num_max_parallel_downloads = 2
+        self.controller = Controller(self.context, self.controller_persist)
+        controller = self.controller
+        stage = Path(controller._Controller__get_staging_path(pair), name, complete)
+        stage.parent.mkdir(parents=True)
+        stage.write_bytes(content)
+        os.utime(stage, ns=(stamp, stamp))
+        peer_stage = Path(controller._Controller__get_staging_path(peer), peer_name, leaf)
+        self.assertIsNotNone(controller._reserve_move_attempt(child_id))
+        controller.start()
+
+        def guarded_stage_ready():
+            try:
+                root = controller._Controller__model.get_file(file_id)
+            except ModelError:
+                return False
+            plan = controller._Controller__queue_staging_plan(root)
+            return bool(plan) and [entry.relative_path for entry in getattr(plan, "leaves", plan)] == [complete]
+
+        self._process_until(lambda: all(controller.is_path_pair_reconciled(scope) for scope in (pair, peer))
+                            and guarded_stage_ready(), "Folder did not establish exact Stage custody")
+        self.context.args.html_path = self.temp_dir
+        store = ApiKeyStore(file_path=os.path.join(self.work_dir, "guarded-alias-keys.json"))
+        key = store.create_api_key("guarded-alias-test", ["admin"])
+        wsgi = WebAppBuilder(self.context, controller, AutoQueuePersist(), store).build()
+        auth = {"HTTP_AUTHORIZATION": "Bearer " + key["secret"]}
+        check = controller._Controller__queue_staging_dispatch_current
+        queue = controller._Controller__lftp.queue
+        started, release = Event(), Event()
+        attempts, selected_sends = [], []
+
+        def hold(check_id, pending, *args, **kwargs):
+            if check_id == file_id:
+                attempts.append(pending)
+                started.set()
+                self.assertTrue(release.wait(10))
+            return check(check_id, pending, *args, **kwargs)
+
+        def observe_send(target, *args, **kwargs):
+            if target == name:
+                selected_sends.append(target)
+            return queue(target, *args, **kwargs)
+
+        def post(folder, scope=None):
+            path = f"/server/command/queue/{folder}"
+            if scope is not None:
+                path += "?" + urlencode({"file_id": ModelFile.build_file_id(folder, scope), "path_pair_id": scope})
+            return WebTestApp(wsgi, extra_environ=auth).post(path, expect_errors=True)
+
+        with patch.object(controller, "_Controller__queue_staging_dispatch_current", hold), \
+                patch.object(controller._Controller__lftp, "queue", observe_send), ThreadPoolExecutor(max_workers=2) as http:
+            peer_request = http.submit(post, peer_name, peer)
+            self._process_until(lambda: peer_request.done() and peer_stage.is_file(), "Peer Queue did not reach Stage")
+            self.assertEqual(200, peer_request.result().status_int)
+            self._process_until(guarded_stage_ready, "Peer Queue did not leave current selected Stage custody")
+            original = http.submit(post, name, pair)
+            try:
+                self._process_until(started.is_set, "Selected native Stage authority did not reach the held check")
+                self.assertFalse(original.done())
+                guard = getattr(attempts[0], "queue_guard", None) or getattr(attempts[0], "guarded_staging", None)
+                self.assertIsNotNone(guard)
+                prior = peer_stage.stat().st_size
+                self.assertLess(prior, 12 * 1024 * 1024)
+                canonical = http.submit(post, name, pair)
+                self._process_until(canonical.done, "Canonical duplicate did not settle during the held check")
+                self.assertEqual(409, canonical.result().status_int)
+                self.assertIn("already awaiting transfer admission", canonical.result().text)
+                alias = http.submit(post, name)
+                self._process_until(alias.done, "Legacy alias did not settle during the held check")
+                alias_response = alias.result()
+                self.assertFalse(original.done())
+                self._process_until(lambda: peer_stage.is_file() and peer_stage.stat().st_size > prior,
+                                    "Held Queue blocked peer Stage progress")
+            finally:
+                self.controller_persist.stopped_file_names.add(child_id)
+                release.set()
+                self._process_until(original.done, "Original Queue did not settle after the Stop marker was observed")
+            self.assertEqual(409, original.result().status_int)
+        self.assertEqual(1, len(attempts))
+        self.assertEqual([], selected_sends)
+        self.assertEqual(409, alias_response.status_int, alias_response.text)
+        self.assertIn("already awaiting transfer admission", alias_response.text)
+
 
 if __name__ == "__main__":
     unittest.main()
