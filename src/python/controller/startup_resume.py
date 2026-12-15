@@ -276,7 +276,7 @@ class StartupRecoveryOwners:
     def release(self, file_id: str) -> None:
         self._claims.pop(file_id, None)
 
-    def retain(self, observed: AbstractSet[str]) -> None:
+    def retain(self, observed: Iterable[str]) -> None:
         for file_id in self._claims.keys() - observed:
             del self._claims[file_id]
 

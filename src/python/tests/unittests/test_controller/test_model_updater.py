@@ -118,7 +118,7 @@ from common.performance_diagnostics import (
 from common.breadcrumb_trace import BreadcrumbTraceCollector, opaque_trace_correlation, trace_session_digest
 from common.exclude_patterns import ExactPathExclusion
 from controller.scan.scanner_process import ScannerProcess, ScannerResult
-from lftp import LftpError, LftpJobStatus
+from lftp import Lftp, LftpError, LftpJobStatus
 from model.diff import ModelDiff
 from model import ActiveProgressOverlay, Model, ModelFile
 from system import SystemFile
@@ -7185,6 +7185,47 @@ class TestModelUpdater(unittest.TestCase):
         self.assertIn(file_id, controller._Controller__pending_queues)
         self.assertEqual(ModelFile.State.QUEUED, model.get_file(file_id).state)
         controller._Controller__move_from_staging.assert_not_called()
+
+    def test_incomplete_empty_native_poll_cannot_retire_a_physically_proved_queue(self):
+        controller, model, file_id = self._make_v092_fast_get_controller(defer_scans=True)
+        controller._Controller__lftp = MagicMock(spec=Lftp)
+        controller._Controller__lftp.last_status_poll_healthy = True
+        controller._has_current_complete_lftp_membership = (
+            Controller._has_current_complete_lftp_membership.__get__(controller, Controller)
+        )
+        controller._Controller__progress_publication_epoch = 0
+        complete = False
+        polls = []
+
+        def snapshot():
+            polls.append(complete)
+            rows = []
+            epoch = controller._Controller__progress_publication_epoch
+            census = ((), True, complete, epoch, "poll")
+            controller._Controller__private_status_census_snapshot = census
+            controller._Controller__status_diagnostic_snapshot = {
+                "epoch": epoch, "poll": "poll", "statuses": rows, "membership_census": census,
+            }
+            return rows, True
+
+        controller._get_lftp_status_snapshot = snapshot
+        updater = ModelUpdater(controller)
+        for _ in range(2):
+            controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
+            updater.update()
+
+        builder = controller._Controller__model_builder
+        self.assertTrue(builder.has_complete_local_coverage(file_id))
+        self.assertTrue(builder.has_verified_complete_staging_remote_identity(file_id))
+        self.assertIn(file_id, controller._Controller__pending_queues)
+        self.assertEqual(ModelFile.State.QUEUED, model.get_file(file_id).state)
+        controller._Controller__move_from_staging.assert_not_called()
+
+        complete = True
+        controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
+        updater.update()
+        self.assertEqual([False, False, True], polls)
+        self.assertNotIn(file_id, controller._Controller__pending_queues)
 
     def test_v092_recovered_empty_status_keeps_accepted_queue_pending(self):
         """Repeated empty recovery statuses cannot retire Queue without proof."""

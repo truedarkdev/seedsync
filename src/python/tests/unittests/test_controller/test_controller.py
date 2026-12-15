@@ -52,7 +52,7 @@ from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
 from controller.queue_admission import QueueCollisionObservation
 from controller.queue_dispatch_registry import (
-    PendingFinalFolderQueue, QueueDispatchRegistry, QueueStatusRows,
+    PendingFinalFolderQueue, QueueDispatchRegistry,
 )
 from controller.scan.active_demand import ActiveScanDemand
 from controller.scan.final_visibility import FinalMoveVisibility
@@ -1077,6 +1077,52 @@ class TestController(unittest.TestCase):
                     self.assertEqual(builder.set_startup_folder_progress.call_count, 1)
                 else:
                     builder.set_startup_folder_progress.assert_not_called()
+
+    def test_pre_stop_status_cannot_publish_or_clear_restored_startup_progress(self):
+        controller = self.controller
+        pair_id, name = "pair-a", "release"
+        file_id = ModelFile.build_file_id(name, pair_id)
+        builder = controller._Controller__model_builder
+        source = SystemFile(name, 100, True)
+        builder.get_remote_source_root.return_value = source
+
+        for running in (True, False):
+            with self.subTest(running=running):
+                builder.reset_mock()
+                controller._Controller__pending_queues = registry = QueueDispatchRegistry()
+                controller._Controller__startup_recovery_owners.admit(file_id, name, pair_id)
+                dispatch = PendingQueueDispatch(0.0, name, pair_id, True, registry.next_sequence(file_id))
+                dispatch.startup_folder_progress = FolderResumeProgress(source, "source", 31, None, 0)
+                dispatch.startup_folder_ack_pending = True
+                registry.admit(file_id, dispatch)
+                status = LftpJobStatus(7, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, name, "")
+                status.path_pair_id = pair_id
+                rows = [status] if running else []
+
+                def stop_and_restore(event, _fields):
+                    self.assertEqual("status_membership", event)
+                    self.assertIs(registry.detach(file_id), dispatch)
+                    registry.next_sequence(file_id)
+                    registry.restore(file_id, dispatch)
+
+                with patch.object(controller, "_Controller__incoming_recovery_flow_recorder", return_value=stop_and_restore):
+                    self.assertEqual(set(), controller._reconcile_pending_queue_dispatches_from_fresh_status(rows))
+                self.assertIs(registry[file_id], dispatch)
+                builder.set_startup_folder_progress.assert_not_called()
+                builder.confirm_startup_folder_progress.assert_not_called()
+                builder.clear_startup_folder_progress.assert_not_called()
+
+                controller._reconcile_pending_queue_dispatches_from_fresh_status(rows)
+                self.assertNotIn(file_id, registry)
+                if running:
+                    builder.set_startup_folder_progress.assert_called_once_with(
+                        file_id, source, "source", 31, queued_final_bytes=0,
+                    )
+                    builder.confirm_startup_folder_progress.assert_called_once_with(file_id, status)
+                    self.assertIsNone(dispatch.startup_folder_progress)
+                else:
+                    builder.set_startup_folder_progress.assert_not_called()
+                    builder.clear_startup_folder_progress.assert_called_once_with(file_id)
 
     def test_manual_queue_resumes_valid_sidecar_binding_once_after_idle_retirement(self):
         """A resumable DEFAULT row keeps the confirmed remote binding on Queue."""
@@ -2244,7 +2290,7 @@ class TestController(unittest.TestCase):
         prior = PendingQueueDispatch(0.0, "movie.mkv", operation_sequence=registry.next_sequence(file_id))
         registry.admit(file_id, prior)
         running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, prior.name, "")
-        old_status, = registry.observe(QueueStatusRows.bind([running]), (), None)
+        old_status, = registry.observe({file_id: [running]}, (), None)
 
         self.assertIs(registry.detach(file_id), prior)
         callback = MagicMock()
@@ -10144,8 +10190,8 @@ class TestController(unittest.TestCase):
         owner._Controller__progress_publication_epoch = 3
         registry = owner._Controller__pending_queues
 
-        for case in ("current", "equivalent_remote", "no_ack", "preexisting_final", "newer_owner",
-                     "queue_future", "status_future", "incomplete_census", "old_census",
+        for case in ("current", "equivalent_remote", "restored", "no_ack", "preexisting_final", "newer_owner",
+                     "unknown_stop", "superseded_restore", "queue_future", "status_future", "incomplete_census", "old_census",
                      "filtered_status", "remote_changed", "remote_uncommitted", "local_unknown",
                      "partial_final", "explicit_stop", "peer_active"):
             with self.subTest(case=case):
@@ -10158,7 +10204,18 @@ class TestController(unittest.TestCase):
                 previous_or_peer = PendingQueueDispatch(0.0, root.name, "pair-b", True, registry.next_sequence(peer_id))
                 registry.admit(root.file_id, dispatch)
                 registry.admit(peer_id, previous_or_peer)
-                if case == "newer_owner":
+                if case == "unknown_stop":
+                    registry.detach(root.file_id)
+                    registry.next_sequence(root.file_id)
+                    registry.restore(root.file_id, dispatch)
+                if case in ("restored", "superseded_restore"):
+                    self.assertIs(registry.detach(root.file_id), dispatch)
+                    revision = registry.next_sequence(root.file_id)
+                    owner._Controller__rollback_stop_admission(
+                        root.file_id, StopAdmission(False, dispatch=dispatch),
+                        backend_outcome="rejected", rejection_reason="queue_busy", sequence=revision,
+                    )
+                if case in ("newer_owner", "superseded_restore"):
                     registry.next_sequence(root.file_id)
                 owner._Controller__lftp_owner._operations = [
                     _LftpOperation("queue", Future(), root.file_id, sequence),
@@ -10192,7 +10249,7 @@ class TestController(unittest.TestCase):
                         statuses, set(), diagnostic_statuses=statuses, retired_final_folder_file_ids=retired,
                         filtered_status_file_ids={root.file_id} if case == "filtered_status" else set(),
                     ))
-                should_retire = case in ("current", "equivalent_remote")
+                should_retire = case in ("current", "equivalent_remote", "restored")
                 self.assertEqual({root.file_id} if should_retire else set(), retired)
                 self.assertEqual(not should_retire, root.file_id in registry)
                 self.assertIs(previous_or_peer, registry[peer_id])

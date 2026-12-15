@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum, auto
-import time
 from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 
 from lftp import LftpError
@@ -15,7 +14,6 @@ if TYPE_CHECKING:
 
     from .command import Command
     from .model_builder import ModelBuilder
-    from .queue_dispatch_registry import PendingQueueDispatch
     from .queue_dispatch import QueueStagingPlan
     from .placement_boundary import ChildPublicationBoundary
 
@@ -102,13 +100,6 @@ class QueueOwnership:
     already_dispatched: bool
     stop_boundary: bool
     retry_after_ambiguity: bool
-
-    @classmethod
-    def capture(cls, file: ModelFile, pending: PendingQueueDispatch | None, *, recovering: bool,
-                stop_boundary: bool, pending_completion: bool, pending_timeout: float) -> QueueOwnership:
-        active = not pending_completion and file.state in (file.State.QUEUED, file.State.DOWNLOADING)
-        retry = not recovering and pending is not None and time.monotonic() - pending.accepted_at_monotonic >= pending_timeout
-        return cls(active, (recovering and not stop_boundary) or (pending is not None and not retry), stop_boundary, retry)
 
     def plan(self, file: ModelFile, read_directory: Callable[[], tuple[bool, bool]]) -> tuple[QueueRoute, bool]:
         if self.already_dispatched or (self.already_active and not self.stop_boundary and not self.retry_after_ambiguity):

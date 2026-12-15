@@ -4,13 +4,13 @@ from unittest.mock import Mock
 import pytest
 
 from common.exclude_patterns import ExactPathExclusion
-from controller import queue_admission
+from controller import queue_dispatch_registry
 from controller.queue_admission import (
     QueueCollisionObservation, QueueOwnership, QueueRoute, QueueStagingAuthority, QueueSubmission,
     invoke_queue, observe_queue_collision,
 )
 from controller.queue_dispatch import QueueTransfer
-from controller.queue_dispatch_registry import PendingQueueDispatch
+from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 from controller.startup_resume import FileResumePermission
 from lftp import LftpError
 from model import ModelFile
@@ -65,20 +65,23 @@ def test_plan_queue_uses_captured_authority_in_route_order():
 
 
 def test_queue_ownership_separates_exact_attempt_age_startup_and_stop(monkeypatch):
-    monkeypatch.setattr(queue_admission.time, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(queue_dispatch_registry, "monotonic", lambda: 10.0)
     selected = ModelFile("folder", True)
     selected.state = ModelFile.State.DOWNLOADING
     pending = PendingQueueDispatch(7.0, selected.full_path, selected.path_pair_id, True, 1)
-    active = QueueOwnership.capture(selected, pending, recovering=False, stop_boundary=False,
-                                    pending_completion=False, pending_timeout=3)
+    registry = QueueDispatchRegistry()
+    registry.admit(selected.file_id, pending)
+    active = registry.ownership(selected, (), recovering=False, stop_boundary=False,
+                                pending_completion=False, pending_timeout=3)
     assert active == QueueOwnership(True, False, False, True)
     assert not active.starts_lifecycle(saved_folder_resume=False)
-    assert QueueOwnership.capture(selected, pending, recovering=False, stop_boundary=False,
-                                  pending_completion=True, pending_timeout=4) == QueueOwnership(False, True, False, False)
-    assert QueueOwnership.capture(selected, pending, recovering=True, stop_boundary=False,
-                                  pending_completion=False, pending_timeout=3) == QueueOwnership(True, True, False, False)
-    assert QueueOwnership.capture(selected, None, recovering=True, stop_boundary=True,
-                                  pending_completion=False, pending_timeout=3) == QueueOwnership(True, False, True, False)
+    assert registry.ownership(selected, (), recovering=False, stop_boundary=False,
+                              pending_completion=True, pending_timeout=4) == QueueOwnership(False, True, False, False)
+    assert registry.ownership(selected, (), recovering=True, stop_boundary=False,
+                              pending_completion=False, pending_timeout=3) == QueueOwnership(True, True, False, False)
+    registry.detach(selected.file_id)
+    assert registry.ownership(selected, (), recovering=True, stop_boundary=True,
+                              pending_completion=False, pending_timeout=3) == QueueOwnership(True, False, True, False)
     stopped = replace(active, stop_boundary=True)
     assert stopped.starts_lifecycle(saved_folder_resume=False)
     assert not stopped.starts_lifecycle(saved_folder_resume=True)

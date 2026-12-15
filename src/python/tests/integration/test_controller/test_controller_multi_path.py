@@ -2007,6 +2007,12 @@ class TestControllerMultiPath(unittest.TestCase):
             self.assertEqual(bytes([255]) * size, payload.read())
 
     def test_authenticated_folder_queues_are_admitted_before_held_native_prompt(self):
+        self._exercise_authenticated_folder_queues_while_native_prompt_is_held()
+
+    def test_expired_queue_keeps_its_held_native_dispatch_and_allows_the_peer(self):
+        self._exercise_authenticated_folder_queues_while_native_prompt_is_held(retry=True)
+
+    def _exercise_authenticated_folder_queues_while_native_prompt_is_held(self, *, retry=False):
         name, leaf = "held-queue-folder", "part.bin"
         targets = (
             (self.movies_pair_id, self.remote_movies, self.local_movies, 1024 * 1024),
@@ -2049,6 +2055,12 @@ class TestControllerMultiPath(unittest.TestCase):
                     self.assertEqual(200, request.result().status_int)
                     dispatch = controller._pending_queue_attempts()[file_id]
                     self.assertEqual((1, pair), (dispatch.operation_sequence, dispatch.path_pair_id))
+                    if retry and pair == self.movies_pair_id:
+                        dispatch.accepted_at_monotonic -= controller._lftp_status.max_age_seconds + 1
+                        duplicate = http.submit(app.post, f"/server/command/queue/{name}?{query}", expect_errors=True)
+                        self._process_until(duplicate.done, "Expired Queue did not respond during its held native call")
+                        self.assertEqual(200, duplicate.result().status_int)
+                        self.assertIs(dispatch, controller._pending_queue_attempts()[file_id])
                 self.assertEqual([self.remote_movies], dispatched)
             finally:
                 release.set()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from functools import cached_property, partial
+from functools import cache, cached_property, partial
 from itertools import chain
 from types import MappingProxyType
 from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
@@ -98,8 +98,9 @@ from .child_resume import (
     child_census_inventory,
 )
 from .queue_dispatch_registry import (
-    PendingFinalFolderQueue, PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows,
+    PendingFinalFolderQueue, PendingQueueDispatch, QueueDispatchRegistry, QueueStatusObservation,
 )
+from .active_progress_publication import status_rows_by_file_id
 from .queue_dispatch import (
     FolderQueueAuthority as _FolderQueueAuthority, QueueLaunch as _QueueLaunch,
     QueueTransfer, QueueTransportAdmission as _QueueTransportAdmission,
@@ -1231,7 +1232,7 @@ class Controller:
         if admission.folder_resume is not None:
             self.__write_folder_resume_intent(*admission.folder_resume)
         if admission.dispatch is not None:
-            self.__pending_queues.restore(file_id, admission.dispatch)
+            self.__pending_queues.restore(file_id, admission.dispatch, rejected_stop=sequence)
         self._download_starts.restore_stop(file_id, admission.download_start)
         marker_after = file_id in stopped
         stop_trace.transition(self.__context,
@@ -1375,9 +1376,11 @@ class Controller:
         dispatch = getattr(operation, "pending_dispatch", None)
         return dispatch if isinstance(dispatch, PendingQueueDispatch) else None
 
-    def __publish_saved_folder_progress(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
+    def __publish_saved_folder_progress(
+            self, file_id: str, dispatch: PendingQueueDispatch, *, status_revision: int | None = None,
+    ) -> None:
         resume = dispatch.startup_folder_progress
-        if resume is None or not self.__pending_queues.owns(file_id, dispatch):
+        if resume is None or not self.__pending_queues.owns(file_id, dispatch, revision=status_revision):
             return
         dispatch.startup_folder_progress = None
         dispatch.startup_folder_ack_pending = False
@@ -1719,13 +1722,6 @@ class Controller:
             progress = replace(progress, request=current)
             dispatch.startup_folder_verified_progress = progress
         return progress
-
-    def __has_unharvested_saved_folder_acceptance(self, file_id: str, dispatch: PendingQueueDispatch) -> bool:
-        operations = [operation for operation in self.__lftp_owner.operations()
-                      if operation.action == "queue" and operation.file_id == file_id
-                      and operation.operation_sequence == dispatch.operation_sequence
-                      and operation.pending_dispatch is dispatch]
-        return len(operations) == 1 and operations[0].future.done() and not LftpCompletion.harvest(operations[0]).failed
 
     def _revoke_changed_saved_folder_queue_progress(self, changed_roots: set[tuple[Optional[str], str]]) -> None:
         if not changed_roots:
@@ -6243,21 +6239,15 @@ class Controller:
             root = self.__model.get_file(file_id)
         except ModelError:
             return False
-        if (not root.is_dir or root.path_pair_id != pair_id or root.full_path != dispatch.name
+        if (not root.is_dir or root.path_pair_id != pair_id or root.full_path != dispatch.name or root.name != dispatch.name
                 or self.__current_local_root_scan_proof(root, allow_reconciled=True) is None
                 or not self.__model_builder.has_verified_final_folder_identity(file_id)):
             return False
-        source = self.__model_builder.get_remote_source_root(file_id)
-        if source is receipt.source:
-            return True
-        accepted = self.__progressive_remote_scan_state.accepted_root_source(pair_id, dispatch.name)
-        if accepted is None or accepted[0] is not source:
-            return False
         # A reconciled Queue can precede its first committed root fingerprint.
-        # Compare that saved source only after the rare exact Final proof.
-        if receipt.fingerprint is None:
-            return source == receipt.source
-        return accepted[1] == receipt.fingerprint
+        source, digest = self.__selected_remote_source(root)
+        return source is receipt.source or (digest is not None and (
+            source == receipt.source if receipt.fingerprint is None else digest == receipt.fingerprint
+        ))
 
     def _reconcile_pending_queue_dispatches_from_fresh_status(
             self, statuses: Sequence[LftpJobStatus] | Set[str],
@@ -6277,26 +6267,41 @@ class Controller:
         if not pending and not recovery_owners:
             return set()
 
-        operational_rows = QueueStatusRows.bind(statuses)
-        membership_rows = operational_rows if diagnostic_statuses is None else QueueStatusRows.bind(diagnostic_statuses)
+        operational_rows = dict.fromkeys(statuses, ()) if isinstance(statuses, set) else status_rows_by_file_id(statuses)
+        membership_rows = (operational_rows if diagnostic_statuses is None or diagnostic_statuses is statuses
+                           else status_rows_by_file_id(diagnostic_statuses))
         retired_without_running: set[tuple[str, Optional[str], Optional[str]]] = set()
-        complete_idle_census = None
+        native = isinstance(self.__lftp, Lftp)
+
+        @cache
+        def complete_membership() -> bool:
+            return isinstance(diagnostic_statuses, list) and (
+                not native or self._has_current_complete_lftp_membership(diagnostic_statuses)
+            )
 
         def verify_final_folder(
                 file_id: str, dispatch: PendingQueueDispatch, receipt: PendingFinalFolderQueue,
         ) -> bool:
-            nonlocal complete_idle_census
-            if complete_idle_census is None:
-                complete_idle_census = (
-                    isinstance(diagnostic_statuses, list) and not diagnostic_statuses
-                    and not filtered_status_file_ids and isinstance(self.__lftp, Lftp)
-                    and self.__lftp_owner.status_future is None
-                    and self._has_current_complete_lftp_membership(diagnostic_statuses)
-                )
-            return complete_idle_census and self.__has_final_folder_queue_proof(file_id, dispatch, receipt)
+            return (native and not diagnostic_statuses and not filtered_status_file_ids
+                    and self.__lftp_owner.status_future is None and complete_membership()
+                    and self.__has_final_folder_queue_proof(file_id, dispatch, receipt))
+
+        def publish_retirement(observation: QueueStatusObservation) -> None:
+            file_id, dispatch = observation.file_id, observation.dispatch
+            if observation.disposition is QueueDisposition.RUNNING:
+                if dispatch.resume_source_identity is not None:
+                    self.__persist.resume_source_identities[file_id] = dispatch.resume_source_identity
+                if observation.startup_status is not None and file_id in recovery_owners:
+                    # The native Queue and its first status may both arrive before harvest.
+                    if observation.publish_saved_progress:
+                        self.__publish_saved_folder_progress(file_id, dispatch, status_revision=observation.revision)
+                    self.__model_builder.confirm_startup_folder_progress(file_id, observation.startup_status)
+            elif file_id in recovery_owners:
+                self.__model_builder.clear_startup_folder_progress(file_id)
 
         for observation in pending.observe(
                 operational_rows, self.__lftp_owner.operations(), idle_completion_proven_file_ids,
+                membership=membership_rows, recovering=recovery_owners,
                 final_folder_proven=verify_final_folder if retired_final_folder_file_ids is not None else None,
         ):
             file_id, dispatch = observation.file_id, observation.dispatch
@@ -6306,40 +6311,22 @@ class Controller:
                     file_id, dispatch.operation_sequence,
                 )
                 if membership_recorder is not None:
-                    status_count = membership_rows.counts.get(file_id, int(file_id in operational_rows.active_ids))
+                    members = membership_rows.get(file_id)
                     membership_recorder("status_membership", status_membership_fields(
-                        membership_rows.by_id.get(file_id), status_count,
+                        members[-1] if members else None,
+                        len(members) if members else int(file_id in operational_rows),
                         raw_available=diagnostic_statuses is not None, poll_correlation=poll_correlation,
                         filtered=isinstance(filtered_status_file_ids, set) and file_id in filtered_status_file_ids,
                     ))
             except Exception:
                 pass
-            acknowledgement = observation.acknowledgement
-            if pending.get(file_id) is not dispatch:
+            if not pending.settle_status(observation, publish_retirement):
                 continue
-            disposition = acknowledgement.disposition
-            if disposition is QueueDisposition.RUNNING:
-                if dispatch.resume_source_identity is not None:
-                    self.__persist.resume_source_identities[file_id] = dispatch.resume_source_identity
-                status = observation.status
-                if status is not None and file_id in recovery_owners and membership_rows.counts.get(file_id) == 1:
-                    if (dispatch.startup_folder_progress is not None and status.type is LftpJobStatus.Type.MIRROR
-                            and (dispatch.startup_folder_ack_pending
-                                 or Controller.__has_unharvested_saved_folder_acceptance(self, file_id, dispatch))):
-                        # The serialized native worker can return Queue and
-                        # its first status before the Controller harvest turn.
-                        # Transfer the exact receipt before membership retires dispatch.
-                        self.__publish_saved_folder_progress(file_id, dispatch)
-                    self.__model_builder.confirm_startup_folder_progress(file_id, status)
-            elif disposition.retires_dispatch and file_id in recovery_owners:
-                self.__model_builder.clear_startup_folder_progress(file_id)
-            settled = pending.settle_status(observation)
+            disposition = observation.disposition
             Controller.__queue_trace(self).exclusion(
-                file_id, "queue_status_ack", acknowledgement.trace_details,
+                file_id, "queue_status_ack", partial(disposition.trace_details, observation.future_outcome),
                 flow_id=Controller.__fractional_queue_flow_id(self, file_id, dispatch.operation_sequence),
             )
-            if not settled:
-                continue
             if disposition is QueueDisposition.IDLE_FINAL_FOLDER:
                 assert retired_final_folder_file_ids is not None
                 retired_final_folder_file_ids.add(file_id)
@@ -6350,24 +6337,19 @@ class Controller:
                 retired_without_running.add((
                     dispatch.name, dispatch.path_pair_id, pair.name if pair is not None else None,
                 ))
-        if recovery_owners and isinstance(diagnostic_statuses, list) and (
-                not isinstance(self.__lftp, Lftp)
-                or self._has_current_complete_lftp_membership(diagnostic_statuses)
-        ) and all(
-                row.path_pair_id in (self.__path_pairs_by_id or {None: None}) for row in diagnostic_statuses
+        if recovery_owners and complete_membership() and all(
+                row.path_pair_id in (self.__path_pairs_by_id or {None: None}) for row in diagnostic_statuses or ()
         ):
             # A fresh complete poll can transfer a startup claim from the
             # dispatch to a running job, then to the completion owner. Keep
             # last tick's active names through that retirement handoff.
-            owned_ids = set(pending) | membership_rows.by_id.keys() | (filtered_status_file_ids or set())
-            owned_ids.update(file_id for file_id in self.__lftp_owner.non_status_file_ids() if file_id is not None)
-            owned_ids.update(
-                ModelFile.build_file_id(name, pair_id)
-                for names in (self.__active_downloading_file_names, self.__pending_completion_file_names,
-                              retired_without_running)
-                for name, pair_id, _ in names
-            )
-            recovery_owners.retain(owned_ids)
+            recovery_owners.retain(chain(
+                pending, membership_rows, filtered_status_file_ids or (),
+                (file_id for file_id in self.__lftp_owner.non_status_file_ids() if file_id is not None),
+                (ModelFile.build_file_id(name, pair_id) for name, pair_id, _ in chain(
+                    self.__active_downloading_file_names, self.__pending_completion_file_names, retired_without_running,
+                )),
+            ))
         return retired_without_running
 
     def __record_queue_rescan_request(
@@ -8104,8 +8086,8 @@ class Controller:
             # rescan, or LFTP admission.
             self.__trace_queue_admission(file, trace_origin, "deferred", "duplicate_waiter_coalesced")
             return None
-        ownership = QueueOwnership.capture(
-            file, self.__pending_queues.get(file.file_id), recovering=startup_recovery_owns_request,
+        ownership = self.__pending_queues.ownership(
+            file, self.__lftp_owner.operations(), recovering=startup_recovery_owns_request,
             stop_boundary=stop_boundary, pending_completion=pending_completion_recovery,
             pending_timeout=max(1, getattr(getattr(self, "_lftp_status", None), "max_age_seconds", 3)),
         )

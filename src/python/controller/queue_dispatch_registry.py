@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import cache
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from lftp import LftpJobStatus
 from model import ModelError, ModelFile
 from model.file import rendered_descendant_matches
 
-from .queue_admission import QueueGuard, StagingQueueGuard
+from .lftp_operation_settlement import LftpCompletion
+from .queue_admission import QueueGuard, QueueOwnership, StagingQueueGuard
 from .queue_status_reconciliation import (
-    QueueAcknowledgement, QueueDisposition, acknowledge_queue_status, latest_queue_operations,
+    QueueDisposition, acknowledge_queue_status, queue_operations_by_attempt,
 )
 
 if TYPE_CHECKING:
@@ -35,6 +38,7 @@ class PendingFinalFolderQueue:
     refresh_generation: int
     acknowledged: bool = False
     child_placed: bool = False
+    restored_at: int | None = None
 
 
 @dataclass
@@ -69,32 +73,14 @@ class PendingQueueDispatch:
 
 
 @dataclass(frozen=True)
-class QueueStatusRows:
-    by_id: dict[str, LftpJobStatus]
-    counts: dict[str, int]
-    active_ids: set[str]
-
-    @classmethod
-    def bind(cls, statuses: Iterable[LftpJobStatus | str]) -> QueueStatusRows:
-        rows: dict[str, LftpJobStatus] = {}
-        counts: dict[str, int] = {}
-        ids: set[str] = set()
-        for status in statuses:
-            if isinstance(status, LftpJobStatus):
-                file_id = status.file_id
-                rows[file_id] = status
-                counts[file_id] = counts.get(file_id, 0) + 1
-            elif isinstance(status, str):
-                ids.add(status)
-        return cls(rows, counts, set(rows) if rows else ids)
-
-
-@dataclass(frozen=True)
 class QueueStatusObservation:
     file_id: str
     dispatch: PendingQueueDispatch
-    acknowledgement: QueueAcknowledgement
-    status: LftpJobStatus | None
+    revision: int
+    disposition: QueueDisposition
+    future_outcome: str
+    startup_status: LftpJobStatus | None = None
+    publish_saved_progress: bool = False
 
 
 class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
@@ -122,8 +108,25 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
     def sequence(self, file_id: str) -> int:
         return self._revisions.get(file_id, 0)
 
-    def owns(self, file_id: str, dispatch: PendingQueueDispatch) -> bool:
-        return self._pending.get(file_id) is dispatch and self.sequence(file_id) == dispatch.operation_sequence
+    def owns(self, file_id: str, dispatch: PendingQueueDispatch, *, revision: int | None = None) -> bool:
+        expected = dispatch.operation_sequence if revision is None else revision
+        return self._pending.get(file_id) is dispatch and self.sequence(file_id) == expected
+
+    def ownership(
+            self, file: ModelFile, operations: Iterable[LftpOperation], *, recovering: bool,
+            stop_boundary: bool, pending_completion: bool, pending_timeout: float,
+    ) -> QueueOwnership:
+        file_id = file.file_id
+        pending = self._pending.get(file_id)
+        retry = (not recovering and pending is not None and monotonic() - pending.accepted_at_monotonic >= pending_timeout
+                 and not any(
+                     operation.action == "queue" and operation.file_id == file_id
+                     and operation.operation_sequence == pending.operation_sequence
+                     and getattr(operation, "pending_dispatch", None) is pending for operation in operations
+                 ))
+        active = not pending_completion and file.state in (file.State.QUEUED, file.State.DOWNLOADING)
+        return QueueOwnership(active, (recovering and not stop_boundary) or (pending is not None and not retry),
+                              stop_boundary, retry)
 
     def admit(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
         self._pending[file_id] = dispatch
@@ -202,8 +205,13 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
             if self.retire(file_id, dispatch):
                 yield file_id, dispatch
 
-    def restore(self, file_id: str, dispatch: PendingQueueDispatch) -> None:
-        self._pending.setdefault(file_id, dispatch)
+    def restore(
+            self, file_id: str, dispatch: PendingQueueDispatch, *, rejected_stop: int | None = None,
+    ) -> None:
+        if self._pending.setdefault(file_id, dispatch) is dispatch and dispatch.final_folder is not None:
+            # A rejected Stop restores the folder proof, but never changes the
+            # original native operation's identity or authorizes an older poll.
+            dispatch.final_folder.restored_at = rejected_stop
 
     def record_failure(self, file_id: str, sequence: int) -> None:
         self._failed[file_id] = sequence
@@ -233,40 +241,63 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
             dispatch.final_folder.child_placed = True
 
     def observe(
-            self, statuses: QueueStatusRows, operations: Iterable[LftpOperation],
-            proven: set[str] | None,
-            *, final_folder_proven: Callable[[str, PendingQueueDispatch, PendingFinalFolderQueue], bool] | None = None,
+            self, statuses: Mapping[str, Sequence[LftpJobStatus]], operations: Iterable[LftpOperation],
+            proven: set[str] | None, *, membership: Mapping[str, Sequence[LftpJobStatus]] | None = None,
+            recovering: Container[str] = (),
+            final_folder_proven: Callable[[str, PendingQueueDispatch, PendingFinalFolderQueue], bool] | None = None,
     ) -> Iterator[QueueStatusObservation]:
-        idle_operations = None
-        for file_id, dispatch in tuple(self._pending.items()):
+        raw = statuses if membership is None else membership
+
+        # A reentrant observer must not make an older poll current for a
+        # predecessor restored by Stop, including for later rows in this poll.
+        snapshot = tuple((file_id, dispatch, self.sequence(file_id)) for file_id, dispatch in self._pending.items())
+
+        @cache
+        def native_receipts() -> dict[tuple[str | None, int], list[LftpOperation]]:
+            return queue_operations_by_attempt(operations)
+
+        for file_id, dispatch, revision in snapshot:
             if isinstance(dispatch.queue_guard, StagingQueueGuard):
                 continue
-            if idle_operations is None:
-                idle_operations = latest_queue_operations(operations) if not statuses.active_ids else {}
-            status = statuses.by_id.get(file_id)
-            acknowledgement = acknowledge_queue_status(
+            rows = statuses.get(file_id)
+            status = rows[-1] if rows else None
+            key = file_id, dispatch.operation_sequence
+            receipts = native_receipts().get(key) if not statuses else None
+            disposition, future = acknowledge_queue_status(
                 status,
-                target_present=file_id in statuses.active_ids,
-                any_active_work=bool(statuses.active_ids),
+                target_present=rows is not None,
+                any_active_work=bool(statuses),
                 resume_binding_required=dispatch.resume_source_identity is not None,
-                operation=idle_operations.get((file_id, dispatch.operation_sequence)),
+                operation=receipts[-1] if receipts else None,
                 completion_proven=proven is None or file_id in proven,
             )
             folder = dispatch.final_folder
-            if (acknowledgement.disposition is QueueDisposition.COMPLETION_UNPROVEN
+            if (disposition is QueueDisposition.COMPLETION_UNPROVEN
                     and folder is not None and folder.acknowledged and folder.child_placed
-                    and final_folder_proven is not None and self.owns(file_id, dispatch)
+                    and revision in (dispatch.operation_sequence, folder.restored_at)
+                    and final_folder_proven is not None and self.owns(file_id, dispatch, revision=revision)
                     and final_folder_proven(file_id, dispatch, folder)):
-                acknowledgement = QueueAcknowledgement(
-                    QueueDisposition.IDLE_FINAL_FOLDER, acknowledgement.future_outcome,
-                )
-            yield QueueStatusObservation(file_id, dispatch, acknowledgement, status)
+                disposition = QueueDisposition.IDLE_FINAL_FOLDER
+            startup = status if (disposition is QueueDisposition.RUNNING
+                                 and file_id in recovering and len(raw.get(file_id, ())) == 1) else None
+            publish = False
+            if (startup is not None and startup.type is LftpJobStatus.Type.MIRROR
+                    and dispatch.startup_folder_progress is not None):
+                publish = dispatch.startup_folder_ack_pending
+                if not publish:
+                    matches = [operation for operation in native_receipts().get(key, ())
+                               if getattr(operation, "pending_dispatch", None) is dispatch]
+                    publish = len(matches) == 1 and matches[0].future.done() and not LftpCompletion.harvest(matches[0]).failed
+            yield QueueStatusObservation(file_id, dispatch, revision, disposition, future, startup, publish)
 
-    def settle_status(self, observation: QueueStatusObservation) -> bool:
+    def settle_status(
+            self, observation: QueueStatusObservation, publish: Callable[[QueueStatusObservation], None] | None = None,
+    ) -> bool:
         file_id, dispatch = observation.file_id, observation.dispatch
-        disposition = observation.acknowledgement.disposition
-        if disposition is QueueDisposition.IDLE_FINAL_FOLDER and not self.owns(file_id, dispatch):
+        if not self.owns(file_id, dispatch, revision=observation.revision):
             return False
-        if disposition.retires_dispatch:
-            return self.retire(file_id, dispatch)
-        return self._pending.get(file_id) is dispatch
+        if not observation.disposition.retires_dispatch:
+            return True
+        if publish is not None:
+            publish(observation)
+        return self.sequence(file_id) == observation.revision and self.retire(file_id, dispatch)

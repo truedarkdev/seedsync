@@ -1,9 +1,9 @@
 from concurrent.futures import Future
+from unittest.mock import Mock
 
+from controller.active_progress_publication import status_rows_by_file_id
 from controller.lftp_operation_settlement import LftpOperation
-from controller.queue_dispatch_registry import (
-    PendingQueueDispatch, QueueDispatchRegistry, QueueStatusRows,
-)
+from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 from controller.queue_status_reconciliation import QueueDisposition
 from lftp import LftpJobStatus
 from model import Model, ModelFile
@@ -26,24 +26,24 @@ def test_queue_status_is_pair_scoped_and_fast_completion_is_consumed_once():
     registry = QueueDispatchRegistry()
     first, first_dispatch = _admit(registry, "pair-a")
     second, second_dispatch = _admit(registry, "pair-b")
-    queued = QueueStatusRows.bind([_status(first_dispatch, LftpJobStatus.State.QUEUED)])
+    queued = status_rows_by_file_id([_status(first_dispatch, LftpJobStatus.State.QUEUED)])
     first_status, other_work = registry.observe(queued, (), {second})
-    assert first_status.acknowledgement.disposition is QueueDisposition.QUEUED
-    assert other_work.acknowledgement.disposition is QueueDisposition.OTHER_ACTIVE_WORK
+    assert first_status.disposition is QueueDisposition.QUEUED
+    assert other_work.disposition is QueueDisposition.OTHER_ACTIVE_WORK
     assert registry.settle_status(first_status) and registry.settle_status(other_work)
 
-    running = QueueStatusRows.bind([_status(first_dispatch, LftpJobStatus.State.RUNNING)])
+    running = status_rows_by_file_id([_status(first_dispatch, LftpJobStatus.State.RUNNING)])
     first_status, _ = registry.observe(running, (), {second})
-    assert first_status.acknowledgement.disposition is QueueDisposition.RUNNING
+    assert first_status.disposition is QueueDisposition.RUNNING
     assert registry.settle_status(first_status)
     assert first not in registry and registry.get(second) is second_dispatch
 
-    idle = QueueStatusRows.bind([])
+    idle = {}
     waiting, = registry.observe(idle, (), set())
-    assert waiting.acknowledgement.disposition is QueueDisposition.COMPLETION_UNPROVEN
+    assert waiting.disposition is QueueDisposition.COMPLETION_UNPROVEN
     assert registry.settle_status(waiting) and second in registry
     completed, = registry.observe(idle, (), {second})
-    assert completed.acknowledgement.disposition is QueueDisposition.IDLE_COMPLETION
+    assert completed.disposition is QueueDisposition.IDLE_COMPLETION
     assert registry.settle_status(completed) and not registry.settle_status(completed)
     assert not registry
 
@@ -68,7 +68,7 @@ def test_missing_receipt_retires_only_in_its_selected_model_scope():
 def test_late_status_or_failure_cannot_retire_a_replacement_attempt():
     registry = QueueDispatchRegistry()
     file_id, previous = _admit(registry, "pair-a")
-    running = QueueStatusRows.bind([_status(previous, LftpJobStatus.State.RUNNING)])
+    running = status_rows_by_file_id([_status(previous, LftpJobStatus.State.RUNNING)])
     outdated, = registry.observe(running, (), None)
     assert registry.detach(file_id) is previous
     stop_sequence = registry.next_sequence(file_id)
@@ -90,14 +90,14 @@ def test_idle_status_does_not_consume_a_working_or_rejected_receipt_as_completio
     file_id, dispatch = _admit(registry, "pair-a")
     future = Future()
     operation = LftpOperation("queue", future, file_id, dispatch.operation_sequence)
-    idle = QueueStatusRows.bind([])
+    idle = {}
     waiting, = registry.observe(idle, [operation], {file_id})
-    assert waiting.acknowledgement.disposition is QueueDisposition.FUTURE_PENDING
+    assert waiting.disposition is QueueDisposition.FUTURE_PENDING
     assert registry.settle_status(waiting) and file_id in registry
 
     future.set_result(False)
     rejected, = registry.observe(idle, [operation], {file_id})
-    assert rejected.acknowledgement.disposition is QueueDisposition.FUTURE_REJECTED
+    assert rejected.disposition is QueueDisposition.FUTURE_REJECTED
     assert registry.settle_status(rejected) and not registry.settle_status(rejected)
     assert not registry
 
@@ -118,3 +118,49 @@ def test_failed_stop_can_restore_the_exact_attempt_and_consume_only_its_failed_p
     assert registry.take_failure(file_id, dispatch.operation_sequence)
     assert not registry.take_failure(file_id, dispatch.operation_sequence)
     assert registry.take_failure(peer_id, peer.operation_sequence)
+
+
+def test_restored_queue_requires_status_observed_after_stop_advanced_the_revision():
+    registry = QueueDispatchRegistry()
+    peer_id, peer = _admit(registry, "pair-b")
+    file_id, dispatch = _admit(registry, "pair-a")
+    running = status_rows_by_file_id([_status(owner, LftpJobStatus.State.RUNNING) for owner in (peer, dispatch)])
+    observations = registry.observe(running, (), None)
+    assert registry.settle_status(next(observations))
+    assert peer_id not in registry
+    assert registry.detach(file_id) is dispatch
+    registry.next_sequence(file_id)
+    registry.restore(file_id, dispatch)
+
+    stale, = observations
+    publish = Mock()
+    assert not registry.settle_status(stale, publish)
+    publish.assert_not_called()
+    assert registry[file_id] is dispatch
+    fresh, = registry.observe(running, (), None)
+    assert registry.settle_status(fresh, publish)
+    publish.assert_called_once_with(fresh)
+    assert file_id not in registry
+
+
+def test_queue_retry_waits_for_exact_unharvested_native_attempt(monkeypatch):
+    from controller import queue_dispatch_registry
+
+    monkeypatch.setattr(queue_dispatch_registry, "monotonic", lambda: 20.0)
+    registry = QueueDispatchRegistry()
+    file_id, dispatch = _admit(registry, "pair-a")
+    file = ModelFile(dispatch.name, False)
+    file.path_pair_id = dispatch.path_pair_id
+    future = Future()
+    exact = LftpOperation("queue", future, file_id, dispatch.operation_sequence, dispatch)
+    unrelated = LftpOperation("queue", future, file_id, dispatch.operation_sequence, PendingQueueDispatch(0))
+
+    def ownership(operations):
+        return registry.ownership(file, operations, recovering=False, stop_boundary=False,
+                                  pending_completion=False, pending_timeout=3)
+
+    assert not ownership([exact]).retry_after_ambiguity
+    future.set_result(True)
+    assert not ownership([exact]).retry_after_ambiguity
+    assert ownership([unrelated]).retry_after_ambiguity
+    assert ownership([]).retry_after_ambiguity
