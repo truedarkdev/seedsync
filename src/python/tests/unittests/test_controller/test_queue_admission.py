@@ -83,8 +83,7 @@ def _queue_authority(file):
         "stopped_before": False,
         "saved": None,
         "ownership": Mock(return_value=QueueOwnership(False, False, False, False)),
-        "active_comparison": Mock(return_value=False),
-        "collisions": Mock(claim=None, comparison=None),
+        "collisions": Mock(claim=None, comparison=None, active_at=Mock(return_value=False)),
         "preflight": Mock(return_value=("clear", "test", None, QueueCollisionObservation("absent", verified_file_id=file.file_id))),
         "resolve_paths": Mock(),
         "retire": Mock(return_value=DeferredQueueRetirement.RETIRED),
@@ -146,11 +145,11 @@ def test_stage_admission_checks_exact_current_route_before_querying_physical_col
     assert dispatch.final_folder.source is plan.source and dispatch.final_folder.fingerprint == "current"
     assert exclusions == ["*.tmp", ExactPathExclusion(leaf.relative_path)]
     selected_source.assert_not_called()
-    authority["active_comparison"].assert_called_once_with()
+    authority["collisions"].active_at.assert_called_once_with(file.full_path, file.path_pair_id, authority["resolve_paths"])
     authority["directory"].current.assert_called_once_with()
     builder.has_unresolved_staging_collision.assert_called_once_with(file.file_id)
     authority["preflight"].assert_called_once_with(None, QueueCollisionObservation("absent", verified_file_id=file.file_id))
-    authority["active_comparison"].reset_mock()
+    authority["collisions"].active_at.reset_mock()
     authority["ownership"].return_value = QueueOwnership(False, True, False, False)
     assert turn.admit(**dict(authority, intent=intent, stage=stage)) is None
     authority["ownership"].return_value = QueueOwnership(False, False, True, False)
@@ -159,7 +158,7 @@ def test_stage_admission_checks_exact_current_route_before_querying_physical_col
     authority["ownership"].return_value = QueueOwnership(False, False, False, False)
     assert turn.admit(**dict(authority, intent=intent, stage=stage)) is None
     authority["retire"].assert_called_with(intent, "staging_ownership_changed", reply=True)
-    authority["active_comparison"].assert_not_called()
+    authority["collisions"].active_at.assert_not_called()
 
 
 def test_queue_command_honors_a_stop_seen_after_preflight_before_reusing_stage():

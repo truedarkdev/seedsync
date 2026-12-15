@@ -139,7 +139,7 @@ class QueueCommand:
             self, builder: ModelBuilder, directory: QueueDirectoryEvidence, stage: QueueStageEvidence,
             intent: DeferredQueueIntent | None, *,
             stopped: bool, stopped_before: bool,
-            saved: SavedFolderProof | None, ownership: Callable[[bool], QueueOwnership], active_comparison: Callable[[], bool],
+            saved: SavedFolderProof | None, ownership: Callable[[bool], QueueOwnership],
             collisions: CollisionWork,
             preflight: Callable[[DeferredQueueIntent | None, QueueCollisionObservation], QueueCollisionCheck],
             resolve_paths: Callable[[str, str | None], tuple[str, str, str, str] | None],
@@ -163,7 +163,8 @@ class QueueCommand:
                      else QueueCollisionObservation())
         route, local_proof = owned.plan(file, lambda: directory.read(command.origin))
         if staging is not None and (route is not QueueRoute.COLLISION_PREFLIGHT or owned.stop_boundary
-                                    or collision.state != "absent" or active_comparison()):
+                                    or collision.state != "absent"
+                                    or collisions.active_at(file.full_path, file.path_pair_id, resolve_paths)):
             route = QueueRoute.STAGING_CHANGED
         self.trace.record(file_id, "queue_model_boundary", lambda: readiness_fields(
             "model_boundary", origin=self.origin, is_dir=file.is_dir, explicit_stop=stopped, stop_boundary=stop_boundary,

@@ -68,7 +68,7 @@ class CollisionLeaf:
     remote: RemoteIdentity
 
 
-CollisionPreflight = tuple[Literal["clear", "reject", "rescan", "wait", "advance"], str]
+CollisionRoute = Literal["clear", "reject", "rescan", "wait", "advance"]
 QueueCollisionOutcome = Literal["clear", "reject", "deferred"]
 
 
@@ -79,8 +79,16 @@ class QueueCollisionCheck(NamedTuple):
     observation: QueueCollisionObservation | None
 
 
+class QueueCollisionPlan(NamedTuple):
+    route: CollisionRoute | Literal["deferred"]
+    reason: str
+    intent: DeferredQueueIntent | None
+    observation: QueueCollisionObservation | None
+    successor: QueueCollisionBatch | None = None
+
+
 def decide_collision_preflight(observation: QueueCollisionObservation, file_id: str, is_directory: bool,
-                               intent: DeferredQueueIntent | None, comparing: bool) -> CollisionPreflight:
+                               intent: DeferredQueueIntent | None, comparing: bool) -> tuple[CollisionRoute, str]:
     """Decide what the current selected model observation permits after private claims are checked."""
     if observation.verified_file_id != file_id:
         return "reject", "collision_authority_unknown"

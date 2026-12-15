@@ -20258,17 +20258,24 @@ class TestController(unittest.TestCase):
             self._release_manual_directory_scan_readiness_fixture(file)
             handoff = controller._Controller__queue_scoped_rescan_handoff
             boundaries = []
+            model_reads = []
 
             def read(current, *args, advance=False, **kwargs):
+                reads = controller._Controller__model.get_file.call_count
                 if current is intent:
                     boundaries.append(advance)
                     clock[0] = 9.0 if advance else 10.0
-                return handoff(current, *args, advance=advance, **kwargs)
+                    self.assertIs(args[0], file)
+                result = handoff(current, *args, advance=advance, **kwargs)
+                if current is intent:
+                    model_reads.append(controller._Controller__model.get_file.call_count - reads)
+                return result
 
             with patch.object(controller, "_Controller__queue_scoped_rescan_handoff", side_effect=read):
                 controller._Controller__process_commands()
 
             self.assertEqual([True, False], boundaries)
+            self.assertEqual([0, 0], model_reads)
             callback.on_failure.assert_called_once_with("Queue preflight cancelled: initial_scan_authority_deadline", 409)
             callback.on_success.assert_not_called()
             controller._Controller__lftp.queue.assert_not_called()
@@ -20282,6 +20289,33 @@ class TestController(unittest.TestCase):
             retry_callback.on_success.assert_called_once_with()
             retry_callback.on_failure.assert_not_called()
             controller._Controller__lftp.queue.assert_called_once()
+
+    def test_collision_preflight_cannot_take_a_joined_initial_scan_without_a_dispatch_fence(self):
+        controller = self.controller
+        folder = self._seed_manual_directory_scan_readiness_fixture()
+        pair = folder.path_pair_id
+        command = Controller.Command(Controller.Command.Action.QUEUE, folder.file_id)
+        intent = DeferredQueueIntent(command, folder.file_id, pair, phase="initial_rescan", rescan_requested=True,
+                                     rescan_generations=(("local", 1), ("remote", 1)),
+                                     joined_rescan_tokens={"local": ("local", 2)})
+        controller._Controller__deferred_queue_intents.retain(intent)
+        controller._Controller__scan_authority_tokens = {"local": {pair: ("local", 2)}, "remote": {pair: ("remote", 2)}}
+        controller._Controller__reconciled_local_path_pair_ids.add(pair)
+        controller._Controller__reconciled_remote_path_pair_ids.add(pair)
+        local, remote = MagicMock(spec=ScannerProcess), MagicMock(spec=ScannerProcess)
+        for scanner, session in ((local, "local"), (remote, "remote")):
+            scanner.root_scan_admission_lock = RLock()
+            scanner.root_scan_authority_snapshot.return_value = (session, 2, 1)
+        controller._Controller__local_scan_process = local
+        controller._Controller__remote_scan_process = remote
+        clear = QueueCollisionObservation("absent", verified_file_id=folder.file_id)
+
+        # This route has no JoinedQueueHandoff to carry the final scanner reservation.
+        check = controller._Controller__queue_collision_preflight(folder, command, intent, collision=clear)
+
+        self.assertEqual(("deferred", "scoped_rescan_pending", intent, clear), check)
+        self.assertIs(intent, controller._Controller__deferred_queue_intents[folder.file_id])
+        controller._Controller__lftp.queue.assert_not_called()
 
     def test_initial_queue_deadline_delivers_repeated_waiters_once_even_if_owner_callback_raises(self):
         file = self._seed_manual_directory_scan_readiness_fixture()

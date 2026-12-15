@@ -83,7 +83,7 @@ from .placement_observation import (
 from .queue_admission import (
     ChildQueueGuard, QueueCollisionObservation, QueueGuard, QueueOwnership, QueueRouteRefusal,
     QueueStageRoute, QueueStagingAuthority as _QueueStagingAuthority, QueueStagingPlan, QueueSubmission, StagingPlan,
-    StagingQueueGuard, invoke_queue, observe_queue_collision, staging_wait_floor,
+    StagingQueueGuard, invoke_queue, staging_wait_floor,
 )
 from .queue_command import AdmittedQueueLaunch, QueueCommand, QueueDirectoryEvidence, QueueStageEvidence, QueueTarget
 from . import queue_scan_trace
@@ -113,7 +113,7 @@ from .queue_trace import (
 )
 from .queue_collision import (
     CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, QueueCollisionCheck,
-    QueueCollisionOutcome, decide_collision_preflight,
+    QueueCollisionOutcome,
 )
 from .retry_collision_admission import (
     RetryCollisionAdmission, RetryCollisionPaths, collision_sources, collision_sources_match,
@@ -4566,10 +4566,8 @@ class Controller:
         return CollisionWork(self.wake_process, self.logger)
 
     def _has_active_collision_comparison(self, name: str, path_pair_id: Optional[str] = None) -> bool:
-        if self._collisions.idle():
-            return False
-        resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
-        return resolved is not None and self._collisions.overlaps(resolved[2], resolved[3])
+        return self._collisions.active_at(name, path_pair_id,
+                                          lambda path, pair: self.__resolve_safe_final_move_paths(path, pair))
 
     has_active_collision_compare = _has_active_collision_comparison
 
@@ -6090,11 +6088,6 @@ class Controller:
             dispatch_reservation: Callable[[], bool] | None = None,
     ) -> InitialScanHandoff | None:
         initial = advance and intent.phase == "initial_rescan"
-        if intent.command.origin == "manual" and (initial or allow_recoverable_local_root_proof) and file is None:
-            try:
-                file = self.__model.get_file(intent.command.filename)
-            except Exception:
-                file = None
         prove = isinstance(file, ModelFile) and intent.command.origin == "manual" and (initial or allow_recoverable_local_root_proof)
         try:
             pair_ready = self.is_path_pair_reconciled(intent.path_pair_id)
@@ -6297,23 +6290,6 @@ class Controller:
                 )
         return retries
 
-    def __queue_preflight_intent_with_stop_state(
-            self, file: ModelFile, command: "Controller.Command",
-            intent: Optional[DeferredQueueIntent],
-    ) -> tuple[DeferredQueueIntent, bool]:
-        """Check Stop before a new intent can acquire or restore a physical claim."""
-        if intent is not None:
-            return intent, False
-        candidate = DeferredQueueIntent(command, file.file_id, file.path_pair_id)
-        try:
-            candidate.stop_marker_at_defer = self.__is_explicitly_stopped(file.full_path, file.path_pair_id)
-        except Exception:
-            candidate.begin_retirement("stop_state_unknown")
-            self.__deferred_queue_intents.retain(candidate)
-            self.logger.warning("Queue collision preflight stop-state lookup failed", exc_info=True)
-            return candidate, True
-        return candidate, False
-
     def __queue_collision_remote(self, root: str, pair_id: str | None) -> tuple[ScanToken | None, str | None]:
         if pair_id not in getattr(self, "_Controller__reconciled_remote_path_pair_ids", ()):
             return None, None
@@ -6406,58 +6382,39 @@ class Controller:
             *, collision: QueueCollisionObservation | None = None,
     ) -> QueueCollisionCheck:
         """Settle a stopped-root collision before exclusions or LFTP."""
-        bind_stop = partial(self.__queue_preflight_intent_with_stop_state, file, command)
-        intent, claim_match, blocked, reason = self._collisions.queue_access(
-            file, intent, self.__resolve_safe_final_move_paths, bind_stop, intents=self.__deferred_queue_intents,
-            read_joined_scan=lambda current, allow_local: self.__queue_scoped_rescan_handoff(
-                current, allow_recoverable_local_root_proof=allow_local,
-            ),
+        def read_scan(current: DeferredQueueIntent) -> InitialScanHandoff | None:
+            if current.phase == "initial_rescan":
+                # Only a joined command handoff can carry an initial scan reservation into launch.
+                return self.__queue_scoped_rescan_handoff(current)
+            return self.__queue_scoped_rescan_handoff(current, file, allow_recoverable_local_root_proof=True)
+
+        route, reason, intent, collision, successor = self._collisions.queue_preflight(
+            file, command, intent, self.__model_builder, collision, intents=self.__deferred_queue_intents,
+            resolve_paths=self.__resolve_safe_final_move_paths,
+            read_stop=self.__is_explicitly_stopped,
+            read_joined_scan=read_scan,
         )
-        if blocked == "wait":
-            assert intent is not None
-            return QueueCollisionCheck(*self.__queue_collision_wait(intent, command), collision)
-        if blocked is not None:
-            return QueueCollisionCheck(blocked, reason, intent, collision)
-        # A scan can report no collision while a completed comparison still owns
-        # its private claim. Settle the claim before trusting that snapshot.
-        if intent is not None and intent.phase == "collision" and (claim_match or intent.collision_leaf_batch is not None):
-            if claim_match and self._collisions.comparing():
-                return QueueCollisionCheck(*self.__queue_collision_wait(intent, command), collision)
-            return QueueCollisionCheck(*self.__queue_collision_leaf_batch(file, intent), collision)
-        # A resumed Stage wait can already have checked this model root in
-        # the same work turn. Private claims still take precedence.
-        if collision is None or collision.verified_file_id != file.file_id:
-            collision = observe_queue_collision(file.file_id, self.__model_builder, name=file.full_path, pair_id=file.path_pair_id)
-        comparing = False
-        if collision.verified_file_id == file.file_id:
-            if collision.unresolved:
-                if intent is None:
-                    intent, stop_state_unknown = bind_stop(None)
-                    if stop_state_unknown:
-                        return QueueCollisionCheck("reject", "stop_state_unknown", intent, collision)
-                comparing = self._collisions.comparing_queue(file, self.__resolve_safe_final_move_paths)
-            elif intent is not None and (batch := intent.collision_leaf_batch) is not None:
-                try:
-                    resolved = (self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id)
-                                if batch.awaiting_successor else None)
-                    if resolved is None:
-                        return QueueCollisionCheck("reject", "collision_authority_stale", intent, collision)
-                    root_name = file.full_path.replace("\\", "/").split("/", 1)[0]
-                    token, fingerprint = self.__queue_collision_remote(root_name, file.path_pair_id)
-                    batch.prove_successor(CollisionLeafReaders.bind(
-                        self.__model_builder, resolved, self.__reconciled_remote_path_pair_ids, file.file_id,
-                        file.full_path, file.path_pair_id,
-                    ), token, fingerprint)
-                except Exception:
+        if successor is not None:
+            try:
+                resolved = self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id)
+                if resolved is None:
                     return QueueCollisionCheck("reject", "collision_authority_stale", intent, collision)
-        route, reason = decide_collision_preflight(collision, file.file_id, file.is_dir, intent, comparing)
-        if route == "reject":
+                token, fingerprint = self.__queue_collision_remote(file.full_path.replace("\\", "/").split("/", 1)[0],
+                                                                   file.path_pair_id)
+                successor.prove_successor(CollisionLeafReaders.bind(
+                    self.__model_builder, resolved, self.__reconciled_remote_path_pair_ids, file.file_id,
+                    file.full_path, file.path_pair_id,
+                ), token, fingerprint)
+            except Exception:
+                return QueueCollisionCheck("reject", "collision_authority_stale", intent, collision)
+        if route in ("reject", "deferred"):
             return QueueCollisionCheck(route, reason, intent, collision)
         if route == "clear":
             return QueueCollisionCheck(*self.__queue_collision_result(file.file_id, command, intent, route, reason), collision)
         assert intent is not None
         if route == "wait":
-            return QueueCollisionCheck(*self.__queue_collision_wait(intent, command), collision)
+            intent.phase = "collision"
+            return QueueCollisionCheck(*self.__queue_collision_result(file.file_id, command, intent, "deferred", reason), collision)
         if route == "rescan":
             if self.__queue_scoped_rescan(intent):
                 return QueueCollisionCheck("deferred", reason, intent, collision)
@@ -6475,11 +6432,6 @@ class Controller:
                 readiness_fields("preflight", origin=origin, outcome=outcome, reason=reason)
             ))
         return action, reason, intent
-
-    def __queue_collision_wait(self, intent: DeferredQueueIntent,
-                               command: Command) -> tuple[QueueCollisionOutcome, str, DeferredQueueIntent | None]:
-        intent.phase = "collision"
-        return self.__queue_collision_result(intent.file_id, command, intent, "deferred", "comparison_pending")
 
     def __set_active_scanner_files(
         self, active_files: list[tuple[str, Optional[str], Optional[str]]]
@@ -7581,7 +7533,7 @@ class Controller:
                 lambda current: self.__read_queue_launch_target(command, file, current, fail),
                 partial(self.__queue_staging_plan, file), self._initial_rescan_timeout_seconds,
             ), intent, stopped=stopped, stopped_before=file.file_id in stopped_queue_lifecycle_ids, saved=saved,
-            ownership=ownership, active_comparison=partial(self._has_active_collision_comparison, file.full_path, file.path_pair_id),
+            ownership=ownership,
             collisions=self._collisions,
             preflight=lambda current, collision: self.__queue_collision_preflight(file, command, current, collision=collision),
             resolve_paths=self.__resolve_safe_final_move_paths, retire=self.__retire_deferred_queue_intent,

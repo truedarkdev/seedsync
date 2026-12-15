@@ -13,7 +13,8 @@ from controller import collision_claim
 from controller.collision_work import CollisionPreparation, CollisionReadError, CollisionWork, PendingSettlement, QueueCollisionTerminal
 from controller.command import Command
 from controller.placement_observation import _MoveMutationTracker
-from controller.queue_collision import CollisionLeafTrace
+from controller.queue_admission import QueueCollisionObservation
+from controller.queue_collision import CollisionLeaf, CollisionLeafTrace, QueueCollisionBatch
 from controller.queue_retry import DeferredQueueIntent, DeferredQueueOwner, DeferredQueueRetirement, InitialScanHandoff
 from model import ModelFile
 
@@ -45,20 +46,23 @@ def test_queue_claim_preparation_waits_and_restores_only_the_exact_selected_scop
     source, destination = f"{stage}/{selected.name}", f"{final}/{selected.name}"
     preparation = SimpleNamespace(intent=intent, source=source, destination=destination, cancelled=Event())
     work.preparation = preparation
-    bind_stop, read_joined_scan = Mock(), Mock()
+    read_stop, read_joined_scan = Mock(), Mock()
     resolve = Mock(return_value=(stage, final, source, destination))
-    scans = {"intents": DeferredQueueOwner((intent, other)), "read_joined_scan": read_joined_scan}
+    inputs = {"intents": DeferredQueueOwner((intent, other)), "read_joined_scan": read_joined_scan,
+              "resolve_paths": resolve, "read_stop": read_stop}
+    model = Mock()
 
-    waiting = work.queue_access(selected, intent, resolve, bind_stop, **scans)
-    assert waiting.blocked == "wait" and waiting.intent is intent
-    refused = work.queue_access(peer, other, resolve, bind_stop, **scans)
-    assert refused.blocked == "reject" and refused.intent is other
+    waiting = work.queue_preflight(selected, intent.command, intent, model, None, **inputs)
+    assert waiting.route == "wait" and waiting.intent is intent
+    refused = work.queue_preflight(peer, other.command, other, model, None, **inputs)
+    assert refused.route == "reject" and refused.intent is other
     assert work.restore_queue(other, resolve) is DeferredQueueRetirement.RETIRED
     assert not preparation.cancelled.is_set()
     assert work.restore_queue(intent, resolve) is DeferredQueueRetirement.RESTORING
     assert preparation.cancelled.is_set()
-    bind_stop.assert_not_called()
+    read_stop.assert_not_called()
     read_joined_scan.assert_not_called()
+    assert model.mock_calls == []
 
 
 def test_queue_rejoins_the_initial_scan_only_after_fresh_evidence_and_no_private_claim():
@@ -66,22 +70,55 @@ def test_queue_rejoins_the_initial_scan_only_after_fresh_evidence_and_no_private
     folder = ModelFile("selected", True)
     intent = DeferredQueueIntent(Command(Command.Action.QUEUE, folder.file_id), folder.file_id, None, phase="initial_rescan")
     owner = DeferredQueueOwner((intent,))
-    resolve, bind_stop = Mock(), Mock()
+    resolve, read_stop = Mock(), Mock()
     ready = Mock(side_effect=(None, InitialScanHandoff(False)))
-    inputs = {"intents": owner, "read_joined_scan": ready}
+    inputs = {"intents": owner, "read_joined_scan": ready, "resolve_paths": resolve, "read_stop": read_stop}
+    model = Mock()
+    observation = QueueCollisionObservation("absent", verified_file_id=folder.file_id)
 
     work.comparison = Future()
-    refused = work.queue_access(folder, intent, resolve, bind_stop, **inputs)
-    assert refused.blocked == "reject" and owner[folder.file_id] is intent
+    refused = work.queue_preflight(folder, intent.command, intent, model, observation, **inputs)
+    assert refused.route == "reject" and owner[folder.file_id] is intent
     ready.assert_not_called()
     work.comparison = None
-    waiting = work.queue_access(folder, intent, resolve, bind_stop, **inputs)
-    assert waiting.blocked == "deferred" and owner[folder.file_id] is intent
-    admitted = work.queue_access(folder, intent, resolve, bind_stop, **inputs)
-    assert admitted.blocked is None and admitted.intent is None and folder.file_id not in owner
-    assert [entry.args for entry in ready.call_args_list] == [(intent, False), (intent, False)]
+    waiting = work.queue_preflight(folder, intent.command, intent, model, observation, **inputs)
+    assert waiting.route == "deferred" and owner[folder.file_id] is intent
+    admitted = work.queue_preflight(folder, intent.command, intent, model, observation, **inputs)
+    assert admitted.route == "clear" and admitted.intent is None and folder.file_id not in owner
+    assert [entry.args for entry in ready.call_args_list] == [(intent,), (intent,)]
     resolve.assert_not_called()
-    bind_stop.assert_not_called()
+    read_stop.assert_not_called()
+    assert model.mock_calls == []
+
+
+def test_clear_model_cannot_advance_a_batch_without_its_successor():
+    work = CollisionWork(Mock(), logging.getLogger("test"))
+    folder = ModelFile("folder", True)
+    folder.path_pair_id = "selected"
+    intent = DeferredQueueIntent(Command(Command.Action.QUEUE, folder.file_id), folder.file_id, folder.path_pair_id,
+                                 phase="rescan")
+    bounds = ("stage", "final")
+    leaf = CollisionLeaf("leaf", ("stage/leaf", "final/leaf"), (1, 2, 3, 4, 5, 6), (1, 7, 3, 4, 5, 6), ("file", 3, 4))
+    batch = QueueCollisionBatch((leaf,), ("remote", 1), bounds)
+    intent.collision_leaf_batch = batch
+    observation = QueueCollisionObservation("absent", verified_file_id=folder.file_id)
+    model, resolve, read_stop, read_scan = Mock(), Mock(), Mock(), Mock(return_value=InitialScanHandoff(False))
+    owner = DeferredQueueOwner((intent,))
+
+    def preflight():
+        return work.queue_preflight(folder, intent.command, intent, model, observation, intents=owner, resolve_paths=resolve,
+                                    read_stop=read_stop, read_joined_scan=read_scan)
+
+    refused = preflight()
+    assert (refused.route, refused.reason) == ("reject", "collision_authority_stale")
+    batch.settle("equal", 0)
+    batch.request_successor(lambda: True)
+    qualified = preflight()
+    assert qualified.route == "clear" and qualified.successor is batch
+    assert owner[folder.file_id] is intent
+    resolve.assert_not_called()
+    read_stop.assert_not_called()
+    assert model.mock_calls == []
 
 
 def test_idempotent_queue_rechecks_a_replaced_claim_before_restoring(tmp_path):
