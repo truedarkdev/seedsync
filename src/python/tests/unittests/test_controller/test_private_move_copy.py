@@ -268,3 +268,56 @@ raise RuntimeError("crash fixture never prepared its payload")
         assert (user / "data").read_bytes() == b"existing user data"
     finally:
         owner.close()
+
+
+@pytest.mark.parametrize("operation", ["discard", "sweep", "restart", "shutdown"])
+def test_failed_cleanup_launch_preserves_ticket_and_can_retry(layout, monkeypatch, operation):
+    source, final, config, user = layout
+    owner = PrivateMoveCopy(str(config), lambda: None, lambda _: False)
+    def request(name):
+        return owner.request(name, (name,), str(source), source.stat(), str(final), shutil.copy2)
+
+    wait_for(lambda: request("one"))
+    assert owner.recovery_parent() == str(final)
+    from threading import Thread
+    start = Thread.start
+    failures = []
+
+    def fail_cleanup(thread):
+        if thread.name != "SeedSyncPrivateCopyCleanup":
+            return start(thread)
+        failures.append(thread)
+        raise RuntimeError("cleanup worker unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Thread, "start", fail_cleanup)
+        if operation == "shutdown":
+            owner.close()
+        else:
+            owner.discard("one")
+        assert len(failures) == 1
+        assert owner.recovery_parent() == str(final)
+        if operation in ("restart", "shutdown"):
+            if operation == "restart":
+                owner.close()
+            owner = PrivateMoveCopy(str(config), lambda: None, lambda _: False)
+            owner.recover({str(final)})
+            assert len(failures) >= 2
+            assert owner.recovery_pending()
+    try:
+        if operation == "discard":
+            assert request("two") is None
+        elif operation == "sweep":
+            owner.drop_unowned(set())
+        else:
+            owner.recover({str(final)})
+        wait_for(lambda: not owner.recovery_pending())
+        assert owner.idle()
+        wait_for(lambda: request("two"))
+        owner.discard("two")
+        wait_for(lambda: not owner.recovery_pending())
+        assert list(final.iterdir()) == [user]
+        assert (user / "data").read_bytes() == b"existing user data"
+        assert (source / "payload").read_bytes() == b"complete source"
+    finally:
+        owner.close()

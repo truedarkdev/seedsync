@@ -315,17 +315,37 @@ class PrivateMoveCopy:
             raise OSError(errno.EAGAIN, "private copy ticket changed during cleanup")
         self._record.unlink()
 
+    def _start_cleanup_locked(self, job: _Copy) -> None:
+        # A discarded copy without a worker retains its lease until a later
+        # sweep starts cleanup or shutdown hands its ticket to recovery.
+        first_attempt = job.thread is not None or not job.discard
+        job.discard, job.ready, job.thread = True, False, None
+        try:
+            worker = Thread(target=self._cleanup, args=(job,), daemon=True, name="SeedSyncPrivateCopyCleanup")
+            worker.start()
+        except (RuntimeError, OSError):
+            if first_attempt:
+                _LOGGER.warning("Private move cleanup could not start, retaining its ticket", exc_info=True)
+            if self._closing:
+                self._copy = None
+                self._release_reservation(job)
+                os.close(job.lease)
+        else:
+            job.thread = worker
+
     def _discard_locked(self, job: _Copy) -> None:
-        if job.discard:
-            return
-        job.discard = True
-        if job.ready:
-            job.thread = Thread(target=self._cleanup, args=(job,), daemon=True, name="SeedSyncPrivateCopyCleanup")
-            job.thread.start()
+        if job.ready or job.thread is None:
+            self._start_cleanup_locked(job)
+        else:
+            # An active preparation or sync performs its own cleanup.
+            job.discard = True
 
     def recover(self, allowed_parents: AbstractSet[str]) -> None:
         """Dispose of a prior process's exact directory; never reuse its payload."""
         with self._lock:
+            if self._copy is not None and self._copy.thread is None:
+                self._start_cleanup_locked(self._copy)
+                return
             if self._copy is not None or not self._record.exists():
                 return
             self._recover_locked(allowed_parents)
@@ -350,11 +370,10 @@ class PrivateMoveCopy:
             if ticket is None:
                 return False
             self._require_recovery_parent(ticket, allowed_parents)
-            job = _Copy(None, (), ticket, lease, discard=True)
+            job = _Copy(None, (), ticket, lease)
             self._copy = job
-            job.thread = Thread(target=self._cleanup, args=(job,), daemon=True, name="SeedSyncPrivateCopyCleanup")
-            job.thread.start()
             lease = None
+            self._start_cleanup_locked(job)
             return True
         except OSError:
             self._cleanup_blocked = True
@@ -389,6 +408,9 @@ class PrivateMoveCopy:
                 raise OSError(errno.EAGAIN, "private move copy cleanup is unresolved")
             job = self._copy
             if job is not None:
+                if job.thread is None:
+                    self._start_cleanup_locked(job)
+                    return None
                 if job.target != target or job.discard or job.final_sync is not None:
                     return None
                 if job.key != key:
@@ -560,15 +582,16 @@ class PrivateMoveCopy:
         with self._lock:
             job.discard |= stale
             job.error = error
-            job.ready = not (job.discard or error is not None)
+            # A caller may start sync or discard as soon as the lock is released.
+            ready = job.ready = not (job.discard or error is not None)
             if job.ticket is None:
                 self._cleanup_blocked |= blocked_recovery
                 if error is not None and job.target is not None and not job.discard:
                     self._failures[job.target] = _FailedCopy(job.key, error.with_traceback(None))
                 self._copy = None
-        if not job.ready and job.ticket is not None:
+        if not ready and job.ticket is not None:
             self._cleanup(job)
-        elif job.ready or error is not None:
+        elif ready or error is not None:
             self._wake()
 
     def _release_reservation(self, job: _Copy) -> None:
@@ -679,7 +702,7 @@ class PrivateMoveCopy:
             for target in self._failures.keys() - owned:
                 del self._failures[target]
             job = self._copy
-            if job is not None and job.target is not None and job.target not in owned:
+            if job is not None and (job.thread is None or (job.target is not None and job.target not in owned)):
                 self._discard_locked(job)
 
     def close(self) -> None:

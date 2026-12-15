@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import Enum
@@ -134,6 +135,7 @@ class RetryMoveCoordinator:
 
     def __init__(self, wake: Callable[[], None], logger: Logger, operations: RetryMoveOperations) -> None:
         self._operations = operations
+        self._logger = logger
         self._proofs: CompletedRootRetries[Controller.Command] = CompletedRootRetries(wake, logger)
         self.census_owner: Controller.Command | None = None
         self.collision_claim: tuple | None = None
@@ -224,8 +226,10 @@ class RetryMoveCoordinator:
         attempt = command.retry_move_copy
         if attempt is not None:
             command.retry_move_copy = None
-            attempt.finish_prepared_copy()
-            self._operations.release(attempt.authority.target.file_id, attempt)
+            try:
+                attempt.finish_prepared_copy()
+            finally:
+                self._operations.release(attempt.authority.target.file_id, attempt)
 
     def close(self, attempts: Iterable[_ManualRetryMove]) -> list[Controller.Command]:
         interrupted = []
@@ -233,7 +237,11 @@ class RetryMoveCoordinator:
             self._operations.release(authority.target.file_id, authority)
             interrupted.append(command)
         for attempt in attempts:
-            self.finish(attempt.command)
+            try:
+                self.finish(attempt.command)
+            except Exception:
+                with suppress(Exception):
+                    self._logger.exception("Could not finish private Retry Move cleanup during shutdown")
             interrupted.append(attempt.command)
         return interrupted
 
