@@ -2888,3 +2888,84 @@ def test_native_child_retirement_keeps_the_existing_publication_permit(tmp_path,
         controller.exit()
         for scan in scans:
             scan.close_queues()
+
+
+def test_native_child_rebinds_after_only_final_parent_is_replaced(tmp_path):
+    controller, scans, roots, _, _, _, target, _ = _collision_controller(tmp_path, PAIR)
+    stage, remote, final = roots[PAIR]
+    source = stage / ROOT / CHILD
+    destination = final / ROOT / CHILD
+    old_parent = final / "retained-original-parent"
+    remote_child = (remote / ROOT / "remaining.bin").rename(remote / ROOT / CHILD)
+    expected_final_root = final.stat()
+    persist = controller._Controller__persist
+    persist.move_failure_counts[target] = Controller._Controller__MAX_MOVE_FAILURES
+    controller._Controller__model_builder.set_move_failed_files({target})
+    native_write = retirement_journal.write
+    intent_ready, release_intent = Event(), Event()
+
+    def hold_first_intent(path, record):
+        native_write(path, record)
+        if path == str(_native_marker(tmp_path)) and record["phase"] == "intent" and not intent_ready.is_set():
+            intent_ready.set()
+            assert release_intent.wait(5), "Final parent replacement did not finish"
+
+    try:
+        for scanner in scans:
+            scanner.run_init()
+            scanner.run_loop()
+        controller.runtime_turn.run()
+        shutil.copy2(remote_child, source)
+        expected_source = _inode_hash(source)
+        expected_stage_parent = source.parent.stat()
+        original_final_parent = destination.parent.stat()
+        local_process = scans[1]
+        local_process.force_scan(PAIR)
+        local_process.run_loop()
+        with patch.object(retirement_journal, "write", side_effect=hold_first_intent), \
+                patch.object(local_process, "force_scan", wraps=local_process.force_scan) as requested:
+            controller.runtime_turn.run()
+            assert intent_ready.wait(3)
+            marker = _native_marker(tmp_path)
+            intent = retirement_journal.read(str(marker))
+            assert intent is not None and intent["phase"] == "intent"
+            destination.parent.rename(old_parent)
+            destination.parent.mkdir()
+            assert os.path.samestat(expected_final_root, final.stat())
+            assert os.path.samestat(expected_stage_parent, source.parent.stat())
+            assert os.path.samestat(original_final_parent, old_parent.stat())
+            assert not os.path.samestat(original_final_parent, destination.parent.stat())
+            assert _inode_hash(source) == expected_source
+            assert not destination.exists()
+            assert retirement_journal.read(str(marker)) == intent
+            release_intent.set()
+
+            seen_requests = requested.call_count
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if requested.call_count != seen_requests:
+                    seen_requests = requested.call_count
+                    local_process.run_loop()
+                controller.runtime_turn.run()
+                if destination.is_file() and not source.exists() and not marker.exists():
+                    break
+                time.sleep(.005)
+            assert not (old_parent / CHILD).exists()
+            assert (old_parent / "completed.bin").is_file()
+            if not destination.exists():
+                assert _inode_hash(source) == expected_source
+            remaining = retirement_journal.read(str(marker))
+            attempts = controller._Controller__native_children.snapshot()
+            assert destination.is_file(), (
+                "Exact Stage remains untouched and Final is empty",
+                remaining is not None and remaining["phase"],
+                [(attempt.scope.file_id, bool(attempt.retry_at)) for attempt in attempts],
+            )
+            assert _inode_hash(destination)[2] == expected_source[2]
+            assert not source.exists() and not marker.exists()
+            assert CHILD_ID in persist.downloaded_file_names
+    finally:
+        release_intent.set()
+        controller.exit()
+        for scanner in scans:
+            scanner.close_queues()

@@ -898,10 +898,44 @@ class NativeRenameBinding:
                                              and not path_exists(final)))
                 and (not require_single_link or leaf_current(os.lstat(source))))
 
+    def _can_abandon_unmoved(self, record: RetirementRecord) -> bool:
+        """Cancel only an untouched file intent after intermediate Final inode churn."""
+        if self.directory or record["version"] != 4 or record["phase"] != "intent":
+            return False
+        previous = record["root_authority"]
+        current = roots_proof(self.source, self.final, self.roots)
+        old = previous.get("final") if isinstance(previous, dict) else None
+        parents = old.get("parents") if isinstance(old, dict) else None
+        new = current["final"]
+        expected = new["parents"]
+        root = new["canonical_path"]
+        if (not isinstance(parents, dict) or parents.keys() != expected.keys()
+                or parents[root] != expected[root] or parents == expected
+                or previous != {**current, "final": {**new, "parents": parents}}):
+            return False
+        for path, identity in parents.items():
+            if (not isinstance(identity, list) or len(identity) != 3 or not all(type(v) is int for v in identity)
+                    or identity[0] != expected[path][0] or identity[2] != expected[path][2]):
+                return False
+        # The old proof cannot authorize a move. Check the entire current
+        # layout again, including context, before retiring only the marker.
+        return (os.lstat(self.source).st_nlink == 1 and not path_exists(self.final)
+                and self._binding_current({**record, "root_authority": current}))
+
+    def copy_fallback_current(self, record: RetirementRecord) -> bool:
+        """After marker retirement only the original parents can use the prepared copy."""
+        try:
+            return self._binding_current(record)
+        except OSError:
+            return False
+
     def clear_rejected(self, prepared: PreparedNativeRename, *, confirmed_destination_conflict: bool = False,
                        confirmed_before_directory_rename: bool = False) -> bool:
         record, marker = prepared.record, prepared.marker
-        if record is None or marker is None or not self._binding_current(record):
+        if record is None or marker is None:
+            return False
+        if not self._binding_current(record) and (
+                confirmed_destination_conflict or not self._can_abandon_unmoved(record)):
             return False
         # A live owned fallback can prove it stopped before the rename. Its
         # exact Stage directory may have acquired a new child in that interval.

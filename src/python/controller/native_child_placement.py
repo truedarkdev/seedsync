@@ -76,6 +76,7 @@ class NativeChildPlacement:
         self._rename: Future[_RenameWorkResult] | None = None
         self._inline_rename = False
         self._clear_rejected: Callable[[], bool] | None = None
+        self._fallback_record: retirement_journal.RetirementRecord | None = None
         self.prepared: PreparedNativeRename | None = None
         self.fallback: OSError | None = None
         self._anchors: ExitStack | None = None
@@ -113,11 +114,14 @@ class NativeChildPlacement:
             if isinstance(outcome, NativeRenameReceipt):
                 self.close_anchors()
                 self._receipt = outcome
-            elif outcome is NativeChildStep.UNTOUCHED:
+            elif outcome in (NativeChildStep.UNTOUCHED, NativeChildStep.FALLBACK):
                 if self._directory_renamed:
                     return NativeChildStep.RETRY
                 self._clear_rejected = None
-                if self.fallback is None:
+                self._fallback_record = None
+                if outcome is NativeChildStep.UNTOUCHED:
+                    self.fallback = None
+                    self.close_anchors()
                     return NativeChildStep.UNTOUCHED
             else:
                 if outcome in _PUBLISHED_PHASES:
@@ -242,6 +246,8 @@ class NativeChildPlacement:
                       confirmed_before_directory_rename: bool = False) -> None:
         prepared = self.prepared
         if prepared is not None and prepared.record is not None:
+            if fallback is not None:
+                self._fallback_record = prepared.record
             self._clear_rejected = lambda: self.binding.clear_rejected(
                 prepared, confirmed_destination_conflict=confirmed_destination_conflict,
                 confirmed_before_directory_rename=confirmed_before_directory_rename,
@@ -265,7 +271,13 @@ class NativeChildPlacement:
             return False
 
         def clear() -> _ReceiptWorkResult:
-            return NativeChildStep.UNTOUCHED if self._finish_marker_io(retire, True) else NativeChildStep.RETRY
+            if not self._finish_marker_io(retire, True):
+                return NativeChildStep.RETRY
+            # A cancelled intent may release the lane, but only the original
+            # parent chain can continue through the prepared copy fallback.
+            if self._fallback_record is not None and self.binding.copy_fallback_current(self._fallback_record):
+                return NativeChildStep.FALLBACK
+            return NativeChildStep.UNTOUCHED
 
         if self._receipt_work is None:
             self._receipt_work = lane.clear_native_child_intent(clear)

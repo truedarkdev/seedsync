@@ -548,3 +548,40 @@ def test_directory_recovery_keeps_payload_until_only_owned_directories_remain(tm
     assert not claim.exists()
     assert (destination / "payload").read_bytes() == b"fixture"
     assert journal.read(marker)["phase"] == "settled"
+
+
+@pytest.mark.skipif(not Path("/proc/self/mountinfo").is_file(), reason="requires native Linux retirement")
+@pytest.mark.parametrize("change", ["parents", "root", "stage", "destination", "source", "link", "malformed"])
+def test_stale_native_intent_can_only_release_an_untouched_file(tmp_path, change):
+    stage, final = tmp_path / "stage", tmp_path / "final"
+    source, destination = (root / "nested" / "child" / "file.bin" for root in (stage, final))
+    source.parent.mkdir(parents=True)
+    destination.parent.mkdir(parents=True)
+    source.write_bytes(b"fixture data")
+    marker = tmp_path / journal.native_marker_name('["pair","root"]', '["pair","fixture"]')
+    binding = journal.NativeRenameBinding(str(marker), ["fixture"], str(source), str(destination),
+                                          (str(stage), str(final)))
+    record = binding.prepare(source.stat()).record
+    assert record is not None
+    (final if change == "root" else final / "nested").rename(tmp_path / "previous")
+    destination.parent.mkdir(parents=True)
+    if change == "stage":
+        old = source.parent.rename(tmp_path / "original")
+        source.parent.mkdir()
+        (old / source.name).rename(source)
+    elif change == "destination":
+        destination.write_bytes(b"unrelated")
+    elif change == "source":
+        source.write_bytes(b"other")
+    elif change == "link":
+        os.link(source, tmp_path / "alias")
+    elif change == "malformed":
+        record["root_authority"]["final"]["parents"][str(destination.parent)] = []
+        journal.write(str(marker), record)
+    original = source.stat()
+    assert binding.settle_pending() is (None if change == "parents" else False)
+    assert marker.exists() == (change != "parents")
+    assert os.path.samestat(original, source.stat())
+    assert destination.exists() == (change == "destination")
+    if destination.exists():
+        assert destination.read_bytes() == b"unrelated"

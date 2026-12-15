@@ -69,7 +69,7 @@ def test_retirement_scan_coalesces_new_requests_onto_the_replacement_scanner():
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native journal sync")
-@pytest.mark.parametrize("case", ["ordinary", "missing", "sync-error", "successor"])
+@pytest.mark.parametrize("case", ["ordinary", "missing", "sync-error", "successor", "replaced-parent"])
 def test_rejected_native_intent_needs_its_own_checked_unlink(tmp_path, case):
     scope = NativeChildScope("pair-a", "root/leaf.bin")
     stage, final = tmp_path / "stage", tmp_path / "final"
@@ -98,6 +98,9 @@ def test_rejected_native_intent_needs_its_own_checked_unlink(tmp_path, case):
         assert os.path.samestat(os.fstat(parent), source.parent.stat())
         if case == "missing":
             os.unlink(binding.path)
+        if case == "replaced-parent":
+            destination.parent.rename(tmp_path / "old-parent")
+            destination.parent.mkdir()
         ready.clear()
         if case in ("sync-error", "successor"):
             with patch.object(retirement_journal, "sync_directory", side_effect=OSError(errno.EIO, "sync failed")):
@@ -117,12 +120,21 @@ def test_rejected_native_intent_needs_its_own_checked_unlink(tmp_path, case):
             assert refused.value.errno == errno.EAGAIN
             assert retirement_journal.read(binding.path) == record
             assert os.path.samestat(successor, os.lstat(binding.path))
+        elif case == "replaced-parent":
+            assert move.poll() is NativeChildStep.UNTOUCHED
+            assert move.paths is None and move.settled_fallback is None
+            assert not os.path.exists(binding.path)
         else:
             assert move.poll() is (NativeChildStep.RETRY if case == "missing" else NativeChildStep.FALLBACK)
             assert not os.path.exists(binding.path)
         assert not destination.exists() and os.path.samestat(original, source.stat())
         assert source.read_bytes() == b"fixture data"
-        assert os.path.samestat(os.fstat(parent), source.parent.stat())
+        if case == "replaced-parent":
+            with pytest.raises(OSError) as abandoned:
+                os.fstat(parent)
+            assert abandoned.value.errno == errno.EBADF
+        else:
+            assert os.path.samestat(os.fstat(parent), source.parent.stat())
     finally:
         owner.close()
         move.close()
