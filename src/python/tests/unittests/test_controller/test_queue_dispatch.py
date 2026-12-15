@@ -8,6 +8,7 @@ import pytest
 from common.exclude_patterns import ExactPathExclusion
 from controller.command import Command
 from controller.controller import Controller
+from controller.controller_persist import FolderIntentWrite
 from controller.final_leaf_inventory import FinalLeafInventory
 from controller.queue_admission import QueueCollisionObservation, QueueSubmission, StagingQueueGuard, invoke_queue
 from controller.queue_dispatch import (
@@ -106,6 +107,30 @@ def test_queue_reservation_rechecks_revision_inside_the_fence():
         return True
 
     assert not pending.reserve(file_id, launch.dispatch, fence=reserve_after_replacement)
+    assert pending[file_id] is replacement.dispatch
+
+
+def test_parked_queue_resume_binds_only_its_current_durable_receipt():
+    pending = QueueDispatchRegistry()
+    launch = _launch(pending, invoke=Mock(return_value=True))
+    file_id = launch.file.file_id
+    previous, identity = ("prior-source", "prior-root"), ("current-source", "current-root")
+    receipt = FolderIntentWrite(file_id, identity)
+
+    assert not launch.resume(pending, FolderIntentWrite("peer", identity), previous)
+    assert not launch.resume(pending, FolderIntentWrite(file_id, None), previous)
+    assert file_id not in pending
+    assert launch.resume(pending, receipt, previous)
+    assert launch.dispatch.joined_folder_write == (receipt, previous)
+    assert launch.dispatch.folder_resume_intent == identity
+    assert pending[file_id] is launch.dispatch
+    assert launch.submit(pending, Mock()) == (QueueSubmission.INLINE_SUBMITTED, None)
+    assert not launch.resume(pending, FolderIntentWrite(file_id, previous), None)
+
+    replacement = _launch(pending, invoke=Mock())
+    assert pending.reserve(file_id, replacement.dispatch)
+    assert not launch.resume(pending, FolderIntentWrite(file_id, previous), None)
+    assert launch.dispatch.joined_folder_write == (receipt, previous)
     assert pending[file_id] is replacement.dispatch
 
 

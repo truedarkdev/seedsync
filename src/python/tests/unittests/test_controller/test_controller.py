@@ -9426,6 +9426,32 @@ class TestController(unittest.TestCase):
         failed_callback.on_success.assert_not_called()
         retried_callback.on_success.assert_called_once_with()
 
+    def test_denied_deferred_queue_releases_its_carrier_for_a_new_request(self):
+        controller = self.controller
+        file = self._seed_manual_directory_scan_readiness_fixture()
+        controller._Controller__reconciled_local_path_pair_ids.add(file.path_pair_id)
+        controller._Controller__reconciled_remote_path_pair_ids.add(file.path_pair_id)
+        command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        first, retry = MagicMock(), MagicMock()
+        command.add_callback(first)
+        deferred = controller._Controller__deferred_queue_intents
+        deferred.retain(DeferredQueueIntent(command, file.file_id, file.path_pair_id))
+
+        with patch.object(controller._pair_work, "begin_dispatch", return_value=False):
+            controller._Controller__process_commands()
+
+        first.on_failure.assert_called_once_with("Path pair relocation is in progress", 409)
+        controller._Controller__lftp.queue.assert_not_called()
+        new_command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        new_command.add_callback(retry)
+        controller.queue_command(new_command)
+        controller._Controller__process_commands()
+
+        self.assertNotIn(file.file_id, deferred)
+        retry.on_success.assert_called_once_with()
+        retry.on_failure.assert_not_called()
+        controller._Controller__lftp.queue.assert_called_once()
+
     def test_process_commands_queue_sync_backend_false_is_a_rejection_trace(self):
         file = ModelFile("sync-rejected", False)
         file.remote_size = 10
@@ -22025,7 +22051,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.queue.assert_not_called()
         self.controller._collisions.comparison.result(timeout=5)
         self.controller._Controller__deferred_queue_intents.retain(intent)
-        self.controller._Controller__retire_deferred_queue_intent(root.file_id, "stop")
+        self.controller._Controller__retire_deferred_queue_intent(intent, "stop")
         self._wait_for_collision_restoration()
         self.assertEqual(b"complete", Path(staging, "release", "legacy", "extra.bin").read_bytes())
         self.assertEqual(b"part+", partial.read_bytes())
@@ -22337,7 +22363,7 @@ class TestController(unittest.TestCase):
         self.assertFalse(self.controller._collisions.match_queue_claim(wrong_intent, self.controller._Controller__resolve_safe_final_move_paths))
         self.controller._collisions.comparison.result(timeout=5)
         self.controller._Controller__deferred_queue_intents.retain(intent)
-        self.controller._Controller__retire_deferred_queue_intent(root.file_id, "stop")
+        self.controller._Controller__retire_deferred_queue_intent(intent, "stop")
         self._wait_for_collision_restoration()
         self.controller._Controller__process_commands()
         self.assertIsNone(self.controller._collisions.claim)

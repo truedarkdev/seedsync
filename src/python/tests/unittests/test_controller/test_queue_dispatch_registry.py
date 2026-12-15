@@ -143,6 +143,25 @@ def test_restored_queue_requires_status_observed_after_stop_advanced_the_revisio
     assert file_id not in registry
 
 
+def test_failed_dispatch_rolls_back_after_status_retirement_but_preserves_a_replacement():
+    registry = QueueDispatchRegistry()
+    file_id, attempt = _admit(registry, "pair-a")
+    starts = Mock()
+
+    assert registry.retire(file_id, attempt)
+    assert not registry.rollback_failed(file_id, attempt, starts)
+    starts.rollback_queue.assert_called_once_with(file_id, attempt.download_start_before)
+
+    replacement = PendingQueueDispatch(0.0, operation_sequence=attempt.operation_sequence)
+    registry.admit(file_id, replacement)
+    assert not registry.rollback_failed(file_id, attempt, starts)
+    assert registry[file_id] is replacement
+    starts.rollback_queue.assert_called_once()
+    assert registry.rollback_failed(file_id, replacement, None)
+    assert file_id not in registry
+    starts.rollback_queue.assert_called_once()
+
+
 def test_queue_retry_waits_for_exact_unharvested_native_attempt(monkeypatch):
     from controller import queue_dispatch_registry
 

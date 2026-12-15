@@ -306,6 +306,10 @@ class DeferredQueueOwner(Mapping[str, DeferredQueueIntent]):
     def owns(self, intent: DeferredQueueIntent) -> bool:
         return self._intents.get(intent.file_id) is intent
 
+    def for_command(self, command: Command, file_id: str | None = None) -> DeferredQueueIntent | None:
+        intent = self._intents.get(command.filename if file_id is None else file_id)
+        return intent if intent is not None and intent.command is command else None
+
     def can_resume(self, intent: DeferredQueueIntent) -> bool:
         return self.owns(intent) and not intent.stop_requested and not intent.failure_notified
 
@@ -332,12 +336,13 @@ class DeferredQueueOwner(Mapping[str, DeferredQueueIntent]):
             return DeferredQueueRetirement.BLOCKED
         intent.begin_retirement(reason)
         result = restore(intent)
+        if not self.owns(intent):
+            return DeferredQueueRetirement.BLOCKED
         if result is DeferredQueueRetirement.RETIRED:
-            return result if self.discard(intent) else DeferredQueueRetirement.BLOCKED
-        if self.owns(intent):
+            self.discard(intent)
+        else:
             intent.retain_failure_for_restore(reason, error_code)
-            return result
-        return DeferredQueueRetirement.BLOCKED
+        return result
 
     def refresh_groups(self) -> Iterable[tuple[DeferredQueueIntent, ...]]:
         owned = tuple(self._intents.values())
@@ -444,13 +449,11 @@ class DeferredQueueRetries:
         return self._joined.get(command)
 
     def direct_failure(self, command: Command, file_id: str | None) -> DeferredQueueIntent | None:
-        """Reserve the command's failure and return any Stage wait needing restoration."""
-        intent = self._owner.get(command.filename if file_id is None else file_id)
-        staged = intent if intent is not None and intent.command is command and intent.staging_scan_wait is not None else None
-        if intent is not None and intent.command is command and (file_id is not None or staged is not None):
+        """Reserve the reply and identify the standing carrier to settle or restore."""
+        joined = self._joined.get(command)
+        intent = joined.intent if joined is not None else self._owner.for_command(command, file_id)
+        if intent is not None:
             intent.reserve_failure_delivery()
-        if (joined := self._joined.get(command)) is not None:
-            joined.intent.reserve_failure_delivery()
-            if joined.intent is not staged and not joined.intent.stop_requested:
-                self._owner.discard(joined.intent)
-        return staged
+            if not intent.stop_requested and self._owner.owns(intent):
+                return intent
+        return None

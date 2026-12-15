@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from transfer import RcloneTransferBackend
 
     from .command import Command
+    from .controller_persist import FolderIntentWrite
     from .lftp_operation_owner import LftpQueueEvents
     from .download_start_lifecycle import DownloadStartLifecycleEntry
     from .final_leaf_inventory import FinalLeafInventory
@@ -248,6 +249,17 @@ class QueueLaunch:
             explicit_stop=self.stopped_marked, exclusions_present=bool(self.exclude_patterns),
             **self.admission.collision.trace_fields(),
         )
+
+    def resume(self, dispatches: QueueDispatchRegistry, receipt: FolderIntentWrite | None,
+               previous: tuple[str, str] | None) -> bool:
+        file_id, dispatch = self.file.file_id, self.dispatch
+        if (dispatch.submission_started or (receipt is not None and (receipt.file_id != file_id or receipt.identity is None))
+                or not dispatches.reserve(file_id, dispatch, resumed_at=time.monotonic())):
+            return False
+        if receipt is not None:
+            dispatch.joined_folder_write = receipt, previous
+            dispatch.folder_resume_intent = receipt.identity
+        return True
 
     def submit(
             self, dispatches: QueueDispatchRegistry, local_source: Callable[[], SystemFile | None],

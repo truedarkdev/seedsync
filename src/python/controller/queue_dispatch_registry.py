@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
     from .child_resume import ChildQueueSource
     from .controller_persist import FolderIntentWrite
-    from .download_start_lifecycle import DownloadStartLifecycleEntry
+    from .download_start_lifecycle import DownloadStartLifecycle, DownloadStartLifecycleEntry
     from .lftp_operation_settlement import LftpOperation
     from .queue_dispatch import FolderQueueAuthority
     from .startup_resume import FolderResumeProgress, SavedFolderSource, VerifiedSavedFolderProgress
@@ -56,8 +56,7 @@ class PendingQueueDispatch:
     folder_resume_intent: tuple[str, str] | None = None
     folder_restart_source: SavedFolderSource | None = None
     folder_queue_authority: FolderQueueAuthority | None = None
-    folder_queue_receipt: FolderIntentWrite | None = None
-    folder_resume_before_write: tuple[str, str] | None = None
+    joined_folder_write: tuple[FolderIntentWrite, tuple[str, str] | None] | None = None
     final_folder: PendingFinalFolderQueue | None = None
     download_start_before: DownloadStartLifecycleEntry | None = None
     startup_folder_recovery: bool = False
@@ -188,6 +187,19 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
             return False
         del self._pending[file_id]
         return True
+
+    def rollback_failed(
+            self, file_id: str, dispatch: PendingQueueDispatch, download_starts: DownloadStartLifecycle | None,
+    ) -> bool:
+        """Release a failed attempt and report whether it still owned its pending slot."""
+        current = self._pending.get(file_id)
+        if self.sequence(file_id) != dispatch.operation_sequence or (current is not None and current is not dispatch):
+            return False
+        retired = self.retire(file_id, dispatch)
+        # A fresh status may already have retired the dispatch before the failed Future arrives.
+        if download_starts is not None:
+            download_starts.rollback_queue(file_id, dispatch.download_start_before)
+        return retired
 
     def retire_missing_targets(self, model: Model) -> Iterator[tuple[str, PendingQueueDispatch]]:
         for file_id, dispatch in tuple(self._pending.items()):
