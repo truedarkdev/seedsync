@@ -11,6 +11,7 @@ import re
 import sys
 import threading
 import time
+from concurrent.futures import wait
 from contextlib import ExitStack
 from collections import Counter
 from unittest.mock import MagicMock, patch
@@ -1504,8 +1505,11 @@ def test_collision_batch_gates_survive_actual_finalizer_reader_and_sink(tmp_path
                             assert decision[:2] == ("deferred", "comparison_pending")
                             fixture._harvest_queue_collision_workers()
                             producer._collisions.comparison.result(timeout=5)
-                            assert producer._Controller__cancel_matching_deferred_collision_claim(intent)
+                            claim = producer._collisions.claim
+                            assert claim is not None and claim.file_id == root.file_id
+                            producer._collisions.request_restore(claim)
                             fixture._wait_for_collision_restoration()
+                            assert producer._collisions.claim is None
                         decisions.append(decision[:2])
                         rows = [row for row in collector.snapshot()["entries"][before:]
                                 if row["message"] == "queue_preflight_outcome"]
@@ -1559,160 +1563,294 @@ def test_collision_batch_gates_survive_actual_finalizer_reader_and_sink(tmp_path
         collector.close()
 
 
-def test_claim_boundary_failures_survive_finalizer_reader_and_sink(tmp_path: Path) -> None:
+def _claim_fault(stack: ExitStack, case: str, mode: str, collisions) -> list[str]:
+    """Inject at the actual sidecar, rename or comparison worker operation."""
+    primary = OSError(errno.EIO, "private-error-text", "/private/error-path")
+    secondary = OSError(errno.EACCES if case == "restore_rename" else errno.EXDEV, "private-restore-text")
+    state = threading.local()
+    injected = []
+    actual_prepare = collision_claim.prepare_sidecar
+    actual_begin = collision_claim.begin_comparison
+
+    def observe(diagnostic):
+        def mark(phase, *args, **kwargs):
+            state.phase = phase
+            if mode == "hook_fault":
+                raise RuntimeError("private-hook")
+            return diagnostic(phase, *args, **kwargs)
+        return mark
+
+    def prepare(source, pair_id, tracker, diagnostic, cancelled):
+        try:
+            return actual_prepare(source, pair_id, tracker, observe(diagnostic), cancelled)
+        finally:
+            state.phase = None
+
+    def begin(source, destination, pair_id, file_id, tracker, source_signature, destination_signature,
+              logger, diagnostic, **kwargs):
+        try:
+            return actual_begin(source, destination, pair_id, file_id, tracker, source_signature,
+                                destination_signature, logger, observe(diagnostic), **kwargs)
+        finally:
+            state.phase = None
+
+    def fail(step, error):
+        if step not in injected:
+            injected.append(step)
+            raise error
+
+    signature_case = ("postclaim_source" if case in ("restore_rename", "restore_sync", "cleanup_after_restore")
+                      else case.removesuffix("_validation"))
+    actual_signature = collision_claim.path_signature
+
+    def signature(path):
+        value = actual_signature(path)
+        phase = getattr(state, "phase", None)
+        if case == "revalidation" and phase == case:
+            fail(case, primary)
+        if phase == signature_case and (phase.startswith("preclaim_") or phase.startswith("postclaim_")):
+            if case.endswith("_validation") and case not in injected:
+                injected.append(case)
+                return value[:2] + (value[2] + 1,) + value[3:]
+            if not case.endswith("_validation"):
+                fail(phase, primary)
+        return value
+
+    actual_exists = os.path.lexists
+
+    def exists(path):
+        if (case == "reserve" and getattr(state, "phase", None) == "reserve"
+                and Path(path).name.startswith(".seedsync-retire-")):
+            if case not in injected:
+                injected.append(case)
+            return True
+        return actual_exists(path)
+
+    actual_rename = placement_publication.rename_no_replace
+
+    def rename(*args):
+        phase = getattr(state, "phase", None)
+        if case in ("claim_rename", "cleanup_after_rename") and phase == "claim_rename":
+            fail(phase, primary)
+        if case == "restore_rename" and phase == "restore_rename":
+            fail(phase, secondary)
+        return actual_rename(*args)
+
+    actual_sync = placement_publication.sync_directory_if_supported
+
+    def sync(path):
+        if case in ("claim_sync", "restore_sync") and getattr(state, "phase", None) == case:
+            fail(case, primary if case == "claim_sync" else secondary)
+        return actual_sync(path)
+
+    actual_remove = collision_claim.remove_sidecar
+
+    def remove(*args):
+        if case.startswith("cleanup_") and getattr(state, "phase", None) == "sidecar_cleanup":
+            fail(case, secondary)
+        return actual_remove(*args)
+
+    stack.enter_context(patch.object(collision_claim, "prepare_sidecar", side_effect=prepare))
+    stack.enter_context(patch.object(collision_claim, "begin_comparison", side_effect=begin))
+    stack.enter_context(patch.object(collision_claim, "path_signature", side_effect=signature))
+    stack.enter_context(patch.object(os.path, "lexists", side_effect=exists))
+    stack.enter_context(patch.object(placement_publication, "rename_no_replace", side_effect=rename))
+    stack.enter_context(patch.object(placement_publication, "sync_directory_if_supported", side_effect=sync))
+    stack.enter_context(patch.object(collision_claim, "remove_sidecar", side_effect=remove))
+    if case == "revalidation":
+        actual_revalidate = queue_collision.QueueCollisionBatch._revalidate
+
+        def revalidate(*args, **kwargs):
+            state.phase = case
+            try:
+                return actual_revalidate(*args, **kwargs)
+            finally:
+                state.phase = None
+
+        stack.enter_context(patch.object(queue_collision.QueueCollisionBatch, "_revalidate", revalidate))
+    elif case == "sidecar_create":
+        stack.enter_context(patch.object(collision_claim, "write_sidecar", side_effect=lambda *a: fail(case, primary)))
+    elif case == "executor_create":
+        stack.enter_context(patch("controller.collision_work.ThreadPoolExecutor", side_effect=lambda **kw: fail(case, primary)))
+    elif case == "executor_submit":
+        executor = collisions.executor()
+        actual_submit = executor.submit
+
+        def submit(task, *args, **kwargs):
+            if getattr(task, "__name__", "") == "compare":
+                fail(case, RuntimeError("private-submit"))
+            return actual_submit(task, *args, **kwargs)
+
+        stack.enter_context(patch.object(executor, "submit", side_effect=submit))
+    elif case == "executor_callbacks":
+        stack.enter_context(patch("controller.collision_work.Future.add_done_callback",
+                                  side_effect=lambda *a: fail(case, primary)))
+    return injected
+
+
+def _settle_claim_fixture(producer) -> None:
+    for _ in range(4):
+        owner = producer._collisions.preparation
+        if owner is None:
+            return
+        future = owner.future if owner.restore is None else owner.restore
+        assert future is not None
+        assert wait((future,), timeout=5).done == {future}
+        producer._Controller__settle_collision_preparation()
+    assert producer._collisions.preparation is None
+
+
+def _claim_fixture_files(root: str) -> dict[str, tuple[int, bytes]]:
+    base = Path(root)
+    return {path.relative_to(base).as_posix(): (path.stat().st_ino, path.read_bytes())
+            for path in base.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("case", ("reserve", "preclaim_source", "preclaim_destination", "sidecar_create",
+             "claim_rename", "claim_sync", "postclaim_source", "postclaim_destination",
+             "postclaim_source_validation", "postclaim_destination_validation",
+             "restore_rename", "restore_sync", "cleanup_after_rename", "cleanup_after_restore",
+             "executor_create", "executor_submit", "executor_callbacks", "revalidation", "accepted"))
+def test_claim_boundary_failures_survive_finalizer_reader_and_sink(tmp_path: Path, case: str) -> None:
     assert _ControllerFixture is not None and BreadcrumbTraceCollector is not None
     spool, artifact = _prepare(tmp_path)
     collector = BreadcrumbTraceCollector(lambda: True, max_entries=256,
         policy={"default": "off", "rules": {"queue.readiness": "info", "controller": "info"}},
         durable_enabled=True, durable_path=str(spool))
     reader = _reader(spool, artifact, max_records=256)
-    cases = ("reserve", "preclaim_source", "preclaim_destination", "sidecar_create",
-             "claim_rename", "claim_sync", "postclaim_source", "postclaim_destination",
-             "postclaim_source_validation", "postclaim_destination_validation",
-             "restore_rename", "restore_sync", "cleanup_after_rename", "cleanup_after_restore",
-             "executor_create", "executor_submit", "executor_callbacks")
+    comparison_pending = ("deferred", "comparison_pending")
+    reject = ("reject", "collision_preflight_error")
     expected = []
     try:
         collector.record("controller", "boundary", {}, category="controller", level="info")
         assert collector.wait_for_ingress(2.0) and collector.flush_durable(2.0)
         reader.start()
-        for case in cases:
-            decisions = []
-            shapes = []
-            for mode in ("enabled", "disabled", "emission_fault", "hook_fault"):
-                fixture = _ControllerFixture()
-                fixture.setUp()
-                try:
-                    root, intent, _, _, final, staging = fixture._prepare_incomplete_collision_batch()
-                    producer = fixture.controller
-                    producer._Controller__context.breadcrumb_trace = collector
-                    primary = OSError(errno.EIO, "private-error-text", "/private/error-path")
-                    secondary = OSError(errno.EACCES if case == "restore_rename" else errno.EXDEV, "private-restore-text")
-                    in_claim = False
-                    signature_calls = rename_calls = sync_calls = 0
-                    caught = []
-                    before_payload = sorted(p.read_bytes() for p in Path(staging, "release").rglob("*")
-                        if p.is_file() and not p.name.endswith((".json", ".lftp-pget-status")))
-                    final_before = {str(p.relative_to(final)): p.read_bytes()
-                                    for p in Path(final).rglob("*") if p.is_file()}
-                    with ExitStack() as stack:
-                        def change(owner, name, **kwargs):
-                            return stack.enter_context(patch.object(owner, name, **kwargs))
-                        if mode == "disabled": change(collector, "is_effectively_enabled", return_value=False)
-                        if mode == "emission_fault": change(collector, "record", side_effect=RuntimeError("private-emission"))
-                        original_claim = producer._Controller__claim_and_compare_collision_leaf
-                        def run_claim(*args, **kwargs):
-                            nonlocal in_claim
-                            in_claim = True
-                            if mode == "hook_fault":
-                                def broken_hook(*args, **kwargs): raise RuntimeError("private-hook")
-                                kwargs["claim_diagnostic"] = broken_hook
-                            try:
-                                return original_claim(*args, **kwargs)
-                            except Exception as error:
-                                caught.append(error)
-                                raise
-                            finally: in_claim = False
-                        change(producer, "_Controller__claim_and_compare_collision_leaf", side_effect=run_claim)
-                        original_signature = collision_claim.path_signature
-                        def signature(path):
-                            nonlocal signature_calls
-                            if not in_claim: return original_signature(path)
-                            signature_calls += 1
-                            selected = {"preclaim_source": 1, "preclaim_destination": 2,
-                                "postclaim_source": 6, "postclaim_destination": 7,
-                                "restore_rename": 6, "restore_sync": 6, "cleanup_after_restore": 6}
-                            if signature_calls == selected.get(case): raise primary
-                            value = original_signature(path)
-                            if signature_calls == {"postclaim_source_validation": 6,
-                                                   "postclaim_destination_validation": 7}.get(case):
-                                return value[:2] + (value[2] + 1,) + value[3:]
-                            return value
-                        change(collision_claim, "path_signature", side_effect=signature)
-                        if case == "reserve":
-                            original_exists = os.path.lexists
-                            stack.enter_context(patch("controller.controller.os.path.lexists",
-                                side_effect=lambda p: True if Path(p).name.startswith(".seedsync-retire-") else original_exists(p)))
-                        if case == "sidecar_create": change(collision_claim, "write_sidecar", side_effect=primary)
-                        original_rename = placement_publication.rename_no_replace
-                        def rename(*args):
-                            nonlocal rename_calls
-                            rename_calls += 1
-                            if case in ("claim_rename", "cleanup_after_rename") and rename_calls == 1: raise primary
-                            if case == "restore_rename" and rename_calls == 2: raise secondary
-                            return original_rename(*args)
-                        change(placement_publication, "rename_no_replace", side_effect=rename)
-                        original_sync = placement_publication.sync_directory_if_supported
-                        def sync(path):
-                            nonlocal sync_calls
-                            sync_calls += 1
-                            # The shared helper also sees the first sidecar sync.
-                            if case == "claim_sync" and sync_calls == 2: raise primary
-                            if case == "restore_sync" and sync_calls == 3: raise secondary
-                            return original_sync(path)
-                        change(placement_publication, "sync_directory_if_supported", side_effect=sync)
-                        if case in ("cleanup_after_rename", "cleanup_after_restore"):
-                            change(collision_claim, "remove_sidecar", side_effect=secondary)
-                        if case == "executor_create": stack.enter_context(patch("controller.controller.ThreadPoolExecutor", side_effect=primary))
-                        if case == "executor_submit": stack.enter_context(patch("controller.controller.ThreadPoolExecutor.submit", side_effect=primary))
-                        if case == "executor_callbacks": stack.enter_context(patch("controller.controller.Future.add_done_callback", side_effect=primary))
-                        before = len(collector.snapshot()["entries"])
-                        decision = producer._Controller__queue_collision_preflight(root, intent.command, intent)
-                        decisions.append(decision[:2])
-                        assert decision[:2] == ("reject", "collision_preflight_error")
-                        assert len(caught) == 1
-                        if case in ("reserve", "postclaim_source_validation", "postclaim_destination_validation"):
-                            assert caught[0].errno == (errno.EEXIST if case == "reserve" else errno.EAGAIN)
-                        else: assert caught[0] is (secondary if case == "cleanup_after_rename" else primary)
-                        rows = [row for row in collector.snapshot()["entries"][before:]
-                                if row["message"] == "queue_preflight_outcome"]
-                        if mode in ("enabled", "hook_fault"):
-                            assert len(rows) == 1
-                            facts = rows[0]["details"]
-                            assert facts["collision_gate"] == "claim"
-                            if mode == "enabled":
-                                step = "postclaim_source" if case in ("restore_rename", "restore_sync", "cleanup_after_restore") else \
-                                    "claim_rename" if case == "cleanup_after_rename" else case
-                                assert facts["collision_claim_step"] == step
-                                assert facts["collision_claim_errno"] == (errno.EEXIST if case == "reserve" else \
-                                    errno.EAGAIN if case.endswith("_validation") else errno.EIO)
-                                assert facts["collision_claim_cleanup"] == ("failed" if case.startswith("cleanup_") else \
-                                    "completed" if case in ("claim_rename", "postclaim_source", "postclaim_destination",
-                                        "postclaim_source_validation", "postclaim_destination_validation") else "not_attempted")
-                                assert facts["collision_claim_restore"] == ("failed" if case.startswith("restore_") else \
-                                    "completed" if case.startswith("postclaim_") or case == "cleanup_after_restore" else "not_attempted")
-                                if case.startswith("restore_"): assert facts["collision_claim_restore_errno"] == secondary.errno
-                                if case.startswith("cleanup_"): assert facts["collision_claim_cleanup_errno"] == errno.EXDEV
-                            expected.append(facts)
-                        else: assert rows == []
-                    future = getattr(producer, "_Controller__collision_compare_future", None)
-                    if future is not None: future.result(timeout=5)
-                    after_payload = sorted(p.read_bytes() for p in Path(staging, "release").rglob("*")
-                        if p.is_file() and not p.name.endswith((".json", ".lftp-pget-status")))
-                    assert after_payload == before_payload
-                    assert final_before == {str(p.relative_to(final)): p.read_bytes()
-                                            for p in Path(final).rglob("*") if p.is_file()}
-                    assert Path(staging, "release", "nested", "partial.bin").read_bytes() == b"part"
-                    assert Path(staging, "release", "nested", "partial.bin.lftp-pget-status").exists()
-                    producer._Controller__lftp.queue.assert_not_called()
-                    shapes.append((Path(staging, "release", "legacy", "extra.bin").exists(),
-                        sum(p.is_file() for p in Path(staging, "release").rglob("*"))))
-                finally: fixture.doCleanups()
-            assert all(decision == decisions[0] for decision in decisions)
-            assert all(shape == shapes[0] for shape in shapes)
+        for mode in ("enabled", "disabled", "emission_fault", "hook_fault"):
+            if mode in ("enabled", "hook_fault"):
+                # Identical immediate executor errors coalesce without a turn boundary.
+                collector.record("controller", "boundary", {}, category="controller", level="info")
+            fixture = _ControllerFixture()
+            fixture.setUp()
+            try:
+                root, intent, _, _, final, staging = fixture._prepare_incomplete_collision_batch()
+                producer = fixture.controller
+                producer._Controller__context.breadcrumb_trace = collector
+                stage_before = _claim_fixture_files(staging)
+                assert stage_before["release/nested/partial.bin"][1] == b"part"
+                assert stage_before["release/nested/partial.bin.lftp-pget-status"][1] == b"size=8\n0.pos=4\n0.limit=8\n"
+                final_before = _claim_fixture_files(final)
+                before = len(collector.snapshot()["entries"])
+
+                def preflight():
+                    return producer._Controller__queue_collision_preflight(root, intent.command, intent)[:2]
+
+                with ExitStack() as stack:
+                    if mode == "disabled":
+                        stack.enter_context(patch.object(collector, "is_effectively_enabled", return_value=False))
+                    elif mode == "emission_fault":
+                        stack.enter_context(patch.object(collector, "record", side_effect=RuntimeError("private-emission")))
+                    injected = _claim_fault(stack, case, mode, producer._collisions)
+                    entry = preflight()
+                    if case in ("executor_create", "executor_callbacks"):
+                        assert entry == reject, (case, mode, entry)
+                        if case == "executor_callbacks":
+                            owner = producer._collisions.preparation
+                            assert owner is not None and not owner.rename_admitted
+                            assert not producer._collisions.cancel_for_refresh()
+                            _settle_claim_fixture(producer)
+                    else:
+                        assert entry == comparison_pending, (case, mode, entry)
+                        _settle_claim_fixture(producer)
+                        if case == "executor_submit":
+                            assert producer._collisions.comparison.result(timeout=5)[0] == "unavailable"
+                            assert preflight() == comparison_pending
+                            fixture._harvest_queue_collision_workers()
+                            assert preflight() == ("reject", "collision_conflict")
+                        elif case == "accepted":
+                            assert fixture._drive_incomplete_collision_batch(root, intent)[:2] == (
+                                "deferred", "collision_equal_scoped_rescan",
+                            )
+                            assert intent.collision_leaf_batch.index == 2
+                            for leaf in ("release/legacy/extra.bin", "release/nested/complete.bin"):
+                                del stage_before[leaf]
+                        else:
+                            assert preflight() == reject, (case, mode)
+                if case in ("restore_rename", "restore_sync", "cleanup_after_restore"):
+                    assert injected == ["postclaim_source", case], (case, mode, injected)
+                elif case == "cleanup_after_rename":
+                    assert injected == ["claim_rename", case], (case, mode, injected)
+                else:
+                    assert injected == ([] if case == "accepted" else [case]), (case, mode, injected)
+                assert producer._collisions.idle()
+                assert _claim_fixture_files(staging) == stage_before, (case, mode)
+                assert _claim_fixture_files(final) == final_before, (case, mode)
+                producer._Controller__lftp.queue.assert_not_called()
+
+                rows = [row for row in collector.snapshot()["entries"][before:]
+                        if row["message"] == "queue_preflight_outcome"]
+                if mode in ("disabled", "emission_fault"):
+                    assert not rows
+                    continue
+                assert rows, (case, mode)
+                expected.extend(row["details"] for row in rows)
+                facts = rows[-1]["details"]
+                if case == "accepted":
+                    assert facts["collision_gate"] == "scoped_rescan"
+                    continue
+                assert facts["outcome"] == "rejected", (case, mode, facts)
+                if case == "executor_submit":
+                    assert facts["collision_gate"] == "owner_identity", (case, mode, facts)
+                    continue
+                if case == "revalidation":
+                    assert facts["collision_gate"] == "revalidation" and facts["collision_exception"] == "filesystem"
+                    assert facts["collision_claim_errno"] is None
+                    continue
+                assert facts["collision_gate"] == "claim", (case, mode, facts)
+                if mode == "hook_fault":
+                    continue
+                step = ("postclaim_source" if case in ("restore_rename", "restore_sync", "cleanup_after_restore")
+                        else "claim_rename" if case == "cleanup_after_rename"
+                        else "not_started" if case in ("executor_create", "executor_callbacks") else case)
+                assert facts["collision_claim_step"] == step, (case, facts)
+                claim_errno = (errno.EEXIST if case == "reserve" else
+                               errno.EAGAIN if case.endswith("_validation") else errno.EIO)
+                assert facts["collision_claim_errno"] == claim_errno, (case, mode, facts)
+                restore = ("failed" if case.startswith("restore_") else "completed"
+                           if case.startswith("postclaim_") or case == "cleanup_after_restore" else "not_attempted")
+                cleanup = ("failed" if case.startswith("cleanup_") else "completed"
+                           if case == "claim_rename" or case.startswith("postclaim_") else "not_attempted")
+                assert facts["collision_claim_restore"] == restore, (case, facts)
+                assert facts["collision_claim_cleanup"] == cleanup, (case, facts)
+                if case.startswith("restore_"):
+                    assert facts["collision_claim_restore_errno"] == (
+                        errno.EACCES if case == "restore_rename" else errno.EXDEV
+                    )
+                if case.startswith("cleanup_"):
+                    assert facts["collision_claim_cleanup_errno"] == errno.EXDEV
+            finally:
+                fixture.doCleanups()
         assert collector.wait_for_ingress(2.0) and collector.flush_durable(2.0)
         finalized = [json.loads(line) for line in (spool / "breadcrumbs.jsonl").read_text().splitlines()]
         finalized = [row for row in finalized if row.get("message") == "queue_preflight_outcome"]
-        assert len(finalized) == len(expected) and all(row["event_type"] == "failure" for row in finalized)
-        _assert_finalized_count(reader, len(expected))
-        captured = [row["capture"] for row in _artifacts(artifact) if row["capture"].get("state") == "record"]
-        assert [row["projection"]["numbers"]["version"] for row in captured] == [row["version"] for row in finalized]
-        assert [row["created_ms"] for row in captured] == [row["created_ms"] for row in finalized]
-        assert [row["projection"]["corr_hash"] for row in captured] == [capture._hash(row["corr_id"]) for row in finalized]
+        assert len(finalized) == len(expected)
+        for _ in range(len(finalized) + 1):
+            if reader.poll() == 0:
+                break
+        captured = [row["capture"] for row in _artifacts(artifact) if row["capture"].get("state") == "record"
+                    and row["capture"]["projection"].get("queue_readiness", {}).get("event") == "queue_preflight_outcome"]
         assert len({row["projection"]["corr_hash"] for row in captured}) == 1
-        for row, facts in zip(captured, expected):
-            for key in facts:
-                if key.startswith("collision_claim_"): assert row["projection"]["queue_readiness"][key] == facts[key]
+        assert Counter(json.dumps(row["details"], sort_keys=True) for row in finalized) == Counter(
+            json.dumps(facts, sort_keys=True) for facts in expected
+        )
+        for row, event in zip(captured, finalized, strict=True):
+            assert row["projection"]["numbers"]["version"] == event["version"]
+            assert row["created_ms"] == event["created_ms"]
+            assert row["projection"]["corr_hash"] == capture._hash(event["corr_id"])
+            expected_type = "failure" if event["details"]["outcome"] == "rejected" else "diagnostic"
+            assert row["projection"]["event_type"] == event["event_type"] == expected_type
+            for key, value in event["details"].items():
+                if key == "collision_gate" or key.startswith("collision_claim_"):
+                    assert row["projection"]["queue_readiness"][key] == value
         assert all(label not in artifact.read_text() for label in ("private-", "release", "pair-a", ".seedsync-retire-"))
         assert all(len(json.dumps(row)) < 4096 for row in finalized)
     finally:

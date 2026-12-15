@@ -382,6 +382,7 @@ class CollisionWork:
 
     def start_rename(self, owner: CollisionPreparation, receipt: PreparedCollisionSidecar) -> bool:
         """Called under the preparation lock and the current command and scan permits."""
+        owner.trace.gate = "claim"
         future = self._submit(
             collision_claim.begin_comparison, owner.source, owner.destination, owner.intent.path_pair_id,
             owner.intent.file_id, owner.tracker, owner.source_signature, owner.destination_signature,
