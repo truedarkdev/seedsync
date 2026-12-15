@@ -649,20 +649,25 @@ def test_native_receipt_recheck_retains_the_unharvested_worker(tmp_path):
     assert move.poll() is NativeChildStep.UNTOUCHED
 
 
-@pytest.mark.parametrize("provisional,confirmed", [(True, False), (False, False), (True, True)])
-def test_native_settlement_rolls_back_only_the_exact_unconfirmed_handoff(tmp_path, provisional, confirmed):
+@pytest.mark.parametrize("provisional,confirmed,previous_final", [
+    (True, False, False), (False, False, False), (True, True, False), (False, False, True),
+])
+def test_native_settlement_rolls_back_only_the_exact_unconfirmed_handoff(tmp_path, provisional, confirmed, previous_final):
     attempt, peer = _recovery_attempt(tmp_path), _recovery_attempt(tmp_path, "pair-b")
     selected, untouched = attempt.scope.file_id, peer.scope.file_id
-    attempt.pending_projection = lambda: True
-    attempt.publication_confirmed = confirmed
-    attempt.provisional_child_download = provisional
     attempt.reservation = object()
     recovery = NativeChildRecovery[ChildPlacementAuthority]()
     recovery.register(attempt)
     recovery.register(peer)
     persist = ControllerPersist()
-    persist.final_move_succeeded_file_names.update((selected, untouched))
-    persist.downloaded_file_names.update((selected, untouched))
+    persist.final_move_succeeded_file_names.add(untouched)
+    if previous_final:
+        persist.final_move_succeeded_file_names.add(selected)
+    persist.downloaded_file_names.add(untouched)
+    if not provisional:
+        persist.downloaded_file_names.add(selected)
+    attempt.offer_projection(persist, lambda: confirmed)
+    assert attempt.confirm_projection() is confirmed
     releases, replies = [], []
 
     def reply(owner, refusal):
@@ -682,7 +687,7 @@ def test_native_settlement_rolls_back_only_the_exact_unconfirmed_handoff(tmp_pat
     assert settle() is None
     assert replies == [(attempt, 409)]
     assert recovery.find(untouched) is peer and recovery.find(selected) is replacement
-    assert persist.final_move_succeeded_file_names == ({untouched, selected} if confirmed else {untouched})
+    assert persist.final_move_succeeded_file_names == ({untouched, selected} if confirmed or previous_final else {untouched})
     assert persist.downloaded_file_names == ({untouched} if provisional and not confirmed else {untouched, selected})
 
 
@@ -719,7 +724,7 @@ def test_confirmed_child_scan_requires_the_exact_recovery_session_and_marker(tmp
                            None, (0, 0), current, None)
     attempt.authority = ChildPlacementAuthority(ChildPublicationBoundary(fence))
     attempt.fence = NativeChildScanFence(scanner, "session", 5)
-    attempt.publication_confirmed = True
+    assert attempt.confirm_projection()
     scan_guard = child_placement.confirmed_child_scan_guard
     assert scan_guard(attempt, scanner, "session", True, {scope.file_id}) is current
     assert scan_guard(attempt, object(), "session", True, {scope.file_id}) is None

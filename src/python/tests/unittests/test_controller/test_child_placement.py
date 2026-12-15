@@ -6,14 +6,97 @@ from unittest.mock import Mock, patch
 import pytest
 
 from controller.child_placement import (
-    AnchoredChild, ChildPlacement, ChildPlacementSource, _prepare, _sync_stage_after_settlement, open_parent,
+    AnchoredChild, ChildPlacement, ChildPlacementOffer, ChildPlacementSource, _prepare, _sync_stage_after_settlement,
+    open_parent, settle_child_result,
 )
+from controller.child_placement_retries import ChildPlacementRetries
+from controller.child_resume import ChildResumeOwner
+from controller.controller_persist import ControllerPersist
+from controller.native_child_placement import NativeChildAttempt, NativeChildRecovery, NativeChildScope
 from controller.placement_commands import PlacementCommandScope
 from controller.placement_publication import MergedDirectorySync
 from controller.retry_move import MoveFromStagingResult
 
 
 pytestmark = pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="requires descriptor paths")
+
+
+def test_native_child_logical_gate_only_looks_up_the_exact_leaf_and_directory():
+    class CountedAttempts(dict):
+        visited = 0
+        reads = 0
+
+        def values(self):
+            for attempt in super().values():
+                self.visited += 1
+                yield attempt
+
+        def get(self, *args):
+            self.reads += 1
+            return super().get(*args)
+
+    owner = NativeChildRecovery()
+    directory = NativeChildAttempt(NativeChildScope("pair", "directory"), Mock())
+    leaf = NativeChildAttempt(NativeChildScope("pair", "directory/leaf"), Mock())
+    for index in range(2048):
+        owner.register(NativeChildAttempt(NativeChildScope("other", f"directory/leaf-{index}"), Mock()))
+    owner.register(directory)
+    owner.register(leaf)
+    attempts = owner._attempts = CountedAttempts(owner._attempts)
+
+    assert not owner.unresolved_root("pair", "elsewhere/leaf")
+    assert not owner.unresolved_root(None, "directory/leaf")
+    assert owner.unresolved_root("pair", "directory/leaf", ignore=leaf.placement)
+    assert owner.unresolved_root("pair", "directory/leaf", ignore=directory.placement)
+    assert not owner.unresolved_root("pair", "directory/sibling", ignore=directory.placement)
+    assert owner.unresolved_root("pair", "directory\\leaf")
+    assert owner.unresolved_root("pair", "directory")
+    assert attempts.visited == 0
+    assert attempts.reads <= 12
+
+
+def test_staging_child_scan_batch_cannot_take_a_native_merge_leaf():
+    owner = NativeChildRecovery()
+    leaf = Mock()
+    plan = Mock(root="directory", remaining={"leaf": leaf})
+    plan.is_current.return_value = True
+    assert owner.admit_merge_plan("pair", plan)
+
+    select = ChildPlacementOffer.select
+    assert select(owner, "directory", "leaf", "pair", scan_batch=True) is None
+    selected = select(owner, "directory", "leaf", "pair", scan_batch=False)
+    assert selected.file_id == NativeChildScope("pair", "directory/leaf").file_id
+    assert selected.merge.plan is plan and selected.merge.leaf is leaf
+    peer = select(owner, "directory", "leaf", "other", scan_batch=True)
+    assert peer.merge is None and peer.scope.pair_id == "other"
+
+
+@pytest.mark.parametrize("result,completed,placed", [
+    (MoveFromStagingResult.DEFERRED, False, False),
+    (MoveFromStagingResult.FAILED, False, False),
+    (MoveFromStagingResult.CONFLICT, False, False),
+    (MoveFromStagingResult.ALREADY_COMPLETED, True, False),
+    (MoveFromStagingResult.COMPLETED, True, True),
+])
+def test_settle_child_result_updates_only_the_selected_leaf(result, completed, placed):
+    persist = ControllerPersist()
+    persist.downloaded_file_names.add("other")
+    persist.final_move_succeeded_file_names.add("other")
+    retries = ChildPlacementRetries((10,))
+    retries.failed("selected")
+    retries.failed("other")
+    owner = Mock(spec=ChildResumeOwner)
+    receipt = object()
+
+    assert settle_child_result(retries, owner, persist, "selected", result, receipt) is completed
+    assert persist.downloaded_file_names == ({"other", "selected"} if completed else {"other"})
+    assert persist.final_move_succeeded_file_names == ({"other", "selected"} if placed else {"other"})
+    assert retries.blocked("other")
+    assert retries.failures("selected") == (0 if completed else 1 if result is MoveFromStagingResult.DEFERRED else 2)
+    if placed:
+        owner.consume.assert_called_once_with("selected", receipt)
+    else:
+        owner.consume.assert_not_called()
 
 
 @pytest.mark.parametrize("part", ["", ".", "..", "a/b", "/absolute", "a\x00"])

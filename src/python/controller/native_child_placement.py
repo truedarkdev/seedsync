@@ -30,6 +30,7 @@ from .storage_geometry import (
 
 if TYPE_CHECKING:
     from .command import Command
+    from .controller_persist import ControllerPersist
     from .directory_merge import NativeMergePlan
 
 
@@ -358,18 +359,16 @@ class NativeChildPlacement:
 class NativeChildScope:
     pair_id: str
     child: str
+    root: str = field(init=False, repr=False)
+    file_id: str = field(init=False, repr=False)
 
-    @property
-    def root(self) -> str:
-        return self.child.split("/", 1)[0]
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "root", self.child.split("/", 1)[0])
+        object.__setattr__(self, "file_id", ModelFile.build_file_id(self.child, self.pair_id))
 
     @property
     def directory(self) -> bool:
         return self.child == self.root
-
-    @property
-    def file_id(self) -> str:
-        return ModelFile.build_file_id(self.child, self.pair_id)
 
     @property
     def marker_name(self) -> str:
@@ -471,6 +470,13 @@ class VerifiedChildWork:
     handed_off: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _NativeProjection:
+    is_current: Callable[[], bool]
+    provisional_final: bool
+    provisional_download: bool
+
+
 @dataclass
 class NativeChildAttempt(Generic[_Authority]):
     scope: NativeChildScope
@@ -482,11 +488,49 @@ class NativeChildAttempt(Generic[_Authority]):
     directory_command: Command | None = None
     resume_retirement_handled: bool = False
     publication_effects: Callable[[], None] | None = None
-    pending_projection: Callable[[], bool] | None = None
-    publication_confirmed: bool = False
+    _projection: _NativeProjection | None = field(default=None, init=False, repr=False)
+    _publication_confirmed: bool = field(default=False, init=False, repr=False)
     directory_admission_current: Callable[[], bool] | None = None
-    provisional_child_download: bool = False
     _directory_command_lock: Lock = field(default_factory=Lock, repr=False)
+
+    def offer_projection(
+            self, persist: ControllerPersist, is_current: Callable[[], bool], *, record_markers: bool = True,
+    ) -> None:
+        file_id = self.scope.file_id
+        provisional_final = record_markers and file_id not in persist.final_move_succeeded_file_names
+        provisional_download = not self.scope.directory and record_markers and file_id not in persist.downloaded_file_names
+        if record_markers:
+            persist.downloaded_file_names.add(file_id)
+            persist.final_move_succeeded_file_names.add(file_id)
+        self._projection = _NativeProjection(is_current, provisional_final, provisional_download)
+
+    @property
+    def publication_confirmed(self) -> bool:
+        return self._publication_confirmed
+
+    def confirm_projection(self) -> bool:
+        if not self._publication_confirmed:
+            if self._projection is not None and not self._projection.is_current():
+                return False
+            self._publication_confirmed = True
+        return True
+
+    def has_projection(self) -> bool:
+        return self._projection is not None
+
+    def take_projection(self) -> bool:
+        pending, self._projection = self._projection, None
+        return pending is not None
+
+    def revoke_unconfirmed_projection(self, persist: ControllerPersist) -> None:
+        if self._projection is None or self._publication_confirmed:
+            return
+        projection, self._projection = self._projection, None
+        file_id = self.scope.file_id
+        if projection.provisional_final:
+            persist.final_move_succeeded_file_names.discard(file_id)
+        if projection.provisional_download:
+            persist.downloaded_file_names.discard(file_id)
 
     def take_directory_command(self) -> Command | None:
         with self._directory_command_lock:
@@ -755,7 +799,7 @@ class NativeChildRecovery(Generic[_Authority]):
         # Once the controller has harvested the provisional commit, a
         # refresh can supersede projection while its journal I/O settles.
         return any(attempt.placement.has_rename_permit() or (
-                       attempt.pending_projection is not None
+                       attempt.has_projection()
                        and not attempt.placement.publication_commit_harvested()
                    ) for attempt in self._attempts.values())
 
@@ -877,11 +921,14 @@ class NativeChildRecovery(Generic[_Authority]):
         parts = move_path_parts(path)
         if parts is None:
             return bool(unresolved)
-        child = "/".join(parts)
-        if any(attempt.scope.pair_id == pair_id and attempt.placement is not ignore
-               and (attempt.scope.child == child or (attempt.scope.directory and attempt.scope.root == parts[0]))
-               for attempt in self._attempts.values()):
-            return True
+        if self._attempts and pair_id is not None:
+            attempt = self.find(ModelFile.build_file_id("/".join(parts), pair_id))
+            if attempt is not None and attempt.placement is not ignore:
+                return True
+            if len(parts) > 1:
+                directory = self.find(ModelFile.build_file_id(parts[0], pair_id))
+                if directory is not None and directory.placement is not ignore:
+                    return True
         return self._needs_inventory(DamagedNativeRoot(pair_id, parts[0]), unresolved, parts)
 
     def _unresolved_roots(self) -> frozenset[str]:

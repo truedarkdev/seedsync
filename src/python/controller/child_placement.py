@@ -12,12 +12,13 @@ import os
 import stat
 import sys
 import time
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, ContextManager, Optional
 
 from model import ModelFile
 
 from . import retirement_journal
-from .child_resume import ChildResume, ChildResumeGrant
+from .child_placement_retries import ChildPlacementRetries
+from .child_resume import ChildResume, ChildResumeGrant, ChildResumeOwner
 from .command_reply import CallbackObservation, CommandRecorder, CommandReply
 from .directory_merge import NativeMergePlan, PlannedNativeLeaf
 from .move_copy_ownership import MoveCopyOwnership
@@ -180,6 +181,16 @@ class MergeLeafOffer:
     def is_current(self, stopped: Callable[[str], bool]) -> bool:
         return self.leaf.can_rename() and not self.leaf.scope.leaf_is_stopped(self.leaf.source, stopped)
 
+    def bind_source(
+            self, recovery: NativeChildRecovery[ChildPlacementAuthority], pair: str,
+            current: ChildPlacementSource | None, stopped: Callable[[str], bool],
+    ) -> ChildPlacementSource | None:
+        source = self.source(current)
+        if source is not None and self.is_current(stopped):
+            return source
+        recovery.finish_merge_plan(pair, self.plan)
+        return None
+
     def can_publish(
             self, recovery: NativeChildRecovery[ChildPlacementAuthority], pair: str,
             expected: ChildPlacementSource, read_remote: Callable[[], tuple[int, int] | None], stopped: Callable[[str], bool],
@@ -219,6 +230,48 @@ class ChildPlacementAuthority:
     merge: MergeLeafOffer | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ChildPlacementOffer:
+    scope: PlacementCommandScope
+    file_id: str
+    merge: MergeLeafOffer | None
+
+    @classmethod
+    def select(
+            cls, recovery: NativeChildRecovery[ChildPlacementAuthority], root: str, relative_path: str,
+            pair: str | None, *, scan_batch: bool,
+    ) -> ChildPlacementOffer | None:
+        child = root.rstrip("/\\") + "/" + relative_path
+        if recovery.unresolved_root(pair, child):
+            return None
+        plan = recovery.merge_plan(pair, root) if pair is not None else None
+        # A native merge plan holds its leaves across scan generations.
+        if plan is not None and scan_batch:
+            return None
+        leaf = plan.remaining.get(relative_path) if plan is not None else None
+        merge = MergeLeafOffer(plan, leaf) if plan is not None and leaf is not None else None
+        return cls(PlacementCommandScope(root, child, pair), ModelFile.build_file_id(child, pair), merge)
+
+
+def settle_child_result(
+        retries: ChildPlacementRetries, resumes: ChildResumeOwner, persist: ControllerPersist, file_id: str,
+        result: MoveFromStagingResult, resume: ChildResume | None,
+) -> bool:
+    """Settle the exact leaf and report whether to project completion."""
+    if result in (MoveFromStagingResult.FAILED, MoveFromStagingResult.CONFLICT):
+        retries.failed(file_id)
+        return False
+    if result not in (MoveFromStagingResult.COMPLETED, MoveFromStagingResult.ALREADY_COMPLETED):
+        return False
+    retries.discard(file_id)
+    persist.downloaded_file_names.add(file_id)
+    if result is MoveFromStagingResult.COMPLETED:
+        persist.final_move_succeeded_file_names.add(file_id)
+        if resume is not None:
+            resumes.consume(file_id, resume)
+    return True
+
+
 NATIVE_CHILD_UNAVAILABLE = CommandReply("Move retry is temporarily unavailable", 409)
 _NATIVE_CHILD_FAILED = CommandReply("Final move failed", 500)
 
@@ -244,9 +297,13 @@ class NativeChildScanPublication:
     session: str
     updater: ModelUpdater
 
+    def release(self, scope: NativeChildScope, fence: NativeChildScanFence) -> None:
+        if fence.token is not None:
+            self.updater.finish_final_move_local_root_invalidation(scope.root, scope.pair_id, fence.token, False)
+
     def cancel(self, attempt: NativeChildAttempt[ChildPlacementAuthority]) -> None:
-        if (fence := attempt.fence) is not None and fence.token is not None:
-            self.updater.finish_final_move_local_root_invalidation(attempt.scope.root, attempt.scope.pair_id, fence.token, False)
+        if attempt.fence is not None:
+            self.release(attempt.scope, attempt.fence)
         attempt.fence = None
 
     def ready(self, attempt: NativeChildAttempt[ChildPlacementAuthority]) -> bool:
@@ -288,11 +345,8 @@ def settle_native_child(
         if attempt.retry(time.monotonic()) and step is NativeChildStep.RETRY:
             logger.warning("Automatic child retirement awaits verified custody")
         return None
-    if (step in (NativeChildStep.HANDOFF_UNCONFIRMED, NativeChildStep.HANDOFF_SUPERSEDED)
-            and attempt.pending_projection is not None and not attempt.publication_confirmed):
-        persist.final_move_succeeded_file_names.discard(file_id)
-        if attempt.provisional_child_download:
-            persist.downloaded_file_names.discard(file_id)
+    if step in (NativeChildStep.HANDOFF_UNCONFIRMED, NativeChildStep.HANDOFF_SUPERSEDED):
+        attempt.revoke_unconfirmed_projection(persist)
     if attempt.authority is not None and (merge := attempt.authority.merge) is not None:
         recovery.finish_merge_plan(scope.pair_id, merge.plan, durable_leaf=merge.leaf.relative if completed else None)
     recovery.release(file_id)
@@ -411,7 +465,32 @@ class ChildPlacement:
         return result
 
 
-def commit_prepared_child(
+@dataclass(frozen=True, slots=True)
+class ChildRenameProgress:
+    step: NativeChildStep
+    result: MoveFromStagingResult | None = None
+    released_fence: NativeChildScanFence | None = None
+    error: Exception | None = None
+
+
+def advance_prepared_child(
+        attempt: NativeChildAttempt[ChildPlacementAuthority], step: NativeChildStep, scanner: ScannerProcess,
+        refresh_lock: ContextManager[object], publish: ChildStagePublisher,
+) -> ChildRenameProgress:
+    move = attempt.placement
+    if step is NativeChildStep.RENAME_READY:
+        retains_intent, error = move.harvest_rename(refresh_lock)
+        if retains_intent:
+            move.finish_rename()
+            return ChildRenameProgress(NativeChildStep.WAITING,
+                MoveFromStagingResult.FAILED if error is not None else None, error=error)
+        fence, attempt.fence = attempt.fence, None
+        return ChildRenameProgress(NativeChildStep.WAITING, released_fence=fence)
+    step, result = _commit_prepared_child(attempt, scanner, publish)
+    return ChildRenameProgress(step, result)
+
+
+def _commit_prepared_child(
         attempt: NativeChildAttempt[ChildPlacementAuthority], scanner: ScannerProcess, publish: ChildStagePublisher,
 ) -> tuple[NativeChildStep, MoveFromStagingResult | None]:
     move, authority = attempt.placement, attempt.authority

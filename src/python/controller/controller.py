@@ -95,7 +95,7 @@ from .queue_retry import (
 from .root_move_retries import RootMoveRetries
 from .child_placement_retries import ChildPlacementRetries
 from .child_resume import (
-    CensusRoots, ChildQueueSource, ChildResumeControls, ChildResumeEvidence, ChildResumeOwner, ScanToken,
+    CensusRoots, ChildQueueSource, ChildResume, ChildResumeControls, ChildResumeEvidence, ChildResumeOwner, ScanToken,
     child_census_inventory,
 )
 from .queue_dispatch_registry import (
@@ -4064,13 +4064,16 @@ class Controller:
             reply = partial(self.__defer_native_directory_reply, deliveries)
             for attempt in owner.recoverable_attempts():
                 scope = attempt.scope
-                if not attempt.preparing() and not getattr(self.__get_path_pair(scope.pair_id), "enabled", False):
+                pair = self.__get_path_pair(scope.pair_id)
+                if not attempt.preparing() and not getattr(pair, "enabled", False):
                     reply(attempt, child_placement.NATIVE_CHILD_UNAVAILABLE)
                     continue
                 if not scan.ready(attempt):
                     continue
                 try:
-                    result = self.__advance_native_child_rename(attempt, scan, publications)
+                    runtime = NativeChildRuntime(self.__retirement_config_path(), getattr(pair, "remote_path", None),
+                                                 self.__get_staging_path(scope.pair_id), getattr(pair, "local_path", None))
+                    result = self.__advance_native_child_rename(attempt, runtime, scan, publications)
                 except (OSError, ValueError, TypeError, KeyError):
                     result = NativeChildStep.RETRY
                 completed = child_placement.settle_native_child(
@@ -4159,54 +4162,45 @@ class Controller:
                 boundary = expected.child_boundary
                 assert boundary is not None
                 if file_id not in persist.final_move_succeeded_file_names and boundary.native_completion_is_current(controls):
-                    attempt.provisional_child_download = file_id not in persist.downloaded_file_names
-                    persist.downloaded_file_names.add(file_id)
-                    persist.final_move_succeeded_file_names.add(file_id)
-                    attempt.pending_projection = expected.fence.is_current
+                    attempt.offer_projection(persist, expected.fence.is_current)
                 return NativeChildStep.PUBLISHED
-            if live_retry or file_id not in persist.final_move_succeeded_file_names:
+            record_markers = live_retry or file_id not in persist.final_move_succeeded_file_names
+            if record_markers:
                 if live_retry:
                     persist.display_progress_floors.pop(file_id, None)
                     self.__backfill_download_completion_timestamp(file_id)
                     persist.extracted_file_names.discard(file_id)
-                persist.downloaded_file_names.add(file_id)
                 persist.resume_source_identities.pop(file_id, None)
-                persist.final_move_succeeded_file_names.add(file_id)
             # A restart can already have the durable marker while the model
             # handoff and removal of the earlier failure are still pending.
-            attempt.pending_projection = expected.fence.is_current
+            attempt.offer_projection(persist, expected.fence.is_current, record_markers=record_markers)
             return NativeChildStep.PUBLISHED
 
     def __advance_native_child_rename(
-            self, attempt: NativeChildAttempt[_NativeChildAuthority], scan: child_placement.NativeChildScanPublication,
+            self, attempt: NativeChildAttempt[_NativeChildAuthority], runtime: NativeChildRuntime,
+            scan: child_placement.NativeChildScanPublication,
             publications: list[Callable[[], None]] | None,
     ) -> NativeChildStep:
         move = attempt.placement
         scope = attempt.scope
         file_id = scope.file_id
-        pair = self.__get_path_pair(scope.pair_id)
-        runtime = NativeChildRuntime(self.__retirement_config_path(), getattr(pair, "remote_path", None),
-                                     self.__get_staging_path(scope.pair_id), getattr(pair, "local_path", None))
         route = attempt.route_recovery(
             runtime, self.__copy_ownership, self._reserve_move_attempt, refreshing=self.__path_pair_refresh_requested,
         )
-        if route is NativeChildStep.RENAME_READY:
-            retains_intent, error = move.harvest_rename(self.__path_pair_refresh_lock)
-            if retains_intent:
-                if error is not None:
-                    self.logger.warning("Prepared native child rename could not be confirmed: %s", error)
-                    self.__record_native_child_result(attempt, MoveFromStagingResult.FAILED)
-                move.finish_rename()
-            else:
-                scan.cancel(attempt)
-            return NativeChildStep.WAITING
-        if route in (NativeChildStep.PREPARED, NativeChildStep.FALLBACK):
-            step, result = child_placement.commit_prepared_child(
-                attempt, scan.scanner, partial(self.__publish_anchored_child, scope),
+        if route in (NativeChildStep.RENAME_READY, NativeChildStep.PREPARED, NativeChildStep.FALLBACK):
+            progress = child_placement.advance_prepared_child(
+                attempt, route, scan.scanner, self.__path_pair_refresh_lock,
+                partial(self.__publish_anchored_child, scope),
             )
-            if result is not None:
-                self.__record_native_child_result(attempt, result)
-            return step
+            if progress.error is not None:
+                self.logger.warning("Prepared native child rename could not be confirmed: %s", progress.error)
+            if progress.released_fence is not None:
+                scan.release(scope, progress.released_fence)
+            if progress.result is not None:
+                self.__record_staging_child_result(
+                    scope, file_id, progress.result, resume=attempt.authority.child_resume if attempt.authority else None,
+                )
+            return progress.step
         if not isinstance(route, VerifiedChildWork):
             return route
         lane = route.lane
@@ -4247,25 +4241,24 @@ class Controller:
             self, attempt: NativeChildAttempt, lane: MoveCopyAttempt,
     ) -> NativeChildStep:
         with self.__path_pair_refresh_lock:
-            if not attempt.publication_confirmed:
-                if attempt.pending_projection is not None and not attempt.pending_projection():
-                    return NativeChildStep.HANDOFF_SUPERSEDED
-                attempt.publication_confirmed = True
+            if not attempt.confirm_projection():
+                return NativeChildStep.HANDOFF_SUPERSEDED
         effects = attempt.publication_effects
         if effects is None:
             if attempt.scope.directory:
                 effects = self.__project_native_directory_completion(attempt)
-            elif attempt.pending_projection is not None:
+            elif attempt.has_projection():
                 merge = attempt.authority.merge if attempt.authority is not None else None
                 wake = partial(self.__wake_native_active_scan, self.__active_scan_process)
                 effects = wake
                 if merge is not None:
                     with self.__placement_controls() as controls:
                         effects = merge.settled_cleanup(self.__native_children, attempt, controls, wake)
-                self.__record_native_child_result(
-                    attempt, MoveFromStagingResult.COMPLETED, request_active_scan=False,
+                self.__record_staging_child_result(
+                    attempt.scope, attempt.scope.file_id, MoveFromStagingResult.COMPLETED,
+                    resume=attempt.authority.child_resume if attempt.authority else None, request_active_scan=False,
                 )
-                attempt.pending_projection = None
+                attempt.take_projection()
             else:
                 return NativeChildStep.COMPLETED
             attempt.publication_effects = effects
@@ -4276,7 +4269,7 @@ class Controller:
         scope = attempt.scope
         file_id = scope.file_id
         live_retry = attempt.directory_command is not None
-        project, attempt.pending_projection = attempt.pending_projection is not None, None
+        project = attempt.take_projection()
         root_file = None
         if project or live_retry:
             try:
@@ -4303,17 +4296,6 @@ class Controller:
             scope.child, scope.pair_id, anchored_paths=paths,
             automatic_move_boundary=boundary, retirement_journal_enabled=False, observation_owner=owner,
         )
-
-    def __record_native_child_result(
-            self, attempt: NativeChildAttempt[_NativeChildAuthority], result: MoveFromStagingResult,
-            *, request_active_scan: bool = True,
-    ) -> None:
-        self.__record_staging_child_result(
-            attempt.scope.child, attempt.scope.pair_id, result, request_active_scan=request_active_scan,
-        )
-        child_resume = attempt.authority.child_resume if attempt.authority is not None else None
-        if result is MoveFromStagingResult.COMPLETED and child_resume is not None:
-            self.__child_resumes.consume(attempt.scope.file_id, child_resume)
 
     def __reset_settled_retirement(self, name: str, path_pair_id: Optional[str]) -> None:
         resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
@@ -4837,32 +4819,28 @@ class Controller:
             batch_authority_current: Optional[Callable[[], bool]] = None,
     ) -> "Controller.MoveFromStagingResult":
         """Publish one proven directory leaf without completing its root."""
-        child_name = root_name.rstrip("/\\") + "/" + relative_path
         recovery = self.__native_children
-        if recovery.unresolved_root(path_pair_id, child_name):
-            return Controller.MoveFromStagingResult.DEFERRED
-        child_file_id = ModelFile.build_file_id(child_name, path_pair_id)
-        plan = recovery.merge_plan(path_pair_id, root_name) if isinstance(path_pair_id, str) else None
-        # A planned merge already owns these leaves across scan generations.
-        # A per-scan batch must not start a second publication for that plan.
-        if plan is not None and batch_authority_current is not None:
+        offer = child_placement.ChildPlacementOffer.select(
+            recovery, root_name, relative_path, path_pair_id, scan_batch=batch_authority_current is not None,
+        )
+        if offer is None:
             return MoveFromStagingResult.DEFERRED
-        planned_leaf = plan.remaining.get(relative_path) if plan is not None else None
-        merge = child_placement.MergeLeafOffer(plan, planned_leaf) if plan is not None and planned_leaf is not None else None
+        scope, child_file_id, merge = offer.scope, offer.file_id, offer.merge
+        child_name = scope.child
         if merge is not None:
             assert path_pair_id is not None
-            expected_stage_source = merge.source(
-                expected_stage_source or self._child_placement_source_proof(root_name, relative_path, path_pair_id),
-            )
             stopped = partial(self.__is_explicitly_stopped, path_pair_id=path_pair_id)
-            if expected_stage_source is None or not merge.is_current(stopped):
-                recovery.finish_merge_plan(path_pair_id, merge.plan)
+            expected_stage_source = merge.bind_source(
+                recovery, path_pair_id,
+                expected_stage_source or self._child_placement_source_proof(root_name, relative_path, path_pair_id),
+                stopped,
+            )
+            if expected_stage_source is None:
                 return MoveFromStagingResult.DEFERRED
             read_remote = partial(self.__model_builder.get_remote_resume_source_identity, child_name, path_pair_id)
             batch_authority_current = partial(
                 merge.can_publish, recovery, path_pair_id, expected_stage_source, read_remote, stopped,
             )
-        scope = PlacementCommandScope(root_name, child_name, path_pair_id)
         resume = None
         if self.__is_explicitly_stopped(root_name, path_pair_id):
             resume = self.__child_resumes.authorize(
@@ -4886,6 +4864,7 @@ class Controller:
             return MoveFromStagingResult.DEFERRED
         try:
             result = MoveFromStagingResult.FAILED
+            completed_resume = None
             try:
                 if path_pair_id is not None and not getattr(self.__get_path_pair(path_pair_id), "enabled", True):
                     return MoveFromStagingResult.DEFERRED
@@ -4910,63 +4889,52 @@ class Controller:
                     )
                     if recovery.owns_reservation(child_file_id, token):
                         self.wake_process()
-                    elif resume is not None and result is MoveFromStagingResult.COMPLETED:
-                        self.__child_resumes.consume(child_file_id, resume.receipt.resume)
+                    elif resume is not None:
+                        completed_resume = resume.receipt.resume
                 elif merge is not None:
                     result = MoveFromStagingResult.DEFERRED
             except Exception:
                 result = MoveFromStagingResult.FAILED
-            self.__record_staging_child_result(child_name, path_pair_id, result)
+            self.__record_staging_child_result(scope, child_file_id, result, resume=completed_resume)
             return result
         finally:
             if not recovery.owns_reservation(child_file_id, token):
                 self._release_move_attempt(child_file_id, token)
 
     def __record_staging_child_result(
-            self, child_name: str, path_pair_id: Optional[str], result: MoveFromStagingResult,
-            *, request_active_scan: bool = True,
+            self, scope: NativeChildScope | PlacementCommandScope, child_file_id: str, result: MoveFromStagingResult,
+            *, resume: ChildResume | None = None, request_active_scan: bool = True,
     ) -> None:
-        child_file_id = ModelFile.build_file_id(child_name, path_pair_id)
-        if result in (Controller.MoveFromStagingResult.COMPLETED,
-                      Controller.MoveFromStagingResult.ALREADY_COMPLETED):
-            self.__child_retries.discard(child_file_id)
-            child_file = ModelFile(child_name, False)
-            child_file.path_pair_id = path_pair_id
-            self._record_download_completion(child_file)
-            self.__persist.downloaded_file_names.add(child_file_id)
-            self.__model_builder.set_downloaded_files(self.__persist.downloaded_file_names)
-            if result == Controller.MoveFromStagingResult.COMPLETED:
-                self.__persist.final_move_succeeded_file_names.add(child_file_id)
-                self._mark_successful_final_move_handoff(child_file_id)
-                if request_active_scan:
-                    self._mark_current_process_final_publication(child_file_id)
-                else:
-                    self.__record_current_process_final_publication(child_file_id)
-                if self.__pending_queues:
-                    root_file_id = ModelFile.build_file_id(child_name.split("/", 1)[0], path_pair_id)
-                    self.__pending_queues.record_final_folder_child(root_file_id)
-            self._sync_final_move_succeeded_files_to_model()
-            record_completion_arbitration = getattr(
-                self.__model_builder, "record_lifecycle_completion_arbitration", None,
-            )
-            hook_callable = callable(record_completion_arbitration)
-            completion_trace = CompletionTrace(getattr(self.__context, "breadcrumb_trace", None))
-            effective_gate = completion_trace.child_hook(child_file_id, "entered", hook_callable)
-            try:
-                if hook_callable:
-                    record_completion_arbitration(
-                        child_file_id,
-                        "completed" if result == Controller.MoveFromStagingResult.COMPLETED
-                        else "already_completed",
-                        self.has_current_process_final_publication(child_file),
-                    )
-            except Exception:
-                completion_trace.child_hook(child_file_id, "error", hook_callable, effective_gate)
+        if not child_placement.settle_child_result(self.__child_retries, self.__child_resumes, self.__persist,
+                                                  child_file_id, result, resume):
+            return
+        child_file = ModelFile(scope.child, False)
+        child_file.path_pair_id = scope.pair_id
+        self._record_download_completion(child_file)
+        self.__model_builder.set_downloaded_files(self.__persist.downloaded_file_names)
+        completed = result is MoveFromStagingResult.COMPLETED
+        if completed:
+            self._mark_successful_final_move_handoff(child_file_id)
+            if request_active_scan:
+                self._mark_current_process_final_publication(child_file_id)
             else:
-                completion_trace.child_hook(child_file_id, "returned", hook_callable, effective_gate)
-        elif result in (Controller.MoveFromStagingResult.FAILED,
-                        Controller.MoveFromStagingResult.CONFLICT):
-            self.__child_retries.failed(child_file_id)
+                self.__record_current_process_final_publication(child_file_id)
+            if self.__pending_queues:
+                root_file_id = ModelFile.build_file_id(scope.child.split("/", 1)[0], scope.pair_id)
+                self.__pending_queues.record_final_folder_child(root_file_id)
+        self._sync_final_move_succeeded_files_to_model()
+        record_completion_arbitration = getattr(self.__model_builder, "record_lifecycle_completion_arbitration", None)
+        hook_callable = callable(record_completion_arbitration)
+        completion_trace = CompletionTrace(getattr(self.__context, "breadcrumb_trace", None))
+        effective_gate = completion_trace.child_hook(child_file_id, "entered", hook_callable)
+        try:
+            if hook_callable:
+                record_completion_arbitration(child_file_id, "completed" if completed else "already_completed",
+                                              self.has_current_process_final_publication(child_file))
+        except Exception:
+            completion_trace.child_hook(child_file_id, "error", hook_callable, effective_gate)
+        else:
+            completion_trace.child_hook(child_file_id, "returned", hook_callable, effective_gate)
 
     def _clear_move_retry_state(self, file_id: str, *, clear_failure_marker: bool = True) -> None:
         """Retire the retry state for one completed canonical file."""

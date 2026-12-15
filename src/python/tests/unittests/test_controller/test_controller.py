@@ -11,6 +11,7 @@ from controller.root_move_retries import RootMoveRetries
 from controller.model_query import ModelReads
 from controller.queue_admission import ChildQueueGuard, LftpQueueResult
 from controller import private_observation
+from controller.placement_commands import PlacementCommandScope
 from contextlib import ExitStack, nullcontext
 import shutil
 import stat
@@ -17312,9 +17313,10 @@ class TestController(unittest.TestCase):
         controller._Controller__is_explicitly_stopped = MagicMock(return_value=False)
         controller._reserve_move_attempt = MagicMock(return_value=None)
         for pair, name in (("pair", "leaf"), ("pair", "leaf-two"), ("other", "leaf")):
+            scope = PlacementCommandScope("folder", "folder/" + name, pair)
             for _ in range(4):
                 controller._Controller__record_staging_child_result(
-                    "folder/" + name, pair, Controller.MoveFromStagingResult.FAILED,
+                    scope, ModelFile.build_file_id(scope.child, pair), Controller.MoveFromStagingResult.FAILED,
                 )
         controller._finalize_staging_child("folder", "leaf", "pair")
         controller._reserve_move_attempt.assert_not_called()

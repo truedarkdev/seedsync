@@ -1163,7 +1163,7 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
         result = try_commit(controller, attempt, expected)
         if phase == "after-native-commit" and attempt.scope == scope and result is NativeChildStep.PUBLISHED:
             persist = controller._Controller__persist
-            assert attempt.pending_projection is not None and attempt.directory_command is not None
+            assert attempt.has_projection() and attempt.directory_command is not None
             assert scope.file_id in persist.final_move_succeeded_file_names
             assert retirement_journal.read(str(marker))["phase"] == "settled"
             assert _inode_hash(final / "volume/one.bin") == observed["identity"]
@@ -2340,7 +2340,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     ("after-rename", "leaf"), ("after-rename", "parent"), ("after-rename", "damaged"),
     ("after-settled", None), ("after-rename", "held-recovery"),
     ("after-resume-retirement", None), ("after-resume-retirement", "leaf"),
-    ("after-native-commit", None), ("after-native-commit", "leaf"),
+    ("after-native-commit", None), ("after-native-commit", "leaf"), ("after-native-commit", "refresh-handoff"),
     ("owned-after-reservation", None), ("owned-after-rename", None),
     ("owned-after-rename", "root"), ("owned-after-rename", "leaf"),
 ])
@@ -2406,6 +2406,7 @@ def test_fresh_controller_recovers_only_the_exact_native_directory(tmp_path, pha
     present_at_restart = _inode_hash(physical / "volume/one.bin")
     entered, release = Event(), Event()
     native_verify = retirement_journal._native_directory_matches
+    native_handoff = retirement_journal.NativeRenameBinding.handoff
 
     def held_directory_proof(path, *args):
         if replacement == "held-recovery" and Path(path) == final and not entered.is_set():
@@ -2413,11 +2414,50 @@ def test_fresh_controller_recovers_only_the_exact_native_directory(tmp_path, pha
             assert release.wait(5)
         return native_verify(path, *args)
 
+    def held_directory_handoff(binding, *args, **kwargs):
+        if binding.path == str(marker):
+            attempt = owner.find(scope.file_id)
+            assert attempt is not None and attempt.has_projection() and not attempt.publication_confirmed
+            assert scope.file_id in controller._Controller__persist.final_move_succeeded_file_names
+            assert scope.file_id not in controller._final_moves.published
+            entered.set()
+            assert release.wait(5)
+        return native_handoff(binding, *args, **kwargs)
+
     web_fixture = None
     try:
         for scanner in scanners:
             scanner.run_init()
             scanner.run_loop()
+        if replacement == "refresh-handoff":
+            with patch.object(retirement_journal.NativeRenameBinding, "handoff", held_directory_handoff):
+                deadline = time.monotonic() + 3.0
+                while not entered.is_set() and time.monotonic() < deadline:
+                    controller.process()
+                    entered.wait(0.005)
+                assert entered.is_set()
+                generation = controller._Controller__path_pair_refresh_generation
+                controller.refresh_path_pairs(wait=False)
+                with patch.object(controller, "_Controller__replace_path_pair_runtime", return_value=None):
+                    controller.process()
+                assert controller._Controller__path_pair_refresh_generation > generation
+                assert not controller._Controller__path_pair_refresh_requested
+                release.set()
+                deadline = time.monotonic() + 3.0
+                while owner.find(scope.file_id) is not None and time.monotonic() < deadline:
+                    controller.process()
+                    time.sleep(0.005)
+                assert owner.find(scope.file_id) is None and not marker.exists()
+                assert _inode_hash(final / "volume/one.bin") == present_at_restart
+                assert _inode_hash(sibling) == untouched and not stage.exists()
+                assert scope.file_id not in controller._final_moves.published
+                persist = controller._Controller__persist
+                assert scope.file_id in persist.final_move_succeeded_file_names
+                assert scope.file_id in persist.downloaded_file_names
+                assert scope.file_id in persist.stopped_file_names
+                # The superseded attempt did not earn a new model publication or clear the prior failure.
+                assert controller._Controller__model.get_file(scope.file_id).state is ModelFile.State.MOVE_FAILED
+                return
         if replacement == "held-recovery":
             with patch.object(retirement_journal, "_native_directory_matches", held_directory_proof):
                 deadline = time.monotonic() + 2.0
