@@ -7698,8 +7698,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__persist.downloaded_timestamps,
         )
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
-    def test_update_model_keeps_downloaded_file_ids_when_new_download_completes(self, diff_models):
+    def test_update_model_keeps_downloaded_file_ids_when_new_download_completes(self):
         added_file = ModelFile("keep", False)
         added_file.path_pair_id = "movies"
         added_file.state = ModelFile.State.DOWNLOADED
@@ -7708,20 +7707,25 @@ class TestController(unittest.TestCase):
         stale_b = "[\"movies\",\"b\"]"
         self.controller._Controller__persist.downloaded_file_names = {stale_a, stale_b}
         self.controller._Controller__model_builder.has_changes.return_value = True
-        self.controller._Controller__model_builder.build_model.return_value = MagicMock()
+        live, candidate = Model(), Model()
+        for name in ("a", "b"):
+            existing = ModelFile(name, False)
+            existing.path_pair_id = "movies"
+            live.add_file(existing)
+            candidate.add_file(existing)
+        candidate.add_file(added_file)
+        self.controller._Controller__model = live
+        self.controller._Controller__model_builder.has_pending_active_transfer_delta.return_value = False
+        self.controller._Controller__model_builder.has_only_pending_active_transfer_delta.return_value = False
+        self.controller._Controller__model_builder.build_model.return_value = candidate
         self.controller._Controller__move_from_staging = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED
         )
-        self.controller._Controller__model.get_file_ids.return_value = {
-            stale_a,
-            stale_b,
-            added_file.file_id
-        }
-        self.controller._Controller__model.get_file_names.return_value = {"a", "b", "keep"}
-        diff_models.return_value = [MagicMock(change=ModelDiff.Change.ADDED, new_file=added_file)]
+        self.assertFalse(live.has_root_file(added_file.file_id))
 
         self.controller._Controller__update_model()
 
+        self.assertTrue(live.has_root_file(added_file.file_id))
         self.assertEqual(
             {stale_a, stale_b, added_file.file_id},
             self.controller._Controller__persist.downloaded_file_names
@@ -8342,8 +8346,7 @@ class TestController(unittest.TestCase):
             },
         )
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
-    def test_successful_final_move_does_not_mask_stale_destination_truncation(self, diff_models):
+    def test_successful_final_move_does_not_mask_stale_destination_truncation(self):
         completion_file_id = ModelFile.build_file_id("movie.mkv", "movies")
 
         current_model = Model()
@@ -8402,23 +8405,6 @@ class TestController(unittest.TestCase):
         self.controller._Controller__move_from_staging = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED
         )
-        diff_models.side_effect = [
-            [
-                SimpleNamespace(
-                    change=ModelDiff.Change.UPDATED,
-                    old_file=active_file,
-                    new_file=terminal_file,
-                )
-            ],
-            [
-                SimpleNamespace(
-                    change=ModelDiff.Change.UPDATED,
-                    old_file=terminal_file,
-                    new_file=stale_file,
-                )
-            ],
-        ]
-
         self.controller._Controller__update_model()
         self.controller._Controller__update_model()
 
@@ -8457,8 +8443,7 @@ class TestController(unittest.TestCase):
         self.assertFalse(stale_update.complete_local_coverage)
         self.assertEqual("stopped", Controller._model_record_visible_state(stale_update))
 
-    @patch("controller.model_updater.ModelDiffUtil.diff_models")
-    def test_successful_final_move_does_not_mask_remote_size_change(self, diff_models):
+    def test_successful_final_move_does_not_mask_remote_size_change(self):
         completion_file_id = ModelFile.build_file_id("movie.mkv", "movies")
 
         current_model = Model()
@@ -8515,23 +8500,6 @@ class TestController(unittest.TestCase):
         self.controller._Controller__move_from_staging = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED
         )
-        diff_models.side_effect = [
-            [
-                SimpleNamespace(
-                    change=ModelDiff.Change.UPDATED,
-                    old_file=active_file,
-                    new_file=terminal_file,
-                )
-            ],
-            [
-                SimpleNamespace(
-                    change=ModelDiff.Change.UPDATED,
-                    old_file=terminal_file,
-                    new_file=changed_file,
-                )
-            ],
-        ]
-
         self.controller._Controller__update_model()
         self.controller._Controller__update_model()
 

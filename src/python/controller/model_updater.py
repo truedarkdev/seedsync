@@ -18,14 +18,13 @@ import os
 import time
 from collections import Counter
 from functools import cache, partial
-from itertools import islice
+from itertools import chain, islice
 from types import SimpleNamespace
 from enum import Enum
 from threading import Lock
 from datetime import datetime, timedelta, timezone
 from typing import AbstractSet, Callable, Iterable, Mapping, Optional, Sequence, TYPE_CHECKING, cast
 
-from common import Constants
 from common.breadcrumb_trace import model_trace_enabled as _breadcrumb_effectively_enabled
 from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
 from common.breadcrumb_trace import safe_lftp_poll_correlation as _safe_lftp_status_poll_correlation
@@ -149,6 +148,8 @@ from .checkpoint_ownership import CheckpointOwnership, CheckpointScope
 from .scan import ScannerProcess, ScannerResult
 from .scan.authority import ScanToken
 from .scan.intake import (
+    ActiveScanAdmission, ProgressiveScanIntake, ScannerDrain, ScanSessionBinding, adopt_active_scan,
+    confirmed_failed_local_absences,
     current_pair_scan_cohort, scan_session_token,
 )
 from .scan.progressive import _ProgressiveScanAccumulator
@@ -157,19 +158,19 @@ from .scan.trace_targets import (
     SCAN_ROOT_LIMIT as _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT, sample_local_roots, sample_update_roots,
 )
 from .scan.final_visibility import FinalMoveVisibility
-from .scan.reconciliation import JointScanReconciler, reconcile_scan_publication
+from .scan.reconciliation import JointScanReconciler, ReconciliationIntake
 from .scan.reconciliation_trace import record_reconciliation
 from .scan.authority_trace import record_settled_scan_authority
 from .scan.publication_trace import ScanPublicationTrace
 from .scan.status_publication_trace import StatusPublication
 from .scan.publication import (
-    ScanPublicationInput, scan_generation, scan_pair_count, scan_result_final,
+    scan_generation, scan_pair_count, scan_result_final,
 )
 from .scan.scanner_process import _record_root_shape_breadcrumb, force_scan_with_caller
 from .scan.settled_publication import ScanModelCommit, ScanPublicationBaseline, SettledScanWave, publish_settled_scan
 from .scan.source_settlement import (
     OverlayScans, PairSourceAdoption, RemoteRefreshOverlay, SourceSettlementWave,
-    collect_local_root_sources, completed_pair_sources,
+    collect_local_root_sources,
 )
 from .persist_keys import model_marker_ids, model_marker_parts, stale_marker_ids
 from .startup_resume import StartupStageBinding, StartupStageReads
@@ -2372,44 +2373,14 @@ def _retire_failed_local_scan_absences(
         return
 
     roots = builder.local_source_roots_snapshot()
-    roots_by_pair: dict[Optional[str], list[SystemFile]] = {}
-    for root in roots:
-        if root.path_pair_id in namespaces:
-            roots_by_pair.setdefault(root.path_pair_id, []).append(root)
-    candidates: dict[Optional[str], set[tuple[Optional[str], str]]] = {}
-    for pair_id, (_, namespace) in namespaces.items():
-        protected = controller._partial_local_scan_protected_roots(pair_id)
-        if protected is None:
-            continue
-        protected_names = {os.path.normcase(name) for name in protected}
-        for root in roots_by_pair.get(pair_id, ()):
-            if not root.name or root.name in (".", "..") or "/" in root.name or "\\" in root.name or \
-                    accumulator.has_root_move_invalidation(pair_id, root.name):
-                continue
-            name = os.path.normcase(root.name)
-            temporary_name = name + os.path.normcase(Constants.LFTP_TEMP_FILE_SUFFIX)
-            if name in protected_names or any(candidate in namespace for candidate in (
-                name, temporary_name, name + ".lftp-pget-status", temporary_name + ".lftp-pget-status",
-            )):
-                continue
-            candidates.setdefault(pair_id, set()).add((pair_id, root.name))
-
-    retired: set[tuple[Optional[str], str]] = set()
-    if candidates:
-        # update() holds work-state ownership and has already captured the
-        # command/transfer fences. Bind the scanner floor through source
-        # adoption so a newly admitted generation cannot overtake the proof.
-        with process.root_scan_admission_lock:
-            for pair_id, pair_candidates in candidates.items():
-                generation, _ = namespaces[pair_id]
-                authority = process.root_scan_authority_snapshot(pair_id)
-                if authority is not None and authority[0] == scan.session_token and authority[2] == generation:
-                    retired.update(pair_candidates)
-            if retired:
-                builder.set_local_files([root for root in roots if (root.path_pair_id, root.name) not in retired])
-                for pair_id, root_name in retired:
-                    accumulator.prune_confirmed_local_deletion(pair_id, root_name, ())
-                    reconciler.prune_confirmed_local_deletion(pair_id, root_name, ())
+    with confirmed_failed_local_absences(
+            process, accumulator, scan, roots, controller._partial_local_scan_protected_roots,
+    ) as retired:
+        if retired:
+            builder.set_local_files([root for root in roots if (root.path_pair_id, root.name) not in retired])
+            for pair_id, root_name in retired:
+                accumulator.prune_confirmed_local_deletion(pair_id, root_name, ())
+                reconciler.prune_confirmed_local_deletion(pair_id, root_name, ())
     _record_lifecycle_scan_breadcrumb(controller, "local", scan.session_token, "failed_local_namespace_reconciled", {
         "pair_count": len(namespaces), "retired_root_count": len(retired),
     })
@@ -2517,7 +2488,8 @@ def _pop_scan_updates(controller: "Controller", side: str, process: object) -> O
 def _drain_progressive_scan_updates(
         controller: "Controller", side: str, process: ScannerProcess,
 ) -> Optional[ScannerResult]:
-    events = process.pop_results()
+    intake = ProgressiveScanIntake(process, side)
+    events = intake.events
     breadcrumb_trace = getattr(
         getattr(controller, "_Controller__context", None), "breadcrumb_trace", None,
     )
@@ -2535,8 +2507,8 @@ def _drain_progressive_scan_updates(
     # immediately with the current process.
     accumulator = _ensure_progressive_scan_state(controller, side, bind_current_session=False)
     session_token = scan_session_token(process)
-    binding_changed = accumulator.session_token != session_token
-    session_changed = accumulator.session_token is not None and binding_changed
+    binding = ScanSessionBinding(session_token, accumulator.session_token)
+    session_changed = binding.replaced
     before_details: Optional[dict[str, object]] = None
     before_authority_state: Optional[object] = None
     if trace_enabled:
@@ -2546,17 +2518,11 @@ def _drain_progressive_scan_updates(
     if session_changed:
         setattr(controller, "_Controller__progressive_scan_session_changed", True)
         setattr(controller, "_Controller__progressive_{}_scan_session_changed".format(side), True)
-    accumulator.set_session_token(session_token)
-    guard_native_child_scan = getattr(controller, "_guard_native_child_local_scan", None)
-    if side == "local" and callable(guard_native_child_scan):
-        guarded_events = guard_native_child_scan(process, events)
-        if isinstance(guarded_events, list):
-            events = guarded_events
-    path_pairs_by_id = getattr(controller, "_Controller__path_pairs_by_id", {})
-    configured_path_pair_ids = (
-        set(path_pairs_by_id) if isinstance(path_pairs_by_id, dict) else None
-    )
-    if root_shape_trace_enabled and events:
+    def read_configured_pairs() -> Optional[set[str]]:
+        bindings = getattr(controller, "_Controller__path_pairs_by_id", {})
+        return set(bindings) if isinstance(bindings, dict) else None
+
+    def record_ingress(events: list[ScannerResult]) -> None:
         event_generations = [
             int(getattr(event, "generation", 0)) for event in events
             if isinstance(getattr(event, "generation", None), int)
@@ -2577,24 +2543,25 @@ def _drain_progressive_scan_updates(
             phase="accumulator_ingress",
             flow_id="scan-accumulator:{}".format(side),
         )
-    terminal_selected = private_observation.terminal_target()
-    final_sources = getattr(controller, "_final_presentation_sources", None)
 
-    result = accumulator.apply(
-        events,
-        configured_path_pair_ids,
-        scan_marker_trace_enabled=scan_marker_trace_enabled,
-        scan_marker_session_reset=session_changed,
-        root_shape_trace_enabled=root_shape_trace_enabled,
-        terminal_observer=private_observation.scan_observer(side, terminal_selected),
-        authoritative_pair_observer=final_sources.retire_after_local_scan if side == "local" and final_sources else None,
+    terminal_selected = None
+
+    def read_terminal_observer():
+        nonlocal terminal_selected
+        terminal_selected = private_observation.terminal_target()
+        return private_observation.scan_observer(side, terminal_selected)
+
+    guard = getattr(controller, "_guard_native_child_local_scan", None)
+    final_sources = getattr(controller, "_final_presentation_sources", None)
+    result = intake.apply(
+        accumulator, binding, read_configured_pairs,
+        local_guard=guard if callable(guard) else None,
+        record_ingress=record_ingress if root_shape_trace_enabled else None,
+        marker_trace=scan_marker_trace_enabled, root_trace=root_shape_trace_enabled,
+        terminal_observer=read_terminal_observer,
+        local_pair_observer=final_sources.retire_after_local_scan if side == "local" and final_sources else None,
     )
-    # Stage digests after applying queued authority. The scanner retains these
-    # hints across admissions, so an idle tick has nothing to republish.
-    if side == "remote" and (events or binding_changed):
-        process.set_accepted_root_fingerprints(
-            accumulator.accepted_root_fingerprints() if accumulator.session_token == session_token else {},
-        )
+    events = intake.events
     if terminal_selected is not None:
         with private_observation.observe_phase(terminal_selected[0], "terminal_regular_admission"):
             target, selected_pair, selected_name = terminal_selected
@@ -3949,17 +3916,21 @@ class ModelUpdater:
         final_sources = getattr(controller, "_final_presentation_sources", None)
         if final_sources is not None:
             final_sources.synchronize()
-        latest_remote_scan = _pop_scan_updates(controller, "remote", controller._Controller__remote_scan_process)
-        latest_local_scan = _pop_scan_updates(controller, "local", controller._Controller__local_scan_process)
-        if self.__final_folder_presentations and self.__final_folder_presentations.retire(
-            local_move_scans(), self._completed_folder_move_binding,
-        ):
-            # Fresh Local can match the pre-move partial scan. Render it even
-            # when the scanner comparison would otherwise be a no-op.
-            model_builder.request_rebuild()
-        private_observation.record_scan(latest_remote_scan, "remote")
-        private_observation.record_scan(latest_local_scan)
-        latest_active_scan = controller._Controller__active_scan_process.pop_latest_result()
+
+        def sources_drained(remote: Optional[ScannerResult], local: Optional[ScannerResult]) -> None:
+            if self.__final_folder_presentations and self.__final_folder_presentations.retire(
+                local_move_scans(), self._completed_folder_move_binding,
+            ):
+                # Fresh Local can match the pre-move partial scan.
+                model_builder.request_rebuild()
+            private_observation.record_scan(remote, "remote")
+            private_observation.record_scan(local)
+
+        drained = ScannerDrain.take(
+            lambda side: _pop_scan_updates(controller, side, getattr(controller, f"_Controller__{side}_scan_process")),
+            lambda: controller._Controller__active_scan_process.pop_latest_result(), sources_drained=sources_drained,
+        )
+        latest_remote_scan, latest_local_scan, latest_active_scan = drained.remote, drained.local, drained.active
         try:
             selected = private_observation.terminal_target()
         except Exception:
@@ -3978,38 +3949,34 @@ class ModelUpdater:
                     "failed": bool(getattr(latest_active_scan, "failed", False)),
                     "observation": sidecar,
                 }, deduplicate=True)
-        progressive_mode = bool(getattr(controller, "_Controller__progressive_joint_mode", False)) or \
-            bool(getattr(latest_remote_scan, "is_progress", False)) or \
-            bool(getattr(latest_local_scan, "is_progress", False))
-        progressive_scan_event_arrived = latest_remote_scan is not None or latest_local_scan is not None
+        session_replaced = bool(getattr(controller, "_Controller__progressive_scan_session_changed", False))
+        prior_reconciler = getattr(controller, "_Controller__progressive_joint_reconciler", None)
+        scan_intake = ReconciliationIntake.observe(
+            drained, getattr(controller, "_Controller__progressive_local_scan_state", None),
+            getattr(controller, "_Controller__progressive_remote_scan_state", None),
+            prior_reconciler=prior_reconciler,
+            progressive=bool(getattr(controller, "_Controller__progressive_joint_mode", False)),
+            authoritative=bool(getattr(controller, "_Controller__progressive_joint_authoritative", False)),
+            first_published=bool(getattr(controller, "_Controller__progressive_joint_first_publication", False)),
+            session_replaced=session_replaced,
+        )
+        progressive_mode, progressive_scan_event_arrived = scan_intake.progressive, drained.source_arrived
         if progressive_mode:
             controller._Controller__progressive_joint_mode = True
-        if getattr(controller, "_Controller__progressive_scan_session_changed", False):
-            controller._Controller__progressive_joint_authoritative = False
-            controller._Controller__progressive_joint_first_publication = False
+            if scan_intake.reconciler is not prior_reconciler:
+                controller._Controller__progressive_joint_reconciler = scan_intake.reconciler
+        if session_replaced:
+            controller._Controller__progressive_joint_authoritative = scan_intake.authoritative
+            controller._Controller__progressive_joint_first_publication = scan_intake.first_published
             controller._active_demand.await_status()
-        joint_reconciler = getattr(controller, "_Controller__progressive_joint_reconciler", None)
-        if progressive_mode and not isinstance(joint_reconciler, JointScanReconciler):
-            joint_reconciler = JointScanReconciler()
-            controller._Controller__progressive_joint_reconciler = joint_reconciler
-
-        local_scan_input = ScanPublicationInput.observe(
-            latest_local_scan, getattr(controller, "_Controller__progressive_local_scan_state", None),
-            progressive=progressive_mode,
-        )
-        remote_scan_input = ScanPublicationInput.observe(
-            latest_remote_scan, getattr(controller, "_Controller__progressive_remote_scan_state", None),
-            progressive=progressive_mode,
-        )
-        joint_authoritative = bool(getattr(controller, "_Controller__progressive_joint_authoritative", False))
+        joint_reconciler = scan_intake.reconciler if progressive_mode else prior_reconciler
+        local_scan_input, remote_scan_input = scan_intake.local, scan_intake.remote
         if progressive_mode and progressive_scan_event_arrived:
             revoke_saved_progress = getattr(controller, "_revoke_changed_saved_folder_queue_progress", None)
             if callable(revoke_saved_progress) and (_pending_queue_attempts(controller) or (
                     isinstance(model_builder, ModelBuilder) and model_builder.has_startup_folder_final_progress())):
-                for side, result in (("local", latest_local_scan), ("remote", latest_remote_scan)):
-                    accumulator = getattr(controller, f"_Controller__progressive_{side}_scan_state", None)
-                    if result is not None and isinstance(accumulator, _ProgressiveScanAccumulator):
-                        revoke_saved_progress(accumulator.committed_changed_keys())
+                for keys in scan_intake.changed_source_keys():
+                    revoke_saved_progress(keys)
 
         @cache
         def current_local_scan_root_targets() -> tuple[tuple[str, Optional[str]], ...]:
@@ -4030,16 +3997,17 @@ class ModelUpdater:
         progressive_source_buckets_adopted = False
         progressive_unknown_before_event = set(scan_publication_before.local_unknown)
         progressive_unknown_after_event = set(progressive_unknown_before_event)
-        # Idle authoritative turns need no source walk or exclusion filtering.
-        scan = reconcile_scan_publication(
-            joint_reconciler if progressive_mode else None, local_scan_input, remote_scan_input,
-            set(getattr(controller, "_Controller__path_pairs_by_id", {})) or {None},
-            controller._transfer_settings.exclude_patterns if progressive_mode and (
-                progressive_scan_event_arrived or not joint_authoritative
-            ) else "",
-            authoritative=joint_authoritative,
-            first_published=bool(getattr(controller, "_Controller__progressive_joint_first_publication", False)),
-            pair_delta=callable(getattr(type(model_builder), "build_authoritative_pair_roots", None)),
+        replace_pair_sources = None
+        render_pair_sources = None
+        if progressive_mode and callable(getattr(type(model_builder), "replace_completed_pair_sources_for_full_rebuild", None)):
+            replace_pair_sources = getattr(model_builder, "replace_completed_pair_sources_for_full_rebuild", None)
+            # A scoped result needs a scope-preserving source fallback if rendering declines it.
+            if callable(replace_pair_sources) and callable(getattr(type(model_builder), "build_authoritative_pair_roots", None)):
+                render_pair_sources = getattr(model_builder, "build_authoritative_pair_roots", None)
+        scan = scan_intake.reconcile(
+            set(getattr(controller, "_Controller__path_pairs_by_id", {})),
+            lambda: controller._transfer_settings.exclude_patterns,
+            pair_delta=callable(render_pair_sources),
         )
         scan_plan, scoped_final_pair_ids = scan.plan, scan.selected_pairs
         joint_local_files, joint_remote_files, joint_unknown_local_ids = scan.local_files, scan.remote_files, scan.unknown
@@ -4743,7 +4711,7 @@ class ModelUpdater:
         pair_source_adoptions: dict[Optional[str], PairSourceAdoption] = {}
 
         staged_pair_build: Optional[_AuthoritativePairBuild] = None
-        defer_pair_render = False
+        finish_pair_render = None
         authoritative_pair_fallback_reason: Optional[str] = None
         added_local_source_pair = None
         local_source_render_waiting = False
@@ -4941,170 +4909,72 @@ class ModelUpdater:
                 unknown_before_setter = set(unknown_snapshotter()) if callable(unknown_snapshotter) else set()
                 setter_unknown_local(unknown_local_ids)
                 unknown_overlay_changed = unknown_before_setter != set(unknown_local_ids)
-        if progressive_mode and joint_reconciler is not None:
-            # A lossless full-pair completion owns that side's source bucket
-            # independently of sibling-pair finality. The result's completed
-            # IDs are per-drain; intersecting them with accumulator authority
-            # and the exact process token prevents stale or partial scans from
-            # replacing either side. An absent side is preserved by Builder.
-            if not scan_plan.final:
-                local_pair_replacer = getattr(
-                    model_builder, "replace_completed_pair_sources_for_full_rebuild", None,
+        unknown_snapshotter = getattr(model_builder, "unknown_local_path_pair_ids_snapshot", None)
+        source_plan = scan_intake.source_plan(
+            scan, waiting=local_source_render_waiting, replace_completed=callable(replace_pair_sources),
+            read_session=partial(_current_scan_session_token, controller),
+            read_unknown=unknown_snapshotter if callable(unknown_snapshotter) else None,
+        )
+        scoped = source_plan.scoped
+        if scoped is not None:
+            assert callable(render_pair_sources) and scoped.local is not None and scoped.remote is not None
+            try:
+                target_ids = {
+                    file_id for (_, target_pair, _), file_id in pending_completions.snapshot().targets.items()
+                    if target_pair == scoped.pair_id
+                }
+                target_ids.update(ModelFile.build_file_id(file.name, scoped.pair_id) for file in chain(scoped.local, scoped.remote))
+                diagnostic_ids = diagnostic_target_root_ids(target_ids)
+                build_kwargs = {"diagnostic_target_root_ids": diagnostic_ids} if diagnostic_ids else {}
+                if latest_active_scan is not None and callable(getattr(type(model_builder), "render_authoritative_pair_if_current", None)):
+                    finish_pair_render = model_builder.render_authoritative_pair_if_current
+                    build_kwargs["defer_render"] = True
+                staged_pair_build = render_pair_sources(
+                    scoped.pair_id, scoped.local, scoped.remote, scoped.unknown_local, **build_kwargs,
                 )
-                local_pair_replacer_capable = callable(getattr(
-                    type(model_builder), "replace_completed_pair_sources_for_full_rebuild", None,
-                ))
-                unknown_snapshotter = getattr(
-                    model_builder, "unknown_local_path_pair_ids_snapshot", None,
-                )
-                if local_pair_replacer_capable and callable(local_pair_replacer):
-                    local_sources = completed_pair_sources(
-                        latest_local_scan, local_accumulator, _current_scan_session_token(controller, "local"),
-                    ) if callable(unknown_snapshotter) else {}
-                    unknown_after_local = set(unknown_snapshotter()) - (local_sources.keys() - joint_unknown_local_ids) \
-                        if local_sources else None
-                    remote_sources = completed_pair_sources(
-                        latest_remote_scan,
-                        getattr(controller, "_Controller__progressive_remote_scan_state", None),
-                        _current_scan_session_token(controller, "remote"),
-                    )
-                    for pair_id in local_sources.keys() | remote_sources.keys():
-                        local_source, remote_source = local_sources.get(pair_id), remote_sources.get(pair_id)
-                        local_pair_replacer(
-                            pair_id, local_source.roots if local_source is not None else None,
-                            remote_source.roots if remote_source is not None else None,
-                            unknown_after_local if local_source is not None else None,
-                        )
-                        pair_source_adoptions[pair_id] = PairSourceAdoption(
-                            local_source.token if local_source is not None else None,
-                            remote_source.token if remote_source is not None else None,
-                        )
-            if scan_plan.allowed and not local_source_render_waiting:
-                if scan_plan.final:
-                    # A later completed progressive scan can replace exactly
-                    # one pair.  Stage that source replacement here; actual
-                    # mutation/adoption occurs beside model publication below.
-                    # Any uncertain shape retains the existing whole-source
-                    # setters and global rebuild path.
-                    pair_delta_builder = getattr(model_builder, "build_authoritative_pair_roots", None)
-                    # ``MagicMock`` fabricates arbitrary callable attributes;
-                    # require a declared class capability so tests and legacy
-                    # adapters retain the conservative whole-source path.
-                    pair_delta_capable = callable(getattr(
-                        type(model_builder), "build_authoritative_pair_roots", None
-                    ))
-                    defer_pair_render = latest_active_scan is not None and callable(getattr(
-                        type(model_builder), "render_authoritative_pair_if_current", None
-                    ))
-                    if scoped_final_pair_ids and pair_delta_capable and callable(pair_delta_builder):
-                        # Scoped reconciliation above is admitted only for a singleton final.
-                        pair_id, = scoped_final_pair_ids
-                        pair_local_sources = [file for file in joint_local_files if file.path_pair_id == pair_id]
-                        pair_remote_sources = [file for file in joint_remote_files if file.path_pair_id == pair_id]
-                        try:
-                            pair_target_ids = {
-                                file_id for (_, target_pair, _), file_id in pending_completions.snapshot().targets.items()
-                                if target_pair == pair_id
-                            }
-                            pair_target_ids.update(
-                                ModelFile.build_file_id(file.name, pair_id)
-                                for file in pair_local_sources + pair_remote_sources
-                            )
-                            pair_diagnostic_ids = diagnostic_target_root_ids(pair_target_ids)
-                            pair_build_kwargs = {"diagnostic_target_root_ids": pair_diagnostic_ids} \
-                                if pair_diagnostic_ids else {}
-                            if defer_pair_render:
-                                pair_build_kwargs["defer_render"] = True
-                            staged_pair_build = pair_delta_builder(
-                                pair_id, pair_local_sources, pair_remote_sources, joint_unknown_local_ids,
-                                **pair_build_kwargs,
-                            )
-                        except Exception:
-                            staged_pair_build = None
-                        if staged_pair_build is None:
-                            authoritative_pair_fallback_reason = CANDIDATE_PAIR_FALLBACK_REASON_EXCEPTION
-                            pair_fallback_replacer = getattr(
-                                model_builder, "replace_completed_pair_sources_for_full_rebuild", None,
-                            )
-                            if callable(pair_fallback_replacer):
-                                pair_fallback_replacer(
-                                    pair_id, pair_local_sources, pair_remote_sources, joint_unknown_local_ids,
-                                )
-                            else:
-                                # A legacy builder retains its whole-source adapter.
-                                _run_local_root_proof_writer(
-                                    controller, model_builder, "set_local_files", "progressive_pair_fallback",
-                                    lambda: model_builder.set_local_files(joint_local_files),
-                                    target_ids=lambda: diagnostic_target_root_ids(
-                                        (ModelFile.build_file_id(file.name, file.path_pair_id) for file in joint_local_files),
-                                        root_proof=True,
-                                    ),
-                                )
-                                model_builder.set_remote_files(joint_remote_files)
-                            progressive_source_buckets_adopted = True
-                    else:
-                        _run_local_root_proof_writer(
-                            controller, model_builder, "set_local_files", "progressive_joint_no_delta",
-                            lambda: model_builder.set_local_files(joint_local_files),
-                            target_ids=lambda: diagnostic_target_root_ids(
-                                (ModelFile.build_file_id(file.name, file.path_pair_id) for file in joint_local_files),
-                                root_proof=True,
-                            ),
-                        )
-                        model_builder.set_remote_files(joint_remote_files)
-                        progressive_source_buckets_adopted = True
-                        inventory_completion = getattr(model_builder, "record_local_inventory_completion", None)
-                        if callable(inventory_completion):
-                            # Multi-pair progressive finals intentionally use
-                            # the established whole-source publication path.
-                            # ``scoped_final_pair_ids`` is only populated for
-                            # the single-pair delta transaction, so using it
-                            # here stranded every completed inventory at
-                            # scanning despite authoritative local sources.
-                            # Local and remote progressive scanners complete
-                            # independently.  A remote-only final tick still
-                            # reconciles against the local accumulator's
-                            # standing authority, so the current local event
-                            # can legitimately be absent here.
-                            local_accumulator = getattr(
-                                controller, "_Controller__progressive_local_scan_state", None
-                            )
-                            completed_inventory_ids = local_accumulator.completed_pairs() \
-                                if isinstance(local_accumulator, _ProgressiveScanAccumulator) else set(
-                                    getattr(latest_local_scan, "completed_path_pair_ids", set())
-                                ) if latest_local_scan is not None else set()
-                            inventory_snapshotter = getattr(
-                                model_builder, "local_library_inventory_snapshot", None,
-                            )
-                            if callable(inventory_snapshotter):
-                                inventory_snapshot = inventory_snapshotter()
-                                inventory_by_pair = inventory_snapshot[1] \
-                                    if isinstance(inventory_snapshot, tuple) and len(inventory_snapshot) == 2 and \
-                                    isinstance(inventory_snapshot[1], dict) else {}
-                                completed_inventory_ids = {
-                                    path_pair_id for path_pair_id in completed_inventory_ids
-                                    if getattr(inventory_by_pair.get(path_pair_id), "state", None) != "up_to_date"
-                                }
-                            inventory_completion(completed_inventory_ids)
-                if scan_plan.first_partial:
-                    controller._Controller__progressive_joint_first_publication = True
-            if scan_plan.final:
-                controller._Controller__last_local_reconciliation_healthy = True
-                controller._Controller__last_remote_reconciliation_healthy = True
-                controller._Controller__progressive_joint_first_publication = True
-                controller._Controller__progressive_joint_authoritative = True
-        if local_noop_inventory_completion_ids:
+            except Exception:
+                staged_pair_build = None
+            if staged_pair_build is None:
+                authoritative_pair_fallback_reason = CANDIDATE_PAIR_FALLBACK_REASON_EXCEPTION
+        for change in source_plan.pair_changes(staged_pair_build is not None):
+            assert callable(replace_pair_sources)
+            replace_pair_sources(change.pair_id, change.local, change.remote, change.unknown_local)
+            if change.adoption is None:
+                progressive_source_buckets_adopted = True
+            else:
+                pair_source_adoptions[change.pair_id] = change.adoption
+        inventory_completion = None
+        if source_plan.whole:
+            _run_local_root_proof_writer(
+                controller, model_builder, "set_local_files", "progressive_joint_no_delta",
+                lambda: model_builder.set_local_files(joint_local_files),
+                target_ids=lambda: diagnostic_target_root_ids(
+                    (ModelFile.build_file_id(file.name, file.path_pair_id) for file in joint_local_files), root_proof=True,
+                ),
+            )
+            model_builder.set_remote_files(joint_remote_files)
+            progressive_source_buckets_adopted = True
             inventory_completion = getattr(model_builder, "record_local_inventory_completion", None)
             if callable(inventory_completion):
+                inventory_snapshotter = getattr(model_builder, "local_library_inventory_snapshot", None)
+                inventory_completion(source_plan.pending_inventory(inventory_snapshotter() if callable(inventory_snapshotter) else None))
+        if source_plan.first_published:
+            controller._Controller__progressive_joint_first_publication = True
+        if source_plan.authoritative:
+            controller._Controller__last_local_reconciliation_healthy = True
+            controller._Controller__last_remote_reconciliation_healthy = True
+            controller._Controller__progressive_joint_authoritative = True
+        if local_noop_inventory_completion_ids:
+            if not source_plan.whole:
+                inventory_completion = getattr(model_builder, "record_local_inventory_completion", None)
+            if callable(inventory_completion):
                 inventory_completion(local_noop_inventory_completion_ids)
-        def reconciled_pair_ids(side: str, observation: ScanPublicationInput) -> Optional[set[str | None]]:
-            return observation.reconciled_pairs(
-                getattr(controller, f"_Controller__reconciled_{side}_path_pair_ids", ()), progressive=progressive_mode,
-                session_changed=bool(getattr(controller, f"_Controller__progressive_{side}_scan_session_changed", False)),
-            )
-
-        local_reconciled_ids = reconciled_pair_ids("local", local_scan_input)
-        remote_reconciled_ids = reconciled_pair_ids("remote", remote_scan_input)
+        local_reconciled_ids, remote_reconciled_ids = scan_intake.reconciled_pairs(
+            getattr(controller, "_Controller__reconciled_local_path_pair_ids", ()),
+            getattr(controller, "_Controller__reconciled_remote_path_pair_ids", ()),
+            local_replaced=bool(getattr(controller, "_Controller__progressive_local_scan_session_changed", False)),
+            remote_replaced=bool(getattr(controller, "_Controller__progressive_remote_scan_session_changed", False)),
+        )
         if local_reconciled_ids is not None or remote_reconciled_ids is not None:
             recorder = getattr(controller, "_record_path_pair_reconciliation", None)
             if callable(recorder):
@@ -5128,34 +4998,22 @@ class ModelUpdater:
             persisted_floors_setter(persisted_display_floors)
         if latest_active_scan is not None:
             record_scan_result_attribution("active", latest_active_scan)
-            raw_active_scan_files = list(latest_active_scan.files)
-            active_scan_files, handoff_suppressed_file_ids = controller._final_moves.active_roots(
-                raw_active_scan_files, failed=bool(getattr(latest_active_scan, "failed", False)),
-            )
-            if active_scan_trace_enabled:
-                def record_active_scan_setter_outcome(succeeded: bool) -> None:
-                    _record_active_scan_adoption_join(
-                        controller, latest_active_scan,
-                        pre_poll_targets=pre_poll_active_scan_targets,
-                        pre_poll_targets_incomplete=pre_poll_active_scan_targets_incomplete,
-                        pending_targets=pending_completions.snapshot().entries,
-                        active_files=active_scan_files,
-                        setter_succeeded=succeeded,
-                        poll_correlation=lftp_status_poll_correlation,
-                        raw_active_files=raw_active_scan_files,
-                        handoff_file_ids=handoff_suppressed_file_ids,
-                        current_process_final_file_ids=controller._final_moves.published,
-                    )
+            def record_active_scan_setter_outcome(admission: ActiveScanAdmission, succeeded: bool) -> None:
+                _record_active_scan_adoption_join(
+                    controller, latest_active_scan,
+                    pre_poll_targets=pre_poll_active_scan_targets,
+                    pre_poll_targets_incomplete=pre_poll_active_scan_targets_incomplete,
+                    pending_targets=pending_completions.snapshot().entries,
+                    active_files=admission.visible, setter_succeeded=succeeded,
+                    poll_correlation=lftp_status_poll_correlation,
+                    raw_active_files=admission.raw, handoff_file_ids=admission.suppressed,
+                    current_process_final_file_ids=controller._final_moves.published,
+                )
 
-                try:
-                    model_builder.set_active_files(active_scan_files)
-                except Exception:
-                    record_active_scan_setter_outcome(False)
-                    raise
-                else:
-                    record_active_scan_setter_outcome(True)
-            else:
-                model_builder.set_active_files(active_scan_files)
+            adopt_active_scan(
+                latest_active_scan, controller._final_moves, model_builder.set_active_files,
+                observe=record_active_scan_setter_outcome if active_scan_trace_enabled else None,
+            )
             accept_display_scan = getattr(controller, "_accept_ordinary_stop_display_scan", None)
             if callable(accept_display_scan):
                 accept_display_scan(latest_active_scan)
@@ -5716,8 +5574,8 @@ class ModelUpdater:
 
             if pair_safe:
                 try:
-                    if defer_pair_render:
-                        model_builder.render_authoritative_pair_if_current(pair_build)
+                    if finish_pair_render is not None:
+                        finish_pair_render(pair_build)
                     with _ModelUpdateTimedModelLock(
                             controller._Controller__model_lock, diagnostics,
                             controller, lftp_status_poll_correlation,

@@ -1,13 +1,15 @@
 """Reconcile Local and Remote scanner authority independently of rendering."""
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, replace
 
 from common.exclude_patterns import filter_excluded_files
 from system import SystemFile
 
-from .authority import PairId
+from .authority import PairId, ScanSide
+from .intake import ScannerDrain
 from .publication import JointScanPublication, ScanPublicationInput, plan_joint_scan_publication
+from .source_settlement import PairSourceAdoption, completed_pair_sources
 
 
 RootKey = tuple[PairId, str]
@@ -55,6 +57,134 @@ class ReconciledScan:
         eligible_pairs = (self.local.incomplete & self.remote.completed) - self.remote.incomplete
         return {key for key in self.local_touched
                 if key[0] in eligible_pairs and key[0] not in adopted_pairs and self.local.authority.get(key) is not None}
+
+
+@dataclass(frozen=True, slots=True)
+class PairSourceChange:
+    pair_id: PairId
+    local: list[SystemFile] | None
+    remote: list[SystemFile] | None
+    unknown_local: set[PairId] | None
+    adoption: PairSourceAdoption | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SourceReconciliationPlan:
+    completed: tuple[PairSourceChange, ...] = ()
+    scoped: PairSourceChange | None = None
+    whole: bool = False
+    first_published: bool = False
+    authoritative: bool = False
+    completed_inventory: frozenset[PairId] = frozenset()
+
+    def pair_changes(self, scoped_rendered: bool) -> tuple[PairSourceChange, ...]:
+        if self.scoped is not None and not scoped_rendered:
+            return (self.scoped,)
+        return self.completed
+
+    def pending_inventory(self, snapshot: object) -> set[PairId]:
+        by_pair = snapshot[1] if isinstance(snapshot, tuple) and len(snapshot) == 2 and isinstance(snapshot[1], dict) else {}
+        return {pair for pair in self.completed_inventory if getattr(by_pair.get(pair), "state", None) != "up_to_date"}
+
+
+@dataclass(frozen=True, slots=True)
+class ReconciliationIntake:
+    """Bind one drained wave to its standing authority before reconciliation."""
+
+    local: ScanPublicationInput
+    remote: ScanPublicationInput
+    reconciler: "JointScanReconciler | None"
+    authoritative: bool
+    first_published: bool
+
+    @classmethod
+    def observe(
+            cls, drain: ScannerDrain, local_evidence: object, remote_evidence: object, *,
+            prior_reconciler: object, progressive: bool, authoritative: bool, first_published: bool,
+            session_replaced: bool,
+    ) -> "ReconciliationIntake":
+        progressive = progressive or bool(getattr(drain.local, "is_progress", False)) or bool(
+            getattr(drain.remote, "is_progress", False),
+        )
+        reconciler = None
+        if progressive:
+            reconciler = prior_reconciler if isinstance(prior_reconciler, JointScanReconciler) else JointScanReconciler()
+        return cls(
+            ScanPublicationInput.observe(drain.local, local_evidence, progressive=progressive),
+            ScanPublicationInput.observe(drain.remote, remote_evidence, progressive=progressive),
+            reconciler, authoritative and not session_replaced, first_published and not session_replaced,
+        )
+
+    @property
+    def progressive(self) -> bool:
+        return self.reconciler is not None
+
+    def changed_source_keys(self) -> Iterator[set[RootKey]]:
+        if self.progressive:
+            for side in (self.local, self.remote):
+                if side.result is not None and side.accumulator is not None:
+                    yield side.accumulator.committed_changed_keys()
+
+    def reconcile(
+            self, enabled_pairs: set[PairId], read_excludes: Callable[[], str], *, pair_delta: bool,
+    ) -> ReconciledScan:
+        # Idle authoritative turns need no source walk or exclusion filtering.
+        excludes = read_excludes() if self.progressive and (
+            self.local.result is not None or self.remote.result is not None or not self.authoritative
+        ) else ""
+        return reconcile_scan_publication(
+            self.reconciler, self.local, self.remote, enabled_pairs or {None}, excludes,
+            authoritative=self.authoritative, first_published=self.first_published, pair_delta=pair_delta,
+        )
+
+    def source_plan(
+            self, scan: ReconciledScan, *, waiting: bool, replace_completed: bool,
+            read_session: Callable[[ScanSide], str | None], read_unknown: Callable[[], Collection[PairId]] | None,
+    ) -> SourceReconciliationPlan:
+        if not self.progressive:
+            return SourceReconciliationPlan()
+        plan = scan.plan
+        ready = plan.allowed and not waiting
+        if not plan.final:
+            completed = []
+            if replace_completed:
+                local = completed_pair_sources(self.local.result, self.local.accumulator, read_session("local")) \
+                    if read_unknown is not None else {}
+                unknown = set(read_unknown()) - (local.keys() - scan.unknown) if local and read_unknown is not None else None
+                remote = completed_pair_sources(self.remote.result, self.remote.accumulator, read_session("remote"))
+                for pair_id in local.keys() | remote.keys():
+                    local_source, remote_source = local.get(pair_id), remote.get(pair_id)
+                    completed.append(PairSourceChange(
+                        pair_id, local_source.roots if local_source is not None else None,
+                        remote_source.roots if remote_source is not None else None,
+                        unknown if local_source is not None else None,
+                        PairSourceAdoption(local_source.token if local_source is not None else None,
+                                           remote_source.token if remote_source is not None else None),
+                    ))
+            return SourceReconciliationPlan(completed=tuple(completed), first_published=ready and plan.first_partial)
+        if not ready:
+            return SourceReconciliationPlan(first_published=True, authoritative=True)
+        if scan.selected_pairs:
+            pair_id, = scan.selected_pairs
+            scoped = PairSourceChange(
+                pair_id, [file for file in scan.local_files if file.path_pair_id == pair_id],
+                [file for file in scan.remote_files if file.path_pair_id == pair_id], scan.unknown,
+            )
+            return SourceReconciliationPlan(scoped=scoped, first_published=True, authoritative=True)
+        # A Remote-only final can settle inventory against standing Local coverage.
+        completed_inventory = self.local.accumulator.completed_pairs() if self.local.accumulator is not None else \
+            getattr(self.local.result, "completed_path_pair_ids", ())
+        return SourceReconciliationPlan(whole=True, first_published=True, authoritative=True,
+                                        completed_inventory=frozenset(completed_inventory))
+
+    def reconciled_pairs(
+            self, previous_local: Collection[PairId], previous_remote: Collection[PairId], *,
+            local_replaced: bool, remote_replaced: bool,
+    ) -> tuple[set[PairId] | None, set[PairId] | None]:
+        return (
+            self.local.reconciled_pairs(previous_local, progressive=self.progressive, session_changed=local_replaced),
+            self.remote.reconciled_pairs(previous_remote, progressive=self.progressive, session_changed=remote_replaced),
+        )
 
 
 def _unknown_pairs(local: ScanSideState, remote: ScanSideState, enabled: set[PairId]) -> set[PairId]:

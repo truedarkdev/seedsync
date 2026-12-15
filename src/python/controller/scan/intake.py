@@ -2,11 +2,156 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+import os
+
+from common import Constants
+from system import SystemFile
 
 from .authority import PairId, ScanSide, ScanToken, token_parts
+from .final_visibility import FinalMoveVisibility
 from .progressive import _ProgressiveScanAccumulator
 from .scanner_process import ScannerProcess, ScannerResult
+
+
+@dataclass(frozen=True, slots=True)
+class ScanSessionBinding:
+    session: str | None
+    previous: str | None
+
+    @property
+    def replaced(self) -> bool:
+        return self.previous is not None and self.previous != self.session
+
+
+class ProgressiveScanIntake:
+    """Drain one scanner and admit its results against one bound accumulator."""
+
+    def __init__(self, process: ScannerProcess, side: ScanSide) -> None:
+        self.process, self.side = process, side
+        self.events = process.pop_results()
+
+    def apply(
+            self, accumulator: _ProgressiveScanAccumulator, binding: ScanSessionBinding,
+            read_configured_pairs: Callable[[], set[str] | None], *,
+            local_guard: Callable[[ScannerProcess, list[ScannerResult]], object] | None = None,
+            record_ingress: Callable[[list[ScannerResult]], None] | None = None,
+            marker_trace: bool = False, root_trace: bool = False,
+            terminal_observer: Callable[[], Callable | None] | None = None,
+            local_pair_observer: Callable[[PairId, object, set[str]], None] | None = None,
+    ) -> ScannerResult | None:
+        accumulator.set_session_token(binding.session)
+        if self.side == "local" and local_guard is not None:
+            guarded = local_guard(self.process, self.events)
+            if isinstance(guarded, list):
+                self.events = guarded
+        configured_pairs = read_configured_pairs()
+        if record_ingress is not None and self.events:
+            record_ingress(self.events)
+        result = accumulator.apply(
+            self.events, configured_pairs, scan_marker_trace_enabled=marker_trace,
+            scan_marker_session_reset=binding.replaced, root_shape_trace_enabled=root_trace,
+            terminal_observer=terminal_observer() if terminal_observer is not None else None,
+            authoritative_pair_observer=local_pair_observer if self.side == "local" else None,
+        )
+        if self.side == "remote" and (self.events or binding.previous != binding.session):
+            self.process.set_accepted_root_fingerprints(
+                accumulator.accepted_root_fingerprints() if accumulator.session_token == binding.session else {},
+            )
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class ScannerDrain:
+    remote: ScannerResult | None
+    local: ScannerResult | None
+    active: ScannerResult | None
+
+    @classmethod
+    def take(
+            cls, drain_side: Callable[[ScanSide], ScannerResult | None], drain_active: Callable[[], ScannerResult | None], *,
+            sources_drained: Callable[[ScannerResult | None, ScannerResult | None], None],
+    ) -> ScannerDrain:
+        remote = drain_side("remote")
+        local = drain_side("local")
+        sources_drained(remote, local)
+        return cls(remote, local, drain_active())
+
+    @property
+    def source_arrived(self) -> bool:
+        return self.local is not None or self.remote is not None
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveScanAdmission:
+    raw: list[SystemFile]
+    visible: list[SystemFile]
+    suppressed: set[str]
+
+
+def adopt_active_scan(
+        result: ScannerResult, visibility: FinalMoveVisibility, adopt: Callable[[list[SystemFile]], None], *,
+        observe: Callable[[ActiveScanAdmission, bool], None] | None = None,
+) -> None:
+    """Apply the current Active result after status has scoped its roots."""
+    raw = list(result.files)
+    files, suppressed = visibility.active_roots(raw, failed=bool(getattr(result, "failed", False)))
+    if observe is None:
+        adopt(files)
+        return
+    admission = ActiveScanAdmission(raw, files, suppressed)
+    try:
+        adopt(files)
+    except Exception:
+        with suppress(Exception):
+            observe(admission, False)
+        raise
+    with suppress(Exception):
+        observe(admission, True)
+
+
+@contextmanager
+def confirmed_failed_local_absences(
+        process: ScannerProcess, accumulator: _ProgressiveScanAccumulator, scan: ScannerResult,
+        roots: Collection[SystemFile], protected_roots: Callable[[PairId], Collection[str] | None],
+) -> Iterator[set[tuple[PairId, str]]]:
+    """Keep the proving scanner cohort current through any authorized source retirement."""
+    namespaces = scan._failed_local_namespaces
+    roots_by_pair: dict[PairId, list[SystemFile]] = {}
+    for root in roots:
+        if root.path_pair_id in namespaces:
+            roots_by_pair.setdefault(root.path_pair_id, []).append(root)
+    candidates: dict[PairId, set[tuple[PairId, str]]] = {}
+    for pair_id, (_, namespace) in namespaces.items():
+        protected = protected_roots(pair_id)
+        if protected is None:
+            continue
+        protected_names = {os.path.normcase(name) for name in protected}
+        for root in roots_by_pair.get(pair_id, ()):
+            if (not root.name or root.name in (".", "..") or "/" in root.name or "\\" in root.name
+                    or accumulator.has_root_move_invalidation(pair_id, root.name)):
+                continue
+            name = os.path.normcase(root.name)
+            temporary = name + os.path.normcase(Constants.LFTP_TEMP_FILE_SUFFIX)
+            if name in protected_names or any(candidate in namespace for candidate in (
+                    name, temporary, name + ".lftp-pget-status", temporary + ".lftp-pget-status",
+            )):
+                continue
+            candidates.setdefault(pair_id, set()).add((pair_id, root.name))
+
+    retired: set[tuple[PairId, str]] = set()
+    if not candidates:
+        yield retired
+        return
+    with process.root_scan_admission_lock:
+        for pair_id, missing in candidates.items():
+            generation, _ = namespaces[pair_id]
+            authority = process.root_scan_authority_snapshot(pair_id)
+            if authority is not None and authority[0] == scan.session_token and authority[2] == generation:
+                retired.update(missing)
+        yield retired
 
 
 def scan_session_token(process: object) -> str | None:
