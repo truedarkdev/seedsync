@@ -12808,6 +12808,38 @@ class Controller:
             return primary, tuple((root, name, kind) for root, name, kind in targets[1:]), len(targets)
         return self.__get_delete_local_target(file), (), 0
 
+    def __revoke_absent_move_resume(self, file: ModelFile) -> Optional[tuple[str, int]]:
+        """Keep restart custody if storage changed during the durable revocation."""
+        prior = self.__folder_resume_for(file)
+        if prior is None:
+            return None
+        folder_id, identity = prior
+        unavailable = ("Folder restart intent could not be revoked", 503)
+        with self.__persist.state_transaction():
+            if self.__folder_resume_for(file) != prior or not self.__write_folder_resume_intent(
+                    folder_id, None, retire_presentation=False):
+                return unavailable
+
+        # Do not keep the persistence lock across filesystem checks. A restored
+        # target or checkpoint must never turn this request into a physical delete.
+        try:
+            _, _, count = self.__plan_delete_local_targets(file)
+            artifacts, _ = self.__delete_local_artifact_plan(file)
+            absent = count == 0 and not artifacts
+        except (LftpError, OSError):
+            absent = False
+        with self.__persist.state_transaction():
+            if folder_id in self.__persist.folder_resume_intents:
+                return unavailable
+            if not absent:
+                if not self.__write_folder_resume_intent(folder_id, identity):
+                    # Keep the original in memory for the periodic writer.
+                    self.__persist.folder_resume_intents[folder_id] = identity
+                    return unavailable
+                return "Final move reset requires authoritative local absence", 409
+        self.__retire_startup_folder_presentation(folder_id)
+        return None
+
     def __absent_move_failure_repair_blocker(self, file: ModelFile) -> Optional[str]:
         """Return why an explicit metadata-only Delete Local repair is unsafe."""
         path_pair = self.__get_path_pair(file.path_pair_id)
@@ -13640,6 +13672,7 @@ class Controller:
 
     def __write_folder_resume_intent(
             self, file_id: str, identity: Optional[tuple[str, str]], *, stopped_id: Optional[str] = None,
+            retire_presentation: bool = True,
     ) -> bool:
         writer = getattr(self, "_Controller__persist_controller_state", None)
         if writer is None:
@@ -13668,7 +13701,7 @@ class Controller:
                     stopped.discard(stopped_id)
                 self.logger.warning("Could not save folder restart intent", exc_info=True)
                 return False
-        if identity is None:
+        if identity is None and retire_presentation:
             self.__retire_startup_folder_presentation(file_id)
         return True
 
@@ -17716,8 +17749,9 @@ class Controller:
                             _notify_failure(command, repair_blocker, 409, file)
                             continue
                         if not artifact_paths:
-                            if not self.__cancel_folder_resume_for(file):
-                                _notify_failure(command, "Folder restart intent could not be revoked", 503, file)
+                            failure = self.__revoke_absent_move_resume(file)
+                            if failure is not None:
+                                _notify_failure(command, *failure, file)
                                 continue
                             self.__persist.stopped_file_names.add(file.file_id)
                             self.__validate_process.clear(file.file_id)

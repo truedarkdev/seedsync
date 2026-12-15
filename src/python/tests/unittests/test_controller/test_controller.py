@@ -12624,6 +12624,71 @@ class TestController(unittest.TestCase):
         return file
 
     @patch("controller.controller.DeleteLocalProcess")
+    def test_absence_repair_rechecks_storage_after_saving_restart_record(self, delete_process):
+        self._exercise_absence_repair(delete_process, "restored")
+
+    @patch("controller.controller.DeleteLocalProcess")
+    def test_absence_repair_preserves_resume_for_periodic_save_after_restore_failure(self, delete_process):
+        self._exercise_absence_repair(delete_process, "restore_failed")
+
+    @patch("controller.controller.DeleteLocalProcess")
+    def test_absence_repair_revokes_record_when_targets_remain_absent(self, delete_process):
+        self._exercise_absence_repair(delete_process, "absent")
+
+    def _exercise_absence_repair(self, delete_process, outcome):
+        with tempfile.TemporaryDirectory() as work:
+            file = self._prepare_absent_terminal_move_delete()
+            controller = self.controller
+            stage = Path(work, "stage")
+            stage.mkdir()
+            controller._Controller__path_pair_staging_paths = {file.path_pair_id: str(stage)}
+            state = Path(work, "state.json")
+            identity = ("a" * 64, "b" * 64)
+            persist = ControllerPersist()
+            persist.folder_resume_intents = {file.file_id: identity}
+            persist.move_failure_counts = {file.file_id: 4}
+            controller._Controller__persist = persist
+            persist.to_file(str(state))
+            payload = stage / file.name / "restored.bin"
+            writes = []
+
+            def save_state():
+                if outcome == "restore_failed" and writes:
+                    raise OSError("writer unavailable")
+                persist.to_file(str(state))
+                writes.append(dict(persist.folder_resume_intents))
+                if len(writes) == 1 and outcome != "absent":
+                    payload.parent.mkdir()
+                    payload.write_bytes(b"restored")
+
+            controller._Controller__persist_controller_state = save_state
+            callback = MagicMock()
+            command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
+            command.add_callback(callback)
+            controller.queue_command(command)
+            controller._Controller__process_commands()
+            delete_process.assert_not_called()
+            if outcome == "absent":
+                callback.on_success.assert_called_once_with()
+                self.assertEqual([{}], writes)
+                self.assertFalse(persist.move_failure_counts)
+                self.assertFalse(ControllerPersist.from_file(str(state)).folder_resume_intents)
+                return
+            self.assertEqual(b"restored", payload.read_bytes())
+            callback.on_success.assert_not_called()
+            callback.on_failure.assert_called_once()
+            if outcome == "restore_failed":
+                self.assertEqual(503, callback.on_failure.call_args.args[1])
+                persist.to_file(str(state))  # The normal periodic save must retain the original record.
+            else:
+                self.assertEqual(409, callback.on_failure.call_args.args[1])
+            for recorded in (persist, ControllerPersist.from_file(str(state))):
+                self.assertEqual({file.file_id: identity}, recorded.folder_resume_intents)
+                self.assertEqual({file.file_id: 4}, recorded.move_failure_counts)
+                self.assertNotIn(file.file_id, recorded.stopped_file_names)
+            controller._Controller__validate_process.clear.assert_not_called()
+
+    @patch("controller.controller.DeleteLocalProcess")
     def test_delete_local_explicitly_repairs_absent_terminal_move_failure_metadata(self, delete_local_process):
         file = self._prepare_absent_terminal_move_delete()
         self.controller._Controller__download_start_state[file.file_id] = DownloadStartLifecycleEntry(
