@@ -14432,7 +14432,6 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual("rrcc", details["origin"])
             self.assertEqual("pzpuuupzpuuu", details["sz"])
             self.assertEqual("aa", details["src"][-2:])
-            self.assertEqual("f", details["rel"][-1])
             self.assertEqual("uuu", details["sz"][-3:])
             self.assertNotIn("cid", details)
             self.assertEqual(4 * 25, len(details["job"]))
@@ -14450,11 +14449,11 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual(("ap", "aa"), tuple(
                 details["src"][offset:offset + 2] for offset in (0, 2)
             ))
-            self.assertEqual("sdsd", details["name_rel"])
+            # Status-only jobs retain the same raw names and scoped IDs as scanned jobs.
+            self.assertEqual("ssss", details["name_rel"])
             self.assertEqual("d", details["join"][0])
             self.assertEqual("d", details["join"][2])
-            self.assertEqual("s", details["rel"][0])
-            self.assertEqual("f", details["rel"][1])
+            self.assertEqual("ssss", details["rel"])
             self.assertNotEqual(joined["corr_id"], status_rows[1]["corr_id"])
             unknown_status = status_rows[1]["details"]
             self.assertEqual("u" * 4, unknown_status["name_rel"])
