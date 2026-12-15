@@ -164,6 +164,9 @@ class PlacementFence:
     is_current: Callable[[], bool]
     controls: Callable[[], ContextManager[PlacementControls]]
 
+    def child_copy_key(self, paths: tuple[str, str] | None) -> tuple[object, ...]:
+        return self.child_id, self.refresh_generation, self.lifecycle_epochs, paths
+
 
 class ChildPublicationBoundary:
     """Fence a child publish against controls admitted while private copy runs."""
@@ -186,7 +189,7 @@ class ChildPublicationBoundary:
         self._copy = copy_preparation
         self._copy_paths = copy_paths
         self._copy_parents = copy_parents
-        self._copy_key = (fence.child_id, fence.refresh_generation, fence.lifecycle_epochs, self._copy_paths)
+        self._copy_key = fence.child_copy_key(copy_paths)
         self._prepared_source_current: Optional[Callable[[], bool]] = None
         self._defer_completed_scan = defer_completed_scan
         self._batch_authority_current = batch_authority_current

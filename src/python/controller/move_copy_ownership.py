@@ -55,8 +55,8 @@ class MoveCopyAttempt:
     def idle(self) -> bool:
         return self._current() and self._lane.idle()
 
-    def owns(self, key: tuple[object, ...]) -> bool:
-        return self._current() and self._lane.owns_target(self._target, key)
+    def owns(self, key: tuple[object, ...], *, preparing: bool = False) -> bool:
+        return self._current() and self._lane.owns_target(self._target, key, preparing=preparing)
 
     def prepare(
             self, key: tuple[object, ...], admission: MoveCopyAdmission,

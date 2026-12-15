@@ -518,6 +518,12 @@ class ChildPlacement:
         retirement = None
         native_scope = None
         try:
+            source, final = (os.path.normpath(os.path.join(root, *parts)) for root in roots)
+            copy = copies.child_attempt(scope.pair_id, scope.root, self.fence.child_id) if copies is not None else None
+            if copy is not None and copy.owns(self.fence.child_copy_key((source, final)), preparing=True):
+                # The worker holds its original anchors. Once it finishes, open
+                # fresh parents and revalidate custody before using any receipt.
+                return MoveFromStagingResult.DEFERRED
             with ExitStack() as parents:
                 anchor = _prepare(parents, parts, roots, self.source, self.may_adopt_final,
                                   create_final_parent=self.merge is None)
@@ -525,7 +531,6 @@ class ChildPlacement:
                     return anchor
                 if self.merge is not None and not self.merge.leaf.anchors_are_current(anchor.parents):
                     return MoveFromStagingResult.DEFERRED
-                source, final = (os.path.normpath(os.path.join(root, *parts)) for root in roots)
                 if (self.native is not None and scope.pair_id is not None and sys.platform.startswith("linux")
                         and anchor.source_stat.st_dev == os.fstat(anchor.parents[1]).st_dev):
                     if copies is None or scanner is None:
@@ -538,7 +543,7 @@ class ChildPlacement:
                 boundary = ChildPublicationBoundary(
                     self.fence,
                     stopped_parent_authorized=partial(self.resume.allows, anchor.still_matches) if self.resume is not None else None,
-                    copy_preparation=copies.child_attempt(scope.pair_id, scope.root, self.fence.child_id) if copies is not None else None,
+                    copy_preparation=copy,
                     copy_paths=(source, final), copy_parents=anchor.parents,
                     defer_completed_scan=defer_completed_scan, batch_authority_current=batch_current,
                     native_retirement=retirement, native_peer_roots=self.native.peer_roots if self.native is not None else None,

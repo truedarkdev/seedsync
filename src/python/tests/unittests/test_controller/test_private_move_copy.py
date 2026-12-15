@@ -122,6 +122,9 @@ def test_inflight_private_copy_is_bounded_hidden_and_discarded(layout, cancelled
     try:
         assert request() is None and started.wait(3)
         assert request() is None and request("other") is None
+        assert owner.owns_target("one", ("first",), preparing=True)
+        assert not owner.owns_target("one", ("changed",), preparing=True)
+        assert not owner.owns_target("other", ("first",), preparing=True)
         assert len(list(final.glob("*.lftp-pget-status"))) == 1
         assert [row.name for row in SystemScanner(str(final)).scan()] == [user.name]
         if cancelled_by == "stop":
@@ -133,6 +136,7 @@ def test_inflight_private_copy_is_bounded_hidden_and_discarded(layout, cancelled
             start = time.monotonic()
             owner.close()
             assert time.monotonic() - start < 1 and not release.is_set()
+        assert not owner.owns_target("one", ("first",), preparing=True)
         release.set()
         wait_for(lambda: not owner.owns_target("one"))
         assert not owner.take_ready_signal("one")
@@ -147,8 +151,11 @@ def test_inflight_private_copy_is_bounded_hidden_and_discarded(layout, cancelled
 def test_copy_errors_are_reported_once_and_leave_owned_cleanup(layout):
     source, final, config, user = layout
     owner = PrivateMoveCopy(str(config), lambda: None, lambda _: False)
+    entered, release = Event(), Event()
 
     def failure(src, dst):
+        entered.set()
+        assert release.wait(3)
         Path(dst).write_bytes(b"partial bytes")
         raise OSError(errno.ENOSPC, "synthetic full filesystem")
 
@@ -157,7 +164,10 @@ def test_copy_errors_are_reported_once_and_leave_owned_cleanup(layout):
 
     try:
         assert request("one") is None
+        assert entered.wait(2) and owner.owns_target("one", ("one",), preparing=True)
+        release.set()
         wait_for(lambda: owner.take_ready_signal("one"))
+        assert not owner.owns_target("one", ("one",), preparing=True)
         assert not owner.take_ready_signal("one")
         assert not list(final.glob("*.lftp-pget-status"))
         assert request("two") is None
@@ -170,6 +180,7 @@ def test_copy_errors_are_reported_once_and_leave_owned_cleanup(layout):
         assert (source / "payload").read_bytes() == b"complete source"
         assert (user / "data").read_bytes() == b"existing user data"
     finally:
+        release.set()
         owner.close()
 
 

@@ -774,10 +774,13 @@ class PrivateMoveCopy:
             job.notified = True
             return True
 
-    def owns_target(self, target: str, prefix: tuple[object, ...] = ()) -> bool:
+    def owns_target(self, target: str, prefix: tuple[object, ...] = (), *, preparing: bool = False) -> bool:
         with self._lock:
             job = self._copy
-            return job is not None and job.target == target and job.key[:len(prefix)] == prefix
+            if job is None or job.target != target or job.key[:len(prefix)] != prefix:
+                return False
+            return not preparing or (not self._closing and not job.discard and not job.ready
+                                     and job.thread is not None and job.error is None and job.final_verification is None)
 
     def has_current_target(self, target: str, binding: tuple[object, ...],
                            publication_source: tuple[object, ...]) -> bool:

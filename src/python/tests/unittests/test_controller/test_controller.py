@@ -16908,6 +16908,21 @@ class TestController(unittest.TestCase):
                             unrelated = Controller.Command(Controller.Command.Action.QUEUE, "other.bin")
                             controller.queue_command(unrelated)
                             self.assertIs(unrelated, controller._Controller__command_queue.get_nowait())
+                            owns_target = PrivateMoveCopy.owns_target
+
+                            def finish_after_observation(lane, target, prefix=(), *, preparing=False):
+                                observed = owns_target(lane, target, prefix, preparing=preparing)
+                                if preparing and observed:
+                                    ready.clear()
+                                    release.set()
+                                    self.assertTrue(ready.wait(2))
+                                    self.assertFalse(owns_target(lane, target, prefix, preparing=True))
+                                return observed
+
+                            with patch.object(PrivateMoveCopy, "owns_target", new=finish_after_observation):
+                                self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, placement_tick())
+                            self.assertTrue(release.is_set())
+                            self.assertFalse(destination.exists())
                         finally:
                             release.set()
                     self.assertTrue(ready.wait(3))
@@ -17122,17 +17137,33 @@ class TestController(unittest.TestCase):
             controller._Controller__sync_private_move_copies()
             first_stage = Path(staging_roots["first"], "release", "payload.bin")
             first_final = final / "first" / "release" / "payload.bin"
+            sibling_stage = first_stage.parent / "sibling" / first_stage.name
+            sibling_stage.parent.mkdir()
+            sibling_stage.write_bytes(b"same-named sibling")
+            sibling_final = first_final.parent / "sibling" / first_final.name
             second_final = final / "second" / "release" / "payload.bin"
 
-            def placement_tick(pair_id):
+            def placement_tick(pair_id, relative_path="payload.bin"):
                 with controller._Controller__work_state_lock, controller._Controller__persist.state_transaction():
-                    return controller._finalize_staging_child("release", "payload.bin", pair_id)
+                    return controller._finalize_staging_child("release", relative_path, pair_id)
 
             try:
                 with patch.object(placement_publication, "copy_regular_file_to_temporary",
                                   side_effect=copy_with_first_held):
                     self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, placement_tick("first"))
                     self.assertTrue(first_started.wait(2))
+                    with patch.object(child_placement, "_prepare", wraps=child_placement._prepare) as prepare:
+                        for _ in range(8):
+                            self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, placement_tick("first"))
+                        prepare.assert_not_called()
+                        self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, placement_tick("first", "sibling/payload.bin"))
+                        prepare.assert_called_once()
+                        prepare.reset_mock()
+                        other_stage = working / "replacement-stage"
+                        other_stage.mkdir()
+                        with patch.dict(staging_roots, {"first": str(other_stage)}):
+                            self.assertEqual(Controller.MoveFromStagingResult.FAILED, placement_tick("first"))
+                        prepare.assert_called_once()
                     self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, placement_tick("second"))
                     self.assertTrue(second_started.wait(2), "the held first copy blocked the second pair")
                     deadline = time.monotonic() + 2
@@ -17158,6 +17189,8 @@ class TestController(unittest.TestCase):
                     self.assertFalse(first_owner.owns(()))
                     self.assertEqual(payloads["first"], first_stage.read_bytes())
                     self.assertFalse(first_final.exists())
+                    self.assertEqual(b"same-named sibling", sibling_stage.read_bytes())
+                    self.assertFalse(sibling_final.exists())
             finally:
                 release_first.set()
                 controller._Controller__copy_ownership.close()
