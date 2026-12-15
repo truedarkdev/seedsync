@@ -27,7 +27,7 @@ from controller.model_updater import _PendingCompletionPublication
 from controller.model_summary import model_record_visible_state
 from controller.native_child_placement import NativeChildPlacement, NativeChildScope
 from controller.scan import LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess
-from controller.startup_resume import SavedFolderRequest, SavedFolderSource
+from controller.startup_resume import SavedFolderRequest, SavedFolderSource, StartupRecovery
 from model import ActiveProgressOverlay, ModelFile
 from tests.integration.test_web.test_handler import test_controller as web_fixtures
 from tests.integration.test_web.test_handler.test_retry_move_finalized_root import _settle_request
@@ -1089,8 +1089,7 @@ def _fresh_controller(sandbox, names=("stage", "remote", "final")):
     controller = _fixture_controller(sandbox)
     controller._Controller__persist = ControllerPersist.from_file(str(sandbox / "controller.persist"))
     controller._Controller__updater.sync_persist_to_all_builders()
-    controller._Controller__startup_recovery_done = False
-    controller._Controller__startup_recovered_path_pair_ids = set()
+    controller._startup_recovery = StartupRecovery()
     stage, remote, final = (str(sandbox / location) for location in names)
     controller._Controller__path_pairs_by_id = {PAIR: PathPair(remote, final, name=PAIR, id=PAIR)}
     controller._Controller__path_pair_staging_paths = {PAIR: stage}
@@ -2690,7 +2689,7 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
                 if not scans[1]._ScannerProcess__scan_target_queue.empty():
                     scans[1].run_loop()
                 pending = controller._Controller__native_children.find(CHILD_ID)
-                ready = controller.is_path_pair_reconciled(PAIR) and controller._Controller__startup_recovery_done
+                ready = controller.is_path_pair_reconciled(PAIR) and controller._startup_recovery.complete
                 if (ready
                         and final_child.is_file()
                         and (pending is None or pending.retry_at)
@@ -2702,7 +2701,7 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
                         break
                 time.sleep(0.005)
         assert controller.is_path_pair_reconciled(PAIR)
-        assert controller._Controller__startup_recovery_done
+        assert controller._startup_recovery.complete
         assert not staged_child.exists() and _inode_hash(final_child) == before_restart
         assert all(_inode_hash(tmp_path / path) == identity for path, identity in crash["untouched"].items())
         assert [stage.joinpath("untouched-dir").stat().st_ino, final.joinpath("untouched-dir").stat().st_ino] == crash["siblings"]

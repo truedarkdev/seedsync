@@ -3245,9 +3245,12 @@ class ModelUpdater:
         remote = self._controller._Controller__remote_scan_process
         return local, scan_session_token(local), remote, scan_session_token(remote)
 
-    def __startup_stage_binding(self, pair_id: Optional[str]) -> Optional[StartupStageBinding]:
+    def __startup_stage_binding(
+            self, pair_id: Optional[str], *,
+            captured: tuple[ScanToken | None, ScanToken | None] | None = None,
+    ) -> Optional[StartupStageBinding]:
         controller = self._controller
-        if (pair_id in controller._Controller__startup_recovered_path_pair_ids
+        if (controller._startup_recovery.recovered(pair_id)
                 or getattr(controller, "_Controller__path_pair_refresh_requested", False)):
             return None
         path = controller._startup_recovery_stage_path(pair_id)
@@ -3255,13 +3258,18 @@ class ModelUpdater:
             return None
         local = controller._Controller__local_scan_process
         remote = controller._Controller__remote_scan_process
-        remote_token = self.__startup_scan_token("remote", remote, pair_id)
-        if isinstance(remote, ScannerProcess) and remote_token is None:
-            return None
-        local_token = self.__startup_scan_token("local", local, pair_id)
-        eligible = controller.is_path_pair_reconciled(pair_id) and (
-            local_token is not None or not isinstance(local, ScannerProcess)
-        )
+        if captured is None:
+            remote_token = self.__startup_scan_token("remote", remote, pair_id)
+            if isinstance(remote, ScannerProcess) and remote_token is None:
+                return None
+            local_token = self.__startup_scan_token("local", local, pair_id)
+            eligible = controller.is_path_pair_reconciled(pair_id) and (
+                local_token is not None or not isinstance(local, ScannerProcess)
+            )
+        else:
+            # StageReads checks the current binding independently before starting or adopting a read.
+            local_token, remote_token = captured
+            eligible = True
         if pair_id is None and not eligible:
             return None
         # A scoped Local scan authorizes apply. Its generation does not bind
@@ -3273,18 +3281,17 @@ class ModelUpdater:
             controller._startup_recovery_saved_folders(pair_id),
         )
 
-    def __request_startup_recovery(self, roots: list[SystemFile], scopes: set[Optional[str]]) -> None:
+    def __request_startup_recovery(
+            self, roots: list[SystemFile],
+            scopes: Mapping[Optional[str], tuple[ScanToken | None, ScanToken | None] | None],
+    ) -> None:
         controller = self._controller
-        stage_path = getattr(controller, "_startup_recovery_stage_path", None)
-        if not callable(stage_path):
-            controller._Controller__recover_interrupted_downloads(roots, path_pair_ids=scopes)
-            return
         has_source = {root.path_pair_id for root in roots}
         immediate = set()
-        for pair_id in scopes:
-            if pair_id not in has_source or stage_path(pair_id) is None:
+        for pair_id, tokens in scopes.items():
+            if pair_id not in has_source or controller._startup_recovery_stage_path(pair_id) is None:
                 immediate.add(pair_id)
-            elif (binding := self.__startup_stage_binding(pair_id)) is not None and binding.eligible:
+            elif (binding := self.__startup_stage_binding(pair_id, captured=tokens)) is not None and binding.eligible:
                 self.startup_stage_reads.request(pair_id, binding)
         if immediate:
             controller._Controller__recover_interrupted_downloads(roots, path_pair_ids=immediate, stage_listings={})
@@ -6743,7 +6750,7 @@ class ModelUpdater:
             pair_fallback_reason = CANDIDATE_PAIR_FALLBACK_REASON_PREREQUISITES
             pair_safe = pair_build.path_pair_id is not None and \
                 not retired_final_folder_file_ids and \
-                (bool(getattr(controller, "_Controller__startup_recovery_done", False)) or
+                (bool(getattr(getattr(controller, "_startup_recovery", None), "complete", False)) or
                  bool(pending_completions)) and \
                 callable(pair_authorizer) and callable(pair_adopter)
 
@@ -9384,40 +9391,37 @@ class ModelUpdater:
 
         startup_recovery_gates = None
         if (latest_local_scan is not None or latest_remote_scan is not None) \
-                and not controller._Controller__startup_recovery_done:
-            enabled_recovery_scopes: set[Optional[str]] = set(enabled_path_pair_ids) or {None}
-            unrecovered_scopes = enabled_recovery_scopes.difference(
-                getattr(controller, "_Controller__startup_recovered_path_pair_ids", set()),
-            )
+                and not controller._startup_recovery.complete:
+            unrecovered_scopes = controller._startup_recovery.pending(enabled_path_pair_ids)
             is_path_pair_reconciled = getattr(controller, "is_path_pair_reconciled", None)
 
-            def recovery_scope_gate(pair_id: Optional[str]) -> str:
+            def recovery_scope_gate(pair_id: Optional[str]) -> tuple[str, tuple[ScanToken | None, ScanToken | None] | None]:
                 if not callable(is_path_pair_reconciled) or not is_path_pair_reconciled(pair_id):
-                    return "pair_reconciliation"
+                    return "pair_reconciliation", None
                 if pair_id is None:
-                    return "ready" if remote_reconciliation_established and reconciliation_healthy and \
-                        not remote_scan_failed else "legacy_remote_authority"
+                    legacy_ready = remote_reconciliation_established and reconciliation_healthy and not remote_scan_failed
+                    return ("ready" if legacy_ready else "legacy_remote_authority"), None
+                tokens = []
                 for side in ("local", "remote"):
                     process = getattr(controller, f"_Controller__{side}_scan_process")
-                    if isinstance(process, ScannerProcess):
-                        accumulator = getattr(controller, f"_Controller__progressive_{side}_scan_state", None)
-                        if not isinstance(accumulator, _ProgressiveScanAccumulator) or not \
-                                self._current_pair_scan_token(process, pair_id, accumulator.completed_pair_token(pair_id)):
-                            return f"{side}_scan_generation"
-                return "ready"
+                    token = self.__startup_scan_token(side, process, pair_id)
+                    if isinstance(process, ScannerProcess) and token is None:
+                        return f"{side}_scan_generation", None
+                    tokens.append(token)
+                return "ready", (tokens[0], tokens[1])
 
-            recovery_scopes = set()
+            recovery_scopes = {}
             startup_recovery_gates = Counter()
             for pair_id in unrecovered_scopes:
-                gate = recovery_scope_gate(pair_id)
+                gate, tokens = recovery_scope_gate(pair_id)
                 if gate == "pair_reconciliation" and self.__request_startup_local_refresh(pair_id, model_builder):
                     gate = "local_refresh_requested"
                 startup_recovery_gates[gate] += 1
                 if gate == "ready":
-                    recovery_scopes.add(pair_id)
+                    recovery_scopes[pair_id] = tokens
             if recovery_scopes:
                 self.__request_startup_recovery(
-                    list(model_builder.remote_source_roots_snapshot(recovery_scopes)),
+                    list(model_builder.remote_source_roots_snapshot(set(recovery_scopes))),
                     recovery_scopes,
                 )
 

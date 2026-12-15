@@ -44,7 +44,7 @@ from controller.extract import ExtractCompletedResult
 from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll, LftpStatusResult
 from controller.local_library_inventory import count_regular_files
 from controller.queue_dispatch_registry import QueueDispatchRegistry
-from controller.startup_resume import StartupRecoveryOwners
+from controller.startup_resume import StartupRecovery, StartupRecoveryOwners
 from controller.model_builder import _RecentLiveTransferSnapshot
 from controller.model_query import ModelReads
 from controller.persist_keys import KEY_SEP, stale_marker_ids
@@ -186,6 +186,15 @@ class _SynchronousStatusController(SimpleNamespace):
 
     def _has_current_complete_lftp_membership(self, statuses):
         return False
+
+    def _startup_recovery_stage_path(self, pair_id):
+        return None
+
+
+def _finished_startup_recovery(enabled=()):
+    recovery = StartupRecovery()
+    recovery.finish(recovery.inspect(enabled, ()).keys())
+    return recovery
 
 
 def _bind_model_summary(controller):
@@ -6765,8 +6774,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__set_active_scanner_files=MagicMock(),
             _Controller__record_breadcrumb=MagicMock(),
             _Controller__trace_corr_id_from_files=MagicMock(return_value="progressive-test"),
-            _Controller__startup_recovery_done=True,
-            _Controller__startup_recovered_path_pair_ids=set(),
+            _startup_recovery=_finished_startup_recovery(),
             _Controller__startup_recovery_owners=StartupRecoveryOwners(),
             _Controller__pending_completion_progress=new_completion_progress(),
             _pending_completions=PendingCompletions(),
@@ -10500,7 +10508,7 @@ class TestModelUpdater(unittest.TestCase):
             result, local_scan=result, model_builder=builder, model=live_model,
         )
         controller._Controller__path_pairs_by_id = {"pair-a": MagicMock()}
-        controller._Controller__startup_recovery_done = False
+        controller._startup_recovery = StartupRecovery()
         controller._reserve_move_attempt = MagicMock(return_value=False)
         controller._Controller__recover_interrupted_downloads = MagicMock()
 
@@ -10532,7 +10540,7 @@ class TestModelUpdater(unittest.TestCase):
             model_builder=builder, model=live_model,
         )
         controller._Controller__path_pairs_by_id = {pair_id: MagicMock()}
-        controller._Controller__startup_recovery_done = False
+        controller._startup_recovery = StartupRecovery()
         spool = tempfile.TemporaryDirectory()
         self.addCleanup(spool.cleanup)
         trace = BreadcrumbTraceCollector(
@@ -10542,9 +10550,10 @@ class TestModelUpdater(unittest.TestCase):
         self.addCleanup(trace.close)
         controller._Controller__context.breadcrumb_trace = trace
         controller._Controller__record_breadcrumb = Controller._Controller__record_breadcrumb.__get__(controller)
-        recovery = MagicMock(side_effect=lambda _roots, **_kwargs: setattr(
-            controller, "_Controller__startup_recovery_done", True,
-        ))
+        def finish_recovery(_roots, **_kwargs):
+            controller._startup_recovery = _finished_startup_recovery({pair_id})
+
+        recovery = MagicMock(side_effect=finish_recovery)
         controller._Controller__recover_interrupted_downloads = recovery
         controller._Controller__remote_scan_process.pop_latest_result.side_effect = [
             scan([remote_root], 1), scan([remote_root], 2), scan([remote_root], 3),
@@ -10562,7 +10571,7 @@ class TestModelUpdater(unittest.TestCase):
         updater.update()
 
         recovery.assert_called_once()
-        self.assertTrue(controller._Controller__startup_recovery_done)
+        self.assertTrue(controller._startup_recovery.complete)
         recovered_roots = recovery.call_args.args[0]
         self.assertEqual(["remote-root"], [root.name for root in recovered_roots])
         if not trace.flush_durable(2.0):
@@ -10652,13 +10661,13 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__path_pairs_by_id = {
             "pair-a": MagicMock(), "pair-b": MagicMock(),
         }
-        controller._Controller__startup_recovery_done = False
-        recovered_scopes = set()
-        controller._Controller__startup_recovered_path_pair_ids = recovered_scopes
+        controller._startup_recovery = StartupRecovery()
 
-        def finish_scope(_roots, *, path_pair_ids):
-            recovered_scopes.update(path_pair_ids)
-            controller._Controller__startup_recovery_done = recovered_scopes == set(roots)
+        def finish_scope(_roots, *, path_pair_ids, stage_listings):
+            self.assertEqual({}, stage_listings)
+            recovery = controller._startup_recovery
+            considered = recovery.inspect(roots, (), selected=path_pair_ids)
+            recovery.finish(considered.keys())
 
         recovery = MagicMock(side_effect=finish_scope)
         controller._Controller__recover_interrupted_downloads = recovery
@@ -10671,8 +10680,8 @@ class TestModelUpdater(unittest.TestCase):
 
         updater = ModelUpdater(controller)
         updater.update()
-        recovery.assert_called_once_with([roots["pair-a"]], path_pair_ids={"pair-a"})
-        self.assertFalse(controller._Controller__startup_recovery_done)
+        recovery.assert_called_once_with([roots["pair-a"]], path_pair_ids={"pair-a"}, stage_listings={})
+        self.assertFalse(controller._startup_recovery.complete)
 
         updater.update()
         recovery.assert_called_once()
@@ -10680,8 +10689,8 @@ class TestModelUpdater(unittest.TestCase):
         updater.update()
         self.assertEqual(2, recovery.call_count)
         self.assertEqual(([roots["pair-b"]],), recovery.call_args.args)
-        self.assertEqual({"path_pair_ids": {"pair-b"}}, recovery.call_args.kwargs)
-        self.assertTrue(controller._Controller__startup_recovery_done)
+        self.assertEqual({"path_pair_ids": {"pair-b"}, "stage_listings": {}}, recovery.call_args.kwargs)
+        self.assertTrue(controller._startup_recovery.complete)
 
     def test_startup_recovery_distinguishes_empty_reconciled_from_unknown_pair(self):
         pair_id = "pair-a"
@@ -10704,7 +10713,7 @@ class TestModelUpdater(unittest.TestCase):
                 model_builder=builder, model=live_model,
             )
             controller._Controller__path_pairs_by_id = {pair_id: MagicMock()}
-            controller._Controller__startup_recovery_done = False
+            controller._startup_recovery = StartupRecovery()
             recovery = MagicMock()
             controller._Controller__recover_interrupted_downloads = recovery
             ModelUpdater(controller).update()
@@ -10712,7 +10721,7 @@ class TestModelUpdater(unittest.TestCase):
 
         with self.subTest("empty reconciled pair"):
             recovery = run_update(False)
-            recovery.assert_called_once_with([], path_pair_ids={pair_id})
+            recovery.assert_called_once_with([], path_pair_ids={pair_id}, stage_listings={})
         with self.subTest("unknown pair"):
             run_update(True).assert_not_called()
 
@@ -10738,7 +10747,7 @@ class TestModelUpdater(unittest.TestCase):
                     model_builder=builder, model=live_model,
                 )
                 controller._Controller__path_pairs_by_id = {pair_id: MagicMock()}
-                controller._Controller__startup_recovery_done = False
+                controller._startup_recovery = StartupRecovery()
                 recovery = MagicMock()
                 controller._Controller__recover_interrupted_downloads = recovery
 
@@ -10787,7 +10796,7 @@ class TestModelUpdater(unittest.TestCase):
             model_builder=builder, model=live_model,
         )
         controller._Controller__path_pairs_by_id = {pair_id: MagicMock()}
-        controller._Controller__startup_recovery_done = False
+        controller._startup_recovery = StartupRecovery()
         # The escaped r24 sequence retained prior healthy scan state, then
         # received a final remote result while Final authority was still
         # unknown locally.  Baseline recovery admitted this remote-only tick.
@@ -10798,12 +10807,13 @@ class TestModelUpdater(unittest.TestCase):
 
         observed = {}
 
-        def recover(roots, *, path_pair_ids):
+        def recover(roots, *, path_pair_ids, stage_listings):
             events.append("recovery")
             observed["roots"] = list(roots)
             observed["exclusions"] = builder.get_trusted_final_leaf_paths(root_id)
             self.assertEqual({pair_id}, path_pair_ids)
-            controller._Controller__startup_recovery_done = True
+            self.assertEqual({}, stage_listings)
+            controller._startup_recovery = _finished_startup_recovery({pair_id})
 
         recovery = MagicMock(side_effect=recover)
         controller._Controller__recover_interrupted_downloads = recovery
@@ -21444,7 +21454,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__set_active_scanner_files=MagicMock(),
             _Controller__record_breadcrumb=MagicMock(),
             _Controller__trace_corr_id_from_files=MagicMock(return_value="remote-scan-corr"),
-            _Controller__startup_recovery_done=True,
+            _startup_recovery=_finished_startup_recovery(),
             _Controller__pending_completion_progress=new_completion_progress(),
             _pending_completions=PendingCompletions(),
             _Controller__prev_downloading_file_names=set(),
@@ -21559,7 +21569,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__record_breadcrumb=MagicMock(),
             _Controller__trace_corr_id_from_files=MagicMock(return_value="cache-test"),
             _Controller__should_auto_purge_local_file=MagicMock(return_value=False),
-            _Controller__startup_recovery_done=True,
+            _startup_recovery=_finished_startup_recovery(),
             _Controller__pending_completion_progress=new_completion_progress(),
             _pending_completions=PendingCompletions(),
             _Controller__prev_downloading_file_names=set(),
@@ -23595,7 +23605,7 @@ class TestModelUpdater(unittest.TestCase):
                     with patch("controller.controller.create_transfer_backend", return_value=MagicMock()):
                         controller = Controller(context, ControllerPersist())
                     controller._Controller__lftp = backend
-                    controller._Controller__startup_recovery_done = True
+                    controller._startup_recovery = _finished_startup_recovery()
                     for name in ("local", "remote", "active"):
                         process = MagicMock()
                         process.pop_latest_result.return_value = None

@@ -64,7 +64,7 @@ from controller.scan.final_visibility import FinalMoveVisibility
 from controller.scan.queue_rescan import QueueScanBlocked, ScopedQueueScan
 from controller.queue_retry import DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueRetries, InitialScanWait
 from controller.startup_resume import (
-    FileResumePermission, FolderResumeProgress, StartupCheckpoint, StartupRecoveryOwners, verify_folder_stage,
+    FileResumePermission, FolderResumeProgress, StartupCheckpoint, StartupRecovery, StartupRecoveryOwners, verify_folder_stage,
 )
 from controller.stop_settlement import StopAdmission, StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
@@ -268,8 +268,7 @@ class TestController(unittest.TestCase):
         self.controller._lftp_status.retry_seconds = 1
         self.controller._lftp_status.expires_at = None
         self.controller._lftp_status.max_age_seconds = 3
-        self.controller._Controller__startup_recovery_done = False
-        self.controller._Controller__startup_recovered_path_pair_ids = set()
+        self.controller._startup_recovery = StartupRecovery()
         self.controller._Controller__startup_recovery_owners = StartupRecoveryOwners()
         self.controller._Controller__memory_monitor = MagicMock()
         self.controller._Controller__started = False
@@ -4210,7 +4209,8 @@ class TestController(unittest.TestCase):
         self.controller._download_starts._entries[file_id] = DownloadStartLifecycleEntry(
             "eligible", None, transitioned_at
         )
-        self.controller._Controller__startup_recovery_done = True
+        recovery = self.controller._startup_recovery
+        recovery.finish(recovery.inspect((), ()).keys())
         failed_scan = SimpleNamespace(
             timestamp=transitioned_at + timedelta(seconds=1),
             files=[],
@@ -4259,7 +4259,8 @@ class TestController(unittest.TestCase):
         self.controller.queue_command(
             Controller.Command(Controller.Command.Action.DELETE_REMOTE, "deleting")
         )
-        self.controller._Controller__startup_recovery_done = True
+        recovery = self.controller._startup_recovery
+        recovery.finish(recovery.inspect((), ()).keys())
         self.controller._Controller__remote_scan_process.pop_latest_result.return_value = SimpleNamespace(
             timestamp=transitioned_at + timedelta(seconds=1),
             files=[],
@@ -24780,7 +24781,8 @@ class TestController(unittest.TestCase):
                 controller._Controller__path_pair_staging_paths = {pair_id: str(staging)}
                 controller._Controller__staging_path = str(staging)
                 controller._Controller__explicit_staging_path_configured = True
-                controller._Controller__startup_recovery_done = True
+                recovery = controller._startup_recovery
+                recovery.finish(recovery.inspect({pair_id}, ()).keys())
                 controller._Controller__context.config.general.exclude_patterns = ""
                 local_process = ScannerProcess(
                     LocalScanner(str(final), use_temp_file=False, staging_path=str(staging),
@@ -24916,7 +24918,8 @@ class TestController(unittest.TestCase):
                 controller._Controller__path_pair_staging_paths = {pair_id: staging_path}
                 controller._Controller__staging_path = staging_path
                 controller._Controller__explicit_staging_path_configured = True
-                controller._Controller__startup_recovery_done = True
+                recovery = controller._startup_recovery
+                recovery.finish(recovery.inspect({pair_id}, ()).keys())
                 controller._Controller__context.config.general.exclude_patterns = ""
                 readiness_trace = BreadcrumbTraceCollector(
                     lambda: True,
@@ -27947,10 +27950,10 @@ class TestController(unittest.TestCase):
                 patch("controller.controller.os.walk", return_value=iter(())), \
                 patch.object(self.controller, "queue_command") as queue:
             recover([remote_file])
-            self.assertFalse(self.controller._Controller__startup_recovery_done)
+            self.assertFalse(self.controller._startup_recovery.complete)
             queue.assert_not_called()
             recover([remote_file])
-            self.assertTrue(self.controller._Controller__startup_recovery_done)
+            self.assertTrue(self.controller._startup_recovery.complete)
             recover([remote_file])
 
         queue.assert_called_once()
@@ -28121,7 +28124,7 @@ class TestController(unittest.TestCase):
                 ) as exclude_patterns:
             self.controller._Controller__recover_interrupted_downloads([remote_file])
 
-        self.assertTrue(self.controller._Controller__startup_recovery_done)
+        self.assertTrue(self.controller._startup_recovery.complete)
         self.controller._Controller__lftp.queue.assert_called_once_with(
             "movie.mkv",
             False,
@@ -28547,15 +28550,14 @@ class TestController(unittest.TestCase):
 
             def wait_for_recovery(pair_id):
                 deadline = time.monotonic() + 2
-                recovered = controller._Controller__startup_recovered_path_pair_ids
-                while pair_id not in recovered and time.monotonic() < deadline:
+                while not controller._startup_recovery.recovered(pair_id) and time.monotonic() < deadline:
                     updater.update()
                     time.sleep(0.005)
 
             remote.run_loop()
             updater.update()
             transfer.queue.assert_not_called()
-            self.assertEqual(set(), controller._Controller__startup_recovered_path_pair_ids)
+            self.assertEqual({"pair-a", "pair-b"}, controller._startup_recovery.pending({"pair-a", "pair-b"}))
 
             blocked_root = Path(temp_dir, "pair-b", "final")
             real_scandir = os.scandir
@@ -28575,7 +28577,7 @@ class TestController(unittest.TestCase):
                 local._ScannerProcess__admit_scan_generation_locked({"pair-a"})
             updater.update()
             transfer.queue.assert_not_called()
-            self.assertEqual(set(), controller._Controller__startup_recovered_path_pair_ids)
+            self.assertEqual({"pair-a", "pair-b"}, controller._startup_recovery.pending({"pair-a", "pair-b"}))
 
             with patch("system.scanner.os.scandir", side_effect=deny_peer):
                 local.run_loop()
@@ -28583,7 +28585,7 @@ class TestController(unittest.TestCase):
             self.assertTrue(controller.is_path_pair_reconciled("pair-a"))
             self.assertFalse(controller.is_path_pair_reconciled("pair-b"))
             wait_for_recovery("pair-a")
-            self.assertEqual({"pair-a"}, controller._Controller__startup_recovered_path_pair_ids)
+            self.assertEqual({"pair-b"}, controller._startup_recovery.pending({"pair-a", "pair-b"}))
             for operation in controller._Controller__lftp_owner._operations:
                 operation.future.result(timeout=3)
             transfer.queue.assert_called_once_with(
@@ -28606,14 +28608,14 @@ class TestController(unittest.TestCase):
             updater.update()
             self.assertTrue(controller.is_path_pair_reconciled("pair-b"))
             wait_for_recovery("pair-b")
-            self.assertEqual({"pair-a", "pair-b"}, controller._Controller__startup_recovered_path_pair_ids)
+            self.assertEqual(set(), controller._startup_recovery.pending({"pair-a", "pair-b"}))
             for operation in controller._Controller__lftp_owner._operations:
                 operation.future.result(timeout=3)
             self.assertEqual(2, transfer.queue.call_count)
             self.assertEqual(2, lftp._Lftp__run_command.call_count)
             self.assertEqual(str(Path(temp_dir, "pair-b", "stage")),
                              transfer.queue.call_args.kwargs["local_base_dir_path"])
-            self.assertTrue(controller._Controller__startup_recovery_done)
+            self.assertTrue(controller._startup_recovery.complete)
             for pair_id in ("pair-a", "pair-b"):
                 self.assertEqual(b"abcd", Path(temp_dir, pair_id, "stage", "resume.bin.lftp").read_bytes())
 

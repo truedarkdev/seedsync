@@ -21,7 +21,7 @@ from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
 from controller.scan.intake import current_pair_scan_cohort
 from controller.startup_resume import (
     SavedFolderReadResult, SavedFolderRequest, SavedFolderSource, StartupCheckpoint, StartupCheckpointDecision,
-    StartupRecoveryOwners, classify_startup_checkpoint,
+    StartupRecovery, StartupRecoveryOwners, classify_startup_checkpoint,
     eligible_saved_folder,
     index_startup_sources,
     plan_startup_checkpoints, start_startup_stage_listing, verify_folder_stage,
@@ -53,7 +53,8 @@ def test_startup_plan_binds_lexical_candidates_to_primitive_source_evidence(tmp_
         [ModelFile.build_file_id(saved.name, "selected"), '["selected", "legacy"]', "malformed"], "selected",
     ))
     assert intended == {saved.name}
-    indexed = index_startup_sources([source, peer, saved, legacy, peer_saved], {"selected": intended, "peer": set()})
+    scopes = StartupRecovery().inspect(("selected", "peer"), [source, peer, saved, legacy, peer_saved])
+    indexed = {pair: index_startup_sources(roots, intended if pair == "selected" else set()) for pair, roots in scopes.items()}
     assert indexed["peer"] == {source.name: peer, saved.name: peer_saved, "saved/peer.bin": peer_saved.children[0]}
     assert indexed["selected"] == {
         source.name: source, saved.name: saved, legacy.name: legacy, "legacy/part.bin": legacy.children[0],
@@ -212,8 +213,8 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
     recovery_id = ModelFile.build_file_id(name, pair)
     peer_next = ModelFile.build_file_id("next", peer)
     backend = controller._Controller__lftp
-    recovered = controller._Controller__startup_recovered_path_pair_ids
-    controller._Controller__startup_recovery_done = False
+    controller._startup_recovery = StartupRecovery()
+    recovered = controller._startup_recovery.recovered
     fixture = web_fixtures.TestControllerHandler()
     fixture.setUp()
     web = WebAppBuilder(fixture.context, controller, fixture.auto_queue_persist, fixture.auth_store)
@@ -269,7 +270,7 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
         for scanner in scanners:
             scanner.run_init()
         selected_scan(peer, *scanners[1:])
-        drive_until(lambda: peer in recovered)
+        drive_until(lambda: recovered(peer))
         assert not controller.is_path_pair_reconciled(pair)
         with ThreadPoolExecutor(max_workers=1) as processing, ThreadPoolExecutor(max_workers=1) as http:
             assert _settle_request(http.submit(post, "peer", peer_id), controller.process).status_code == 200
@@ -282,7 +283,7 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
                     tick.result(timeout=0.5)
                     assert _settle_request(http.submit(post, "next", peer_next), controller.process).status_code == 200
                     show_peer_bytes(60)
-                    assert pair not in recovered and a_queue_count() == 0
+                    assert not recovered(pair) and a_queue_count() == 0
                     assert os.path.samestat(original, checkpoint.stat())
                     if control in ("newer_scan", "changed_remote"):
                         if control == "changed_remote":
@@ -292,12 +293,12 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
                         release.set()
                         if control == "newer_scan":
                             drive_until(rereading.is_set)
-                            assert pair not in recovered and a_queue_count() == 0
+                            assert not recovered(pair) and a_queue_count() == 0
                     elif control == "read_failure":
                         release.set()
                         drive_until(lambda: any("Failed to inspect staging path" in str(call.args[0])
                                                 for call in controller.logger.warning.call_args_list))
-                        assert pair not in recovered and a_queue_count() == 0
+                        assert not recovered(pair) and a_queue_count() == 0
                         selected_scan(pair, scanners[1])
                     elif control == "user_queue":
                         assert _settle_request(http.submit(post, "recover.bin", recovery_id),
@@ -319,12 +320,12 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
                         release.set()
                         reads._work[pair].reading[1].result(timeout=2)
                         controller.process()
-                        assert pair not in recovered and a_queue_count() == 0
+                        assert not recovered(pair) and a_queue_count() == 0
                         selected_scan(pair, scanners[1])
                 finally:
                     release.set()
                     release_reread.set()
-                drive_until(lambda: pair in recovered)
+                drive_until(lambda: recovered(pair))
                 assert a_queue_count() == (0 if control == "changed_remote" else 1)
                 assert (recovery_id in controller._Controller__startup_recovery_owners) is (
                     control not in ("user_queue", "changed_remote")
@@ -357,7 +358,7 @@ def test_held_startup_stage_read_survives_scheduled_local_scan_churn(tmp_path):
     ]), interval_in_ms=settings.interval_ms_remote_scan, verbose=False)
     controller._Controller__local_scan_process = local
     controller._Controller__remote_scan_process = remote
-    controller._Controller__startup_recovery_done = False
+    controller._startup_recovery = StartupRecovery()
     stage, source, final = roots[pair]
     name = "episode/part.bin"
     payload = stage / name
@@ -412,7 +413,7 @@ def test_held_startup_stage_read_survives_scheduled_local_scan_churn(tmp_path):
             backend = controller._Controller__lftp
             backend.queue.assert_not_called()
             release.set()
-            drive_until(lambda: pair in controller._Controller__startup_recovered_path_pair_ids)
+            drive_until(lambda: controller._startup_recovery.recovered(pair))
             assert local.is_alive() and reads == 1
             backend.queue.assert_called_once()
             assert backend.queue.call_args.args[:2] == (name, False)
@@ -519,7 +520,7 @@ def test_prepared_nested_stage_recovery_rechecks_checkpoint_authority(tmp_path, 
         backend.queue.assert_not_called()
         assert recovery_id not in controller._Controller__pending_queues._pending
         if shape == "late_checkpoint":
-            assert pair not in controller._Controller__startup_recovered_path_pair_ids
+            assert not controller._startup_recovery.recovered(pair)
             refreshed = start_startup_stage_listing(str(stage), lambda: None).result(timeout=2)
             controller._Controller__recover_interrupted_downloads(
                 sources, path_pair_ids={pair}, stage_listings={pair: refreshed},

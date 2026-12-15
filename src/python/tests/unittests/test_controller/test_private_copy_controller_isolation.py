@@ -61,7 +61,8 @@ def _fixture_controller(tmp_path):
     controller._Controller__context.config.lftp.use_temp_file = False
     controller._Controller__context.breadcrumb_trace = None
     controller._Controller__started = True
-    controller._Controller__startup_recovery_done = True
+    recovery = controller._startup_recovery
+    recovery.finish(recovery.inspect((), ()).keys())
     controller._Controller__lftp.last_status_poll_healthy = True
     controller._Controller__lftp.queue.return_value = True
     controller._Controller__lftp.kill.return_value = True

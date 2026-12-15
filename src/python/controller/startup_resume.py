@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -18,15 +19,20 @@ from typing import TYPE_CHECKING, AbstractSet, Callable, Iterable, Iterator, Map
 from common import Constants
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from lftp import Lftp, LftpJobStatus
+from model import ModelFile
 from scan_fs import stream_root_fingerprint
 from system import SystemFile
 
 from .placement_commands import retry_paths_overlap
+from .persist_keys import has_persist_marker, marker_paths_for_pair
 from .scan.authority import PairId, ScanToken
 from .storage_geometry import safe_local_candidate
 
 if TYPE_CHECKING:
+    from common.path_pair import PathPair
+
     from .command import Command
+    from .controller_persist import ControllerPersist
 
 
 class FileResumePermission(Enum):
@@ -255,6 +261,39 @@ class StartupCheckpointDecision(Enum):
     ADMIT = auto()
 
 
+class StartupRecovery:
+    """Track which startup scopes still need an eligible recovery turn."""
+
+    def __init__(self) -> None:
+        self._inspected: set[PairId] = set()
+        self._awaiting: set[PairId] | None = None
+
+    @property
+    def complete(self) -> bool:
+        return self._awaiting is not None and not self._awaiting
+
+    def recovered(self, pair_id: PairId) -> bool:
+        return pair_id in self._inspected
+
+    def pending(self, enabled: Iterable[PairId]) -> set[PairId]:
+        return (set(enabled) or {None}) - self._inspected
+
+    def inspect(self, enabled: Iterable[PairId], roots: Iterable[SystemFile], *,
+                selected: AbstractSet[PairId] | None = None) -> dict[PairId, list[SystemFile]]:
+        self._awaiting = self.pending(enabled)
+        scopes = self._awaiting if selected is None else self._awaiting.intersection(selected)
+        return _startup_roots_by_pair(roots, scopes) if scopes else {}
+
+    def finish(self, scopes: AbstractSet[PairId]) -> None:
+        self._inspected.update(scopes)
+        if self._awaiting is not None:
+            self._awaiting.difference_update(scopes)
+
+    def retry(self, pair_id: PairId) -> None:
+        self._inspected.discard(pair_id)
+        self._awaiting = None
+
+
 class StartupRecoveryOwners:
     """Retain an admitted startup owner from Queue through status handoff."""
 
@@ -433,28 +472,31 @@ def eligible_saved_folder(name: str, source: SystemFile | None, blocked_paths: A
     return source is not None and source.is_dir and not any(retry_paths_overlap(path, name) for path in blocked_paths)
 
 
-def index_startup_sources(
-        roots: Iterable[SystemFile], saved_folders_by_pair: Mapping[PairId, AbstractSet[str]],
-) -> dict[str | None, dict[str, SystemFile]]:
-    index: dict[str | None, dict[str, SystemFile]] = {}
+def _startup_roots_by_pair(roots: Iterable[SystemFile], scopes: Iterable[PairId]) -> dict[PairId, list[SystemFile]]:
+    grouped: dict[PairId, list[SystemFile]] = {pair: [] for pair in scopes}
+    for root in roots:
+        pair_id = getattr(root, "path_pair_id", None)
+        if pair_id in grouped:
+            grouped[pair_id].append(root)
+    return grouped
 
-    def add(source: SystemFile, relative: str, selected: dict[str, SystemFile]) -> None:
-        selected[relative] = source
+
+def index_startup_sources(roots: Iterable[SystemFile], saved_folders: AbstractSet[str]) -> dict[str, SystemFile]:
+    index: dict[str, SystemFile] = {}
+
+    def add(source: SystemFile, relative: str) -> None:
+        index[relative] = source
         children = getattr(source, "iter_children", None)
         if source.is_dir and callable(children):
             for child in children():
-                add(child, relative + "/" + child.name, selected)
+                add(child, relative + "/" + child.name)
 
     for root in roots:
-        pair_id = getattr(root, "path_pair_id", None)
-        if pair_id in saved_folders_by_pair:
-            selected = index.setdefault(pair_id, {})
-            # Saved folder Queue verifies its own children against current Remote.
-            # Legacy checkpoint discovery cannot use descendants of these roots.
-            if root.name in saved_folders_by_pair[pair_id]:
-                selected[root.name] = root
-            else:
-                add(root, root.name, selected)
+        # Saved folder Queue verifies its own children against current Remote.
+        if root.name in saved_folders:
+            index[root.name] = root
+        else:
+            add(root, root.name)
     return index
 
 
@@ -791,3 +833,77 @@ def plan_startup_checkpoints(
         staging_path, entry, entries=entry_names, remote=remote, nested_roots=nested_roots, safe_entry=safe_entry,
         permits_legacy=permits_legacy, prepared_nested=nested_candidates is not None,
     ) for entry in entries if entry.split("/", 1)[0] not in saved_folders)
+
+
+@dataclass(frozen=True)
+class StartupRecoveryScope:
+    pair_id: PairId
+    roots: list[SystemFile]
+    saved_folders: frozenset[str]
+    staging_path: str | None
+    path_pair: PathPair | None
+    legacy_final: str
+
+
+def recover_startup_scope(
+        scope: StartupRecoveryScope, listings: Mapping[PairId, StartupStageListing | OSError] | None,
+        markers: ControllerPersist, counts: Counter[StartupCheckpointDecision], *,
+        read_owned: Callable[[PairId], set[str]], safe_entry: SafeStageEntry,
+        saved_folder: Callable[[PairId, str, bool], None],
+        submit: Callable[[StartupCheckpoint, PairId, str, str | None], bool],
+) -> bool | OSError:
+    """Inspect one scope and advance only checkpoints its current evidence allows."""
+    pair = scope.pair_id
+    if not scope.roots:
+        for folder in scope.saved_folders:
+            saved_folder(pair, folder, False)
+        return True
+    stage = scope.staging_path
+    if stage is None:
+        return True
+    listing = listings.get(pair) if listings is not None else None
+    if listings is not None and listing is None:
+        return False
+    if isinstance(listing, OSError):
+        return listing
+    try:
+        entries = os.listdir(stage) if listing is None else listing.current_entries(stage)
+    except OSError as error:
+        return error
+
+    remote = index_startup_sources(scope.roots, scope.saved_folders)
+    owned = read_owned(pair)
+    stopped = marker_paths_for_pair(markers.stopped_file_names, pair)
+
+    def permits_legacy(name: str, identity: tuple[int, int]) -> bool:
+        return file_resume_permission(
+            ModelFile.build_file_id(name, pair), False, identity,
+            markers.resume_source_identities, markers.downloaded_timestamps,
+        ) is FileResumePermission.LEGACY_GET
+
+    candidates = plan_startup_checkpoints(
+        stage, entries, remote, scope.saved_folders, safe_entry, permits_legacy,
+        nested_candidates=listing.nested_candidates if listing is not None else None,
+    )
+    blocked = owned | stopped
+    for folder in scope.saved_folders:
+        saved_folder(pair, folder, eligible_saved_folder(folder, remote.get(folder), blocked))
+
+    path_pair = scope.path_pair
+    final_root = path_pair.local_path if path_pair is not None else scope.legacy_final
+    remote_root = path_pair.remote_path if path_pair is not None else None
+    retry = False
+    for checkpoint in candidates:
+        if checkpoint is StartupCheckpointDecision.REFRESH_NESTED_STAGE:
+            retry = True
+        elif isinstance(checkpoint, StartupCheckpoint):
+            decision = checkpoint.disposition(
+                final_root, stopped, owned,
+                downloaded=has_persist_marker(markers.downloaded_file_names, checkpoint.target, pair),
+            )
+            if decision is StartupCheckpointDecision.ADMIT:
+                if not submit(checkpoint, pair, stage, remote_root):
+                    continue
+                owned.add(checkpoint.target)
+            counts[decision] += 1
+    return not retry

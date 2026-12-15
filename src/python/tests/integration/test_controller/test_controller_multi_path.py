@@ -713,7 +713,7 @@ class TestControllerMultiPath(unittest.TestCase):
             self.controller.start()
             selected_backend = self.controller._Controller__lftp
             with patch.object(selected_backend, "queue", wraps=selected_backend.queue) as native_queue:
-                self._process_until(lambda: self.controller._Controller__startup_recovery_done,
+                self._process_until(lambda: self.controller._startup_recovery.complete,
                                     "Cold startup did not settle current scans")
                 native_queue.assert_not_called()
             self.assertTrue(os.path.samestat(before, selected_stage.stat()))
@@ -1544,7 +1544,7 @@ class TestControllerMultiPath(unittest.TestCase):
 
             def settled():
                 owners.update(controller._Controller__startup_recovery_owners)
-                return controller._Controller__startup_recovery_done and all(
+                return controller._startup_recovery.complete and all(
                     os.path.isfile(final) for _, _, _, final, _, resume in checkpoints.values() if resume
                 )
 

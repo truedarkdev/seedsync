@@ -301,7 +301,7 @@ class OrdinaryLocalAdditionRender:
 
     def start(self, controller, model, builder, source, result, statuses):
         if (self.pending is not None or self._running is not None and self._running.is_alive()
-                or not controller._Controller__startup_recovery_done
+                or not controller._startup_recovery.complete
                 or controller._Controller__path_pair_refresh_requested
                 or model.has_pairless_roots() or not statuses
                 or not all(isinstance(row, LftpJobStatus) and row.path_pair_id not in (None, source.path_pair_id)
