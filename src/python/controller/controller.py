@@ -5888,18 +5888,18 @@ class Controller:
         self.__current_process_final_publication_file_ids = set()
         self.__active_scan_lftp_roots_awaiting = set()
         self.__active_scan_lftp_roots_seen = set()
-        self.__begin_local_inventory_runtime_generation(
-            self.__path_pairs_by_id, self.__path_pair_staging_paths,
-            self.__path_pairs_by_id, self.__path_pair_staging_paths,
-        )
-        self.__preflight_runtime_storage_roots(
-            list(self.__path_pairs_by_id.values()),
-            self.__path_pair_staging_paths,
-        )
-        # Keep partial startup failure separate so exit() can clean up already
-        # started workers without making process() look fully live.
+        # The transfer backend already owns a child process before storage
+        # validation. Job cleanup must release it even if no scanner starts.
         self.__startup_failed = False
         try:
+            self.__begin_local_inventory_runtime_generation(
+                self.__path_pairs_by_id, self.__path_pair_staging_paths,
+                self.__path_pairs_by_id, self.__path_pair_staging_paths,
+            )
+            self.__preflight_runtime_storage_roots(
+                list(self.__path_pairs_by_id.values()),
+                self.__path_pair_staging_paths,
+            )
             self.__active_scan_process.start()
             self.__local_scan_process.start()
             self.__remote_scan_process.start()

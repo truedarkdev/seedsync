@@ -22,8 +22,8 @@ from webtest import TestApp as WebTestApp
 
 from common import Args, Config, Context, Status, overrides
 from common.path_pair import PathPair, PathPairManager
-from controller import AutoQueuePersist, Controller, ControllerPersist
-from controller.controller import DownloadStartLifecycleEntry, _LftpOperation
+from controller import AutoQueuePersist, Controller, ControllerJob, ControllerPersist
+from controller.controller import ControllerError, DownloadStartLifecycleEntry, _LftpOperation
 from lftp import Lftp, LftpJobStatus
 from model import ModelFile
 from tests.utils import TestUtils, requires_live_ssh
@@ -197,6 +197,28 @@ class TestControllerMultiPath(unittest.TestCase):
     def _start_controller(self):
         self.controller = Controller(self.context, self.controller_persist)
         self.controller.start()
+
+    def test_job_storage_refusal_closes_configured_transfer_process(self):
+        self.controller = Controller(self.context, self.controller_persist)
+        backend = self.controller._Controller__lftp
+        self.assertIsInstance(backend, Lftp)
+        child = backend._Lftp__process
+        self.assertTrue(child.isalive())
+        try:
+            local = Path(self.local_movies)
+            local.rename(local.with_name("held-final"))
+            local.write_bytes(b"fixture blocks the configured directory")
+            job = ControllerJob(self.context, self.controller, MagicMock())
+            job.start()
+            job.join(10)
+            self.assertFalse(job.is_alive())
+            with self.assertRaisesRegex(ControllerError, "Required runtime storage root"):
+                job.propagate_exception()
+            self.assertFalse(child.isalive())
+            self.assertTrue(self.controller._Controller__mp_logger.queue._closed)
+        finally:
+            if child.isalive():
+                backend.force_close()
 
     def test_fast_folder_queue_settles_after_children_reach_final(self):
         name, leaf = "fast-folder", "part.bin"
