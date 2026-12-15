@@ -69,7 +69,7 @@ from controller.startup_resume import (
 from controller.stop_settlement import StopAdmission, StopSettlement
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.observed_lock import ControllerLockMonitor, ObservedLock
-from controller.placement_observation import _FINAL_MOVE_REMOVE_SOURCE_METRICS
+from controller.placement_observation import _FINAL_MOVE_REMOVE_SOURCE_METRICS, _MoveMutationOutcome, _MoveMutationTracker
 from controller.path_pair_runtime import (
     PathPairProgressHandoff, PathPairRuntime, PathPairRuntimePaths, RetiredPathPairScanners,
 )
@@ -83,7 +83,6 @@ from controller.process_wake import ProcessWake
 from controller.controller import (
     ControllerError, DeferredQueueIntent, PendingQueueDispatch,
     _LftpOperation, _StagingQueueScanWait,
-    _MoveMutationOutcome, _MoveMutationTracker,
     _COLLISION_CLAIM_SCAN_LIMIT,
 )
 from controller import executor_trace

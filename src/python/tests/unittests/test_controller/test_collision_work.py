@@ -1,5 +1,6 @@
 import logging
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -10,12 +11,15 @@ from unittest.mock import Mock, patch
 import pytest
 
 from controller import collision_claim
-from controller.collision_work import CollisionPreparation, CollisionReadError, CollisionWork, PendingSettlement, QueueCollisionTerminal
+from controller.collision_work import (
+    CollisionPreparation, CollisionWork, PendingSettlement, QueueCollisionTerminal, RetryCollisionObservation,
+)
 from controller.command import Command
 from controller.placement_observation import _MoveMutationTracker
 from controller.queue_admission import QueueCollisionObservation
 from controller.queue_collision import CollisionLeaf, CollisionLeafTrace, QueueCollisionBatch
 from controller.queue_retry import DeferredQueueIntent, DeferredQueueOwner, DeferredQueueRetirement, InitialScanHandoff
+from controller.retry_move import RetiredRetryCollision, RetryCollisionSettlement
 from model import ModelFile
 
 
@@ -326,12 +330,14 @@ def test_preparation_keeps_sidecar_until_worker_restores_after_stop(tmp_path, co
         collision_claim.path_signature(str(final)), owner.epoch, 0, ("scan", 1), 7,
         _MoveMutationTracker(intent.file_id), CollisionLeafTrace(),
     )
-    finish, rename = Mock(), Mock(return_value=None)
+    finish, permit = Mock(), Mock(side_effect=lambda _: nullcontext(None))
+    advance = dict(current=Mock(return_value=True), permit_rename=permit,
+                   begin_invalidation=Mock(), finish_invalidation=finish)
     try:
         assert owner.start_preparation(prep, lambda: collision_claim.prepare_sidecar(str(source), None, prep.tracker))
         sidecar = prep.future.result(timeout=3)
-        assert owner.settle_preparation(prep, stale=False, rename=rename, finish_invalidation=finish) is None
-        rename.assert_called_once_with(prep, sidecar)
+        assert owner.settle_preparation(**advance) is None
+        permit.assert_called_once_with(prep)
         assert owner.preparation is prep and prep.sidecar is sidecar
         finish.assert_not_called()
         intent.stop_requested = True
@@ -339,27 +345,82 @@ def test_preparation_keeps_sidecar_until_worker_restores_after_stop(tmp_path, co
             # Use a real executor rejecting submission, with the exact
             # prepared sidecar already installed on disk.
             owner.executor().shutdown(wait=True)
-            assert owner.settle_preparation(prep, stale=True, rename=rename, finish_invalidation=finish) is None
+            assert owner.settle_preparation(**advance) is None
             assert owner.preparation is prep and prep.restore is None and prep.retry_restore_at > 0
             assert list(tmp_path.glob(".seedsync-retire-*")) == [Path(sidecar.path)]
             finish.assert_not_called()
             if completion == "shutdown-after-refusal":
                 owner.shutdown()
                 prep.restore.result(timeout=3)
-                assert owner.idle() and rename.call_count == 1
+                assert owner.idle() and permit.call_count == 1
                 assert source.stat().st_ino == source_before.st_ino and final.stat().st_ino == final_before.st_ino
                 assert not list(tmp_path.glob(".seedsync-retire-*"))
                 return
             prep.retry_restore_at = 0
-        assert owner.settle_preparation(prep, stale=True, rename=rename, finish_invalidation=finish) is None
+        assert owner.settle_preparation(**advance) is None
         prep.restore.result(timeout=3)
-        assert owner.settle_preparation(prep, stale=True, rename=rename, finish_invalidation=finish) is None
-        assert owner.idle() and rename.call_count == 1
+        assert owner.settle_preparation(**advance) is None
+        assert owner.idle() and permit.call_count == 1
         assert finish.call_args.args[:4] == ("source", None, 7, False)
         assert source.stat().st_ino == source_before.st_ino and final.stat().st_ino == final_before.st_ino
         assert not list(tmp_path.glob(".seedsync-retire-*"))
     finally:
         owner.shutdown()
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_prepared_rename_requires_the_same_epoch_inside_the_permit(tmp_path, stale):
+    source, final = tmp_path / "source", tmp_path / "final"
+    source.write_bytes(b"selected work")
+    final.write_bytes(b"selected work")
+    owner = CollisionWork(lambda: None, logging.getLogger("test"))
+    intent = DeferredQueueIntent(Command(Command.Action.QUEUE, "source"), "source", None)
+    prep = CollisionPreparation(
+        intent, "source", str(source), str(final), collision_claim.path_signature(str(source)),
+        collision_claim.path_signature(str(final)), owner.epoch, 0, ("scan", 1), None,
+        _MoveMutationTracker(intent.file_id), CollisionLeafTrace(),
+    )
+
+    @contextmanager
+    def permit(current):
+        assert current is prep and owner.preparation is prep
+        if stale:
+            owner.epoch += 1
+        yield True
+
+    begin, finish = Mock(return_value=4), Mock()
+    advance = dict(current=Mock(return_value=True), permit_rename=permit,
+                   begin_invalidation=lambda selected: selected.begin_invalidation(3, begin), finish_invalidation=finish)
+    try:
+        assert owner.start_preparation(prep, lambda: collision_claim.prepare_sidecar(str(source), None, prep.tracker))
+        prep.future.result(timeout=3)
+        assert owner.settle_preparation(**advance) is None
+        if stale:
+            assert prep.restore is not None
+            prep.restore.result(timeout=3)
+            owner.settle_preparation(**advance)
+            begin.assert_not_called()
+            finish.assert_not_called()
+            assert owner.idle() and source.read_bytes() == b"selected work"
+        else:
+            claim = prep.future.result(timeout=3)
+            owner.settle_preparation(**advance)
+            begin.assert_called_once_with("source", None, 3)
+            assert finish.call_args.args[:4] == ("source", None, 4, True)
+            assert owner.preparation is None and owner.claim is intent.prepared_collision_claim is claim
+            assert not source.exists() and owner.comparison.result(timeout=3)[0] == "equal"
+            owner.request_restore(claim).result(timeout=3)
+        assert source.read_bytes() == final.read_bytes() == b"selected work"
+    finally:
+        owner.shutdown()
+
+
+def _advance_terminal(owner, **options):
+    defaults = dict(
+        observe_retry=Mock(return_value=RetryCollisionObservation(True, False)), queue_current=Mock(return_value=True),
+        refresh_requested=Mock(return_value=False), finish_invalidation=Mock(), scan_window=3, enqueue_retry=Mock(),
+    )
+    return owner.advance_terminal(**(defaults | options))
 
 
 def test_failed_terminal_attempt_notifies_once_and_restores_the_owned_leaf(tmp_path):
@@ -381,22 +442,68 @@ def test_failed_terminal_attempt_notifies_once_and_restores_the_owned_leaf(tmp_p
         owner.settlement = settling = PendingSettlement(claim, owner.epoch, scope=scope)
         settling.attempt = attempt = Future()
         attempt.set_exception(OSError("fixture refuses terminal durability"))
-        refresh_requested = Mock(return_value=False)
-        assert owner.harvest_terminal(settling, refresh_requested=refresh_requested) is CollisionReadError.NOTIFY
+        finish, current = Mock(), Mock(return_value=True)
+        advance = dict(finish_invalidation=finish, queue_current=current)
+        assert _advance_terminal(owner, **advance) is intent
         assert settling.cancelled.is_set() and settling.attempt is None and not settling.settled.done()
-        assert owner.harvest_terminal(settling, refresh_requested=refresh_requested) is None
+        assert _advance_terminal(owner, **advance) is None
         assert not source.exists() and owner.claim is claim
         settling.retry_at = 0
-        assert owner.harvest_terminal(settling, refresh_requested=refresh_requested) is None
+        assert _advance_terminal(owner, **advance) is None
         settling.attempt.result(timeout=3)
-        completed = owner.harvest_terminal(settling, refresh_requested=refresh_requested)
-        assert completed.comparison.disposition == "cancelled"
         intent.stop_requested = True
-        owner.finish_queue(settling, scope, completed.comparison, authorized=False)
+        assert _advance_terminal(owner, **advance) is None
+        scope.batch.settle.assert_called_once_with("cancelled", 0, stopped=True, authorized=False)
         assert settling.settled.done() and owner.idle() and intent.prepared_collision_claim is None
-        assert owner.harvest_terminal(settling, refresh_requested=refresh_requested) is None
+        assert _advance_terminal(owner, **advance) is None
+        current.assert_not_called()
+        assert finish.call_count == 1 and finish.call_args.args[:4] == ("source", "pair-a", 4, True)
         assert source.stat().st_ino == source_before.st_ino and final.stat().st_ino == final_before.st_ino
         assert not list(tmp_path.glob(".seedsync-retire-*"))
+    finally:
+        owner.shutdown()
+
+
+@pytest.mark.parametrize("successor", [True, None, "stopped"])
+def test_retry_terminal_handoff_requires_a_current_successor_after_native_retirement(tmp_path, successor):
+    source, final = tmp_path / "source", tmp_path / "final"
+    source.write_bytes(b"selected work")
+    final.write_bytes(b"selected work")
+    owner = CollisionWork(lambda: None, logging.getLogger("test"))
+    tracker = _MoveMutationTracker("source")
+    assert owner.compare_leaf(str(source), str(final), "pair-a", tracker) == "pending"
+    claim = owner.claim
+    authority = SimpleNamespace(invalidated=Event())
+    command = Command(Command.Action.RETRY_MOVE, "source")
+    scope = RetryCollisionSettlement(
+        root="source", pair_id="pair-a", scanner=Mock(), invalidation=4, tracker=tracker, command=command,
+        retired=RetiredRetryCollision(claim, authority, frozenset(), ("",)),
+    )
+    finish = Mock()
+    observe = Mock(return_value=RetryCollisionObservation(True, False))
+    try:
+        assert owner.comparison.result(timeout=3)[0] == "equal"
+        assert owner.start_terminal(claim, scope, Mock(return_value=None), Mock())
+        settlement = owner.settlement
+        assert settlement.attempt.result(timeout=3).disposition == "equal"
+        assert _advance_terminal(owner, observe_retry=observe, finish_invalidation=finish) is None
+        assert scope.scan_deadline is not None
+        scope.scanner.force_scan.assert_called_once()
+        assert finish.call_count == 1 and finish.call_args.args[:4] == ("source", "pair-a", 4, True)
+        assert _advance_terminal(owner, observe_retry=observe, finish_invalidation=finish) is None
+        assert not settlement.settled.done() and command.retry_collision_result is None
+
+        observe.return_value = RetryCollisionObservation(True, True if successor == "stopped" else successor)
+        if successor == "stopped":
+            authority.invalidated.set()
+        handoff = _advance_terminal(owner, observe_retry=observe, finish_invalidation=finish)
+        assert handoff.command is command and handoff.released_claim is claim
+        assert handoff.released_authority is (None if successor is True else authority)
+        assert command.retry_collision_result is (scope.retired if successor is True else scope.SUPERSEDED)
+        assert handoff.settled is settlement.settled and not handoff.settled.done()
+        handoff.settled.set_result(None)
+        assert owner.idle() and _advance_terminal(owner, finish_invalidation=finish) is None
+        assert finish.call_count == 1 and not source.exists() and final.read_bytes() == b"selected work"
     finally:
         owner.shutdown()
 
