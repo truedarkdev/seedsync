@@ -4060,15 +4060,33 @@ class Controller:
             return None
         if not future.done():
             return None
-        self.__lftp_status_future = None
-        completed_correlation = getattr(self, "_Controller__lftp_status_future_correlation", None)
-        self.__lftp_status_future_correlation = None
-        submitted_epoch = getattr(self, "_Controller__lftp_status_future_publication_epoch", None)
-        self.__lftp_status_future_publication_epoch = None
+        # Read before claiming the result. A reconfiguration can retire even
+        # a completed future while this thread is outside the publication lock.
+        error = None
+        try:
+            result = future.result()
+            complete = len(result) in (4, 5) and result[2] is True
+            rows, healthy = result[3] if complete else (), result[1]
+        except Exception as exc:
+            error = exc
         with self.__model_lock:
+            if self.__lftp_status_future is not future:
+                return None
+            self.__lftp_status_future = None
+            completed_correlation = getattr(self, "_Controller__lftp_status_future_correlation", None)
+            self.__lftp_status_future_correlation = None
+            submitted_epoch = getattr(self, "_Controller__lftp_status_future_publication_epoch", None)
+            self.__lftp_status_future_publication_epoch = None
+            epoch = getattr(self, "_Controller__progress_publication_epoch", 0)
             if submitted_epoch is None:
-                submitted_epoch = getattr(self, "_Controller__progress_publication_epoch", 0)
-            epoch_matches = submitted_epoch == getattr(self, "_Controller__progress_publication_epoch", 0)
+                submitted_epoch = epoch
+            epoch_matches = submitted_epoch == epoch
+            if epoch_matches and error is None:
+                self.__private_status_census_snapshot = (rows, healthy, complete, epoch, completed_correlation)
+                self.__positive_status_rows = (
+                    _PositiveStatusRows(result[0], result[3], epoch)
+                    if len(result) == 5 and healthy is True and result[4] is True else None
+                )
         if not epoch_matches:
             self.__private_status_census_snapshot = None
             self.__positive_status_rows = None
@@ -4083,15 +4101,8 @@ class Controller:
             # snapshot remains useful, but it must not consume a newer token.
             self.__lftp_status_poll_correlation = None
         try:
-            result = future.result()
-            complete = len(result) in (4, 5) and result[2] is True
-            self.__private_status_census_snapshot = (
-                result[3] if complete else (), result[1], complete, submitted_epoch, completed_correlation,
-            )
-            self.__positive_status_rows = (
-                _PositiveStatusRows(result[0], result[3], submitted_epoch)
-                if len(result) == 5 and result[1] is True and result[4] is True else None
-            )
+            if error is not None:
+                raise error
             try:
                 self.__observe_child_resume_census(result[0], result[1], complete)
             except Exception:

@@ -27837,3 +27837,36 @@ def test_private_census_is_bound_to_actual_async_status_result():
         assert controller._Controller__private_status_census_snapshot is None
     finally:
         fixture.doCleanups()
+
+
+def test_reconfigure_during_status_read_rejects_the_previous_transport_result():
+    from tests.unittests.test_lftp.test_lftp import TestLftp
+    from lftp.job_status_parser import LftpJobStatusParser
+
+    fixture = TestController()
+    fixture.setUp()
+    controller = fixture.controller
+    backend = TestLftp._build_status_poll_test_lftp()
+    backend._Lftp__job_status_parser = LftpJobStatusParser()
+    backend._Lftp__run_command = MagicMock(return_value="")
+    controller._Controller__lftp = backend
+    try:
+        assert controller._get_lftp_status_snapshot() is None
+        controller._Controller__lftp_executor.shutdown(wait=True)
+        completed = controller._Controller__lftp_status_future
+        read = completed.result
+
+        def reconfigure():
+            result = read()
+            controller.request_lftp_reconfigure()
+            return result
+
+        with patch.object(completed, "result", side_effect=reconfigure) as consume, \
+                patch.object(controller, "_Controller__settle_stops_from_snapshot") as settle:
+            assert controller._get_lftp_status_snapshot() is None
+            consume.assert_called_once()
+            assert controller._Controller__private_status_census_snapshot is None
+            assert controller._Controller__positive_status_rows is None
+            settle.assert_not_called()
+    finally:
+        fixture.doCleanups()
