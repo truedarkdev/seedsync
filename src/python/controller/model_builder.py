@@ -93,6 +93,7 @@ from .retained_transfer_progress import (
     evict_scoped_transfer_snapshots, normalize_download_progress,
     retained_progress_without_counters, snapshot_matches_job,
 )
+from .root_render_plan import RootRenderPlan
 from .root_transfer_selection import (
     RootTransferAdmission, RootTransferSelection, admit_root_transfer, counterless_transfer, observed_stop,
     queued_transfer, running_transfer, status_without_observation, stopped_without_status, transfer_without_status,
@@ -1964,38 +1965,6 @@ class ModelBuilder:
     def __root_file_id(name: str, path_pair_id: Optional[str]) -> str:
         return ModelFile.build_file_id(name, path_pair_id)
 
-    def __nested_lftp_status_root_file_id(
-            self,
-            status: LftpJobStatus,
-            remote_files: Optional[dict[str, SystemFile]] = None,
-    ) -> Optional[str]:
-        """Return the one remote directory owning an exact nested PGET status.
-
-        LFTP can report a PGET subject by canonical root-relative name rather
-        than by the directory job's root.  Accept only a slash-delimited path
-        that resolves to one known remote leaf in the same Path Pair; all
-        ambiguous or malformed identities remain ordinary status-only roots.
-        """
-        if status.type not in (LftpJobStatus.Type.PGET, LftpJobStatus.Type.GET) or "/" not in status.name or \
-                "\\" in status.name:
-            return None
-        parts = status.name.split("/")
-        if any(not part for part in parts):
-            return None
-        candidates: list[str] = []
-        for root_file_id, remote_root in (remote_files or self.__remote_files()).items():
-            if not remote_root.is_dir or remote_root.name != parts[0] or \
-                    remote_root.path_pair_id != status.path_pair_id:
-                continue
-            child = remote_root
-            for part in parts[1:]:
-                child = next((candidate for candidate in child.iter_children() if candidate.name == part), None)
-                if child is None:
-                    break
-            if child is not None and not child.is_dir:
-                candidates.append(root_file_id)
-        return candidates[0] if len(candidates) == 1 else None
-
     def set_current_child_ownership(self, file_ids: set[str]) -> None:
         """Publish only changed ancestor membership as presentation evidence."""
         self.__current_child_ownership = set(file_ids)
@@ -2043,38 +2012,6 @@ class ModelBuilder:
                 current.current_child_active = True
             frontier.extend(child for child in current.iter_children() if child.is_dir and
                             child.file_id in self.__current_child_directories)
-
-    def __nested_active_file_root_file_id(
-            self,
-            active_file: SystemFile,
-            remote_files: Optional[dict[str, SystemFile]] = None,
-    ) -> Optional[str]:
-        """Return the remote root owning one canonical active-scan leaf.
-
-        Recovery can hand ActiveScanner a leaf as a canonical root-relative
-        name.  It is still staging evidence for that exact rendered child,
-        not a second local-only model root.  Resolve only exact, safe leaf
-        identities in the same Path Pair; all other active roots retain their
-        existing rendering behavior.
-        """
-        if active_file.is_dir or "/" not in active_file.name or "\\" in active_file.name:
-            return None
-        parts = active_file.name.split("/")
-        if any(not part for part in parts):
-            return None
-        candidates: list[str] = []
-        for root_file_id, remote_root in (remote_files or self.__remote_files()).items():
-            if not remote_root.is_dir or remote_root.name != parts[0] or \
-                    remote_root.path_pair_id != active_file.path_pair_id:
-                continue
-            child = remote_root
-            for part in parts[1:]:
-                child = next((candidate for candidate in child.iter_children() if candidate.name == part), None)
-                if child is None:
-                    break
-            if child is not None and not child.is_dir:
-                candidates.append(root_file_id)
-        return candidates[0] if len(candidates) == 1 else None
 
     @staticmethod
     def __model_file_matches_persisted_name(model_file: ModelFile, persisted_names: Optional[set[str]]) -> bool:
@@ -4378,6 +4315,7 @@ class ModelBuilder:
             retain_final_for_model: bool = False,
             only_file_id: Optional[str] = None,
             completion_active_sources: Optional[dict[str, SystemFile]] = None,
+            root_plan: RootRenderPlan | None = None,
     ) -> Dict[str, SystemFile]:
         if only_file_id is None:
             effective_local_files = self.__local_files()
@@ -4391,9 +4329,11 @@ class ModelBuilder:
             active_files = ((only_file_id, active),) if active is not None else ()
         if not active_files:
             return effective_local_files
+        if root_plan is None:
+            root_plan = RootRenderPlan(self.__remote_files_by_pair)
         for file_id, active_file in active_files:
             # Descendant PGET rows are inserted while building the owned root.
-            if self.__nested_active_file_root_file_id(active_file) is not None:
+            if root_plan.active_owner(active_file) is not None:
                 if private_selection is not None and file_id == private_selection.get("root_id"):
                     private_selection["reason"] = "nested_active_omitted"
                 if input_witness is not None:
@@ -5827,11 +5767,12 @@ class ModelBuilder:
         partial.__active_file_ids = set()
         for active_file in partial.__active_files.values():
             partial.__collect_active_file_ids(active_file, partial.__active_file_ids)
+        root_plan = RootRenderPlan(self.__remote_files_by_pair)
         partial.__lftp_statuses = {
             file_id: status for file_id, status in self.__lftp_statuses.items()
             if file_id in root_file_ids or (
                 file_id in self.__current_child_ownership and
-                self.__nested_lftp_status_root_file_id(status) in root_file_ids
+                root_plan.status_owner(status) in root_file_ids
             )
         }
         partial.__ambiguous_lftp_status_file_ids = {
@@ -6751,8 +6692,9 @@ class ModelBuilder:
                     witness = self.__begin_input_witness(diagnostic_target_root_ids)
                     if witness is not None:
                         if witness.needs_active_targets:
+                            root_plan = RootRenderPlan(self.__remote_files_by_pair)
                             for file_id, active in self.__active_files.items():
-                                if self.__nested_active_file_root_file_id(active) is None:
+                                if root_plan.active_owner(active) is None:
                                     witness.observe_active_target(file_id)
                                     if not witness.needs_active_targets:
                                         break
@@ -6782,18 +6724,18 @@ class ModelBuilder:
         if private_selected_root_id is not None and private_selected_callback is not None:
             private_selection = {"root_id": private_selected_root_id, "reason": "retained_or_transient"}
         completion_active_sources = {} if private_completion_coverage is not None else None
+        root_plan = RootRenderPlan(self.__remote_files_by_pair)
         effective_local_files = self.__build_effective_local_files(
             input_witness, local_scan_authority=local_scan_authority, private_selection=private_selection,
-            retain_final_for_model=True, completion_active_sources=completion_active_sources,
+            retain_final_for_model=True, completion_active_sources=completion_active_sources, root_plan=root_plan,
         )
-        remote_files = self.__remote_files()
         if private_completion_coverage is not None:
             # The pair receipt uses the same scan cut with conservative Local
             # selection. Presentation-only retention and transient Final
             # sources must not become lifecycle coverage.
             assert completion_active_sources is not None
             private_completion_coverage.update(
-                file_id for file_id, remote in remote_files.items()
+                file_id for file_id, remote in root_plan.remote_files.items()
                 if effective_local_covers_completion(
                     remote, completion_active_sources.get(file_id) or effective_local_files.get(file_id),
                 )
@@ -6818,39 +6760,15 @@ class ModelBuilder:
                 self.__remote_file(file_id), effective_local_files.get(file_id),
                 terminal_collision=True, collision_leaf_observer=leaf_observer,
             )
-        all_file_ids: set[str] = set(effective_local_files).union(remote_files)
-        for status_file_id, status in self.__lftp_statuses.items():
-            if status_file_id not in all_file_ids and \
-                    self.__nested_lftp_status_root_file_id(status, remote_files) is None:
-                all_file_ids.add(status_file_id)
-
         built_root_files: List[_BuiltRootFile] = []
         candidate_regular_final_mtimes: dict[str, int] = {}
-        for file_id in all_file_ids:
-            remote = remote_files.get(file_id, None)
-            local = effective_local_files.get(file_id, None)
+        for root_input in root_plan.roots(effective_local_files, self.__lftp_statuses):
+            file_id, remote, local, status = root_input
             local_origin = candidate_local_source_origins.setdefault(file_id, "unknown")
             root_witness = input_witness.begin_root(file_id, remote, local) if input_witness is not None else None
             input_credit = root_witness.credit if root_witness is not None else None
-            status = self.__lftp_statuses.get(file_id, None)
             is_stopped = self.__is_stopped_file(file_id, remote, local)
-            name = remote.name if remote else local.name if local else file_id
-            if remote is None and local is None and status is None:
-                # this should never happen, but just in case
-                raise ModelError("Zero sources have a file object")
-
-            # sanity check between the sources
-            if remote is not None:
-                is_dir = remote.is_dir
-            elif local is not None:
-                is_dir = local.is_dir
-            else:
-                assert status is not None
-                is_dir = status.type == LftpJobStatus.Type.MIRROR
-            if (remote and is_dir != remote.is_dir) or \
-               (local and is_dir != local.is_dir) or \
-               (status and is_dir != (status.type == LftpJobStatus.Type.MIRROR)):
-                raise ModelError("Mismatch in is_dir between sources")
+            name, is_dir, path_pair_id, path_pair_name = root_input.shape()
 
             if private_selection is not None and private_selected_callback is not None and \
                     file_id == private_selected_root_id:
@@ -6884,10 +6802,6 @@ class ModelBuilder:
                     local,
                     status,
                 )
-            path_pair_id = remote.path_pair_id if remote and remote.path_pair_id is not None else \
-                local.path_pair_id if local else status.path_pair_id if status else None
-            path_pair_name = remote.path_pair_name if remote and remote.path_pair_name is not None else \
-                local.path_pair_name if local else status.path_pair_name if status else None
             self.__apply_path_pair_metadata(model_file, path_pair_id, path_pair_name)
             root_seen_file_ids: set[str] = set()
             observation = None
