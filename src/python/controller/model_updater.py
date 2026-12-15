@@ -98,13 +98,11 @@ from .stage_publication import request_final_move_scan
 from .active_progress_trace import ActiveProgressTrace, direct_counter_details, retiring_counter
 from . import poll_trace
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan, MeasuredLock
-from .direct_progress import CounterPoll, DirectProgress
-from .active_delta import reconcile_active_delta
-from .build_route import BuildInputs, BuildRoute
-from .active_progress_publication import (
-    replacement_status_evidence, status_rows_by_file_id,
-    unique_status_rows,
+from .transfer_progress_publication import (
+    ProgressAuthority, ProgressPoll, ProgressPublication, healthy_mirror_sources,
 )
+from .build_route import BuildInputs, BuildRoute
+from .active_progress_publication import status_rows_by_file_id
 from .root_publication import (
     StructuralRootInstall, current_tree_file_count, rendered_node_count, selected_root_membership,
 )
@@ -116,7 +114,7 @@ from .child_finalization import (
 )
 from .lftp_status_intake import (
     LFTP_STATUS_SOURCES as _COMPLETION_GATE_LFTP_SOURCES,
-    LftpStatusObservation, observe_status_poll, positive_running_mirror_identity,
+    LftpStatusObservation, observe_status_poll,
 )
 from .completion_retirement import (
     CompletionEntry, CompletionRetirement, CompletionSnapshotEviction, resolve_retired_jobs,
@@ -133,8 +131,7 @@ from .status_observation import (
 from .pending_completion_floor import (
     CapturedCompletionFloor,
     PendingCompletionPublication as _PendingCompletionPublication,
-    PendingFloorCandidate, PendingFloorDecision, PendingFloorEvidence, PendingFloorProvenance,
-    completion_job_identity, project_pending_completion_floor,
+    PendingFloorProvenance, completion_job_identity,
 )
 from .pending_folder import FolderEvidence, retains_activity, staged_partial_folders
 from .completion_floor_selection import select_floor
@@ -741,71 +738,6 @@ def _record_scan_adoption_breadcrumb(
             "local_scan_tick": dict(local_scan_tick) if isinstance(local_scan_tick, dict) else None,
         },
     )
-
-
-def _cached_mirror_replacement_owners(
-        ownership_index: Callable[[], dict[str, tuple[int, str]]], *,
-        source: str, now: datetime, expires_at: Optional[datetime],
-        healthy_cache: Optional[tuple[Optional[datetime], int]], snapshot_epoch: int, current_epoch: object,
-) -> dict[str, tuple[int, str]]:
-    """Use a healthy cache only to confirm an already-owned running mirror."""
-    if source not in {"cached_inflight", "cached_retry"} or expires_at is None or now > expires_at or \
-            type(current_epoch) is not int or current_epoch != snapshot_epoch or \
-            healthy_cache != (expires_at, current_epoch):
-        return {}
-    return ownership_index()
-
-
-def _cached_mirror_ownership_index(
-        prior_statuses: Sequence[object], filtered_statuses: Sequence[object],
-) -> dict[str, tuple[int, str]]:
-    prior_rows = status_rows_by_file_id(prior_statuses)
-    return {
-        file_id: identity
-        for file_id, status in unique_status_rows(prior_rows, filtered_statuses).items()
-        if status is prior_rows[file_id][0] and (identity := positive_running_mirror_identity(status)) is not None
-    }
-
-
-def _is_running_structural_folder(file: ModelFile) -> bool:
-    return (file.parent is None and file.is_dir and file.state == ModelFile.State.DOWNLOADING
-            and file.is_stoppable is True and not file.explicitly_stopped)
-
-
-def _accepted_structural_mirror_identity(
-        file: ModelFile, status: object, *, publication_current: bool,
-) -> Optional[tuple[int, str]]:
-    """Bind only the canonical running owner accepted for this root commit."""
-    if publication_current is not True or not isinstance(status, LftpJobStatus):
-        return None
-    if not _is_running_structural_folder(file) or status.file_id != file.file_id or \
-            status.name != file.full_path or status.path_pair_id != file.path_pair_id:
-        return None
-    percent = getattr(status.total_transfer_state, "percent_local", None)
-    return positive_running_mirror_identity(status) if type(percent) is int and percent > 0 else None
-
-
-def _retained_structural_mirror_identity(
-        candidate: ModelFile, previous: Optional[ModelFile], previous_identity: Optional[tuple[int, str]],
-        cached_identity: Optional[tuple[int, str]],
-        cached_source: Optional[SystemFile], candidate_source: Optional[SystemFile],
-) -> Optional[tuple[int, str]]:
-    """Keep committed provenance for a scoped, positive, near-terminal running row."""
-    if (cached_identity is None or cached_identity != previous_identity or cached_source is None
-            or candidate_source is not cached_source or previous is None or candidate.path_pair_id is None
-            or previous.file_id != candidate.file_id
-            or not _is_running_structural_folder(candidate) or not _is_running_structural_folder(previous)
-            or candidate.complete_local_coverage or not candidate.remote_present or not previous.remote_present
-            or type(candidate.remote_size) is not int or candidate.remote_size <= 0
-            or previous.remote_size != candidate.remote_size
-            or previous.remote_modified_timestamp != candidate.remote_modified_timestamp
-            or candidate.download_progress != 100 or previous.download_progress != 100
-            or type(candidate.local_size) is not int or type(previous.local_size) is not int
-            or not candidate.local_size >= previous.local_size > 0
-            or type(candidate.transferred_size) is not int or type(previous.transferred_size) is not int
-            or not candidate.transferred_size >= previous.transferred_size > 0):
-        return None
-    return previous_identity
 
 
 def _active_delta_rejection_correlation_identity(file_ids: set[str]) -> str:
@@ -3219,21 +3151,6 @@ class ModelUpdater:
         return observed(LocalScanToken(session_token, generation) if confirmed else None)
 
     @staticmethod
-    def _apply_pending_completion_progress_floor(
-            file: ModelFile, evidence: PendingFloorEvidence,
-    ) -> PendingFloorDecision:
-        decision = project_pending_completion_floor(PendingFloorCandidate(
-            file.state, (file.download_progress, file.transferred_size), file.local_size, file.remote_size,
-            file.display_size_total, file.display_transferred_size, file.explicitly_stopped,
-            file.complete_local_coverage,
-        ), evidence)
-        if decision.projection is not None:
-            file.download_progress, file.transferred_size = decision.projection.counters
-            file.display_transferred_size = decision.projection.display_transferred_size
-            file.state = decision.projection.state
-        return decision
-
-    @staticmethod
     def _pending_completion_provenance(
         controller: Controller, file_id: str,
     ) -> PendingFloorProvenance:
@@ -4193,11 +4110,9 @@ class ModelUpdater:
         recovering_from_unhealthy_poll = intake.recovered
         if intake.observation.kind == "healthy":
             # A Remote replacement changes the admitted source reference even if the rendered root matches.
-            self.__healthy_mirror_sources = {
-                status.file_id: source for status in lftp_statuses
-                if positive_running_mirror_identity(status) is not None and status.path_pair_id is not None
-                and isinstance(source := model_builder.get_remote_source_root(status.file_id), SystemFile)
-            } if isinstance(model_builder, ModelBuilder) else {}
+            self.__healthy_mirror_sources = healthy_mirror_sources(
+                lftp_statuses, model_builder.get_remote_source_root,
+            ) if isinstance(model_builder, ModelBuilder) else {}
             if not lftp_statuses and pre_poll_active_lftp_file_ids:
                 controller._active_demand.await_status(pre_poll_active_lftp_file_ids)
 
@@ -4322,94 +4237,23 @@ class ModelUpdater:
             poll_correlation=lftp_status_poll_correlation,
         )
 
-        # Every replacement in this tick sees the same transport input.
-        # Lifecycle epochs and Stop authority are still read at each commit.
-        replacement_statuses = replacement_status_evidence(
-            raw_status_rows, post_filter_lftp_statuses, fresh_healthy=fresh_healthy_status,
+        progress = ProgressPublication(
+            model, controller._Controller__model_lock,
+            ProgressPoll(intake, status_state, lftp_status_publication_epoch, raw_status_rows,
+                         post_filter_lftp_statuses, pre_poll_lftp_statuses, self.__healthy_mirror_sources),
+            ProgressAuthority(
+                current_model=lambda: controller._Controller__model is model,
+                read_epoch=lambda default: getattr(controller, "_Controller__progress_publication_epoch", default),
+                root_epoch=lambda file_id: getattr(controller, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0),
+                stopped=getattr(controller, "_Controller__is_explicitly_stopped", lambda name, pair: False),
+                ordinary_peers=getattr(controller, "_ordinary_stop_display_overlays", None),
+                refresh_owners=getattr(controller, "_path_pair_refresh_display_owners", None),
+                refresh_command_targets=getattr(controller, "_refresh_model_file_command_identities_locked", None),
+            ),
+            pending=pending_completions, floors=completion_progress,
+            clear_floor=partial(self._clear_pending_completion_progress_floor, controller),
+            trace=self.completion_trace, poll_correlation=lftp_status_poll_correlation,
         )
-
-        def structural_identity_for(file: ModelFile) -> Optional[tuple[int, str]]:
-            current_epoch = getattr(controller, "_Controller__progress_publication_epoch", None)
-            return _accepted_structural_mirror_identity(
-                file, replacement_statuses.get(file.file_id),
-                publication_current=(
-                    type(current_epoch) is int and current_epoch >= 0 and
-                    type(lftp_status_publication_epoch) is int and
-                    current_epoch == lftp_status_publication_epoch
-                ),
-            )
-
-        @cache
-        def cached_mirror_ownership_index() -> dict[str, tuple[int, str]]:
-            return _cached_mirror_ownership_index(pre_poll_lftp_statuses, post_filter_lftp_statuses)
-
-        def refreshing_mirror_owners() -> dict[str, tuple[int, str]]:
-            if intake.source in {"cached_inflight", "cached_retry", "cached_unhealthy", "cached_error"}:
-                current = getattr(controller, "_path_pair_refresh_display_owners", None)
-                if callable(current):
-                    return current()
-            return {}
-
-        def healthy_cached_mirror_owners() -> dict[str, tuple[int, str]]:
-            return _cached_mirror_replacement_owners(
-                cached_mirror_ownership_index,
-                source=intake.source, now=datetime.now(),
-                expires_at=status_state.expires_at,
-                healthy_cache=status_state.healthy_lease,
-                snapshot_epoch=lftp_status_publication_epoch,
-                current_epoch=getattr(controller, "_Controller__progress_publication_epoch", None),
-            )
-
-        def cached_mirror_replacement_owners() -> dict[str, tuple[int, str]]:
-            return healthy_cached_mirror_owners() | refreshing_mirror_owners()
-
-        def publication_route_floor_context(
-                file: ModelFile, route: str, identity: object,
-                floor_disposition: str = "not_called",
-        ) -> Optional[dict[str, object]]:
-            # Keep diagnostic-only dictionary reads behind the existing gate.
-            if not self.completion_trace.enabled("info"):
-                return None
-            try:
-                if route not in {"progressive_root", "active_delta", "full_diff"}:
-                    route = "unknown"
-                record = completion_progress.record(file.file_id)
-                def matches(candidate: object) -> Optional[bool]:
-                    valid_candidate = isinstance(candidate, tuple) and len(candidate) == 2 and \
-                        type(candidate[0]) is int and candidate[0] >= 0 and \
-                        isinstance(candidate[1], str) and bool(candidate[1])
-                    valid_identity = isinstance(identity, tuple) and len(identity) == 2 and \
-                        type(identity[0]) is int and identity[0] >= 0 and \
-                        isinstance(identity[1], str) and bool(identity[1])
-                    return candidate == identity if valid_candidate and valid_identity else None
-
-                pending = pending_completions.contains_entry((file.name, file.path_pair_id, file.path_pair_name))
-                floor_present = record.counters is not None
-                floor_identity_match = matches(record.floor_identity)
-                publication = record.publication
-                publication_present = publication is not None
-                publication_identity_match = matches(getattr(publication, "job_identity", None)) \
-                    if publication is not None else None
-                allowed_dispositions = {
-                    "applied", "missing_local", "reset_stop", "reset_zero", "invalidated",
-                    "not_called", "unknown",
-                }
-                if floor_disposition == "none":
-                    floor_disposition = "unknown"
-                if floor_disposition not in allowed_dispositions:
-                    floor_disposition = "unknown"
-                return {
-                    "schema": "model_route_floor_context.v1",
-                    "route": route,
-                    "pending": pending,
-                    "floor_present": floor_present,
-                    "floor_identity_match": floor_identity_match,
-                    "publication_present": publication_present,
-                    "publication_identity_match": publication_identity_match,
-                    "floor_disposition": floor_disposition,
-                }
-            except Exception:
-                return None
 
         def diagnostic_target_root_ids(
                 extra_ids: object = (), *, root_proof: bool = False,
@@ -4437,42 +4281,6 @@ class ModelUpdater:
             except Exception:
                 # Optional selection must not change model route or eligibility.
                 return ()
-
-        def apply_candidate_completion_floor(
-                file: ModelFile, prior: Optional[ModelFile] = None, *, adding: bool = False,
-        ) -> tuple[str, bool]:
-            file_id = file.file_id
-            record = completion_progress.record(file_id)
-            floor = record.counters
-            if floor is None and prior is None:
-                return ("none" if adding else "not_called"), False
-            provenance = record.provenance()
-            if floor is None and provenance.invalidated:
-                return "invalidated", False
-            pending = file_id in pending_completions
-            committed = pending and provenance.committed
-            presentation = pending and (committed or record.overlay_sourced)
-            stored = floor is not None
-            if floor is None:
-                assert prior is not None
-                floor = (prior.download_progress, prior.transferred_size)
-            decision = self._apply_pending_completion_progress_floor(file, PendingFloorEvidence(
-                floor, pending, stored=stored, presentation=presentation, committed=committed,
-            ))
-            if decision.action == "revoke":
-                self.completion_trace.floor(
-                    file_id, "reset", decision.reason, True, poll_correlation=lftp_status_poll_correlation,
-                )
-                self._clear_pending_completion_progress_floor(controller, file_id)
-                return ("reset_stop" if decision.reason == "explicit_stop" else "reset_zero"), True
-            if stored and decision.reason == "missing_local":
-                self.completion_trace.floor(
-                    file_id, "refused", "missing_local", True, poll_correlation=lftp_status_poll_correlation,
-                )
-                return "missing_local", False
-            # A global add recorded the attempt even when the candidate was
-            # outside the pending set. A prior-row fallback was always opaque.
-            return ("applied" if stored and (pending or adding) else "unknown"), False
 
         _record_lftp_status_breadcrumb(
             controller,
@@ -4599,7 +4407,7 @@ class ModelUpdater:
                     _pending_queue_attempts(controller), raw_duplicate_status_file_ids,
                 )
         self._revoke_stale_model_published_provenance(
-            replacement_statuses,
+            progress.statuses,
         )
         completion_snapshot_evictions = self._handle_lftp_completion_detection(
             completion_downloading_file_names,
@@ -5362,14 +5170,6 @@ class ModelUpdater:
                     protected_file_ids,
                 )
 
-        def finish_partial_install(publication: StructuralRootInstall) -> bool:
-            if not publication.finish():
-                return False
-            refresh = getattr(controller, "_refresh_model_file_command_identities_locked", None)
-            if callable(refresh):
-                refresh()
-            return True
-
         progressive_delta_applied = False
         build_inputs = BuildInputs(model_builder, scan_plan)
         progressive_delta_eligible = build_inputs.allows_progressive(bool(lftp_statuses))
@@ -5455,7 +5255,7 @@ class ModelUpdater:
                             continue
                         if file_id not in model_file_ids:
                             annotate_folder_move(new_file)
-                            publication.add(new_file, structural_identity_for(new_file))
+                            publication.add(new_file, progress.structural_identity(new_file))
                         else:
                             old_file = model.get_file(file_id)
                             annotate_folder_move(new_file, old_file)
@@ -5469,27 +5269,18 @@ class ModelUpdater:
                                     held_local_sources.get(key),
                                 ):
                                     continue
-                            floor_disposition, _ = apply_candidate_completion_floor(new_file)
+                            floor_disposition, _ = progress.apply_floor(new_file)
                             if old_file != new_file:
-                                structural_identity = structural_identity_for(new_file)
+                                structural_identity = progress.structural_identity(new_file)
                                 publication.update(
                                     old_file, new_file, structural_identity,
-                                    publication_route_floor_context(
+                                    progress.floor_context(
                                         new_file, "progressive_root", structural_identity,
                                         floor_disposition,
                                     ),
                                 )
-                if after_full_build:
-                    model.apply_with_active_progress_retained(apply_progressive_delta)
-                else:
-                    model.apply_authoritative_root_replacement(
-                        apply_progressive_delta, replacement_statuses,
-                        lambda file_id: getattr(
-                            controller, "_Controller__transfer_lifecycle_epochs", {},
-                        ).get(file_id, 0),
-                        cached_mirror_owners=cached_mirror_replacement_owners(),
-                    )
-                progressive_delta_applied = finish_partial_install(publication)
+                progress.replace_scan_delta(apply_progressive_delta, after_full_build=after_full_build)
+                progressive_delta_applied = progress.finish_install(publication)
             if diagnostics is not None:
                 try:
                     diagnostics.increment("progressive_delta_root_visits", len(delta_file_ids))
@@ -5649,39 +5440,15 @@ class ModelUpdater:
         _record_progress_lineage(
             controller, lftp_status_poll_correlation, "pre_active_delta",
         )
-        # Root-total LFTP progress has a deliberately narrower publication
-        # path than the historical active-root rebuild.  The Model owns this
-        # projection: it publishes only a normalized counter onto an already
-        # authoritative root and retains its lifecycle, job, and display
-        # fences.  Active scans intentionally remain builder-owned dirty work
-        # for a later reconciliation tick; they cannot veto or be consumed by
-        # a fresh exact LFTP root counter.
-        def model_contains_root(file_id: str) -> bool:
-            if isinstance(model, Model):
-                return model.has_root_file(file_id)
-            return file_id in model.get_file_ids()
-
-        def overlay_lifecycle_epoch(file_id: str) -> object:
-            return getattr(controller, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0)
-
-        def current_publication() -> bool:
-            return (controller._Controller__model is model and
-                    getattr(controller, "_Controller__progress_publication_epoch", 0) == lftp_status_publication_epoch)
-
         retired_counter = None
         if not lftp_statuses and fresh_healthy_status and \
                 _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
             with suppress(Exception):
                 retired_counter = retiring_counter(model, controller._Controller__model_lock)
-        direct = DirectProgress()
-        direct.publish(
-            model, model_builder, controller._Controller__model_lock,
-            CounterPoll(fresh_healthy_status, lftp_statuses, raw_status_rows, raw_lftp_status_count,
-                        controller._Controller__malformed_status_only_file_ids),
-            known=model_contains_root,
-            stopped=getattr(controller, "_Controller__is_explicitly_stopped", lambda name, pair: False),
-            current=current_publication, lifecycle=overlay_lifecycle_epoch,
+        progress.publish_direct(
+            model_builder, lftp_statuses, raw_lftp_status_count, controller._Controller__malformed_status_only_file_ids,
         )
+        direct = progress.direct
         if private_target:
             with private_observation.observe_phase(private_target, "terminal_overlay_admission"):
                 selected_overlay = direct.published.get(private_target)
@@ -5696,80 +5463,12 @@ class ModelUpdater:
                 controller, lftp_status_poll_correlation, "active_progress_overlay_admission",
                 {"overlay_admission": direct.outcome},
             )
-        def protected_fallback_overlays() -> tuple[dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]], frozenset[str]]:
-            if getattr(controller, "_Controller__progress_publication_epoch", 0) != lftp_status_publication_epoch:
-                return {}, frozenset()
-            protected = {}
-            ordinary_peer_ids = frozenset()
-            if intake.source in {"cached_inflight", "inflight_empty", "cached_retry"}:
-                ordinary_display = getattr(controller, "_ordinary_stop_display_overlays", None)
-                if callable(ordinary_display):
-                    protected.update(ordinary_display())
-                    ordinary_peer_ids = frozenset(protected)
-            for file_id in direct.preserve:
-                try:
-                    file = model.get_file(file_id)
-                except ModelError:
-                    continue
-                if not controller._Controller__is_explicitly_stopped(file.full_path, file.path_pair_id):
-                    protected[file_id] = (direct.prior[file_id], direct.prior_jobs[file_id])
-            return protected, ordinary_peer_ids
 
-        def clear_rejected_overlays(refresh_owners: Optional[dict[str, tuple[int, str]]] = None) -> None:
-            protected, ordinary_peer_ids = protected_fallback_overlays()
-            refresh = refreshing_mirror_owners() if refresh_owners is None else refresh_owners
-            if protected or refresh:
-                preserved = model.matching_active_progress_overlays(
-                    protected, overlay_lifecycle_epoch, counterless_base_file_ids=ordinary_peer_ids,
-                )
-                model.clear_active_progress_overlays_except(preserved.union(refresh))
-            else:
-                model.clear_active_progress_overlays()
-
-        def apply_progress_replacement(operation: Callable[[], object]) -> object:
-            protected, ordinary_peer_ids = protected_fallback_overlays()
-
-            def pending_completion_matches(file_id: str, identity: tuple[int, str]) -> bool:
-                publication = completion_progress.record(file_id).publication
-                return isinstance(publication, _PendingCompletionPublication) and publication.job_identity == identity
-
-            return model.apply_authoritative_root_replacement(
-                operation, replacement_statuses, overlay_lifecycle_epoch,
-                protected_overlays=protected, counterless_base_file_ids=ordinary_peer_ids,
-                cached_mirror_owners=cached_mirror_replacement_owners(),
-                pending_completion_matches=pending_completion_matches if fresh_healthy_status else None,
-            )
-
-        def install_delta(replacements) -> bool:
-            publication = StructuralRootInstall(model)
-
-            def replace() -> None:
-                for old_file, new_file in replacements:
-                    annotate_folder_move(new_file, old_file)
-                    floor_disposition, _ = apply_candidate_completion_floor(new_file)
-                    if old_file != new_file:
-                        identity = structural_identity_for(new_file)
-                        publication.update(
-                            old_file, new_file, identity,
-                            publication_route_floor_context(new_file, "active_delta", identity, floor_disposition),
-                        )
-
-            apply_progress_replacement(replace)
-            return finish_partial_install(publication)
-
-        blocked = (
-            (bool(direct.preserve) and not direct.reconcile)
-            or direct.outcome in {"lifecycle_epoch", "job_identity"}
-            or (direct.outcome == "status_identity" and not direct.preserve)
-            or not fresh_healthy_status
-        )
         trace_delta = _active_delta_rejection_trace_enabled(controller)
-        delta = reconcile_active_delta(
-            model_builder, model, controller._Controller__model_lock,
-            contains=model_contains_root, install=install_delta,
-            eligible=not direct.accepted and authoritative_pair_candidate is None,
-            blocked=blocked, diagnostics_only=blocked and intake.source == "cached_retry" and trace_delta,
-            trace=trace_delta, lineage=partial(_record_progress_lineage, controller, lftp_status_poll_correlation),
+        delta = progress.reconcile_delta(
+            model_builder, scoped_candidate=authoritative_pair_candidate is not None,
+            annotate=annotate_folder_move, trace=trace_delta,
+            lineage=partial(_record_progress_lineage, controller, lftp_status_poll_correlation),
         )
         if delta.selection_rejected:
             selector_details = {}
@@ -5817,9 +5516,9 @@ class ModelUpdater:
                     if delta.applied:
                         diagnostics.increment("active_transfer_delta_publications")
 
-        build_route = build_inputs.select(
-            direct, delta, candidate=authoritative_pair_candidate is not None, retired=bool(retired_final_folder_file_ids),
-            progressive=progressive_delta_eligible, fresh=fresh_healthy_status,
+        build_route = progress.select_build(
+            build_inputs, delta, candidate=authoritative_pair_candidate is not None, retired=bool(retired_final_folder_file_ids),
+            progressive=progressive_delta_eligible,
             has_pending=lambda: pending_completions or _pending_queue_attempts(controller),
         )
         selected_pending = private_observation.terminal_target()
@@ -5905,19 +5604,8 @@ class ModelUpdater:
                     poll_correlation=lftp_status_poll_correlation,
                 )
 
-        def retire_deferred_rejected_overlay() -> None:
-            """Retire a rejected projection without exposing it past a failed build."""
-            if not direct.clear_pending:
-                return
-            with controller._Controller__model_lock:
-                clear_rejected_overlays()
-            direct.clear_pending = False
-
-        if direct.clear_pending and not build_route.required:
-            # No authoritative replacement follows, so preserve the existing
-            # fail-closed retirement behavior (including the older-row
-            # protection narrowed above).
-            retire_deferred_rejected_overlay()
+        if not build_route.required:
+            progress.retire_rejected()
         build_route.trace(delta, self._record_root_progress_decision)
         _record_progress_lineage(
             controller, lftp_status_poll_correlation, "updater_decision",
@@ -5968,7 +5656,7 @@ class ModelUpdater:
                             except Exception:
                                 effective_observation.incomplete("terminal_effective_build")
                     except Exception:
-                        retire_deferred_rejected_overlay()
+                        progress.retire_rejected()
                         raise
                     finally:
                         if diagnostics is not None:
@@ -5984,7 +5672,7 @@ class ModelUpdater:
             ) -> object:
                 """Use the Model's one progress-provenance publication boundary."""
                 try:
-                    return apply_progress_replacement(operation)
+                    return progress.replace(operation)
                 except Exception:
                     retry_was_pending = self.__publication_retry_pending
                     try:
@@ -6036,18 +5724,6 @@ class ModelUpdater:
                     except Exception:
                         pass
 
-            def clear_overlays_for_replacement() -> None:
-                """Clear/rebase only after the replacement restore decision."""
-                refresh = refreshing_mirror_owners()
-                clear_rejected = direct.clear_pending or bool(refresh)
-                with _ModelUpdateDurationSpan(diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_CLEAR):
-                    if clear_rejected:
-                        clear_rejected_overlays(refresh)
-                    else:
-                        apply_model_replacement(lambda: model.clear_active_progress_overlays())
-                if clear_rejected:
-                    direct.clear_pending = False
-
             def adopt_rendered_model(pair_build: Optional[_AuthoritativePairBuild] = None) -> None:
                 nonlocal authoritative_pair_delta_applied, progressive_source_buckets_adopted
                 try:
@@ -6064,7 +5740,8 @@ class ModelUpdater:
                     ), _ModelFinalizationBreadcrumbSpan(
                             controller, phase, lftp_status_poll_correlation,
                     ), _ModelUpdateDurationSpan(diagnostics, duration):
-                        clear_overlays_for_replacement()
+                        with _ModelUpdateDurationSpan(diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_CLEAR):
+                            progress.clear_before_adoption(apply_model_replacement)
                         model.set_tree_file_count(new_model.tree_file_count)
                         if pair_build is None:
                             model_builder.adopt_applied_model(new_model, model, applied_builder_invalidation_tokens)
@@ -6086,7 +5763,7 @@ class ModelUpdater:
                             with _ModelUpdateDurationSpan(diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_COMMAND_IDENTITY_REFRESH):
                                 refresh()
                 except Exception:
-                    retire_deferred_rejected_overlay()
+                    progress.retire_rejected()
                     raise
 
             # A small set of completion side effects is applied directly to
@@ -6111,28 +5788,6 @@ class ModelUpdater:
                     return (authoritative_pair_build.remote_files.get(file.file_id),
                             authoritative_pair_build.local_files.get(file.file_id))
                 return (model_builder.get_remote_source_root(file.file_id), model_builder.get_local_source_root(file.file_id))
-
-            def replacement_structural_identity(file: ModelFile) -> Optional[tuple[int, str]]:
-                identity = structural_identity_for(file)
-                if (identity is not None or not _is_running_structural_folder(file)
-                        or file.download_progress != 100
-                        or getattr(controller, "_Controller__progressive_remote_scan_session_changed", False)
-                        or (file.path_pair_id, file.name) in progressive_remote_delta_keys
-                        or (isinstance(lifecycle_remote_incomplete, (set, frozenset))
-                            and file.path_pair_id in lifecycle_remote_incomplete)):
-                    return identity
-                source = self.__healthy_mirror_sources.get(file.file_id)
-                if source is None or not isinstance(model, Model):
-                    return None
-                cached_identity = healthy_cached_mirror_owners().get(file.file_id)
-                if cached_identity is None or controller._Controller__is_explicitly_stopped(
-                        file.full_path, file.path_pair_id,
-                ):
-                    return None
-                previous, previous_identity = model.published_file_with_job_identity(file.file_id)
-                return _retained_structural_mirror_identity(
-                    file, previous, previous_identity, cached_identity, source, candidate_source_roots(file)[0],
-                )
 
             def candidate_local_source(
                     file_id: str, candidate_file: ModelFile,
@@ -6887,7 +6542,7 @@ class ModelUpdater:
                     floor_disposition, floor_reset = prepare_diff_floor(
                         change, old_file, new_file, terminalized=terminalized_collision_file_ids,
                         remember=remember_pending_completion_floor, clear=clear_diff_floor,
-                        apply=apply_candidate_completion_floor,
+                        apply=progress.apply_floor,
                     )
 
                     if selected_pending_join is not None and isinstance(new_file, ModelFile) and \
@@ -6938,10 +6593,14 @@ class ModelUpdater:
 
                 def diff_publication_metadata(change: ModelDiff.Change, file: ModelFile, floor: str):
                     if change == ModelDiff.Change.ADDED:
-                        return structural_identity_for(file), None
+                        return progress.structural_identity(file), None
                     try:
-                        identity = replacement_structural_identity(file)
-                        return identity, publication_route_floor_context(file, "full_diff", identity, floor)
+                        identity = progress.replacement_identity(
+                            file, lambda root: candidate_source_roots(root)[0],
+                            remote_session_replaced=lambda: bool(getattr(controller, "_Controller__progressive_remote_scan_session_changed", False)),
+                            remote_changed=progressive_remote_delta_keys, remote_incomplete=lifecycle_remote_incomplete,
+                        )
+                        return identity, progress.floor_context(file, "full_diff", identity, floor)
                     except Exception:
                         moves.cancel_pre_admission(file)
                         raise

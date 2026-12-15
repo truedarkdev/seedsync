@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, call, patch
 from common import BreadcrumbTraceCollector, overrides
 from model import ActiveProgressOverlay, Model, ModelFile, IModelListener, ModelError
 from controller.active_progress_publication import replacement_status_evidence, status_rows_by_file_id
-from controller.model_updater import _accepted_structural_mirror_identity
+from controller.transfer_progress_publication import accepted_structural_mirror_identity
 from lftp import LftpJobStatus
 
 
@@ -218,7 +218,7 @@ class TestStructuralMirrorPublication(unittest.TestCase):
     def test_binding_precedes_notification_and_preserves_union(self):
         file, status = self.fixture()
         model = Model()
-        identity = _accepted_structural_mirror_identity(file, status, publication_current=True)
+        identity = accepted_structural_mirror_identity(file, status, publication_current=True)
         observed = []
         with patch.object(model, "_Model__notify_versioned_change", side_effect=lambda *args:
                           observed.append(model.published_file_with_job_identity(file.file_id))):
@@ -246,7 +246,7 @@ class TestStructuralMirrorPublication(unittest.TestCase):
             with patch("controller.controller.create_transfer_backend", return_value=MagicMock()):
                 controller = Controller(context, ControllerPersist())
             model = controller._Controller__model
-            identity = _accepted_structural_mirror_identity(file, status, publication_current=True)
+            identity = accepted_structural_mirror_identity(file, status, publication_current=True)
             model.add_file(file, structural_job_identity=identity)
             self.assertTrue(trace.flush_durable(2.0))
             trace.close()
@@ -471,7 +471,7 @@ class TestStructuralMirrorPublication(unittest.TestCase):
                 status_rows_by_file_id([status, status] if duplicate else [status]), [status],
                 fresh_healthy=healthy and fresh and source == "fresh_healthy",
             )
-            self.assertIsNone(_accepted_structural_mirror_identity(
+            self.assertIsNone(accepted_structural_mirror_identity(
                 file, accepted.get(file.file_id), publication_current=True))
         for mutation in ("epoch", "stop", "queued", "reset", "name", "type", "missing_size"):
             with self.subTest(mutation=mutation):
@@ -489,7 +489,7 @@ class TestStructuralMirrorPublication(unittest.TestCase):
                     )
                     if mutation != "queued":
                         status.total_transfer_state = LftpJobStatus.TransferState(400, 1024, 39, 8, 80)
-                self.assertIsNone(_accepted_structural_mirror_identity(
+                self.assertIsNone(accepted_structural_mirror_identity(
                     file, status, publication_current=mutation != "epoch"))
 
     def test_changed_unbound_publication_and_new_owner_replace_identity(self):

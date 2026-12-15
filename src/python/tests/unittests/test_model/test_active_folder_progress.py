@@ -3,8 +3,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from controller.model_updater import (
-    _cached_mirror_ownership_index, _cached_mirror_replacement_owners, _retained_structural_mirror_identity,
+from controller.lftp_status_intake import LftpStatusIntake, LftpStatusObservation, LftpStatusState
+from controller.pending_completion import PendingCompletions
+from controller.pending_completion_floor import PendingCompletionProgress
+from controller.transfer_progress_publication import (
+    ProgressAuthority, ProgressPoll, ProgressPublication, retained_structural_mirror_identity,
 )
 from lftp import LftpJobStatus
 from model import ActiveProgressOverlay, Model, ModelFile
@@ -16,6 +19,17 @@ LATEST_BYTES = 515_000
 OLDER_BYTES = 377_000
 JOB_ID = 41
 EPOCH = 7
+
+
+def cached_owners(prior, filtered, source, expiry, lease, epoch):
+    intake = LftpStatusIntake(source, filtered, LftpStatusObservation("healthy", prior))
+    state = LftpStatusState(expires_at=expiry, healthy_lease=lease)
+    poll = ProgressPoll(intake, state, EPOCH, {}, filtered, prior, {})
+    authority = ProgressAuthority(lambda: True, lambda _: epoch, lambda _: EPOCH, lambda *_: False)
+    return ProgressPublication(
+        Model(), Mock(), poll, authority, pending=PendingCompletions(), floors=PendingCompletionProgress(),
+        clear_floor=Mock(), trace=Mock(), poll_correlation=None,
+    ).healthy_cached_mirrors()
 
 
 def active_folder(local_bytes: int, transferred_bytes: int) -> ModelFile:
@@ -116,11 +130,8 @@ def test_same_mirror_job_does_not_publish_older_bytes_at_zero_percent(local_byte
     status = status_for(active_folder(local_bytes, LATEST_BYTES))
     fresh = source == "fresh_healthy"
     now = datetime.now()
-    expiry = now + timedelta(seconds=1)
-    cached = _cached_mirror_replacement_owners(
-        lambda: _cached_mirror_ownership_index([status], [status]), source=source, now=now, expires_at=expiry,
-        healthy_cache=(expiry, EPOCH), snapshot_epoch=EPOCH, current_epoch=EPOCH,
-    )
+    expiry = now + timedelta(minutes=1)
+    cached = cached_owners([status], [status], source, expiry, (expiry, EPOCH), EPOCH)
     identity = (JOB_ID, LftpJobStatus.Type.MIRROR.value)
     assert cached == ({} if fresh else {root.file_id: identity})
     model.apply_authoritative_root_replacement(
@@ -165,17 +176,16 @@ def test_same_mirror_floor_yields_at_lifecycle_or_custody_boundary(boundary):
 ])
 def test_cached_mirror_owner_requires_current_healthy_unique_previous_row(boundary):
     now = datetime.now()
-    expiry = now + timedelta(seconds=-1 if boundary == "expired" else 1)
+    expiry = now + timedelta(minutes=-1 if boundary == "expired" else 1)
     root = active_folder(0, 0 if boundary == "zero-bytes" else LATEST_BYTES)
     status = status_for(root)
     prior = [status, status_for(root)] if boundary == "duplicate" else [status]
     filtered = [] if boundary == "removed" else [status_for(root) if boundary == "cloned" else status]
 
-    assert _cached_mirror_replacement_owners(
-        lambda: _cached_mirror_ownership_index(prior, filtered),
-        source="cached_unhealthy" if boundary == "unhealthy" else "cached_inflight",
-        now=now, expires_at=expiry, healthy_cache=None if boundary == "no-healthy-receipt" else (expiry, EPOCH),
-        snapshot_epoch=EPOCH, current_epoch=EPOCH + 1 if boundary == "epoch" else EPOCH,
+    assert cached_owners(
+        prior, filtered, "cached_unhealthy" if boundary == "unhealthy" else "cached_inflight",
+        expiry, None if boundary == "no-healthy-receipt" else (expiry, EPOCH),
+        EPOCH + 1 if boundary == "epoch" else EPOCH,
     ) == {}
 
 
@@ -205,6 +215,6 @@ def test_cached_terminal_structural_owner_needs_current_committed_scope(boundary
     elif boundary == "completed":
         candidate.complete_local_coverage = True
 
-    retained = _retained_structural_mirror_identity(candidate, previous, published, cached, source, candidate_source)
+    retained = retained_structural_mirror_identity(candidate, previous, published, cached, source, candidate_source)
 
     assert retained == (published if boundary == "same_owner" else None)

@@ -4,6 +4,7 @@ import errno
 import os
 import json
 import logging
+from controller.transfer_progress_publication import apply_pending_floor
 from controller.delete.auto_purge import AutoPurgeCandidates
 from controller.pending_completion import PendingCompletions
 from controller.transfer_settings import TransferSettings
@@ -7979,7 +7980,7 @@ class TestController(unittest.TestCase):
         other_pair_file = ModelFile("movie.mkv", False)
         other_pair_file.path_pair_id = "tv"
         other_pair_file.download_progress = 0
-        ModelUpdater._apply_pending_completion_progress_floor(
+        apply_pending_floor(
             other_pair_file, PendingFloorEvidence(
                 (active_file.download_progress, active_file.transferred_size),
                 pending=other_pair_file.file_id == completion_file_id, stored=False,
@@ -8126,7 +8127,7 @@ class TestController(unittest.TestCase):
         new_file.download_progress = 0
         new_file.state = ModelFile.State.DOWNLOADING
 
-        ModelUpdater._apply_pending_completion_progress_floor(
+        apply_pending_floor(
             new_file, PendingFloorEvidence(
                 (old_file.download_progress, old_file.transferred_size), pending=True, stored=False,
             ),

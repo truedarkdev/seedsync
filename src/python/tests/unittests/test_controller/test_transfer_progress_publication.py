@@ -1,0 +1,133 @@
+from copy import copy
+from datetime import datetime, timedelta
+from threading import RLock
+from unittest.mock import Mock
+
+from controller.active_progress_publication import status_rows_by_file_id
+from controller.lftp_status_intake import LftpStatusIntake, LftpStatusObservation, LftpStatusState
+from controller.pending_completion import PendingCompletions
+from controller.pending_completion_floor import PendingCompletionProgress
+from controller.transfer_progress_publication import ProgressAuthority, ProgressPoll, ProgressPublication
+from lftp import LftpJobStatus
+from model import ActiveProgressOverlay, Model, ModelFile
+
+
+def _file(*, folder=False):
+    file = ModelFile("root", folder)
+    file.path_pair_id = "selected"
+    file.state = ModelFile.State.DOWNLOADING
+    file.remote_size = 100
+    file.local_size = 10
+    file.download_progress = file.transferred_size = 10
+    file.is_stoppable = True
+    return file
+
+
+def _status(job, count, kind=LftpJobStatus.Type.PGET):
+    row = LftpJobStatus(job, kind, LftpJobStatus.State.RUNNING, "root", "")
+    row.path_pair_id = "selected"
+    row.total_transfer_state = LftpJobStatus.TransferState(count, 100, count, 3, 5)
+    return row
+
+
+def _turn(model, row, *, epoch=None, stopped=None, poll_source="fresh_healthy", state=None):
+    rows = [row]
+    intake = LftpStatusIntake(poll_source, rows, LftpStatusObservation("healthy", rows))
+    poll = ProgressPoll(intake, state or LftpStatusState(), 4, status_rows_by_file_id(rows), rows, rows, {})
+    return ProgressPublication(
+        model, RLock(), poll, ProgressAuthority(lambda: True, epoch or (lambda _: 4), lambda _: 7,
+                                               stopped or (lambda *_: False)),
+        pending=PendingCompletions(), floors=PendingCompletionProgress(), clear_floor=Mock(), trace=Mock(),
+        poll_correlation=None,
+    )
+
+
+def _project(row, extra=None):
+    builder = Mock()
+    builder.has_only_live_progress_with_active_scan.return_value = True
+    count = row.total_transfer_state.size_local
+
+    def project(known, eligible):
+        assert known(row.file_id) and eligible(row.file_id)
+        if extra is not None:
+            extra()
+        return {row.file_id: ActiveProgressOverlay(count, count, 3, 5)}
+
+    builder.build_read_only_lftp_root_counter_overlays.side_effect = project
+    builder.record_read_only_lftp_root_counter_overlays.return_value = True
+    return builder
+
+
+def test_direct_and_structural_publication_keep_one_attempt_monotonic_and_clear_on_replacement_or_stop():
+    model, file = Model(), _file()
+    model.add_file(file)
+    row = _status(2, 60)
+    publication = _turn(model, row)
+    publication.publish_direct(_project(row), [row], 1, set())
+    assert publication.direct.accepted
+    assert model.published_file(file.file_id).transferred_size == 60
+
+    late = _status(2, 40)
+    publication = _turn(model, late)
+    publication.publish_direct(_project(late), [late], 1, set())
+    assert publication.direct.accepted
+    publication.replace(lambda: model.update_file(copy(file)))
+    assert model.published_file(file.file_id).transferred_size == 60
+
+    new = _status(3, 20)
+    publication = _turn(model, new)
+    publication.publish_direct(_project(new), [new], 1, set())
+    assert publication.direct.outcome == "job_identity"
+    publication.replace(lambda: model.update_file(copy(file)))
+    assert model.active_progress_overlay(file.file_id) is None
+    _turn(model, new).publish_direct(_project(new), [new], 1, set())
+    assert model.published_file(file.file_id).transferred_size == 20
+
+    stopped = copy(file)
+    stopped.explicitly_stopped = True
+    stopped.state = ModelFile.State.DEFAULT
+    publication = _turn(model, new, stopped=lambda *_: True)
+    publication.replace(lambda: model.update_file(stopped))
+    assert model.active_progress_overlay(file.file_id) is None
+    assert model.published_file(file.file_id).explicitly_stopped
+
+
+def test_late_projection_after_epoch_change_cannot_overwrite_or_clear_newer_progress():
+    model, file = Model(), _file()
+    model.add_file(file)
+    row = _status(2, 99)
+    epoch = 4
+    publication = _turn(model, row, epoch=lambda _: epoch)
+    successor = _status(3, 27)
+
+    def handoff():
+        nonlocal epoch
+        epoch = 5
+        model.publish_active_lftp_root_counters(
+            {file.file_id: ActiveProgressOverlay(27, 27, 3, 5)}, {file.file_id: (3, "pget")},
+            lambda _: True, lambda _: 7,
+        )
+
+    publication.publish_direct(_project(row, handoff), [row], 1, set())
+    assert publication.direct.outcome == "lifecycle_epoch"
+    publication.retire_rejected()
+    assert model.active_progress_overlay_job_identities_snapshot()[file.file_id] == (successor.id, "pget")
+    assert model.published_file(file.file_id).transferred_size == 27
+
+
+def test_cached_mirror_confirms_owned_root_only_while_lease_matches():
+    model, file = Model(), _file(folder=True)
+    model.add_file(file)
+    row = _status(2, 60, LftpJobStatus.Type.MIRROR)
+    fresh = _turn(model, row)
+    assert fresh.structural_identity(file) == (2, "mirror")
+    fresh.publish_direct(_project(row), [row], 1, set())
+    expiry = datetime.now() + timedelta(minutes=5)
+    state = LftpStatusState(expires_at=expiry, healthy_lease=(expiry, 4))
+    publication = _turn(model, row, poll_source="cached_retry", state=state)
+    publication.replace(lambda: model.update_file(copy(file)))
+    assert model.published_file(file.file_id).transferred_size == 60
+
+    state.healthy_lease = (expiry, 3)
+    publication.replace(lambda: model.update_file(copy(file)))
+    assert model.active_progress_overlay(file.file_id) is None

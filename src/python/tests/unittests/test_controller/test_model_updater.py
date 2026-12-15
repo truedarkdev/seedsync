@@ -4,6 +4,7 @@ import builtins
 import importlib.util
 import unittest
 import logging
+from controller.transfer_progress_publication import apply_pending_floor
 from controller.delete.auto_purge import AutoPurgeCandidates
 from controller.pending_completion import PendingCompletions
 from controller.transfer_settings import TransferSettings
@@ -23111,7 +23112,7 @@ class TestModelUpdater(unittest.TestCase):
         file.download_progress = 99
         file.state = ModelFile.State.DEFAULT
 
-        ModelUpdater._apply_pending_completion_progress_floor(
+        apply_pending_floor(
             file, PendingFloorEvidence((99, 750), pending=True),
         )
 
@@ -23126,7 +23127,7 @@ class TestModelUpdater(unittest.TestCase):
         file.download_progress = 99
         file.state = ModelFile.State.DEFAULT
 
-        ModelUpdater._apply_pending_completion_progress_floor(
+        apply_pending_floor(
             file, PendingFloorEvidence((None, None), pending=True),
         )
 
@@ -23141,7 +23142,7 @@ class TestModelUpdater(unittest.TestCase):
         file.download_progress = 99
         file.state = ModelFile.State.DEFAULT
 
-        ModelUpdater._apply_pending_completion_progress_floor(
+        apply_pending_floor(
             file, PendingFloorEvidence((None, None), pending=True),
         )
 
@@ -23422,7 +23423,7 @@ class TestModelUpdater(unittest.TestCase):
         replacement.local_size = 93
         replacement.state = ModelFile.State.DEFAULT
 
-        ModelUpdater._apply_pending_completion_progress_floor(
+        apply_pending_floor(
             replacement, PendingFloorEvidence(
                 (old_file.download_progress, old_file.transferred_size), pending=True, stored=False, presentation=True,
             ),
@@ -24124,7 +24125,7 @@ class TestModelUpdater(unittest.TestCase):
         file.display_size_total = 100
         file.display_transferred_size = 70
 
-        ModelUpdater._apply_pending_completion_progress_floor(
+        apply_pending_floor(
             file, PendingFloorEvidence((25, 10), pending=True),
         )
 
@@ -24140,7 +24141,7 @@ class TestModelUpdater(unittest.TestCase):
         file.display_size_total = 100
         file.display_transferred_size = 60
 
-        ModelUpdater._apply_pending_completion_progress_floor(
+        apply_pending_floor(
             file, PendingFloorEvidence((98, 39), pending=True),
         )
 
@@ -24155,7 +24156,7 @@ class TestModelUpdater(unittest.TestCase):
         local_only.transferred_size = 299
         local_only.download_progress = 100
         local_only.state = ModelFile.State.DEFAULT
-        ModelUpdater._apply_pending_completion_progress_floor(
+        apply_pending_floor(
             local_only, PendingFloorEvidence((99, 299), pending=True, presentation=True),
         )
         self.assertEqual("local_only", Controller._model_record_visible_state(local_only))
@@ -24164,7 +24165,7 @@ class TestModelUpdater(unittest.TestCase):
         reintroduced_remote.remote_size = 320
         reintroduced_remote.local_size = 300
         reintroduced_remote.state = ModelFile.State.DEFAULT
-        ModelUpdater._apply_pending_completion_progress_floor(
+        apply_pending_floor(
             reintroduced_remote, PendingFloorEvidence((99, 299), pending=True, presentation=True),
         )
 
@@ -24361,7 +24362,7 @@ class TestModelUpdater(unittest.TestCase):
         incomplete.state = ModelFile.State.DEFAULT
         publication_current = ModelUpdater._pending_completion_provenance(controller, file_id).committed
         self.assertTrue(publication_current)
-        ModelUpdater._apply_pending_completion_progress_floor(
+        apply_pending_floor(
             incomplete, PendingFloorEvidence((100, 1000), pending=True, presentation=True, committed=publication_current),
         )
         self.assertEqual(ModelFile.State.DOWNLOADING, incomplete.state)
@@ -24383,7 +24384,7 @@ class TestModelUpdater(unittest.TestCase):
         # sidecar has disappeared. It is diagnostic until this update's
         # active scan proves the exact sidecar again.
         later_incomplete.resume_checkpoint_present = True
-        ModelUpdater._apply_pending_completion_progress_floor(
+        apply_pending_floor(
             later_incomplete,
             PendingFloorEvidence((100, 1000), pending=True, presentation=True, committed=publication_current),
         )
@@ -24565,10 +24566,10 @@ class TestModelUpdater(unittest.TestCase):
         ):
             reset = copy(candidate)
             reset.explicitly_stopped, reset.local_size = stopped, local_size
-            decision = ModelUpdater._apply_pending_completion_progress_floor(reset, evidence)
+            decision = apply_pending_floor(reset, evidence)
             self.assertEqual(("revoke", expected_reason), (decision.action, decision.reason))
             self.assertEqual(ModelFile.State.DEFAULT, reset.state)
-        ModelUpdater._apply_pending_completion_progress_floor(candidate, evidence)
+        apply_pending_floor(candidate, evidence)
         self.assertEqual((ModelFile.State.DOWNLOADING, previous, 100),
                          (candidate.state, candidate.transferred_size, candidate.download_progress))
         self.assertFalse(candidate.complete_local_coverage)
@@ -25393,7 +25394,7 @@ class TestModelUpdater(unittest.TestCase):
                 file.explicitly_stopped = stopped
                 file.state = ModelFile.State.DEFAULT
                 for stored in (True, False):
-                    result = ModelUpdater._apply_pending_completion_progress_floor(
+                    result = apply_pending_floor(
                         file, PendingFloorEvidence((93, 930), pending=True, stored=stored, presentation=True),
                     )
                     self.assertEqual("revoke" if stored else "unchanged", result.action)
@@ -25407,7 +25408,7 @@ class TestModelUpdater(unittest.TestCase):
         missing_local.remote_size = 1000
         missing_local.local_size = None
         missing_local.state = ModelFile.State.DEFAULT
-        result = ModelUpdater._apply_pending_completion_progress_floor(
+        result = apply_pending_floor(
             missing_local, PendingFloorEvidence((93, 930), pending=True, presentation=True),
         )
         self.assertEqual(("unchanged", "missing_local", None), result)

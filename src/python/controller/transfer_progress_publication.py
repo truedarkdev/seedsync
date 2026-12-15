@@ -1,0 +1,351 @@
+"""Select and replace transfer progress for one updater turn."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
+from dataclasses import dataclass
+from datetime import datetime
+from functools import cached_property
+from typing import ContextManager, TYPE_CHECKING
+
+from lftp import LftpJobStatus
+from model import ActiveProgressOverlay, Model, ModelError, ModelFile
+from system import SystemFile
+
+from .active_delta import DeltaResult, reconcile_active_delta
+from .active_progress_publication import replacement_status_evidence, status_rows_by_file_id, unique_status_rows
+from .direct_progress import CounterPoll, DirectProgress
+from .lftp_status_intake import positive_running_mirror_identity
+from .pending_completion_floor import (
+    PendingCompletionPublication, PendingFloorCandidate, PendingFloorDecision, PendingFloorEvidence,
+    completion_job_identity, project_pending_completion_floor,
+)
+from .root_publication import StructuralRootInstall
+
+if TYPE_CHECKING:
+    from .build_route import BuildInputs, BuildRoute
+    from .completion_trace import CompletionTrace
+    from .lftp_status_intake import LftpStatusIntake, LftpStatusState
+    from .model_builder import ModelBuilder
+    from .pending_completion import PendingCompletions
+    from .pending_completion_floor import PendingCompletionProgress
+
+
+JobIdentity = tuple[int, str]
+ProtectedOverlays = dict[str, tuple[ActiveProgressOverlay, JobIdentity]]
+
+
+def apply_pending_floor(file: ModelFile, evidence: PendingFloorEvidence) -> PendingFloorDecision:
+    decision = project_pending_completion_floor(PendingFloorCandidate(
+        file.state, (file.download_progress, file.transferred_size), file.local_size, file.remote_size,
+        file.display_size_total, file.display_transferred_size, file.explicitly_stopped,
+        file.complete_local_coverage,
+    ), evidence)
+    if decision.projection is not None:
+        file.download_progress, file.transferred_size = decision.projection.counters
+        file.display_transferred_size = decision.projection.display_transferred_size
+        file.state = decision.projection.state
+    return decision
+
+
+def healthy_mirror_sources(
+        rows: Iterable[LftpJobStatus], remote_root: Callable[[str], SystemFile | None],
+) -> dict[str, SystemFile]:
+    return {
+        status.file_id: source for status in rows
+        if positive_running_mirror_identity(status) is not None and status.path_pair_id is not None
+        and isinstance(source := remote_root(status.file_id), SystemFile)
+    }
+
+
+def _running_folder(file: ModelFile) -> bool:
+    return (file.parent is None and file.is_dir and file.state == ModelFile.State.DOWNLOADING
+            and file.is_stoppable is True and not file.explicitly_stopped)
+
+
+def retained_structural_mirror_identity(
+        candidate: ModelFile, previous: ModelFile | None, previous_identity: JobIdentity | None,
+        cached_identity: JobIdentity | None,
+        cached_source: SystemFile | None, candidate_source: SystemFile | None,
+) -> JobIdentity | None:
+    """Keep committed provenance for a scoped, positive, near-terminal running row."""
+    if (cached_identity is None or cached_identity != previous_identity or cached_source is None
+            or candidate_source is not cached_source or previous is None or candidate.path_pair_id is None
+            or previous.file_id != candidate.file_id
+            or not _running_folder(candidate) or not _running_folder(previous)
+            or candidate.complete_local_coverage or not candidate.remote_present or not previous.remote_present
+            or type(candidate.remote_size) is not int or candidate.remote_size <= 0
+            or previous.remote_size != candidate.remote_size
+            or previous.remote_modified_timestamp != candidate.remote_modified_timestamp
+            or candidate.download_progress != 100 or previous.download_progress != 100
+            or type(candidate.local_size) is not int or type(previous.local_size) is not int
+            or not candidate.local_size >= previous.local_size > 0
+            or type(candidate.transferred_size) is not int or type(previous.transferred_size) is not int
+            or not candidate.transferred_size >= previous.transferred_size > 0):
+        return None
+    return previous_identity
+
+def accepted_structural_mirror_identity(file: ModelFile, status: object, *, publication_current: bool) -> JobIdentity | None:
+    if (publication_current is not True or not isinstance(status, LftpJobStatus) or not _running_folder(file)
+            or status.file_id != file.file_id or status.name != file.full_path or status.path_pair_id != file.path_pair_id):
+        return None
+    percent = getattr(status.total_transfer_state, "percent_local", None)
+    return positive_running_mirror_identity(status) if type(percent) is int and percent > 0 else None
+
+
+@dataclass(frozen=True, slots=True)
+class ProgressPoll:
+    intake: LftpStatusIntake
+    state: LftpStatusState
+    epoch: int
+    raw: Mapping[str, Sequence[LftpJobStatus]]
+    filtered: Sequence[LftpJobStatus]
+    prior: Sequence[LftpJobStatus]
+    healthy_sources: Mapping[str, SystemFile]
+
+
+@dataclass(frozen=True, slots=True)
+class ProgressAuthority:
+    current_model: Callable[[], bool]
+    read_epoch: Callable[[object], object]
+    root_epoch: Callable[[str], object]
+    stopped: Callable[[str, str | None], bool]
+    ordinary_peers: Callable[[], ProtectedOverlays] | None = None
+    refresh_owners: Callable[[], dict[str, JobIdentity]] | None = None
+    refresh_command_targets: Callable[[], None] | None = None
+
+
+class ProgressPublication:
+    """Use one poll's evidence for direct, delta, and structural publication."""
+
+    def __init__(
+            self, model: Model, lock: ContextManager, poll: ProgressPoll, authority: ProgressAuthority, *,
+            pending: PendingCompletions, floors: PendingCompletionProgress, clear_floor: Callable[[str], None],
+            trace: CompletionTrace, poll_correlation: str | None,
+    ) -> None:
+        self._model, self._lock, self._poll, self._authority = model, lock, poll, authority
+        self._pending, self._floors, self._clear_floor = pending, floors, clear_floor
+        self._trace, self._correlation = trace, poll_correlation
+        self.statuses = replacement_status_evidence(poll.raw, poll.filtered, fresh_healthy=poll.intake.fresh_healthy)
+        self.direct = DirectProgress()
+
+    def _contains(self, file_id: str) -> bool:
+        if isinstance(self._model, Model):
+            return self._model.has_root_file(file_id)
+        return file_id in self._model.get_file_ids()
+
+    def _current(self) -> bool:
+        return self._authority.current_model() and self._authority.read_epoch(0) == self._poll.epoch
+
+    def publish_direct(self, builder: ModelBuilder, rows: Sequence[LftpJobStatus], raw_count: int, malformed: Set[str]) -> None:
+        counter_poll = CounterPoll(self._poll.intake.fresh_healthy, rows, self._poll.raw, raw_count, malformed)
+        self.direct.publish(self._model, builder, self._lock, counter_poll, known=self._contains,
+                            stopped=self._authority.stopped, current=self._current, lifecycle=self._authority.root_epoch)
+
+    @cached_property
+    def _mirror_ownership_index(self) -> dict[str, JobIdentity]:
+        prior_rows = status_rows_by_file_id(self._poll.prior)
+        return {
+            file_id: identity for file_id, status in unique_status_rows(prior_rows, self._poll.filtered).items()
+            if status is prior_rows[file_id][0] and (identity := positive_running_mirror_identity(status)) is not None
+        }
+
+    def healthy_cached_mirrors(self) -> dict[str, JobIdentity]:
+        poll = self._poll
+        expires = poll.state.expires_at
+        epoch = self._authority.read_epoch(None)
+        if (poll.intake.source not in {"cached_inflight", "cached_retry"} or expires is None or datetime.now() > expires
+                or type(epoch) is not int or epoch != poll.epoch or poll.state.healthy_lease != (expires, epoch)):
+            return {}
+        return self._mirror_ownership_index
+
+    def _refreshing_mirrors(self) -> dict[str, JobIdentity]:
+        if (self._poll.intake.source in {"cached_inflight", "cached_retry", "cached_unhealthy", "cached_error"}
+                and callable(self._authority.refresh_owners)):
+            return self._authority.refresh_owners()
+        return {}
+
+    def structural_identity(self, file: ModelFile) -> JobIdentity | None:
+        current = self._authority.read_epoch(None)
+        return accepted_structural_mirror_identity(
+            file, self.statuses.get(file.file_id),
+            publication_current=type(current) is int and current >= 0 and type(self._poll.epoch) is int and current == self._poll.epoch,
+        )
+
+    def replacement_identity(
+            self, file: ModelFile, candidate_remote: Callable[[ModelFile], SystemFile | None], *,
+            remote_session_replaced: Callable[[], bool],
+            remote_changed: Set[tuple[str | None, str]], remote_incomplete: object,
+    ) -> JobIdentity | None:
+        identity = self.structural_identity(file)
+        if (identity is not None or not _running_folder(file) or file.download_progress != 100
+                or remote_session_replaced() or (file.path_pair_id, file.name) in remote_changed
+                or (isinstance(remote_incomplete, (set, frozenset)) and file.path_pair_id in remote_incomplete)):
+            return identity
+        source = self._poll.healthy_sources.get(file.file_id)
+        if source is None or not isinstance(self._model, Model):
+            return None
+        cached_identity = self.healthy_cached_mirrors().get(file.file_id)
+        if cached_identity is None or self._authority.stopped(file.full_path, file.path_pair_id):
+            return None
+        previous, previous_identity = self._model.published_file_with_job_identity(file.file_id)
+        return retained_structural_mirror_identity(
+            file, previous, previous_identity, cached_identity, source, candidate_remote(file),
+        )
+
+    def floor_context(self, file: ModelFile, route: str, identity: object, floor: str = "not_called") -> dict[str, object] | None:
+        try:
+            if not self._trace.enabled("info"):
+                return None
+            record = self._floors.record(file.file_id)
+            selected = completion_job_identity(identity)
+
+            def matches(candidate: object) -> bool | None:
+                candidate_id = completion_job_identity(candidate)
+                return candidate_id == selected if candidate_id is not None and selected is not None else None
+
+            publication = record.publication
+            return {
+                "schema": "model_route_floor_context.v1",
+                "route": route if route in {"progressive_root", "active_delta", "full_diff"} else "unknown",
+                "pending": self._pending.contains_entry((file.name, file.path_pair_id, file.path_pair_name)),
+                "floor_present": record.counters is not None,
+                "floor_identity_match": matches(record.floor_identity),
+                "publication_present": publication is not None,
+                "publication_identity_match": matches(getattr(publication, "job_identity", None)),
+                "floor_disposition": floor if floor in {"applied", "missing_local", "reset_stop", "reset_zero",
+                                                        "invalidated", "not_called"} else "unknown",
+            }
+        except Exception:
+            return None
+
+    def apply_floor(self, file: ModelFile, prior: ModelFile | None = None, *, adding: bool = False) -> tuple[str, bool]:
+        record = self._floors.record(file.file_id)
+        floor = record.counters
+        if floor is None and prior is None:
+            return ("none" if adding else "not_called"), False
+        provenance = record.provenance()
+        if floor is None and provenance.invalidated:
+            return "invalidated", False
+        pending = file.file_id in self._pending
+        committed = pending and provenance.committed
+        stored = floor is not None
+        if floor is None:
+            assert prior is not None
+            floor = prior.download_progress, prior.transferred_size
+        decision = apply_pending_floor(file, PendingFloorEvidence(
+            floor, pending, stored=stored, presentation=pending and (committed or record.overlay_sourced), committed=committed,
+        ))
+        if decision.action == "revoke":
+            self._trace.floor(file.file_id, "reset", decision.reason, True, poll_correlation=self._correlation)
+            self._clear_floor(file.file_id)
+            return ("reset_stop" if decision.reason == "explicit_stop" else "reset_zero"), True
+        if stored and decision.reason == "missing_local":
+            self._trace.floor(file.file_id, "refused", "missing_local", True, poll_correlation=self._correlation)
+            return "missing_local", False
+        return ("applied" if stored and (pending or adding) else "unknown"), False
+
+    def _protected(self) -> tuple[ProtectedOverlays, frozenset[str]]:
+        if self._authority.read_epoch(0) != self._poll.epoch:
+            return {}, frozenset()
+        protected = {}
+        if (self._poll.intake.source in {"cached_inflight", "inflight_empty", "cached_retry"}
+                and callable(self._authority.ordinary_peers)):
+            protected.update(self._authority.ordinary_peers())
+        ordinary_peer_ids = frozenset(protected)
+        for file_id in self.direct.preserve:
+            try:
+                file = self._model.get_file(file_id)
+            except ModelError:
+                continue
+            if not self._authority.stopped(file.full_path, file.path_pair_id):
+                protected[file_id] = self.direct.prior[file_id], self.direct.prior_jobs[file_id]
+        return protected, ordinary_peer_ids
+
+    def _pending_matches(self, file_id: str, identity: JobIdentity) -> bool:
+        record = self._floors.record(file_id).publication
+        return isinstance(record, PendingCompletionPublication) and record.job_identity == identity
+
+    def _cached_mirrors(self) -> dict[str, JobIdentity]:
+        return self.healthy_cached_mirrors() | self._refreshing_mirrors()
+
+    def replace(self, operation: Callable[[], object]) -> object:
+        protected, peer_ids = self._protected()
+        return self._model.apply_authoritative_root_replacement(
+            operation, self.statuses, self._authority.root_epoch,
+            protected_overlays=protected, counterless_base_file_ids=peer_ids,
+            cached_mirror_owners=self._cached_mirrors(),
+            pending_completion_matches=self._pending_matches if self._poll.intake.fresh_healthy else None,
+        )
+
+    def replace_scan_delta(self, operation: Callable[[], object], *, after_full_build: bool) -> object:
+        if after_full_build:
+            return self._model.apply_with_active_progress_retained(operation)
+        return self._model.apply_authoritative_root_replacement(
+            operation, self.statuses, self._authority.root_epoch, cached_mirror_owners=self._cached_mirrors(),
+        )
+
+    def _clear_rejected(self, refresh: dict[str, JobIdentity] | None = None) -> None:
+        protected, ordinary_peer_ids = self._protected()
+        if refresh is None:
+            refresh = self._refreshing_mirrors()
+        if protected or refresh:
+            preserved = self._model.matching_active_progress_overlays(
+                protected, self._authority.root_epoch, counterless_base_file_ids=ordinary_peer_ids,
+            )
+            self._model.clear_active_progress_overlays_except(preserved.union(refresh))
+        else:
+            self._model.clear_active_progress_overlays()
+
+    def retire_rejected(self) -> None:
+        if self.direct.clear_pending:
+            with self._lock:
+                self._clear_rejected()
+            self.direct.clear_pending = False
+
+    def clear_before_adoption(self, replace: Callable[[Callable[[], object]], object]) -> None:
+        refresh = self._refreshing_mirrors()
+        if self.direct.clear_pending or refresh:
+            self._clear_rejected(refresh)
+            self.direct.clear_pending = False
+        else:
+            replace(self._model.clear_active_progress_overlays)
+
+    def finish_install(self, publication: StructuralRootInstall) -> bool:
+        if not publication.finish():
+            return False
+        if callable(self._authority.refresh_command_targets):
+            self._authority.refresh_command_targets()
+        return True
+
+    def reconcile_delta(
+            self, builder: ModelBuilder, *, scoped_candidate: bool, annotate: Callable[[ModelFile, ModelFile], None],
+            trace: bool, lineage: Callable[..., None],
+    ) -> DeltaResult:
+        def install(replacements: Iterable[tuple[ModelFile, ModelFile]]) -> bool:
+            publication = StructuralRootInstall(self._model)
+
+            def replace() -> None:
+                for old, new in replacements:
+                    annotate(new, old)
+                    floor, _ = self.apply_floor(new)
+                    if old != new:
+                        identity = self.structural_identity(new)
+                        publication.update(old, new, identity, self.floor_context(new, "active_delta", identity, floor))
+
+            self.replace(replace)
+            return self.finish_install(publication)
+
+        direct = self.direct
+        blocked = ((bool(direct.preserve) and not direct.reconcile) or direct.outcome in {"lifecycle_epoch", "job_identity"}
+                   or (direct.outcome == "status_identity" and not direct.preserve) or not self._poll.intake.fresh_healthy)
+        return reconcile_active_delta(
+            builder, self._model, self._lock, contains=self._contains, install=install,
+            eligible=not direct.accepted and not scoped_candidate, blocked=blocked,
+            diagnostics_only=blocked and self._poll.intake.source == "cached_retry" and trace, trace=trace, lineage=lineage,
+        )
+
+    def select_build(self, inputs: BuildInputs, delta: DeltaResult, *, candidate: bool, retired: bool,
+                     progressive: bool, has_pending: Callable[[], object]) -> BuildRoute:
+        return inputs.select(self.direct, delta, candidate=candidate, retired=retired, progressive=progressive,
+                             fresh=self._poll.intake.fresh_healthy, has_pending=has_pending)
