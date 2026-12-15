@@ -5,7 +5,7 @@ from __future__ import annotations
 import errno
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Literal
+from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 
 from . import collision_claim, placement_publication, retirement_journal
 from .collision_claim import CollisionClaim, Signature
@@ -69,6 +69,14 @@ class CollisionLeaf:
 
 
 CollisionPreflight = tuple[Literal["clear", "reject", "rescan", "wait", "advance"], str]
+QueueCollisionOutcome = Literal["clear", "reject", "deferred"]
+
+
+class QueueCollisionCheck(NamedTuple):
+    outcome: QueueCollisionOutcome
+    reason: str
+    intent: DeferredQueueIntent | None
+    observation: QueueCollisionObservation | None
 
 
 def decide_collision_preflight(observation: QueueCollisionObservation, file_id: str, is_directory: bool,

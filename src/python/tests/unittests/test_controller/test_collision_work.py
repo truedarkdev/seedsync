@@ -14,7 +14,8 @@ from controller.collision_work import CollisionPreparation, CollisionReadError, 
 from controller.command import Command
 from controller.placement_observation import _MoveMutationTracker
 from controller.queue_collision import CollisionLeafTrace
-from controller.queue_retry import DeferredQueueIntent
+from controller.queue_retry import DeferredQueueIntent, DeferredQueueOwner, DeferredQueueRetirement, InitialScanHandoff
+from model import ModelFile
 
 
 
@@ -32,6 +33,55 @@ def test_only_the_parked_queue_waits_for_its_preparation_and_settlement():
     assert not work.waiting_for_queue(replacement)
     work.settlement = None
     assert not work.waiting_for_queue(intent)
+
+
+def test_queue_claim_preparation_waits_and_restores_only_the_exact_selected_scope(tmp_path):
+    work = CollisionWork(Mock(), logging.getLogger("test"))
+    selected, peer = ModelFile("same-name", True), ModelFile("same-name", True)
+    selected.path_pair_id, peer.path_pair_id = "selected", "peer"
+    intent, other = (DeferredQueueIntent(Command(Command.Action.QUEUE, file.file_id), file.file_id, file.path_pair_id)
+                     for file in (selected, peer))
+    stage, final = str(tmp_path / "stage"), str(tmp_path / "final")
+    source, destination = f"{stage}/{selected.name}", f"{final}/{selected.name}"
+    preparation = SimpleNamespace(intent=intent, source=source, destination=destination, cancelled=Event())
+    work.preparation = preparation
+    bind_stop, read_joined_scan = Mock(), Mock()
+    resolve = Mock(return_value=(stage, final, source, destination))
+    scans = {"intents": DeferredQueueOwner((intent, other)), "read_joined_scan": read_joined_scan}
+
+    waiting = work.queue_access(selected, intent, resolve, bind_stop, **scans)
+    assert waiting.blocked == "wait" and waiting.intent is intent
+    refused = work.queue_access(peer, other, resolve, bind_stop, **scans)
+    assert refused.blocked == "reject" and refused.intent is other
+    assert work.restore_queue(other, resolve) is DeferredQueueRetirement.RETIRED
+    assert not preparation.cancelled.is_set()
+    assert work.restore_queue(intent, resolve) is DeferredQueueRetirement.RESTORING
+    assert preparation.cancelled.is_set()
+    bind_stop.assert_not_called()
+    read_joined_scan.assert_not_called()
+
+
+def test_queue_rejoins_the_initial_scan_only_after_fresh_evidence_and_no_private_claim():
+    work = CollisionWork(Mock(), logging.getLogger("test"))
+    folder = ModelFile("selected", True)
+    intent = DeferredQueueIntent(Command(Command.Action.QUEUE, folder.file_id), folder.file_id, None, phase="initial_rescan")
+    owner = DeferredQueueOwner((intent,))
+    resolve, bind_stop = Mock(), Mock()
+    ready = Mock(side_effect=(None, InitialScanHandoff(False)))
+    inputs = {"intents": owner, "read_joined_scan": ready}
+
+    work.comparison = Future()
+    refused = work.queue_access(folder, intent, resolve, bind_stop, **inputs)
+    assert refused.blocked == "reject" and owner[folder.file_id] is intent
+    ready.assert_not_called()
+    work.comparison = None
+    waiting = work.queue_access(folder, intent, resolve, bind_stop, **inputs)
+    assert waiting.blocked == "deferred" and owner[folder.file_id] is intent
+    admitted = work.queue_access(folder, intent, resolve, bind_stop, **inputs)
+    assert admitted.blocked is None and admitted.intent is None and folder.file_id not in owner
+    assert [entry.args for entry in ready.call_args_list] == [(intent, False), (intent, False)]
+    resolve.assert_not_called()
+    bind_stop.assert_not_called()
 
 
 @pytest.mark.parametrize("interrupt", ["settle", "shutdown"])

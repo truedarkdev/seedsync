@@ -10,7 +10,7 @@ from enum import Enum, auto
 import os
 import time
 from threading import Event, Lock
-from typing import TYPE_CHECKING, Callable, Literal, Optional
+from typing import TYPE_CHECKING, Callable, Literal, NamedTuple, Optional
 
 from . import collision_claim, directory_merge
 from .collision_claim import CollisionClaim, CollisionSettlement, PreparedCollisionSidecar
@@ -18,21 +18,27 @@ from .model_query import model_scope_id, scoped_file_path
 from .placement_artifacts import StagingArtifactBlocked
 from .placement_observation import _MoveMutationOutcome, _MoveMutationTracker
 from .placement_publication import EmptyMergeDisposition, MergedDirectorySync
-from .queue_collision import CollisionRefusal
+from .queue_collision import CollisionLeafReaders, CollisionRefusal, QueueCollisionBatch, check_collision_mounts
+from .queue_retry import DeferredQueueIntent, DeferredQueueRetirement
 from .retry_move import RetainCollisionClaim, RetryCollisionSettlement
-from .storage_geometry import local_path_pairs_overlap, path_is_within
+from .storage_geometry import (
+    linux_mountinfo_roots, local_path_pairs_overlap, path_is_within, resolve_placement_paths, retry_root_layout_is_disjoint,
+)
 
 if TYPE_CHECKING:
     from logging import Logger
 
     from lftp import LftpJobStatus
+    from model import ModelFile
     from .command import Command
     from .collision_claim import Signature
-    from .queue_collision import CollisionLeafTrace, QueueCollisionBatch
-    from .queue_retry import DeferredQueueIntent
+    from .placement_publication import FirstCollisionTree
+    from .queue_collision import CollisionLeaf, CollisionLeafTrace
+    from .queue_retry import DeferredQueueOwner, InitialScanHandoff
     from .retry_move import RetryCollisionDecision
     from .retry_root_proof import RootProofTarget
     from .scan import ScannerProcess
+    from .scan.authority import ScanToken
 
 
 _COLLISION_RETRY_SECONDS = 0.25
@@ -139,6 +145,16 @@ class CollisionCompletion:
         return scope.after_verification(superseded=self.superseded, confirmed=self.result is not False, now=time.monotonic())
 
 
+_ResolveCollisionPaths = Callable[[str, str | None], tuple[str, str, str, str] | None]
+
+
+class QueueClaimAccess(NamedTuple):
+    intent: DeferredQueueIntent | None
+    matched: bool = False
+    blocked: Literal["wait", "reject", "deferred"] | None = None
+    reason: str = "collision_claim_identity_unknown"
+
+
 class CollisionWork:
     def __init__(self, wake: Callable[[], None], logger: Logger) -> None:
         self.wake = wake
@@ -157,8 +173,10 @@ class CollisionWork:
         self.settlement: PendingSettlement | None = None
 
     def has_pending_work(self) -> bool:
-        future = self.comparison
-        return self.preparation is not None or self.settlement is not None or (future is not None and not future.done())
+        return self.preparation is not None or self.settlement is not None or self.comparing()
+
+    def comparing(self) -> bool:
+        return (future := self.comparison) is not None and not future.done()
 
     def waiting_for_queue(self, intent: DeferredQueueIntent) -> bool:
         """A parked command resumes once its owner has handed back the claim."""
@@ -167,16 +185,13 @@ class CollisionWork:
         scope = getattr(self.settlement, "scope", None)
         if isinstance(scope, QueueCollisionTerminal) and scope.intent is intent:
             return True
-        return (future := self.comparison) is not None and not future.done()
+        return self.comparing()
 
-    def match_queue_claim(self, intent: DeferredQueueIntent, resolve_paths: Callable[
-            [str, str | None], tuple[str, str, str, str] | None,
-    ]) -> bool | None:
+    def match_queue_claim(self, intent: DeferredQueueIntent, resolve_paths: _ResolveCollisionPaths) -> bool | None:
         """Bind private claim custody to the exact selected Queue namespace."""
         claim = self.claim
         if claim is None:
-            future = self.comparison
-            return None if future is not None and not future.done() else False
+            return None if self.comparing() else False
         if not isinstance(claim, CollisionClaim) or not isinstance(claim.file_id, str):
             return None
         pair_id = intent.path_pair_id
@@ -192,6 +207,82 @@ class CollisionWork:
         if resolved is None:
             return None
         return path_is_within(claim.original, resolved[2]) and path_is_within(claim.destination, resolved[3])
+
+    def queue_access(self, file: ModelFile, intent: DeferredQueueIntent | None, resolve_paths: _ResolveCollisionPaths,
+                     bind_stop: Callable[[DeferredQueueIntent | None], tuple[DeferredQueueIntent, bool]], *,
+                     intents: DeferredQueueOwner, read_joined_scan: Callable[[DeferredQueueIntent, bool], InitialScanHandoff | None],
+                     ) -> QueueClaimAccess:
+        """Decide which private claim, if any, this Queue may wait on or advance."""
+        preparation, settlement = self.preparation, self.settlement
+        if (preparation is not None or settlement is not None) and not self.idle():
+            paths = resolve_paths(file.full_path, file.path_pair_id)
+            if paths is not None and self.overlaps(paths[2], paths[3]):
+                owner = preparation.intent if preparation is not None else intent
+                if isinstance(owner, DeferredQueueIntent) and (
+                        owner.file_id == file.file_id if preparation is not None else
+                        self.match_queue_claim(owner, resolve_paths) is True):
+                    return QueueClaimAccess(owner, blocked="wait", reason="comparison_pending")
+                return QueueClaimAccess(intent, blocked="reject")
+        matched = False
+        if self.claim is not None:
+            candidate, stop_unknown = bind_stop(intent)
+            if stop_unknown:
+                return QueueClaimAccess(candidate, blocked="reject", reason="stop_state_unknown")
+            matched = self.match_queue_claim(candidate, resolve_paths)
+            if matched is None:
+                return QueueClaimAccess(candidate, blocked="reject")
+            if matched:
+                intent = candidate
+        elif self.comparison is not None:
+            return QueueClaimAccess(intent, blocked="reject")
+        if intent is not None and intent.phase in ("rescan", "initial_rescan"):
+            if read_joined_scan(intent, intent.phase == "rescan") is None:
+                return QueueClaimAccess(intent, blocked="deferred", reason="scoped_rescan_pending")
+            if intent.phase == "initial_rescan":
+                intent = intents.resume_collision(intent)
+            elif matched:
+                intent.phase = "collision"
+        return QueueClaimAccess(intent, matched)
+
+    def comparing_queue(self, file: ModelFile, resolve_paths: _ResolveCollisionPaths) -> bool:
+        if not self.comparing():
+            return False
+        try:
+            paths = resolve_paths(file.full_path, file.path_pair_id)
+            return paths is not None and self.overlaps(paths[2], paths[3]) and self.comparing()
+        except Exception:
+            return False
+
+    def restore_queue(self, intent: DeferredQueueIntent, resolve_paths: _ResolveCollisionPaths) -> DeferredQueueRetirement:
+        """Settle only the selected Queue's preparation or exact collision claim."""
+        preparation = self.preparation
+        if preparation is not None and isinstance(preparation.intent, DeferredQueueIntent) and preparation.intent.file_id == intent.file_id:
+            preparation.cancelled.set()
+            return DeferredQueueRetirement.RESTORING
+        claim = self.claim
+        matched = self.match_queue_claim(intent, resolve_paths)
+        if matched is True:
+            if claim is None:
+                matched = self.claim is not None
+            elif (receipt := self.request_restore(claim)) is not None:
+                return DeferredQueueRetirement.RETIRED if receipt.done() else DeferredQueueRetirement.RESTORING
+            else:
+                matched = self.match_queue_claim(intent, resolve_paths)
+        return DeferredQueueRetirement.RETIRED if matched is False else DeferredQueueRetirement.BLOCKED
+
+    def queue_leaf(
+            self, intent: DeferredQueueIntent, readers: CollisionLeafReaders, token: ScanToken,
+            inventory: Callable[[], object] | None, limit: int, trace: CollisionLeafTrace, *, fingerprint: str | None,
+    ) -> tuple[QueueCollisionBatch, CollisionLeaf | None, CollisionClaim | None]:
+        """Use one claim observation for the selected leaf and choose whether it may be compared again."""
+        claim = self.claim
+        batch, leaf = QueueCollisionBatch.advance(intent, readers, token, inventory, limit, trace,
+                                                 fingerprint=fingerprint, claim=claim)
+        if leaf is not None and claim is None:
+            trace.gate = "cached_conflict"
+            if self.cached_outcome(*leaf.paths) is not None:
+                raise CollisionRefusal("collision_conflict")
+        return batch, leaf, claim
 
     def idle(self) -> bool:
         settlement = self.settlement
@@ -306,6 +397,44 @@ class CollisionWork:
                 return False
         self._watch(future)
         return True
+
+    def prepare_claim(
+            self, owner: CollisionPreparation, staging: str, final: str, peers: tuple[str | None, ...], *,
+            read_merge_tree: Callable[[], FirstCollisionTree | None] | None = None,
+    ) -> bool:
+        """Keep topology, physical Queue evidence and sidecar preparation on the collision worker."""
+        queued, pair_id = isinstance(owner.intent, DeferredQueueIntent), owner.intent.path_pair_id
+
+        def prepare() -> PreparedCollisionSidecar | None:
+            if owner.queue_mount_roots is not None:
+                if owner.cancelled.is_set():
+                    return None
+                check_collision_mounts(owner.queue_mount_roots, owner.trace)
+                owner.trace.gate = "claim"
+                if owner.cancelled.is_set():
+                    return None
+            try:
+                mounts = linux_mountinfo_roots()
+            except (OSError, ValueError):
+                return None
+            if not retry_root_layout_is_disjoint(owner.root, staging, final, peers, mounts, compare_only=queued):
+                return None
+            if queued:
+                relative = os.path.relpath(owner.source, staging)
+                paths = resolve_placement_paths(staging, final, relative, legacy_lookup=True)
+                if (paths is None or paths[2:] != (owner.source, owner.destination)
+                        or not collision_claim.signatures_match(collision_claim.path_signature(owner.source), owner.source_signature)
+                        or not collision_claim.signatures_match(collision_claim.path_signature(owner.destination), owner.destination_signature)):
+                    raise CollisionRefusal("collision_authority_stale")
+            merge_tree = read_merge_tree() if read_merge_tree is not None else None
+            if read_merge_tree is not None and merge_tree is None:
+                return None
+            sidecar = collision_claim.prepare_sidecar(
+                owner.source, pair_id, owner.tracker, owner.trace.record_claim, owner.cancelled,
+            )
+            return replace(sidecar, merge_tree=merge_tree) if merge_tree is not None else sidecar
+
+        return self.start_preparation(owner, prepare)
 
     def settle_preparation(
             self, owner: CollisionPreparation, *, stale: bool,

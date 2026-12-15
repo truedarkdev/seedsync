@@ -9289,7 +9289,7 @@ class TestController(unittest.TestCase):
             )
             self.assertIsNone(collisions.match_queue_claim(root_intent, resolve))
             self.assertIs(DeferredQueueRetirement.BLOCKED,
-                          self.controller._Controller__cancel_matching_deferred_collision_claim(root_intent))
+                          collisions.restore_queue(root_intent, resolve))
         finally:
             temp_dir.cleanup()
 
@@ -20188,8 +20188,8 @@ class TestController(unittest.TestCase):
         for command in (settled, waiting, retained, peer_stop, settled):
             queued.put(command)
 
-        with patch.object(self.controller, "_Controller__cancel_matching_deferred_collision_claim",
-                          side_effect=lambda intent: DeferredQueueRetirement.RETIRED
+        with patch.object(self.controller._collisions, "restore_queue",
+                          side_effect=lambda intent, **_: DeferredQueueRetirement.RETIRED
                           if intent.command is settled else DeferredQueueRetirement.RESTORING):
             self.controller._Controller__retire_deferred_queues_for_refresh()
 
@@ -20212,7 +20212,7 @@ class TestController(unittest.TestCase):
             intents.retain(intent)
             self.controller._Controller__command_queue.put(queue_command)
 
-        with patch.object(self.controller, "_Controller__cancel_matching_deferred_collision_claim",
+        with patch.object(self.controller._collisions, "restore_queue",
                           return_value=DeferredQueueRetirement.RETIRED):
             self.controller._Controller__retire_deferred_queues_for_refresh()
 
@@ -20231,7 +20231,7 @@ class TestController(unittest.TestCase):
             intents.retain(DeferredQueueIntent(command, command.filename, None))
             queued.put(command)
 
-        with patch.object(self.controller, "_Controller__cancel_matching_deferred_collision_claim",
+        with patch.object(self.controller._collisions, "restore_queue",
                           side_effect=[DeferredQueueRetirement.RETIRED, OSError("restoration unavailable")]):
             with self.assertRaisesRegex(OSError, "restoration unavailable"):
                 self.controller._Controller__retire_deferred_queues_for_refresh()
@@ -22403,7 +22403,7 @@ class TestController(unittest.TestCase):
                     self.controller._collisions.comparison.result(timeout=5)
                     destination.write_bytes(b"conflict")
                     outcome = self._drive_incomplete_collision_batch(root, intent)
-                    self.controller._Controller__cancel_matching_deferred_collision_claim(intent)
+                    self.controller._collisions.restore_queue(intent, self.controller._Controller__resolve_safe_final_move_paths)
                     self._wait_for_collision_restoration()
                 self.assertEqual("reject", outcome[0])
                 self.assertTrue(source.exists())

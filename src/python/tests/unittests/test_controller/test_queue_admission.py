@@ -157,6 +157,30 @@ def test_collision_admission_retains_a_wait_and_retires_only_the_exact_failed_ca
     assert transport.collision is refreshed and transport.local_root_proven and resumed is intent
 
 
+def test_collision_admission_refuses_incomplete_unknown_or_unselected_clear_results():
+    file = ModelFile("same-name", True)
+    file.path_pair_id = "selected"
+    peer_id = ModelFile.build_file_id(file.name, "peer")
+    command = Command(Command.Action.QUEUE, file.file_id)
+    intent = DeferredQueueIntent(command, file.file_id, file.path_pair_id)
+    peer_intent = DeferredQueueIntent(command, peer_id, "peer")
+    clear = QueueCollisionObservation("absent", verified_file_id=file.file_id)
+    admission = QueueAdmission(None, QueueOwnership(False, False, False, False), QueueRoute.COLLISION_PREFLIGHT, True, clear)
+    owner = DeferredQueueOwner((intent,))
+    for receipt in (
+            ("clear", "partial"), ("deferred", "missing_intent", None, clear), ("advance", "invalid", intent, clear),
+            ("clear", "missing", intent, None), ("clear", "other_pair", intent, clear._replace(verified_file_id=peer_id)),
+            ("clear", "unresolved", intent, clear._replace(state="present", unresolved=True)),
+            ("clear", "wrong_intent", peer_intent, clear), ("deferred", "wrong_intent", peer_intent, clear),
+    ):
+        retire = Mock(return_value=DeferredQueueRetirement.BLOCKED)
+        result = admission.complete_preflight(receipt, command, file.file_id, owner, None,
+                                              claim_present=False, comparison_present=False, retire=retire)
+        assert isinstance(result, QueuePreflightHold)
+        assert (result.outcome, result.reason) == ("rejected", "collision_authority_unknown")
+        retire.assert_called_once_with(intent, "collision_authority_unknown")
+
+
 def test_queue_ownership_separates_exact_attempt_age_startup_and_stop(monkeypatch):
     monkeypatch.setattr(queue_dispatch_registry, "monotonic", lambda: 10.0)
     selected = ModelFile("folder", True)

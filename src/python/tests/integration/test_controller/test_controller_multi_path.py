@@ -2141,6 +2141,54 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_authenticated_folder_queues_are_admitted_before_held_native_prompt(self):
         self._exercise_authenticated_folder_queues_while_native_prompt_is_held()
 
+    def test_authenticated_queue_refuses_a_clear_collision_receipt_from_another_pair(self):
+        name, leaf, size = "scoped-collision-receipt", "payload.bin", 256 * 1024
+        for root in (self.remote_movies, self.remote_tv):
+            folder = Path(root, name)
+            folder.mkdir()
+            self._write_file(folder, leaf, size)
+            self._allow_group_access(root)
+        self._start_controller()
+        controller = self.controller
+        specs = [(pair, ModelFile.build_file_id(name, pair)) for pair in (self.movies_pair_id, self.tv_pair_id)]
+        selected, peer = specs
+        self._process_until(lambda: all(controller.is_path_pair_reconciled(pair) for pair, _ in specs),
+                            "Both Queue scopes must have current source and local scans")
+        app = self._authenticated_delete_app()
+        preflight = controller._Controller__queue_collision_preflight
+        native_queue = Lftp.queue
+        sends = []
+
+        def cross_pair_receipt(file, command, intent, **kwargs):
+            result = preflight(file, command, intent, **kwargs)
+            if file.file_id == selected[1]:
+                self.assertEqual("clear", result[0])
+                return (*result[:3], result[3]._replace(verified_file_id=peer[1]))
+            return result
+
+        def observe_send(backend, target, is_dir, **kwargs):
+            if target == name:
+                sends.append(kwargs["remote_base_dir_path"])
+            return native_queue(backend, target, is_dir, **kwargs)
+
+        def queue(pair, file_id):
+            query = urlencode({"file_id": file_id, "path_pair_id": pair})
+            return app.post(f"/server/command/queue/{name}?{query}", expect_errors=True)
+
+        with ThreadPoolExecutor(max_workers=2) as http, patch.object(Lftp, "queue", observe_send), \
+                patch.object(controller, "_Controller__queue_collision_preflight", cross_pair_receipt):
+            denied = http.submit(queue, *selected)
+            accepted = http.submit(queue, *peer)
+            self._process_until(lambda: denied.done() and accepted.done(), "Authenticated Queue did not settle")
+            self.assertEqual(409, denied.result().status_int)
+            self.assertIn("Queue preflight is not safe", denied.result().text)
+            self.assertEqual(200, accepted.result().status_int)
+            final = Path(self.local_tv, name, leaf)
+            self._process_until(final.is_file, "The independently proved peer did not reach Final")
+            self.assertEqual(bytes([255]) * size, final.read_bytes())
+        self.assertEqual([self.remote_tv], sends)
+        self.assertFalse(Path(self.local_movies, name, leaf).exists())
+
     def test_expired_queue_keeps_its_held_native_dispatch_and_allows_the_peer(self):
         self._exercise_authenticated_folder_queues_while_native_prompt_is_held(retry=True)
 

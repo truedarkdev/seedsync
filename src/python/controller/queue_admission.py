@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .command import Command
     from .model_builder import ModelBuilder
     from .placement_boundary import ChildPublicationBoundary
+    from .queue_collision import QueueCollisionCheck
     from .queue_dispatch_registry import QueueDispatchRegistry
     from .queue_retry import DeferredQueueOwner
     from .queue_staging import QueueStagingLeaf
@@ -148,9 +149,6 @@ class QueueTransportAdmission:
     collision: QueueCollisionObservation
 
 
-QueueCollisionCheck = tuple[str, str, "DeferredQueueIntent | None", QueueCollisionObservation | None]
-
-
 @dataclass(frozen=True)
 class QueuePreflightHold:
     outcome: Literal["deferred", "rejected"]
@@ -220,16 +218,21 @@ class QueueAdmission:
             saved_folder: SavedFolderProof | None, *, claim_present: bool, comparison_present: bool,
             retire: Callable[[DeferredQueueIntent | None, str], DeferredQueueRetirement],
     ) -> tuple[QueueTransportAdmission, DeferredQueueIntent | None] | QueuePreflightHold:
-        outcome, reason, intent, observed_collision = result
-        collision = observed_collision or self.collision
-        if outcome == "deferred":
-            assert intent is not None
+        outcome, reason, intent, observed_collision = (
+            result if isinstance(result, tuple) and len(result) == 4 else ("reject", "collision_authority_unknown", None, None)
+        )
+        observed = isinstance(observed_collision, QueueCollisionObservation)
+        collision = observed_collision if observed else self.collision
+        owned_intent = isinstance(intent, DeferredQueueIntent) and intent.file_id == file_id
+        if outcome == "deferred" and owned_intent:
             intents.retain(intent)
             return QueuePreflightHold("deferred", reason, collision.trace_fields(unknown_is_null=True))
-        if outcome == "reject":
+        if not (outcome == "clear" and (intent is None or owned_intent) and observed
+                and collision.verified_file_id == file_id and collision.state == "absent" and not collision.unresolved):
             owner = intents.for_command(command, file_id)
-            phase = intent.phase if intent is not None else None
-            attempts = intent.scoped_rescan_attempts if intent is not None else None
+            phase = intent.phase if isinstance(intent, DeferredQueueIntent) else None
+            attempts = intent.scoped_rescan_attempts if isinstance(intent, DeferredQueueIntent) else None
+            reason = reason if outcome == "reject" else "collision_authority_unknown"
             settled = retire(owner, reason) is DeferredQueueRetirement.RETIRED
             return QueuePreflightHold("rejected", reason, {
                 **collision.trace_fields(unknown_is_null=True),
