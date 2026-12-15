@@ -89,11 +89,15 @@ are retired. The count measures accepted outcomes, without predicting hours.
 
 R07 and R09 can proceed alongside Phase 1 when their inputs are settled.
 
-- [ ] R07 **Finish command ownership.** Command admission, Queue, Stop,
+- [x] R07 **Finish command ownership.** Command admission, Queue, Stop,
   Delete Local, Remove Remote and Retry Move owners handle their own
   acceptance, cancellation and terminal replies. Controller routes commands.
   Verify duplicate Queue sends once, Stop wins against stale work, refused
   operations preserve files and each caller gets exactly one terminal reply.
+  Accepted at a965c8df8. Queue admission uses separate readiness, issue,
+  startup, status and reply owners. Stop, Delete and Retry Move own their
+  execution. Tests cover duplicate sends, stale Stop, rollback, refusals,
+  callback failure and mounted staged-folder Queue during a status poll.
 - [ ] R08 **Finish Controller.** After R07, give runtime owners responsibility
   for path-pair activation and rollback, worker start and shutdown, and
   draining pending operations. Controller wires services, schedules work
