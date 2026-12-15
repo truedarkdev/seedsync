@@ -38,10 +38,14 @@ are retired. The count measures accepted outcomes, without predicting hours.
   writing. ModelDiffCompletion runs effects after notification. The focused
   run passed 603 tests and 267 subtests. All seven final publication contract
   tests passed, including replacement during preparation and duplicate replay.
-- [ ] R02 **Own local scan sources.** One store controls root selection,
+- [x] R02 **Own local scan sources.** One store controls root selection,
   replacement, invalidation and proof expiry. Replaying a captured map after
   deletion or a newer scan cannot restore the old root or its Queue proof.
   A same-name peer retains its valid evidence.
+  Accepted in `75bed7019`. LocalScanSources owns roots and directory proofs
+  together. One adoption result replaces separate map and proof updates. A
+  confirmed deletion fences replay from the first captured map through a newer
+  empty scan. All 22 integrated checks and two subtests passed.
 - [x] R03 **Reconcile scan results.** One intake path turns active, local and
   remote generations into scoped accepted changes and unknown scopes.
   Remove scanner draining and pair reconciliation policy from the update
