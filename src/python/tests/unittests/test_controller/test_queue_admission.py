@@ -243,39 +243,34 @@ def test_invoke_queue_preserves_unexpected_backend_errors():
     assert raised.value is error
 
 
-@pytest.mark.parametrize(("parked_status", "stage_status", "reason"), [
-    (QueueStagingAuthority.CHANGED, QueueStagingAuthority.CURRENT, "Folder Queue authority changed"),
-    (QueueStagingAuthority.WORK_LOCK_BUSY, QueueStagingAuthority.CURRENT, "Folder Queue authority changed"),
-    (QueueStagingAuthority.CURRENT, QueueStagingAuthority.CHANGED,
-     "staging custody or controller authority changed; retry Queue"),
-    (QueueStagingAuthority.CURRENT, QueueStagingAuthority.WORK_LOCK_BUSY, "Controller is busy"),
-    (QueueStagingAuthority.CURRENT, QueueStagingAuthority.EXPIRED, "Controller is busy"),
-    (QueueStagingAuthority.CURRENT, QueueStagingAuthority.CURRENT, None),
-    (None, QueueStagingAuthority.CURRENT, None),
+@pytest.mark.parametrize(("status", "authority_refusal", "reason"), [
+    (QueueStagingAuthority.CHANGED, "Folder Queue authority changed", "Folder Queue authority changed"),
+    (QueueStagingAuthority.WORK_LOCK_BUSY, "Folder Queue authority changed", "Folder Queue authority changed"),
+    (QueueStagingAuthority.CHANGED, None, "staging custody or controller authority changed; retry Queue"),
+    (QueueStagingAuthority.WORK_LOCK_BUSY, None, "Controller is busy"),
+    (QueueStagingAuthority.EXPIRED, None, "Controller is busy"),
+    (QueueStagingAuthority.CURRENT, "Folder Queue authority changed", None),
+    (QueueStagingAuthority.CURRENT, None, None),
     (None, None, None),
 ])
-def test_transport_refusal_keeps_parked_proof_before_stage(parked_status, stage_status, reason):
+def test_transport_uses_one_selected_authority_before_the_backend(status, authority_refusal, reason):
     calls = Mock()
-    calls.parked.return_value = parked_status
-    calls.staged.return_value = stage_status
+    calls.authority.return_value = status
     transfer = QueueTransfer("selected", True, "/remote", "/staging", None, FileResumePermission.NONE, True)
     send = transfer.bind(
-        calls.backend, "",
-        check_parked=calls.parked if parked_status else None,
-        check_staged=calls.staged if stage_status else None,
+        calls.backend, "", check_authority=calls.authority if status else None, authority_refusal=authority_refusal,
     )
     assert not calls.mock_calls
 
     receipt = send()
-    parked_failed = parked_status not in (None, QueueStagingAuthority.CURRENT)
-    expected_order = (["parked"] if parked_status else []) + (["staged"] if stage_status and not parked_failed else [])
+    expected_order = ["authority"] if status else []
     if reason is None:
         expected_order.append("backend.queue")
         assert receipt is calls.backend.queue.return_value
     else:
         assert receipt.result is False
         assert receipt.command_prompt_timed_out is False
-        assert receipt.staging_authority is (parked_status if parked_failed else stage_status)
+        assert receipt.staging_authority is status
         assert receipt.refusal == reason
     assert [call[0] for call in calls.mock_calls] == expected_order
 
@@ -307,7 +302,7 @@ def test_transport_binds_exact_exclusions_but_checks_authority_at_send():
     expected = exclusions.copy()
     parked = Mock(return_value=QueueStagingAuthority.CURRENT)
     transfer = QueueTransfer("selected", True, "/remote", "/staging", None, FileResumePermission.NONE, True)
-    send = transfer.bind(backend, exclusions, check_parked=parked)
+    send = transfer.bind(backend, exclusions, check_authority=parked)
     exclusions.clear()
     parked.return_value = QueueStagingAuthority.CHANGED
 

@@ -19417,7 +19417,7 @@ class TestController(unittest.TestCase):
                 controller._Controller__persist = persist
                 controller._Controller__persist_controller_state = MagicMock()
                 controller._Controller__saved_folder_source = MagicMock(
-                    return_value=SimpleNamespace(identity_for_current_roots=lambda **_: identity),
+                    return_value=SimpleNamespace(file_id=root.file_id, identity_for_current_roots=lambda **_: identity),
                 )
                 backend = controller._Controller__lftp
                 backend.queue.return_value = False

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
+from functools import partial
 import time
 from typing import TYPE_CHECKING, Callable, Iterable, TypedDict
 
@@ -11,6 +13,8 @@ from common.exclude_patterns import ExactPathExclusion, parse_exclude_patterns, 
 from lftp import Lftp
 
 from .child_resume import CensusRoots, child_census_matches
+from .controller_persist import FolderIntentWrite
+from .folder_write_lifecycle import FolderWriteResult
 from .queue_admission import ChildQueueGuard, LftpQueueResult, QueueStagingAuthority, StagingQueueGuard
 from .queue_dispatch_registry import PendingQueueDispatch
 from .queue_trace import readiness_fields
@@ -22,12 +26,12 @@ if TYPE_CHECKING:
     from transfer import RcloneTransferBackend
 
     from .command import Command
-    from .controller_persist import FolderIntentWrite
     from .lftp_operation_owner import LftpQueueEvents
     from .download_start_lifecycle import DownloadStartLifecycleEntry
     from .final_leaf_inventory import FinalLeafInventory
     from .queue_admission import QueueSubmission, QueueTransportAdmission
     from .queue_dispatch_registry import QueueDispatchRegistry
+    from .queue_retry import DeferredQueueOwner, JoinedQueueHandoff
     from .queue_staging import QueueStagingLeaf
     from .startup_resume import SavedFolderSource
 
@@ -36,9 +40,21 @@ if TYPE_CHECKING:
 class FolderQueueAuthority:
     source: SavedFolderSource
     path_pair_id: str | None
-    source_digest: str
+    edit: FolderIntentWrite
     exclusions: tuple[list[str], list[ExactPathExclusion]]
     check_staging: bool
+
+
+class QueueReservation(Enum):
+    RESERVED = "reserved"
+    RETRY_LOCAL = "local_scan_authority_changed_before_dispatch"
+    WAIT_JOINED = "joined_scan_authority_changed_before_dispatch"
+    REFUSED = "refused"
+    ALREADY_REPLIED = "already_replied"
+
+
+FOLDER_QUEUE_SUPERSEDED = ("Folder Queue was superseded; retry Queue", 409)
+FOLDER_WRITE_FAILED = ("Folder restart intent could not be revoked", 503)
 
 
 def exclude_staging_leaves(
@@ -86,17 +102,14 @@ class QueueTransfer:
     def bind(
             self, backend: Lftp | RcloneTransferBackend, exclusions: str | list[str | ExactPathExclusion] | None,
             trace_flow_id: str | None = None, diagnostic_recorder: Callable[[str, dict[str, object]], None] | None = None,
-            check_parked: Callable[[], QueueStagingAuthority] | None = None,
-            check_staged: Callable[[], QueueStagingAuthority] | None = None,
+            check_authority: Callable[[], QueueStagingAuthority] | None = None, *, authority_refusal: str | None = None,
     ) -> Callable[[], object]:
         patterns = tuple(exclusions) if isinstance(exclusions, list) else exclusions
 
         def send() -> object:
-            if check_parked is not None and (authority := check_parked()) is not QueueStagingAuthority.CURRENT:
-                return LftpQueueResult(False, False, refusal="Folder Queue authority changed", staging_authority=authority)
-            if check_staged is not None and (authority := check_staged()) is not QueueStagingAuthority.CURRENT:
-                message = ("staging custody or controller authority changed; retry Queue"
-                           if authority is QueueStagingAuthority.CHANGED else "Controller is busy")
+            if check_authority is not None and (authority := check_authority()) is not QueueStagingAuthority.CURRENT:
+                message = authority_refusal or ("staging custody or controller authority changed; retry Queue"
+                                                if authority is QueueStagingAuthority.CHANGED else "Controller is busy")
                 return LftpQueueResult(False, False, refusal=message, staging_authority=authority)
             options: _QueueOptions = {}
             if patterns:
@@ -176,7 +189,7 @@ class QueueLaunch:
     file: ModelFile
     dispatch: PendingQueueDispatch
     submit_to_backend: Callable[[], tuple[QueueSubmission, str | None]]
-    asynchronous: bool
+    transfer: QueueTransfer
     stopped_marked: bool
     admission: QueueTransportAdmission
     exclude_patterns: str | Iterable[str | ExactPathExclusion]
@@ -189,22 +202,84 @@ class QueueLaunch:
     def dispatch_trace(self) -> dict[str, object]:
         return readiness_fields(
             "dispatch_boundary", origin=self.trace_origin, dispatch_attempted=True,
-            dispatch_mode="async" if self.asynchronous else "sync",
+            dispatch_mode="async" if self.transfer.asynchronous else "sync",
             operation_sequence_present=type(self.dispatch.operation_sequence) is int,
             explicit_stop=self.stopped_marked, exclusions_present=bool(self.exclude_patterns),
             **self.admission.collision.trace_fields(),
         )
 
-    def resume(self, dispatches: QueueDispatchRegistry, receipt: FolderIntentWrite | None,
-               previous: tuple[str, str] | None) -> bool:
-        file_id, dispatch = self.file.file_id, self.dispatch
-        if (dispatch.submission_started or (receipt is not None and (receipt.file_id != file_id or receipt.identity is None))
-                or not dispatches.reserve(file_id, dispatch, resumed_at=time.monotonic())):
+    def reserve(self, dispatches: QueueDispatchRegistry, intents: DeferredQueueOwner, joined: JoinedQueueHandoff | None,
+                fence: Callable[[Callable[[], bool]], bool] | None) -> QueueReservation:
+        file_id = self.file.file_id
+        if dispatches.reserve(file_id, self.dispatch, fence=fence):
+            return QueueReservation.RESERVED
+        if fence is not None and dispatches.can_reserve(file_id, self.dispatch):
+            if joined is None:
+                return QueueReservation.RETRY_LOCAL
+            if intents.owns(joined.intent):
+                return QueueReservation.WAIT_JOINED
+        return (QueueReservation.ALREADY_REPLIED if joined is not None and joined.intent.failure_notified
+                else QueueReservation.REFUSED)
+
+    def defer_for_restart(
+            self, dispatches: QueueDispatchRegistry, binding: SavedFolderSource | None, digest: str | None,
+            previous: tuple[str, str] | None, write: Callable[[FolderIntentWrite, Callable[[], bool] | None], bool],
+            *, durable: bool,
+    ) -> bool:
+        """Bind restart custody and report whether an ordered write now owns the launch."""
+        dispatch = self.dispatch
+        file_id = self.file.file_id
+        guard = dispatch.queue_guard
+        guarded = isinstance(guard, StagingQueueGuard)
+        if binding is None or binding.file_id != file_id or (guarded and not guard.plan.covers_source(binding.source, digest)):
             return False
+        try:
+            identity = binding.identity_for_current_roots(source_digest=digest)
+        except (OSError, ValueError, TypeError):
+            return False
+        if identity is None or not dispatches.owns(file_id, dispatch):
+            return False
+        if guarded or previous == identity:
+            dispatch.folder_resume_intent = identity
+            if guarded and durable:
+                dispatch.folder_restart_source = binding
+            return False
+        edit = FolderIntentWrite(file_id, identity)
+        if not durable:
+            if write(edit, None):
+                dispatch.folder_resume_intent = identity
+            return False
+        dispatch.folder_queue_authority = FolderQueueAuthority(
+            binding, self.file.path_pair_id, edit, partition_transfer_exclusions(self.exclude_patterns),
+            self.transfer.asynchronous and self.file.path_pair_id is not None and not self.stopped_marked,
+        )
+        if write(edit, partial(dispatches.can_reserve, file_id, dispatch)):
+            # A persistence reservation is a scoped fence, not a transfer receipt.
+            dispatches.retire(file_id, dispatch)
+            return True
+        dispatch.folder_queue_authority = None
+        return False
+
+    def owns_restart_edit(self, receipt: FolderIntentWrite | None) -> bool:
+        authority = self.dispatch.folder_queue_authority
+        return authority is not None and receipt is authority.edit
+
+    def settle_restart_write(self, dispatches: QueueDispatchRegistry, result: FolderWriteResult,
+                             receipt: FolderIntentWrite | None, previous: tuple[str, str] | None,
+                             ) -> tuple[str, int] | None:
+        """Rejoin the exact written edit, or continue an unwritten launch without restart custody."""
+        if result is FolderWriteResult.FAILED:
+            return FOLDER_WRITE_FAILED
+        file_id, dispatch = self.file.file_id, self.dispatch
+        written = result is FolderWriteResult.JOINED and self.owns_restart_edit(receipt)
+        unwritten = result is FolderWriteResult.UNWRITTEN and receipt is None and dispatch.folder_queue_authority is not None
+        if (not (written or unwritten) or dispatch.submission_started
+                or not dispatches.reserve(file_id, dispatch, resumed_at=time.monotonic())):
+            return FOLDER_QUEUE_SUPERSEDED
         if receipt is not None:
             dispatch.joined_folder_write = receipt, previous
             dispatch.folder_resume_intent = receipt.identity
-        return True
+        return None
 
     def submit(
             self, dispatches: QueueDispatchRegistry, local_source: Callable[[], SystemFile | None],

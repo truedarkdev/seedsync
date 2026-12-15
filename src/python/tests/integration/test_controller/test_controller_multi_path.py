@@ -1148,6 +1148,8 @@ class TestControllerMultiPath(unittest.TestCase):
         prepare = persist._prepare_file
         submit = controller._Controller__submit_lftp_operation
         plan_current = controller._Controller__folder_queue_plan_current
+        selected_source = controller._Controller__selected_remote_source
+        preparation_reads = []
         advanced = []
 
         @contextmanager
@@ -1174,6 +1176,11 @@ class TestControllerMultiPath(unittest.TestCase):
                 advanced.append(controller._Controller__pending_queues.next_sequence(first_id))
             return valid
 
+        def count_launch_source(file):
+            if file.file_id == first_id and not prepared.is_set():
+                preparation_reads.append(file.file_id)
+            return selected_source(file)
+
         def peer_is_growing():
             row = controller.get_model_root_updates(peer, [peer_id])["records"][0]
             return (row["state"] == "downloading" and 0 < (row["transferred_size"] or 0) < size
@@ -1181,10 +1188,12 @@ class TestControllerMultiPath(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=3) as pool, patch.object(persist, "_prepare_file", held_prepare), \
                 patch.object(controller, "_Controller__submit_lftp_operation", verify_durable_dispatch), \
+                patch.object(controller, "_Controller__selected_remote_source", count_launch_source), \
                 patch.object(controller, "_Controller__folder_queue_plan_current", verify_then_advance):
             selected = pool.submit(action, "queue", first)
             try:
                 self._process_until(prepared.is_set, "The selected folder save did not reach native preparation")
+                self.assertEqual([first_id], preparation_reads)
                 unselected = pool.submit(action, "queue", peer)
                 self._process_until(unselected.done, "Disjoint Queue did not settle during the selected write")
                 self.assertEqual(200, unselected.result().status_int)

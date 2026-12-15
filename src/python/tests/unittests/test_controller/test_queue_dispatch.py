@@ -10,16 +10,17 @@ from controller.command import Command
 from controller.controller import Controller
 from controller.controller_persist import FolderIntentWrite
 from controller.final_leaf_inventory import FinalLeafInventory
+from controller.folder_write_lifecycle import FolderWriteResult
 from controller.queue_admission import (
     QueueCollisionObservation, QueueStageRoute, QueueStagingPlan, QueueSubmission, QueueTransportAdmission,
     StagingQueueGuard, invoke_queue, plan_queue_staging,
 )
-from controller.queue_dispatch import QueueLaunch
+from controller.queue_dispatch import FOLDER_QUEUE_SUPERSEDED, FOLDER_WRITE_FAILED, QueueLaunch, QueueReservation, QueueTransfer
 from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
-from controller.queue_retry import DeferredQueueIntent, StagingQueueScanWait
+from controller.queue_retry import DeferredQueueIntent, DeferredQueueOwner, JoinedQueueHandoff, StagingQueueScanWait
 from controller.queue_staging import QueueStagingLeaf
 from controller.startup_resume import (
-    FolderStageProof, SavedFolderProof, SavedFolderProofWait, SavedFolderReadResult, SavedFolderRequest, SavedFolderSource,
+    FileResumePermission, FolderStageProof, SavedFolderProof, SavedFolderProofWait, SavedFolderReadResult, SavedFolderRequest, SavedFolderSource,
     read_saved_folder_proof,
 )
 from model import ModelFile
@@ -32,8 +33,9 @@ def _launch(registry, *, invoke, asynchronous=False):
     command = Command(Command.Action.QUEUE, file.file_id)
     dispatch = PendingQueueDispatch(0.0, operation_sequence=registry.next_sequence(file.file_id))
     admission = QueueTransportAdmission(None, True, False, QueueCollisionObservation())
+    transfer = QueueTransfer(file.name, file.is_dir, None, None, None, FileResumePermission.NONE, asynchronous)
     return QueueLaunch(command, file, dispatch, partial(invoke_queue, invoke, asynchronous=asynchronous),
-                       asynchronous, False, admission, [])
+                       transfer, False, admission, [])
 
 
 def test_staging_wait_requires_the_same_admitted_inventory_and_retains_its_original_deadline():
@@ -112,28 +114,71 @@ def test_queue_reservation_rechecks_revision_inside_the_fence():
     assert pending[file_id] is replacement.dispatch
 
 
-def test_parked_queue_resume_binds_only_its_current_durable_receipt():
+@pytest.mark.parametrize("written", [True, False])
+def test_parked_queue_resume_binds_only_its_current_durable_receipt(tmp_path, written):
     pending = QueueDispatchRegistry()
     launch = _launch(pending, invoke=Mock(return_value=True))
     file_id = launch.file.file_id
-    previous, identity = ("prior-source", "prior-root"), ("current-source", "current-root")
-    receipt = FolderIntentWrite(file_id, identity)
+    previous = ("prior-source", "prior-root")
+    stage, final = tmp_path / "stage", tmp_path / "final"
+    stage.mkdir()
+    final.mkdir()
+    source = SavedFolderSource(file_id, launch.file.name, SystemFile("folder", 8, True), "/remote",
+                               str(stage), str(final), ("sftp", False), "", False)
+    assert launch.reserve(pending, DeferredQueueOwner(), None, None) is QueueReservation.RESERVED
+    unexpected_write = Mock()
+    with patch.object(SavedFolderSource, "identity_for_current_roots", autospec=True) as inspect_roots:
+        assert not launch.defer_for_restart(pending, replace(source, file_id="peer"), "current-source", previous,
+                                            unexpected_write, durable=True)
+    inspect_roots.assert_not_called()
+    unexpected_write.assert_not_called()
+    scheduled = []
 
-    assert not launch.resume(pending, FolderIntentWrite("peer", identity), previous)
-    assert not launch.resume(pending, FolderIntentWrite(file_id, None), previous)
+    def schedule(edit, current):
+        assert pending.owns(file_id, launch.dispatch) and current()
+        scheduled.append(edit)
+        return True
+
+    assert launch.defer_for_restart(pending, source, "current-source", previous, schedule, durable=True)
+    receipt, = scheduled
+    join = FolderWriteResult.JOINED
+    for wrong in (FolderIntentWrite("peer", receipt.identity), FolderIntentWrite(file_id, previous), replace(receipt), None):
+        assert launch.settle_restart_write(pending, join, wrong, previous) == FOLDER_QUEUE_SUPERSEDED
+        assert not launch.owns_restart_edit(wrong)
+    assert launch.settle_restart_write(pending, FolderWriteResult.FAILED, None, previous) == FOLDER_WRITE_FAILED
     assert file_id not in pending
-    assert launch.resume(pending, receipt, previous)
-    assert launch.dispatch.joined_folder_write == (receipt, previous)
-    assert launch.dispatch.folder_resume_intent == identity
+    expected_write = (receipt, previous) if written else None
+    outcome = join if written else FolderWriteResult.UNWRITTEN
+    assert launch.settle_restart_write(pending, outcome, receipt if written else None, previous) is None
+    assert launch.dispatch.joined_folder_write == expected_write
+    assert launch.dispatch.folder_resume_intent == (receipt.identity if written else None)
     assert pending[file_id] is launch.dispatch
     assert launch.submit(pending, Mock()) == (QueueSubmission.INLINE_SUBMITTED, None)
-    assert not launch.resume(pending, FolderIntentWrite(file_id, previous), None)
+    assert launch.settle_restart_write(pending, join, receipt, None) == FOLDER_QUEUE_SUPERSEDED
 
     replacement = _launch(pending, invoke=Mock())
     assert pending.reserve(file_id, replacement.dispatch)
-    assert not launch.resume(pending, FolderIntentWrite(file_id, previous), None)
-    assert launch.dispatch.joined_folder_write == (receipt, previous)
+    assert launch.settle_restart_write(pending, join, receipt, None) == FOLDER_QUEUE_SUPERSEDED
+    assert launch.dispatch.joined_folder_write == expected_write
     assert pending[file_id] is replacement.dispatch
+
+
+def test_declined_launch_distinguishes_local_requeue_joined_wait_and_terminal_reply():
+    pending = QueueDispatchRegistry()
+    send = Mock()
+    launch = _launch(pending, invoke=send)
+    intent = DeferredQueueIntent(launch.command, launch.file.file_id, launch.file.path_pair_id)
+    owner = DeferredQueueOwner((intent,))
+    joined = JoinedQueueHandoff(intent, False)
+    decline = Mock(return_value=False)
+    assert launch.reserve(pending, owner, None, decline) is QueueReservation.RETRY_LOCAL
+    assert launch.reserve(pending, owner, joined, decline) is QueueReservation.WAIT_JOINED
+    assert owner.discard(intent)
+    assert launch.reserve(pending, owner, joined, decline) is QueueReservation.REFUSED
+    assert intent.reserve_failure_delivery()
+    assert launch.reserve(pending, owner, joined, decline) is QueueReservation.ALREADY_REPLIED
+    assert not pending
+    send.assert_not_called()
 
 
 @pytest.mark.parametrize("raises", [False, True])

@@ -103,8 +103,9 @@ from .queue_dispatch_registry import (
 )
 from .active_progress_publication import status_rows_by_file_id
 from .queue_dispatch import (
-    FolderQueueAuthority as _FolderQueueAuthority, QueueLaunch as _QueueLaunch,
-    QueueTransfer, bind_queue_worker, exclude_staging_leaves, source_identity as queue_source_identity,
+    FOLDER_WRITE_FAILED as _FOLDER_WRITE_FAILED, FolderQueueAuthority as _FolderQueueAuthority,
+    QueueLaunch as _QueueLaunch, QueueReservation, QueueTransfer, bind_queue_worker, exclude_staging_leaves,
+    source_identity as queue_source_identity,
 )
 from .queue_status_reconciliation import QueueDisposition
 from .queue_trace import (
@@ -289,7 +290,6 @@ class _NativePlacementPublication:
 
 
 _FolderWriteCommand = _QueueLaunch | _AcceptedGuardedFolderQueue | StopLaunch | _StopRestore | _NativeFolderRetirement
-_FOLDER_WRITE_FAILED = ("Folder restart intent could not be revoked", 503)
 
 
 def _folder_write_failure(result: FolderWriteResult, launch: _FolderWriteCommand) -> tuple[str, int] | None:
@@ -5934,7 +5934,7 @@ class Controller:
                 return _QueueStagingAuthority.CURRENT
 
             transfer = QueueTransfer(name, is_dir, remote_path, staging_path, identity, permission, asynchronous)
-            queue_lftp = transfer.bind(self.__lftp, exclusions, check_staged=check_staged)
+            queue_lftp = transfer.bind(self.__lftp, exclusions, check_authority=check_staged)
             if asynchronous:
                 dispatch = transfer.pending(pair_id, sequence)
                 self.__pending_queues.admit(file_id, dispatch)
@@ -7273,49 +7273,6 @@ class Controller:
                 message="transfer_stop_queue_backend_outcome",
             )
 
-    def __prepare_folder_queue_launch(self, launch: _QueueLaunch) -> bool:
-        """Bind one restart source and return whether the launch waits for a durable write."""
-        file, dispatch = launch.file, launch.dispatch
-        if launch.command.origin != "manual" or not file.is_dir or \
-                getattr(self, "_Controller__persist_controller_state", None) is None:
-            return False
-        guard = dispatch.queue_guard
-        guarded = isinstance(guard, StagingQueueGuard)
-        try:
-            source, digest = self.__selected_remote_source(file)
-            if guarded and not guard.plan.covers_source(source, digest):
-                return False
-            binding = self.__saved_folder_source(file, source)
-            if binding is None or (identity := binding.identity_for_current_roots(source_digest=digest)) is None:
-                return False
-        except (OSError, ValueError, TypeError):
-            return False
-        if not self.__pending_queues.owns(file.file_id, dispatch):
-            return False
-        target = getattr(self, "_Controller__persist_controller_path", None)
-        if guarded or self.__persist.folder_resume_intents.get(file.file_id) == identity:
-            dispatch.folder_resume_intent = identity
-            if guarded and target is not None:
-                dispatch.folder_restart_source = binding
-            return False
-        if target is None:
-            if self.__write_folder_resume_intent(file.file_id, identity):
-                dispatch.folder_resume_intent = identity
-            return False
-        dispatch.folder_queue_authority = _FolderQueueAuthority(
-            binding, file.path_pair_id, identity[0], partition_transfer_exclusions(launch.exclude_patterns),
-            launch.asynchronous and file.path_pair_id is not None and not launch.stopped_marked,
-        )
-        if not self.__schedule_folder_write(
-                launch, target, FolderIntentWrite(file.file_id, identity),
-                can_publish=partial(self.__pending_queues.can_reserve, file.file_id, dispatch),
-        ):
-            dispatch.folder_queue_authority = None
-            return False
-        # A persistence reservation is a scoped fence, not a transfer receipt.
-        self.__pending_queues.retire(file.file_id, dispatch)
-        return True
-
     def __start_queue_launch(
             self, launch: _QueueLaunch, joined: JoinedQueueHandoff | None, stopped_queue_ids: set[str],
             fail: Callable[[Command, str, int, ModelFile | None], None],
@@ -7338,19 +7295,37 @@ class Controller:
                 reserve_local_queue, getattr(self, "_Controller__local_scan_process", None),
                 partial(self.__has_current_local_root_scan_proof, file), partial(self.__queue_missing_root_token, file),
             )
-        if pending.reserve(file.file_id, dispatch, fence=fence):
-            if not self.__prepare_folder_queue_launch(launch):
-                self.__finish_queue_launch(launch, stopped_queue_ids, fail)
-        elif fence is not None and pending.can_reserve(file.file_id, dispatch) and (
-                joined is None or intents.owns(joined.intent)):
-            if joined is None:
-                self.__command_queue.put(command)
-                self.wake_process()
-            self.__trace_queue_admission(file, "manual", "deferred",
-                                         "local_scan_authority_changed_before_dispatch" if joined is None
-                                         else "joined_scan_authority_changed_before_dispatch")
-        elif joined is None or not joined.intent.failure_notified:
-            fail(command, "Transfer is still pending or active; Queue was rejected", 409, file)
+        reservation = launch.reserve(pending, intents, joined, fence)
+        if reservation is not QueueReservation.RESERVED:
+            if reservation is QueueReservation.REFUSED:
+                fail(command, "Transfer is still pending or active; Queue was rejected", 409, file)
+            elif reservation is not QueueReservation.ALREADY_REPLIED:
+                if reservation is QueueReservation.RETRY_LOCAL:
+                    self.__command_queue.put(command)
+                    self.wake_process()
+                self.__trace_queue_admission(file, "manual", "deferred", reservation.value)
+            return
+
+        if command.origin == "manual" and file.is_dir and getattr(self, "_Controller__persist_controller_state", None) is not None:
+            # A scanner fence can run between payload preparation and reservation.
+            captured = dispatch.final_folder if dispatch.queue_guard is None and fence is None else None
+            try:
+                source, digest = ((captured.source, captured.fingerprint) if captured is not None
+                                  else self.__selected_remote_source(file))
+                binding = self.__saved_folder_source(file, source)
+            except (OSError, ValueError, TypeError):
+                binding = digest = None
+            target = getattr(self, "_Controller__persist_controller_path", None)
+
+            def write(edit: FolderIntentWrite, current: Callable[[], bool] | None) -> bool:
+                if target is None:
+                    return self.__write_folder_resume_intent(edit.file_id, edit.identity)
+                return self.__schedule_folder_write(launch, target, edit, can_publish=current)
+
+            if launch.defer_for_restart(pending, binding, digest, self.__persist.folder_resume_intents.get(file.file_id),
+                                        write, durable=target is not None):
+                return
+        self.__finish_queue_launch(launch, stopped_queue_ids, fail)
 
     def __schedule_folder_write(
             self, launch: _FolderWriteCommand, target: str, edit: FolderIntentWrite, *,
@@ -7424,7 +7399,9 @@ class Controller:
         return file
 
     def __folder_queue_plan_current(self, authority: _FolderQueueAuthority) -> bool:
-        file = self.__folder_queue_source_current(authority.source, authority.path_pair_id, authority.source_digest)
+        identity = authority.edit.identity
+        assert identity is not None
+        file = self.__folder_queue_source_current(authority.source, authority.path_pair_id, identity[0])
         if file is None:
             return False
         proof = self.__current_local_root_scan_proof(file)
@@ -7487,9 +7464,22 @@ class Controller:
                     self.__folder_write_current, self.__retire_startup_folder_presentation,
             ):
                 file_id, launch, result = completed.file_id, completed.launch, completed.result
-                failure = _folder_write_failure(result, launch)
                 drain_file_ids.add(file_id)
                 waiters.extend(completed.waiters)
+                if isinstance(launch, _QueueLaunch):
+                    failure = launch.settle_restart_write(self.__pending_queues, result, completed.receipt, completed.previous)
+                    if failure is None:
+                        self.__finish_queue_launch(launch, stopped_queue_ids, fail)
+                    else:
+                        receipt = completed.receipt
+                        if receipt is not None and launch.owns_restart_edit(receipt):
+                            self.__folder_writes.discard_joined(self.__persist_controller_path, receipt, completed.previous)
+                        self.__retire_deferred_queue_intent(
+                            self.__deferred_queue_intents.for_command(launch.command, file_id), "folder_queue_superseded",
+                        )
+                        fail(launch.command, *failure, launch.file)
+                    continue
+                failure = _folder_write_failure(result, launch)
                 if isinstance(launch, _NativeFolderRetirement):
                     launch.attempt.resume_retirement_handled = failure is None
                     if result is FolderWriteResult.JOINED:
@@ -7508,15 +7498,6 @@ class Controller:
                         self.__finish_stop_launch(joined, self.__pending_queues, stopped_queue_ids, fail)
                 elif isinstance(launch, _AcceptedGuardedFolderQueue):
                     self.__reply_to_accepted_queue(launch.command, launch.file)
-                elif failure is None and launch.resume(self.__pending_queues, completed.receipt, completed.previous):
-                    self.__finish_queue_launch(launch, stopped_queue_ids, fail)
-                else:
-                    if completed.receipt is not None:
-                        self.__folder_writes.discard_joined(self.__persist_controller_path, completed.receipt, completed.previous)
-                    self.__retire_deferred_queue_intent(
-                        self.__deferred_queue_intents.for_command(launch.command, file_id), "folder_queue_superseded",
-                    )
-                    fail(launch.command, *(failure or ("Folder Queue was superseded; retry Queue", 409)), launch.file)
         finally:
             if waiters:
                 with self.__command_queue.not_empty:
@@ -7555,14 +7536,15 @@ class Controller:
             fail(command, "Transfer is still pending or active; Queue was rejected", 409, file)
             return
         submission, error_text = outcome
-        executor_closed = submission is QueueSubmission.EXECUTOR_UNAVAILABLE
-        if executor_closed:
-            self.__rollback_queue_dispatch(file.file_id, dispatch,
-                                           revoke_resume=submission.revokes_resume(dispatch.queue_guard), restore_start=False)
         if not submission.submitted:
+            rollback = partial(self.__rollback_queue_dispatch, file.file_id, dispatch,
+                               revoke_resume=submission.revokes_resume(dispatch.queue_guard))
+            executor_closed = submission is QueueSubmission.EXECUTOR_UNAVAILABLE
+            if executor_closed:
+                rollback(restore_start=False)
             self.__retire_deferred_queue_intent(intent, submission.retirement_reason)
             if not executor_closed:
-                self.__rollback_queue_dispatch(file.file_id, dispatch, revoke_resume=submission.revokes_resume(dispatch.queue_guard))
+                rollback()
         self.__record_queue_submission(file.file_id, sequence, submission, exclusions=bool(launch.exclude_patterns),
                                        stopped_marked=launch.stopped_marked)
         if not submission.submitted:
@@ -7573,7 +7555,7 @@ class Controller:
             stopped_queue_ids.discard(file.file_id)
             if launch.admission.folder_resume_progress is not None:
                 self.__startup_recovery_owners.admit(file.file_id, file.full_path, file.path_pair_id)
-                if not launch.asynchronous and (progress := dispatch.startup_folder_progress) is not None:
+                if not launch.transfer.asynchronous and (progress := dispatch.startup_folder_progress) is not None:
                     self.__model_builder.set_startup_folder_progress(
                         file.file_id, progress.source, progress.fingerprint, progress.stage_bytes,
                     )
@@ -7983,20 +7965,23 @@ class Controller:
                 _ChildPublicationBoundary(self._placement_fence(dispatch.child_source.scope),
                                           lambda: True, expected_child_stop=stopped_marked),
             )
-        check_staged = partial(
-            self.__queue_staging_dispatch_current, file.file_id, dispatch, staging_guard,
-            local_base_dir_path, relative_path,
-        ) if staging_guard is not None else None
+        check_authority = authority_refusal = None
         if asynchronous and saved_proof is not None:
-            check_staged = partial(self.__native_saved_folder_authority, file, dispatch, saved_proof)
+            check_authority = partial(self.__native_saved_folder_authority, file, dispatch, saved_proof)
+        elif staging_guard is not None:
+            check_authority = partial(self.__queue_staging_dispatch_current, file.file_id, dispatch, staging_guard,
+                                      local_base_dir_path, relative_path)
+        elif file.is_dir:
+            check_authority = partial(self.__native_folder_queue_authority, dispatch)
+            authority_refusal = "Folder Queue authority changed"
 
         queue_lftp = transfer.bind(
             self.__lftp, exclude_patterns, transport_flow_id, queue_diagnostic_recorder,
-            partial(self.__native_folder_queue_authority, dispatch), check_staged,
+            check_authority, authority_refusal=authority_refusal,
         )
         submit = partial(self.__queue_submission, queue_lftp, file.file_id,
                          dispatch if asynchronous else None, queue_diagnostic_recorder)
-        launch = _QueueLaunch(command, file, dispatch, submit, asynchronous, stopped_marked,
+        launch = _QueueLaunch(command, file, dispatch, submit, transfer, stopped_marked,
                               transport, exclude_patterns, startup_final)
         self.__start_queue_launch(launch, joined_handoff, stopped_queue_lifecycle_ids, fail)
 
