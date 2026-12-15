@@ -19,7 +19,7 @@ from system import SystemFile
 from lftp import LftpJobStatus
 from model import ActiveProgressOverlay, ModelFile, Model, ModelError
 from common.breadcrumb_trace import model_trace_enabled as _breadcrumb_effectively_enabled
-from common.breadcrumb_trace import BreadcrumbTraceEmitter, opaque_trace_correlation, trace_session_digest
+from common.breadcrumb_trace import BreadcrumbTraceEmitter, opaque_trace_correlation
 from common.root_progress_trace import RootProgressTrace
 from common.performance_diagnostics import (
     begin_optional_duration,
@@ -61,7 +61,7 @@ from .child_transfer_projection import (
     RootChildTransferIndex, canonical_child_status_eligible, select_child_live_status, select_child_rendering,
 )
 from .effective_local_source import (
-    EffectiveLocalObservations, RetainedSourceEvidence, SplitSourceEvidence,
+    RetainedSourceEvidence, SplitLeafObserver, SplitSourceEvidence,
     effective_local_covers_completion, has_staging_collision_descendant, has_staging_descendant,
     inspect_split_source_presence, merge_split_local_tree, prove_split_source,
     select_effective_local_source,
@@ -71,6 +71,9 @@ from .extract import ExtractStatus, Extract
 from .queue_staging import QueueStagingLeaf
 from .final_leaf_inventory import (
     FinalLeafInventory, QueueExclusionObservations, matches_portable_final_identity, portable_final_inventory,
+)
+from .input_arbitration_witness import (
+    InputArbitrationWitness, InputWitnessSources, InputWitnessTelemetry, NumericInputCredit, RootInputWitness,
 )
 from .local_library_inventory import LocalInventory, LocalLibraryInventory
 from .mirror_final_credit import MirrorFinalCredit
@@ -4307,7 +4310,7 @@ class ModelBuilder:
 
     def __effective_local_split_evidence(
             self, file_id: str, existing: SystemFile, remote: SystemFile, active: SystemFile,
-            authority: Optional[_LocalScanAuthority], observations: Optional[EffectiveLocalObservations],
+            authority: Optional[_LocalScanAuthority], observations: Optional[SplitLeafObserver],
     ) -> SplitSourceEvidence:
         presence = inspect_split_source_presence(existing)
         # A known collision already requires a merge. Only a selected
@@ -4372,7 +4375,7 @@ class ModelBuilder:
         return evidence
 
     def __build_effective_local_files(
-            self, input_witness: Optional[dict] = None, *,
+            self, input_witness: InputArbitrationWitness | None = None, *,
             local_scan_authority: Optional[_LocalScanAuthority] = None,
             private_selection: Optional[dict] = None,
             retain_final_for_model: bool = False,
@@ -4391,17 +4394,20 @@ class ModelBuilder:
             active_files = ((only_file_id, active),) if active is not None else ()
         if not active_files:
             return effective_local_files
-        observations = EffectiveLocalObservations(input_witness, private_selection) \
-            if input_witness is not None or private_selection is not None else None
         for file_id, active_file in active_files:
             # Descendant PGET rows are inserted while building the owned root.
             if self.__nested_active_file_root_file_id(active_file) is not None:
-                if observations is not None:
-                    observations.selection(file_id, "nested_active_omitted")
+                if private_selection is not None and file_id == private_selection.get("root_id"):
+                    private_selection["reason"] = "nested_active_omitted"
+                if input_witness is not None:
+                    input_witness.selection(file_id, "nested_active_omitted")
                 continue
             existing = effective_local_files.get(file_id)
             remote = self.__remote_file(file_id)
-            selected_observations = observations if observations is not None and observations.observes(file_id) else None
+            selected_observations = None
+            if input_witness is not None:
+                input_witness.observe_active_target(file_id)
+                selected_observations = input_witness.split_observer(file_id)
             split = self.__effective_local_split_evidence(
                 file_id, existing, remote, active_file, local_scan_authority, selected_observations,
             ) if existing is not None and remote is not None else SplitSourceEvidence()
@@ -4409,8 +4415,10 @@ class ModelBuilder:
                 file_id, existing, remote, active_file, split, local_scan_authority, retain_final_for_model,
             ) if existing is not None and not split.requires_merge else RetainedSourceEvidence()
             choice = select_effective_local_source(split, retained)
-            if observations is not None:
-                observations.selection(file_id, choice.reason, split, retained)
+            if private_selection is not None and file_id == private_selection.get("root_id"):
+                private_selection["reason"] = choice.reason
+            if selected_observations is not None:
+                input_witness.selection(file_id, choice.reason, split, retained)
             if choice.source == "split":
                 assert existing is not None
                 effective_local_files[file_id] = merge_split_local_tree(
@@ -6705,224 +6713,21 @@ class ModelBuilder:
         self.__active_transfer_delta_selector_failure = None
         self.__active_transfer_delta_status_missing_match = None
 
-    def __input_witness_context(self, diagnostic_target_root_ids: object = None) -> Optional[dict]:
+    def __begin_input_witness(self, target_ids: object = None) -> InputArbitrationWitness | None:
         if not self.__is_stop_resume_trace_enabled("scan.authority", "info"):
             return None
         try:
-            priority_roots = []
-            if isinstance(diagnostic_target_root_ids, (tuple, list, set, frozenset)):
-                for file_id in diagnostic_target_root_ids:
-                    if isinstance(file_id, str) and file_id not in priority_roots:
-                        priority_roots.append(file_id)
-                        if len(priority_roots) == 8:
-                            break
-            explicit_priority_roots = bool(priority_roots)
-            if not priority_roots:
-                for file_id, node in self.__active_files.items():
-                    if self.__nested_active_file_root_file_id(node) is None:
-                        priority_roots.append(file_id)
-                        if len(priority_roots) == 4:
-                            break
-            root_row_limit = 8 if explicit_priority_roots else 4
-            return {"corr": "input-arbitration:" + opaque_trace_correlation(str(time.monotonic_ns())),
-                    "priority_roots": tuple(priority_roots),
-                    "root_row_limit": root_row_limit,
-                    "selection_by_root": {},
-                    "split_leaf_facts": {},
-                    "root_rows_sampled": 0, "root_rows_omitted": 0,
-                    "remote_leaf_rows_sampled": 0, "remote_leaf_rows_omitted": 0}
+            return InputArbitrationWitness(
+                self.__stop_resume_trace_breadcrumb, target_ids,
+                InputWitnessSources(self.__local_file, self.__active_files, self.__local_root_scan_proofs),
+                InputWitnessTelemetry(
+                    self.__stop_resume_trace_cycle_context, getattr(self, "_ModelBuilder__numeric_progress_trace", None),
+                    self.__lftp_statuses.get, self.__direct_progress_deferred_active_scan_root_file_ids,
+                    self.__cached_model is not None,
+                ),
+            )
         except Exception:
             return None
-
-    def __input_witness_root(self, context: dict, file_id: str,
-                             remote: Optional[SystemFile],
-                             selected: Optional[SystemFile]) -> Optional[dict]:
-        try:
-            tracer = getattr(self, "_ModelBuilder__numeric_progress_trace", None)
-            if tracer is not None:
-                tracer.select_numeric_subject(opaque_trace_correlation(file_id))
-            local = self.__local_file(file_id)
-            active = self.__active_files.get(file_id)
-            selection = "absent" if selected is None else "local" if selected is local else \
-                "active" if selected is active else "split" if local is not None and active is not None else "unknown"
-            proof = self.__local_root_scan_proofs.get(file_id)
-            generation = proof[1] if isinstance(proof, tuple) and len(proof) == 3 and \
-                proof[2] is local and type(proof[1]) is int and proof[1] >= 0 else None
-            proof_shape = isinstance(proof, tuple) and len(proof) == 3 and \
-                isinstance(proof[0], str) and bool(proof[0]) and isinstance(proof[2], SystemFile)
-            facts = {"root_id": opaque_trace_correlation(file_id), "input_scope": "root",
-                     "selection": selection, "local_proof_generation": generation,
-                     "local_proof_generation_known": generation is not None, "active_generation_known": False}
-            facts.update({"numeric_root_file_id": file_id, "numeric_live_descendant_bytes": 0,
-                          "numeric_nonlive_descendant_bytes": 0, "numeric_blocked_descendant_bytes": 0})
-            builder_local = local
-            facts["root_source"] = {
-                "lo": opaque_trace_correlation(
-                    "system-root-object|{}".format(id(builder_local))
-                ) if isinstance(builder_local, SystemFile) else None,
-                "ps": trace_session_digest(proof[0]) if proof_shape else None,
-                "pb": (proof[2] is builder_local) if proof_shape else None,
-            }
-            selection_facts = context.get("selection_by_root", {}).get(file_id, {})
-            facts["selection_reason"] = selection_facts.get(
-                "selection_reason",
-                "local_selected" if local is not None else "active_selected" if active is not None else "absent",
-            )
-            guard_names = (
-                "sd", "cd", "sv", "lce", "sga", "rn",
-            )
-            selection_guards = selection_facts.get("selection_guards", {})
-            facts["selection_guards"] = {
-                name: selection_guards.get(name) for name in guard_names
-            }
-            source_inputs = {
-                "lp": local is not None,
-                "lb": local.size if local is not None else None,
-                "ls": local.is_staging if local is not None else None,
-                "ap": active is not None,
-                "ab": active.size if active is not None else None,
-                "as": active.is_staging if active is not None else None,
-                "rp": remote is not None,
-                "rb": remote.size if remote is not None else None,
-                "rd": remote.is_dir if remote is not None else None,
-            }
-            facts["source_inputs"] = source_inputs
-            return facts
-        except Exception:
-            return None
-
-    def __record_input_root_source_witness(
-            self, context: Optional[dict], file_id: str, facts: Optional[dict],
-    ) -> None:
-        if context is None or facts is None:
-            return
-        try:
-            details = {
-                "schema": "model_input_arbitration.v1",
-                "phase": "root_source",
-                "subject_kind": "root",
-                "root_id": facts["root_id"],
-                "subject_id": opaque_trace_correlation(file_id),
-                "p": dict(facts["root_source"]),
-            }
-            raw_tick = self.__stop_resume_trace_cycle_context.get("local_scan_tick")
-            if isinstance(raw_tick, dict) and type(raw_tick.get("p")) is bool and \
-                    raw_tick.get("m") in ("legacy", "progressive") and \
-                    type(raw_tick.get("na")) is bool:
-                session_digest = raw_tick.get("s")
-                if not isinstance(session_digest, str) or len(session_digest) != 12 or \
-                        any(character not in "0123456789abcdef" for character in session_digest):
-                    session_digest = None
-                generation = raw_tick.get("g")
-                if type(generation) is not int or generation < 0 or generation > 2 ** 63 - 1:
-                    generation = None
-                details["local_scan_tick"] = {
-                    "p": raw_tick["p"],
-                    "m": raw_tick["m"],
-                    "s": session_digest,
-                    "g": generation,
-                    "pr": raw_tick.get("pr") if type(raw_tick.get("pr")) is bool else None,
-                    "f": raw_tick.get("f") if type(raw_tick.get("f")) is bool else None,
-                    "fa": raw_tick.get("fa") if type(raw_tick.get("fa")) is bool else None,
-                    "fu": raw_tick.get("fu") if type(raw_tick.get("fu")) is bool else None,
-                    "na": raw_tick["na"],
-                }
-            self.__stop_resume_trace_breadcrumb.record(
-                "model_builder", "input_arbitration_witness", details,
-                category="scan.authority", corr_id=context["corr"], flow_id=context["corr"],
-                level="info", stage="model_builder_input_arbitration",
-                event_type="diagnostic", trace_scope="flow",
-            )
-        except Exception:
-            pass
-
-    def __record_input_witness(self, context: Optional[dict], facts: Optional[dict] = None,
-                               model_file: Optional[ModelFile] = None, *, leaf: bool = False,
-                               leaf_facts: Optional[dict] = None) -> None:
-        if context is None:
-            return
-        try:
-            if model_file is None:
-                details = {"schema": "model_input_arbitration.v1"}
-                details.update({"phase": "summary", "subject_kind": "summary"})
-                details.update({key: context[key] for key in ("root_rows_sampled", "root_rows_omitted",
-                    "remote_leaf_rows_sampled", "remote_leaf_rows_omitted")})
-            else:
-                prefix = "remote_leaf" if leaf else "root"
-                row_limit = 8 if leaf else context["root_row_limit"]
-                if facts is None or context[prefix + "_rows_sampled"] >= row_limit:
-                    context[prefix + "_rows_omitted"] += 1
-                    return
-                if not leaf:
-                    self.__record_input_root_source_witness(context, model_file.file_id, facts)
-                details = {"schema": "model_input_arbitration.v1"}
-                context[prefix + "_rows_sampled"] += 1
-                state = model_file.state.name.lower()
-                tracer = getattr(self, "_ModelBuilder__numeric_progress_trace", None)
-                if tracer is not None and facts is not None:
-                    try:
-                        transfer = self.__lftp_statuses.get(model_file.file_id)
-                        raw_transfer = transfer.total_transfer_state if transfer is not None else None
-                        cycle = self.__stop_resume_trace_cycle_context
-                        parent = model_file.parent
-                        tracer.record_numeric(facts["root_id"], "builder_leaf" if leaf else "builder", {
-                            **cycle.get("input_provenance", {}),
-                            "overlay_deferred": model_file.file_id in self.__direct_progress_deferred_active_scan_root_file_ids,
-                            "builder_cache_present": self.__cached_model is not None,
-                            "status_bytes": getattr(raw_transfer, "size_local", None),
-                            "status_total": getattr(raw_transfer, "size_remote", None),
-                            "selected_bytes": model_file.transferred_size,
-                            "local_bytes": model_file.local_size, "remote_bytes": model_file.remote_size,
-                            "ancestor_bytes": parent.transferred_size if parent is not None else None,
-                            "poll_correlation": cycle.get("lftp_poll_correlation"),
-                            "status_source": cycle.get("lftp_status_source"),
-                            "status_fresh": cycle.get("lftp_status_fresh"),
-                            "status_healthy": cycle.get("lftp_status_healthy"),
-                            "live_credit": facts.get("numeric_live_credit"),
-                            **{key: facts.get("numeric_" + key) for key in (
-                                "live_root_bytes", "live_descendant_bytes", "nonlive_descendant_bytes",
-                                "blocked_descendant_bytes",
-                            )},
-                        })
-                    except Exception:
-                        pass
-                if leaf:
-                    leaf_context_fields = ("root_id",) if leaf_facts is not None else (
-                        "root_id", "input_scope", "selection", "local_proof_generation",
-                        "local_proof_generation_known", "active_generation_known",
-                    )
-                    details.update({
-                        key: facts[key] for key in leaf_context_fields if key in facts
-                    })
-                else:
-                    details.update({key: value for key, value in facts.items()
-                                    if key != "root_source" and not key.startswith("numeric_")})
-                details.update({"phase": "remote_leaf_fill" if leaf else "root_fill",
-                    "subject_kind": "remote_leaf" if leaf else "root",
-                    "subject_id": opaque_trace_correlation(model_file.file_id),
-                    "filled_local_present": model_file.local_present,
-                    "filled_remote_present": model_file.remote_present,
-                    "filled_local_size": model_file.local_size, "filled_remote_size": model_file.remote_size,
-                })
-                extended_root = not leaf and facts is not None and \
-                    "source_inputs" in facts and "selection_guards" in facts
-                extended_split_leaf = leaf and leaf_facts is not None
-                if not (extended_root or extended_split_leaf):
-                    details.update({
-                        "filled_transferred_size": model_file.transferred_size,
-                        "filled_state": state if state in (
-                            "queued", "downloading", "default", "downloaded", "move_failed",
-                        ) else "unknown",
-                        "filled_remote_transferable": model_file.remote_has_transferable_content,
-                    })
-                if leaf and leaf_facts is not None:
-                    details["split_candidate"] = leaf_facts
-            self.__stop_resume_trace_breadcrumb.record("model_builder", "input_arbitration_witness", details,
-                category="scan.authority", corr_id=context["corr"], flow_id=context["corr"],
-                level="info", stage="model_builder_input_arbitration",
-                event_type="diagnostic", trace_scope="flow")
-        except Exception:
-            pass
 
     def set_numeric_progress_trace(self, tracer: Optional[RootProgressTrace]) -> None:
         """Share diagnostic coalescing only; no model or transfer ownership."""
@@ -6947,13 +6752,15 @@ class ModelBuilder:
             if self.__cached_model_local_scan_authority == local_scan_authority and private_completion_coverage is None:
                 if isinstance(diagnostic_target_root_ids, (tuple, list, set, frozenset)) and \
                         diagnostic_target_root_ids:
-                    context = self.__input_witness_context(diagnostic_target_root_ids)
-                    if context is not None:
-                        for file_id in context["priority_roots"]:
-                            local = self.__local_file(file_id)
-                            remote = self.__remote_file(file_id)
-                            facts = self.__input_witness_root(context, file_id, remote, local)
-                            self.__record_input_root_source_witness(context, file_id, facts)
+                    witness = self.__begin_input_witness(diagnostic_target_root_ids)
+                    if witness is not None:
+                        if witness.needs_active_targets:
+                            for file_id, active in self.__active_files.items():
+                                if self.__nested_active_file_root_file_id(active) is None:
+                                    witness.observe_active_target(file_id)
+                                    if not witness.needs_active_targets:
+                                        break
+                        witness.record_cached_sources()
                 if private_selected_callback is not None:
                     try:
                         private_selected_callback(None, None, None, "cached_unknown")
@@ -6975,7 +6782,7 @@ class ModelBuilder:
         # Model publication is a high-volume diagnostic. Snapshot its explicit
         # opt-in once so a disabled build does not enter per-node trace code.
         model_publication_trace_enabled = self.__is_model_publication_trace_enabled()
-        input_witness = self.__input_witness_context(diagnostic_target_root_ids)
+        input_witness = self.__begin_input_witness(diagnostic_target_root_ids)
         private_selection = None
         if private_selected_root_id is not None and private_selected_callback is not None:
             private_selection = {"root_id": private_selected_root_id, "reason": "retained_or_transient"}
@@ -7008,50 +6815,10 @@ class ModelBuilder:
         self.__cached_staging_collision_coverage = {}
         for file_id in unresolved_collisions:
             leaf_observer = None
-            if input_witness is not None and file_id in input_witness.get("priority_roots", ()):
-                def capture_cached_collision_leaf(
-                        remote_leaf: SystemFile, local_leaf: SystemFile, collision_path: bool,
-                ) -> None:
-                    if not collision_path:
-                        return
-                    try:
-                        split_leaf_facts = input_witness.setdefault("split_leaf_facts", {})
-                        remote_key = id(remote_leaf)
-                        # Preserve the original pre-merge source row if the
-                        # active comparison already captured this remote leaf.
-                        if isinstance(split_leaf_facts.get(remote_key), dict) or len(split_leaf_facts) >= 8:
-                            return
-                        facts = {}
-                        remote_mtime_ns = remote_leaf.mtime_ns
-                        local_mtime_ns = local_leaf.mtime_ns
-                        facts.update({
-                            "local_present": True,
-                            "local_size": str(local_leaf.size)
-                                if type(local_leaf.size) is int else None,
-                            "local_mtime_ns": str(local_mtime_ns)
-                                if type(local_mtime_ns) is int else None,
-                            "local_mtime_known": type(local_mtime_ns) is int,
-                            "remote_size": str(remote_leaf.size)
-                                if type(remote_leaf.size) is int else None,
-                            "remote_mtime_ns": str(remote_mtime_ns)
-                                if type(remote_mtime_ns) is int else None,
-                            "remote_mtime_known": type(remote_mtime_ns) is int,
-                            "strict_verified": facts.get("strict_verified"),
-                            "portable_queue_exclusion_match": facts.get("portable_queue_exclusion_match"),
-                            "provenance": "cached_effective_input",
-                            "local_object_ref": opaque_trace_correlation(
-                                "system-root-object|{}".format(id(local_leaf))
-                            ),
-                            "local_is_staging": local_leaf.is_staging,
-                            "local_has_staging_origin": local_leaf.has_staging_origin
-                                if type(local_leaf.has_staging_origin) is bool else None,
-                            "local_has_staging_collision": local_leaf.has_staging_collision,
-                            "local_collision_scope": "leaf" if local_leaf.has_staging_collision else "ancestor",
-                        })
-                        split_leaf_facts[remote_key] = facts
-                    except Exception:
-                        pass
-                leaf_observer = capture_cached_collision_leaf
+            if input_witness is not None:
+                split_observer = input_witness.split_observer(file_id)
+                if split_observer is not None:
+                    leaf_observer = split_observer.cached_collision
             self.__cached_staging_collision_coverage[file_id] = effective_local_covers_completion(
                 self.__remote_file(file_id), effective_local_files.get(file_id),
                 terminal_collision=True, collision_leaf_observer=leaf_observer,
@@ -7083,9 +6850,8 @@ class ModelBuilder:
             remote = remote_files.get(file_id, None)
             local = effective_local_files.get(file_id, None)
             local_origin = candidate_local_source_origins.setdefault(file_id, "unknown")
-            input_facts = self.__input_witness_root(input_witness, file_id, remote, local) if input_witness is not None and \
-                input_witness["root_rows_sampled"] < input_witness["root_row_limit"] and \
-                (not input_witness["priority_roots"] or file_id in input_witness["priority_roots"]) else None
+            root_witness = input_witness.begin_root(file_id, remote, local) if input_witness is not None else None
+            input_credit = root_witness.credit if root_witness is not None else None
             status = self.__lftp_statuses.get(file_id, None)
             is_stopped = self.__is_stopped_file(file_id, remote, local)
             name = remote.name if remote else local.name if local else file_id
@@ -7171,15 +6937,11 @@ class ModelBuilder:
                 live_observation=observation if current_transfer_state is not None else None,
                 file_id=file_id,
                 build_local_predicate_cache=build_local_predicate_cache,
-                numeric_credit_facts=input_facts,
+                numeric_credit=input_credit,
             )
-            try:
-                if input_facts is not None:
-                    input_facts["numeric_live_root_bytes"] = model_file.transferred_size \
-                        if file_id in live_transferred_file_ids else None
-                    input_facts["numeric_live_credit"] = file_id in live_transferred_file_ids
-            except Exception:
-                pass
+            if input_credit is not None:
+                input_credit.live = file_id in live_transferred_file_ids
+                input_credit.root_bytes = model_file.transferred_size if input_credit.live else None
             rendered_children = self.__build_children(
                 model_file,
                 remote,
@@ -7190,7 +6952,7 @@ class ModelBuilder:
                 build_local_predicate_cache,
                 root_file_id=file_id,
                 input_witness=input_witness,
-                input_facts=input_facts,
+                root_witness=root_witness,
                 check_stage_bytes=status is None and not is_stopped and staged_source_covers_completion(remote, local),
             )
             self.__estimate_eta(model_file)
@@ -7268,7 +7030,8 @@ class ModelBuilder:
                 # placement route. Its visible phase follows the staging custody.
                 model_file.final_move_pending = True
             self.__apply_current_child_presentation(model_file)
-            self.__record_input_witness(input_witness, input_facts, model_file)
+            if input_witness is not None:
+                input_witness.record_root(root_witness, model_file)
             # Trace failed presentation/lifecycle decisions and explicit Stop
             # boundaries; successful, unstopped roots without a marker remain
             # quiet.
@@ -7435,7 +7198,8 @@ class ModelBuilder:
         self.__lftp_regressed_root_file_ids.clear()
         self.__active_transfer_delta_selector_failure = None
         self.__active_transfer_delta_status_missing_match = None
-        self.__record_input_witness(input_witness)
+        if input_witness is not None:
+            input_witness.finish()
         return model
 
     def __resolve_root_transfer_state(
@@ -7601,8 +7365,8 @@ class ModelBuilder:
         live_transferred_file_ids: Set[str],
         build_local_predicate_cache: Optional[dict[tuple[object, ...], bool]] = None,
         root_file_id: Optional[str] = None,
-        input_witness: Optional[dict] = None,
-        input_facts: Optional[dict] = None,
+        input_witness: InputArbitrationWitness | None = None,
+        root_witness: RootInputWitness | None = None,
         check_stage_bytes: bool = False,
     ) -> _RenderedChildren:
         # Each frontier row has already been rendered. Root status, sources,
@@ -7610,6 +7374,8 @@ class ModelBuilder:
         frontier: deque[tuple[
             Optional[SystemFile], Optional[SystemFile], ModelFile, bool, str, str, tuple[str, ...]
         ]] = deque()
+        input_credit = root_witness.credit if root_witness is not None else None
+        omitted_input_leaves = 0
         trace_arbitration = self.__is_stop_resume_trace_enabled()
         inherited_remote_queued_child_count = 0
         downloaded_files = self.__downloaded_files
@@ -7739,7 +7505,7 @@ class ModelBuilder:
                     file_id=_child_file_id,
                     ancestor_file_ids=child_ancestors,
                     build_local_predicate_cache=build_local_predicate_cache,
-                    numeric_credit_facts=input_facts,
+                    numeric_credit=input_credit,
                 )
                 # A successful child finalization persists an exact child
                 # identity before its staging entry is retired.  The raw
@@ -7773,13 +7539,10 @@ class ModelBuilder:
                     _child_live_status,
                 )
                 if input_witness is not None and _remote_child is not None and not _remote_child.is_dir:
-                    split_leaf_facts = input_witness.get("split_leaf_facts", {}).pop(
-                        id(_remote_child), None,
-                    )
-                    self.__record_input_witness(
-                        input_witness, input_facts, _child_model_file,
-                        leaf=True, leaf_facts=split_leaf_facts,
-                    )
+                    if root_witness is not None and input_witness.has_leaf_slots:
+                        input_witness.record_leaf(root_witness, _remote_child, _child_model_file)
+                    else:
+                        omitted_input_leaves += 1
                 if trace_arbitration:
                     # The root row covers leaves that only inherited its
                     # queue state. Keep individual evidence for any child
@@ -7824,6 +7587,8 @@ class ModelBuilder:
                         bool(getattr(_local_child, "has_staging_collision", False)),
                         _child_full_path, _child_file_id, child_ancestors,
                     ))
+        if input_witness is not None:
+            input_witness.omit_leaves(omitted_input_leaves)
         return _RenderedChildren(
             remote_leaves_downloaded,
             stage_leaf_bytes_complete,
@@ -7842,7 +7607,7 @@ class ModelBuilder:
         file_id: Optional[str] = None,
         ancestor_file_ids: Optional[Tuple[str, ...]] = None,
         build_local_predicate_cache: Optional[dict[tuple[object, ...], bool]] = None,
-        numeric_credit_facts: Optional[dict] = None,
+        numeric_credit: NumericInputCredit | None = None,
     ) -> None:
         effective_file_id = file_id if file_id is not None else model_file.file_id
         # set local and remote sizes
@@ -7896,17 +7661,10 @@ class ModelBuilder:
                 transfer_state is None and getattr(local, "status_sidecar_ready", False) and
                 not model_file.explicitly_stopped and model_file.state != ModelFile.State.QUEUED
         ):
-            numeric_live = False
-            try:
-                if numeric_credit_facts is not None:
-                    numeric_live = effective_file_id in live_transferred_file_ids
-            except Exception:
-                numeric_credit_facts = None
             self.__update_transferred_size(
                 model_file, remote, local, live_transferred_file_ids,
-                ancestor_file_ids=ancestor_file_ids,
-                numeric_credit_facts=numeric_credit_facts,
-                numeric_live=numeric_live,
+                ancestor_file_ids=ancestor_file_ids, numeric_credit=numeric_credit,
+                numeric_live=numeric_credit is not None and effective_file_id in live_transferred_file_ids,
             )
 
         # set the is_extractable flag
@@ -7980,24 +7738,13 @@ class ModelBuilder:
         return json.dumps([model_file.path_pair_id, full_path], separators=(",", ":"))
 
     @staticmethod
-    def __record_numeric_credit(facts: Optional[dict], ancestor: str, amount: int,
-                                live: bool, blocked: bool) -> None:
-        try:
-            if facts is not None and facts.get("numeric_root_file_id") == ancestor:
-                key = "numeric_blocked_descendant_bytes" if blocked else \
-                    "numeric_live_descendant_bytes" if live else "numeric_nonlive_descendant_bytes"
-                facts[key] += amount
-        except Exception:
-            pass
-
-    @staticmethod
     def __update_transferred_size(
         model_file: ModelFile,
         remote: SystemFile,
         local: SystemFile,
         live_transferred_file_ids: Set[str],
         ancestor_file_ids: Optional[Tuple[str, ...]] = None,
-        numeric_credit_facts: Optional[dict] = None, numeric_live: bool = False,
+        numeric_credit: NumericInputCredit | None = None, numeric_live: bool = False,
     ) -> None:
         if model_file.is_dir:
             if model_file.transferred_size is None:
@@ -8018,43 +7765,27 @@ class ModelBuilder:
                 if ancestor_file_ids is None:
                     while _parent_file is not None:
                         if _parent_file.file_id in live_transferred_file_ids:
-                            if numeric_credit_facts is not None:
-                                try:
-                                    ModelBuilder.__record_numeric_credit(
-                                        numeric_credit_facts, _parent_file.file_id, model_file.transferred_size, numeric_live, True)
-                                except Exception:
-                                    pass
+                            if numeric_credit is not None:
+                                numeric_credit.descendant(_parent_file.file_id, model_file.transferred_size, numeric_live, True)
                             break
                         if _parent_file.transferred_size is None:
                             _parent_file.transferred_size = 0
                         _parent_file.transferred_size += model_file.transferred_size
-                        if numeric_credit_facts is not None:
-                            try:
-                                ModelBuilder.__record_numeric_credit(
-                                    numeric_credit_facts, _parent_file.file_id, model_file.transferred_size, numeric_live, False)
-                            except Exception:
-                                pass
+                        if numeric_credit is not None:
+                            numeric_credit.descendant(_parent_file.file_id, model_file.transferred_size, numeric_live, False)
                         _parent_file = _parent_file.parent
                 else:
                     for ancestor_file_id in ancestor_file_ids:
                         if _parent_file is None or ancestor_file_id in live_transferred_file_ids:
                             if _parent_file is not None:
-                                if numeric_credit_facts is not None:
-                                    try:
-                                        ModelBuilder.__record_numeric_credit(
-                                            numeric_credit_facts, ancestor_file_id, model_file.transferred_size, numeric_live, True)
-                                    except Exception:
-                                        pass
+                                if numeric_credit is not None:
+                                    numeric_credit.descendant(ancestor_file_id, model_file.transferred_size, numeric_live, True)
                             break
                         if _parent_file.transferred_size is None:
                             _parent_file.transferred_size = 0
                         _parent_file.transferred_size += model_file.transferred_size
-                        if numeric_credit_facts is not None:
-                            try:
-                                ModelBuilder.__record_numeric_credit(
-                                    numeric_credit_facts, ancestor_file_id, model_file.transferred_size, numeric_live, False)
-                            except Exception:
-                                pass
+                        if numeric_credit is not None:
+                            numeric_credit.descendant(ancestor_file_id, model_file.transferred_size, numeric_live, False)
                         _parent_file = _parent_file.parent
 
     @staticmethod

@@ -489,9 +489,9 @@ class TestModelBuilder(unittest.TestCase):
                 return False
             def record(self, *args, **kwargs):
                 raise AssertionError("disabled emission")
-        with patch("controller.model_builder.ModelBuilder._ModelBuilder__input_witness_root",
+        with patch("controller.input_arbitration_witness.InputArbitrationWitness.begin_root",
                    side_effect=AssertionError("disabled source facts")), \
-             patch("controller.model_builder.time.monotonic_ns", side_effect=AssertionError("disabled clock")):
+             patch("controller.input_arbitration_witness.time.monotonic_ns", side_effect=AssertionError("disabled clock")):
             self.assertEqual(baseline, build(Disabled(), target_ids, tick))
         class Failing:
             def is_effectively_enabled(self, category, level="info"):
@@ -499,7 +499,8 @@ class TestModelBuilder(unittest.TestCase):
             def record(self, *args, **kwargs):
                 raise RuntimeError("diagnostic sink failure")
         self.assertEqual(baseline, build(Failing(), target_ids, tick))
-        with patch("controller.model_builder.opaque_trace_correlation", side_effect=RuntimeError("correlation failure")):
+        with patch("controller.input_arbitration_witness.opaque_trace_correlation",
+                   side_effect=RuntimeError("correlation failure")):
             self.assertEqual(baseline, build(Failing(), target_ids, tick))
 
     def setUp(self):
@@ -5767,17 +5768,23 @@ class TestModelBuilder(unittest.TestCase):
             final_root, remote_root, None, inspect_split_source_presence(final_root),
         ).strict_final_leaf)
         self.assertEqual(("final.bin",), builder.get_trusted_final_leaf_paths(file_id))
-        input_witness = {"priority_roots": {file_id}}
-        effective_root = builder._ModelBuilder__build_effective_local_files(input_witness)[file_id]
+        effective_root = builder._ModelBuilder__build_effective_local_files()[file_id]
         effective_children = {child.name: child for child in effective_root.iter_children()}
-        checksum_facts = input_witness["split_leaf_facts"][id(remote_checksum)]
 
         self.assertIs(final_leaf, effective_children["final.bin"])
         self.assertEqual(32, effective_children["delta.bin"].size)
         self.assertTrue(effective_root.has_staging_origin)
+        collector = BreadcrumbTraceCollector(lambda: True, max_entries=32,
+            policy={"default": "off", "rules": {"scan.authority": "info"}})
+        self.addCleanup(collector.close)
+        builder.set_stop_resume_trace_breadcrumb(collector.create_emitter())
+        known_model = builder.build_model(diagnostic_target_root_ids=(file_id,))
+        checksum_facts, = [
+            row["details"]["split_candidate"] for row in self.__trace_entries(collector, True)
+            if row["message"] == "input_arbitration_witness" and "split_candidate" in row["details"]
+        ]
         self.assertFalse(checksum_facts["strict_verified"])
         self.assertTrue(checksum_facts["portable_queue_exclusion_match"])
-        known_model = builder.build_model()
         model_root = known_model.get_file(file_id)
         self.assertTrue(model_root.complete_local_coverage)
         self.assertEqual(ModelFile.State.DOWNLOADED, model_root.state)
