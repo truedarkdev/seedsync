@@ -1,0 +1,188 @@
+"""Decide pending completion readiness and wake only newly actionable roots."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Set
+from dataclasses import dataclass
+from datetime import datetime
+from typing import TYPE_CHECKING
+
+from common.breadcrumb_trace import trace_session_digest
+from lftp import LftpJobStatus
+from model import Model, ModelFile
+
+from . import private_observation
+from .completion_trace import CompletionTrace
+from .pending_completion import PendingCompletions
+from .pending_completion_floor import PendingFloorProvenance
+from .pending_completion_proof import (
+    CompletionAuthority, CompletionScope, LocalCompletionProof, LocalScanCohort, RegularSourceProof,
+    describe_local_completion_proof, pending_completion_subject, read_local_completion_root,
+)
+
+if TYPE_CHECKING:
+    from .model_builder import ModelBuilder
+    from .scan.progressive import _ProgressiveScanAccumulator
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionPoll:
+    healthy: bool
+    active: set[str]
+    unscoped: set[str]
+
+    @classmethod
+    def capture(cls, healthy: bool, rows: Iterable[LftpJobStatus]) -> CompletionPoll:
+        active, unscoped = set(), set()
+        for row in rows:
+            if row.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
+                if isinstance(key := row.file_id, str):
+                    active.add(key)
+                if row.path_pair_id is None and isinstance(row.name, str):
+                    unscoped.add(row.name)
+        return cls(healthy, active, unscoped)
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionGate:
+    """One update's scan coverage and poll. Reread live proofs on every decision."""
+
+    poll: CompletionPoll
+    local: Set[str | None]
+    remote: Set[str | None]
+    builder: ModelBuilder
+    scans: Callable[[], tuple[object, _ProgressiveScanAccumulator | None]]
+    provenance: Callable[[str], PendingFloorProvenance]
+    receipt: Callable[[str], dict[str, object] | None]
+    ownership_clear: Callable[[ModelFile], bool] | None
+    idle: Callable[[], bool]
+    trace: CompletionTrace
+    correlation: str | None
+
+    def current_scan(self) -> tuple[LocalScanCohort | None, _ProgressiveScanAccumulator | None]:
+        process, accumulator = self.scans()
+        cohort = LocalScanCohort.bind(getattr(process, "session_token", None), getattr(process, "generation", None))
+        return cohort, accumulator
+
+    def read(self, file: ModelFile, file_id: str, *, journal_recovery: bool = False,
+             ) -> tuple[CompletionAuthority, RegularSourceProof | None]:
+        pair = file.path_pair_id
+        regular = None
+
+        def witness() -> RegularSourceProof:
+            # One proof per decision. Never carry it across a wake or a mutation.
+            nonlocal regular
+            if regular is None:
+                receipt = self.receipt(file_id)
+                regular = RegularSourceProof(receipt, receipt is not None and
+                    self.builder.has_verified_pending_regular_source(file_id, receipt["root"]) is True)
+            return regular
+
+        def peer() -> dict[str, object] | None:
+            if file.is_dir or pair is None:
+                return None
+            proof = witness()
+            if proof.verified and callable(self.ownership_clear) and self.ownership_clear(file) is True:
+                return proof.receipt
+            return None
+
+        scope = CompletionScope(
+            pair in self.local, pair in self.remote, self.poll.healthy, self.idle(),
+            file_id in self.poll.active, pair is not None and file.name in self.poll.unscoped,
+        )
+        decision = scope.authorize(lambda: self._local_root(file, file_id, witness), peer,
+                                   journal_recovery=journal_recovery)
+        return decision, regular
+
+    def _local_root(self, file: ModelFile, file_id: str, witness: Callable[[], RegularSourceProof]) -> bool:
+        try:
+            if file.full_path != file.name or ModelFile.build_file_id(file.full_path, file.path_pair_id) != file_id:
+                return False
+            cohort, accumulator = self.current_scan()
+            if cohort is None:
+                return False
+            if file.is_dir is not True and witness().verified:
+                return True
+            provenance = None if file.is_dir is True else self.provenance(file_id)
+            proof = read_local_completion_root(file, file_id, cohort, self.builder, accumulator, provenance)
+        except Exception:
+            return False
+        if proof.regular_reason is not None:
+            self._observe_root(file_id, cohort, proof)
+        return proof.allowed
+
+    def _observe_root(self, file_id: str, cohort: LocalScanCohort, proof: LocalCompletionProof) -> None:
+        try:
+            selected = private_observation.terminal_target()
+            if selected is None or selected[0] != file_id:
+                return
+            with private_observation.observe_phase(file_id, "terminal_regular_gate"):
+                retired, observed = proof.retired_at, proof.observed_at
+                private_observation.emit_terminal(file_id, "regular_gate", {
+                    "poll": self.correlation, "decision": "allowed" if proof.allowed else "held",
+                    "reason": proof.regular_reason, "session": trace_session_digest(cohort.session),
+                    "generation": cohort.generation, "retirement_known": isinstance(retired, datetime),
+                    "retired_wall_us": str(int(retired.timestamp() * 1_000_000))
+                    if isinstance(retired, datetime) else None,
+                    "observation_wall_us": str(int(observed.timestamp() * 1_000_000))
+                    if isinstance(observed, datetime) else None,
+                    "builder_object_match": proof.builder_match,
+                }, deduplicate=True)
+        except Exception:
+            # Optional selection and time conversion cannot reject valid evidence.
+            return
+
+    def _observe_wake(self, file_id: str, reason: str | None, file: ModelFile | None) -> None:
+        try:
+            if not self.trace.enabled():
+                return
+        except Exception:
+            return
+        details = {
+            "schema": "pending_completion_authority_wake.v1",
+            "decision": "blocked" if reason else "wake_allowed",
+            "reason": reason or "authority_available",
+        }
+        if file is not None and (reason == "local_scope_unreconciled" or
+                                 (reason is None and file.path_pair_id not in self.local)):
+            try:
+                process, accumulator = self.scans()
+                details.update(describe_local_completion_proof(
+                    file, file_id, process, self.builder, accumulator, self.provenance(file_id).publication,
+                ))
+            except Exception:
+                pass
+        try:
+            self.trace.record(file_id, "pending_completion_authority_wake", details)
+        except Exception:
+            return
+
+    def needs_rebuild(self, pending: PendingCompletions, model: Model, covered: Set[str | None],
+                      stopped: Callable[[str, str | None], bool],
+                      take_ready: Callable[[str | None, str], bool] | None) -> bool:
+        """Consume every ready signal, including roots covered by an existing pair build."""
+        wake = set()
+        for file_id in pending.snapshot().file_ids:
+            file = pending_completion_subject(pending, model, file_id)
+            if file is None:
+                reason = "model_missing"
+            else:
+                authority, _ = self.read(file, file_id)
+                reason = authority.blocker.value[0] if authority.blocker is not None else None
+                if reason is None and stopped(file.full_path, file.path_pair_id):
+                    reason = "explicit_stop"
+            if reason is not None:
+                pending.invalidate_authority(file_id)
+                self._observe_wake(file_id, reason, file)
+                continue
+            assert file is not None
+            ready = callable(take_ready) and take_ready(file.path_pair_id, file_id) is True
+            if not pending.authority_rebuilt(file_id) or ready:
+                self._observe_wake(file_id, None, file)
+                wake.add(file_id)
+        if wake and covered:
+            # Use the current membership because a proof read can retire a root.
+            by_pair = pending.snapshot().by_pair
+            for pair in covered:
+                wake.difference_update(by_pair.get(pair, {}).values())
+        return bool(wake)
