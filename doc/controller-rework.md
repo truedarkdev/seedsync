@@ -64,11 +64,16 @@ are retired. The count measures accepted outcomes, without predicting hours.
   updates share the same progress rules. The controller and model run passed
   1,509 tests and 646 subtests with one permission skip. All 41 final folder
   and owner checks passed, including late counters, replacement and Stop.
-- [ ] R05 **Settle completion and placement.** Route folder and leaf outcomes
+- [x] R05 **Settle completion and placement.** Route folder and leaf outcomes
   through the existing completion and placement owners. Remove duplicate
   move, retry and marker decisions from the update method. Exercise a stale
   scanner receipt, a partial download, a stopped sibling, a failed move and
   recovery with exact Stage and Final contents.
+  Accepted in `7c2120f3e`. PlacementCycle orders admission and quiet retries.
+  CompletionHistory reconciles five marker sets together. ChildReconciliation
+  rechecks each leaf without pruning retries on discovery failure. The controller,
+  updater and placement run passed 1,655 tests and 625 subtests with one permission
+  skip, including partial Stage, failed copy, Stop, stale proof and Final recovery.
 - [ ] R06 **Reduce the update loop to orchestration.** After R01–R05, one
   update selects the phases, passes typed results and publishes once. No
   nested business-policy functions or direct filesystem work. The update
