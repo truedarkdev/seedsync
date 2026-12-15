@@ -434,7 +434,7 @@ class TestModelUpdater(unittest.TestCase):
                     updater.update()
                     self.assertIn("sample.bin", controller._Controller__malformed_status_only_file_ids)
                     self.assertNotIn("sample.bin", builder._ModelBuilder__lftp_statuses)
-                    self.assertNotIn("sample.bin", updater._ModelUpdater__malformed_status_rechecks)
+                    self.assertNotIn("sample.bin", updater._checkpoint_ownership.rechecks)
                 finally:
                     scanner.close()
 
@@ -548,14 +548,21 @@ class TestModelUpdater(unittest.TestCase):
                     generation=1, session_token="scan-session", scan_started_at=datetime.now())
                 if case == "orphan":
                     controller._Controller__prev_downloading_file_names.clear()
-                admitted = updater._reconcile_malformed_status_rechecks([status], [status], set(), marker,
-                                                                         "fresh_healthy", True)
+                from controller.active_progress_publication import status_rows_by_file_id
+                from controller.model_updater import _checkpoint_scope
+
+                def recheck(previous, current, marked, scan, source, fresh):
+                    return updater._checkpoint_ownership.reconcile(
+                        _checkpoint_scope(controller), previous, status_rows_by_file_id(current), marked, scan, source, fresh,
+                    )
+
+                admitted = recheck([status], [status], set(), marker, "fresh_healthy", True)
                 if case == "orphan":
                     self.assertEqual({}, admitted)
                     self.assertIn("sample.bin", controller._Controller__malformed_status_only_file_ids)
                     continue
                 self.assertEqual((None, None, None, None, None), admitted["sample.bin"].total_transfer_state)
-                check = updater._ModelUpdater__malformed_status_rechecks["sample.bin"]
+                check = updater._checkpoint_ownership.rechecks["sample.bin"]
                 check.requested_at = datetime.now() - timedelta(seconds=1)
                 payload = SystemFile("sample.bin" if case != "wrong_root" else "other.bin", 20, False)
                 payload.status_sidecar_ready = case != "invalid_sidecar"
@@ -582,7 +589,7 @@ class TestModelUpdater(unittest.TestCase):
                     controller._lftp_status.expires_at = datetime.now() - timedelta(seconds=1)
                 source = "cached_unhealthy" if case == "unhealthy" else "cached_inflight" if case in ("expired", "expired_then_fresh", "cached_then_fresh", "cached_then_failed") else "fresh_healthy"
                 fresh = source == "fresh_healthy"
-                result = updater._reconcile_malformed_status_rechecks([status], rows, {"sample.bin"}, scan, source, fresh)
+                result = recheck([status], rows, {"sample.bin"}, scan, source, fresh)
                 if case in ("cached_then_fresh", "cached_then_failed"):
                     self.assertIn("sample.bin", result)
                     self.assertIn("sample.bin", controller._Controller__malformed_status_only_file_ids)
@@ -590,14 +597,11 @@ class TestModelUpdater(unittest.TestCase):
                         controller._Controller__active_scan_process.generation = 3
                         failed_scan = ScannerResult(datetime.now(), [], failed=True, generation=3,
                             session_token="scan-session", scan_started_at=datetime.now())
-                        updater._reconcile_malformed_status_rechecks([status], [status], {"sample.bin"},
-                                                                     failed_scan, "cached_inflight", False)
-                    result = updater._reconcile_malformed_status_rechecks([status], [status], {"sample.bin"}, None,
-                                                                          "fresh_healthy", True)
+                        recheck([status], [status], {"sample.bin"}, failed_scan, "cached_inflight", False)
+                    result = recheck([status], [status], {"sample.bin"}, None, "fresh_healthy", True)
                 if case == "expired_then_fresh":
                     controller._lftp_status.expires_at = datetime.now() + timedelta(seconds=10)
-                    result = updater._reconcile_malformed_status_rechecks([status], [status], {"sample.bin"}, scan,
-                                                                          "fresh_healthy", True)
+                    result = recheck([status], [status], {"sample.bin"}, scan, "fresh_healthy", True)
                 if case in ("positive", "cached_then_fresh"):
                     self.assertEqual({}, result)
                     self.assertNotIn("sample.bin", controller._Controller__malformed_status_only_file_ids)

@@ -1,0 +1,193 @@
+"""Preserve an active file's ownership without trusting a damaged checkpoint."""
+
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Callable, Iterable, Mapping, Sequence
+
+from lftp import LftpJobStatus
+from model import ModelFile
+from system import SystemFile
+
+from .scan import ScannerResult
+
+
+_UNHEALTHY = {"cached_unhealthy", "fresh_unhealthy", "error_empty", "unhealthy_empty", "cached_error"}
+_CACHED = {"cached_inflight", "cached_retry"}
+
+
+def _identity(status: LftpJobStatus) -> tuple[int, str] | None:
+    if (isinstance(status, LftpJobStatus) and status.state == LftpJobStatus.State.RUNNING
+            and status.type in (LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET)
+            and type(status.id) is int and status.id >= 0):
+        return status.id, status.type.value
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _Witness:
+    job: tuple[int, str]
+    lifecycle_epoch: int
+    publication_epoch: int
+    session: str
+    expiry: datetime
+
+
+@dataclass(slots=True)
+class _Recheck:
+    owner: _Witness
+    requested_at: datetime
+    scan_generation: int
+    recovered: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointScope:
+    session: str | None
+    generation: int | None
+    epoch: int
+    lifecycles: dict[str, int]
+    expiry: datetime | None
+    retry: bool
+    now: datetime
+    active: Iterable[tuple[str, str | None, str | None]]
+    markers: set[str]
+    stopped: Callable[[str, str | None], bool] | None
+
+    def current(self) -> bool:
+        return (type(self.session) is str and bool(self.session) and type(self.epoch) is int
+                and isinstance(self.lifecycles, dict) and isinstance(self.expiry, datetime)
+                and self.expiry.tzinfo is None and self.expiry > self.now)
+
+    def accepted(self) -> set[str]:
+        return {ModelFile.build_file_id(name, pair) for name, pair, _ in self.active}
+
+    def owner(self, row: LftpJobStatus) -> _Witness | None:
+        identity = _identity(row)
+        lifecycle = self.lifecycles.get(row.file_id, 0)
+        if identity is None or type(lifecycle) is not int or self.stopped is None:
+            return None
+        try:
+            if self.stopped(row.name, row.path_pair_id):
+                return None
+        except Exception:
+            return None
+        return _Witness(identity, lifecycle, self.epoch, self.session, self.expiry)
+
+    def witnesses(self, rows: Sequence[LftpJobStatus], counts: Mapping[str, int], poll_epoch: int) -> dict[str, _Witness]:
+        if not rows or self.epoch != poll_epoch or not self.current():
+            return {}
+        accepted = self.accepted()
+        return {key: witness for row in rows if (key := row.file_id) in accepted and key not in self.markers
+                and counts.get(key) == 1 and (witness := self.owner(row)) is not None}
+
+
+class CheckpointOwnership:
+    """Track ordered scan evidence and commit ownership only after a successful update."""
+
+    def __init__(self) -> None:
+        self._session = None
+        self._generation = -1
+        self.rechecks: dict[str, _Recheck] = {}
+        self._committed: dict[str, _Witness] = {}
+        self._pending: dict[str, _Witness] | None = None
+
+    def stage(self, scope: CheckpointScope, rows: Sequence[LftpJobStatus], counts: Mapping[str, int],
+              epoch: int, source: str, fresh: bool) -> None:
+        if fresh:
+            self._pending = scope.witnesses(rows, counts, epoch)
+        elif source in _UNHEALTHY:
+            self._pending = {}
+
+    def finish(self, success: bool) -> None:
+        if not success:
+            self._committed.clear()
+        elif self._pending is not None:
+            self._committed = self._pending
+        self._pending = None
+
+    def presentation(self, scope: CheckpointScope, rows: Sequence[LftpJobStatus], filtered: Sequence[LftpJobStatus],
+                     counts: Mapping[str, int], epoch: int, source: str, fresh: bool) -> set[str]:
+        if not rows or scope.retry is not False or not scope.current() or not (fresh or source in _CACHED):
+            return set()
+        owners = scope.witnesses(filtered, counts, epoch) if fresh else self._committed
+        if not owners:
+            return set()
+        # A synthetic or duplicate row cannot claim an accepted job.
+        accepted = owners.keys() if fresh else scope.accepted()
+        occurrences = Counter(row.file_id for row in rows)
+        return {key for row in rows if (key := row.file_id) in owners and key in accepted and key not in scope.markers
+                and occurrences[key] == 1 and counts.get(key) == 1 and _identity(row) == owners[key].job
+                and (fresh or scope.owner(row) == owners[key])}
+
+    def _ordered(self, scope: CheckpointScope, scan: ScannerResult | None) -> bool:
+        if scope.session != self._session:
+            self._session, self._generation = scope.session, -1
+        if (isinstance(scan, ScannerResult) and type(scope.session) is str and scope.session
+                and scan.session_token == scope.session and type(scope.generation) is int
+                and type(scan.generation) is int and 0 < scan.generation <= scope.generation
+                and self._generation < scan.generation):
+            self._generation = scan.generation
+            return True
+        return False
+
+    def reconcile(self, scope: CheckpointScope, prior: Sequence[LftpJobStatus],
+                  current: Mapping[str, Sequence[LftpJobStatus]], previous_markers: set[str],
+                  scan: ScannerResult | None, source: str, fresh: bool) -> dict[str, LftpJobStatus]:
+        ordered = self._ordered(scope, scan)
+        if not scope.markers and not self.rechecks:
+            return {}
+        if source in _UNHEALTHY or scope.retry is True or not scope.current() or not (fresh or source in _CACHED):
+            self.rechecks.clear()
+            return {}
+        valid = (ordered and scan.failed is False and isinstance(scan.scan_started_at, datetime)
+                 and scan.scan_started_at.tzinfo is None and scan.scan_started_at <= scope.now)
+        new = scope.markers - previous_markers
+        if new and valid:
+            prior_jobs = {}
+            for row in prior:
+                if (key := row.file_id) in new:
+                    prior_jobs[key] = None if key in prior_jobs else _identity(row)
+            for key in new & scope.accepted():
+                rows = current.get(key, ())
+                owner = scope.owner(rows[0]) if len(rows) == 1 else None
+                if owner is not None and owner.job == prior_jobs.get(key) and (fresh or self._committed.get(key) == owner):
+                    self.rechecks[key] = _Recheck(owner, scope.now, scan.generation)
+
+        # A scan can repair many checkpoints. Inspect its files at most once.
+        ready = None
+        invalid = set(scan.malformed_status_only_file_ids) if valid and self.rechecks else set()
+        replacements = {}
+        for key, check in tuple(self.rechecks.items()):
+            rows = current.get(key, ())
+            owner = check.owner
+            if (key not in scope.markers or scope.session != owner.session or scope.epoch != owner.publication_epoch
+                    or scope.lifecycles.get(key, 0) != owner.lifecycle_epoch):
+                del self.rechecks[key]
+                continue
+            if len(rows) != 1 or _identity(rows[0]) != owner.job:
+                if fresh:
+                    del self.rechecks[key]
+                continue
+            row = rows[0]
+            witness = scope.owner(row)
+            if witness is None or (not fresh and witness != owner):
+                del self.rechecks[key]
+                continue
+            check.owner = witness
+            if scan is not None:
+                check.recovered = False
+                if (valid and scan.generation > check.scan_generation and scan.scan_started_at > check.requested_at
+                        and key not in invalid):
+                    if ready is None:
+                        ready = {ModelFile.build_file_id(item.name, item.path_pair_id) for item in scan.files
+                                 if isinstance(item, SystemFile) and item.status_sidecar_ready is True}
+                    check.recovered = key in ready
+            if fresh and check.recovered:
+                scope.markers.discard(key)
+                del self.rechecks[key]
+                continue
+            replacement = LftpJobStatus(row.id, row.type, row.state, row.name, "", row.remote_path, row.local_path)
+            replacement.path_pair_id, replacement.path_pair_name = row.path_pair_id, row.path_pair_name
+            replacements[key] = replacement
+        return replacements

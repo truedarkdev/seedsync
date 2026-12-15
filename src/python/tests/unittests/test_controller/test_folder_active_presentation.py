@@ -356,7 +356,7 @@ class NestedParentLeafState(unittest.TestCase):
     def test_shared_fresh_witness_fails_closed_for_epoch_expiry_and_stop(self):
         from datetime import datetime, timedelta
         from types import SimpleNamespace
-        from controller.model_updater import _fresh_lftp_ownership_witnesses
+        from controller.model_updater import _checkpoint_scope
         row = status(LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, LEAF_PATH, LIVE_BYTES)
         controller = SimpleNamespace(_Controller__active_scan_process=SimpleNamespace(session_token="session"),
             _Controller__progress_publication_epoch=4, _Controller__transfer_lifecycle_epochs={row.file_id: 2},
@@ -364,7 +364,7 @@ class NestedParentLeafState(unittest.TestCase):
             _Controller__prev_downloading_file_names={(row.name, PAIR, None)},
             _Controller__malformed_status_only_file_ids=set(),
             _Controller__is_explicitly_stopped=lambda *_: False)
-        def witnesses(): return _fresh_lftp_ownership_witnesses(controller, [row], {row.file_id: 1}, 4)
+        def witnesses(): return _checkpoint_scope(controller).witnesses([row], {row.file_id: 1}, 4)
         self.assertEqual(2, witnesses()[row.file_id].lifecycle_epoch)
         controller._Controller__progress_publication_epoch = 5
         self.assertEqual({}, witnesses())
