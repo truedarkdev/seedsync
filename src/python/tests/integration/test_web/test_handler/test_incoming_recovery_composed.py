@@ -71,11 +71,16 @@ class _LocalIncomingController:
         self.stop_count = 0
         self.http_waits: list[tuple[str, bool, bool | None]] = []
 
-    def get_model_file_command_identities(self) -> tuple[tuple[str, str, str | None], ...]:
-        return (
+    @property
+    def command_targets(self):
+        return self
+
+    def identities(self, file_id: str | None = None) -> tuple[tuple[str, str, str | None], ...]:
+        rows = (
             ("resume.bin", "resume.bin", None),
             ("collision.bin", "collision.bin", None),
         )
+        return tuple(row for row in rows if file_id is None or row[0] == file_id)
 
     def request_lftp_reconfigure(self) -> None:
         pass

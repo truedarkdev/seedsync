@@ -31,7 +31,7 @@ from .retry_collision_admission import (
 from .retry_move import MoveFromStagingResult, RetiredRetryCollision, RetryCollisionSettlement
 from .retry_root_proof import RetryStageRename
 from .scan import ScannerProcess
-from .placement_artifacts import StagingArtifactScope, source_has_artifact, staging_artifacts_present
+from .placement_artifacts import StagingArtifactScope, scanned_remote_leaf, source_has_artifact, staging_artifacts_present
 from .scan.scanner_process import force_scan_with_caller
 from .settled_copy_recovery import CopyRecoveryPaths
 from .storage_geometry import ensure_placement_parent
@@ -309,14 +309,12 @@ class StagePublication:
         return directory_merge.MergeCommit(proof, boundary.bind_merge_namespace, boundary.publish_no_replace, stopped)
 
     def _admissible_stage(self, builder: ModelBuilder) -> bool:
-        def remote_leaf_exists(relative: str) -> bool:
-            try:
-                return builder.is_remote_leaf_path(self.file_id, relative) is True
-            except Exception:
-                return False
-
-        if (self.pending_final is not None or self.captured_stage is not None
-                or not source_has_artifact(self.staging_root, self.source, remote_leaf_exists)):
+        if self.pending_final is not None or self.captured_stage is not None:
+            return True
+        remote = None
+        with suppress(Exception):
+            remote = builder.get_remote_source_root(self.file_id)
+        if not source_has_artifact(self.staging_root, self.source, partial(scanned_remote_leaf, remote)):
             return True
         self.report.warn(
             "Deferring move of '%s' from staging '%s' to '%s': staging source still has an lftp temp artifact",

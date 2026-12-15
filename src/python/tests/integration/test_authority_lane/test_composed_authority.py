@@ -266,6 +266,9 @@ class TestConfiguredPairAuthorityComposition(unittest.TestCase):
 
                 controller.scan_authority.reconcile = record_reconciliation
                 controller.start()
+                # Starting a new runtime revokes any authority from the previous run.
+                self.assertEqual([(set(), set())], reconciliation_events)
+                reconciliation_events.clear()
 
                 self.assertTrue(local_scanner.first_scan_started.wait(1.0))
                 self.assertTrue(remote_scanner.first_scan_returned.wait(1.0))

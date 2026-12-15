@@ -4,6 +4,7 @@ import builtins
 import importlib.util
 import unittest
 import logging
+from controller.stage_execution import StageExecution
 from controller.controller_events import ControllerEvents
 from controller.folder_write_lifecycle import FolderWrites
 from controller.transfer_lifecycle import TransferLifecycle, TransferProgressFence
@@ -9147,11 +9148,11 @@ class TestModelUpdater(unittest.TestCase):
                 full_snapshot_path_pair_ids=ids if final else set(), is_targeted_scan=len(ids) == 1,
             )
 
-        for remote_size, earlier_partial, late_stop, active in (
-                (7, False, False, False), (9, False, False, False), (7, True, False, False),
-                (7, False, True, False), (30, False, False, True),
+        for remote_size, earlier_partial, interruption, active in (
+                (7, False, None, False), (9, False, None, False), (7, True, None, False),
+                (9, False, "stop", False), (9, False, "move", False), (30, False, None, True),
         ):
-            with self.subTest(remote_size=remote_size, earlier_partial=earlier_partial, late_stop=late_stop, active=active):
+            with self.subTest(remote_size=remote_size, earlier_partial=earlier_partial, interruption=interruption, active=active):
                 builder, model = ModelBuilder(), Model()
                 controller, _ = self._make_progressive_update_controller(
                     None, local_scan=None, authoritative=False, model_builder=builder, model=model,
@@ -9165,7 +9166,7 @@ class TestModelUpdater(unittest.TestCase):
                 remote_final = result("remote", 2, {"selected": remote_size})
                 local_batches.append([result("local", 2, {"peer": 19}, final=False)])
                 remote_batches.append([remote_final])
-                if active:
+                if active or interruption:
                     local_batches.extend([[], [result("local", 2, {"peer": 21})]])
                     remote_batches.extend([[], []])
                 controller._Controller__local_scan_process = self._progressive_process("local", local_batches)
@@ -9191,19 +9192,24 @@ class TestModelUpdater(unittest.TestCase):
                 adopted = builder.adopt_applied_model
                 late_tokens = set()
 
-                def adopt_then_stop(*args, **kwargs):
+                def adopt_then_interrupt(*args, **kwargs):
                     adopted(*args, **kwargs)
-                    if late_stop:
+                    if interruption == "move":
+                        token = updater.begin_final_move_local_root_invalidation("file.bin", "peer", 2)
+                        self.assertIsNotNone(token)
+                        updater.finish_final_move_local_root_invalidation("file.bin", "peer", token, True,
+                                                                        datetime.now())
+                    elif interruption == "stop":
                         controller._Controller__is_explicitly_stopped = lambda _, pair: pair == "peer"
                     if earlier_partial:
                         made_before = builder.pending_invalidation_token_ids()
                         builder.request_rebuild()
                         late_tokens.update(builder.pending_invalidation_token_ids() - made_before)
 
-                with patch.object(builder, "adopt_applied_model", side_effect=adopt_then_stop):
+                with patch.object(builder, "adopt_applied_model", side_effect=adopt_then_interrupt):
                     updater.update()
 
-                self.assertEqual(11 if late_stop else 19, model.get_file(peer).local_size)
+                self.assertEqual(11 if interruption else 19, model.get_file(peer).local_size)
                 self.assertEqual(7, model.get_file(selected).local_size)
                 self.assertEqual(remote_size, model.get_file(selected).remote_size)
                 self.assertIs(builder.get_remote_source_root(selected), remote_final.files[0])
@@ -9216,6 +9222,16 @@ class TestModelUpdater(unittest.TestCase):
                 if earlier_partial:
                     self.assertTrue(late_tokens)
                     self.assertTrue(late_tokens.issubset(builder.pending_invalidation_token_ids()))
+                if interruption:
+                    updater.update()
+                    self.assertEqual((11, 30), (model.get_file(peer).local_size, model.get_file(peer).remote_size))
+                    self.assertEqual({"peer"}, builder.unknown_local_path_pair_ids_snapshot())
+                    updater.update()
+                    if interruption == "move":
+                        self.assertNotEqual(21, model.get_file(peer).local_size)
+                    else:
+                        self.assertEqual(21, model.get_file(peer).local_size)
+                        self.assertEqual(set(), builder.unknown_local_path_pair_ids_snapshot())
                 if active:
                     self.assertEqual(12, model.get_file(selected).transferred_size)
                     updater.update()
@@ -19226,6 +19242,8 @@ class TestModelUpdater(unittest.TestCase):
                 patch("controller.candidate_moves.force_scan_with_caller") as scan_request:
             updater.update()
             self.assertIn(file_id, controller._root_retries.deferred)
+            self.assertIn(file_id, controller._pending_completions)
+            self.assertFalse(controller._Controller__persist.move_failure_counts)
             self.assertEqual("moving", Controller._model_record_visible_state(model.get_file(file_id)))
             self.assertNotIn(file_id, controller._Controller__persist.downloaded_file_names)
             controller._release_move_attempt.assert_called_once_with(file_id, True)
@@ -19260,8 +19278,11 @@ class TestModelUpdater(unittest.TestCase):
         file_id = ModelFile.build_file_id("pending.bin", None)
         controller.final_publication = Controller.final_publication.func(controller)
 
+        requests_after_placement = []
+
         def request_scan():
             if file_id in controller._final_moves.published:
+                requests_after_placement.append(file_id)
                 raise RuntimeError("active scanner unavailable after placement")
 
         controller._Controller__active_scan_process.force_scan.side_effect = request_scan
@@ -19270,7 +19291,7 @@ class TestModelUpdater(unittest.TestCase):
             controller._Controller__model_builder.request_rebuild()
             updater.update()
 
-        controller._Controller__active_scan_process.force_scan.assert_called()
+        self.assertEqual([file_id], requests_after_placement)
         controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
         controller._record_download_completion.assert_called_once()
         controller.download_starts.complete.assert_called_once_with(file_id)
@@ -19325,8 +19346,8 @@ class TestModelUpdater(unittest.TestCase):
             return Controller.MoveFromStagingResult.COMPLETED
 
         bind_automatic_placement_observation(controller)
-        blocked_move.__qualname__ = "Controller.__move_from_staging"
-        controller._Controller__move_from_staging = blocked_move
+        controller.stage_execution = MagicMock(spec=StageExecution)
+        controller.stage_execution.move_automatic.side_effect = blocked_move
         worker_errors = []
 
         def update_model():
@@ -19545,8 +19566,8 @@ class TestModelUpdater(unittest.TestCase):
             return Controller.MoveFromStagingResult.COMPLETED
 
         bind_automatic_placement_observation(controller)
-        blocked_move.__qualname__ = "Controller.__move_from_staging"
-        controller._Controller__move_from_staging = blocked_move
+        controller.stage_execution = MagicMock(spec=StageExecution)
+        controller.stage_execution.move_automatic.side_effect = blocked_move
         worker_errors = []
 
         def update_model():
@@ -19795,8 +19816,8 @@ class TestModelUpdater(unittest.TestCase):
             return result
 
         bind_automatic_placement_observation(controller)
-        blocked_move.__qualname__ = "Controller.__move_from_staging"
-        controller._Controller__move_from_staging = blocked_move
+        controller.stage_execution = MagicMock(spec=StageExecution)
+        controller.stage_execution.move_automatic.side_effect = blocked_move
         worker_errors = []
 
         def update_model():

@@ -63,6 +63,9 @@ def test_scoped_status_only_root_keeps_identity_across_partial_build_stop_and_sc
     assert rejoined.get_file_ids() == missing.get_file_ids()
     assert row.remote_present and row.local_present
     assert row.transferred_size == 42 and row.is_stoppable
+    assert builder.get_lftp_status(row.file_id) is selected_status
+    assert builder.get_lftp_status(peer_id) is peer_status
+    assert builder.get_lftp_status(name) is unscoped_status
     assert rejoined.get_file(peer_id).transferred_size == 65
     assert rejoined.get_file(name).transferred_size == 17
 

@@ -16,6 +16,7 @@ from .final_folder_presentation import final_presentation_sources
 from . import private_observation
 from .completion_trace import CompletionTrace
 from .model_builder import ModelBuilder
+from .placement_recovery import NativeRecovery
 from .scan import ScannerProcess, ScannerResult
 from .scan.intake import (
     ProgressiveScanIntake, ScanSessionBinding, confirmed_failed_local_absences,
@@ -186,7 +187,11 @@ def _drain_progressive_scan_updates(
         terminal_selected = private_observation.terminal_target()
         return private_observation.scan_observer(side, terminal_selected)
 
-    guard = getattr(controller, "_guard_native_child_local_scan", None)
+    guard = None
+    if side == "local":
+        native = getattr(controller, "native_recovery", None)
+        guard = (native.guard_scan if isinstance(native, NativeRecovery)
+                 else getattr(controller, "_guard_native_child_local_scan", None))
     final_sources = final_presentation_sources(controller)
     result = intake.apply(
         accumulator, binding, read_configured_pairs,

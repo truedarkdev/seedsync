@@ -37,8 +37,8 @@ def test_regular_root_moves_while_unrelated_sibling_is_scanning(tmp_path):
     controller._Controller__model = builder.build_model()
     controller._Controller__path_pairs_by_id = {pair: PathPair('/remote', str(final), name=pair, id=pair)}
     controller._Controller__path_pair_staging_paths = {pair: str(staging)}
-    controller._Controller__reconciled_local_path_pair_ids = set()
-    controller._Controller__reconciled_remote_path_pair_ids = {pair}
+    controller.scan_authority.local = set()
+    controller.scan_authority.remote = {pair}
     identity = (1, 'pget')
     from model import Model
     model = Model()
@@ -128,8 +128,8 @@ def test_regular_root_pending_gate_rejects_stale_or_unsafe_evidence():
         controller._Controller__progressive_local_scan_state = accumulator
         controller._Controller__local_scan_process.session_token = 'different' if case == 'old_session' else session
         controller._Controller__local_scan_process.generation = 5 if case == 'old_generation' else generation
-        controller._Controller__reconciled_local_path_pair_ids = set()
-        controller._Controller__reconciled_remote_path_pair_ids = {pair}
+        controller.scan_authority.local = set()
+        controller.scan_authority.remote = {pair}
         controller._Controller__prev_downloading_file_names = set()
         controller._pending_completions = PendingCompletions({(name, pair, None)})
         identity = (1, 'pget')
@@ -245,8 +245,8 @@ def test_enumerated_regular_root_disappearing_before_observation_never_grants_mo
     controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id=pair)
     controller._Controller__path_pairs_by_id = {pair: PathPair('/remote', str(final), name=pair, id=pair)}
     controller._Controller__path_pair_staging_paths = {pair: str(staging)}
-    controller._Controller__reconciled_local_path_pair_ids = set()
-    controller._Controller__reconciled_remote_path_pair_ids = {pair}
+    controller.scan_authority.local = set()
+    controller.scan_authority.remote = {pair}
     controller._Controller__prev_downloading_file_names = set()
     controller._pending_completions = PendingCompletions({(name, pair, None)})
     identity = (1, 'pget')

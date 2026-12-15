@@ -51,8 +51,8 @@ def test_planned_merge_keeps_ownership_across_repeated_scanner_batches(tmp_path,
             with controller._Controller__persist.state_transaction(), controller._Controller__work_state_lock, timed:
                 controller._pending_completions.add((name, PAIR, row.path_pair_name))
                 boundary = _AutomaticMoveBoundary(controller._Controller__updater.completion_trace, controller, timed, row, None)
-                controller._Controller__move_from_staging(name, PAIR, automatic_move_boundary=boundary)
-            controller.process()
+                controller.stage_execution.move_automatic(name, PAIR, boundary)
+            controller.runtime_turn.run()
             time.sleep(.005)
         assert owner.merge_plan(PAIR, name) is not None
 
@@ -68,7 +68,7 @@ def test_planned_merge_keeps_ownership_across_repeated_scanner_batches(tmp_path,
         for scanner in scanners:
             scanner.run_init()
             scanner.run_loop()
-        controller.process()
+        controller.runtime_turn.run()
         with patch.object(directory_merge, "read_merge_preflight", wraps=directory_merge.read_merge_preflight) as read:
             if len(names) == 2:
                 monkeypatch.setattr(os, "fsync", hold_first)
@@ -76,7 +76,7 @@ def test_planned_merge_keeps_ownership_across_repeated_scanner_batches(tmp_path,
             if len(names) == 2:
                 deadline = time.monotonic() + 6
                 while not held.is_set() and time.monotonic() < deadline:
-                    controller.process()
+                    controller.runtime_turn.run()
                     time.sleep(.005)
                 assert held.is_set()
                 start("other")
@@ -84,7 +84,7 @@ def test_planned_merge_keeps_ownership_across_repeated_scanner_batches(tmp_path,
                 deadline = time.monotonic() + 8
                 stable = 0
                 while stable < 2 and time.monotonic() < deadline:
-                    controller.process()
+                    controller.runtime_turn.run()
                     for scanner in scanners:
                         scanner.run_loop()
                     row = current(name)

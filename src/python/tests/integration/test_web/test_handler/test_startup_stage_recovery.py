@@ -13,7 +13,6 @@ import pytest
 from webtest import TestApp as WebTestApp
 
 from common import Config
-from controller import Controller
 from controller.persist_keys import marker_paths_for_pair
 from controller.queue_admission import QueueSubmission
 from controller.queue_trace import startup_dispatch_trace
@@ -24,7 +23,7 @@ from controller.startup_resume import (
     StartupRecovery, StartupRecoveryOwners, classify_startup_checkpoint,
     eligible_saved_folder,
     index_startup_sources,
-    plan_startup_checkpoints, start_startup_stage_listing, verify_folder_stage,
+    plan_startup_checkpoints, safe_recovery_staging_entry, start_startup_stage_listing, verify_folder_stage,
 )
 from model import ModelFile
 from system import SystemFile
@@ -74,7 +73,7 @@ def test_startup_plan_binds_lexical_candidates_to_primitive_source_evidence(tmp_
 
     plans = list(plan_startup_checkpoints(
         str(tmp_path), [source.name, saved.name, legacy.name], indexed["selected"], intended,
-        Controller._Controller__safe_recovery_staging_entry, permits_legacy,
+        safe_recovery_staging_entry, permits_legacy,
         nested_candidates=("saved/retained.bin", "legacy/part.bin"),
     ))
     assert [plan for plan in plans if plan is not None] == [
@@ -250,7 +249,7 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
     def drive_until(predicate):
         deadline = time.monotonic() + 2
         while not predicate() and time.monotonic() < deadline:
-            controller.process()
+            controller.runtime_turn.run()
             time.sleep(0.005)
         assert predicate()
 
@@ -273,15 +272,15 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
         drive_until(lambda: recovered(peer))
         assert not controller.scans.reconciled(pair)
         with ThreadPoolExecutor(max_workers=1) as processing, ThreadPoolExecutor(max_workers=1) as http:
-            assert _settle_request(http.submit(post, "peer", peer_id), controller.process).status_code == 200
+            assert _settle_request(http.submit(post, "peer", peer_id), controller.runtime_turn.run).status_code == 200
             show_peer_bytes(15)
             selected_scan(pair, *scanners[1:])
             with patch.object(os, method, side_effect=read_stage):
                 try:
-                    tick = processing.submit(controller.process)
+                    tick = processing.submit(controller.runtime_turn.run)
                     assert reading.wait(2)
                     tick.result(timeout=0.5)
-                    assert _settle_request(http.submit(post, "next", peer_next), controller.process).status_code == 200
+                    assert _settle_request(http.submit(post, "next", peer_next), controller.runtime_turn.run).status_code == 200
                     show_peer_bytes(60)
                     assert not recovered(pair) and a_queue_count() == 0
                     assert os.path.samestat(original, checkpoint.stat())
@@ -289,7 +288,7 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
                         if control == "changed_remote":
                             (remote / name).rename(remote / "different.bin")
                         selected_scan(pair, scanners[2])
-                        controller.process()
+                        controller.runtime_turn.run()
                         release.set()
                         if control == "newer_scan":
                             drive_until(rereading.is_set)
@@ -302,7 +301,7 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
                         selected_scan(pair, scanners[1])
                     elif control == "user_queue":
                         assert _settle_request(http.submit(post, "recover.bin", recovery_id),
-                                               controller.process).status_code == 200
+                                               controller.runtime_turn.run).status_code == 200
                         assert a_queue_count() == 1
                     elif control == "local_unknown":
                         scandir = os.scandir
@@ -314,12 +313,12 @@ def test_held_startup_stage_read_keeps_peer_queue_and_progress_live(tmp_path, co
 
                         with patch.object(os, "scandir", side_effect=deny_final):
                             selected_scan(pair, scanners[1])
-                        controller.process()
+                        controller.runtime_turn.run()
                         assert not controller.scans.reconciled(pair)
                         reads = controller._Controller__updater.startup_stage_reads
                         release.set()
                         reads._work[pair].reading[1].result(timeout=2)
-                        controller.process()
+                        controller.runtime_turn.run()
                         assert not recovered(pair) and a_queue_count() == 0
                         selected_scan(pair, scanners[1])
                 finally:
@@ -384,7 +383,7 @@ def test_held_startup_stage_read_survives_scheduled_local_scan_churn(tmp_path):
     def drive_until(predicate):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
-            controller.process()
+            controller.runtime_turn.run()
             if predicate():
                 return
             time.sleep(0.005)
@@ -493,7 +492,7 @@ def test_prepared_nested_stage_recovery_rechecks_checkpoint_authority(tmp_path, 
         for scanner in scanners:
             scanner.run_init()
             scanner.run_loop()
-        controller.process()
+        controller.runtime_turn.run()
         assert controller.scans.reconciled(pair)
         builder = controller._Controller__model_builder
         sources = [root for root in builder.remote_source_roots_snapshot() if root.path_pair_id == pair]
@@ -505,7 +504,7 @@ def test_prepared_nested_stage_recovery_rechecks_checkpoint_authority(tmp_path, 
             source_index = {"episode": folder, **{"episode/" + leaf.name: leaf for leaf in folder.iter_children()}}
             mirror = classify_startup_checkpoint(
                 str(stage), "episode", entries=set(listing.names), remote=source_index, nested_roots=set(),
-                safe_entry=controller._Controller__safe_recovery_staging_entry, permits_legacy=lambda *_: False,
+                safe_entry=safe_recovery_staging_entry, permits_legacy=lambda *_: False,
             )
             assert mirror is not None and mirror.is_dir
             payload.write_bytes(partial)

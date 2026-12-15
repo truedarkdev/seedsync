@@ -157,6 +157,36 @@ def exact_scan_name(node: SystemFile) -> bool:
     )
 
 
+def lookup_scan_child(node: SystemFile, name: str) -> tuple[SystemFile | None, bool]:
+    """Distinguish a missing child from an ambiguous name at one directory."""
+    if not node.is_dir:
+        return None, False
+    matches = (child for child in node.iter_children() if child.name == name)
+    child = next(matches, None)
+    if child is None:
+        return None, False
+    if not exact_scan_name(child) or next(matches, None) is not None:
+        return None, True
+    return child, False
+
+
+def resolve_scan_path(
+        root: SystemFile | None, parts: tuple[str, ...],
+) -> tuple[SystemFile | None, bool]:
+    """Resolve one exact path. The second value distinguishes proven absence from uncertainty."""
+    if root is None or not exact_scan_name(root) or not all(addressable_component(part) for part in parts):
+        return None, False
+    node = root
+    for part in parts:
+        if not node.is_dir:
+            return None, False
+        child, ambiguous = lookup_scan_child(node, part)
+        if child is None:
+            return None, not ambiguous
+        node = child
+    return node, True
+
+
 def children_by_identity(node: SystemFile) -> dict[str, SystemFile | None]:
     children: dict[str, SystemFile | None] = {}
     for child in node.iter_children():

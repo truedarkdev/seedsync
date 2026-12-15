@@ -226,8 +226,20 @@ class LocalDeleteProof:
             return write_failed
         if receipt is None:
             return conflict
-        persist.join_folder_intent(receipt)
-        return None
+        # Atomic replacement can overlap a restored payload or checkpoint.
+        # Keep the original in memory until absence is proved on both sides.
+        if current():
+            persist.join_folder_intent(receipt)
+            return None
+        persist.discard_folder_intent(receipt)
+        try:
+            # Write the latest state instead of reinstating a superseded intent.
+            persist.to_file(path)
+        except (OSError, ValueError, TypeError):
+            with suppress(Exception):
+                logger.warning("Could not restore folder restart intent", exc_info=True)
+            return write_failed
+        return conflict
 
     def recheck(self) -> None:
         try:

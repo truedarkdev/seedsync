@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, suppress
 from functools import cached_property, partial
 from itertools import chain
 from types import MappingProxyType
-from typing import Callable, Dict, Iterator, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
+from typing import Callable, Dict, Mapping, Optional, Protocol, Sequence, Set, cast
 from weakref import ref
 from threading import RLock
 from queue import Queue
 from datetime import datetime
 import os
 import time
-import errno
 
 # my libs
 from .download_history import DownloadHistory
@@ -23,13 +22,13 @@ from .scan.active_demand import ActiveScanDemand
 from .scan.final_visibility import FinalMoveVisibility
 from .scan.intake import scan_session_token
 from .scan.progressive import _ProgressiveScanAccumulator
-from . import collision_claim, retirement_journal
+from . import collision_claim
 from .collision_work import (
     CollisionWork, CollisionPreparation, RetryFirstClaim,
 )
 from .collision_claim import CollisionClaim
 from .scan import (
-    ScannerProcess, ScannerResult,
+    ScannerProcess,
     RemoteScanLease,
 )
 from .auxiliary_process import (
@@ -41,30 +40,25 @@ from .download_start_lifecycle import (
     DownloadStartLifecycle,
 )
 from .extract import ExtractProcess, ExtractRequest
-from .move_copy_ownership import MoveCopyAttempt
-from .native_child_placement import (
-    NativeChildAttempt, NativeChildPlacement, NativeChildRecovery,
-    NativeChildRuntime, NativeChildScope, NativeChildStep,
-)
-from . import placement_publication, stage_publication
+from .native_child_placement import NativeChildAttempt, NativeChildRecovery
 from . import child_placement
 from .child_placement import ChildPlacementAuthority as _NativeChildAuthority
 from .placement_boundary import (
     AutomaticPlacementAuthority, PublishedPlacementSnapshot, placement_file_snapshot,
-    ChildPublicationBoundary as _ChildPublicationBoundary, ManualRetryMove as _ManualRetryMove,
-    PlacementControls as _PlacementControls, PlacementFence as _PlacementFence,
+    ManualRetryMove as _ManualRetryMove,
 )
 from .final_folder_presentation import FinalMarkerReads, FinalMoveBindings, FinalMovePublication, final_presentation_sources
 from .placement_completion import (
-    FinalPublicationReceipt, PlacementCompletion,
+    FinalPublicationReceipt,
 )
-from .settled_copy_recovery import (
-    CopyRecoveryAdmission, CopyRecoveryPaths, CopyRecoverySavedIntent, CopyRecoverySource, CopyRecoveryState, SettledCopyRecovery,
-)
+from .settled_copy_recovery import CopyRecoveryState, SettledCopyRecovery
+from .copy_recovery_execution import CopyRecoveryExecution, CopyRecoveryModel, CopyRecoveryResumes
+from .placement_projection import PlacementProjection
 from .placement_commands import (
     PlacementCommandScope, command_affects_transfer_paths, retry_paths_overlap,
 )
-from .placement_observation import LocalMovePublication, _MoveMutationTracker as _MoveMutationTracker
+from .placement_observation import _MoveMutationTracker as _MoveMutationTracker
+from .stage_execution import StageCollision, StageExecution, StageReports, StageScans
 from .queue_admission import (
     ChildQueueGuard, QueueGuard, QueuePublication,
     QueueStagingAuthority as _QueueStagingAuthority, freeze_staging_queue, StagingPlan,
@@ -79,7 +73,7 @@ from .queue_retry import (
 from .root_move_retries import RootMoveRetries
 from .child_placement_retries import ChildPlacementRetries
 from .child_resume import (
-    ChildResume, ChildResumeControls, ChildResumeEvidence, ChildResumeOwner,
+    ChildResumeControls, ChildResumeEvidence, ChildResumeOwner,
 )
 from .queue_dispatch_registry import (
     PendingQueueDispatch, QueueDispatchRegistry,
@@ -94,7 +88,7 @@ from .queue_status_reconciliation import QueueStatusReconciler, retire_missing_q
 from .queue_readiness import QueueReadiness, QueueScanState
 from .queue_retry_scheduler import QueueRetryScheduler
 from .queue_collision_admission import COLLISION_CLAIM_SCAN_LIMIT as _COLLISION_CLAIM_SCAN_LIMIT
-from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock, defer_lock_observations
+from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
 from .pair_activity import CommandActivity, PairActivityReader, PairRelocations, PlacementActivity
 from .pair_work import PairWork
 from .path_pair_runtime import (
@@ -104,14 +98,12 @@ from .path_pair_runtime import (
 )
 from .retry_execution import RetryMoveExecution, RetryPlacementEffects, RetryScanEvidence
 from .retry_move import (
-    MoveFromStagingResult, RetiredRetryCollision, RetryMoveCoordinator, RetryMoveOperations,
+    MoveFromStagingResult, RetryMoveCoordinator, RetryMoveOperations,
 )
 from .retry_root_proof import (
     RootProofAuthority,
 )
-from .storage_geometry import (
-    linux_mountinfo_roots, retry_root_layout_is_disjoint, retry_root_logical_scopes,
-)
+from .storage_geometry import linux_mountinfo_roots
 from .stop_execution import StopExecution
 from .stop_settlement import StopAdmission, StopObserver, StopSettlement
 from .startup_config import (
@@ -127,7 +119,7 @@ from .startup_resume import (
     file_resume_permission,
 )
 from . import command_trace, executor_trace
-from .archive_trace import ArchiveTrace, MoveReport
+from .archive_trace import ArchiveTrace
 from .command import Command as ControllerCommand
 from .command_completion import CommandCompletions, CompletionCustody, CompletionPublication, owns_completion_publication
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses, DeleteCommand
@@ -149,8 +141,6 @@ from .validate import ValidateProcess
 from .automatic_transfer_authority import AutomaticTransferAuthority
 from .transfer_lifecycle import TransferLifecycle, TransferProgressFence, read_lifecycle_epochs
 from .stop_display_progress import StopDisplayProgress, StopPeerFences, queue_progress_peers
-from . import private_observation
-from .automatic_placement import _AutomaticMoveBoundary
 from .model_updater import ModelUpdater
 from . import stop_trace
 from .auxiliary_runtime import AuxiliaryRuntime
@@ -184,7 +174,7 @@ from common.breadcrumb_trace import (
     breadcrumb_effectively_enabled as _breadcrumb_effectively_enabled,
 )
 from common.completion_trace import CompletionTrace
-from model import ModelError, ModelFile, Model
+from model import ModelFile, Model
 from .errors import ControllerError as ControllerError, ModelPageBusyError as ModelPageBusyError, ModelPageCursorError as ModelPageCursorError
 from .model_query import (
     MODEL_LEGACY_SCOPE_ID as MODEL_LEGACY_SCOPE_ID, ModelReadAccess, ModelReads, ModelReadSources,
@@ -205,8 +195,9 @@ from system import SystemFile
 from .move_reservations import MoveReservations
 from .placement_paths import PlacementPaths
 from .placement_continuity import PlacementContinuity
+from .placement_authority import PlacementAuthority, PlacementCommands
 from .child_delivery import ChildDelivery, ChildResults
-from .placement_recovery import NativeSettlement, RecoveryBatch
+from .placement_recovery import NativeDirectoryEffects, NativeRecovery, NativeRecoveryMarkers
 from .collision_settlement import RetryMergeGate
 from .collision_preparation import CollisionPreparationGate, RetryMembership
 
@@ -724,38 +715,14 @@ class Controller:
             PublishedPlacementSnapshot.observe(self.__model, file_id), placement_file_snapshot(file), regular_proof,
         )
 
-    def _placement_fence(self, scope: PlacementCommandScope,
-                         stage_source: Optional[child_placement.ChildPlacementSource] = None) -> _PlacementFence:
-        root_id = ModelFile.build_file_id(scope.root, scope.pair_id)
-        child_id = ModelFile.build_file_id(scope.child, scope.pair_id)
-
-        generation = self._path_pair_refresh.generation if stage_source is None else stage_source.refresh_generation
-        lifecycle = self.__placement_epochs(root_id, child_id) if stage_source is None else stage_source.lifecycle_epochs
-
-        def is_current() -> bool:
-            return (self._path_pair_refresh.generation == generation and not self._path_pair_refresh.requested
-                    and self.__placement_epochs(root_id, child_id) == lifecycle)
-
-        return _PlacementFence(scope, child_id, generation, lifecycle, is_current, self.__placement_controls)
-
-    def __placement_epochs(self, root_id: str, child_id: str) -> tuple[int, int]:
-        # A staged child can be ready before the first transfer command.
-        epochs = self.transfer_lifecycle.epochs
-        return epochs.get(root_id, 0), epochs.get(child_id, 0)
-
-    @contextmanager
-
-    def __placement_controls(self) -> Iterator[_PlacementControls]:
-        with self._path_pair_refresh.lock, self._placement_command_controls() as controls:
-            yield controls
-
-    @contextmanager
-
-    def _placement_command_controls(self) -> Iterator[_PlacementControls]:
-        with self.__command_flow_lock, self.__command_queue.mutex:
-            processes = self.__command_processes
-            yield _PlacementControls(self.__command_queue.queue, processes, processes.admissions.parked_commands(),
-                                     self.__is_explicitly_stopped)
+    @cached_property
+    def placement_authority(self) -> PlacementAuthority:
+        return PlacementAuthority(
+            lambda: PlacementCommands(self.__command_queue, self.__command_processes, self.__command_flow_lock,
+                                      self.__is_explicitly_stopped),
+            self._path_pair_refresh, self.__persist, self._move_attempts, self.__work_state_lock,
+            lambda: self.transfer_lifecycle.epochs,
+        )
 
     def _has_retired_child_resume_route(self, root: str, child: str, pair_id: str | None) -> bool:
         return (self.__child_resumes.retired(ModelFile.build_file_id(child, pair_id),
@@ -1314,8 +1281,8 @@ class Controller:
         )
         model = RuntimeModelTurn(
             self.placement_continuity.synchronize,
-            lambda publications, deliveries: self.__recover_native_child_renames(publications, deliveries),
-            lambda publications: self.__project_automatic_copy_recoveries(publications),
+            lambda publications, deliveries: self.native_recovery.recover(publications, deliveries),
+            lambda publications: self.copy_recovery.project(publications),
             lambda: self.__updater.update(), lambda: self._folder_resume().retire_completed(self.scans.reconciled),
             QueueRecoveryObservation(
                 lambda: _breadcrumb_effectively_enabled(
@@ -1577,137 +1544,42 @@ class Controller:
         self.__persist.extracted_file_names.difference_update(stale_extracted_file_names)
         self.__model_builder.set_extracted_files(self.__persist.extracted_file_names)
 
-    def __resolve_safe_final_move_paths(
-            self, name: str, path_pair_id: Optional[str] = None, *, exact_placement: bool = False,
-    ) -> Optional[Tuple[str, str, str, str]]:
-        return self._placement_paths.resolve(name, path_pair_id, exact_placement=exact_placement)
-
-    def __collision_move_relative_paths(self, file_id: str) -> tuple[str, ...] | None:
-        collision_paths = getattr(self.__model_builder, "get_staging_collision_relative_paths", None)
-        try:
-            paths = collision_paths(file_id) if callable(collision_paths) else None
-        except Exception:
-            return None
-        return paths if isinstance(paths, tuple) else None
-
-    def __move_from_staging(
-            self,
-            name: str,
-            path_pair_id: Optional[str] = None,
-            require_collision_proof: bool = False,
-            anchored_paths: Optional[Tuple[str, str, str, str]] = None,
-            automatic_move_boundary: placement_publication.PublicationFence | None = None,
-            *, retirement_journal_enabled: bool = True,
-            retired_collision: RetiredRetryCollision | None = None,
-            retry_first_claim: RetryFirstClaim | None = None,
-            observation_owner: str | None = None,
-    ) -> MoveFromStagingResult:
-        observation = private_observation.ScopedMoveObservation.start(
-            name, path_pair_id, automatic=automatic_move_boundary is not None, collision_proof=require_collision_proof,
-            owner=observation_owner,
-        )
-        result = None
-        try:
-            result = self.__move_from_staging_impl(
-                name, path_pair_id, require_collision_proof, anchored_paths, automatic_move_boundary,
-                retirement_journal_enabled=retirement_journal_enabled, observation=observation,
-                retired_collision=retired_collision, retry_first_claim=retry_first_claim,
-            )
-            return result
-        finally:
-            if observation is not None:
-                observation.finish(result)
-
-    def __move_from_staging_impl(
-            self,
-            name: str,
-            path_pair_id: Optional[str] = None,
-            require_collision_proof: bool = False,
-            anchored_paths: Optional[Tuple[str, str, str, str]] = None,
-            automatic_move_boundary: placement_publication.PublicationFence | None = None,
-            *, retirement_journal_enabled: bool = True,
-            observation: private_observation.ScopedMoveObservation | None = None,
-            retired_collision: RetiredRetryCollision | None = None,
-            retry_first_claim: RetryFirstClaim | None = None,
-    ) -> MoveFromStagingResult:
-        resolved = anchored_paths if anchored_paths is not None else self.__resolve_safe_final_move_paths(
-            name, path_pair_id, exact_placement=True,
-        )
-        if resolved is None:
-            return MoveFromStagingResult.FAILED
-        staging_path, final_path = resolved[:2]
-        native_children = self.__native_children
-
-        trace_file_id = ModelFile.build_file_id(name, path_pair_id)
-        report = MoveReport(self.logger, self.__archive_trace, name, path_pair_id, staging_path, final_path, trace_file_id)
-        automatic = automatic_move_boundary if isinstance(automatic_move_boundary, _AutomaticMoveBoundary) else None
-        updater = getattr(self, "_Controller__updater", None)
-        scans = getattr(self, "_Controller__progressive_local_scan_state", None)
-        publication = LocalMovePublication(
-            name, path_pair_id, begin=getattr(updater, "begin_final_move_local_root_invalidation", None),
-            finish=getattr(updater, "finish_final_move_local_root_invalidation", None),
-            pending=getattr(scans, "has_pending_root_move", None),
-            bind=getattr(automatic_move_boundary, "bind_move_invalidation", None),
-            record=getattr(automatic_move_boundary, "record_final_publication", None),
-        )
-        move = stage_publication.StagePublication(
-            name, path_pair_id, resolved, automatic_move_boundary, publication, report,
-            breadcrumb_trace=getattr(self.__context, "breadcrumb_trace", None),
-            copy_placement=automatic.copy_placement if automatic is not None else None,
-            retired_collision=retired_collision,
-        )
-        def plan_automatic_merge():
-            assert automatic is not None and path_pair_id is not None
-            stopped = partial(self.__is_explicitly_stopped, path_pair_id=path_pair_id)
-            native = None
-            if (self._placement_paths.config and self.placement_continuity.copies is not None
-                    and isinstance(self.__local_scan_process, ScannerProcess)):
-                native = stage_publication.NativeMergeAdmission(self._placement_fence, self._child_placement_source_proof)
-            merge = move.plan_merge(
-                native_children, self._collisions.claim, lambda: self._placement_paths.peers(path_pair_id),
-                self.__model_builder, automatic, stopped, native,
-            )
-            if isinstance(merge, child_placement.ChildPlacementOffer):
-                return merge.submit_merge(native_children, self.__child_retries, stopped, self._child_delivery.place)
-            return merge
-
-        return move.run(
-            lambda: self.__local_scan_process, self._collisions, native_children, self.__model_builder,
-            observe_paths=observation.observe_paths if observation is not None else None,
-            collision_paths=self.__collision_move_relative_paths if require_collision_proof else None,
-            recheck_paths=partial(self.__resolve_safe_final_move_paths, name, path_pair_id, exact_placement=True)
-            if anchored_paths is None else None,
-            retirement_context=(lambda: (self._placement_paths.config, self._placement_paths.remote(path_pair_id)))
-            if retirement_journal_enabled else None,
-            read_copy=partial(self.__check_copy_retirement, name, path_pair_id, automatic.directory_recovery_source)
-            if automatic is not None and path_pair_id is not None else None,
-            held_claim=self.retry_observations.current_claim,
-            claim_leaf=partial(self._retry_execution().prepare_first_claim, retry_first_claim) if retry_first_claim is not None else None,
-            retry_depth=self._FINALIZED_RETRY_MAX_DEPTH, claim_limit=_COLLISION_CLAIM_SCAN_LIMIT,
-            plan_automatic_merge=plan_automatic_merge
-            if automatic is not None and path_pair_id is not None and not require_collision_proof else None,
-            submit_terminal=self.__start_collision_terminal, record=self.events.record,
+    @cached_property
+    def stage_execution(self) -> StageExecution:
+        return StageExecution(
+            lambda: self._placement_paths, lambda: self.__model_builder,
+            StageScans(lambda: self.__local_scan_process, lambda: getattr(self, "_Controller__updater", None),
+                       lambda: getattr(self, "_Controller__progressive_local_scan_state", None)),
+            StageCollision(
+                self._collisions, self.retry_observations.current_claim,
+                lambda *args, **kwargs: self._retry_execution().prepare_first_claim(*args, **kwargs),
+                self.__start_collision_terminal, self._FINALIZED_RETRY_MAX_DEPTH, _COLLISION_CLAIM_SCAN_LIMIT,
+            ),
+            self.__native_children, lambda: self.placement_continuity.copies, lambda: self.copy_recovery,
+            lambda: self._child_delivery,
+            StageReports(self.logger, lambda: self.__archive_trace,
+                         lambda: getattr(self.__context, "breadcrumb_trace", None), self.events.record),
         )
 
-    def __check_copy_retirement(
-            self, name: str, pair_id: str, source: Callable[[], CopyRecoverySource | None],
-            lane: MoveCopyAttempt, paths: CopyRecoveryPaths,
-    ) -> retirement_journal.PreparedCopyRecovery | None:
-        publication_source = source()
-        scope = PlacementCommandScope.retry(name, pair_id, retry_root_logical_scopes(name, *paths.roots))
-        fence = self._placement_fence(scope)
-        file_id = fence.child_id
-        peers = self._placement_paths.peers(pair_id)
-        saved_intent = None
-        if publication_source is not None:
-            resume_path = getattr(self, "_Controller__persist_controller_path", None)
-            saved = self.__persist.folder_resume_intents.get(file_id)
-            if resume_path is not None and saved is not None:
-                saved_intent = CopyRecoverySavedIntent(resume_path, saved)
-            if self.__has_copy_recovery_resume_owner(scope, except_saved_id=file_id if saved_intent is not None else None):
-                publication_source = saved_intent = None
+    @cached_property
+    def __move_from_staging(self) -> Callable[..., MoveFromStagingResult]:
+        return self.stage_execution.move
 
-        def observe() -> CopyRecoveryState:
+    @cached_property
+    def __resolve_safe_final_move_paths(self) -> Callable[..., tuple[str, str, str, str] | None]:
+        return self.stage_execution.resolve
+
+    @cached_property
+    def placement_projection(self) -> PlacementProjection:
+        return PlacementProjection(
+            lambda: self.__model, lambda file_id, clear: self._clear_move_retry_state(file_id, clear_failure_marker=clear),
+            lambda file, completion: self._command_completions().publish_placement(file, completion),
+            lambda: self.__active_scan_process, self.logger,
+        )
+
+    @cached_property
+    def copy_recovery(self) -> CopyRecoveryExecution:
+        def observe(pair_id: str) -> CopyRecoveryState:
             tokens = self.scan_authority.tokens
             local, remote = self.__local_scan_process, self.__remote_scan_process
             return CopyRecoveryState(
@@ -1715,253 +1587,46 @@ class Controller:
                 self._lftp_status.idle_authoritative, (tokens["local"].get(pair_id), tokens["remote"].get(pair_id)),
             )
 
-        admission = CopyRecoveryAdmission(
-            paths, fence, observe, self.__try_placement_commit,
-            lambda: retry_root_layout_is_disjoint(name, *paths.roots, peers, linux_mountinfo_roots()),
-            source=publication_source, saved_intent=saved_intent,
-        )
-
-        def claim(install: Callable[[], None]) -> Callable[[], None]:
-            if admission.saved_intent is not None and not self.__copy_recovery_resume_is_current(admission):
-                raise OSError(errno.EAGAIN, "copy recovery authority changed", paths.journal)
-            admission.install_marker(self._move_attempts.entries, self._move_attempts.overlaps, install)
-            return partial(self._release_move_attempt, file_id, scope)
-
-        return self.__settled_copies.check(
-            lane, admission, claim, partial(self.__commit_automatic_copy_recovery, admission), self.__persist,
-        )
-
-    def __commit_automatic_copy_recovery(
-            self, admission: CopyRecoveryAdmission, controls: _PlacementControls,
-            revoke: Callable[[], bool] | None = None,
-    ) -> bool:
-        """Commit the exact no-payload result. The ordinary Controller turn projects it."""
-        fence, paths = admission.fence, admission.paths
-        file_id, scope = fence.child_id, fence.scope
-        if ((admission.saved_intent is None) != (revoke is None)
-                or self._pair_work.reserved(scope.pair_id)
-                or not self.__copy_recovery_resume_is_current(admission)
-                or self.__native_children.unresolved_root(scope.pair_id, scope.root)
-                or self.__native_children.overlaps_bound_paths(paths.source, paths.final)
-                or admission.has_reservation_conflict(self._move_attempts.entries, self._move_attempts.overlaps)):
-            return False
-        if not self.__model_lock.acquire(blocking=False):
-            return False
-        try:
-            published, job = self.__model.published_file_with_job_identity(file_id)
-            if not admission.matches_publication(published, job):
-                return False
-            if any(scope.overlaps_path(value) for value in self.pair_activity.busy_ids(
-                    scope.pair_id, ignored_pending_completion_file_id=file_id,
-                    ignored_deferred_move_file_id=file_id, publication_controls=controls,
-            )):
-                return False
-            return self.__settled_copies.commit(self.__persist, fence, self.download_history.clock, revoke)
-        finally:
-            self.__model_lock.release()
-
-    def __copy_recovery_resume_is_current(self, admission: CopyRecoveryAdmission) -> bool:
-        fence = admission.fence
-        except_saved = fence.child_id if admission.saved_intent is not None else None
-        return (admission.saved_record_is_current(self.__persist.folder_resume_intents,
-                                                  getattr(self, "_Controller__persist_controller_path", None))
-                and not self.__has_copy_recovery_resume_owner(fence.scope, except_saved_id=except_saved))
-
-    def __has_copy_recovery_resume_owner(self, scope: PlacementCommandScope, *, except_saved_id: str | None = None) -> bool:
-        if any(file_id != except_saved_id and scope.overlaps_path(file_id)
-               for file_id in self.__persist.folder_resume_intents):
-            return True
-        if except_saved_id is not None:
+        def pending_startup(file_id: str) -> bool:
             updater = getattr(self, "_Controller__updater", None)
-            if isinstance(updater, ModelUpdater) and updater.startup_stage_reads.pending_folder(except_saved_id) is not None:
-                return True
-        pending = getattr(self, "_Controller__folder_writes", ())
-        return any(scope.overlaps_path(file_id) for file_id in pending) or (
-            except_saved_id is not None and (
-                any(scope.overlaps_path(file_id) for file_id in self.__startup_recovery_owners)
-                or any(scope.overlaps_path(file_id) for file_id in self.__deferred_queue_intents)
-                or any(operation.action != "status" and scope.overlaps_path(operation.file_id)
-                       for operation in self.__lftp_owner.operations())
-            )
-        )
+            return isinstance(updater, ModelUpdater) and updater.startup_stage_reads.pending_folder(file_id) is not None
 
-    def __project_automatic_copy_recoveries(self, publications: list[Callable[[], None]]) -> None:
-        owner = self.__settled_copies
-        if not owner.projection_due:
-            return
-        with self.__work_state_lock, self.__model_lock, ExitStack() as projection_scope:
-            with self._path_pair_refresh.lock:
-                projection = projection_scope.enter_context(owner.project_next(self.__persist))
-            if projection is not None:
-                fence = projection.fence
-                file_id = fence.child_id
-                try:
-                    file = self.__model.get_file(file_id)
-                except ModelError:
-                    file = ModelFile(fence.scope.root, True)
-                    file.path_pair_id = fence.scope.pair_id
-                self._clear_move_retry_state(file_id, clear_failure_marker=False)
-                ModelUpdater._clear_pending_completion_progress_floor(self, file_id)
-                if projection.retired_saved_intent and not self.__has_copy_recovery_resume_owner(fence.scope):
-                    self._folder_resume().clear_presentation(file_id)
-                self._command_completions().publish_placement(
-                    file, PlacementCompletion.durable_publication(project_history=True),
-                )
-                publications.append(partial(self.__wake_native_active_scan, self.__active_scan_process))
-        if owner.projection_due:
-            publications.append(self.wake_process)
+        return CopyRecoveryExecution(
+            self.__settled_copies, self.__native_children, self.placement_authority, lambda: self._placement_paths,
+            observe, lambda: self.pair_activity,
+            CopyRecoveryResumes(
+                lambda: getattr(self, "_Controller__persist_controller_path", None),
+                lambda: getattr(self, "_Controller__folder_writes", ()), pending_startup,
+                lambda: self.__startup_recovery_owners, lambda: self.__deferred_queue_intents,
+                lambda: self.__lftp_owner.operations(),
+            ),
+            CopyRecoveryModel(
+                lambda: self.__model_lock, self.placement_projection,
+                lambda file_id: ModelUpdater._clear_pending_completion_progress_floor(self, file_id),
+                lambda file_id: self._folder_resume().clear_presentation(file_id), self.wake_process,
+            ),
+            self.download_history.clock,
+        )
 
     @property
     def _retirement_journals(self) -> RetirementJournals:
         return RetirementJournals(self._placement_paths, self.__persist.final_move_succeeded_file_names)
 
-    def __native_child_io_blocks_file(self, file: ModelFile, ignore: NativeChildPlacement | None = None) -> bool:
-        owner = self.__native_children
-        if owner.unresolved_root(file.path_pair_id, file.full_path, ignore=ignore):
-            return True
-        if not owner.has_attempts():
-            return False
-        paths = self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id)
-        return paths is not None and owner.overlaps(paths[2], paths[3], ignore)
-
-    def __command_placement_blocked(self, command: Command, file: ModelFile) -> bool:
-        file_id, retry = file.file_id, command.retry_move_copy
-        own_native = (retry.native_placement if retry is not None
-                      and self._move_attempts.entries.get(file_id) is retry else None)
-        return (self.__native_child_io_blocks_file(file, own_native) or
-                any(scope.overlaps_path(file_id) for scope in self._move_attempts.copy_markers()) or
-                any(move is not retry and move.retirement_admitted and self._move_attempts.root_overlaps(move.authority, file_id)
-                    for move in self._move_attempts.manual()))
-
-    def _guard_native_child_local_scan(self, scanner: ScannerProcess, events: list[ScannerResult]) -> list[ScannerResult]:
-        return self.__native_children.guard_local_scan(
-            scanner, events, self.__updater.begin_final_move_local_root_invalidation,
-            self.__updater.finish_final_move_local_root_invalidation,
-        )
-
-    def __recover_native_child_renames(
-            self, publications: list[Callable[[], None]] | None = None,
-            terminal_deliveries: list[Callable[[], None]] | None = None,
-    ) -> None:
-        batch = RecoveryBatch(
-            self.__native_children, lambda: self._placement_paths, lambda: self.__local_scan_process,
-            self.__updater, self.__persist, self.__work_state_lock, self.__defer_native_directory_reply,
-            self._release_move_attempt, self.__native_settlement, self.logger,
-        )
-        batch.recover(publications, terminal_deliveries)
-
-    def __defer_native_directory_reply(
-            self, deliveries: list[Callable[[], None]], attempt: NativeChildAttempt[_NativeChildAuthority], result: CommandReply,
-    ) -> None:
-        deliver = child_placement.native_directory_reply(
-            attempt, result, lambda file_id: self.__model.get_file(file_id), self.events.command,
-            self.queue_events.callback, self.logger,
-        )
-        if deliver is not None:
-            deliveries.append(deliver)
-
-    def __wake_native_active_scan(self, scanner: ScannerProcess) -> None:
-        # A replacement scanner already starts with a new active inventory.
-        if scanner is self.__active_scan_process:
-            try:
-                scanner.force_scan()
-            except Exception:
-                self.logger.warning("Could not request the post-retirement active scan", exc_info=True)
-
-    def __finish_native_directory_effects(
-            self, attempt: NativeChildAttempt, scanner: ScannerProcess | None, file: ModelFile | None,
-    ) -> None:
-        deliver = child_placement.native_directory_reply(
-            attempt, CommandReply(), lambda _: file, self.events.command,
-            self.queue_events.callback, self.logger,
-        )
-        if deliver is not None:
-            deliver()
-        if scanner is not None:
-            self.__wake_native_active_scan(scanner)
-
-    @contextmanager
-
-    def __try_placement_commit(self) -> Iterator[Optional[_PlacementControls]]:
-        with defer_lock_observations(), self.__persist.try_state_transaction() as acquired, ExitStack() as held:
-            if not acquired:
-                yield None
-                return
-            for lock in (self.__work_state_lock, self._path_pair_refresh.lock, self.__command_flow_lock,
-                         self.__command_queue.mutex, self._move_attempts.lock):
-                if not lock.acquire(blocking=False):
-                    yield None
-                    return
-                held.callback(lock.release)
-            processes = self.__command_processes
-            yield _PlacementControls(self.__command_queue.queue, processes, processes.admissions.parked_commands(),
-                                     self.__is_explicitly_stopped)
-
-    def __try_native_publication_commit(
-            self, attempt: NativeChildAttempt[_NativeChildAuthority], expected: child_placement.NativePlacementPublication,
-    ) -> NativeChildStep:
-        with self.__try_placement_commit() as controls:
-            if controls is None:
-                return NativeChildStep.WAITING
-            scope = attempt.scope
-            pair = self.__get_path_pair(scope.pair_id)
-            runtime = NativeChildRuntime(self._placement_paths.config, getattr(pair, "remote_path", None),
-                                         self._placement_paths.stage(scope.pair_id), getattr(pair, "local_path", None))
-            current = child_placement.NativePublicationState(
-                runtime, self.__local_scan_process, self._move_attempts.entries.get(scope.file_id),
-                bool(getattr(pair, "enabled", False)), scope.file_id in getattr(self, "_Controller__folder_writes", ()),
+    @cached_property
+    def native_recovery(self) -> NativeRecovery:
+        def retire_folder(attempt: NativeChildAttempt, prior: tuple[str, str]) -> bool:
+            return self._folder_write_scheduling().park_native_retirement(
+                attempt, prior, refresh=self._path_pair_refresh, endpoint=lambda: self._folder_resume().endpoint(),
             )
-            return expected.commit(attempt, self.__native_children, self.__persist, current, controls,
-                                   self.download_history.backfill)
 
-    def __native_settlement(self, attempt: NativeChildAttempt, runtime: NativeChildRuntime,
-                            scan: child_placement.NativeChildScanPublication,
-                            publications: list[Callable[[], None]] | None) -> NativeChildStep:
-        settlement = NativeSettlement(
-            self.__native_children, self.placement_continuity.copies, self.__persist, self._path_pair_refresh.lock,
-            lambda: self._path_pair_refresh.requested,
-            lambda key: key in getattr(self, "_Controller__folder_writes", ()),
-            self._reserve_move_attempt, self.__publish_anchored_child, self.__record_staging_child_result,
-            self._placement_fence, self.__placement_controls,
-            partial(
-                self._folder_write_scheduling().park_native_retirement,
-                refresh=self._path_pair_refresh, endpoint=lambda: self._folder_resume().endpoint(),
+        return NativeRecovery(
+            self.stage_execution, self.placement_authority,
+            NativeDirectoryEffects(self.placement_projection, self.events.command, self.queue_events.callback),
+            NativeRecoveryMarkers(
+                lambda key: key in getattr(self, "_Controller__folder_writes", ()),
+                retire_folder, lambda file_id: self.download_history.backfill(file_id),
+                lambda *args, **kwargs: self.child_results.settle(*args, **kwargs),
             ),
-            self.__try_native_publication_commit, self.__project_native_directory_completion,
-            lambda: partial(self.__wake_native_active_scan, self.__active_scan_process), self.logger,
-        )
-        return settlement.advance(attempt, runtime, scan, publications)
-
-    def __project_native_directory_completion(self, attempt: NativeChildAttempt) -> Callable[[], None]:
-        scope = attempt.scope
-        file_id = scope.file_id
-        live_retry = attempt.directory_command is not None
-        project = attempt.take_projection()
-        root_file = None
-        if project or live_retry:
-            try:
-                root_file = self.__model.get_file(file_id)
-            except ModelError:
-                root_file = None
-            if root_file is None:
-                root_file = ModelFile(scope.root, True)
-                root_file.path_pair_id = scope.pair_id
-            if project:
-                self._clear_move_retry_state(file_id)
-                self._command_completions().publish_placement(
-                    root_file, PlacementCompletion.durable_publication(project_history=live_retry),
-                )
-        # The Local scan accepts this root after handoff finishes its invalidation.
-        scanner = self.__active_scan_process if project else None
-        return partial(self.__finish_native_directory_effects, attempt, scanner, root_file)
-
-    def __publish_anchored_child(
-            self, scope: NativeChildScope | PlacementCommandScope,
-            paths: tuple[str, str, str, str], boundary: _ChildPublicationBoundary, *, owner: str | None = None,
-    ) -> MoveFromStagingResult:
-        return self.__move_from_staging(
-            scope.child, scope.pair_id, anchored_paths=paths,
-            automatic_move_boundary=boundary, retirement_journal_enabled=False, observation_owner=owner,
         )
 
     def __prepare_collision_claim(
@@ -2001,7 +1666,7 @@ class Controller:
     def _collision_gate(self) -> CollisionPreparationGate:
         return CollisionPreparationGate(
             self._collisions, self.__command_queue, self.__persist.state_transaction, self.__work_state_lock,
-            self._path_pair_refresh.lock, lambda: self._path_pair_refresh.requested, self.__placement_controls,
+            self._path_pair_refresh.lock, lambda: self._path_pair_refresh.requested, self.placement_authority.controls,
             self.__retry_first_claim_membership, self.retry_collision.current, self.queue_collision.current,
             lambda owner: owner.begin_invalidation(
                 getattr(self.__local_scan_process, "generation", None),
@@ -2061,7 +1726,7 @@ class Controller:
         remote_identity = self.__model_builder.get_remote_resume_source_identity(child_name, path_pair_id)
         if remote_identity is None:
             return None
-        epochs = self.__placement_epochs(ModelFile.build_file_id(root_name, path_pair_id),
+        epochs = self.placement_authority.epochs(ModelFile.build_file_id(root_name, path_pair_id),
                                          ModelFile.build_file_id(child_name, path_pair_id))
         return child_placement.ChildPlacementSource(
             remote_identity, epochs, self._path_pair_refresh.generation,
@@ -2073,9 +1738,9 @@ class Controller:
             self.__native_children, self.placement_continuity.copies, self.__child_retries, self.__model_builder,
             self.__is_explicitly_stopped, self._child_placement_source_proof, lambda offer: self._resume_proof().authorize(offer),
             self._reserve_move_attempt, self._release_move_attempt, lambda: self._placement_paths,
-            self._placement_fence,
+            self.placement_authority.fence,
             lambda: (self.__local_scan_process, getattr(self, "_Controller__progressive_local_scan_state", None)),
-            self.__publish_anchored_child, self.wake_process, self.__record_staging_child_result,
+            self.stage_execution.anchored, self.wake_process, lambda *args, **kwargs: self.child_results.settle(*args, **kwargs),
         )
 
     def _finalize_staging_child(
@@ -2090,18 +1755,15 @@ class Controller:
             defer_completed_scan=defer_completed_scan, batch_authority_current=batch_authority_current,
         )
 
-    def __record_staging_child_result(
-            self, scope: NativeChildScope | PlacementCommandScope, child_file_id: str, result: MoveFromStagingResult,
-            *, resume: ChildResume | None = None, request_active_scan: bool = True,
-    ) -> None:
-        results = ChildResults(
+    @property
+    def child_results(self) -> ChildResults:
+        return ChildResults(
             self.__child_retries, self.__child_resumes, self.__persist, self.download_history.complete_root,
             self.__model_builder, self._final_moves.awaiting_active_scan, self.final_publication.publish,
             self.final_publication.record, self.__pending_queues,
             self.final_publication.sync_markers, getattr(self.__context, "breadcrumb_trace", None),
             self._final_moves.published,
         )
-        results.settle(scope, child_file_id, result, resume=resume, request_active_scan=request_active_scan)
 
     def _command_completions(self) -> CommandCompletions:
         updater = getattr(self, "_Controller__updater", None)
@@ -2140,8 +1802,8 @@ class Controller:
                 self.pair_activity.busy_ids,
                 self.scans.proof, self.scans.has_proof,
                 self.scans.reconciled, self.__resolve_safe_final_move_paths,
-                self._placement_fence, self.__try_placement_commit,
-                self.__collision_move_relative_paths,
+                self.placement_authority.fence, self.placement_authority.try_commit,
+                self.stage_execution.collision_paths,
                 self.__prepare_collision_claim, self.__start_collision_terminal, self.__move_from_staging,
                 self.retry_collision.confirmed, self.download_history.completed, self.__uses_async_lftp_owner,
                 self.retry_observations.claim,
@@ -2211,7 +1873,7 @@ class Controller:
             DeleteEffects(
                 self.events.command, self.transfer_lifecycle.advance, self.scans.reconciled,
                 self._has_active_collision_comparison, self.pair_activity.busy_ids,
-                self.transfer_authority.lifecycle_token, self._placement_fence, self.queue_command, self.transfer_authority.remote_delete_eligible,
+                self.transfer_authority.lifecycle_token, self.placement_authority.fence, self.queue_command, self.transfer_authority.remote_delete_eligible,
             ), self.__MAX_MOVE_FAILURES, self.logger,
         )
 
@@ -2273,7 +1935,7 @@ class Controller:
             self._path_pair_refresh,
             partial(owns_completion_publication, self._pending_completions, self.__pending_completion_progress),
             self._queue_collision_admission, self.__queue_staging_plan, self.__queue_staging_dispatch_current,
-            self._placement_fence, self.__publish_accepted_queue, self.__rollback_queue_dispatch,
+            self.placement_authority.fence, self.__publish_accepted_queue, self.__rollback_queue_dispatch,
         )
 
     def _queue_collision_admission(self) -> QueueCollisionAdmission:
@@ -2422,7 +2084,7 @@ class Controller:
                                  self.__command_processes.admissions, self._auxiliary.starts,
                                  self.command_targets.resolve, lambda: self.__model.structure_generation,
                                  self._pair_work, self._collisions,
-                                 self.__command_placement_blocked, self._has_active_collision_comparison,
+                                 self.native_recovery.blocks_command, self._has_active_collision_comparison,
                                  getattr(self, "_Controller__folder_writes", None))
             retry = self.__retry_moves
             writes = self._folder_command_writes()
@@ -2435,7 +2097,7 @@ class Controller:
                     writes.resume,
                     finish_queue=lambda launch, stopped, fail: self._queue_issuer(writes).finish(launch, stopped, fail),
                     finish_stop=lambda launch, stopped, fail: self._stop_execution().finish(launch, stopped, fail),
-                    native_failure=self.__defer_native_directory_reply,
+                    native_failure=self.native_recovery.effects.defer,
                 ),
                 reconcile_pending=partial(retire_missing_queue_dispatches, self.__pending_queues, self.__model,
                                           self.queue_events.trace(), self.events.flow),
@@ -2603,7 +2265,6 @@ class Controller:
 
     _Controller__get_path_pair = __get_path_pair
     _Controller__is_explicitly_stopped = __is_explicitly_stopped
-    _Controller__move_from_staging = __move_from_staging
 
     def _Controller__queue_delete_local_process(self, file, post_callback):
         return self._delete_execution().queue_auto_purge(file, post_callback)

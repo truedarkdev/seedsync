@@ -156,8 +156,11 @@ class AutomaticCopyPlacement:
         if relative != os.path.relpath(destination, os.path.realpath(final_root)) or \
                 relative.split(os.sep, 1)[0] != self._name:
             return None
-        # A standalone regular file uses its existing direct publication path.
-        if not (stat.S_ISDIR(source_kind) if relative == self._name else self._directory):
+        if relative == self._name:
+            matches_root = stat.S_ISDIR(source_kind) if self._directory else stat.S_ISREG(source_kind)
+            if not matches_root:
+                return None
+        elif not self._directory:
             return None
         source_parent, destination_parent = os.path.dirname(source), os.path.dirname(destination)
         if os.path.realpath(source_parent) != source_parent or os.path.realpath(destination_parent) != destination_parent:
@@ -343,6 +346,10 @@ class MoveCopyOwnership:
             return None
         return MoveCopyAttempt(pair.for_child(pair_id, folder, native=native), target,
                                lambda: self._pairs.get(pair_id) is pair)
+
+    def owns_regular(self, pair_id: str | None, target: str) -> bool:
+        pair = self._pairs.get(pair_id)
+        return pair is not None and pair.primary.owns_target(target)
 
     def has_current_root(self, pair_id: str, target: str,
                          binding: tuple[object, ...], source: tuple[object, ...]) -> bool:

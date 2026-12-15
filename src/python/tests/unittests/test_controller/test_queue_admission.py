@@ -233,7 +233,7 @@ def test_collision_admission_retains_a_wait_and_retires_only_the_exact_failed_ca
     retire = authority["retire"]
     authority["preflight"].return_value = ("deferred", "test", intent, None)
     assert turn.admit(**authority) is None
-    assert trace.record.call_args.args[-1]["outcome"] == "deferred"
+    assert trace.decision.call_args.args[2:] == ("deferred", "test")
     assert owner[file.file_id] is intent
     retire.assert_not_called()
 
@@ -244,14 +244,14 @@ def test_collision_admission_retains_a_wait_and_retires_only_the_exact_failed_ca
         return "reject", "test", intent, None
 
     result = turn.admit(**dict(authority, intent=intent, preflight=replace_before_refusal))
-    assert result.status == 409 and trace.record.call_args.args[-1]["intent_retired"] is False
+    assert result.status == 409 and trace.decision.call_args.kwargs["intent_retired"] is False
     retire.assert_called_once_with(None, "test")
     assert owner[file.file_id] is replacement
 
     owner.retain(intent)
     authority["preflight"].return_value = ("reject", "test", intent, None)
     assert turn.admit(**dict(authority, intent=intent)).status == 409
-    assert trace.record.call_args.args[-1]["intent_retired"] is True
+    assert trace.decision.call_args.kwargs["intent_retired"] is True
     assert retire.call_args.args == (intent, "test")
     refreshed = QueueCollisionObservation("absent", verified_file_id=file.file_id)
     authority["preflight"].return_value = ("clear", "test", intent, refreshed)

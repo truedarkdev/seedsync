@@ -9,6 +9,10 @@ from webtest import TestApp
 from common.breadcrumb_trace import opaque_trace_correlation
 from controller import Controller, ModelBuilder
 from controller.archive_trace import ArchiveTrace
+from controller.collision_work import CollisionWork
+from controller.controller_events import ControllerEvents
+from controller.lftp_status_intake import LftpStatusState
+from controller.native_child_placement import NativeChildRecovery
 from tests.integration.test_web.test_web_app import BaseTestWebApp
 
 
@@ -21,6 +25,10 @@ class TestBreadcrumbTraceHandler(BaseTestWebApp):
         controller._Controller__archive_trace = ArchiveTrace(self.context.logger, "controller")
         controller._Controller__archive_trace.selector = None
         controller.logger = self.context.logger
+        controller._collisions = CollisionWork(lambda: None, controller.logger)
+        controller._Controller__native_children = NativeChildRecovery()
+        controller._lftp_status = LftpStatusState()
+        controller.events = ControllerEvents(lambda: self.context.breadcrumb_trace)
         return controller
 
     def _assert_retirement_event(
@@ -77,7 +85,7 @@ class TestBreadcrumbTraceHandler(BaseTestWebApp):
         Path(destination).write_bytes(b"complete")
 
         controller = self._make_move_probe()
-        result = controller._Controller__move_from_staging(
+        result = controller.stage_execution.move(
             name,
             anchored_paths=(staging_root, final_root, source, destination),
         )
@@ -108,7 +116,7 @@ class TestBreadcrumbTraceHandler(BaseTestWebApp):
         Path(destination).write_bytes(b"complete")
 
         controller = self._make_move_probe()
-        result = controller._Controller__move_from_staging(
+        result = controller.stage_execution.move(
             name,
             anchored_paths=(staging_root, final_root, source, destination),
         )

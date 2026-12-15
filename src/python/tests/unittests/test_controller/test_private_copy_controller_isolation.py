@@ -74,6 +74,7 @@ def _fixture_controller(tmp_path):
     controller._Controller__model = Model()
     controller._Controller__updater = ModelUpdater(controller)
     controller._Controller__updater.sync_persist_to_all_builders()
+    controller.process = lambda: controller.runtime_turn.run()
     return controller
 
 

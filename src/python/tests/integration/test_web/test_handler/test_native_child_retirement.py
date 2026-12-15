@@ -1111,6 +1111,7 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
         test_normal_retry_move_clears_only_proven_stale_folder_marker,
     )
     from controller.native_child_placement import NativeChildStep
+    from controller.placement_recovery import NativeRecovery
 
     make_temp = test_web_app.tempfile.mkdtemp
     native_rename = placement_publication.strict_placement_rename
@@ -1118,7 +1119,7 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
     native_fsync = os.fsync
     native_write = retirement_journal.write
     write_folder_intent = ControllerPersist.write_folder_intent
-    try_commit = Controller._Controller__try_native_publication_commit
+    try_commit = NativeRecovery.commit
     stage = sandbox / "stage-root" / "Already finalized"
     final = sandbox / "finalized-root" / stage.name
     scope = NativeChildScope(PAIR, stage.name)
@@ -1159,10 +1160,10 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
             os._exit(CRASH_EXIT)
         return written
 
-    def exit_after_native_commit(controller, attempt, expected):
-        result = try_commit(controller, attempt, expected)
+    def exit_after_native_commit(recovery, attempt, expected):
+        result = try_commit(recovery, attempt, expected)
         if phase == "after-native-commit" and attempt.scope == scope and result is NativeChildStep.PUBLISHED:
-            persist = controller._Controller__persist
+            persist = recovery.authority.persist
             assert attempt.has_projection() and attempt.directory_command is not None
             assert scope.file_id in persist.final_move_succeeded_file_names
             assert retirement_journal.read(str(marker))["phase"] == "settled"
@@ -1219,7 +1220,7 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
             patch.object(os, "rename", cut_at_owned_rename), \
             patch.object(retirement_journal, "write", exit_after_settled), \
             patch.object(ControllerPersist, "write_folder_intent", exit_after_retirement), \
-            patch.object(Controller, "_Controller__try_native_publication_commit", exit_after_native_commit), \
+            patch.object(NativeRecovery, "commit", exit_after_native_commit), \
             patch.object(os, "fsync", record_sync):
         case = (
             "held-native-payload-same-mount-final-proof-retirement-native-commit" if phase == "after-native-commit"
@@ -1482,7 +1483,7 @@ def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase, l
         controller._Controller__persist_controller_state = lambda: persist.to_file(persist_path)
     first_read, start_worker, committed = Event(), Event(), Event()
     prepare = retirement_journal.prepare_copy_recovery
-    commit = controller._Controller__commit_automatic_copy_recovery
+    commit = controller.copy_recovery.commit
     fsync = os.fsync
     settle = retirement_journal.PreparedCopyRecovery.settle
     replace_file = os.replace
@@ -1547,9 +1548,9 @@ def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase, l
         if revoking:
             crash("settled", completed=False)
 
-    with patch.object(controller, "_Controller__project_automatic_copy_recoveries", exit_before_projection), \
+    with patch.object(controller.copy_recovery, "project", exit_before_projection), \
             patch.object(retirement_journal, "prepare_copy_recovery", observe_prepare), \
-            patch.object(controller, "_Controller__commit_automatic_copy_recovery", observe_commit), \
+            patch.object(controller.copy_recovery, "commit", observe_commit), \
             patch.object(os, "fsync", sync_temporary), \
             patch.object(os, "replace", observe_revoke), \
             patch.object(retirement_journal.PreparedCopyRecovery, "settle", after_durable_settle):
@@ -1918,8 +1919,8 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
         builder.set_stopped_files(persist.stopped_file_names)
         builder.request_rebuild()
         if case == "settling-resume-owned":
-            commit = controller._Controller__commit_automatic_copy_recovery
-            with patch.object(controller, "_Controller__commit_automatic_copy_recovery", wraps=commit) as detached:
+            commit = controller.copy_recovery.commit
+            with patch.object(controller.copy_recovery, "commit", wraps=commit) as detached:
                 deadline = time.monotonic() + 4
                 while recovery_id not in persist.final_move_succeeded_file_names and time.monotonic() < deadline:
                     controller.process()
@@ -1986,7 +1987,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
             return
         if case.startswith(("completion-permit-", "settling-permit-")) or saved_intent_conflict:
             confirmation = retirement_journal.PreparedCopyRecovery.confirm
-            permit = controller._Controller__try_placement_commit
+            permit = controller.placement_authority.try_commit
             observed = {}
             permit_done = Event()
             final_walks = []
@@ -2023,7 +2024,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
 
             with patch.object(retirement_journal.PreparedCopyRecovery, "confirm", after_descendant_proof), \
                     patch.object(retirement_journal, "source_tree_snapshot", measure_final_walk), \
-                    patch.object(controller, "_Controller__try_placement_commit", observe_permit), \
+                    patch.object(controller.placement_authority, "try_commit", observe_permit), \
                     ThreadPoolExecutor(max_workers=1) as processing, ThreadPoolExecutor(max_workers=1) as http:
                 work = processing.submit(reach_recovery)
                 request = None
@@ -2061,10 +2062,9 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                         updater = controller._Controller__updater
                         scan_authority = updater.saved_folder_scan_authority(PAIR)
                         assert scan_authority is not None
-                        epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
                         parked_request = SavedFolderRequest(
                             saved_source, PAIR, identity, scan_authority, controller._path_pair_refresh.generation,
-                            epochs.get(recovery_id, 0),
+                            controller.transfer_lifecycle.epoch(recovery_id),
                         )
                         parked_command = Controller.Command(Controller.Command.Action.QUEUE, recovery_id,
                                                             origin="startup_recovery")
@@ -2158,16 +2158,16 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
             if parent_sync else nullcontext()
         committed = Event()
         projected = []
-        completion_commit = getattr(controller, "_Controller__commit_automatic_copy_recovery", None)
-        if completion_proof and completion_commit is not None:
+        completion_commit = controller.copy_recovery.commit
+        if completion_proof:
             def observed_completion(*args):
                 result = completion_commit(*args)
                 if result:
                     committed.set()
                 return result
 
-            monkeypatch.setattr(controller, "_Controller__commit_automatic_copy_recovery", observed_completion)
-            projection = controller._Controller__project_automatic_copy_recoveries
+            monkeypatch.setattr(controller.copy_recovery, "commit", observed_completion)
+            projection = controller.copy_recovery.project
 
             def observe_refresh_after_commit(publications):
                 owner = controller._Controller__settled_copies
@@ -2199,8 +2199,8 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                 assert controller.transfer_authority.current_final_publication(controller._Controller__model.get_file(recovery_id))
                 projected.append(generation)
 
-            monkeypatch.setattr(controller, "_Controller__project_automatic_copy_recoveries", observe_refresh_after_commit)
-            monkeypatch.setattr(controller, "_Controller__replace_path_pair_runtime", lambda: None)
+            monkeypatch.setattr(controller.copy_recovery, "project", observe_refresh_after_commit)
+            monkeypatch.setattr(controller.path_refresh, "replace", lambda: None)
         with patch.object(os, "scandir", held_final_recovery_read), patch.object(os, "fsync", held_marker_sync), \
                 patch.object(persist, "_prepare_file", held_state_preparation), \
                 patch.object(retirement_journal, "source_tree_snapshot", change_after_read), \

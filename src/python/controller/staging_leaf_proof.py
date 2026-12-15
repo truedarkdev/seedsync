@@ -6,7 +6,8 @@ from system import SystemFile
 
 from .effective_local_source import has_staging_descendant
 from .final_leaf_inventory import (
-    addressable_component, children_by_identity, exact_scan_name, matches_portable_final_identity,
+    addressable_component, children_by_identity, exact_scan_name, lookup_scan_child,
+    matches_portable_final_identity, resolve_scan_path,
 )
 from .queue_staging import QueueStagingLeaf
 
@@ -48,36 +49,6 @@ def _same_exact_name(remote: SystemFile, local: SystemFile) -> bool:
     return remote.name == local.name and exact_scan_name(remote) and exact_scan_name(local)
 
 
-def _lookup_child(node: SystemFile, name: str) -> tuple[SystemFile | None, bool]:
-    """Distinguish a missing child from an ambiguous name at one directory."""
-    if not node.is_dir:
-        return None, False
-    matches = (child for child in node.iter_children() if child.name == name)
-    child = next(matches, None)
-    if child is None:
-        return None, False
-    if not exact_scan_name(child) or next(matches, None) is not None:
-        return None, True
-    return child, False
-
-
-def resolve_scan_path(
-        root: SystemFile | None, parts: tuple[str, ...],
-) -> tuple[SystemFile | None, bool]:
-    """Resolve one exact path. The second value distinguishes proven absence from uncertainty."""
-    if root is None or not exact_scan_name(root) or not all(addressable_component(part) for part in parts):
-        return None, False
-    node = root
-    for part in parts:
-        if not node.is_dir:
-            return None, False
-        child, ambiguous = _lookup_child(node, part)
-        if child is None:
-            return None, not ambiguous
-        node = child
-    return node, True
-
-
 def remote_resume_identity(root: SystemFile | None, parts: tuple[str, ...]) -> tuple[int, int] | None:
     node, _ = resolve_scan_path(root, parts)
     if node is None or node.is_dir:
@@ -97,15 +68,15 @@ def staging_leaf_reason(
     ancestor_collision = False
     type_mismatch = False
     for part in relative_path.split("/"):
-        remote, _ = _lookup_child(remote, part)
+        remote, _ = lookup_scan_child(remote, part)
         if remote is None:
             return None
         if local is not None:
             type_mismatch |= not local.is_dir
             ancestor_collision |= local.has_staging_collision
-            local, ambiguous = _lookup_child(local, part)
+            local, ambiguous = lookup_scan_child(local, part)
             if ambiguous:
-                return None
+                return "collision"
     if remote.is_dir:
         return None
     if type_mismatch:
@@ -126,8 +97,7 @@ def _matching_staging_leaves(
 ) -> Iterator[tuple[str, SystemFile, SystemFile] | None]:
     """Yield candidate leaves and signal an unresolvable overlapping Stage path."""
     if not _same_exact_name(remote, local):
-        if _has_staging_payload(local):
-            yield None
+        yield None
         return
     if remote.is_dir != local.is_dir or local.has_staging_collision:
         return
@@ -141,10 +111,9 @@ def _matching_staging_leaves(
         if name not in local_children:
             continue
         remote_child, local_child = remote_children[name], local_children[name]
-        if local_child is None or (remote_child is None and _has_staging_payload(local_child)):
+        if remote_child is None or local_child is None:
             yield None
-        elif remote_child is not None:
-            assert local_child is not None
+        else:
             path = f"{relative}/{name}" if relative else name
             yield from _matching_staging_leaves(remote_child, local_child, path)
 
@@ -335,14 +304,15 @@ def staging_collision_paths(effective_root: SystemFile | None) -> tuple[str, ...
 
 
 def staging_collision_child(root: SystemFile | None, children: Sequence[str]) -> bool | None:
+    if (root is not None and not exact_scan_name(root)) or not all(addressable_component(part) for part in children):
+        return None
     current = root
     inherited = False
     for part in children:
         if current is None or not current.is_dir:
             return False
         inherited = inherited or current.has_staging_collision
-        matches = [child for child in current.iter_children() if child.name == part]
-        if len(matches) > 1:
+        current, ambiguous = lookup_scan_child(current, part)
+        if ambiguous:
             return None
-        current = matches[0] if matches else None
     return current is not None and not current.is_dir and (inherited or current.has_staging_collision)

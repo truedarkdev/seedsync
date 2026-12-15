@@ -324,7 +324,7 @@ class TestControllerHandler(BaseTestWebApp):
             self.assertIn(pending_file.file_id, controller._Controller__deferred_queue_intents)
 
     def test_full_scan_requires_admin_authentication(self):
-        self.controller.request_full_scan = MagicMock(return_value={
+        self.controller.scans.request_full_scan = MagicMock(return_value={
             "schema": "full_scan.v1",
             "accepted": True,
             "rejected": False,
@@ -341,7 +341,7 @@ class TestControllerHandler(BaseTestWebApp):
             "/server/command/full_scan", expect_errors=True,
         )
         self.assertEqual(401, response.status_int)
-        self.controller.request_full_scan.assert_not_called()
+        self.controller.scans.request_full_scan.assert_not_called()
 
         write_secret = self.auth_store.create_api_key("integration-write", ["write"])["secret"]
         write_app = TestApp(
@@ -352,7 +352,7 @@ class TestControllerHandler(BaseTestWebApp):
             "/server/command/full_scan", expect_errors=True,
         )
         self.assertEqual(403, response.status_int)
-        self.controller.request_full_scan.assert_not_called()
+        self.controller.scans.request_full_scan.assert_not_called()
 
     def test_full_scan_returns_fixed_authenticated_envelope(self):
         expected = {
@@ -365,14 +365,14 @@ class TestControllerHandler(BaseTestWebApp):
             "dispatch": "both",
             "reason": "enqueued",
         }
-        self.controller.request_full_scan = MagicMock(return_value=expected)
+        self.controller.scans.request_full_scan = MagicMock(return_value=expected)
 
         response = self.test_app.post("/server/command/full_scan")
 
         self.assertEqual(202, response.status_int)
         self.assertEqual("application/json", response.content_type)
         self.assertEqual(expected, response.json)
-        self.controller.request_full_scan.assert_called_once_with()
+        self.controller.scans.request_full_scan.assert_called_once_with()
 
     def test_full_scan_rejects_inconsistent_success_envelopes(self):
         base = {
@@ -393,7 +393,7 @@ class TestControllerHandler(BaseTestWebApp):
             with self.subTest(field=field):
                 envelope = dict(base)
                 envelope[field] = value
-                self.controller.request_full_scan = MagicMock(return_value=envelope)
+                self.controller.scans.request_full_scan = MagicMock(return_value=envelope)
                 response = self.test_app.post(
                     "/server/command/full_scan", expect_errors=True,
                 )
@@ -411,7 +411,7 @@ class TestControllerHandler(BaseTestWebApp):
             "dispatch": "local",
             "reason": "partial_dispatch",
         }
-        self.controller.request_full_scan = MagicMock(return_value=expected)
+        self.controller.scans.request_full_scan = MagicMock(return_value=expected)
 
         response = self.test_app.post(
             "/server/command/full_scan", expect_errors=True,
@@ -422,7 +422,7 @@ class TestControllerHandler(BaseTestWebApp):
         self.assertEqual(set(expected), set(response.json))
         self.assertEqual(expected, response.json)
         self.assertNotIn("private", response.text)
-        self.controller.request_full_scan.assert_called_once_with()
+        self.controller.scans.request_full_scan.assert_called_once_with()
 
     def test_full_scan_gate_off_returns_fixed_rejection_envelope(self):
         expected = {
@@ -435,7 +435,7 @@ class TestControllerHandler(BaseTestWebApp):
             "dispatch": "none",
             "reason": "debug_gate_off",
         }
-        self.controller.request_full_scan = MagicMock(return_value=expected)
+        self.controller.scans.request_full_scan = MagicMock(return_value=expected)
 
         with patch.dict("os.environ", {"INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS": "599"}):
             response = self.test_app.post(
@@ -453,7 +453,7 @@ class TestControllerHandler(BaseTestWebApp):
         )
         self.assertEqual(expected, response.json)
         self.assertNotIn("private", response.text)
-        self.controller.request_full_scan.assert_called_once_with()
+        self.controller.scans.request_full_scan.assert_called_once_with()
 
     @staticmethod
     def __model_file(name: str, file_id: str, path_pair_id: str = None):

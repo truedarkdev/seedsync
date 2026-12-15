@@ -22,11 +22,11 @@ import pytest
 
 from common.path_pair import PathPair
 from controller import placement_publication
-from controller.command_completion import CommandCompletions
+from controller.command_completion import CompletionCustody
 from controller.retry_execution import RetryMoveExecution
 from controller.local_render_sources import remote_indicates_newer_content
 from controller import Controller, retirement_journal
-from controller import controller as controller_module
+from controller import retry_execution
 from controller import stage_publication
 from controller.controller_persist import ControllerPersist
 from controller.model_updater import _PendingCompletionPublication
@@ -618,16 +618,16 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             copy_namespace_hook = patch.object(placement_publication, "linux_mountinfo_mountpoints", mountpoints_after_copy)
         fallback_observations = []
         if peer_alias:
-            verify = controller_module.inspect_completed_root
+            verify = retry_execution.inspect_completed_root
 
             def observed_fallback(*args, **kwargs):
                 hold = controller._Controller__work_state_lock._hold
                 fallback_observations.append(hold is not None and hold.thread_id == get_ident())
                 return verify(*args, **kwargs)
 
-            inspect_hook = patch.object(controller_module, "inspect_completed_root", observed_fallback)
+            inspect_hook = patch.object(retry_execution, "inspect_completed_root", observed_fallback)
         if case == "owner-during-inspection":
-            verify = controller_module.inspect_completed_root
+            verify = retry_execution.inspect_completed_root
 
             def inspect_and_add_owner(*args, **kwargs):
                 proved = verify(*args, **kwargs)
@@ -635,12 +635,12 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 controller._pair_work.validating.add(child_id)
                 return proved
 
-            inspect_hook = patch.object(controller_module, "inspect_completed_root", inspect_and_add_owner)
+            inspect_hook = patch.object(retry_execution, "inspect_completed_root", inspect_and_add_owner)
         altered_after_proof = case in ("stop-after-proof", "refresh-after-proof", "stage-replaced-after-proof",
                                        "deadline-while-held", "shutdown-while-held")
         if altered_after_proof:
             verified, release = Event(), Event()
-            verify = controller_module.inspect_completed_root
+            verify = retry_execution.inspect_completed_root
 
             def held_receipt(*args, **kwargs):
                 proved = verify(*args, **kwargs)
@@ -649,7 +649,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 assert release.wait(5)
                 return proved
 
-            inspect_hook = patch.object(controller_module, "inspect_completed_root", held_receipt)
+            inspect_hook = patch.object(retry_execution, "inspect_completed_root", held_receipt)
         if case == "held-native-payload-manifest-replaced-scratch":
             prepare = MoveCopyAttempt.prepare
             replaced_scratch = Event()
@@ -1246,9 +1246,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 if resume_native_commit:
                     hold_native = patch.object(os, "lstat", hold_prepublication_final_stat)
                     if native_commit_busy or native_commit_busy_stale or native_commit_stop:
-                        try_native_commit = controller._Controller__try_native_publication_commit
+                        try_native_commit = controller.native_recovery.commit
                         commit_hook = patch.object(
-                            controller, "_Controller__try_native_publication_commit", observe_native_commit,
+                            controller.native_recovery, "commit", observe_native_commit,
                         )
                 elif hold_before_handoff:
                     hold_native = nullcontext()
@@ -1282,7 +1282,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         guards.enter_context(guard)
                     if retirement_granted and not retirement_stop:
                         runtime_refresh = guards.enter_context(patch.object(
-                            controller, "_Controller__replace_path_pair_runtime", return_value=None,
+                            controller.path_refresh, "replace", return_value=None,
                         ))
                         stage_hashes = tuple(hashlib.sha256((stage / "volume" / leaf).read_bytes()).digest()
                                              for leaf in ("one.bin", "two.bin"))
@@ -1627,7 +1627,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                     if cross_peer:
                                         # An unavailable later poll must not keep an admitted,
                                         # physically settled retirement blocking runtime refresh.
-                                        guards.enter_context(patch.object(CommandCompletions, "census_current", return_value=False,
+                                        guards.enter_context(patch.object(CompletionCustody, "census_current", return_value=False,
                                         ))
                             if retirement_stop or retirement_refresh:
                                 before = tuple(map(topology, observed_roots))
@@ -1848,7 +1848,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         recovery = controller._Controller__native_children
                         cleanup_deadline = time.monotonic() + 2
                         while recovery.find(file_id) is not None and time.monotonic() < cleanup_deadline:
-                            controller._Controller__recover_native_child_renames()
+                            controller.native_recovery.recover()
                             time.sleep(0.005)
                         assert recovery.find(file_id) is None
                         assert retirement_journal.native_pending_names(str(config / "settings.cfg")) == {}
@@ -2350,7 +2350,7 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
         scan_advanced = Event()
         selected_reads = []
         if case == "scan-advanced-at-publication":
-            current = controller_module.RootProof.is_current
+            current = retry_execution.RootProof.is_current
             controller_thread = get_ident()
 
             def advance_after_native_witness(receipt):
@@ -2363,7 +2363,7 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
                     scan_advanced.set()
                 return result
 
-            publication_check = patch.object(controller_module.RootProof, "is_current", advance_after_native_witness)
+            publication_check = patch.object(retry_execution.RootProof, "is_current", advance_after_native_witness)
         elif case == "overlap-during-selected-coverage":
             coverage = builder.has_complete_local_coverage
 
@@ -2377,9 +2377,9 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
                 return result
 
             publication_check = patch.object(builder, "has_complete_local_coverage", enqueue_overlap_after_coverage)
+        reader = type(controller.pair_activity)
         with publication_check, patch.object(
-                controller, "_Controller__path_pair_busy_file_ids_locked",
-                wraps=controller.pair_activity.busy_ids,
+                reader, "busy_ids", autospec=True, side_effect=reader.busy_ids,
         ) as owner_reads, ThreadPoolExecutor(max_workers=1) as requests:
             url = "/server/command/retry_move/Already%20finalized?" + urlencode({"file_id": file_id})
             retry = requests.submit(app.post, url, expect_errors=True)
@@ -2389,7 +2389,7 @@ def test_partial_local_scope_retains_selected_final_for_normal_retry(case, monke
         assert response.status_code == (200 if moved else 409)
         if case == "current":
             # One overlap scan to dispatch the proof and one to consume it.
-            assert sum(call.args == (pair, file_id) and "ignored_move_attempt" in call.kwargs
+            assert sum(call.args[1:] == (pair, file_id) and "ignored_move_attempt" in call.kwargs
                        for call in owner_reads.call_args_list) == 2
         if case == "scan-advanced-at-publication":
             assert scan_advanced.is_set()

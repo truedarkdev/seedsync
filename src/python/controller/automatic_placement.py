@@ -122,8 +122,10 @@ class _AutomaticMoveBoundary:
         paths = tuple(dict.fromkeys(path for path in (file.name, file.full_path) if isinstance(path, str) and path))
         identities = frozenset((file.file_id, *paths, *(ModelFile.build_file_id(path, pair_id) for path in paths)))
         scope = AutomaticPlacementScope(pair_id, paths, identities)
+        placement_authority = getattr(controller, "placement_authority", None)
+        command_controls = getattr(placement_authority, "commands_only", None)
         self.__publication_gate = AutomaticPublicationGate(
-            scope, file.name, self.__snapshot, refresh_lock, getattr(controller, "_placement_command_controls", None),
+            scope, file.name, self.__snapshot, refresh_lock, command_controls,
         )
 
     def __capture_authority(self) -> AutomaticPlacementAuthority:

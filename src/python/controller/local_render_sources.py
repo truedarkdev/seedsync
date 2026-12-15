@@ -158,9 +158,8 @@ class LocalRenderSources:
                 return evidence._replace(empty_stage_retention="selected")
             return evidence
 
-        # An empty Active Stage root cannot revoke current Final custody.
-        # The model can retain the admitted Local source while MIRROR has no
-        # counters, just as it can after the job retires.
+        # A retired job can retain the admitted Local source. A running
+        # mirror may still replace it, so require verified excluded leaves.
         if not (retain_final_for_model and pair_id is not None and existing.size > 0 and
                 active.is_dir and active.size == 0 and next(active.iter_children(), None) is None) or \
                 self.is_stopped(file_id, remote, existing, None):
@@ -172,10 +171,10 @@ class LocalRenderSources:
             status.file_id == file_id and status.path_pair_id == pair_id
             and status.type == LftpJobStatus.Type.MIRROR and status.state == LftpJobStatus.State.RUNNING
             and status.total_transfer_state.size_local is None and status.total_transfer_state.percent_local is None
-            and (not status.mirror_exclusion_patterns or bool(self.mirror_credit.running_bytes(
+            and self.mirror_credit.running_bytes(
                 file_id, remote, self.local.get(pair_id, file_id), active, status,
                 local_refreshing=False, verify_counterless=True,
-            )))
+            )
         ):
             return evidence._replace(empty_stage_retention="counterless_mirror")
         return evidence

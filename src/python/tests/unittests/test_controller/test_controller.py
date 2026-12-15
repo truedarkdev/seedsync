@@ -26,6 +26,8 @@ from controller.pair_work import PairWork
 from controller.root_move_retries import RootMoveRetries
 from controller.queue_admission import ChildQueueGuard, LftpQueueResult, QueuePublication, StagingQueueGuard
 from controller import private_observation
+from controller.placement_authority import PlacementCommands
+from controller.stage_execution import StageExecution
 from controller.placement_commands import PlacementCommandScope
 from contextlib import ExitStack, contextmanager, nullcontext
 import shutil
@@ -147,7 +149,11 @@ def _bind_automatic_placement_controls(controller):
     bind_automatic_placement_observation(controller)
     controller._Controller__command_processes = CommandProcesses(lambda: None, 1)
     controller._Controller__is_explicitly_stopped = lambda *_: False
-    controller._placement_command_controls = lambda: Controller._placement_command_controls(controller)
+    commands = PlacementCommands(
+        controller._Controller__command_queue, controller._Controller__command_processes,
+        controller._Controller__command_flow_lock, controller._Controller__is_explicitly_stopped,
+    )
+    controller.placement_authority = SimpleNamespace(commands_only=commands.controls)
 
 
 def _entry_retirement(controller, source, destination, roots):
@@ -166,7 +172,7 @@ def _resume_folder_commands(controller, fail):
         set(), set(), [], fail,
         finish_queue=controller._queue_issuer(writes).finish,
         finish_stop=controller._stop_execution().finish,
-        native_failure=controller._Controller__defer_native_directory_reply,
+        native_failure=controller.native_recovery.effects.defer,
     )
 
 
@@ -887,14 +893,14 @@ class TestController(unittest.TestCase):
         files = ModelFile("recovered", True), ModelFile("recovered", True)
         for file, pair in zip(files, ("selected", "peer")):
             file.path_pair_id = pair
-            fence = controller._placement_fence(PlacementCommandScope.retry(file.name, pair, (file.name,)))
+            fence = controller.placement_authority.fence(PlacementCommandScope.retry(file.name, pair, (file.name,)))
             self.assertTrue(owner.commit(persist, fence, datetime.now))
         controller._Controller__model.get_file.side_effect = {file.file_id: file for file in files}.__getitem__
         wake_generation = controller.process_wake_generation()
 
         with patch.object(CommandCompletions, "publish_placement") as project:
             publications = []
-            controller._Controller__project_automatic_copy_recoveries(publications)
+            controller.copy_recovery.project(publications)
             project.assert_called_once()
             self.assertIs(project.call_args.args[0], files[0])
             self.assertTrue(owner.projection_due)
@@ -903,7 +909,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(wake_generation + 1, controller.process_wake_generation())
 
             publications.clear()
-            controller._Controller__project_automatic_copy_recoveries(publications)
+            controller.copy_recovery.project(publications)
             self.assertEqual([call.args[0] for call in project.call_args_list], list(files))
             self.assertFalse(owner.projection_due)
             for publish in publications:
@@ -1993,15 +1999,23 @@ class TestController(unittest.TestCase):
         self.assertTrue(self.controller._Controller__submit_lftp_operation(
             "queue", backend, "sample", 1, diagnostic_recorder=recorder,
         ))
-        self.assertTrue(submitted.cancel())
+        with patch.object(self.controller, "wake_process") as wake:
+            self.assertTrue(submitted.cancel())
+            wake.assert_called_once_with()
         self.assertTrue(next(owner.operations()).future.cancelled())
         self.assertEqual([{"classification": "command_error"}], failures)
-        owner.begin_closing()
+        executor.submit.side_effect = RuntimeError("executor closed during submit")
         self.assertFalse(self.controller._Controller__submit_lftp_operation(
             "queue", backend, "sample", 2, diagnostic_recorder=recorder,
         ))
         self.assertEqual([{"classification": "command_error"}] * 2, failures)
-        executor.submit.assert_called_once()
+        owner.begin_closing()
+        self.assertFalse(self.controller._Controller__submit_lftp_operation(
+            "queue", backend, "sample", 3, diagnostic_recorder=recorder,
+        ))
+        self.assertEqual([{"classification": "command_error"}] * 3, failures)
+        self.assertEqual(2, executor.submit.call_count)
+        self.assertEqual(1, len(list(owner.operations())))
         backend.assert_not_called()
 
     def test_queue_executor_info_admission_does_not_wait_for_collector_retention_lock(self):
@@ -5414,6 +5428,21 @@ class TestController(unittest.TestCase):
         self.controller.runtime_turn.run()
         self.assertEqual([("reap", True), ("memory", True)], observed)
 
+    def test_controller_tick_continues_when_breadcrumb_sink_fails(self):
+        controller = self.controller
+        controller._shutdown.started = True
+        trace = BreadcrumbTraceCollector(lambda: True, policy={"default": "debug"})
+        controller._Controller__context.breadcrumb_trace = trace
+        controller._poll_trace.correlation = "lftp-poll:" + "a" * 16
+        update = controller._Controller__updater.update = MagicMock()
+        try:
+            with patch.object(trace, "record_progress_lineage", side_effect=RuntimeError("diagnostic sink failed")) as record:
+                controller.runtime_turn.run()
+            record.assert_called()
+            update.assert_called_once_with()
+        finally:
+            trace.close()
+
     def test_process_lineage_failure_preserves_update_and_original_error(self):
         self.controller._shutdown.started = True
         context = self.controller._Controller__context
@@ -7834,7 +7863,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_builder.build_model.return_value = MagicMock()
         self.controller._Controller__model.get_file_ids.return_value = {new_file.file_id}
         self.controller._Controller__model.get_file_names.return_value = {new_file.name}
-        self.controller._Controller__move_from_staging = MagicMock(
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED
         )
         diff_models.return_value = [
@@ -7869,7 +7899,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_builder.has_pending_active_transfer_delta.return_value = False
         self.controller._Controller__model_builder.has_only_pending_active_transfer_delta.return_value = False
         self.controller._Controller__model_builder.build_model.return_value = candidate
-        self.controller._Controller__move_from_staging = MagicMock(
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED
         )
         self.assertFalse(live.has_root_file(added_file.file_id))
@@ -7900,7 +7931,8 @@ class TestController(unittest.TestCase):
         new_model = Model()
         new_model.set_tree_file_count(2)
         self.controller._Controller__model_builder.build_model.return_value = new_model
-        self.controller._Controller__move_from_staging = MagicMock(
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED
         )
         self.controller.download_starts._entries[added_file.file_id] = DownloadStartLifecycleEntry(
@@ -8005,7 +8037,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__active_scanner = MultiPathActiveScanner({})
         self.controller._Controller__active_scanner.set_active_files = MagicMock()
-        self.controller._Controller__move_from_staging = MagicMock(
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED
         )
         self.controller._Controller__prev_downloading_file_names = {completion_entry}
@@ -8087,7 +8120,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scan_process.pop_latest_result.return_value = None
         self.controller._Controller__lftp.status.return_value = []
         self.controller._pending_completions = PendingCompletions({completion_entry})
-        self.controller._Controller__move_from_staging = MagicMock(
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(
             return_value=Controller.MoveFromStagingResult.FAILED
         )
         diff_models.side_effect = [
@@ -8428,7 +8462,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scan_process.pop_latest_result.return_value = None
         self.controller._Controller__lftp.status.return_value = []
         self.controller._pending_completions = PendingCompletions()
-        self.controller._Controller__move_from_staging = MagicMock(
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(
             return_value=Controller.MoveFromStagingResult.FAILED
         )
         diff_models.side_effect = [
@@ -8553,7 +8588,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scan_process.pop_latest_result.return_value = None
         self.controller._Controller__lftp.status.return_value = []
         self.controller._pending_completions = PendingCompletions()
-        self.controller._Controller__move_from_staging = MagicMock(
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED
         )
         self.controller._Controller__update_model()
@@ -8648,7 +8684,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scan_process.pop_latest_result.return_value = None
         self.controller._Controller__lftp.status.return_value = []
         self.controller._pending_completions = PendingCompletions()
-        self.controller._Controller__move_from_staging = MagicMock(
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED
         )
         self.controller._Controller__update_model()
@@ -8725,7 +8762,8 @@ class TestController(unittest.TestCase):
         self.controller.clear_extracted_marker = MagicMock()
         move_snapshots = []
 
-        def move_from_staging(name, path_pair_id):
+        def move_from_staging(name, path_pair_id, boundary):
+            self.assertIsInstance(boundary, _AutomaticMoveBoundary)
             move_snapshots.append(
                 (
                     name,
@@ -8736,7 +8774,8 @@ class TestController(unittest.TestCase):
             )
             return Controller.MoveFromStagingResult.COMPLETED
 
-        self.controller._Controller__move_from_staging = MagicMock(side_effect=move_from_staging)
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(side_effect=move_from_staging)
         diff_models.return_value = [
             SimpleNamespace(
                 change=ModelDiff.Change.UPDATED,
@@ -8752,7 +8791,7 @@ class TestController(unittest.TestCase):
         self.assertEqual({peer_id: progress_floor}, self.controller._Controller__persist.display_progress_floors)
         self.assertEqual(set(), self.controller._pending_completions.snapshot().entries)
         self.controller.clear_extracted_marker.assert_called_once_with(terminal_file)
-        self.controller._Controller__move_from_staging.assert_called_once_with("movie.mkv", "movies")
+        self.controller.stage_execution.move_automatic.assert_called_once_with("movie.mkv", "movies", ANY)
         self.controller._Controller__model_builder.set_downloaded_files.assert_called_once_with({completion_file_id})
 
     @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
@@ -8799,7 +8838,8 @@ class TestController(unittest.TestCase):
             unrelated_marker,
         }
         self.controller.clear_extracted_marker = MagicMock()
-        self.controller._Controller__move_from_staging = MagicMock(
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(
             return_value=Controller.MoveFromStagingResult.FAILED
         )
         downloaded_file_snapshots = []
@@ -8821,7 +8861,7 @@ class TestController(unittest.TestCase):
             self.controller._Controller__persist.downloaded_file_names,
         )
         self.assertEqual({completion_entry}, self.controller._pending_completions.snapshot().entries)
-        self.controller._Controller__move_from_staging.assert_called_once_with("movie.mkv", "movies")
+        self.controller.stage_execution.move_automatic.assert_called_once_with("movie.mkv", "movies", ANY)
         self.assertEqual([], downloaded_file_snapshots)
         self.controller._Controller__local_scan_process.force_scan.assert_called_once_with("movies")
         self.controller.clear_extracted_marker.assert_not_called()
@@ -8856,7 +8896,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__active_scan_process.pop_latest_result.return_value = None
         self.controller._Controller__lftp.status.return_value = []
         self.controller.clear_extracted_marker = MagicMock()
-        self.controller._Controller__move_from_staging = MagicMock(
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(
             return_value=Controller.MoveFromStagingResult.FAILED
         )
         downloaded_file_snapshots = []
@@ -8875,7 +8916,7 @@ class TestController(unittest.TestCase):
 
         self.assertEqual(set(), self.controller._Controller__persist.downloaded_file_names)
         self.assertEqual({completion_entry}, self.controller._pending_completions.snapshot().entries)
-        self.controller._Controller__move_from_staging.assert_called_once_with("movie.mkv", "movies")
+        self.controller.stage_execution.move_automatic.assert_called_once_with("movie.mkv", "movies", ANY)
         self.assertEqual([], downloaded_file_snapshots)
         self.controller._Controller__local_scan_process.force_scan.assert_called_once_with("movies")
         self.controller.clear_extracted_marker.assert_not_called()
@@ -12692,7 +12733,7 @@ class TestController(unittest.TestCase):
                 self.assertIsNotNone(recovery.find(child.file_id))
                 deadline = time.monotonic() + 3
                 while recovery.find(child.file_id) is not None and time.monotonic() < deadline:
-                    controller._Controller__recover_native_child_renames()
+                    controller.native_recovery.recover()
                     time.sleep(0.005)
 
                 self.assertIsNone(recovery.find(child.file_id))
@@ -14713,6 +14754,81 @@ class TestController(unittest.TestCase):
             done, _ = wait((preparation.future,), timeout=2)
             self.assertEqual({preparation.future}, done)
             self.controller._Controller__process_commands()
+
+    @patch("controller.command_cleanup.DeleteLocalProcess")
+    def test_absence_repair_rechecks_storage_after_saving_restart_record(self, delete_process):
+        self._exercise_absence_repair(delete_process, "restored")
+
+    @patch("controller.command_cleanup.DeleteLocalProcess")
+    def test_absence_repair_preserves_resume_for_periodic_save_after_restore_failure(self, delete_process):
+        self._exercise_absence_repair(delete_process, "restore_failed")
+
+    @patch("controller.command_cleanup.DeleteLocalProcess")
+    def test_absence_repair_revokes_record_when_targets_remain_absent(self, delete_process):
+        self._exercise_absence_repair(delete_process, "absent")
+
+    def _exercise_absence_repair(self, delete_process, outcome):
+        with tempfile.TemporaryDirectory() as work:
+            file = self._prepare_absent_terminal_move_delete()
+            controller = self.controller
+            stage, final = Path(work, "stage"), Path(work, "final")
+            stage.mkdir()
+            final.mkdir()
+            controller._Controller__path_pairs_by_id[file.path_pair_id].local_path = str(final)
+            controller._Controller__path_pair_staging_paths = {file.path_pair_id: str(stage)}
+            state = Path(work, "state.json")
+            identity = ("a" * 64, "b" * 64)
+            persist = ControllerPersist()
+            persist.folder_resume_intents = {file.file_id: identity}
+            persist.move_failure_counts = {file.file_id: 4}
+            controller._Controller__persist = persist
+            controller._Controller__persist_controller_path = str(state)
+            persist.to_file(str(state))
+            payload = stage / file.name / "restored.bin"
+            writes = []
+
+            def replace(source, target):
+                if outcome == "restore_failed" and writes:
+                    raise OSError("writer unavailable")
+                self.assertEqual(state, Path(target))
+                os.replace(source, target)
+                writes.append(dict(ControllerPersist.from_file(str(state)).folder_resume_intents))
+                if len(writes) == 1 and outcome != "absent":
+                    payload.parent.mkdir()
+                    payload.write_bytes(b"restored")
+
+            callback = MagicMock()
+            command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
+            command.add_callback(callback)
+            controller.queue_command(command)
+            # Inject behind the genuine state-file replacement without affecting
+            # other OS writers, or bypassing the pre-replacement absence check.
+            with patch("controller.controller_persist.os", SimpleNamespace(path=os.path, replace=replace)):
+                self._settle_local_delete_preparation(command)
+            delete_process.assert_not_called()
+            self.assertEqual({}, writes[0])
+            if outcome == "absent":
+                callback.on_success.assert_called_once_with()
+                self.assertEqual([{}], writes)
+                self.assertFalse(persist.move_failure_counts)
+                self.assertFalse(ControllerPersist.from_file(str(state)).folder_resume_intents)
+                return
+            self.assertEqual(b"restored", payload.read_bytes())
+            failure = callback.on_failure.call_args
+            if outcome == "restore_failed":
+                # A subsequent periodic save must not reapply the unjoined removal.
+                persist.to_file(str(state))
+            reloaded = ControllerPersist.from_file(str(state))
+            self.assertEqual(
+                (0, 1, 503 if outcome == "restore_failed" else 409, True, True),
+                (callback.on_success.call_count, callback.on_failure.call_count, failure.args[1] if failure else None,
+                 file.file_id in persist.folder_resume_intents, file.file_id in reloaded.folder_resume_intents),
+            )
+            for recorded in (persist, reloaded):
+                self.assertEqual({file.file_id: identity}, recorded.folder_resume_intents)
+                self.assertEqual({file.file_id: 4}, recorded.move_failure_counts)
+                self.assertNotIn(file.file_id, recorded.stopped_file_names)
+            controller.validate_process.clear.assert_not_called()
 
     @patch("controller.command_cleanup.DeleteLocalProcess")
     def test_delete_local_explicitly_repairs_absent_terminal_move_failure_metadata(self, delete_local_process):
@@ -17090,8 +17206,9 @@ class TestController(unittest.TestCase):
 
             self.controller._Controller__staging_path = staging_root
             self.controller._Controller__legacy_local_path = final_root
-            self.controller._Controller__model_builder.is_remote_leaf_path.side_effect = \
-                lambda _file_id, relative_path: relative_path == "notes"
+            remote = SystemFile("movie.mkv", 1, True)
+            remote.add_child(SystemFile("notes", 1))
+            self.controller._Controller__model_builder.get_remote_source_root.return_value = remote
 
             result = self.controller._Controller__move_from_staging("movie.mkv")
 
@@ -17237,7 +17354,7 @@ class TestController(unittest.TestCase):
                         self.assertIsNotNone(native.find(child_id))
                         deadline = time.monotonic() + 3
                         while native.find(child_id) is not None and time.monotonic() < deadline:
-                            controller._Controller__recover_native_child_renames()
+                            controller.native_recovery.recover()
                             time.sleep(0.005)
                         self.assertIsNone(native.find(child_id))
                 if disappears:
@@ -17282,7 +17399,8 @@ class TestController(unittest.TestCase):
             self.controller._Controller__staging_path = staging_root
             self.controller._Controller__legacy_local_path = final_root
             self.controller._Controller__is_explicitly_stopped = MagicMock(return_value=False)
-            self.controller._Controller__move_from_staging = MagicMock(
+            self.controller.stage_execution = MagicMock()
+            self.controller.stage_execution.anchored = MagicMock(
                 return_value=Controller.MoveFromStagingResult.FAILED,
             )
             child_id = ModelFile.build_file_id("release/complete.bin", None)
@@ -17296,7 +17414,7 @@ class TestController(unittest.TestCase):
                 Controller.MoveFromStagingResult.DEFERRED,
                 self.controller._finalize_staging_child("release", "complete.bin"),
             )
-            self.controller._Controller__move_from_staging.assert_called_once()
+            self.controller.stage_execution.anchored.assert_called_once()
             self.assertNotIn("release", self.controller._Controller__persist.final_move_succeeded_file_names)
 
     @unittest.skipUnless(os.name == "posix" and os.path.isdir("/proc/self/fd"),
@@ -17805,7 +17923,7 @@ class TestController(unittest.TestCase):
         for pair, name in (("pair", "leaf"), ("pair", "leaf-two"), ("other", "leaf")):
             scope = PlacementCommandScope("folder", "folder/" + name, pair)
             for _ in range(4):
-                controller._Controller__record_staging_child_result(
+                controller.child_results.settle(
                     scope, ModelFile.build_file_id(scope.child, pair), Controller.MoveFromStagingResult.FAILED,
                 )
         controller._finalize_staging_child("folder", "leaf", "pair")
@@ -17909,7 +18027,8 @@ class TestController(unittest.TestCase):
             Path(os.path.join(staging_root, "release", "complete.bin")).write_bytes(b"staged")
             self.controller._Controller__staging_path = staging_root
             self.controller._Controller__legacy_local_path = final_root
-            self.controller._Controller__move_from_staging = MagicMock(side_effect=RuntimeError("generic failure"))
+            self.controller.stage_execution = MagicMock()
+            self.controller.stage_execution.anchored = MagicMock(side_effect=RuntimeError("generic failure"))
 
             result = self.controller._finalize_staging_child("release", "complete.bin")
 
@@ -17948,7 +18067,7 @@ class TestController(unittest.TestCase):
 
                 try:
                     with patch.object(child_placement, "open_parent", side_effect=open_parent), \
-                            patch.object(self.controller, "_Controller__move_from_staging", side_effect=interrupted) as move:
+                            patch.object(type(self.controller.stage_execution), "anchored", side_effect=interrupted) as move:
                         if phase == "open-final":
                             self.assertEqual(Controller.MoveFromStagingResult.FAILED,
                                              self.controller._finalize_staging_child("release", leaf_name))
@@ -18099,8 +18218,9 @@ class TestController(unittest.TestCase):
                 child_file.write("legitimate payload")
             self.controller._Controller__staging_path = staging_root
             self.controller._Controller__legacy_local_path = final_root
-            self.controller._Controller__model_builder.is_remote_leaf_path.side_effect = \
-                lambda _file_id, relative_path: relative_path == "notes.lftp"
+            remote = SystemFile("movie", 1, True)
+            remote.add_child(SystemFile("notes.lftp", 1))
+            self.controller._Controller__model_builder.get_remote_source_root.return_value = remote
 
             result = self.controller._Controller__move_from_staging("movie")
 
@@ -24212,7 +24332,8 @@ class TestController(unittest.TestCase):
             self.assertEqual(set(), controller._Controller__model.get_file_ids())
             self.assertFalse(controller.scans.reconciled(healthy_pair_id))
             self.assertFalse(controller.scans.reconciled(blocked_pair_id))
-            self.assertFalse(hasattr(controller, "_Controller__scan_authority_snapshot"))
+            self.assertEqual(0, controller.scan_authority.publication_id)
+            self.assertEqual("no_scan_event", controller.scan_authority.snapshot["reason"])
 
             remote_process.run_loop()
             blocked_root = os.path.normcase(os.path.abspath(os.path.join(blocked_final, "unreadable-root")))
@@ -27035,7 +27156,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__prev_downloading_file_names = {completion_entry}
         self._authorize_pending_move()
-        self.controller._Controller__move_from_staging = MagicMock(
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(
             side_effect=[Controller.MoveFromStagingResult.DEFERRED] +
                         [Controller.MoveFromStagingResult.FAILED] * 4
         )
@@ -27049,7 +27171,7 @@ class TestController(unittest.TestCase):
 
         self.controller._Controller__update_model()
         self.assertEqual(1, self.controller._Controller__persist.move_failure_counts[terminal.file_id])
-        self.assertEqual(2, self.controller._Controller__move_from_staging.call_count)
+        self.assertEqual(2, self.controller.stage_execution.move_automatic.call_count)
 
         observed_delays = []
         for expected_count in range(1, 5):
@@ -27072,7 +27194,7 @@ class TestController(unittest.TestCase):
                 )
 
         self.assertEqual([2, 10, 30], observed_delays)
-        self.assertEqual(5, self.controller._Controller__move_from_staging.call_count)
+        self.assertEqual(5, self.controller.stage_execution.move_automatic.call_count)
         self.assertNotIn(terminal.file_id, self.controller._root_retries.due)
 
     @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
@@ -27093,7 +27215,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__prev_downloading_file_names = {completion_entry}
         self._authorize_pending_move()
-        self.controller._Controller__move_from_staging = MagicMock(
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(
             return_value=Controller.MoveFromStagingResult.CONFLICT
         )
         diff_models.side_effect = [
@@ -27129,7 +27252,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.status.return_value = []
         self.controller._Controller__prev_downloading_file_names = {completion_entry}
         self._authorize_pending_move()
-        self.controller._Controller__move_from_staging = MagicMock(side_effect=[
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(side_effect=[
             Controller.MoveFromStagingResult.DEFERRED,
             Controller.MoveFromStagingResult.COMPLETED,
         ])
@@ -27178,13 +27302,14 @@ class TestController(unittest.TestCase):
         self.controller._pending_completions = PendingCompletions({pending_entry})
         self.controller._Controller__persist.move_failure_counts = {release_id: 1}
         self.controller._root_retries.deferred.add(release_id)
-        self.controller._Controller__move_from_staging = MagicMock(
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED
         )
 
         self.controller._Controller__update_model()
 
-        self.controller._Controller__move_from_staging.assert_not_called()
+        self.controller.stage_execution.move_automatic.assert_not_called()
         self.assertEqual({pending_entry}, self.controller._pending_completions.snapshot().entries)
         self.assertEqual({release_id: 1}, self.controller._Controller__persist.move_failure_counts)
         self.assertIn(release_id, self.controller._root_retries.deferred)
@@ -27195,7 +27320,7 @@ class TestController(unittest.TestCase):
         builder.set_active_files([active_clean])
         builder.request_rebuild()
         self.controller._Controller__update_model()
-        self.controller._Controller__move_from_staging.assert_called_once_with("release", None)
+        self.controller.stage_execution.move_automatic.assert_called_once_with("release", None, ANY)
         self.assertEqual(set(), self.controller._pending_completions.snapshot().entries)
         self.assertEqual({}, self.controller._Controller__persist.move_failure_counts)
         self.assertNotIn(release_id, self.controller._root_retries.deferred)
@@ -27547,7 +27672,8 @@ class TestController(unittest.TestCase):
                     release_id: initial_count,
                 }
                 self.controller._root_retries.deferred = {release_id}
-                self.controller._Controller__move_from_staging = MagicMock(
+                self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+                self.controller.stage_execution.move_automatic = MagicMock(
                     side_effect=[
                         Controller.MoveFromStagingResult.DEFERRED,
                         Controller.MoveFromStagingResult.DEFERRED,
@@ -27560,8 +27686,8 @@ class TestController(unittest.TestCase):
                 # unhealthy -> fresh-healthy status edge.
                 builder.request_rebuild()
                 ModelUpdater(self.controller).update()
-                self.controller._Controller__move_from_staging.assert_called_once_with(
-                    "release", None,
+                self.controller.stage_execution.move_automatic.assert_called_once_with(
+                    "release", None, ANY,
                 )
                 self.assertIn(pending_entry, self.controller._pending_completions.snapshot().entries)
 
@@ -27570,14 +27696,14 @@ class TestController(unittest.TestCase):
                 self.controller._lftp_status.next_poll_at = datetime.now() - timedelta(seconds=1)
                 ModelUpdater(self.controller).update()
 
-                self.assertEqual(2, self.controller._Controller__move_from_staging.call_count)
+                self.assertEqual(2, self.controller.stage_execution.move_automatic.call_count)
                 self.assertIn(pending_entry, self.controller._pending_completions.snapshot().entries)
 
                 # A tick without a new retry or authority edge keeps the
                 # same deferred transaction pending.
                 self.controller._lftp_status.next_poll_at = datetime.now() + timedelta(seconds=10)
                 ModelUpdater(self.controller).update()
-                self.assertEqual(2, self.controller._Controller__move_from_staging.call_count)
+                self.assertEqual(2, self.controller.stage_execution.move_automatic.call_count)
 
                 # A meaningful explicit rebuild still permits the pending
                 # move to succeed, which clears the lifecycle marker and
@@ -27585,7 +27711,7 @@ class TestController(unittest.TestCase):
                 builder.request_rebuild()
                 ModelUpdater(self.controller).update()
 
-                self.assertEqual(3, self.controller._Controller__move_from_staging.call_count)
+                self.assertEqual(3, self.controller.stage_execution.move_automatic.call_count)
                 self.assertNotIn(pending_entry, self.controller._pending_completions.snapshot().entries)
                 self.assertNotIn(release_id, self.controller._Controller__persist.move_failure_counts)
                 self.assertNotIn(release_id, self.controller._root_retries.deferred)
@@ -28285,7 +28411,8 @@ class TestController(unittest.TestCase):
         self.controller._Controller__local_scan_process.pop_latest_result.return_value = None
         self.controller._Controller__active_scan_process.pop_latest_result.return_value = None
         self.controller._Controller__lftp.status.return_value = []
-        self.controller._Controller__move_from_staging = MagicMock(
+        self.controller.stage_execution = MagicMock(spec=StageExecution, wraps=self.controller.stage_execution)
+        self.controller.stage_execution.move_automatic = MagicMock(
             return_value=Controller.MoveFromStagingResult.ALREADY_COMPLETED
         )
         diff_models.return_value = [SimpleNamespace(
@@ -28568,6 +28695,21 @@ class TestController(unittest.TestCase):
         Path(stage.name, remote_file.name + ".lftp").write_bytes(b"partial")
         self.controller._Controller__staging_path = stage.name
         self.controller._Controller__recover_interrupted_downloads([remote_file])
+
+    def test_recovery_submission_error_releases_its_pending_dispatch(self):
+        controller = self.controller
+        controller._Controller__persist.downloaded_file_names = set()
+        controller._Controller__lftp.backend_name = "lftp"
+        remote = SimpleNamespace(name="movie.bin", path_pair_id=None, is_dir=False)
+        file_id = ModelFile.build_file_id(remote.name, None)
+        with patch.object(controller, "_Controller__submit_lftp_operation",
+                          side_effect=LftpError("startup submission failed")) as submit:
+            self._recover_staged_temp_file(remote)
+
+        submit.assert_called_once()
+        self.assertNotIn(file_id, controller._pending_queue_attempts())
+        self.assertNotIn(file_id, controller._Controller__startup_recovery_owners)
+        controller._Controller__lftp.queue.assert_not_called()
 
     def test_recovery_queue_trace_correlates_serialization_dispatch_future_and_status(self):
         self.controller._Controller__persist.downloaded_file_names = set()

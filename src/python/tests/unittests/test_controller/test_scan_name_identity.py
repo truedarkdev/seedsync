@@ -5,6 +5,7 @@ import os
 import pytest
 
 from controller import ModelBuilder
+from controller.queue_admission import observe_queue_collision
 from controller.scan import LocalScanner, MultiPathLocalScanner
 from model import ModelFile
 
@@ -92,3 +93,53 @@ def test_collapsed_or_legacy_remote_root_cannot_authorize_resume(order):
     builder = ModelBuilder()
     builder.set_remote_files([SystemFile(SPELLING, 5, name_lossy=flag, mtime_ns=1) for flag in order])
     assert builder.get_remote_resume_source_identity(SPELLING, None) is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte filenames")
+@pytest.mark.parametrize("names", [(LOSSY,), (LOSSY, LITERAL), (LITERAL, LOSSY), (LITERAL,)])
+def test_queue_plan_distinguishes_ambiguous_remote_final_overlap_from_an_exact_peer(tmp_path, names):
+    remote, stage, final = (tmp_path / name for name in ("remote", "stage", "final"))
+    for root in (remote, stage, final):
+        (root / "folder").mkdir(parents=True)
+    for name in names:
+        _write(remote / "folder", name)
+    _write(final / "folder", LITERAL)
+    _write(remote / "folder", b"peer.bin")
+    _write(stage / "folder", b"peer.bin")
+    builder = ModelBuilder()
+    builder.set_remote_files(MultiPathLocalScanner([
+        LocalScanner(str(remote), path_pair_id="one", use_temp_file=False),
+    ]).scan())
+    builder.set_local_files(MultiPathLocalScanner([
+        LocalScanner(str(final), staging_path=str(stage), path_pair_id="one", use_temp_file=True),
+    ]).scan())
+    key = ModelFile.build_file_id("folder", "one")
+    complete = frozenset({"one"})
+    if names == (LITERAL,):
+        assert builder.get_queue_collision_source_identity(key, SPELLING, complete) == (
+            "file", 5, 1_700_000_000_000_000_000,
+        )
+        assert [leaf.relative_path for leaf in builder.get_queue_staging_leaves(key)] == ["peer.bin"]
+    else:
+        assert builder.get_queue_collision_source_identity(key, SPELLING, complete) == ("unknown", None, None)
+        assert builder.get_queue_staging_leaves(key) is None
+    assert builder.get_queue_collision_source_identity(key, "absent.bin", complete) == ("absent", None, None)
+    assert builder.get_finalizable_staging_leaf_candidates() == ((key, "peer.bin"),)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX byte filenames")
+@pytest.mark.parametrize("names", [(LOSSY,), (LITERAL, LOSSY), (LITERAL,)])
+def test_nested_queue_distinguishes_unknown_local_collision_from_absence(tmp_path, names):
+    builder, root = _scan(tmp_path, (LITERAL,), names)
+
+    def collision(name):
+        relative = "folder/" + name
+        file_id = ModelFile.build_file_id(relative, "one")
+        return observe_queue_collision(file_id, builder, name=relative, pair_id="one")
+
+    assert collision("absent.bin").state == "absent"
+    assert collision("peer.bin").state == "absent"
+    assert collision(SPELLING).state == ("absent" if names == (LITERAL,) else "unknown")
+    assert builder.get_finalizable_staging_leaf_candidate_reason(root, SPELLING) == (
+        "match" if names == (LITERAL,) else "collision"
+    )

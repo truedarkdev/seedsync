@@ -98,7 +98,7 @@ def test_scoped_projection_token_uses_the_captured_versions_outside_the_model_lo
         return "a" * 24
 
     with patch("controller.private_observation.terminal_target", return_value=(root.file_id, "pair-a", root.name)), \
-            patch("controller.controller.secrets.token_hex", side_effect=generate_token), \
+            patch("controller.model_query.secrets.token_hex", side_effect=generate_token), \
             patch("controller.private_observation.emit_terminal") as emit:
         result = fixture.controller.get_model_root_updates("pair-a", [root.file_id])
 

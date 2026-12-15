@@ -12,11 +12,11 @@ import unittest
 import shlex
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 from multiprocessing.process import BaseProcess
-from threading import Event
+from threading import Event, Thread
 from unittest.mock import MagicMock, PropertyMock, patch
 from urllib.parse import quote, urlencode
 from wsgiref.util import setup_testing_defaults
@@ -28,11 +28,11 @@ from webtest import TestApp as WebTestApp
 from common import Args, Config, Context, Status, overrides
 from common.breadcrumb_trace import BreadcrumbTraceCollector, opaque_trace_correlation
 from common.path_pair import PathPair, PathPairManager
-from controller import AutoQueuePersist, Controller, ControllerPersist, collision_claim, placement_publication
+from controller import AutoQueuePersist, Controller, ControllerJob, ControllerPersist, collision_claim, placement_publication
 from controller.folder_commands import FolderResumeStore
 from controller.folder_commands import FolderWriteAuthority
 from controller.queue_collision_admission import QueueCollisionAdmission
-from controller.controller import _LftpOperation
+from controller.controller import ControllerError, _LftpOperation
 from controller.model_query import model_scope_id
 from controller.delete.delete_process import DeleteLocalProcess
 from controller.queue_admission import StagingQueueGuard
@@ -1101,6 +1101,403 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertEqual(bytes([255]) * selected_size, selected_final.read_bytes())
             self.assertEqual(bytes([255]) * peer_size, peer_final.read_bytes())
 
+    def test_overdue_work_lock_reports_owner_and_refuses_authenticated_queue(self):
+        name, pair = "isolation-lock.bin", self.movies_pair_id
+        self._write_file(self.remote_movies, name, 1024)
+        self._allow_group_access(self.remote_movies)
+        self._start_controller()
+        controller = self.controller
+        self._process_until(lambda: controller.scans.reconciled(pair), "Queue scope did not reconcile")
+        app = self._authenticated_delete_app()
+        lock = controller._Controller__work_state_lock
+        entered, release, overdue = Event(), Event(), Event()
+        timestamps, contention, errors = {}, [], []
+
+        class OwnerLog(logging.Handler):
+            def emit(self, record):
+                message = record.getMessage()
+                if "hold_work_lock:" not in message or "lock=work_state" not in message:
+                    return
+                if "Controller lock contention" in message:
+                    contention.append(message)
+                elif record.levelno >= logging.ERROR and "exceeded hold limit" in message:
+                    errors.append(message)
+                    timestamps["overdue"] = time.monotonic()
+                    overdue.set()
+
+        def hold_work_lock():
+            with lock:
+                timestamps["held"] = time.monotonic()
+                entered.set()
+                release.wait(5)
+
+        log = OwnerLog()
+        self.logger.addHandler(log)
+        owner = Thread(target=hold_work_lock)
+        owner.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertFalse(lock.acquire(blocking=False))
+            self.assertTrue(overdue.wait(3), "Expected an overdue error before lock release")
+            self.assertGreaterEqual(timestamps["overdue"] - timestamps["held"], 1.0)
+            self.assertTrue(owner.is_alive() and not release.is_set())
+            self.assertEqual(1, len(errors))
+            self.assertTrue(any("wait_site=TestControllerMultiPath.test_overdue_work_lock_reports_owner" in message
+                                for message in contention))
+            query = urlencode({"file_id": ModelFile.build_file_id(name, pair), "path_pair_id": pair})
+            started = time.monotonic()
+            response = app.post(f"/server/command/queue/{name}?{query}", expect_errors=True)
+            refusal_seconds = time.monotonic() - started
+            self.assertEqual(503, response.status_int, response.text)
+            self.assertIn("Controller is busy", response.text)
+            self.assertLess(refusal_seconds, 1.0)
+            self.assertTrue(owner.is_alive() and controller._Controller__command_queue.empty())
+            print(f"R10 contended lock {contention!r}, overdue {errors!r}, refusal seconds {refusal_seconds:.4f}",
+                  flush=True)
+        finally:
+            release.set()
+            owner.join(2)
+            self.logger.removeHandler(log)
+
+    def test_isolation_while_selected_local_scan_reads(self):
+        self._exercise_isolation_hold("local")
+
+    def test_isolation_while_selected_remote_scan_request_is_live(self):
+        self._exercise_isolation_hold("remote")
+
+    @unittest.skipUnless(sys.platform == "linux" and os.path.ismount("/dev/shm"),
+                         "requires separate Stage and Final filesystems")
+    def test_isolation_while_selected_payload_copy_is_held(self):
+        self._exercise_isolation_hold("copy")
+
+    def _exercise_isolation_hold(self, phase):
+        pair, cross = self.movies_pair_id, self.tv_pair_id
+        same_name, cross_name = "isolation-same.bin", "isolation-cross.bin"
+        peers = ((pair, same_name), (cross, cross_name))
+        peer_size = 3 * 1024 * 1024
+        self._write_file(self.remote_movies, same_name, peer_size)
+        self._write_file(self.remote_tv, cross_name, peer_size)
+        selected = "isolation-copy.bin" if phase == "copy" else "isolation-wait"
+        selected_id = ModelFile.build_file_id(selected, pair)
+        selected_size = 256 * 1024
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_root_file = 2
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.lftp.num_max_parallel_downloads = 3
+        self.context.config.controller.interval_ms_local_scan = 10_000
+        self.context.config.controller.interval_ms_remote_scan = 10_000
+
+        if phase == "copy":
+            mounted_stage = tempfile.TemporaryDirectory(prefix="seedsync-isolation-", dir="/dev/shm")
+            self.addCleanup(mounted_stage.cleanup)
+            self.context.config.lftp.staging_path = mounted_stage.name
+            self.context.config.to_file(os.path.join(self.work_dir, "settings.cfg"))
+            self.assertNotEqual(os.stat(mounted_stage.name).st_dev, os.stat(self.local_movies).st_dev)
+            self._write_file(self.remote_movies, selected, selected_size)
+        else:
+            folder = Path(self.remote_movies, selected)
+            folder.mkdir()
+            self._write_file(folder, "payload.bin", selected_size)
+            # Present Final means the folder cannot take an absent-root shortcut.
+            Path(self.local_movies, selected).mkdir()
+        for remote in (self.remote_movies, self.remote_tv):
+            self._allow_group_access(remote)
+
+        held, release = Event(), Event()
+        timestamps, sends = {}, []
+        if phase == "remote":
+            guard = Path(self.temp_dir, "remote-read-guard")
+            guard.mkdir(mode=0o777)
+            guard.chmod(0o777)
+            request, entered, released, finished = (
+                guard / key for key in ("request", "entered", "released", "finished")
+            )
+            helper = Path(self.local_scanfs_path)
+            original = helper.read_text(encoding="utf-8").splitlines()[1:]
+            q = shlex.quote
+            helper.write_text(
+                "#!/bin/sh\n"
+                f"if [ -f {q(str(request))} ] && [ ! -e {q(str(entered))} ]; then\n"
+                '  for arg do\n'
+                f'    if [ "$arg" = {q(self.remote_movies)} ]; then\n'
+                f"      : > {q(str(entered))}\n"
+                "      ticks=0\n"
+                f"      while [ ! -f {q(str(released))} ] && [ \"$ticks\" -lt 400 ]; do\n"
+                "        sleep 0.02\n"
+                "        ticks=$((ticks + 1))\n"
+                "      done\n"
+                f"      : > {q(str(finished))}\n"
+                f"      [ -f {q(str(released))} ] || exit 75\n"
+                "    fi\n"
+                "  done\n"
+                "fi\n"
+                + "\n".join(original) + "\n",
+                encoding="utf-8",
+            )
+
+        self._start_controller()
+        controller = self.controller
+        self._process_until(lambda: all(controller.scans.reconciled(scope) for scope in (pair, cross)),
+                            "Both isolation pairs need initial current scans")
+        peer_targets = {
+            scope: (name, ModelFile.build_file_id(name, scope),
+                    Path(controller._placement_paths.stage(scope), name))
+            for scope, name in peers
+        }
+        selected_stage = Path(controller._placement_paths.stage(pair), selected)
+        app = self._authenticated_delete_app()
+        native_queue = Lftp.queue
+        native_copy = shutil.copyfile
+        native_status = Lftp.status
+        poll_shapes = {name: [] for _, name in peers}
+        queue_command = controller.queue_command
+        ingress, drive_stop = [], Event()
+        posts = {}
+
+        def observe_ingress(*args, **kwargs):
+            result = queue_command(*args, **kwargs)
+            ingress.append(time.monotonic())
+            return result
+
+        def drive():
+            while not drive_stop.is_set():
+                controller.process()
+                drive_stop.wait(0.01)
+
+        def copy_wait(condition, seconds):
+            deadline = time.monotonic() + seconds
+            while not condition() and time.monotonic() < deadline:
+                if driver.done():
+                    driver.result()
+                    self.fail("The only Controller loop ended early")
+                time.sleep(0.01)
+            return condition()
+
+        def post(scope, name, file_id, verb="queue"):
+            query = urlencode({"file_id": file_id, "path_pair_id": scope})
+            key = scope, name, verb
+            started = time.monotonic()
+            posts[key] = (started, None, None)
+            response = app.post(f"/server/command/{verb}/{quote(name)}?{query}", expect_errors=True)
+            posts[key] = (started, time.monotonic(), response.status_int)
+            return response
+
+        def observe_send(backend, name, is_dir, **kwargs):
+            if name in (selected, same_name, cross_name):
+                sends.append((name, kwargs.get("remote_base_dir_path"), time.monotonic()))
+            return native_queue(backend, name, is_dir, **kwargs)
+
+        def observe_status(backend, *args, **kwargs):
+            result = native_status(backend, *args, **kwargs)
+            for record in result or ():
+                if record.name not in poll_shapes:
+                    continue
+                samples = poll_shapes[record.name]
+                marks = (record.state.name, record.record_shape, record.record_field_presence)
+                if (not samples or marks != samples[-1][1:]) and len(samples) < 12:
+                    samples.append((time.monotonic(), *marks))
+            return result
+
+        def pause():
+            timestamps["hold"] = time.monotonic()
+            held.set()
+            self.assertTrue(release.wait(9), f"{phase} fixture hold expired")
+
+        def copy_source(src, dst, **kwargs):
+            if not held.is_set() and os.path.realpath(src) == str(selected_stage):
+                self.assertEqual(selected_size, selected_stage.stat().st_size)
+                pause()
+            return native_copy(src, dst, **kwargs)
+
+        observations = {scope: [] for scope in peer_targets}
+        model_timeline = {scope: [] for scope in peer_targets}
+        first_active = {}
+
+        def inspect_progress():
+            for scope, (_, file_id, target) in peer_targets.items():
+                response = app.get(f"/server/model/v1/pairs/{scope}/roots", expect_errors=True)
+                if response.status_int == 503:
+                    continue
+                self.assertEqual(200, response.status_int, response.text)
+                row = next(item for item in response.json["records"] if item["file_id"] == file_id)
+                state = row["state"]
+                model = (state, row["transferred_size"], row["display_transferred_size"],
+                         row["download_progress"], row["downloading_speed"])
+                now = time.monotonic()
+                if state == "downloading":
+                    first_active.setdefault(scope, now)
+                timeline = model_timeline[scope]
+                if (not timeline or timeline[-1][1:] != model) and len(timeline) < 32:
+                    timeline.append((now, *model))
+                try:
+                    count = target.read_bytes().count(b"\xff")
+                except FileNotFoundError:
+                    count = 0
+                samples = observations[scope]
+                # pget can preallocate the final file length. Count distinguishable source
+                # bytes on disk; capture the model record independently.
+                if (state == "downloading" and 0 < count < peer_size and len(samples) < 2
+                        and count > (samples[-1][1] if samples else 0)):
+                    samples.append((now, count, *model))
+            return all(len(rows) >= 2 for rows in observations.values())
+
+        def model_advances(scope):
+            running = [row for row in model_timeline[scope] if row[1] == "downloading"]
+            return any(type(later) is int and later > 0 and
+                       (type(earlier) is int and later > earlier)
+                       for earlier_row, later_row in zip(running, running[1:])
+                       for earlier, later in zip(earlier_row[2:5], later_row[2:5]))
+
+        def peers_progress():
+            return inspect_progress() and all(model_advances(scope) for scope in peer_targets)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(Lftp, "queue", observe_send))
+            stack.enter_context(patch.object(Lftp, "status", observe_status))
+            requests = stack.enter_context(ThreadPoolExecutor(max_workers=4))
+            driver = None
+            observed = None
+            try:
+                if phase == "copy":
+                    stack.enter_context(patch.object(shutil, "copyfile", copy_source))
+                    queued = requests.submit(post, pair, selected, selected_id)
+                    self._process_until(queued.done, "Selected copy payload was not queued")
+                    self.assertEqual(200, queued.result().status_int)
+                    stack.enter_context(patch.object(controller, "queue_command", observe_ingress))
+                    processing = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+                    driver = processing.submit(drive)
+                    stack.callback(drive_stop.set)
+                    self.assertTrue(copy_wait(held.is_set, 6), "Selected physical copy did not enter")
+                elif phase == "local":
+                    process = controller._Controller__local_scan_process
+                    local_group = process._ScannerProcess__scanner
+                    scanner = next(scanner for scanner in local_group._MultiPathLocalScanner__scanners
+                                   if scanner.path_pair_id == pair)
+                    read = scanner.scan
+
+                    def hold_local_read(*args, **kwargs):
+                        if not held.is_set():
+                            pause()
+                        return read(*args, **kwargs)
+
+                    stack.enter_context(patch.object(scanner, "scan", hold_local_read))
+                    process.prioritize_scan(pair, require_successor=True)
+                    self.assertTrue(held.wait(3), "Selected Local scanner did not enter")
+                else:
+                    process = controller._Controller__remote_scan_process
+                    request.touch()
+                    process.prioritize_scan(pair, require_successor=True)
+                    deadline = time.monotonic() + 4
+                    while not entered.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(entered.exists(), "Selected SSH scan did not enter on the source")
+                    timestamps["hold"] = time.monotonic()
+                    held.set()
+
+                if phase != "copy":
+                    with controller._Controller__model_lock:
+                        controller.scan_authority.local.discard(pair)
+                        if phase == "remote":
+                            controller.scan_authority.remote.discard(pair)
+                inspect_progress()
+                overlap = requests.submit(post, pair, selected, selected_id)
+                others = {scope: requests.submit(post, scope, name, file_id)
+                          for scope, (name, file_id, _) in peer_targets.items()}
+                def peers_answered():
+                    return all(reply.done() for reply in others.values())
+                if phase == "copy":
+                    def requests_entered():
+                        inspect_progress()
+                        return len(ingress) == 3
+
+                    self.assertTrue(copy_wait(requests_entered, 2), "All authenticated requests must enter")
+                    def peers_publish():
+                        inspect_progress()
+                        return peers_answered()
+                    answered_while_held = copy_wait(peers_publish, 1.5)
+
+                    progressed_while_held = answered_while_held and copy_wait(peers_progress, 4)
+                    # Keep the actual delayed execution available as a control after release.
+                    observed = {
+                        "observed_at": time.monotonic(),
+                        "ingress": list(ingress),
+                        "sends": list(sends),
+                        "peers_answered": answered_while_held,
+                        "peer_samples": {scope: list(rows) for scope, rows in observations.items()},
+                        "overlap_status": overlap.result().status_int if overlap.done() else None,
+                    }
+                    self.assertFalse(release.is_set())
+                    print(f"R10 copy before release hold={timestamps['hold']} {observed!r}", flush=True)
+                else:
+                    self._process_until(peers_answered, "A disjoint Queue did not complete during the selected hold")
+                    deadline = timestamps["hold"] + 7
+                    while not peers_progress() and time.monotonic() < deadline:
+                        controller.process()
+                        time.sleep(0.05)
+                    self.assertTrue(peers_progress(), (phase, observations, model_timeline))
+                    if phase == "remote":
+                        self.assertFalse(finished.exists(), "Native SSH scan stopped waiting before progress")
+                selected_sends = [item for item in sends if item[0] == selected]
+                if phase == "copy":
+                    self.assertEqual(1, len(selected_sends))
+                else:
+                    self.assertFalse(selected_sends)
+                    self.assertIn(selected_id, controller._Controller__deferred_queue_intents)
+                    self.assertFalse(overlap.done(), "Overlapping folder Queue escaped the scan fence")
+                    stop = requests.submit(post, pair, selected, selected_id, "stop")
+                    self._process_until(lambda: stop.done() and overlap.done(), "Stop did not settle selected overlap")
+                    self.assertEqual(200, stop.result().status_int)
+                    self.assertEqual(409, overlap.result().status_int)
+            finally:
+                timestamps["release"] = time.monotonic()
+                print(f"R10 {phase} sampled physical/model progress {observations!r}, sends {sends!r} "
+                      f"hold {timestamps!r}", flush=True)
+                print(f"R10 {phase} model sequence {model_timeline!r}, first active {first_active!r}, "
+                      f"HTTP posts {posts!r}, native poll shapes {poll_shapes!r}", flush=True)
+                release.set()
+                if phase == "remote":
+                    released.touch()
+                if driver is not None and observed is None:
+                    drive_stop.set()
+            finals = ((Path(self.local_movies, same_name), peer_size), (Path(self.local_tv, cross_name), peer_size))
+            if phase == "copy":
+                finals += ((Path(self.local_movies, selected), selected_size),)
+            def finals_complete():
+                return all(path.is_file() and path.stat().st_size == size for path, size in finals)
+            try:
+                if driver is not None:
+                    self.assertTrue(copy_wait(peers_answered, 8), "Peers did not settle after copy release")
+                    if not progressed_while_held:
+                        self.assertTrue(copy_wait(inspect_progress, 6), "Peers did not receive payload after copy release")
+                    print(f"R10 copy after release hold={timestamps!r} sends={sends!r} "
+                          f"responses={[reply.result().status_int for reply in others.values()]!r} "
+                          f"peer_samples={observations!r}", flush=True)
+                for scope, reply in others.items():
+                    response = reply.result()
+                    self.assertEqual(200, response.status_int, (scope, response.text))
+                if phase == "copy":
+                    self.assertTrue(progressed_while_held,
+                                    "Disjoint native Queue and progress stalled behind selected copy")
+                    self.assertEqual(409, observed["overlap_status"])
+                    self.assertTrue(copy_wait(finals_complete, 20), "Native payloads did not reach Final after release")
+                    self.assertEqual(1, sum(entry[0] == selected for entry in sends))
+                else:
+                    self._process_until(finals_complete, "Expected completed native payloads did not reach Final")
+                    self.assertFalse(any(entry[0] == selected for entry in sends))
+                for path, size in finals:
+                    self.assertEqual(bytes([255]) * size, path.read_bytes())
+                for scope, samples in observations.items():
+                    self.assertTrue(timestamps["hold"] < samples[0][0] < samples[1][0] < timestamps["release"])
+                    self.assertLess(samples[0][1], samples[1][1])
+                    started, responded, _ = posts[(scope, peer_targets[scope][0], "queue")]
+                    self.assertTrue(timestamps["hold"] <= started < responded < timestamps["release"])
+                    self.assertTrue(started < first_active[scope] <= samples[0][0])
+                    self.assertEqual(["downloading", "downloading"], [sample[2] for sample in samples])
+                    self.assertEqual(1, sum(entry[0] == peer_targets[scope][0] for entry in sends))
+                print(f"R10 {phase} native peers {observations!r}, hold {timestamps!r}", flush=True)
+            finally:
+                drive_stop.set()
+
     def test_guarded_queue_survives_unrelated_remote_folder_change(self):
         self._exercise_guarded_queue_during_local_scan("peer_change")
 
@@ -1441,6 +1838,28 @@ class TestControllerMultiPath(unittest.TestCase):
                                             file.state == ModelFile.State.DOWNLOADED
                                             for file in controller.get_model_files()), "Folder did not reach Final")
             self.assertEqual(bytes([255]) * size, Path(local, name, leaf).read_bytes())
+
+    def test_job_storage_refusal_closes_configured_transfer_process(self):
+        self.controller = Controller(self.context, self.controller_persist)
+        backend = self.controller._Controller__lftp
+        self.assertIsInstance(backend, Lftp)
+        child = backend._Lftp__process
+        self.assertTrue(child.isalive())
+        try:
+            local = Path(self.local_movies)
+            local.rename(local.with_name("held-final"))
+            local.write_bytes(b"fixture blocks the configured directory")
+            job = ControllerJob(self.context, self.controller, MagicMock())
+            job.start()
+            job.join(10)
+            self.assertFalse(job.is_alive())
+            with self.assertRaisesRegex(ControllerError, "Required runtime storage root"):
+                job.propagate_exception()
+            self.assertFalse(child.isalive())
+            self.assertTrue(self.controller._Controller__mp_logger.queue._closed)
+        finally:
+            if child.isalive():
+                backend.force_close()
 
     def test_fast_folder_queue_settles_after_children_reach_final(self):
         name, leaf = "fast-folder", "part.bin"

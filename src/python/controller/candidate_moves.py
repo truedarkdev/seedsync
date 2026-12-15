@@ -34,6 +34,7 @@ from .placement_cycle import PlacementCycle
 from .automatic_move import AutomaticMoveAttempts, AutomaticMoveMarkers, AutomaticMoveOutcome, MoveExecution, MoveReservationDenial
 from .retry_move import MoveFromStagingResult
 
+from .stage_execution import StageExecution
 from .automatic_placement import (
     _AutomaticMoveBoundary, _pending_regular_proof_current,
 )
@@ -85,6 +86,8 @@ class CandidateMoves:
             controller, candidate.transfer.observations.correlation,
         )
         self.move_from_staging = move_from_staging = getattr(controller, "_Controller__move_from_staging", None)
+        stage = getattr(controller, "stage_execution", None)
+        self.automatic_move = stage.move_automatic if isinstance(stage, StageExecution) else None
         reserve_move = getattr(controller, "_reserve_move_attempt", None)
         release_move = getattr(controller, "_release_move_attempt", None)
         self.confirm_retirement = getattr(journals, "settled", None)
@@ -284,12 +287,10 @@ class CandidateMoves:
                     file.file_id, "completion_gate_move_attempted", {"attempted": True},
                     poll_correlation=self.candidate.transfer.observations.correlation,
                 )
-        move_callable = getattr(self.move_from_staging, "__func__", self.move_from_staging)
         boundary = None
         if self.unknown:
             move_result = MoveFromStagingResult.DEFERRED
-        elif getattr(move_callable, "__qualname__", "").endswith(
-                "Controller.__move_from_staging"):
+        elif self.automatic_move is not None:
             require_pending_regular = route in (CompletionRoute.REGULAR, CompletionRoute.PEER)
             if self.pending.join is not None and file.file_id == self.pending.file_id:
                 try:
@@ -305,7 +306,7 @@ class CandidateMoves:
                 require_pending_regular=require_pending_regular,
                 native_only=route is CompletionRoute.PEER,
             )
-            move_result = self.move_from_staging(file.name, file.path_pair_id, automatic_move_boundary=boundary)
+            move_result = self.automatic_move(file.name, file.path_pair_id, boundary)
         else:
             move_result = self.move_from_staging(file.name, file.path_pair_id)
         if move_result == MoveFromStagingResult.COMPLETED and boundary is not None:

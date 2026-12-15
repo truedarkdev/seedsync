@@ -1,8 +1,14 @@
+import os
 from unittest.mock import Mock, patch
 
 import pytest
 
-from controller.placement_artifacts import source_has_artifact, staging_artifacts_present
+from controller import ModelBuilder
+from controller.placement_artifacts import (
+    StagingArtifactBlocked, StagingArtifactScope, source_has_artifact, staging_artifacts_present,
+)
+from controller.scan import LocalScanner
+from controller.stage_publication import StagePublication
 
 
 @pytest.mark.parametrize("suffix", [".lftp", ".lftp-pget-status", ".lftp.lftp-pget-status"])
@@ -33,3 +39,39 @@ def test_directory_uses_remote_names_for_suffixes_but_never_follows_links(tmp_pa
     assert source_has_artifact(str(tmp_path), str(root), names.__contains__)
     (child / "loop").symlink_to(root, target_is_directory=True)
     assert source_has_artifact(str(tmp_path), str(root), Mock(return_value=True))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX raw byte filenames")
+@pytest.mark.parametrize(("names", "blocked"), [
+    (("leaf\udcff.bin",), True),
+    (("leaf\udcff.bin", "leaf\ufffd.bin"), True),
+    (("leaf\ufffd.bin",), True),
+    (("leaf\ufffd.bin.lftp",), False),
+    (("leaf\udcff.bin.lftp",), True),
+    (("peer.bin",), False),
+], ids=["lossy-stem", "duplicate-stem", "literal-stem", "literal-suffix", "lossy-suffix", "absent-stem"])
+def test_scanned_stem_ambiguity_is_not_artifact_absence(tmp_path, names, blocked):
+    remote, stage, final = (tmp_path / name for name in ("remote", "stage", "final"))
+    for root in (remote, stage, final):
+        (root / "bundle" / "nested").mkdir(parents=True)
+    for name in names:
+        (remote / "bundle" / "nested" / name).write_bytes(b"synthetic remote file")
+    stage_source, final_source = stage / "bundle", final / "bundle"
+    payload = stage_source / "nested" / "leaf\ufffd.bin.lftp"
+    payload.write_bytes(b"unfinished")
+    builder = ModelBuilder()
+    builder.set_remote_files(LocalScanner(str(remote), use_temp_file=False).scan())
+
+    candidate = StagePublication(
+        "bundle", None, tuple(map(str, (stage, final, stage_source, final_source))), None, Mock(), Mock(),
+    )
+    assert candidate._admissible_stage(builder) is not blocked
+    assert candidate.report.warn.called is blocked
+    scope = StagingArtifactScope(str(stage), str(stage_source), builder.get_remote_source_root("bundle"))
+    if blocked:
+        with pytest.raises(StagingArtifactBlocked):
+            scope.check_entry(str(payload), payload.stat(), str(stage))
+    else:
+        scope.check_entry(str(payload), payload.stat(), str(stage))
+    assert payload.read_bytes() == b"unfinished"
+    assert not (final_source / "nested" / payload.name).exists()

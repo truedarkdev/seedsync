@@ -55,13 +55,13 @@ def test_local_full_snapshot_admits_without_a_remote_tree_fingerprint(tmp_path, 
         return True
 
     def local_token():
-        return getattr(controller, "_Controller__scan_authority_tokens", {}).get("local", {}).get(pair)
+        return controller.scan_authority.tokens["local"].get(pair)
 
     def publish_new_snapshot(previous):
         try:
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
-                controller.process()
+                controller.runtime_turn.run()
                 if local_token() != previous and local_token() is not None:
                     return
                 time.sleep(0.005)
@@ -75,7 +75,7 @@ def test_local_full_snapshot_admits_without_a_remote_tree_fingerprint(tmp_path, 
             scanner.run_loop()
         deadline = time.monotonic() + 2.0
         while not all(controller.scans.reconciled(key) for key in roots) and time.monotonic() < deadline:
-            controller.process()
+            controller.runtime_turn.run()
             local_scan.run_loop()
             time.sleep(0.005)
         assert all(controller.scans.reconciled(key) for key in roots)
@@ -108,7 +108,7 @@ def test_local_full_snapshot_admits_without_a_remote_tree_fingerprint(tmp_path, 
                           flush=True)
                     pytest.fail("local snapshot paused the Controller in the remote fingerprint encoder")
                 assert local_token() != previous and not entered.is_set()
-                assert _settle_request(queue, controller.process).status_code == 200 and queued.is_set()
+                assert _settle_request(queue, controller.runtime_turn.run).status_code == 200 and queued.is_set()
                 ack_ms = (time.monotonic() - started) * 1000
                 published_sizes = []
                 for count in (15, 35, 60):
@@ -117,7 +117,7 @@ def test_local_full_snapshot_admits_without_a_remote_tree_fingerprint(tmp_path, 
                     controller._lftp_status.next_poll_at = None
                     deadline = time.monotonic() + 1
                     while time.monotonic() < deadline:
-                        controller.process()
+                        controller.runtime_turn.run()
                         frame = controller.get_model_root_updates(peer_pair, [peer])
                         if frame["records"][0]["transferred_size"] == count:
                             published_sizes.append((count, frame["model_version"]))
@@ -136,7 +136,7 @@ def test_local_full_snapshot_admits_without_a_remote_tree_fingerprint(tmp_path, 
                 release.set()
                 work.result(timeout=2)
                 if queue is not None and not queue.done():
-                    _settle_request(queue, controller.process)
+                    _settle_request(queue, controller.runtime_turn.run)
     finally:
         release.set()
         controller.exit()

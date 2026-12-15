@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 from controller import Controller
 from model import ActiveProgressOverlay, Model, ModelFile
@@ -262,12 +262,8 @@ class TestModelStreamHandler(unittest.TestCase):
         self.assertIn("event: model-removed", result)
 
     def test_updated_event_keeps_queued_effective_progress_snapshot(self):
-        self.controller._model_file_progress_presentation.return_value = {
-            "download_progress": 53,
-            "transferred_size": 53,
-            "downloading_speed": 12,
-            "eta": 3,
-        }
+        # No later progress reader may be passed to serialization.
+        self.handler.serialize.update_event = MagicMock(wraps=self.handler.serialize.update_event)
         self.handler.first_run = False
         old_file = ModelFile("active.bin", False)
         new_file = ModelFile("active.bin", False)
@@ -284,10 +280,9 @@ class TestModelStreamHandler(unittest.TestCase):
         self.assertEqual(48, result["old_file"]["transferred_size"])
         self.assertEqual(48, result["new_file"]["download_progress"])
         self.assertEqual(48, result["new_file"]["transferred_size"])
-        self.controller._model_file_progress_presentation.assert_not_called()
+        self.handler.serialize.update_event.assert_called_once_with(ANY)
 
     def test_updated_event_keeps_base_when_progress_overlay_is_unavailable(self):
-        self.controller._model_file_progress_presentation.return_value = None
         self.handler.first_run = False
         new_file = ModelFile("stopped.bin", False)
         new_file.download_progress = 53

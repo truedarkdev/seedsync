@@ -121,6 +121,38 @@ def test_automatic_copy_preparation_retains_exact_scope_until_cleanup(tmp_path):
         ownership.close()
 
 
+def test_regular_preparation_fences_only_the_selected_root_until_discard(tmp_path):
+    stage, final = tmp_path / "stage", tmp_path / "final"
+    stage.mkdir()
+    final.mkdir()
+    source, destination = stage / "payload", final / "payload"
+    source.write_bytes(b"selected payload")
+    target = ModelFile.build_file_id(source.name, "pair")
+    binding = MoveBinding(2, 4, str(final), str(stage))
+    remote = (source.stat().st_size, source.stat().st_mtime_ns)
+    ownership = MoveCopyOwnership(lambda: None, lambda _: False, logging.getLogger(__name__))
+    try:
+        ownership.configure(str(tmp_path / "settings.cfg"), {"pair": (str(final), str(stage))})
+        owner = AutomaticCopyPlacement(source.name, False, binding, ownership.root_attempt("pair", target),
+                                       remote, lambda operation: operation(), lambda *args: None)
+        assert owner.private_copy_root(str(source), str(destination), stat.S_IFREG) == str(final)
+        assert owner.private_copy_root(str(source), str(destination), stat.S_IFDIR) is None
+        assert owner.private_copy_root(str(source), str(final / "other"), stat.S_IFREG) is None
+        assert owner.private_copy_root(str(source / "leaf"), str(destination / "leaf"), stat.S_IFREG) is None
+        admission = MoveCopyAdmission(str(source), str(destination), str(final),
+                                      retirement_journal.source_tree_witness(str(source)), final.stat())
+        assert owner.prepare_copy(admission, shutil.copy2) is None
+        _wait(lambda: ownership.take_root_ready_signal("pair", target))
+        assert ownership.owns_regular("pair", target)
+        assert not ownership.owns_regular("other", target)
+        assert not ownership.owns_regular("pair", ModelFile.build_file_id("other", "pair"))
+        ownership.discard(target)
+        _wait(lambda: not ownership.owns_regular("pair", target))
+        assert source.read_bytes() == b"selected payload" and not destination.exists()
+    finally:
+        ownership.close()
+
+
 def test_recovers_legacy_and_both_scoped_ticket_namespaces(tmp_path):
     config, first, second = (tmp_path / name for name in ("config", "first", "second"))
     for path in (config, first, second):
