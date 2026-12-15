@@ -6,8 +6,8 @@ from unittest.mock import Mock, patch
 import pytest
 
 from controller.child_placement import (
-    AnchoredChild, ChildPlacement, ChildPlacementOffer, ChildPlacementSource, _prepare, _sync_stage_after_settlement,
-    open_parent, settle_child_result,
+    AnchoredChild, ChildPlacement, ChildPlacementOffer, ChildPlacementSource, MergeLeafOffer, _prepare,
+    _sync_stage_after_settlement, open_parent, settle_child_result,
 )
 from controller.child_placement_retries import ChildPlacementRetries
 from controller.child_resume import ChildResumeOwner
@@ -69,6 +69,79 @@ def test_staging_child_scan_batch_cannot_take_a_native_merge_leaf():
     assert selected.merge.plan is plan and selected.merge.leaf is leaf
     peer = select(owner, "directory", "leaf", "other", scan_batch=True)
     assert peer.merge is None and peer.scope.pair_id == "other"
+
+
+def test_native_merge_submits_the_exact_selected_leaf_and_rejects_replaced_selection():
+    recovery = NativeChildRecovery()
+    leaf = Mock(relative="nested/leaf")
+    plan = Mock(root="directory", remaining={leaf.relative: leaf})
+    plan.scope.leaf_is_stopped.return_value = False
+    plan.is_current.return_value = True
+    assert recovery.admit_merge_plan("pair", plan)
+    selected = ChildPlacementOffer.from_merge("pair", MergeLeafOffer(plan, leaf))
+    publish = Mock(return_value=MoveFromStagingResult.DEFERRED)
+    retries = ChildPlacementRetries(())
+
+    def submit():
+        return selected.submit_merge(recovery, retries, lambda _: False, publish)
+
+    assert submit() is MoveFromStagingResult.DEFERRED
+    assert publish.call_args.args[0] is selected
+    replacement = Mock(relative=leaf.relative)
+    plan.remaining[leaf.relative] = replacement
+    assert submit() is MoveFromStagingResult.DEFERRED
+    publish.assert_called_once()
+    assert recovery.owns_merge_plan("pair", plan)
+
+    plan.remaining[leaf.relative] = leaf
+    retries.failed(selected.file_id)
+    assert submit() is MoveFromStagingResult.FAILED
+    assert recovery.merge_plan("pair", "directory") is None
+    publish.assert_called_once()
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_child_offer_releases_only_a_reservation_not_taken_over_by_native_work(retained):
+    recovery = NativeChildRecovery()
+    offer = ChildPlacementOffer.select(recovery, "directory", "leaf", "pair", scan_batch=False)
+    token = object()
+    reserve = Mock(return_value=token)
+    release = Mock()
+    with pytest.raises(OSError, match="observer failed"):
+        with offer.reserve(recovery, reserve, release) as reservation:
+            assert reservation is token
+            if retained:
+                scope = NativeChildScope("pair", "directory/leaf")
+                recovery.register(NativeChildAttempt(scope, Mock(), reservation=token))
+            raise OSError("observer failed")
+    reserve.assert_called_once_with(offer.file_id)
+    if retained:
+        release.assert_not_called()
+    else:
+        release.assert_called_once_with(offer.file_id, token)
+
+
+@pytest.mark.parametrize("matched_resume, child_stopped", [(False, False), (True, True), (True, False)])
+def test_stopped_parent_requires_a_grant_and_preserves_a_child_stop(matched_resume, child_stopped):
+    recovery = NativeChildRecovery()
+    offer = ChildPlacementOffer.select(recovery, "directory", "leaf", "pair", scan_batch=False)
+    resume = Mock() if matched_resume else None
+    authorize_resume = Mock(return_value=resume)
+    copies, read_source = Mock(), Mock()
+
+    def stopped(name, pair):
+        return pair == "pair" and (name == "directory" or child_stopped)
+
+    proof = offer.authorize(recovery, ChildPlacementRetries(()), copies, Mock(), stopped, read_source,
+                            authorize_resume, batch_current=None)
+    authorize_resume.assert_called_once()
+    read_source.assert_not_called()
+    if matched_resume and not child_stopped:
+        assert proof is not None and proof.resume is resume
+        copies.discard.assert_not_called()
+    else:
+        assert proof is None
+        copies.discard.assert_called_once_with(offer.file_id)
 
 
 @pytest.mark.parametrize("result,completed,placed", [

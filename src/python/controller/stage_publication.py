@@ -16,8 +16,7 @@ from model import ModelFile
 
 from . import collision_claim, directory_merge, placement_publication as publication, retirement_journal
 from .archive_trace import MoveReport
-from .child_placement import ChildPlacementSource, MergeLeafOffer
-from .child_placement_retries import ChildPlacementRetries
+from .child_placement import ChildPlacementOffer, ChildPlacementSource, MergeLeafOffer
 from .collision_work import CollisionWork
 from .move_copy_ownership import AutomaticCopyPlacement, MoveCopyAttempt
 from .native_child_placement import (
@@ -66,38 +65,6 @@ class DirectoryMergeBoundary(publication.PublicationFence, Protocol):
 class NativeMergeAdmission:
     bind_fence: Callable[[PlacementCommandScope], PlacementFence]
     child_source: Callable[[str, str, str], ChildPlacementSource | None]
-
-
-class FinalizeMergeLeaf(Protocol):
-    def __call__(self, root: str, relative: str, pair_id: str, /, *,
-                 expected_stage_source: ChildPlacementSource | None) -> MoveFromStagingResult: ...
-
-
-@dataclass(frozen=True, slots=True)
-class NativeMergeOffer:
-    pair_id: str
-    candidate: MergeLeafOffer
-    source: ChildPlacementSource | None = None
-
-    def submit(
-            self, owners: NativeChildRecovery[_Owner], retries: ChildPlacementRetries, failure_limit: int,
-            stopped: Callable[[str], bool], finalize: FinalizeMergeLeaf,
-    ) -> MoveFromStagingResult:
-        leaf, plan = self.candidate.leaf, self.candidate.plan
-        if not owners.owns_merge_plan(self.pair_id, plan) or plan.remaining.get(leaf.relative) is not leaf:
-            return MoveFromStagingResult.DEFERRED
-        if plan.scope.leaf_is_stopped(leaf.source, stopped):
-            owners.finish_merge_plan(self.pair_id, plan)
-            return MoveFromStagingResult.DEFERRED
-        child_id = ModelFile.build_file_id(plan.root + "/" + leaf.relative, self.pair_id)
-        if retries.failures(child_id) >= failure_limit:
-            owners.finish_merge_plan(self.pair_id, plan)
-            return MoveFromStagingResult.FAILED
-        outcome = finalize(plan.root, leaf.relative, self.pair_id, expected_stage_source=self.source)
-        if outcome in (MoveFromStagingResult.FAILED, MoveFromStagingResult.CONFLICT):
-            owners.finish_merge_plan(self.pair_id, plan)
-            return outcome
-        return MoveFromStagingResult.DEFERRED
 
 
 def _bounded_count(value: int, limit: int) -> int:
@@ -316,7 +283,7 @@ class StagePublication:
             self, owners: NativeChildRecovery[_Owner], claim: collision_claim.CollisionClaim | None,
             peers: Callable[[], tuple[str | None, ...]], builder: ModelBuilder, boundary: DirectoryMergeBoundary,
             stopped: Callable[[str], bool], native: NativeMergeAdmission | None = None,
-    ) -> directory_merge.MergeCommit | NativeMergeOffer | None:
+    ) -> directory_merge.MergeCommit | ChildPlacementOffer | None:
         if self.pending_final is not None or self.copy_placement is None or self.pair_id is None:
             return None
         plan = owners.merge_plan(self.pair_id, self.name)
@@ -324,7 +291,7 @@ class StagePublication:
             scope = plan.scope
             if (self.source, self.final, self.staging_root, self.final_root) == (
                     scope.source, scope.final, scope.staging_root, scope.final_root):
-                return NativeMergeOffer(self.pair_id, MergeLeafOffer(plan, next(iter(plan.remaining.values()))))
+                return ChildPlacementOffer.from_merge(self.pair_id, MergeLeafOffer(plan, next(iter(plan.remaining.values()))))
             owners.finish_merge_plan(self.pair_id, plan)
         proof = directory_merge.prepare_merge(
             self.name, self.source, self.final, self.staging_root, self.final_root, peers,
@@ -340,7 +307,7 @@ class StagePublication:
                 first = MergeLeafOffer(plan, next(iter(plan.remaining.values())))
                 source = first.source(native.child_source(self.name, first.leaf.relative, self.pair_id))
                 if source is not None and owners.admit_merge_plan(self.pair_id, plan):
-                    return NativeMergeOffer(self.pair_id, first, source)
+                    return ChildPlacementOffer.from_merge(self.pair_id, first, source)
         return directory_merge.MergeCommit(proof, boundary.bind_merge_namespace, boundary.publish_no_replace, stopped)
 
     def _admissible_stage(self, builder: ModelBuilder) -> bool:

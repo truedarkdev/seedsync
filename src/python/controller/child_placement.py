@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
@@ -12,7 +12,7 @@ import os
 import stat
 import sys
 import time
-from typing import TYPE_CHECKING, Callable, Collection, ContextManager, Optional, cast
+from typing import TYPE_CHECKING, Callable, Collection, ContextManager, Iterator, Optional, cast
 
 from model import ModelFile
 
@@ -41,6 +41,7 @@ from .storage_geometry import mkdir_if_missing, placement_path_parts
 if TYPE_CHECKING:
     from .command import Command
     from .controller_persist import ControllerPersist
+    from .model_builder import ModelBuilder
     from .model_updater import ModelUpdater
 
 
@@ -173,12 +174,12 @@ class MergeLeafOffer:
     leaf: PlannedNativeLeaf
 
     def source(self, current: ChildPlacementSource | None) -> ChildPlacementSource | None:
-        _, _, _, size, mtime_ns, _ = self.leaf.leaf.stage_stamp
         stamp = self.leaf.leaf.stage_stamp
-        if (current is None or current.remote_identity != (size, mtime_ns // 1_000_000_000)
-                or (current.filesystem_identity is not None and current.filesystem_identity != stamp)):
+        if current is None or current.remote_identity != (stamp[3], stamp[4] // 1_000_000_000):
             return None
-        return replace(current, filesystem_identity=stamp)
+        if current.filesystem_identity is None:
+            return replace(current, filesystem_identity=stamp)
+        return current if current.filesystem_identity == stamp else None
 
     def is_current(self, stopped: Callable[[str], bool]) -> bool:
         return self.leaf.can_rename() and not self.leaf.scope.leaf_is_stopped(self.leaf.source, stopped)
@@ -236,12 +237,14 @@ class ChildPlacementAuthority:
 class ChildPlacementOffer:
     scope: PlacementCommandScope
     file_id: str
+    relative_path: str
     merge: MergeLeafOffer | None
+    source: ChildPlacementSource | None
 
     @classmethod
     def select(
             cls, recovery: NativeChildRecovery[ChildPlacementAuthority], root: str, relative_path: str,
-            pair: str | None, *, scan_batch: bool,
+            pair: str | None, *, scan_batch: bool, source: ChildPlacementSource | None = None,
     ) -> ChildPlacementOffer | None:
         child = root.rstrip("/\\") + "/" + relative_path
         if recovery.unresolved_root(pair, child):
@@ -252,7 +255,85 @@ class ChildPlacementOffer:
             return None
         leaf = plan.remaining.get(relative_path) if plan is not None else None
         merge = MergeLeafOffer(plan, leaf) if plan is not None and leaf is not None else None
-        return cls(PlacementCommandScope(root, child, pair), ModelFile.build_file_id(child, pair), merge)
+        return cls(PlacementCommandScope(root, child, pair), ModelFile.build_file_id(child, pair), relative_path, merge, source)
+
+    @classmethod
+    def from_merge(
+            cls, pair: str, merge: MergeLeafOffer, source: ChildPlacementSource | None = None,
+    ) -> ChildPlacementOffer:
+        root, relative = merge.plan.root, merge.leaf.relative
+        child = root + "/" + relative
+        return cls(PlacementCommandScope(root, child, pair), ModelFile.build_file_id(child, pair), relative, merge, source)
+
+    def submit_merge(
+            self, recovery: NativeChildRecovery[ChildPlacementAuthority], retries: ChildPlacementRetries,
+            stopped: Callable[[str], bool], publish: Callable[[ChildPlacementOffer], MoveFromStagingResult],
+    ) -> MoveFromStagingResult:
+        merge, pair = self.merge, self.scope.pair_id
+        assert merge is not None and pair is not None
+        plan = merge.plan
+        if not recovery.owns_merge_plan(pair, plan) or plan.remaining.get(self.relative_path) is not merge.leaf:
+            return MoveFromStagingResult.DEFERRED
+        if plan.scope.leaf_is_stopped(merge.leaf.source, stopped):
+            recovery.finish_merge_plan(pair, plan)
+            return MoveFromStagingResult.DEFERRED
+        if retries.terminal(self.file_id):
+            recovery.finish_merge_plan(pair, plan)
+            return MoveFromStagingResult.FAILED
+        if recovery.unresolved_root(pair, self.scope.child):
+            return MoveFromStagingResult.DEFERRED
+        result = publish(self)
+        if result in (MoveFromStagingResult.FAILED, MoveFromStagingResult.CONFLICT):
+            recovery.finish_merge_plan(pair, plan)
+            return result
+        return MoveFromStagingResult.DEFERRED
+
+    def authorize(
+            self, recovery: NativeChildRecovery[ChildPlacementAuthority], retries: ChildPlacementRetries,
+            copies: MoveCopyOwnership | None, model: ModelBuilder, stopped: Callable[[str, str | None], bool],
+            read_source: Callable[[], ChildPlacementSource | None], authorize_resume: Callable[[], ChildResumeGrant | None],
+            *, batch_current: Callable[[], bool] | None,
+    ) -> ChildPlacementProof | None:
+        scope, merge, source = self.scope, self.merge, self.source
+        if merge is not None:
+            pair = scope.pair_id
+            assert pair is not None
+            def stopped_in_pair(name: str) -> bool:
+                return stopped(name, pair)
+
+            source = merge.bind_source(recovery, pair, source or read_source(), stopped_in_pair)
+            if source is None:
+                return None
+            read_remote = partial(model.get_remote_resume_source_identity, scope.child, pair)
+            batch_current = partial(merge.can_publish, recovery, pair, source, read_remote, stopped_in_pair)
+        root_stopped = stopped(scope.root, scope.pair_id)
+        resume = authorize_resume() if root_stopped else None
+        if (root_stopped and resume is None) or stopped(scope.child, scope.pair_id):
+            if copies is not None:
+                copies.discard(self.file_id)
+            return None
+        if retries.blocked(self.file_id):
+            return None
+        return ChildPlacementProof(source, resume, batch_current)
+
+    @contextmanager
+    def reserve(
+            self, recovery: NativeChildRecovery[ChildPlacementAuthority], reserve: Callable[[str], object | None],
+            release: Callable[[str, object], None],
+    ) -> Iterator[object | None]:
+        token = reserve(self.file_id)
+        try:
+            yield token
+        finally:
+            if token is not None and not recovery.owns_reservation(self.file_id, token):
+                release(self.file_id, token)
+
+
+@dataclass(frozen=True, slots=True)
+class ChildPlacementProof:
+    source: ChildPlacementSource | None
+    resume: ChildResumeGrant | None
+    batch_current: Callable[[], bool] | None
 
 
 def settle_child_result(
@@ -476,7 +557,7 @@ def confirmed_child_scan_guard(
 class NativeChildEnvironment:
     config_path: str
     remote_path: str | None
-    peer_roots: tuple[str | None, ...]
+    read_peer_roots: Callable[[], tuple[str | None, ...]]
 
 
 ChildStagePublisher = Callable[[tuple[str, str, str, str], ChildPublicationBoundary], MoveFromStagingResult]
@@ -504,11 +585,13 @@ class ChildPlacement:
         ))
 
     def publish(
-            self, roots: tuple[str, str], reservation: object,
+            self, roots: tuple[str, str] | None, reservation: object,
             recovery: NativeChildRecovery[ChildPlacementAuthority], copies: MoveCopyOwnership | None,
             scanner: ScannerProcess | None, stopped: Callable[[str, str | None], bool], publish: ChildStagePublisher, *,
             defer_completed_scan: Callable[[], bool] | None = None, batch_current: Callable[[], bool] | None = None,
     ) -> MoveFromStagingResult:
+        if roots is None:
+            return MoveFromStagingResult.FAILED if self.merge is None else MoveFromStagingResult.DEFERRED
         scope = self.fence.scope
         if not self.fence.is_current() or not child_allowed(scope, stopped, self.resume is not None):
             return MoveFromStagingResult.DEFERRED
@@ -546,7 +629,8 @@ class ChildPlacement:
                     copy_preparation=copy,
                     copy_paths=(source, final), copy_parents=anchor.parents,
                     defer_completed_scan=defer_completed_scan, batch_authority_current=batch_current,
-                    native_retirement=retirement, native_peer_roots=self.native.peer_roots if self.native is not None else None,
+                    native_retirement=retirement,
+                    native_peer_roots=self.native.read_peer_roots() if retirement is not None and self.native is not None else None,
                     inline_native_rename=self.merge is not None,
                 )
                 result = publish(anchor.paths, boundary)

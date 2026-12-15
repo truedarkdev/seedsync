@@ -24,6 +24,9 @@ class ChildPlacementRetries:
         record = self._failed.get(file_id)
         return record is not None and monotonic() < record[1]
 
+    def terminal(self, file_id: str) -> bool:
+        return self.failures(file_id) > len(self._delays)
+
     def discard(self, file_id: str) -> None:
         self._failed.pop(file_id, None)
 

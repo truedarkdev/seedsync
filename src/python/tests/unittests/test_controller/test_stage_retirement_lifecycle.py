@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import pytest
 from controller import Controller, directory_merge, placement_publication, retirement_journal, stage_publication
 from controller.archive_trace import MoveReport
-from controller.child_placement import ChildPlacementSource
+from controller.child_placement import ChildPlacementOffer, ChildPlacementSource
 from controller.child_placement_retries import ChildPlacementRetries
 from controller.collision_work import CollisionWork
 from controller.native_child_placement import NativeChildRecovery
@@ -203,18 +203,19 @@ def test_staging_owner_offers_native_merge_only_with_exact_first_leaf_source(tmp
     selected = move.plan_merge(owners, None, tuple, builder, boundary, lambda _: False, native)
 
     if exact_source:
-        assert isinstance(selected, stage_publication.NativeMergeOffer)
-        assert selected.source is not None and selected.source.filesystem_identity == selected.candidate.leaf.leaf.stage_stamp
+        assert isinstance(selected, ChildPlacementOffer)
+        assert selected.merge is not None
+        assert selected.source is not None and selected.source.filesystem_identity == selected.merge.leaf.leaf.stage_stamp
         repeated = move.plan_merge(owners, None, tuple, builder, boundary, lambda _: False, native)
-        assert isinstance(repeated, stage_publication.NativeMergeOffer)
-        assert repeated.candidate.plan is selected.candidate.plan
+        assert isinstance(repeated, ChildPlacementOffer)
+        assert repeated.merge is not None and repeated.merge.plan is selected.merge.plan
         finalize = Mock()
         retries = ChildPlacementRetries((1,))
-        assert selected.submit(owners, retries, 1, lambda path: path == name,
-                               finalize) is Controller.MoveFromStagingResult.DEFERRED
+        assert selected.submit_merge(owners, retries, lambda path: path == name,
+                                     finalize) is Controller.MoveFromStagingResult.DEFERRED
         assert owners.merge_plan(pair, name) is None
-        assert repeated.submit(owners, retries, 1, lambda _: False,
-                               finalize) is Controller.MoveFromStagingResult.DEFERRED
+        assert repeated.submit_merge(owners, retries, lambda _: False,
+                                     finalize) is Controller.MoveFromStagingResult.DEFERRED
         finalize.assert_not_called()
     else:
         assert isinstance(selected, directory_merge.MergeCommit)
