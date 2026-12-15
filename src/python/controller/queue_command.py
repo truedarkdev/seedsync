@@ -9,8 +9,9 @@ from typing import TYPE_CHECKING, Callable, Protocol
 from system import SystemFile
 
 from .queue_admission import (
-    QUEUE_ADMISSION_CHANGED, STAGING_PLAN_UNAVAILABLE, QueueCollisionObservation, QueueOwnership, QueueRoute, QueueRouteRefusal,
-    QueueStageRoute, QueueStagingPlan, QueueTransportAdmission, StagingQueueGuard, observe_queue_collision, plan_queue_staging,
+    QUEUE_ADMISSION_CHANGED, STAGING_PLAN_UNAVAILABLE, QueueCollisionObservation, QueueOwnership, QueuePublication,
+    QueueRoute, QueueRouteRefusal, QueueStageRoute, QueueStagingPlan, QueueTransportAdmission, StagingQueueGuard,
+    observe_queue_collision, plan_queue_staging,
 )
 from .queue_dispatch import QueueTransfer, exclude_staging_leaves
 from .queue_dispatch_registry import PendingFinalFolderQueue
@@ -72,6 +73,11 @@ class QueueStageEvidence:
     target: Callable[[DeferredQueueIntent | None], QueueTarget | None]
     inspect: Callable[[bool], StagingPlan]
     timeout: Callable[[], float]
+
+
+@dataclass(frozen=True)
+class IdempotentQueue(QueuePublication):
+    ownership: QueueOwnership
 
 
 @dataclass(frozen=True)
@@ -163,7 +169,7 @@ class QueueCommand:
             preflight: Callable[[DeferredQueueIntent | None, QueueCollisionObservation], QueueCollisionCheck],
             resolve_paths: Callable[[str, str | None], tuple[str, str, str, str] | None],
             retire: RetireQueueIntent,
-    ) -> AdmittedQueueLaunch | QueueRouteRefusal | QueueOwnership | DeferredQueueWaiter | None:
+    ) -> AdmittedQueueLaunch | QueueRouteRefusal | IdempotentQueue | DeferredQueueWaiter | None:
         """Coalesce ingress, apply the selected route, and return a reply or launch handoff."""
         command, file = self.command, self.file
         file_id, stop_boundary = file.file_id, stopped_before or stopped
@@ -204,7 +210,7 @@ class QueueCommand:
                 if intent is not None:
                     self.intents.retain(intent)
             if retire(intent, "idempotent_queue", bound_claim=bound) is DeferredQueueRetirement.RETIRED:
-                return owned
+                return IdempotentQueue(command, file, stopped, False, owned)
             self.decision("rejected", "idempotent_claim_settlement_pending")
             return QueueRouteRefusal("idempotent_claim_settlement_pending", "Queue collision cleanup is still pending; Queue was rejected", 409)
         if (refusal := route.refusal) is not None:

@@ -121,10 +121,7 @@ def test_folder_write_parks_exact_stop_before_claiming_delete_and_reuses_peer_ta
     drain = _drain(incoming, Lock(), admissions, PendingAuxiliaryStarts(), read, writes)
     commands = drain.commands(Mock())
 
-    assert next(commands) == (stop, None)
-    assert not drain.claim(stop)
     assert next(commands) == (delete, None)
-    assert drain.claim(delete)
     assert drain.bind_target(delete, ChildResumeOwner(), QueueDispatchRegistry()) == (peer, None)
     assert writes.park.call_args_list == [call(folder.file_id, stop, stop=True), call(peer.file_id, delete, stop=False)]
     assert read.call_args_list == [call(leaf.file_id), call(peer.file_id)]

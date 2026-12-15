@@ -369,6 +369,26 @@ class QueueTrace:
     ) -> None:
         self.record(file_id, event, details, flow_id=flow_id, exclusion=True)
 
+    def lifecycle_reset(
+            self, file_id: str, flow_id: str | None, *, marker_before: bool, marker_after: bool,
+            epoch_before: object, epoch_after: object,
+    ) -> None:
+        def epoch(value: object) -> int | None:
+            return value if type(value) is int and 0 <= value <= 2_147_483_647 else None
+
+        self.exclusion(file_id, "queue_lifecycle_reset", lambda: {
+            "schema": "fractional_mtime_redownload.queue_lifecycle_reset.v1",
+            "phase": "lifecycle_reset",
+            "outcome": "accepted",
+            "reason": "new_transfer_lifecycle",
+            "marker_name": "final_move_succeeded",
+            "target_correlation": "child:{}".format(opaque_trace_correlation(file_id)),
+            "marker_before": marker_before,
+            "marker_after": marker_after,
+            "transfer_lifecycle_epoch_before": epoch(epoch_before),
+            "transfer_lifecycle_epoch_after": epoch(epoch_after),
+        }, flow_id=flow_id)
+
     def callback(self, observation: CallbackObservation, flow_id: str | None) -> None:
         callback = observation.callback
         with suppress(BaseException):

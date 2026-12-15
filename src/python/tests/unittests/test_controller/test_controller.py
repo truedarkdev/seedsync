@@ -10,7 +10,7 @@ from controller.transfer_settings import TransferSettings
 from controller.pair_work import PairWork
 from controller.root_move_retries import RootMoveRetries
 from controller.model_query import ModelReads
-from controller.queue_admission import ChildQueueGuard, LftpQueueResult, StagingQueueGuard
+from controller.queue_admission import ChildQueueGuard, LftpQueueResult, QueuePublication, StagingQueueGuard
 from controller import private_observation
 from controller.placement_commands import PlacementCommandScope
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -17681,7 +17681,7 @@ class TestController(unittest.TestCase):
         controller._finalize_staging_child("folder", "leaf", "pair")
         controller._reserve_move_attempt.assert_not_called()
         controller._Controller__publish_accepted_queue(
-            child, Controller.Command(Controller.Command.Action.QUEUE, child.file_id), 1, False, True,
+            QueuePublication(Controller.Command(Controller.Command.Action.QUEUE, child.file_id), child, False, True), 1,
         )
         for pair, name in (("pair", "leaf"), ("pair", "leaf-two"), ("other", "leaf")):
             controller._finalize_staging_child("folder", name, pair)

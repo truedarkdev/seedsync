@@ -200,8 +200,7 @@ class CommandDrain(Generic[_FolderLaunch]):
                 self.queue.put(command)
 
     def commands(self, reject: Callable[[Command], None]) -> Iterator[tuple[Command, str | None]]:
-        # Process the prepared handoffs and allow short reentrant chains to
-        # settle. Continuous refills must still yield to the model.
+        """Yield commands after claiming their turn, including resumed starts."""
         for _ in range(max(self.queue.qsize(), MIN_BATCH_SIZE)):
             try:
                 command = self.queue.get_nowait()
@@ -209,14 +208,16 @@ class CommandDrain(Generic[_FolderLaunch]):
                 break
             name = command.delete_identity if command.action in DELETE_ACTIONS else command.filename
             self._target = name, None, None
-            yield command, None
+            if self.claim(command):
+                yield command, None
         # A Stop admitted during the batch precedes only overlapping starts.
         if self.starts.file_ids():
             with self.queue.mutex:
                 stops = tuple(cmd.filename for cmd in self.queue.queue if cmd.action is Command.Action.STOP)
             for command, resumed_id in self.starts.resume(monotonic(), self.file_ids, reject, stops=stops):
                 self._target = command.filename, None, None
-                yield command, resumed_id
+                if self.claim(command):
+                    yield command, resumed_id
 
     def finish(self) -> None:
         '''Return deferred work even when a later command or callback raised.'''

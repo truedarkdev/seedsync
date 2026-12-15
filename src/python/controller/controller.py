@@ -81,11 +81,14 @@ from .placement_observation import (
     _MoveMutationOutcome, _MoveMutationTracker,
 )
 from .queue_admission import (
-    QUEUE_ADMISSION_CHANGED, ChildQueueGuard, QueueCollisionObservation, QueueGuard, QueueOwnership, QueueRouteRefusal,
+    QUEUE_ADMISSION_CHANGED, ChildQueueGuard, QueueCollisionObservation, QueueGuard, QueueOwnership, QueuePublication,
+    QueueRouteRefusal,
     QueueStageRoute, QueueStagingAuthority as _QueueStagingAuthority, QueueStagingPlan, QueueSubmission, StagingPlan,
     StagingQueueGuard, invoke_queue, staging_wait_floor,
 )
-from .queue_command import AdmittedQueueLaunch, QueueCommand, QueueDirectoryEvidence, QueueStageEvidence, QueueTarget
+from .queue_command import (
+    AdmittedQueueLaunch, IdempotentQueue, QueueCommand, QueueDirectoryEvidence, QueueStageEvidence, QueueTarget,
+)
 from . import queue_scan_trace
 from .queue_retry import (
     DeferredQueueIntent, DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueRetries, DeferredQueueWaiter,
@@ -145,7 +148,7 @@ from .startup_config import (
     missing_startup_fields, require_runtime_int, require_runtime_path,
     runtime_int_or_default, runtime_str_or_default, startup_passwords,
 )
-from .persist_keys import discard_stopped_subtree, has_persist_marker, marker_paths_for_pair
+from .persist_keys import has_persist_marker, marker_paths_for_pair
 from .startup_resume import (
     FileResumePermission, FolderResumeProgress, SavedFolderProof, SavedFolderProofWait, SavedFolderRequest,
     SavedFolderQueueStatus, SavedFolderSource, StartupCheckpoint, StartupCheckpointDecision, StartupRecovery,
@@ -211,7 +214,6 @@ from common.performance_diagnostics import (
 from common.exclude_patterns import ExactPathExclusion, parse_exclude_patterns, partition_transfer_exclusions
 from common.breadcrumb_trace import (
     breadcrumb_effectively_enabled as _breadcrumb_effectively_enabled,
-    opaque_trace_correlation,
 )
 from common.completion_trace import CompletionTrace
 from common.status import TransferIssue
@@ -290,10 +292,6 @@ def _folder_write_failure(result: FolderWriteResult, launch: _FolderWriteCommand
 
 
 _LFTP_STATUS_AUTHORITY_COUNT_LIMIT = 32
-
-_QUEUE_LIFECYCLE_RESET_TRACE_SCHEMA = "fractional_mtime_redownload.queue_lifecycle_reset.v1"
-_QUEUE_TRACE_MAX_EPOCH = 2_147_483_647
-
 
 _COLLISION_CLAIM_SCAN_LIMIT = 128
 
@@ -1072,104 +1070,53 @@ class Controller:
                                             PlacementCommandScope(root, child, pair_id)) and
                 self.__is_explicitly_stopped(root, pair_id))
 
-    def __clear_accepted_queue_stop(
-            self, file: ModelFile, stopped_marked: bool, *, operation_sequence: int | None = None,
-            clear_descendants: bool = False,
-    ) -> None:
-        file_id = file.file_id
-        idempotent = operation_sequence is None
-        # A transport-less acknowledgement preserves descendant Stop markers.
-        stopped = self.__persist.stopped_file_names
-        stopped.discard(file_id)
-        cleared = None if idempotent else 0
-        if clear_descendants:
-            cleared = discard_stopped_subtree(stopped, file.full_path, file.path_pair_id)
-            writer = getattr(self, "_Controller__persist_controller_state", None)
-            if writer is not None and (stopped_marked or cleared) and \
-                    file_id in getattr(self.__persist, "folder_resume_intents", {}):
-                try:
-                    writer()
-                except (OSError, ValueError, TypeError):
-                    self.logger.warning("Could not save folder restart after clearing Stop markers", exc_info=True)
-        marked = file_id in stopped
-        stop_trace.transition(self.__context,
-            file_id, source="queue", marker_before=stopped_marked, marker_after=marked,
-            backend_outcome="pending" if not idempotent and self.__uses_async_lftp_owner() else "success",
-            marker_observed=not idempotent and marked, operation_sequence=operation_sequence,
-            descendant_stop_markers_cleared=cleared, message="transfer_stop_queue_marker_clear",
-        )
-
     def __publish_accepted_queue(
-            self, file: ModelFile, command: Command, operation_sequence: int,
-            stopped_marked: bool, is_new_transfer_lifecycle: bool,
+            self, publication: QueuePublication, operation_sequence: int | None = None,
     ) -> None:
-        # A successful Queue changes the transfer state even
-        # when the previous idle poll is still within its
-        # cooldown.  Retire that cached deadline so the next
-        # model update observes the new LFTP state promptly.
-        self._lftp_status.refresh_at()
-        # If the prior acknowledgement was never observable,
-        # this successful explicit retry resets the bounded
-        # ambiguity window. Beyond that window Queue is
-        # intentionally at-least-once: LFTP acknowledgement is
-        # not transactional with controller model observation.
-        if is_new_transfer_lifecycle:
-            self._clear_move_retry_state(file.file_id)
-            self.__consume_pending_completion_transaction(file.file_id)
+        file, stopped_marked = publication.file, publication.stopped_marked
+        file_id = file.file_id
+        dispatched = operation_sequence is not None
+        if dispatched:
+            self._lftp_status.refresh_at()
+        if publication.new_lifecycle:
+            self._clear_move_retry_state(file_id)
+            self.__consume_pending_completion_transaction(file_id)
             self.__model_builder.set_move_failed_files({
                 file_id for file_id, count in self.__persist.move_failure_counts.items()
                 if count >= Controller.__MAX_MOVE_FAILURES
             })
             self._download_starts.arm(
-                file.file_id, file.path_pair_id, is_resume=stopped_marked,
+                file_id, file.path_pair_id, is_resume=stopped_marked,
                 previously_downloaded=self.__is_previously_downloaded(file.full_path, file.path_pair_id),
             )
-        self.__clear_accepted_queue_stop(
-            file, stopped_marked, operation_sequence=operation_sequence,
-            clear_descendants=file.is_dir and getattr(command, "origin", "manual") == "manual",
+        cleared, save_restart = publication.clear_stop_markers(self.__persist, dispatched=dispatched)
+        if save_restart and (writer := getattr(self, "_Controller__persist_controller_state", None)) is not None:
+            try:
+                writer()
+            except (OSError, ValueError, TypeError):
+                self.logger.warning("Could not save folder restart after clearing Stop markers", exc_info=True)
+        marked = file_id in self.__persist.stopped_file_names
+        stop_trace.transition(self.__context,
+            file_id, source="queue", marker_before=stopped_marked, marker_after=marked,
+            backend_outcome="pending" if dispatched and self.__uses_async_lftp_owner() else "success",
+            marker_observed=dispatched and marked, operation_sequence=operation_sequence,
+            descendant_stop_markers_cleared=cleared, message="transfer_stop_queue_marker_clear",
         )
-        if is_new_transfer_lifecycle:
-            self.__reset_settled_retirement(file.full_path, file.path_pair_id)
-            # A genuinely new queue invalidates all final-move
-            # identity from the prior transfer lifecycle.
-            final_move_marker_before = file.file_id in self.__persist.final_move_succeeded_file_names
-            lifecycle_epoch_before = getattr(
-                self, "_Controller__transfer_lifecycle_epochs", {}
-            ).get(file.file_id)
-            self.__persist.final_move_succeeded_file_names.discard(file.file_id)
-            self.__advance_transfer_lifecycle(file.file_id, queued_file=file)
-            final_move_marker_after = file.file_id in self.__persist.final_move_succeeded_file_names
-            lifecycle_epoch_after = getattr(
-                self, "_Controller__transfer_lifecycle_epochs", {}
-            ).get(file.file_id)
-            Controller.__queue_trace(self).exclusion(
-                file.file_id, "queue_lifecycle_reset", lambda: {
-                    "schema": _QUEUE_LIFECYCLE_RESET_TRACE_SCHEMA,
-                    "phase": "lifecycle_reset",
-                    "outcome": "accepted",
-                    "reason": "new_transfer_lifecycle",
-                    "marker_name": "final_move_succeeded",
-                    "target_correlation": "child:{}".format(
-                        opaque_trace_correlation(file.file_id)
-                    ),
-                    "marker_before": final_move_marker_before,
-                    "marker_after": final_move_marker_after,
-                    "transfer_lifecycle_epoch_before": (
-                        lifecycle_epoch_before
-                        if type(lifecycle_epoch_before) is int and
-                        0 <= lifecycle_epoch_before <= _QUEUE_TRACE_MAX_EPOCH
-                        else None
-                    ),
-                    "transfer_lifecycle_epoch_after": (
-                        lifecycle_epoch_after
-                        if type(lifecycle_epoch_after) is int and
-                        0 <= lifecycle_epoch_after <= _QUEUE_TRACE_MAX_EPOCH
-                        else None
-                    ),
-                }, flow_id=Controller.__fractional_queue_flow_id(self, file.file_id, operation_sequence),
-            )
-            self._final_moves.revoke(file.file_id)
-            self._sync_final_move_succeeded_files_to_model()
+        if not publication.new_lifecycle:
+            return
+        self.__reset_settled_retirement(file.full_path, file.path_pair_id)
+        final_moves = self.__persist.final_move_succeeded_file_names
+        epochs = self.__transfer_lifecycle_epochs
+        marker_before, epoch_before = file_id in final_moves, epochs.get(file_id)
+        final_moves.discard(file_id)
+        self.__advance_transfer_lifecycle(file_id, queued_file=file)
+        Controller.__queue_trace(self).lifecycle_reset(
+            file_id, Controller.__fractional_queue_flow_id(self, file_id, operation_sequence),
+            marker_before=marker_before, marker_after=file_id in final_moves,
+            epoch_before=epoch_before, epoch_after=epochs.get(file_id),
+        )
+        self._final_moves.revoke(file_id)
+        self._sync_final_move_succeeded_files_to_model()
 
     def __rollback_queue_dispatch(
             self, file_id: str, attempt: PendingQueueDispatch, *,
@@ -1348,9 +1295,7 @@ class Controller:
                                             source.name, guarded.plan.leaves),
                         )
                 dispatch.folder_resume_intent = None
-        self.__publish_accepted_queue(
-            guarded.file, guarded.command, operation.operation_sequence, guarded.stopped_marked, guarded.new_lifecycle,
-        )
+        self.__publish_accepted_queue(guarded, operation.operation_sequence)
         if isinstance(guarded, ChildQueueGuard):
             Controller.__retain_lftp_child_resume(self, file_id, dispatch)
         if not saving:
@@ -7103,27 +7048,20 @@ class Controller:
         sequence = dispatch.operation_sequence
         intent = self.__deferred_queue_intents.for_command(command, file.file_id)
         self.__record_queue_readiness_trace(file.file_id, "queue_dispatch_boundary", launch.dispatch_trace)
-        outcome = launch.submit(self.__pending_queues, partial(self.__model_builder.get_local_source_root, file.file_id))
+        outcome = launch.submit(
+            self.__pending_queues, partial(self.__model_builder.get_local_source_root, file.file_id),
+            rollback=partial(self.__rollback_queue_dispatch, file.file_id, dispatch),
+            retire=partial(self.__retire_deferred_queue_intent, intent),
+        )
         if outcome is None:
             fail(command, QUEUE_ADMISSION_CHANGED.message, QUEUE_ADMISSION_CHANGED.status, file)
             return
-        submission, error_text = outcome
-        if not submission.submitted:
-            rollback = partial(self.__rollback_queue_dispatch, file.file_id, dispatch,
-                               revoke_resume=submission.revokes_resume(dispatch.queue_guard))
-            executor_closed = submission is QueueSubmission.EXECUTOR_UNAVAILABLE
-            if executor_closed:
-                rollback(restore_start=False)
-            self.__retire_deferred_queue_intent(intent, submission.retirement_reason)
-            if not executor_closed:
-                rollback()
-        self.__record_queue_submission(file.file_id, sequence, submission, exclusions=bool(launch.exclude_patterns),
+        self.__record_queue_submission(file.file_id, sequence, outcome.submission, exclusions=bool(launch.exclude_patterns),
                                        stopped_marked=launch.stopped_marked)
-        if not submission.submitted:
-            fail(command, *submission.failure_response(error_text), file)
+        if outcome.failure is not None:
+            fail(command, *outcome.failure, file)
             return
-        guarded = dispatch.queue_guard is not None
-        if not guarded:
+        if outcome.publication is not None:
             stopped_queue_ids.discard(file.file_id)
             if launch.admission.folder_resume_progress is not None:
                 self.__startup_recovery_owners.admit(file.file_id, file.full_path, file.path_pair_id)
@@ -7131,9 +7069,9 @@ class Controller:
                     self.__model_builder.set_startup_folder_progress(
                         file.file_id, progress.source, progress.fingerprint, progress.stage_bytes,
                     )
-            self.__publish_accepted_queue(file, command, sequence, launch.stopped_marked, launch.admission.new_lifecycle)
+            self.__publish_accepted_queue(outcome.publication, sequence)
         self.__retire_deferred_queue_intent(intent, "queue_dispatched")
-        if guarded:
+        if outcome.publication is None:
             return
         self.__trace_queue_admission(file, launch.trace_origin, "dispatched", "preflight_clear", dispatch_attempted=True)
         self.__reply_to_accepted_queue(command, file, "lftp_queue", stopped_marked=launch.stopped_marked)
@@ -7352,11 +7290,12 @@ class Controller:
             preflight=lambda current, collision: self.__queue_collision_preflight(file, command, current, collision=collision),
             resolve_paths=self.__resolve_safe_final_move_paths, retire=self.__retire_deferred_queue_intent,
         )
-        if isinstance(admitted, QueueOwnership):
-            self.__clear_accepted_queue_stop(file, stopped)
-            turn.no_transport("accepted", "already_active" if admitted.already_active else "pending")
-            self.__reply_to_accepted_queue(command, file, "idempotent_noop", already_active=admitted.already_active,
-                                           already_dispatched=admitted.already_dispatched, stopped_marked=stopped)
+        if isinstance(admitted, IdempotentQueue):
+            self.__publish_accepted_queue(admitted)
+            owned = admitted.ownership
+            turn.no_transport("accepted", "already_active" if owned.already_active else "pending")
+            self.__reply_to_accepted_queue(command, file, "idempotent_noop", already_active=owned.already_active,
+                                           already_dispatched=owned.already_dispatched, stopped_marked=stopped)
             return
         if isinstance(admitted, QueueRouteRefusal):
             fail(command, admitted.message.format(command.filename), admitted.status, file)
@@ -7487,8 +7426,6 @@ class Controller:
             self.__command_queue.put(continuation)
         for command, resumed_id in drain.commands(_reject_auxiliary_start):
             action = command.action
-            if not drain.claim(command):
-                continue
             if action is ControllerCommand.Action.RETRY_MOVE and \
                     not retry_moves.dequeued(command, self.__retry_move_census_current):
                 continue

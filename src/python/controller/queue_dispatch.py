@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import partial
 import time
-from typing import TYPE_CHECKING, Callable, Iterable, TypedDict
+from typing import TYPE_CHECKING, Callable, Iterable, NamedTuple, Protocol, TypedDict
 
 from common.exclude_patterns import ExactPathExclusion, parse_exclude_patterns, partition_transfer_exclusions
 
@@ -15,7 +15,9 @@ from lftp import Lftp
 from .child_resume import CensusRoots, child_census_matches
 from .controller_persist import FolderIntentWrite
 from .folder_write_lifecycle import FolderWriteResult
-from .queue_admission import ChildQueueGuard, LftpQueueResult, QueueStagingAuthority, StagingQueueGuard
+from .queue_admission import (
+    ChildQueueGuard, LftpQueueResult, QueuePublication, QueueStagingAuthority, QueueSubmission, StagingQueueGuard,
+)
 from .queue_dispatch_registry import PendingQueueDispatch
 from .queue_trace import readiness_fields
 from .startup_resume import FileResumePermission, FolderResumeProgress
@@ -29,7 +31,7 @@ if TYPE_CHECKING:
     from .lftp_operation_owner import LftpQueueEvents
     from .download_start_lifecycle import DownloadStartLifecycleEntry
     from .final_leaf_inventory import FinalLeafInventory
-    from .queue_admission import QueueSubmission, QueueTransportAdmission
+    from .queue_admission import QueueTransportAdmission
     from .queue_dispatch_registry import QueueDispatchRegistry
     from .queue_retry import DeferredQueueOwner, JoinedQueueHandoff
     from .queue_staging import QueueStagingLeaf
@@ -51,6 +53,16 @@ class QueueReservation(Enum):
     WAIT_JOINED = "joined_scan_authority_changed_before_dispatch"
     REFUSED = "refused"
     ALREADY_REPLIED = "already_replied"
+
+
+class QueueRollback(Protocol):
+    def __call__(self, *, revoke_resume: bool, restore_start: bool) -> None: ...
+
+
+class QueueLaunchOutcome(NamedTuple):
+    submission: QueueSubmission
+    failure: tuple[str, int] | None = None
+    publication: QueuePublication | None = None
 
 
 FOLDER_QUEUE_SUPERSEDED = ("Folder Queue was superseded; retry Queue", 409)
@@ -282,9 +294,10 @@ class QueueLaunch:
         return None
 
     def submit(
-            self, dispatches: QueueDispatchRegistry, local_source: Callable[[], SystemFile | None],
-    ) -> tuple[QueueSubmission, str | None] | None:
-        """Bind saved progress before the backend can observe the pending dispatch."""
+            self, dispatches: QueueDispatchRegistry, local_source: Callable[[], SystemFile | None], *,
+            rollback: QueueRollback, retire: Callable[[str], object],
+    ) -> QueueLaunchOutcome | None:
+        """Bind progress, then settle the immediate result of one authorized submission."""
         if not dispatches.begin_submission(self.file.file_id, self.dispatch):
             return None
         if (resume := self.admission.folder_resume_progress) is not None:
@@ -299,4 +312,17 @@ class QueueLaunch:
                     resume.request.source.source, resume.request.saved_identity[0], stage_bytes, local_source(),
                     final.byte_count if final is not None and excluded == set(final.paths) else 0,
                 )
-        return self.submit_to_backend()
+        submission, error = self.submit_to_backend()
+        if submission.submitted:
+            publication = None if self.dispatch.queue_guard is not None else QueuePublication(
+                self.command, self.file, self.stopped_marked, self.admission.new_lifecycle,
+            )
+            return QueueLaunchOutcome(submission, publication=publication)
+
+        executor_closed = submission is QueueSubmission.EXECUTOR_UNAVAILABLE
+        if not executor_closed:
+            retire(submission.retirement_reason)
+        rollback(revoke_resume=submission.revokes_resume(self.dispatch.queue_guard), restore_start=not executor_closed)
+        if executor_closed:
+            retire(submission.retirement_reason)
+        return QueueLaunchOutcome(submission, failure=submission.failure_response(error))

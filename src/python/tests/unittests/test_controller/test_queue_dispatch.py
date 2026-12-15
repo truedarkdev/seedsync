@@ -8,11 +8,11 @@ import pytest
 from common.exclude_patterns import ExactPathExclusion
 from controller.command import Command
 from controller.controller import Controller
-from controller.controller_persist import FolderIntentWrite
+from controller.controller_persist import ControllerPersist, FolderIntentWrite
 from controller.final_leaf_inventory import FinalLeafInventory
 from controller.folder_write_lifecycle import FolderWriteResult
 from controller.queue_admission import (
-    QueueCollisionObservation, QueueStageRoute, QueueStagingPlan, QueueSubmission, QueueTransportAdmission,
+    QueueCollisionObservation, QueuePublication, QueueStageRoute, QueueStagingPlan, QueueSubmission, QueueTransportAdmission,
     StagingQueueGuard, invoke_queue, plan_queue_staging,
 )
 from controller.queue_dispatch import FOLDER_QUEUE_SUPERSEDED, FOLDER_WRITE_FAILED, QueueLaunch, QueueReservation, QueueTransfer
@@ -36,6 +36,11 @@ def _launch(registry, *, invoke, asynchronous=False):
     transfer = QueueTransfer(file.name, file.is_dir, None, None, None, FileResumePermission.NONE, asynchronous)
     return QueueLaunch(command, file, dispatch, partial(invoke_queue, invoke, asynchronous=asynchronous),
                        transfer, False, admission, [])
+
+
+def _submit_without_failure(launch, pending, local_source):
+    unexpected = Mock(side_effect=AssertionError("Unexpected launch failure settlement"))
+    return launch.submit(pending, local_source, rollback=unexpected, retire=unexpected)
 
 
 def test_staging_wait_requires_the_same_admitted_inventory_and_retains_its_original_deadline():
@@ -70,7 +75,7 @@ def test_queue_reservation_stays_inside_fence_and_a_stale_parked_launch_cannot_s
     launch = _launch(pending, invoke=invoke)
     local_source = Mock()
     file_id = launch.file.file_id
-    assert launch.submit(pending, local_source) is None
+    assert _submit_without_failure(launch, pending, local_source) is None
 
     def reserve_under_fence(reserve):
         assert file_id not in pending
@@ -84,14 +89,14 @@ def test_queue_reservation_stays_inside_fence_and_a_stale_parked_launch_cannot_s
     assert file_id not in pending
     assert pending.reserve(file_id, launch.dispatch, resumed_at=10.0)
     assert launch.dispatch.accepted_at_monotonic == 10.0
-    assert launch.submit(pending, local_source) == (QueueSubmission.INLINE_SUBMITTED, None)
-    assert launch.submit(pending, local_source) is None
+    assert _submit_without_failure(launch, pending, local_source).submission is QueueSubmission.INLINE_SUBMITTED
+    assert _submit_without_failure(launch, pending, local_source) is None
 
     replacement = _launch(pending, invoke=Mock())
     assert pending.reserve(file_id, replacement.dispatch)
     assert not pending.reserve(file_id, launch.dispatch, resumed_at=20.0)
     assert launch.dispatch.accepted_at_monotonic == 10.0
-    assert launch.submit(pending, local_source) is None
+    assert _submit_without_failure(launch, pending, local_source) is None
     invoke.assert_called_once_with()
     local_source.assert_not_called()
     assert pending[file_id] is replacement.dispatch
@@ -153,7 +158,7 @@ def test_parked_queue_resume_binds_only_its_current_durable_receipt(tmp_path, wr
     assert launch.dispatch.joined_folder_write == expected_write
     assert launch.dispatch.folder_resume_intent == (receipt.identity if written else None)
     assert pending[file_id] is launch.dispatch
-    assert launch.submit(pending, Mock()) == (QueueSubmission.INLINE_SUBMITTED, None)
+    assert _submit_without_failure(launch, pending, Mock()).submission is QueueSubmission.INLINE_SUBMITTED
     assert launch.settle_restart_write(pending, join, receipt, None) == FOLDER_QUEUE_SUPERSEDED
 
     replacement = _launch(pending, invoke=Mock())
@@ -201,7 +206,7 @@ def test_declined_queue_fence_releases_only_its_provisional_dispatch(raises):
     else:
         assert not pending.reserve(file_id, launch.dispatch, fence=decline)
     assert file_id not in pending
-    assert launch.submit(pending, Mock()) is None
+    assert _submit_without_failure(launch, pending, Mock()) is None
     send.assert_not_called()
 
 
@@ -324,21 +329,82 @@ def test_saved_folder_coverage_is_bound_before_submission_and_counts_only_admitt
 
     send.side_effect = sent
     assert pending.reserve(launch.file.file_id, launch.dispatch)
-    assert launch.submit(pending, lambda: local) == (QueueSubmission.INLINE_SUBMITTED, None)
+    assert _submit_without_failure(launch, pending, lambda: local).submission is QueueSubmission.INLINE_SUBMITTED
     send.assert_called_once_with()
 
 
-def test_executor_refusal_distinguishes_guarded_stage_from_an_unwritten_launch():
+@pytest.mark.parametrize(
+    ("asynchronous", "guarded", "reason", "failure", "retired_before_rollback", "revoke_resume"),
+    (
+        (True, True, "backend_shutting_down", 503, False, False),
+        (True, False, "backend_shutting_down", 503, False, True),
+        (False, False, "backend_error", 500, True, True),
+    ),
+)
+def test_submission_settlement_preserves_rollback_order_and_restart_custody(
+        asynchronous, guarded, reason, failure, retired_before_rollback, revoke_resume,
+):
     pending = QueueDispatchRegistry()
-    launch = _launch(pending, invoke=Mock(return_value=False), asynchronous=True)
-    plan = QueueStagingPlan(SystemFile("folder", 0, True), (), None)
-    launch.dispatch.queue_guard = StagingQueueGuard(launch.command, launch.file, False, True, plan, 1, None, "/final")
+    launch = _launch(pending, invoke=Mock(return_value=False), asynchronous=asynchronous)
+    file_id = launch.file.file_id
+    if guarded:
+        plan = QueueStagingPlan(SystemFile("folder", 0, True), (), None)
+        launch.dispatch.queue_guard = StagingQueueGuard(launch.command, launch.file, False, True, plan, 1, None, "/final")
+    assert pending.reserve(file_id, launch.dispatch)
+    rollback_args, retire_args = [], []
+
+    def rollback(**kwargs):
+        rollback_args.append(kwargs)
+        assert pending.rollback_failed(file_id, launch.dispatch, None)
+
+    def retire(retirement_reason):
+        retire_args.append((retirement_reason, file_id in pending))
+
+    result = launch.submit(pending, Mock(), rollback=rollback, retire=retire)
+
+    assert result.failure[1] == failure and result.publication is None
+    assert retire_args == [(reason, retired_before_rollback)]
+    assert rollback_args == [{"revoke_resume": revoke_resume, "restore_start": retired_before_rollback}]
+    assert file_id not in pending
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+def test_submission_defers_publication_when_native_guard_owns_acknowledgement(guarded):
+    pending = QueueDispatchRegistry()
+    send = Mock(return_value=True)
+    launch = _launch(pending, invoke=send, asynchronous=True)
+    if guarded:
+        plan = QueueStagingPlan(SystemFile("folder", 0, True), (), None)
+        launch.dispatch.queue_guard = StagingQueueGuard(launch.command, launch.file, False, True, plan, 1, None, "/final")
     assert pending.reserve(launch.file.file_id, launch.dispatch)
-    submission, error = launch.submit(pending, Mock())
-    assert submission is QueueSubmission.EXECUTOR_UNAVAILABLE and error is None
-    assert submission.failure_response(error)[1] == 503
-    assert not submission.revokes_resume(launch.dispatch.queue_guard)
-    assert submission.revokes_resume(None)
+    rollback, retire = Mock(), Mock()
+    result = launch.submit(pending, Mock(), rollback=rollback, retire=retire)
+    assert result.submission is QueueSubmission.ASYNC_SUBMITTED and result.failure is None
+    if guarded:
+        assert result.publication is None
+    else:
+        assert result.publication == QueuePublication(launch.command, launch.file, False, True)
+    rollback.assert_not_called()
+    retire.assert_not_called()
+    send.assert_called_once_with()
+
+
+def test_accepted_queue_clears_only_the_authorized_stop_scope():
+    pending = QueueDispatchRegistry()
+    launch = _launch(pending, invoke=Mock())
+    file, command = launch.file, launch.command
+    publication = QueuePublication(command, file, True, True)
+    selected_child = ModelFile.build_file_id("folder/child.bin", file.path_pair_id)
+    peer_child = ModelFile.build_file_id("folder/child.bin", "pair-b")
+    sibling = ModelFile.build_file_id("folder-copy/child.bin", file.path_pair_id)
+    persist = ControllerPersist()
+    persist.stopped_file_names.update({file.file_id, selected_child, peer_child, sibling})
+    persist.folder_resume_intents[file.file_id] = ("source", "paths")
+
+    assert publication.clear_stop_markers(persist, dispatched=False) == (None, False)
+    assert persist.stopped_file_names == {selected_child, peer_child, sibling}
+    assert publication.clear_stop_markers(persist, dispatched=True) == (1, True)
+    assert persist.stopped_file_names == {peer_child, sibling}
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

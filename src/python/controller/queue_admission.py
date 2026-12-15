@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 from lftp import LftpError
 from transfer import RcloneTransferError
 
+from .persist_keys import discard_stopped_subtree
 from .queue_retry import StagingQueueScanWait
 
 if TYPE_CHECKING:
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     from system import SystemFile
 
     from .command import Command
+    from .controller_persist import ControllerPersist
     from .model_builder import ModelBuilder
     from .placement_boundary import ChildPublicationBoundary
     from .queue_retry import DeferredQueueIntent
@@ -24,21 +26,32 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class _QueueGuard:
+class QueuePublication:
     command: Command
     file: ModelFile
     stopped_marked: bool
     new_lifecycle: bool
 
+    def clear_stop_markers(self, persist: ControllerPersist, *, dispatched: bool) -> tuple[int | None, bool]:
+        stopped, file = persist.stopped_file_names, self.file
+        stopped.discard(file.file_id)
+        if not dispatched:
+            return None, False
+        if not file.is_dir or self.command.origin != "manual":
+            return 0, False
+        cleared = discard_stopped_subtree(stopped, file.full_path, file.path_pair_id)
+        save_restart = (self.stopped_marked or cleared > 0) and file.file_id in persist.folder_resume_intents
+        return cleared, save_restart
+
 
 @dataclass(frozen=True)
-class ChildQueueGuard(_QueueGuard):
+class ChildQueueGuard(QueuePublication):
     boundary: ChildPublicationBoundary
     target = "child"
 
 
 @dataclass(frozen=True)
-class StagingQueueGuard(_QueueGuard):
+class StagingQueueGuard(QueuePublication):
     plan: QueueStagingPlan
     refresh_generation: int
     deadline: float | None
