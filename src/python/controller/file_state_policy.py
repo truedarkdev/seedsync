@@ -8,6 +8,7 @@ from model import ModelError, ModelFile
 from system import SystemFile
 
 from .effective_local_source import effective_local_covers_completion, staged_source_covers_completion
+from .staging_leaf_proof import verified_complete_transfer_tree
 
 
 _State = ModelFile.State
@@ -82,6 +83,94 @@ def idle_completion(
             return RootCompletion.LOCAL
         return RootCompletion.INCOMPLETE_CHILDREN
     return RootCompletion.NONE
+
+
+class RootCompletionProjection(NamedTuple):
+    initial_state: _State
+    completion: RootCompletion
+    arbitration_source: str | None
+    evict_live_transfer: bool
+
+    def mark_pending_placement(self, row: ModelFile, *, staged: bool, independent: bool) -> bool:
+        """Publish the pending phase and say whether to retain independent Stage proof."""
+        keep_independent = independent and row.state == _State.DEFAULT
+        scan_only = (
+            self.arbitration_source == "staging_completion_without_live_status"
+            and staged and row.state == _State.DOWNLOADED
+            and row.complete_local_coverage and not row.final_move_succeeded
+        )
+        if keep_independent or scan_only:
+            row.final_move_pending = True
+        return keep_independent
+
+
+def settle_root_completion(
+        row: ModelFile, remote: SystemFile | None, local: SystemFile | None, leaves: LeafCompletion, *,
+        has_status: bool, has_retained_transfer: bool, downloaded_marker: bool,
+        has_recent_transfer: Callable[[], bool],
+) -> RootCompletionProjection:
+    """Settle completion against selected scan inputs and the already rendered children."""
+    initial = row.state
+    completion = RootCompletion.NONE
+    if initial == _State.DOWNLOADING:
+        completion = running_completion(remote, local, leaves.stage, has_recent_transfer)
+    elif initial == _State.DEFAULT:
+        completion = idle_completion(
+            remote, local, leaves,
+            retained_stop=row.explicitly_stopped and has_retained_transfer,
+            downloaded_marker=downloaded_marker,
+            verify_split=lambda source, candidate: verified_complete_transfer_tree(source, candidate) is not None,
+        )
+    if completion.completed:
+        row.state = _State.DOWNLOADED
+    remote_size = row.remote_size
+    positive_total = remote_size is not None and remote_size > 0
+    evict_live = completion in (RootCompletion.FINAL_DURING_DOWNLOAD, RootCompletion.STAGE_AFTER_STATUS_LOSS)
+    if row.state == _State.DOWNLOADED and (positive_total or evict_live or completion is RootCompletion.SCAN_ONLY_STAGE):
+        row.transferred_size = remote_size
+        row.download_progress = 100 if positive_total else None
+        row.downloading_speed = None
+        row.eta = None
+
+    if completion is RootCompletion.FINAL_DURING_DOWNLOAD:
+        source = "suppressed_by_authoritative_local_completion"
+    elif completion is RootCompletion.STAGE_AFTER_STATUS_LOSS:
+        source = "suppressed_by_staging_completion_after_live_status_lost"
+    elif completion is RootCompletion.SCAN_ONLY_STAGE or (
+        completion is RootCompletion.TRUSTED_SPLIT and not has_status and not row.explicitly_stopped
+    ):
+        source = "staging_completion_without_live_status"
+    else:
+        source = None
+    return RootCompletionProjection(initial, completion, source, evict_live)
+
+
+def credit_independent_stage_placement(
+        row: ModelFile, remote: SystemFile | None, *, staged: bool,
+        placement_blocked: bool, verify_stage: Callable[[], bool],
+) -> bool:
+    """Keep 100% Stage progress visible while independent children await placement."""
+    if (placement_blocked or not staged or row.state != _State.DEFAULT or row.explicitly_stopped
+            or not row.complete_local_coverage or not row.remote_has_transferable_content
+            or remote is None or not remote.is_dir or not verify_stage()):
+        return False
+    row.transferred_size = remote.size
+    row.download_progress = 100
+    return True
+
+
+def rejected_root_promotion(
+        initial: _State, completion: RootCompletion, *, explicitly_stopped: bool,
+) -> str:
+    if explicitly_stopped:
+        return "explicit_stop"
+    if initial is _State.QUEUED:
+        return "queued"
+    if completion is RootCompletion.INCOMPLETE_CHILDREN:
+        return "child_incomplete"
+    if initial is _State.DOWNLOADING:
+        return "completion_unproven"
+    return "not_eligible"
 
 
 def persisted_download_state(state: _State, *, local_present: bool, local_unknown: bool,

@@ -9,6 +9,8 @@ from typing import NamedTuple
 from model import ModelError, ModelFile
 from system import SystemFile
 
+from .root_render_evidence import RootCoverageObservation
+
 
 class ChildSourceInput(NamedTuple):
     parent_index: int
@@ -29,6 +31,7 @@ class _Directory(NamedTuple):
     remote: SystemFile | None
     local: SystemFile | None
     colliding: bool
+    observe_local: bool
 
 
 @dataclass(slots=True)
@@ -51,7 +54,8 @@ class ChildSourcePlan:
     """
 
     def __init__(self, remote: SystemFile | None, local: SystemFile | None, *, root_path: str,
-                 pair_id: str | None, active: Mapping[str, SystemFile]) -> None:
+                 pair_id: str | None, active: Mapping[str, SystemFile],
+                 observe_coverage: bool = False) -> None:
         self.remote = remote
         self.local = local
         self._root_path = root_path
@@ -60,6 +64,13 @@ class ChildSourcePlan:
         self._children: dict[int, _Children] = {}
         self._coverage: dict[tuple[int, int], bool] = {}
         self._content: dict[int, bool] = {}
+        self.coverage_observation = None
+        if observe_coverage:
+            try:
+                self.coverage_observation = RootCoverageObservation(remote, local)
+            except Exception:
+                # Evidence collection cannot veto rendering.
+                pass
 
     def _view(self, source: SystemFile) -> _Children:
         key = id(source)
@@ -76,6 +87,23 @@ class ChildSourcePlan:
         if cached is not None:
             return cached.named()
         return {child.name: child for child in source.iter_children()}
+
+    def local_origin(self) -> tuple[str, bool]:
+        """Classify selected Local custody, sharing directory reads with coverage and rendering."""
+        if self.local is None:
+            return "unknown", False
+        stage = False
+        pending = [self.local]
+        while pending:
+            source = pending.pop()
+            if source.has_staging_collision:
+                return "staging", True
+            stage = stage or source.is_staging or source.has_staging_origin is True
+            if source.has_children:
+                # A Local-only root never needs the paired coverage indexes.
+                children = self._view(source).scan_order if self.remote is not None else source.iter_children()
+                pending.extend(children)
+        return ("staging" if stage else "final"), False
 
     def covers_remote(self, remote: SystemFile | None, local: SystemFile | None) -> bool:
         """Check presentation coverage, independently of lifecycle completion."""
@@ -106,7 +134,8 @@ class ChildSourcePlan:
         if self.remote is None and self.local is None:
             return
         frontier = deque([_Directory(
-            0, self._root_path, self.remote, self.local, self.local is not None and self.local.has_staging_collision,
+            0, self._root_path, self.remote, self.local,
+            self.local is not None and self.local.has_staging_collision, self.local is not None,
         )])
         next_index = 1
         while frontier:
@@ -125,6 +154,15 @@ class ChildSourcePlan:
                     raise ModelError("Mismatch in is_dir between child sources")
                 path = os.path.join(parent.path, name)
                 file_id = ModelFile.build_file_id(path, self._pair_id)
+                observed_local = local if parent.observe_local else None
+                if self.coverage_observation is not None:
+                    try:
+                        self.coverage_observation.observe(
+                            remote, observed_local, ancestor_collision=parent.colliding,
+                            parent_has_remote=parent.remote is not None,
+                        )
+                    except Exception:
+                        self.coverage_observation = None
                 if local is None:
                     local = self._active.get(file_id)
                 index = None
@@ -134,6 +172,7 @@ class ChildSourcePlan:
                     frontier.append(_Directory(
                         index, path, remote, local,
                         parent.colliding or (local is not None and local.has_staging_collision),
+                        observed_local is not None,
                     ))
                 yield ChildSourceInput(parent.index, index, plain_names, name, path, file_id,
                                        is_dir, remote, local, parent.colliding)

@@ -81,9 +81,9 @@ from .final_leaf_inventory import (
     matches_portable_final_identity, portable_final_inventory,
 )
 from .file_state_policy import (
-    ExtractWarning, LeafCompletion, RootCompletion, extraction_state, has_authoritative_root_bytes,
-    idle_completion, is_authoritative_local_file, persisted_download_state, running_completion,
-    stage_completion_eligible, terminal_state,
+    ExtractWarning, LeafCompletion, RootCompletion, credit_independent_stage_placement,
+    extraction_state, has_authoritative_root_bytes, is_authoritative_local_file, persisted_download_state,
+    rejected_root_promotion, settle_root_completion, stage_completion_eligible, terminal_state,
 )
 from .input_arbitration_witness import (
     InputArbitrationWitness, InputWitnessSources, InputWitnessTelemetry, RootInputWitness,
@@ -100,7 +100,8 @@ from .retained_transfer_progress import (
     evict_scoped_transfer_snapshots, normalize_download_progress,
     retained_progress_without_counters, snapshot_matches_job,
 )
-from .root_render_plan import RootRenderPlan
+from .root_render_evidence import RootCoverageObservation
+from .root_render_plan import RootRenderInput, RootRenderPlan
 from .root_transfer_selection import (
     RootTransferAdmission, RootTransferSelection, admit_root_transfer, counterless_transfer, observed_stop,
     queued_transfer, running_transfer, status_without_observation, stopped_without_status, transfer_without_status,
@@ -247,7 +248,6 @@ class ModelBuilder:
     __MODEL_PRESENTATION_TRACE_COUNT_MAX = 256
     __MIXED_ROOT_TRACE_CATEGORY = "model.mixed_root"
     __MIXED_ROOT_TRACE_SCHEMA = "model_builder.mixed_root.v1"
-    __MIXED_ROOT_TRACE_COUNT_MAX = 4096
     __LOCAL_SOURCE_ADOPTION_TRACE_SCHEMA = "model_builder.local_source_adoption.v1"
 
     def __init__(self, *, publish_rendered_roots: bool = True):
@@ -1236,76 +1236,6 @@ class ModelBuilder:
             return "local_larger"
         return "equal"
 
-    @staticmethod
-    def __mixed_root_coverage_counts(
-            remote_file: Optional[SystemFile], local_file: Optional[SystemFile],
-    ) -> dict[str, int]:
-        """Aggregate mixed-root evidence without retaining child identities."""
-        counts = {
-            "matched": 0,
-            "missing": 0,
-            "partial": 0,
-            "extra_staging": 0,
-            "collision": 0,
-        }
-
-        def increment(key: str, amount: int = 1) -> None:
-            counts[key] = min(
-                ModelBuilder.__MIXED_ROOT_TRACE_COUNT_MAX,
-                counts[key] + amount,
-            )
-
-        def visit_unmatched_local(candidate: Optional[SystemFile]) -> None:
-            if candidate is None:
-                return
-            if candidate.has_staging_collision:
-                increment("collision")
-            if candidate.is_staging:
-                # Count staging nodes, not only leaves, so an empty staging
-                # directory remains observable as an unmatched extra.
-                increment("extra_staging")
-            for child in candidate.iter_children():
-                visit_unmatched_local(child)
-
-        def visit(
-                remote: Optional[SystemFile], local: Optional[SystemFile],
-        ) -> None:
-            if remote is None:
-                visit_unmatched_local(local)
-                return
-            if local is None:
-                if remote.is_dir:
-                    for child in remote.iter_children():
-                        visit(child, None)
-                else:
-                    increment("missing")
-                return
-            if remote.is_dir != local.is_dir:
-                if remote.is_dir:
-                    for child in remote.iter_children():
-                        visit(child, None)
-                else:
-                    increment("partial")
-                visit_unmatched_local(local)
-                return
-            if not remote.is_dir:
-                if local.size >= remote.size:
-                    increment("matched")
-                else:
-                    increment("partial")
-                return
-
-            remote_children = {child.name: child for child in remote.iter_children()}
-            local_children = {child.name: child for child in local.iter_children()}
-            for child in remote_children.values():
-                visit(child, local_children.get(child.name))
-            for name, child in local_children.items():
-                if name not in remote_children:
-                    visit_unmatched_local(child)
-
-        visit(remote_file, local_file)
-        return counts
-
     def __mixed_root_freshness(
             self,
             remote: Optional[SystemFile],
@@ -1390,16 +1320,11 @@ class ModelBuilder:
             remote: Optional[SystemFile],
             local: Optional[SystemFile],
             status: Optional[LftpJobStatus],
+            counts: dict[str, int],
             promotion_reason: Optional[str] = None,
-            *, observed_counts: Optional[dict[str, int]] = None,
-    ) -> Optional[dict[str, int]]:
-        """Emit one decision and retain the root's diagnostic-only counts for this render."""
-        if not self.__is_mixed_root_trace_enabled():
-            return observed_counts
+    ) -> None:
+        """Emit one decision using facts from the child render."""
         try:
-            if observed_counts is None:
-                observed_counts = self.__mixed_root_coverage_counts(remote, local)
-            counts = observed_counts.copy()
             type_relations = self.__mixed_root_type_relations(remote, local, status)
             if decision_kind == "promotion" and not outcome and promotion_reason == "queued":
                 status_state = getattr(status, "state", None) if status is not None else None
@@ -1463,12 +1388,12 @@ class ModelBuilder:
             changed_result = previous is not None and not unchanged_retained
             if outcome and not changed_result:
                 self.__remember_trace_signature(signature_key, decision_signature, True)
-                return observed_counts
+                return
 
             breadcrumb = self.__stop_resume_trace_breadcrumb
             if breadcrumb is None or not callable(getattr(breadcrumb, "record", None)):
                 self.__remember_trace_signature(signature_key, decision_signature, True)
-                return observed_counts
+                return
             record_outcome = breadcrumb.record(
                 "model_builder",
                 "mixed_root_decision",
@@ -1492,7 +1417,6 @@ class ModelBuilder:
             )
         except Exception:
             self.logger.debug("Ignoring mixed-root breadcrumb failure", exc_info=True)
-        return observed_counts
 
     def __record_model_presentation_anomaly(self, model_file: ModelFile) -> None:
         """Emit identity-free evidence for a raw/visible or root/child split."""
@@ -1571,71 +1495,6 @@ class ModelBuilder:
             self.logger.debug("Ignoring model presentation breadcrumb failure", exc_info=True)
 
     @staticmethod
-    def __root_trace_coverage_categories(
-            remote_file: Optional[SystemFile], local_file: Optional[SystemFile],
-    ) -> dict[str, int]:
-        """Summarize root coverage without retaining names or file identities."""
-        counts = {
-            "remote_leaf_count": 0,
-            "covered_remote_leaf_count": 0,
-            "collision_node_count": 0,
-            "unmatched_staging_leaf_count": 0,
-            "type_mismatch_count": 0,
-        }
-
-        def staging_leaf_count(candidate: Optional[SystemFile]) -> int:
-            if candidate is None or not has_staging_descendant(candidate):
-                return 0
-            if not candidate.is_dir:
-                return 1 if candidate.is_staging else 0
-            children = tuple(candidate.iter_children())
-            if not children:
-                return 1 if candidate.is_staging else 0
-            return sum(staging_leaf_count(child) for child in children)
-
-        def visit(
-                remote: Optional[SystemFile], local: Optional[SystemFile],
-                ancestor_has_collision: bool = False,
-        ) -> None:
-            if local is not None and local.has_staging_collision:
-                counts["collision_node_count"] += 1
-            has_collision = ancestor_has_collision or bool(
-                getattr(local, "has_staging_collision", False)
-            )
-            if remote is None:
-                counts["unmatched_staging_leaf_count"] += staging_leaf_count(local)
-                return
-            if not remote.is_dir:
-                counts["remote_leaf_count"] += 1
-                if local is not None and remote.is_dir == local.is_dir and \
-                        not has_collision and local.size >= remote.size:
-                    counts["covered_remote_leaf_count"] += 1
-                if local is not None and remote.is_dir != local.is_dir:
-                    counts["type_mismatch_count"] += 1
-                return
-            if local is None:
-                for child in remote.iter_children():
-                    visit(child, None, has_collision)
-                return
-            if remote.is_dir != local.is_dir:
-                counts["type_mismatch_count"] += 1
-                for child in remote.iter_children():
-                    visit(child, None, has_collision)
-                counts["unmatched_staging_leaf_count"] += staging_leaf_count(local)
-                return
-
-            remote_children = {child.name: child for child in remote.iter_children()}
-            local_children = {child.name: child for child in local.iter_children()}
-            for child in remote_children.values():
-                visit(child, local_children.get(child.name), has_collision)
-            for name, child in local_children.items():
-                if name not in remote_children:
-                    counts["unmatched_staging_leaf_count"] += staging_leaf_count(child)
-
-        visit(remote_file, local_file)
-        return counts
-
-    @staticmethod
     def __root_trace_reason(
             remote_present: bool, local_present: bool, type_mismatch: bool,
             presentation_coverage: bool, strict_lifecycle_proof: bool,
@@ -1668,86 +1527,109 @@ class ModelBuilder:
             return "transfer_hint"
         return "ordinary_default"
 
+    def __has_root_lifecycle_marker(self, file_id: str) -> bool:
+        return (
+            file_id in (self.__downloaded_files or ()) or file_id in self.__final_move_succeeded_files
+            or file_id in self.__extracted_files or file_id in self.__move_failed_files
+        )
+
+    def __trace_root_coverage_and_promotion(
+            self, inputs: RootRenderInput, row: ModelFile, initial: ModelFile.State,
+            completion: RootCompletion, coverage: RootCoverageObservation,
+    ) -> None:
+        try:
+            file_id, remote, local, status = inputs
+            counts = coverage.mixed_counts()
+            self.__record_mixed_root_decision(
+                file_id, "coverage", row.complete_local_coverage, remote, local, status, counts,
+            )
+            if initial in (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING, ModelFile.State.QUEUED):
+                promoted = row.state == ModelFile.State.DOWNLOADED
+                reason = None if promoted else rejected_root_promotion(
+                    initial, completion, explicitly_stopped=row.explicitly_stopped,
+                )
+                self.__record_mixed_root_decision(
+                    file_id, "promotion", promoted, remote, local, status, counts, reason,
+                )
+        except Exception:
+            self.logger.debug("Ignoring root coverage breadcrumb failure", exc_info=True)
+
     def __record_root_default_decision(
             self,
-            file_id: str,
-            remote: Optional[SystemFile],
-            local: Optional[SystemFile],
-            status: Optional[LftpJobStatus],
-            is_stopped: bool,
-            presentation_coverage: bool,
-            strict_lifecycle_proof: bool,
+            inputs: RootRenderInput,
+            row: ModelFile,
+            coverage: RootCoverageObservation,
+            *,
             transfer_hint_present: bool,
-            root_state: str,
     ) -> None:
         """Emit bounded, private evidence for an ordinary root decision."""
-        if not self.__is_stop_resume_trace_enabled("queue.exclusion", "info"):
-            return
-        coverage = self.__root_trace_coverage_categories(remote, local)
-        marker_present = (
-            file_id in (self.__downloaded_files or set()) or
-            file_id in self.__final_move_succeeded_files or
-            file_id in self.__extracted_files or
-            file_id in self.__move_failed_files
-        )
-        move_failed = root_state == "move_failed" or file_id in self.__move_failed_files
-        remote_present = remote is not None
-        local_present = local is not None
-        type_mismatch = coverage["type_mismatch_count"] > 0 or (
-            remote is not None and local is not None and remote.is_dir != local.is_dir
-        ) or (
-            status is not None and remote is not None and
-            (status.type == LftpJobStatus.Type.MIRROR) != remote.is_dir
-        ) or (
-            status is not None and local is not None and
-            (status.type == LftpJobStatus.Type.MIRROR) != local.is_dir
-        )
-        collision_count = coverage["collision_node_count"]
-        unmatched_staging_count = coverage["unmatched_staging_leaf_count"]
-        reason = self.__root_trace_reason(
-            remote_present,
-            local_present,
-            type_mismatch,
-            presentation_coverage,
-            strict_lifecycle_proof,
-            is_stopped,
-            marker_present,
-            move_failed,
-            transfer_hint_present,
-            collision_count,
-            unmatched_staging_count,
-        )
-        correlation = opaque_trace_correlation(file_id)
-        details: dict[str, object] = {
-            "schema": "model_builder.root_default_decision.v2",
-            "reason": reason,
-            "presence": {
-                "remote": remote_present,
-                "local": local_present,
-                "status": status is not None,
-            },
-            "type": {
-                "mismatch": type_mismatch,
-            },
-            "coverage": {
-                "presentation": presentation_coverage,
-                "effective_tree_proof": strict_lifecycle_proof,
-                "remote_leaves_present": coverage["remote_leaf_count"] > 0,
-                "covered_remote_leaves_present": coverage["covered_remote_leaf_count"] > 0,
-            },
-            "lifecycle": {
-                "explicit_stop": is_stopped,
-                "marker_present": marker_present,
-                "move_failed": move_failed,
-                "transfer_hint_present": transfer_hint_present,
-            },
-            "staging": {
-                "collision": collision_count > 0,
-                "unmatched": unmatched_staging_count > 0,
-            },
-            "root_state": root_state,
-        }
         try:
+            file_id, remote, local, status = inputs
+            marker_present = self.__has_root_lifecycle_marker(file_id)
+            strict_lifecycle_proof = coverage.effective_tree_proof
+            root_state = self.__state_category(row)
+            move_failed = root_state == "move_failed" or file_id in self.__move_failed_files
+            presentation_coverage = row.complete_local_coverage
+            is_stopped = row.explicitly_stopped
+            if (presentation_coverage and strict_lifecycle_proof and not is_stopped
+                    and not move_failed and not marker_present):
+                return
+            remote_present = remote is not None
+            local_present = local is not None
+            type_mismatch = coverage.type_mismatch or (
+                remote is not None and local is not None and remote.is_dir != local.is_dir
+            ) or (
+                status is not None and remote is not None and
+                (status.type == LftpJobStatus.Type.MIRROR) != remote.is_dir
+            ) or (
+                status is not None and local is not None and
+                (status.type == LftpJobStatus.Type.MIRROR) != local.is_dir
+            )
+            collision_count = coverage.collision
+            unmatched_staging_count = coverage.unmatched_staging
+            reason = self.__root_trace_reason(
+                remote_present,
+                local_present,
+                type_mismatch,
+                presentation_coverage,
+                strict_lifecycle_proof,
+                is_stopped,
+                marker_present,
+                move_failed,
+                transfer_hint_present,
+                collision_count,
+                unmatched_staging_count,
+            )
+            correlation = opaque_trace_correlation(file_id)
+            details: dict[str, object] = {
+                "schema": "model_builder.root_default_decision.v2",
+                "reason": reason,
+                "presence": {
+                    "remote": remote_present,
+                    "local": local_present,
+                    "status": status is not None,
+                },
+                "type": {
+                    "mismatch": type_mismatch,
+                },
+                "coverage": {
+                    "presentation": presentation_coverage,
+                    "effective_tree_proof": strict_lifecycle_proof,
+                    "remote_leaves_present": coverage.remote_leaves > 0,
+                    "covered_remote_leaves_present": coverage.covered_remote_leaves > 0,
+                },
+                "lifecycle": {
+                    "explicit_stop": is_stopped,
+                    "marker_present": marker_present,
+                    "move_failed": move_failed,
+                    "transfer_hint_present": transfer_hint_present,
+                },
+                "staging": {
+                    "collision": collision_count > 0,
+                    "unmatched": unmatched_staging_count > 0,
+                },
+                "root_state": root_state,
+            }
             breadcrumb = self.__stop_resume_trace_breadcrumb
             if breadcrumb is not None:
                 breadcrumb.record(
@@ -3844,21 +3726,6 @@ class ModelBuilder:
         system_file.is_staging = True
         for child in system_file.iter_children():
             ModelBuilder.__mark_active_tree_staging(child)
-
-    @staticmethod
-    def __classify_rendered_local_origin(root: SystemFile) -> tuple[str, bool]:
-        """Read staging origin and collision together for a rendered Local tree."""
-        staging = False
-        pending = [root]
-        while pending:
-            source = pending.pop()
-            if source.has_staging_collision:
-                return "staging", True
-            # Only custody flags contribute to rendered origin.
-            staging = staging or source.is_staging or source.has_staging_origin is True
-            if source.has_children:
-                pending.extend(source.iter_children())
-        return ("staging" if staging else "final"), False
 
     @staticmethod
     def __final_tree_matches_remote(
@@ -6424,6 +6291,10 @@ class ModelBuilder:
         # Model publication is a high-volume diagnostic. Snapshot its explicit
         # opt-in once so a disabled build does not enter per-node trace code.
         model_publication_trace_enabled = self.__is_model_publication_trace_enabled()
+        trace_mixed_root = self.__is_mixed_root_trace_enabled()
+        trace_root_default = _breadcrumb_effectively_enabled(
+            self.__stop_resume_trace_breadcrumb, "queue.exclusion", "info",
+        )
         input_witness = self.__begin_input_witness(diagnostic_target_root_ids)
         private_selection = None
         if private_selected_root_id is not None and private_selected_callback is not None:
@@ -6448,28 +6319,11 @@ class ModelBuilder:
         for file_id, final_source in self.__transient_final_sources.items():
             effective_local_files.setdefault(file_id, final_source)
         candidate_local_source_origins: dict[str, str] = {}
-        unresolved_collisions = set()
-        for file_id, local_file in effective_local_files.items():
-            origin, has_collision = self.__classify_rendered_local_origin(local_file)
-            candidate_local_source_origins[file_id] = origin
-            if has_collision:
-                unresolved_collisions.add(file_id)
         self.__cached_staging_collision_coverage = {}
-        for file_id in unresolved_collisions:
-            leaf_observer = None
-            if input_witness is not None:
-                split_observer = input_witness.split_observer(file_id)
-                if split_observer is not None:
-                    leaf_observer = split_observer.cached_collision
-            self.__cached_staging_collision_coverage[file_id] = effective_local_covers_completion(
-                self.__remote_file(file_id), effective_local_files.get(file_id),
-                terminal_collision=True, collision_leaf_observer=leaf_observer,
-            )
         built_root_files: List[_BuiltRootFile] = []
         candidate_regular_final_mtimes: dict[str, int] = {}
         for root_input in root_plan.roots(effective_local_files, self.__lftp_statuses):
             file_id, remote, local, status = root_input
-            local_origin = candidate_local_source_origins.setdefault(file_id, "unknown")
             root_witness = input_witness.begin_root(file_id, remote, local) if input_witness is not None else None
             input_credit = root_witness.credit if root_witness is not None else None
             is_stopped = self.__is_stopped_file(file_id, remote, local)
@@ -6486,28 +6340,23 @@ class ModelBuilder:
             model_file.explicitly_stopped = is_stopped
             # Presentation proof requires each remote leaf; lifecycle state
             # retains its separate staging-root size fallback.
-            mixed_root_trace_enabled = self.__is_mixed_root_trace_enabled()
             child_sources = ChildSourcePlan(
                 remote, local, root_path=name, pair_id=path_pair_id, active=self.__active_files,
+                observe_coverage=trace_mixed_root or trace_root_default,
             )
-            model_file.complete_local_coverage = child_sources.covers_remote(remote, local)
-            if (local is not None and local.is_dir and local.has_staging_origin is True and
-                    file_id not in self.__cached_staging_collision_coverage and
-                    model_file.complete_local_coverage is True and
-                    not self.__has_staging_ambiguity_descendant(
-                        local, candidate_final_provenance=True)):
-                candidate_local_source_origins[file_id] = local_origin = "final"
-            # Coverage and promotion observe the same effective Local and Remote sources.
-            mixed_root_counts = None
-            if mixed_root_trace_enabled:
-                mixed_root_counts = self.__record_mixed_root_decision(
-                    file_id,
-                    "coverage",
-                    model_file.complete_local_coverage,
-                    remote,
-                    local,
-                    status,
+            local_origin, collided = child_sources.local_origin()
+            if collided:
+                split_observer = input_witness.split_observer(file_id) if input_witness is not None else None
+                self.__cached_staging_collision_coverage[file_id] = effective_local_covers_completion(
+                    remote, local, terminal_collision=True,
+                    collision_leaf_observer=split_observer.cached_collision if split_observer is not None else None,
                 )
+            model_file.complete_local_coverage = child_sources.covers_remote(remote, local)
+            if (not collided and local is not None and local.is_dir and local.has_staging_origin is True
+                    and model_file.complete_local_coverage and not self.__has_staging_ambiguity_descendant(
+                        local, candidate_final_provenance=True)):
+                local_origin = "final"
+            candidate_local_source_origins[file_id] = local_origin
             self.__apply_path_pair_metadata(model_file, path_pair_id, path_pair_name)
             root_seen_file_ids: set[str] = set()
             observation = None
@@ -6544,56 +6393,31 @@ class ModelBuilder:
                 ),
             )
             self.__estimate_eta(model_file)
-            mixed_root_trace_enabled = self.__is_mixed_root_trace_enabled()
-            initial_root_state = model_file.state
-            completion = RootCompletion.NONE
-            if initial_root_state == ModelFile.State.DOWNLOADING:
-                completion = running_completion(
-                    remote, local, rendered_children.completion.stage,
-                    lambda: self.__resolve_recent_live_transfer_snapshot(file_id, model_file.file_id)[1] is not None,
-                )
-            elif initial_root_state == ModelFile.State.DEFAULT:
-                completion = idle_completion(
-                    remote, local, rendered_children.completion,
-                    retained_stop=is_stopped and transfer.retained is not None,
-                    downloaded_marker=(remote is None and self.__downloaded_files is not None
-                                       and model_file.file_id in self.__downloaded_files),
-                    verify_split=self.__trees_have_verified_complete_remote_identity,
-                )
-            completion_source = self.__apply_root_completion(file_id, model_file, status, completion)
-            arbitration_source = completion_source if completion_source is not None else transfer.source
-            if mixed_root_trace_enabled and initial_root_state in (
-                    ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING, ModelFile.State.QUEUED,
-            ):
-                promoted = model_file.state == ModelFile.State.DOWNLOADED
-                promotion_reason = None
-                if not promoted:
-                    if is_stopped:
-                        promotion_reason = "explicit_stop"
-                    elif initial_root_state == ModelFile.State.QUEUED:
-                        promotion_reason = "queued"
-                    elif completion == RootCompletion.INCOMPLETE_CHILDREN:
-                        promotion_reason = "child_incomplete"
-                    elif initial_root_state == ModelFile.State.DOWNLOADING:
-                        promotion_reason = "completion_unproven"
-                    else:
-                        promotion_reason = "not_eligible"
-                self.__record_mixed_root_decision(
-                    file_id, "promotion", promoted, remote, local, status, promotion_reason,
-                    observed_counts=mixed_root_counts,
-                )
-            awaiting_child_placement = (
-                model_file.state == ModelFile.State.DEFAULT and model_file.complete_local_coverage
-                and local_origin == "staging" and remote is not None and remote.is_dir
-                and model_file.remote_has_transferable_content
-                and status is None and not is_stopped and file_id not in self.__current_child_directories
-                and file_id not in self.__move_failed_files and file_id not in self.__final_move_succeeded_files
-                and self.__has_independently_placeable_staging(file_id, remote, local_scan_authority)
+            completion_projection = settle_root_completion(
+                model_file, remote, local, rendered_children.completion,
+                has_status=status is not None, has_retained_transfer=transfer.retained is not None,
+                downloaded_marker=remote is None and model_file.file_id in (self.__downloaded_files or ()),
+                has_recent_transfer=lambda: self.__resolve_recent_live_transfer_snapshot(file_id, model_file.file_id)[1] is not None,
             )
-            if awaiting_child_placement:
-                # All remote bytes are present; staged leaves still await placement.
-                model_file.transferred_size = remote.size
-                model_file.download_progress = 100
+            if completion_projection.evict_live_transfer:
+                self.__evict_transfer_completion_snapshots(
+                    file_id, status.file_id if status is not None else model_file.file_id,
+                )
+            arbitration_source = completion_projection.arbitration_source or transfer.source
+            coverage_trace = child_sources.coverage_observation
+            if trace_mixed_root and coverage_trace is not None:
+                self.__trace_root_coverage_and_promotion(
+                    root_input, model_file, completion_projection.initial_state, completion_projection.completion,
+                    coverage_trace,
+                )
+            awaiting_child_placement = credit_independent_stage_placement(
+                model_file, remote, staged=local_origin == "staging",
+                placement_blocked=(
+                    status is not None or file_id in self.__current_child_directories
+                    or file_id in self.__move_failed_files or file_id in self.__final_move_succeeded_files
+                ),
+                verify_stage=lambda: self.__has_independently_placeable_staging(file_id, remote, local_scan_authority),
+            )
             if isinstance(status, SavedFolderQueueStatus) and not is_stopped:
                 if transfer.retained is None:
                     model_file.transferred_size = None
@@ -6611,50 +6435,18 @@ class ModelBuilder:
                 and self.__leaf_matches_remote_queue_exclusion_identity(remote, local)
             ):
                 candidate_regular_final_mtimes[file_id] = local.mtime_ns
-            if awaiting_child_placement and model_file.state == ModelFile.State.DEFAULT:
-                model_file.final_move_pending = True
-            else:
+            if not completion_projection.mark_pending_placement(
+                model_file, staged=local_origin == "staging", independent=awaiting_child_placement,
+            ):
                 self.__verified_staged_placement_views.pop(file_id, None)
-            if (arbitration_source == "staging_completion_without_live_status" and
-                    local_origin == "staging" and
-                    model_file.state == ModelFile.State.DOWNLOADED and
-                    model_file.complete_local_coverage and not model_file.final_move_succeeded):
-                # The internal Downloaded candidate still drives the normal
-                # placement route. Its visible phase follows the staging custody.
-                model_file.final_move_pending = True
             self.__apply_current_child_presentation(model_file)
             if input_witness is not None:
                 input_witness.record_root(root_witness, model_file)
-            # Trace failed presentation/lifecycle decisions and explicit Stop
-            # boundaries; successful, unstopped roots without a marker remain
-            # quiet.
-            trace_enabled = self.__is_stop_resume_trace_enabled("queue.exclusion", "info")
-            if trace_enabled:
-                effective_tree_proof = effective_local_covers_completion(remote, local)
-                has_root_lifecycle_marker = (
-                    file_id in (self.__downloaded_files or set()) or
-                    file_id in self.__final_move_succeeded_files or
-                    file_id in self.__extracted_files or
-                    file_id in self.__move_failed_files
+            if self.__is_stop_resume_trace_enabled("queue.exclusion", "info") and coverage_trace is not None:
+                self.__record_root_default_decision(
+                    root_input, model_file, coverage_trace,
+                    transfer_hint_present=status is not None or transfer.displayed is not None,
                 )
-                if (
-                    not model_file.complete_local_coverage or
-                    not effective_tree_proof or
-                    is_stopped or
-                    model_file.state == ModelFile.State.MOVE_FAILED or
-                    has_root_lifecycle_marker
-                ):
-                    self.__record_root_default_decision(
-                        file_id,
-                        remote,
-                        local,
-                        status,
-                        is_stopped,
-                        model_file.complete_local_coverage,
-                        effective_tree_proof,
-                        status is not None or transfer.displayed is not None,
-                        self.__state_category(model_file),
-                    )
             model_file.is_stoppable = self.__is_stoppable_model_file(
                 model_file,
                 local,
@@ -7303,41 +7095,6 @@ class ModelBuilder:
             # First-order estimate
             remaining_size = max(model_file.remote_size - model_file.transferred_size, 0)
             model_file.eta = int(math.ceil(remaining_size / model_file.downloading_speed))
-
-    def __apply_root_completion(
-            self, file_id: str, model_file: ModelFile, status: Optional[LftpJobStatus], completion: RootCompletion,
-    ) -> Optional[str]:
-        if completion in (RootCompletion.FINAL_DURING_DOWNLOAD, RootCompletion.STAGE_AFTER_STATUS_LOSS):
-            self.__evict_transfer_completion_snapshots(
-                file_id, status.file_id if status is not None else model_file.file_id,
-            )
-        if completion.completed:
-            model_file.state = ModelFile.State.DOWNLOADED
-
-        remote_size = model_file.remote_size
-        positive_remote_total = remote_size is not None and remote_size > 0
-        # A positive-size Downloaded row always publishes the exact terminal counter.
-        # Active and Stage handoffs also clear live metrics for zero-byte roots.
-        if model_file.state == ModelFile.State.DOWNLOADED and (
-                positive_remote_total or completion in (
-                    RootCompletion.FINAL_DURING_DOWNLOAD, RootCompletion.STAGE_AFTER_STATUS_LOSS,
-                    RootCompletion.SCAN_ONLY_STAGE,
-                )
-        ):
-            model_file.transferred_size = remote_size
-            model_file.download_progress = 100 if positive_remote_total else None
-            model_file.downloading_speed = None
-            model_file.eta = None
-
-        if completion == RootCompletion.FINAL_DURING_DOWNLOAD:
-            return "suppressed_by_authoritative_local_completion"
-        if completion == RootCompletion.STAGE_AFTER_STATUS_LOSS:
-            return "suppressed_by_staging_completion_after_live_status_lost"
-        if completion == RootCompletion.SCAN_ONLY_STAGE or (
-                completion == RootCompletion.TRUSTED_SPLIT and status is None and not model_file.explicitly_stopped
-        ):
-            return "staging_completion_without_live_status"
-        return None
 
     def __publish_lifecycle_state(self, model_file: ModelFile, local: Optional[SystemFile]) -> None:
         file_id = model_file.file_id

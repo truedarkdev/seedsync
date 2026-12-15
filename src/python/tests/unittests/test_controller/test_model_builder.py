@@ -12543,7 +12543,7 @@ class TestModelBuilder(unittest.TestCase):
 
         class CategoryGate:
             def is_effectively_enabled(self, category, level="info"):
-                return category != "queue.exclusion"
+                return category not in ("queue.exclusion", "model.mixed_root")
 
             def record(self, *args, **kwargs):
                 raise AssertionError("disabled root breadcrumb was emitted")
@@ -12551,13 +12551,10 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_remote_files([remote_root])
         self.model_builder.set_local_files([local_root])
         self.model_builder.set_stop_resume_trace_breadcrumb(CategoryGate())
-        with patch.object(
-                ModelBuilder,
-                "_ModelBuilder__root_trace_coverage_categories",
-                side_effect=AssertionError("disabled root diagnostics were built"),
-        ):
+        with patch("controller.child_source_plan.RootCoverageObservation") as observed:
             model = self.model_builder.build_model()
 
+        observed.assert_not_called()
         self.assertEqual(ModelFile.State.DEFAULT, model.get_file("sample-directory").state)
 
     def test_mixed_root_decision_matrix_preserves_downloaded_stopped_boundary(self):
@@ -12844,10 +12841,11 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_local_files([local_root])
         collector = self.__enable_mixed_root_trace()
 
-        count_coverage = self.model_builder._ModelBuilder__mixed_root_coverage_counts
-        with patch.object(self.model_builder, "_ModelBuilder__mixed_root_coverage_counts", wraps=count_coverage) as count:
+        from controller.root_render_evidence import RootCoverageObservation
+
+        with patch("controller.child_source_plan.RootCoverageObservation", wraps=RootCoverageObservation) as observed:
             model = self.model_builder.build_model()
-        count.assert_called_once_with(remote_root, local_root)
+        observed.assert_called_once_with(remote_root, local_root)
 
         entries = [
             entry for entry in self.__trace_entries(collector, include_root_decisions=True)
@@ -12887,17 +12885,14 @@ class TestModelBuilder(unittest.TestCase):
         )
         self.model_builder.set_stop_resume_trace_breadcrumb(collector.create_emitter())
 
-        with patch.object(
-                ModelBuilder,
-                "_ModelBuilder__mixed_root_coverage_counts",
-                side_effect=AssertionError("disabled mixed-root trace traversed"),
-        ), patch(
+        with patch("controller.child_source_plan.RootCoverageObservation") as observed, patch(
                 "controller.model_builder.opaque_trace_correlation",
                 side_effect=AssertionError("disabled mixed-root trace correlated"),
         ):
             model = self.model_builder.build_model()
 
         self.assertEqual(ModelFile.State.DEFAULT, model.get_file("sample-directory").state)
+        observed.assert_not_called()
         self.assertEqual([], self.__trace_entries(collector, include_root_decisions=True))
 
     def test_mixed_root_trace_preserves_coverage_and_promotion_behavior(self):
@@ -13802,7 +13797,6 @@ class TestModelBuilder(unittest.TestCase):
 
         baseline = build(False)
         diagnostic_failures = (
-            "_ModelBuilder__mixed_root_coverage_counts",
             "_ModelBuilder__mixed_root_type_relations",
             "_ModelBuilder__mixed_root_freshness",
             "_ModelBuilder__mixed_root_size_relation",

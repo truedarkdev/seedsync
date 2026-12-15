@@ -1,0 +1,199 @@
+from unittest.mock import PropertyMock, patch
+
+import pytest
+
+from common.breadcrumb_trace import BreadcrumbTraceCollector
+from controller import ModelBuilder
+from controller.child_source_plan import ChildSourcePlan
+from controller.effective_local_source import effective_local_covers_completion
+from controller.file_state_policy import (
+    LeafCompletion, RootCompletion, credit_independent_stage_placement, settle_root_completion,
+)
+from controller.root_render_evidence import RootCoverageObservation
+from model import ModelFile
+from web.serialize.serialize_model import SerializeModel
+from system import SystemFile
+
+
+def _directory(name, children=(), *, pair="selected", staged=False, size=None):
+    if size is None:
+        size = sum(child.size for child in children)
+    root = SystemFile(name, size, is_dir=True, is_staging=staged)
+    root.path_pair_id = pair
+    for child in children:
+        root.add_child(child)
+    return root
+
+
+def _leaf(name, size=6, *, staged=False):
+    return SystemFile(name, size, is_staging=staged, mtime_ns=1_000_000_000)
+
+
+def _observe(remote, local, active=None):
+    plan = ChildSourcePlan(
+        remote, local, root_path="release", pair_id="selected",
+        active=active or {}, observe_coverage=True,
+    )
+    rows = list(plan)
+    assert plan.coverage_observation is not None
+    return plan.coverage_observation, rows
+
+
+def test_observation_uses_scan_coverage_and_never_credits_an_active_only_leaf():
+    nested = _directory("nested", (_leaf("complete"),))
+    remote = _directory("release", (nested,))
+    local = _directory("release")
+    active = _leaf("nested/complete", staged=True)
+    view, rows = _observe(remote, local, {
+        ModelFile.build_file_id("release/nested/complete", "selected"): active,
+    })
+    assert rows[-1].local is active
+    assert (view.remote_leaves, view.covered_remote_leaves) == (1, 0)
+    assert view.mixed_counts() == {"matched": 0, "missing": 1, "partial": 0, "extra_staging": 0, "collision": 0}
+    assert not view.effective_tree_proof
+
+
+def test_observation_distinguishes_staged_aggregate_from_presented_child_coverage():
+    remote = _directory("release", (_directory("nested", (_leaf("complete"),)),))
+    local = _directory("release", size=6, staged=True)
+    view, _ = _observe(remote, local)
+    assert view.effective_tree_proof == effective_local_covers_completion(remote, local) is True
+    assert view.mixed_counts()["missing"] == 1
+    assert view.covered_remote_leaves == 0
+
+
+def test_observation_handles_matched_collision_and_unmatched_stage_without_mixing_them():
+    remote = _directory("release", (_directory("nested", (_leaf("x"),)), _leaf("ready")))
+    nested = _directory("nested", (_leaf("x"),))
+    nested.has_staging_collision = True
+    orphan = _directory("orphan", (_leaf("extra", staged=True),), staged=True)
+    orphan.has_staging_collision = True
+    local = _directory("release", (nested, _leaf("ready"), orphan))
+    view, _ = _observe(remote, local)
+    assert view.effective_tree_proof == effective_local_covers_completion(remote, local) is False
+    assert (view.remote_leaves, view.covered_remote_leaves) == (2, 1)
+    assert view.collision
+    assert view.unmatched_staging == 1
+    assert view.mixed_counts() == {"matched": 2, "missing": 0, "partial": 0, "extra_staging": 2, "collision": 1}
+
+
+def test_root_completion_projection_keeps_final_completion_and_stage_placement_distinct():
+    remote = _leaf("release")
+    row = ModelFile("release", False)
+    row.remote_size = 6
+    row.state = ModelFile.State.DOWNLOADING
+    row.transferred_size = 2
+    row.downloading_speed = 3
+    recent = pytest.fail
+    completed = settle_root_completion(
+        row, remote, _leaf("release"), LeafCompletion(None, True),
+        has_status=True, has_retained_transfer=False, downloaded_marker=False,
+        has_recent_transfer=recent,
+    )
+    assert completed.initial_state is ModelFile.State.DOWNLOADING
+    assert completed.completion is RootCompletion.FINAL_DURING_DOWNLOAD
+    assert completed.evict_live_transfer
+    assert (row.state, row.transferred_size, row.download_progress, row.downloading_speed) == (
+        ModelFile.State.DOWNLOADED, 6, 100, None,
+    )
+    assert not completed.mark_pending_placement(row, staged=False, independent=False)
+    assert not row.final_move_pending
+
+    directory = _directory("folder", (_leaf("ready"),))
+    staging = _directory("folder", (_leaf("ready", staged=True),), staged=True)
+    pending = ModelFile("folder", True)
+    pending.remote_size = directory.size
+    pending.complete_local_coverage = True
+    pending.state = ModelFile.State.DEFAULT
+    completion = settle_root_completion(
+        pending, directory, staging, LeafCompletion(False, True),
+        has_status=False, has_retained_transfer=False, downloaded_marker=False,
+        has_recent_transfer=recent,
+    )
+    assert completion.completion is RootCompletion.SCAN_ONLY_STAGE
+    assert not completion.mark_pending_placement(pending, staged=True, independent=False)
+    assert pending.final_move_pending
+    assert pending.state is ModelFile.State.DOWNLOADED
+
+
+def test_stage_placement_does_not_read_proof_for_a_stopped_or_blocked_row():
+    remote = _directory("folder", (_leaf("ready"),))
+    row = ModelFile("folder", True)
+    row.remote_size = remote.size
+    row.complete_local_coverage = True
+    row.state = ModelFile.State.DEFAULT
+    assert not credit_independent_stage_placement(
+        row, remote, staged=True, placement_blocked=True, verify_stage=pytest.fail,
+    )
+    row.explicitly_stopped = True
+    assert not credit_independent_stage_placement(
+        row, remote, staged=True, placement_blocked=False, verify_stage=pytest.fail,
+    )
+    row.explicitly_stopped = False
+    assert credit_independent_stage_placement(
+        row, remote, staged=True, placement_blocked=False, verify_stage=lambda: True,
+    )
+    assert row.transferred_size == 6 and row.download_progress == 100
+    assert row.state is ModelFile.State.DEFAULT
+
+
+def _selected_render_inputs():
+    def remote(pair):
+        return _directory("release", (_directory("nested", (_leaf("media"),), pair=pair),), pair=pair)
+
+    def local(pair, size):
+        return _directory("release", (_directory("nested", (_leaf("media", size, staged=True),), pair=pair),),
+                          pair=pair, staged=True)
+
+    return remote, local
+
+
+@pytest.mark.parametrize("trace_mode", ["off", "enabled", "sink_failure", "projection_failure"])
+def test_scoped_partial_render_matches_full_render_with_same_named_stopped_peer(trace_mode):
+    remote, local = _selected_render_inputs()
+    selected, peer = ModelFile.build_file_id("release", "selected"), ModelFile.build_file_id("release", "peer")
+
+    class FailingSink:
+        def is_effectively_enabled(self, category, level="info"):
+            return category in ("model.mixed_root", "queue.exclusion")
+
+        def record(self, *args, **kwargs):
+            raise RuntimeError("trace transport failure")
+
+    def build(local_size):
+        builder = ModelBuilder()
+        builder.set_remote_files([remote("selected"), remote("peer")])
+        builder.set_local_files([local("selected", local_size), local("peer", 3)])
+        builder.set_stopped_files({peer})
+        if trace_mode == "sink_failure":
+            builder.set_stop_resume_trace_breadcrumb(FailingSink())
+        elif trace_mode != "off":
+            collector = BreadcrumbTraceCollector(
+                lambda: True, policy={"default": "off", "rules": {
+                    "model.mixed_root": "info", "queue.exclusion": "info",
+                }},
+            )
+            builder.set_stop_resume_trace_breadcrumb(collector.create_emitter())
+        return builder
+
+    def compare():
+        live = build(2)
+        original = live.build_model()
+        candidate = live.build_authoritative_pair_roots(
+            "selected", [local("selected", 6)], [remote("selected")], set(),
+        )
+        assert candidate is not None
+        full = build(6).build_model()
+        serialize = SerializeModel._SerializeModel__model_file_to_json_dict
+        actual = candidate.model.get_file(selected)
+        assert serialize(actual) == serialize(full.get_file(selected))
+        assert serialize(original.get_file(peer)) == serialize(full.get_file(peer))
+        assert actual.final_move_pending
+        assert original.get_file(peer).explicitly_stopped
+
+    if trace_mode == "projection_failure":
+        with patch.object(RootCoverageObservation, "effective_tree_proof", new_callable=PropertyMock,
+                          side_effect=RuntimeError("root trace composition failed")):
+            compare()
+    else:
+        compare()
