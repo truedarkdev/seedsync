@@ -389,6 +389,28 @@ class SavedFolderReadResult:
         return replace(self.proof, request=current)
 
 
+class SavedFolderProofWait(Enum):
+    REFRESH = auto()
+    READ = auto()
+
+
+def read_saved_folder_proof(
+        request: SavedFolderRequest | None, completed: SavedFolderReadResult | None, *, asynchronous: bool,
+) -> SavedFolderProof | SavedFolderProofWait | None:
+    if request is None:
+        return None
+    if request.awaiting_scans(completed.request if completed is not None else None):
+        return SavedFolderProofWait.REFRESH
+    if request.scans is None:
+        return None
+    try:
+        if not asynchronous:
+            return request.read()
+        return completed.proof_for(request) if completed is not None else SavedFolderProofWait.READ
+    except OSError:
+        return SavedFolderProofWait.REFRESH
+
+
 @dataclass(frozen=True, eq=False)
 class VerifiedSavedFolderProgress:
     """Display credit from the native Stage check, before transport acknowledgment."""

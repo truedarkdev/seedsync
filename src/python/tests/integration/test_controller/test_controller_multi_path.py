@@ -1483,6 +1483,14 @@ class TestControllerMultiPath(unittest.TestCase):
         compare = collision_claim.compare_leaf
         queue = Lftp.queue
         native_roots = []
+        restoring, allow_restore = Event(), Event()
+        restore = controller._collisions.restore_cancelled
+
+        def held_restore(cancellation):
+            restoring.set()
+            self.assertTrue(allow_restore.wait(10))
+            return restore(cancellation)
+
 
         def held_comparison(*args):
             if args[1] == str(final) and not entered.is_set():
@@ -1508,12 +1516,15 @@ class TestControllerMultiPath(unittest.TestCase):
         reserved = False
         with ThreadPoolExecutor(max_workers=2) as http, patch.object(
                 collision_claim, "compare_leaf", side_effect=held_comparison,
-        ), patch.object(Lftp, "queue", observe_queue):
+        ), patch.object(controller._collisions, "restore_cancelled", side_effect=held_restore), patch.object(
+                Lftp, "queue", observe_queue,
+        ):
             selected = http.submit(post, pair, file_id)
             try:
                 self._process_until(entered.is_set, "The selected Queue did not reach actual collision comparison")
                 intents = controller._Controller__deferred_queue_intents
-                self.assertEqual("collision", intents[file_id].phase)
+                refused = intents[file_id]
+                self.assertEqual("collision", refused.phase)
                 self.assertFalse(selected.done())
                 controller.reserve_path_pair_relocation(existing, updated)
                 reserved = True
@@ -1527,9 +1538,15 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertEqual(409, selected.result().status_int)
                 self.assertIn("Path pair relocation is in progress", selected.result().text)
                 self.assertEqual([self.remote_tv], native_roots)
-                self.assertNotIn(file_id, intents, "The already-refused Queue is still eligible for retry")
+                self._process_until(restoring.is_set, "The refused claim never began restoring")
+                self.assertIs(refused, intents[file_id])
+                self.assertTrue(refused.failure_notified)
+                self.assertFalse(intents.can_resume(refused))
+                allow_restore.set()
+                self._process_until(lambda: file_id not in intents, "Restored claim kept its refused Queue")
                 self.assertEqual(content, stage.read_bytes())
             finally:
+                allow_restore.set()
                 release.set()
                 if reserved:
                     controller.release_path_pair_relocation(pair)

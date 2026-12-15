@@ -4,22 +4,34 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from queue import Empty, Queue
+from threading import Event
 from time import monotonic
 from typing import TYPE_CHECKING, Callable, ContextManager, Generic, Iterator, TypeVar
 
 from model import ModelFile
 
+from .collision_work import RetryFirstClaim
 from .command import Command
 from .delete_ingress import DELETE_ACTIONS
 
 if TYPE_CHECKING:
     from .auxiliary_process import PendingAuxiliaryStarts
+    from .collision_work import CollisionWork
     from .delete_ingress import DeleteAdmissions
     from .folder_write_lifecycle import FolderWrites
+    from .pair_work import PairWork
 
 
 MIN_BATCH_SIZE = 64
+AUXILIARY_ACTIONS = (Command.Action.EXTRACT, Command.Action.VALIDATE)
 _FolderLaunch = TypeVar("_FolderLaunch")
+
+
+@dataclass(frozen=True)
+class CommandAdmission:
+    failure: tuple[str, int] | None = None
+    deferred: bool = False
+    cancel_retry_claim: Event | None = None
 
 
 @dataclass
@@ -29,6 +41,10 @@ class CommandDrain(Generic[_FolderLaunch]):
     admissions: DeleteAdmissions
     starts: PendingAuxiliaryStarts[Command]
     read_target: Callable[[str], ModelFile | None]
+    work: PairWork
+    collisions: CollisionWork
+    placement_busy: Callable[[Command, ModelFile], bool]
+    collision_overlaps: Callable[[str, str | None], bool]
     folder_writes: FolderWrites[_FolderLaunch, Command] | None = None
     file_ids: set[str] = field(default_factory=set, init=False)
     deferred: list[Command] = field(default_factory=list, init=False)
@@ -56,7 +72,8 @@ class CommandDrain(Generic[_FolderLaunch]):
             self._target = name, generation, file
         return file if exact is None or (file is not None and file.file_id == exact) else None
 
-    def bind_target(self, command: Command, file: ModelFile | None) -> tuple[ModelFile | None, bool]:
+    def bind_target(self, command: Command, generation: int) -> tuple[ModelFile | None, bool]:
+        file = self.resolve_target(generation)
         if file is None or command.action not in DELETE_ACTIONS:
             return file, True
         if command.delete_guard_name is not None and (
@@ -64,6 +81,33 @@ class CommandDrain(Generic[_FolderLaunch]):
             return None, True
         with self.lock:
             return file, self.admissions.matches(command, file.file_id)
+
+    def admit_selected(
+            self, command: Command, file: ModelFile, resumed_id: str | None, reject_start: Callable[[Command], None], *,
+            refreshing: bool,
+    ) -> CommandAdmission:
+        """Apply turn-owned gates in order, reading physical authority only when needed."""
+        action, file_id, pair_id = command.action, file.file_id, file.path_pair_id
+        stop = action is Command.Action.STOP
+        if refreshing and action is Command.Action.QUEUE and command.origin == "manual" and file.is_dir:
+            self.deferred.append(command)
+            return CommandAdmission(deferred=True)
+        if not stop and self.placement_busy(command, file):
+            return CommandAdmission(("A child move is awaiting durable settlement", 409))
+        if not self.work.begin_dispatch(file_id, pair_id, self.file_ids):
+            return CommandAdmission(("Path pair relocation is in progress", 409))
+        preparation, settlement = self.collisions.preparation, self.collisions.settlement
+        owner = preparation.intent.file_id if preparation is not None else settlement.claim.file_id if settlement is not None else None
+        if (owner is not None and action not in (Command.Action.QUEUE, Command.Action.RETRY_MOVE)
+                and (not stop or owner != file_id) and (action is not Command.Action.DELETE_LOCAL or preparation is not None)
+                and self.collision_overlaps(file.full_path, pair_id)):
+            return CommandAdmission(("Collision custody is still pending", 409))
+        if ((resumed_id is not None and file_id != resumed_id) or
+                (action not in AUXILIARY_ACTIONS and self.starts.control_scope(file, self.file_ids, reject_start, stop=stop))):
+            return CommandAdmission(("Controller is busy", 503))
+        if stop and preparation is not None and isinstance(preparation.intent, RetryFirstClaim) and owner == file_id:
+            return CommandAdmission(cancel_retry_claim=preparation.cancelled)
+        return CommandAdmission()
 
     def release(self, command: Command) -> None:
         if command.action in DELETE_ACTIONS:
@@ -95,7 +139,7 @@ class CommandDrain(Generic[_FolderLaunch]):
                 self._target = command.filename, None, None
                 yield command, resumed_id
 
-    def finish(self, pending: set[str]) -> None:
+    def finish(self) -> None:
         '''Return deferred work even when a later command or callback raised.'''
         parked = self.starts.file_ids() | set(self.folder_writes or ())
         with self.lock:
@@ -106,4 +150,4 @@ class CommandDrain(Generic[_FolderLaunch]):
                           if command.auto_purge is None)
             for command in self._deletes:
                 self.admissions.release(command, dispatch_only=True)
-        pending.difference_update(self.file_ids - parked)
+        self.work.dispatching.difference_update(self.file_ids - parked)

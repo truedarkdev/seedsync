@@ -1,7 +1,7 @@
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -19,7 +19,8 @@ from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispat
 from controller.queue_retry import DeferredQueueIntent, StagingQueueScanWait
 from controller.queue_staging import QueueStagingLeaf
 from controller.startup_resume import (
-    FolderStageProof, SavedFolderProof, SavedFolderRequest, SavedFolderSource,
+    FolderStageProof, SavedFolderProof, SavedFolderProofWait, SavedFolderReadResult, SavedFolderRequest, SavedFolderSource,
+    read_saved_folder_proof,
 )
 from model import ModelFile
 from system import SystemFile
@@ -231,6 +232,30 @@ def test_queue_fence_does_not_remove_an_already_installed_dispatch():
     assert not pending.reserve(file_id, dispatch, fence=decline)
     assert not pending.reserve(file_id, dispatch, fence=lambda _: True)
     assert pending.owns(file_id, dispatch)
+
+
+def test_saved_folder_queue_reads_only_after_current_scan_and_source_agree():
+    source = SavedFolderSource("folder", "folder", SystemFile("folder", 8, True), "/remote", "/stage", "/final", (), "", False)
+    request = SavedFolderRequest(source, "pair", ("digest", "binding"), ("local",), 1, 0)
+    proof = SavedFolderProof(request, (), FolderStageProof((), (("leaf", 5),)))
+    completed = SavedFolderReadResult(request, proof)
+    waiting = replace(request, scans=None)
+    changed = replace(request, saved_identity=("changed", "binding"))
+
+    with patch.object(SavedFolderRequest, "read", autospec=True, return_value=proof) as read:
+        assert read_saved_folder_proof(None, completed, asynchronous=True) is None
+        assert read_saved_folder_proof(waiting, completed, asynchronous=True) is SavedFolderProofWait.REFRESH
+        assert read_saved_folder_proof(replace(changed, scans=None), completed, asynchronous=True) is None
+        assert read_saved_folder_proof(request, None, asynchronous=True) is SavedFolderProofWait.READ
+        assert read_saved_folder_proof(request, completed, asynchronous=True) == proof
+        assert read_saved_folder_proof(changed, completed, asynchronous=True) is None
+        bad_read = SavedFolderReadResult(request, OSError("read unavailable"))
+        assert read_saved_folder_proof(request, bad_read, asynchronous=True) is SavedFolderProofWait.REFRESH
+        read.assert_not_called()
+        assert read_saved_folder_proof(request, None, asynchronous=False) is proof
+        read.assert_called_once_with(request)
+        read.side_effect = OSError("read unavailable")
+        assert read_saved_folder_proof(request, None, asynchronous=False) is SavedFolderProofWait.REFRESH
 
 
 def test_saved_folder_coverage_is_bound_before_submission_and_counts_only_admitted_leaves():
