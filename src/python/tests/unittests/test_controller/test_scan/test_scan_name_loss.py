@@ -160,3 +160,25 @@ def test_full_remote_root_aliases_cannot_lose_provenance_by_publication_order(tm
     roots = _scan_remote(tmp_path, framed=False)
     assert [root.name for root in roots] == [_LITERAL, _LITERAL]
     assert all(root.name_lossy is True for root in roots)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX raw byte filenames")
+@pytest.mark.parametrize("stage_directory", [False, True])
+def test_local_merge_preserves_a_lossy_collision_behind_the_final_leaf(tmp_path, stage_directory):
+    final = tmp_path / "final"
+    staging = tmp_path / "stage"
+    (final / "bundle").mkdir(parents=True)
+    (staging / "bundle").mkdir(parents=True)
+    (final / "bundle" / _LITERAL).write_bytes(b"final")
+    raw_alias = staging / "bundle" / "literal\udcff"
+    if stage_directory:
+        raw_alias.mkdir()
+    else:
+        raw_alias.write_bytes(b"stage")
+    bundle, = MultiPathLocalScanner([
+        LocalScanner(str(final), staging_path=str(staging), path_pair_id="pair", use_temp_file=True),
+    ]).scan()
+    entry, = bundle.iter_children()
+    assert entry.name == _LITERAL
+    assert entry.has_staging_collision
+    assert entry.name_lossy is True

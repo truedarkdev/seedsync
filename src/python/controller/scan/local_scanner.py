@@ -945,6 +945,7 @@ class LocalScanner(IScanner):
             merged_file = LocalScanner.__clone_system_file(existing_file)
             merged_file.has_staging_collision = True
             merged_file.has_staging_origin = True
+            merged_file.name_lossy = existing_file.merged_name_loss(staging_file)
             return merged_file
         # The final root is authoritative by location.  A split-root recovery
         # can contain a completed final leaf beside an older or sparse staging
@@ -954,4 +955,5 @@ class LocalScanner(IScanner):
         merged_file = LocalScanner.__clone_system_file(existing_file)
         merged_file.has_staging_collision = True
         merged_file.has_staging_origin = True
+        merged_file.name_lossy = existing_file.merged_name_loss(staging_file)
         return merged_file
