@@ -41,7 +41,7 @@ _SETTLED_AUTHORITY_EVENT_FIELDS = (
 
 
 def record_settled_scan_authority(
-        publication: SettledScanPublication, standing: dict[str, object],
+        publication: SettledScanPublication, standing: Mapping[str, object],
         *, local_result: ScannerResult | None, remote_result: ScannerResult | None,
         local_process: object, remote_process: object, recovery_gates: Mapping[str, int] | None,
         record: Callable[..., object], logger: Logger | None,

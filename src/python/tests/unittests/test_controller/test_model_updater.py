@@ -3664,7 +3664,24 @@ class TestModelUpdater(unittest.TestCase):
         model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset()
         _bind_model_summary(controller)
         controller._Controller__record_breadcrumb = MagicMock()
-        controller._record_authority_handoff_publication = MagicMock()
+        def publish(snapshot):
+            model_builder.adopt_local_root_scan_sources.assert_called()
+            return Controller._publish_scan_authority_snapshot(controller, snapshot)
+
+        observer_snapshots = []
+
+        def fail_queue_observer(snapshot, *, covered_path_pair_ids):
+            observer_snapshots.append(dict(snapshot))
+            snapshot.clear()
+            raise OSError("Queue authority sink failed after observing the receipt")
+
+        def debug(*args, **kwargs):
+            if args and args[0] == "Ignoring Queue authority publication breadcrumb failure":
+                raise OSError("Queue authority logger failed")
+
+        controller._publish_scan_authority_snapshot = publish
+        controller._record_authority_handoff_publication = MagicMock(side_effect=fail_queue_observer)
+        controller.logger.debug.side_effect = debug
 
         ModelUpdater(controller).update()
 
@@ -3682,6 +3699,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(11, summary["model_version"])
         authority_handoff_call = controller._record_authority_handoff_publication.call_args
         self.assertIsNotNone(authority_handoff_call)
+        self.assertEqual([dict(controller._Controller__scan_authority_snapshot)], observer_snapshots)
         self.assertEqual(
             {"private-pair"},
             authority_handoff_call.kwargs["covered_path_pair_ids"],
@@ -3890,6 +3908,12 @@ class TestModelUpdater(unittest.TestCase):
             self.assertNotIn(private_value, str({"details": second_details, "summary": second_summary}))
 
     def test_scan_authority_clears_absent_side_generation_after_session_reset(self):
+        self._assert_cleared_generation_after_session_reset(stale=False)
+
+    def test_scan_authority_ignores_stale_side_after_session_reset(self):
+        self._assert_cleared_generation_after_session_reset(stale=True)
+
+    def _assert_cleared_generation_after_session_reset(self, *, stale):
         pair_id = "private-pair"
 
         def scan_file(name):
@@ -3926,7 +3950,7 @@ class TestModelUpdater(unittest.TestCase):
             "private-remote-session", [[first_remote], [second_remote]],
         )
         controller._Controller__local_scan_process = self._progressive_process(
-            "private-local-session", [[first_local], []],
+            "private-local-session", [[first_local], [first_local] if stale else []],
         )
         controller._Controller__model.version = 11
         controller._Controller__model.iter_files.return_value = []

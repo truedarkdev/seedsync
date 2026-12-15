@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -18,12 +18,12 @@ _AUTHORITY_IDENTITY_FIELDS = (
 
 def scan_authority_semantic_snapshot(snapshot: object) -> dict[str, object]:
     """Exclude diagnostic identity from summary invalidation decisions."""
-    if not isinstance(snapshot, dict):
+    if not isinstance(snapshot, Mapping):
         return {}
     return {key: value for key, value in snapshot.items() if key not in _AUTHORITY_IDENTITY_FIELDS}
 
 
-def scan_authority_identity(snapshot: dict[str, object]) -> dict[str, object]:
+def scan_authority_identity(snapshot: Mapping[str, object]) -> dict[str, object]:
     return {name: snapshot[name] for name in _AUTHORITY_IDENTITY_FIELDS}
 
 
