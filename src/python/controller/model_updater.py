@@ -127,9 +127,10 @@ from .pending_completion_floor import (
     CapturedCompletionFloor,
     PendingCompletionPublication as _PendingCompletionPublication,
     PendingFloorCandidate, PendingFloorDecision, PendingFloorEvidence, PendingFloorProvenance,
-    completion_job_identity, project_pending_completion_floor, published_completion_floor_reason,
+    completion_job_identity, project_pending_completion_floor,
 )
 from .pending_folder import FolderEvidence, retains_activity, staged_partial_folders
+from .completion_floor_selection import select_floor
 from .completion_gate import CompletionGate, CompletionPoll
 from .pending_completion_proof import (
     CompletionCandidateSources, CompletionDiff, CompletionPlacement,
@@ -3488,205 +3489,41 @@ class ModelUpdater:
         latest_active_scan: object = None,
     ) -> Optional[CapturedCompletionFloor]:
         """Capture accepted live counters before retirement evicts their source."""
-        retired_identity = completion_job_identity(retired_job_identity)
-        retired_identity_state = (
-            "available" if retired_identity is not None else
-            "absent" if retired_job_identity is None else "invalid"
-        )
-        if retired_identity_state == "absent" and \
-                retired_identity_resolution == "snapshot_lookup_failed":
-            retired_identity_state = "unknown_after_lookup_failure"
-        overlay_state = "absent"
-        overlay_progress_present = False
-        overlay_transferred_size_present = False
-        published_lookup = "not_attempted"
-        published_candidate = "not_evaluated"
-        published_identity = None
-        published_identity_relation = "unknown"
-        published_file_shape = "not_attempted"
-        published_eligibility = "unknown"
-        published_display_union = "unknown"
-        published_coverage = "unknown"
-        capture_source = "none"
-        try:
-            capture_diagnostic_metadata_enabled = self.completion_trace.enabled()
-        except Exception:
-            capture_diagnostic_metadata_enabled = False
-
-        def record_capture(outcome: str) -> None:
-            if not self.completion_trace.enabled():
-                return
-            identity_source = retired_identity_source
-            if identity_source not in {
-                    "pre_poll_status", "builder_snapshot", "caller_provided",
-            }:
-                identity_source = "unknown"
-            publication = self._controller._Controller__pending_completion_progress.record(file_id).publication
-            retired_at = publication.retired_at \
-                if isinstance(publication, _PendingCompletionPublication) else None
-            checkpoint_state, checkpoint_freshness = self._completion_root_checkpoint(
-                file_id, latest_active_scan, retired_at,
-            )
-            self.completion_trace.record(
-                file_id,
-                "completion_progress_floor_capture",
-                {
-                    "schema": "completion_progress_floor_capture.v1",
-                    "poll_source": poll_source
-                    if isinstance(poll_source, str) and
-                    poll_source in _COMPLETION_GATE_LFTP_SOURCES else "unknown",
-                    "retired_identity_resolution": retired_identity_resolution
-                    if isinstance(retired_identity_resolution, str) and
-                    retired_identity_resolution in {
-                        "caller_provided", "snapshot_reader_unavailable",
-                        "snapshot_lookup_succeeded", "snapshot_lookup_failed",
-                    } else "unknown",
-                    "retired_identity_state": retired_identity_state,
-                    "retired_job_type": self._completion_retired_job_type(retired_job_identity),
-                    "retired_identity_source": identity_source,
-                    "root_checkpoint_state": checkpoint_state,
-                    "root_checkpoint_freshness": checkpoint_freshness,
-                    "overlay_state": overlay_state,
-                    "overlay_progress_present": overlay_progress_present,
-                    "overlay_transferred_size_present": overlay_transferred_size_present,
-                    "published_lookup": published_lookup,
-                    "published_candidate": published_candidate,
-                    "published_identity_relation": published_identity_relation,
-                    "published_file_shape": published_file_shape,
-                    "published_eligibility": published_eligibility,
-                    "published_display_union": published_display_union,
-                    "published_coverage": published_coverage,
-                    "retired_job_correlation": _completion_job_correlation(retired_job_identity),
-                    "published_job_correlation": _completion_job_correlation(published_identity),
-                    "capture_source": capture_source,
-                    "outcome": outcome,
-                },
-                poll_correlation=poll_correlation,
-            )
-
         overlay = overlays.get(file_id)
-        if isinstance(overlay, ActiveProgressOverlay):
-            overlay_identity = completion_job_identity(overlay_identities.get(file_id))
-            if overlay_identity is None:
-                overlay_state = "identity_invalid"
-                record_capture("overlay_identity_invalid")
-                return None
-            if retired_job_identity is not None and overlay_identity != retired_job_identity:
-                overlay_state = "identity_mismatch"
-                record_capture("overlay_identity_mismatch")
-                return None
-            overlay_progress_present = type(overlay.download_progress) is int
-            overlay_transferred_size_present = type(overlay.transferred_size) is int
-            if overlay_progress_present or overlay_transferred_size_present:
-                overlay_state = "accepted"
-                capture_source = "overlay"
-                record_capture("overlay_accepted")
-                return CapturedCompletionFloor((overlay.download_progress, overlay.transferred_size), overlay_identity)
-            overlay_state = "counters_missing"
+        reader = getattr(getattr(self._controller, "_Controller__model", None), "published_file_with_job_identity", None)
 
-        # LFTP retirement can be observed after the active overlay was
-        # deliberately retired by a local-only publication.  That published
-        # snapshot is still a committed browser-visible result of the exact
-        # job being retired, not a fresh ModelBuilder inference.  Promote it
-        # into the same pending-completion record so the next candidate cannot
-        # replace Local Only 100% with an incomplete DEFAULT/Stopped row.
-        #
-        if retired_identity is not None:
-            model = getattr(self._controller, "_Controller__model", None)
-            published_reader = getattr(model, "published_file_with_job_identity", None)
-            if callable(published_reader):
-                try:
-                    model_lock = getattr(self._controller, "_Controller__model_lock", None)
-                    with model_lock if callable(getattr(model_lock, "__enter__", None)) else nullcontext():
-                        published_result = published_reader(file_id)
-                    if isinstance(published_result, tuple) and len(published_result) == 2:
-                        published, published_identity = published_result
-                        published_lookup = "returned_valid_shape"
-                    else:
-                        published = None
-                        published_identity = None
-                        published_lookup = "returned_invalid_shape"
-                except (AttributeError, TypeError, ValueError):
-                    published = None
-                    published_identity = None
-                    published_lookup = "error"
-                if published_lookup == "returned_valid_shape":
-                    published_identity_relation = (
-                        "missing" if published_identity is None else
-                        "matching" if published_identity == retired_identity else "different"
-                    )
-                    if published is None and published_identity is None:
-                        published_candidate = "absent"
-                    elif published_identity != retired_identity:
-                        published_candidate = "identity_mismatch"
-                    elif not isinstance(published, ModelFile):
-                        published_candidate = "invalid_model_file"
-                    else:
-                        published_candidate = published_completion_floor_reason(published, file_id, retired_identity[1])
-                if capture_diagnostic_metadata_enabled:
-                    try:
-                        if published_lookup != "returned_valid_shape":
-                            published_file_shape = "unknown"
-                        elif published is None:
-                            published_file_shape = "absent"
-                        elif not isinstance(published, ModelFile):
-                            published_file_shape = "invalid"
-                        else:
-                            published_file_shape = "model_file"
-                            display_size = published.display_size_total
-                            display_transferred = published.display_transferred_size
-                            published_display_union = (
-                                "present" if display_size is not None and display_transferred is not None else
-                                "partial" if display_size is not None or display_transferred is not None else
-                                "absent"
-                            )
-                            coverage_value = published.complete_local_coverage
-                            published_coverage = (
-                                "complete" if coverage_value is True else
-                                "incomplete" if coverage_value is False else
-                                "unknown"
-                            )
-                            reason = published_candidate if published_identity_relation == "matching" else \
-                                published_completion_floor_reason(published, file_id, retired_identity[1])
-                            published_eligibility = "eligible" if reason == "eligible" else "ineligible"
-                    except Exception:
-                        published_file_shape = "unknown"
-                        published_eligibility = "unknown"
-                        published_display_union = "unknown"
-                        published_coverage = "unknown"
-                if published_candidate == "eligible" and isinstance(published, ModelFile):
-                    capture_source = "published_snapshot"
-                    record_capture("published_snapshot_accepted")
-                    return CapturedCompletionFloor((published.download_progress, published.transferred_size), retired_identity)
-            else:
-                published_lookup = "unavailable"
-        if retired_identity_state in {"absent", "unknown_after_lookup_failure"}:
-            outcome = (
-                "no_retired_identity" if retired_identity_state == "absent" else
-                "retired_identity_lookup_failed"
-            )
-        elif retired_identity_state == "invalid":
-            outcome = "retired_identity_invalid"
-        elif published_lookup == "unavailable":
-            outcome = "published_reader_unavailable"
-        elif published_lookup == "error":
-            outcome = "published_lookup_error"
-        elif published_lookup == "returned_invalid_shape":
-            outcome = "published_result_invalid_shape"
-        elif published_candidate == "absent":
-            outcome = "published_snapshot_absent"
-        elif published_candidate == "identity_mismatch":
-            outcome = "published_identity_mismatch"
-        else:
-            outcome = "published_snapshot_ineligible"
-        record_capture(outcome)
+        def read(root_id):
+            lock = getattr(self._controller, "_Controller__model_lock", None)
+            with lock if callable(getattr(lock, "__enter__", None)) else nullcontext():
+                return reader(root_id)
 
-        # Never synthesize a completion projection from an arbitrary base
-        # ModelFile: it may now be Local Only/DEFAULT after the accepted
-        # projection was retired.  Only the Model-owned active projection or
-        # its identity-paired committed published snapshot can authorize the
-        # handoff.
-        return None
+        selected = select_floor(
+            file_id, retired_job_identity, overlay,
+            overlay_identities.get(file_id) if isinstance(overlay, ActiveProgressOverlay) else None,
+            read if callable(reader) else None,
+            lookup_failed=retired_identity_resolution == "snapshot_lookup_failed",
+        )
+        with suppress(Exception):
+            if self.completion_trace.enabled():
+                publication = self._controller._Controller__pending_completion_progress.record(file_id).publication
+                retired_at = publication.retired_at if isinstance(publication, _PendingCompletionPublication) else None
+                state, freshness = self._completion_root_checkpoint(file_id, latest_active_scan, retired_at)
+                self.completion_trace.record(file_id, "completion_progress_floor_capture", {
+                    "schema": "completion_progress_floor_capture.v1",
+                    "poll_source": poll_source if poll_source in _COMPLETION_GATE_LFTP_SOURCES else "unknown",
+                    "retired_identity_resolution": retired_identity_resolution if retired_identity_resolution in (
+                        "caller_provided", "snapshot_reader_unavailable", "snapshot_lookup_succeeded", "snapshot_lookup_failed",
+                    ) else "unknown",
+                    "retired_job_type": self._completion_retired_job_type(retired_job_identity),
+                    "retired_identity_source": retired_identity_source if retired_identity_source in (
+                        "pre_poll_status", "builder_snapshot", "caller_provided",
+                    ) else "unknown",
+                    "root_checkpoint_state": state, "root_checkpoint_freshness": freshness,
+                    "retired_job_correlation": _completion_job_correlation(retired_job_identity),
+                    "published_job_correlation": _completion_job_correlation(selected.identity),
+                    **selected.evidence(file_id, retired_job_identity, retired_identity_resolution),
+                }, poll_correlation=poll_correlation)
+        return selected.floor
 
     def _clear_replaced_pending_completion_floors(
         self, statuses: Iterable[LftpJobStatus],
