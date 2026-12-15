@@ -304,6 +304,17 @@ class CollisionWork:
             return claim
         return None
 
+    def retain_retry_continuation(self, command: Command, prior: CollisionClaim | None) -> bool:
+        settlement = self.settlement
+        if (settlement is not None and isinstance(settlement.scope, RetryCollisionSettlement)
+                and settlement.scope.merge_sync is not None and settlement.claim is prior):
+            if settlement.scope.command is None:
+                settlement.scope.command = command
+            return settlement.scope.command is command
+        preparation = self.preparation
+        return (preparation is not None and isinstance(preparation.intent, RetryFirstClaim)
+                and preparation.intent.command is command)
+
     def compare_leaf(
             self, source: str, destination: str, path_pair_id: Optional[str] = None,
             mutation_tracker: Optional[_MoveMutationTracker] = None,

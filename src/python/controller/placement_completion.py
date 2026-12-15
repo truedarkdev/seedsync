@@ -109,6 +109,37 @@ class DownloadCompletion(Enum):
     ALREADY_PLACED = auto()     # Manual completion with the prior move marker intact
 
 
+class PlacementHistory(Enum):
+    RETAIN = auto()
+    RECORD = auto()
+    PROJECT = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class PlacementCompletion:
+    marker: DownloadCompletion
+    history: PlacementHistory
+    request_scans: bool
+
+    @classmethod
+    def retry(cls, *, published: bool, already_final: bool) -> PlacementCompletion:
+        return cls(DownloadCompletion.PLACED if published else DownloadCompletion.ALREADY_PLACED,
+                   PlacementHistory.RETAIN if already_final else PlacementHistory.RECORD, request_scans=True)
+
+    @classmethod
+    def durable_publication(cls, *, project_history: bool) -> PlacementCompletion:
+        return cls(DownloadCompletion.PLACED, PlacementHistory.PROJECT if project_history else PlacementHistory.RETAIN,
+                   request_scans=False)
+
+    @property
+    def published(self) -> bool:
+        return self.marker is DownloadCompletion.PLACED
+
+    @property
+    def rescan_local(self) -> bool:
+        return self.request_scans and self.history is not PlacementHistory.RETAIN
+
+
 def commit_terminal_markers(
         persist: ControllerPersist, file_id: str, outcome: DownloadCompletion,
 ) -> bool:

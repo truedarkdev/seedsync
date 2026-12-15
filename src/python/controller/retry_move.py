@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import Enum
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING
 from lftp import LftpJobStatus
 from model import ModelFile
 
+from . import collision_claim
 from .collision_claim import CollisionTerminalFence
 from .retry_root_proof import CompletedRootRetries, RootProof, RootProofAuthority, RootProofKind, RootProofTarget
 from .storage_geometry import MountRoots, retry_root_layout_is_disjoint
@@ -24,9 +26,11 @@ if TYPE_CHECKING:
     from .collision_claim import CollisionClaim, CollisionSettlement
     from .collision_work import CollisionWork
     from .command import Command
+    from .model_builder import ModelBuilder
     from .placement_boundary import ManualRetryMove
     from .placement_publication import EmptyDirectoryMerge, MergedDirectorySync
     from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths
+    from .scan import ScannerProcess
 
 
 _COVERAGE_REQUIRED = "Final move requires current collision-free coverage"
@@ -97,6 +101,23 @@ class RetiredRetryCollision:
         target = self.authority.target
         return self.merge_receipt is not None and self.merge_receipt.source == \
             os.path.abspath(os.path.join(target.staging_root, target.name))
+
+    def proof_is_current(
+        self, scanner: ScannerProcess, builder: ModelBuilder, selected_scan_current: Callable[[], bool],
+    ) -> bool:
+        target = self.authority.target
+        receipt = self.merge_receipt
+        if receipt is None:
+            return selected_scan_current() and builder.has_verified_staging_collision_remote_identity(
+                target.file_id, claimed_paths=self.claimed_paths, retired_original=True,
+            )
+        selected = target.selected_scan
+        snapshot = scanner.root_scan_authority_snapshot(target.pair_id)
+        try:
+            return (selected is not None and snapshot is not None and snapshot[0] == selected[0]
+                    and receipt.is_current() and collision_claim.retired_collision_is_current(self.claim))
+        except OSError:
+            return False
 
 
 class RetainCollisionClaim(Enum):
@@ -216,18 +237,52 @@ class RetryMoveOperations:
         MoveFromStagingResult,
     ]
     publish_completion: Callable[[ModelFile, MoveFromStagingResult, bool], None]
-    defer_collision: Callable[[Command, ModelFile, CollisionClaim | None], bool]
+    claim_adopted: Callable[[Command, CollisionClaim], None]
 
 
 class RetryMoveCoordinator:
     """Keep admission, native proof waiters and command settlement together."""
 
-    def __init__(self, wake: Callable[[], None], logger: Logger, operations: RetryMoveOperations) -> None:
+    def __init__(self, wake: Callable[[], None], logger: Logger, operations: RetryMoveOperations,
+                 collisions: CollisionWork) -> None:
         self._operations = operations
+        self._collisions = collisions
+        self._logger = logger
         self._proofs: CompletedRootRetries[Command] = CompletedRootRetries(wake, logger)
         self.census_owner: Command | None = None
-        self.collision_claim: CollisionClaim | None = None
+        self._held_claim: CollisionClaim | None = None
         self._guarded_poll: _GuardedStatusPoll | None = None
+
+    def held_claim(self) -> CollisionClaim | None:
+        claim = self._held_claim
+        return claim if self._collisions.claim is claim else None
+
+    def completed_claim(self, file_id: str) -> CollisionClaim | None:
+        claim = self._collisions.completed_claim(file_id)
+        return claim if claim is self._held_claim else None
+
+    def retain_claim(self, claim: CollisionClaim) -> bool:
+        if self._collisions.claim is not claim:
+            return False
+        self._held_claim = claim
+        return True
+
+    def forget_claim(self, claim: CollisionClaim) -> None:
+        if self._held_claim is claim:
+            self._held_claim = None
+            self._guarded_poll = None
+
+    def adopt_claim(self, command: Command, claim: CollisionClaim) -> None:
+        if self.retain_claim(claim):
+            self._operations.claim_adopted(command, claim)
+
+    def _hold_collision(self, command: Command, file: ModelFile, prior: CollisionClaim | None) -> bool:
+        if self._collisions.retain_retry_continuation(command, prior):
+            return True
+        claim = self._collisions.claim
+        if claim is not None and claim is not prior and (claim.pair_id, claim.file_id) == (file.path_pair_id, file.file_id):
+            self.adopt_claim(command, claim)
+        return False
 
     def arm_guarded_poll(
             self, claim: CollisionClaim, comparison: Future | None, incarnation: str,
@@ -250,9 +305,7 @@ class RetryMoveCoordinator:
     def has_guarded_poll(self) -> bool:
         return self._guarded_poll is not None
 
-    def take_guarded_poll(
-            self, now: datetime, owner: CollisionWork, incarnation: str, retry_seconds: float,
-    ) -> bool:
+    def take_guarded_poll(self, now: datetime, incarnation: str, retry_seconds: float) -> bool:
         """Wake a status refresh only. Retry admission still requires physical evidence."""
         poll = self._guarded_poll
         if poll is None:
@@ -262,12 +315,13 @@ class RetryMoveCoordinator:
             return False
         if now < poll.due:
             return False
+        owner = self._collisions
         if not owner.lock.acquire(False):
             self._guarded_poll = replace(poll, due=now + timedelta(seconds=retry_seconds))
             return False
         try:
             self._guarded_poll = None
-            if (poll.claim is not self.collision_claim or poll.claim is not owner.claim
+            if (poll.claim is not self.held_claim()
                     or poll.comparison is not owner.comparison or owner.settlement is not None
                     or (owner.cancelled is not None and owner.cancelled.is_set())):
                 return False
@@ -332,8 +386,10 @@ class RetryMoveCoordinator:
         attempt = command.retry_move_copy
         if attempt is not None:
             command.retry_move_copy = None
-            attempt.finish_prepared_copy()
-            self._operations.release(attempt.authority.target.file_id, attempt)
+            try:
+                attempt.finish_prepared_copy()
+            finally:
+                self._operations.release(attempt.authority.target.file_id, attempt)
 
     def reject(self, command: Command) -> None:
         retired = command.retry_collision_result
@@ -348,7 +404,11 @@ class RetryMoveCoordinator:
             self._operations.release(authority.target.file_id, authority)
             interrupted.append(command)
         for attempt in attempts:
-            self.finish(attempt.command)
+            try:
+                self.finish(attempt.command)
+            except Exception:
+                with suppress(Exception):
+                    self._logger.exception("Could not finish private Retry Move cleanup during shutdown")
             interrupted.append(attempt.command)
         return interrupted
 
@@ -500,7 +560,8 @@ class RetryMoveCoordinator:
         copy = command.retry_move_copy
         admission_current = (lambda: time.monotonic() < authority.deadline) if copy is None else copy.admission_is_current
         original = authority.target
-        if not admission_current() or target != original or not self._remote_source_current(original, target, copy):
+        if (not admission_current() or target != original or not original.remote_is_current(
+                target.remote, target.remote_token, allow_successor=copy is not None and copy.copy_started)):
             return None
         if proof.kind is RootProofKind.UNPROVEN_STORAGE_LAYOUT:
             # A layout with possible aliases retains its in-drain inspection.
@@ -512,21 +573,6 @@ class RetryMoveCoordinator:
                 self._operations.root_scope_current(file, original.lifecycle):
             return proof.kind
         return None
-
-    @staticmethod
-    def _remote_source_current(
-            authority: RootProofTarget, evidence: RootProofTarget, copy: ManualRetryMove[Command] | None,
-    ) -> bool:
-        source, token = evidence.remote, evidence.remote_token
-        if source is authority.remote and token == authority.remote_token:
-            return True
-        initial = authority.remote_token
-        # A newer scan in the same session may adopt an identical selected
-        # tree while an admitted copy runs. The native proof bounded this tree.
-        return (copy is not None and copy.copy_started and
-                isinstance(initial, tuple) and len(initial) == 2 and isinstance(token, tuple) and len(token) == 2 and
-                token[0] == initial[0] and type(token[1]) is int and type(initial[1]) is int and
-                token[1] >= initial[1] and source == authority.remote)
 
     def run(
             self, command: Command, file: ModelFile, deferred: list[Command],
@@ -656,7 +702,7 @@ class RetryMoveCoordinator:
                 pending = manual is not None and manual.waiting_for_copy and manual.continuation_is_current()
                 if pending:
                     return False
-                if collision.unresolved and operations.defer_collision(command, file, collision.prior_claim):
+                if collision.unresolved and self._hold_collision(command, file, collision.prior_claim):
                     pending = retired is not None
                     return False
                 fail(RetryMoveFailure(_TEMPORARILY_UNAVAILABLE))

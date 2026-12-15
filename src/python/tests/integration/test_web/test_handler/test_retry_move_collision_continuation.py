@@ -336,7 +336,7 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
                 mode_path = Path(private)
                 staged_payload = mode_path.read_bytes()
                 if scenario == 'other-owner':
-                    controller._Controller__retry_moves.collision_claim = None
+                    controller._Controller__retry_moves.forget_claim(controller._collisions.claim)
                 elif scenario == 'source-changed':
                     origin_path = remote / Path(source).relative_to(stage)
                     os.utime(origin_path, ns=(base_ns + 2_000_000_000, base_ns + 2_000_000_000))

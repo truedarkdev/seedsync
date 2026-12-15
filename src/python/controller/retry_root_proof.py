@@ -20,6 +20,7 @@ from .placement_artifacts import StagingArtifactScope, StagingArtifactWitness, i
 from .placement_manifest import TreeManifest, manifest_entry
 from .placement_namespace import file_stamp
 from .retirement_journal import NATIVE_DIRECTORY_MANIFEST_LIMIT, SourceTreeDigest, SourceTreeWitness, native_directory_digest
+from .scan.authority import read_scan_token
 
 
 class RootProofKind(Enum):
@@ -119,6 +120,14 @@ class RootProofTarget:
     lifecycle: tuple[int, int]
     explicitly_stopped: bool
     selected_scan: tuple[str, int] | None
+
+    def remote_is_current(self, source: SystemFile | None, token: object, *, allow_successor: bool) -> bool:
+        if source is self.remote and token == self.remote_token:
+            return True
+        initial, observed = read_scan_token(self.remote_token), read_scan_token(token)
+        return (allow_successor and initial is not None and observed is not None
+                and observed[0] == initial[0] and observed[1] >= initial[1]
+                and (source is self.remote or source == self.remote))
 
 
 def inspect_completed_root(

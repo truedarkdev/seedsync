@@ -156,7 +156,7 @@ def test_retry_observation_rechecks_owner_after_unlocked_disk_read(tmp_path, cha
     try:
         with owner.lock:
             callback = owner.start_comparison(claim, Event(), lambda *_: None)
-            retries.collision_claim = claim
+            assert retries.retain_claim(claim)
         callback()
         assert owner.comparison.result(timeout=3)[0] == "equal"
         if change == "none":
@@ -181,7 +181,7 @@ def test_retry_observation_rechecks_owner_after_unlocked_disk_read(tmp_path, cha
                     assert owner.lock.acquire(False)
                     try:
                         if change == "released":
-                            retries.collision_claim = None
+                            retries.forget_claim(claim)
                         elif change == "cancelled":
                             owner.cancelled.set()
                         elif change == "new-comparison":
@@ -200,7 +200,7 @@ def test_retry_observation_rechecks_owner_after_unlocked_disk_read(tmp_path, cha
     finally:
         with owner.lock:
             owner.clear()
-            retries.collision_claim = None
+            retries.forget_claim(claim)
         owner.shutdown()
         claim.restore_cancelled()
     assert source.read_bytes() == target.read_bytes() == b"payload"
@@ -215,9 +215,10 @@ def test_guarded_refresh_is_a_one_shot_poll_without_a_disk_read(tmp_path, outcom
     controller._Controller__retry_move_incarnation = "a" * 32
     owner = controller._collisions
     retries = controller._Controller__retry_moves
-    owner.claim = retries.collision_claim = collision_claim.CollisionClaim(
+    owner.claim = collision_claim.CollisionClaim(
         "file", "private", "target", (), "sidecar", "pair", "selected",
     )
+    assert retries.retain_claim(owner.claim)
     owner.cancelled = Event()
     future = owner.comparison = Future()
     if outcome == "failed":

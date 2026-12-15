@@ -12,7 +12,6 @@ from weakref import ref
 from threading import Lock, RLock, get_ident
 from concurrent.futures import CancelledError, Future, TimeoutError
 from queue import Queue
-from enum import Enum
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -67,7 +66,9 @@ from .placement_boundary import (
     PlacementControls as _PlacementControls, PlacementFence as _PlacementFence,
 )
 from .final_folder_presentation import FinalPresentationSources
-from .placement_completion import DownloadCompletion, FinalPublicationReceipt, MoveBinding, commit_terminal_markers
+from .placement_completion import (
+    FinalPublicationReceipt, MoveBinding, PlacementCompletion, PlacementHistory, commit_terminal_markers,
+)
 from .settled_copy_recovery import (
     CopyRecoveryAdmission, CopyRecoveryPaths, CopyRecoverySavedIntent, CopyRecoverySource, CopyRecoveryState, SettledCopyRecovery,
 )
@@ -312,12 +313,6 @@ _QUEUE_TRACE_MAX_EPOCH = 2_147_483_647
 
 
 _COLLISION_CLAIM_SCAN_LIMIT = 128
-
-
-class _PlacementHistory(Enum):
-    RETAIN = "retain"
-    CLEAR_EXTRACTED = "clear_extracted"
-    PROJECT = "project"
 
 
 class Controller:
@@ -3089,12 +3084,12 @@ class Controller:
         self.__persist.downloaded_timestamps[file_id] = timestamp
         self.__model_builder.set_downloaded_timestamps(self.__persist.downloaded_timestamps)
 
-    def _record_download_completion(self, file: ModelFile, *, resume_retirement_handled: bool = False) -> None:
+    def _record_download_completion(self, file: ModelFile) -> None:
         """Backfill recency when a start was not observed before completion."""
         # This is the shared durable terminal boundary for direct moves,
         # child finalization, and ALREADY_COMPLETED outcomes.
         self.__persist.display_progress_floors.pop(file.file_id, None)
-        if file.is_dir and not resume_retirement_handled:
+        if file.is_dir:
             self.__retire_folder_resume(file.file_id)
         self.__backfill_download_completion_timestamp(file.file_id)
         self.__model_builder.set_downloaded_timestamps(self.__persist.downloaded_timestamps)
@@ -3702,10 +3697,6 @@ class Controller:
             return None
         return paths if isinstance(paths, tuple) else None
 
-    def __completed_manual_claim(self, file_id: str) -> CollisionClaim | None:
-        claim = self._collisions.completed_claim(file_id)
-        return claim if claim is not None and claim is self.__held_retry_move_claim() else None
-
     def __move_from_staging(
             self,
             name: str,
@@ -3996,7 +3987,7 @@ class Controller:
                 if projection.retired_saved_intent and not self.__has_copy_recovery_resume_owner(fence.scope):
                     self.__retire_startup_folder_presentation(file_id)
                 self.__project_completed_placement(
-                    file, MoveFromStagingResult.COMPLETED, history=_PlacementHistory.PROJECT, request_scans=False,
+                    file, PlacementCompletion.durable_publication(project_history=True),
                 )
                 publications.append(partial(self.__wake_native_active_scan, self.__active_scan_process))
 
@@ -4316,11 +4307,9 @@ class Controller:
                 root_file = ModelFile(scope.root, True)
                 root_file.path_pair_id = scope.pair_id
             if project:
-                self.__persist.move_failure_counts.pop(file_id, None)
-                self.__publish_retry_move_completion(
-                    root_file, MoveFromStagingResult.COMPLETED, already_proved_final=not live_retry,
-                    resume_retirement_handled=attempt.resume_retirement_handled, request_scans=False,
-                    markers_committed=True,
+                self._clear_move_retry_state(file_id)
+                self.__project_completed_placement(
+                    root_file, PlacementCompletion.durable_publication(project_history=live_retry),
                 )
         # The Local scan accepts this root after handoff finishes its invalidation.
         scanner = self.__active_scan_process if project else None
@@ -4490,7 +4479,7 @@ class Controller:
         if completed is not None:
             command, claim = completed
             if claim is not None:
-                self.__adopt_retry_collision_claim(command, claim)
+                self.__retry_moves.adopt_claim(command, claim)
             self.__command_queue.put(command)
 
     def __begin_prepared_collision_invalidation(self, owner: CollisionPreparation) -> bool:
@@ -4751,6 +4740,8 @@ class Controller:
         if decision is None or not self._collisions.release(
                 settlement, result, retain_claim=isinstance(decision, RetainCollisionClaim)):
             return
+        if not isinstance(decision, RetainCollisionClaim):
+            self.__retry_moves.forget_claim(settlement.claim)
         if not isinstance(decision, RetiredRetryCollision):
             authority = scope.retired.authority
             self._release_move_attempt(authority.target.file_id, authority)
@@ -5321,8 +5312,9 @@ class Controller:
                 settle_collision=self.__start_retry_collision_terminal,
                 place=self.__place_manual_retry_move,
                 publish_completion=self.__publish_retry_move_completion,
-                defer_collision=self.__hold_retry_move_collision,
+                claim_adopted=self.__notify_held_retry_claim,
             ),
+            self._collisions,
         )
 
     def __retry_move_is_failed(self, file: ModelFile) -> bool:
@@ -5353,7 +5345,7 @@ class Controller:
 
     def __retry_move_collision(self, file: ModelFile, fallback: bool) -> RetryMoveCollision:
         prior_claim = self._collisions.claim
-        owned_claim = self.__completed_manual_claim(file.file_id)
+        owned_claim = self.__retry_moves.completed_claim(file.file_id)
         paths = None
         if owned_claim is not None and file.is_dir:
             pair = self.__get_path_pair(file.path_pair_id) if not fallback else None
@@ -5523,7 +5515,7 @@ class Controller:
             if resolved is None:
                 return False
             _, _, src, dst = resolved
-            held = self.__completed_manual_claim(file.file_id)
+            held = self.__retry_moves.completed_claim(file.file_id)
             sources = collision_sources(src, self.__collision_move_relative_paths(file.file_id), held)
             if held is not claim or sources is None or claim.original not in sources or \
                     not collision_sources_match(src, dst, sources, held):
@@ -5586,19 +5578,9 @@ class Controller:
         if not owns_target or authority.invalidated.is_set() or not isinstance(scanner, ScannerProcess) or \
                 not self.__retry_collision_target_is_current(file, target):
             return False
-        receipt = retired.merge_receipt
-        if receipt is None:
-            return self.__retry_collision_local_scan_is_current(file, target, scanner) and \
-                self.__model_builder.has_verified_staging_collision_remote_identity(
-                    file.file_id, claimed_paths=retired.claimed_paths, retired_original=True,
-                )
-        selected = target.selected_scan
-        snapshot = scanner.root_scan_authority_snapshot(target.pair_id)
-        try:
-            return selected is not None and snapshot is not None and snapshot[0] == selected[0] and \
-                receipt.is_current() and collision_claim.retired_collision_is_current(retired.claim)
-        except OSError:
-            return False
+        return retired.proof_is_current(
+            scanner, self.__model_builder, partial(self.__retry_collision_local_scan_is_current, file, target, scanner),
+        )
 
     def __retry_collision_target_is_current(self, file: ModelFile, target: RootProofTarget) -> bool:
         pair = self.__get_path_pair(file.path_pair_id)
@@ -5611,28 +5593,9 @@ class Controller:
             pair.remote_path == target.remote_path and self.__get_staging_path(target.pair_id) == target.staging_root and \
             not self.__is_explicitly_stopped(file.full_path, target.pair_id) and \
             target.pair_id in self.__reconciled_remote_path_pair_ids and remote_token is not None and \
-            remote_token[0] == target.remote_token[0] and remote_token[1] >= target.remote_token[1] and \
-            (current_remote is target.remote or current_remote == target.remote)
+            target.remote_is_current(current_remote, remote_token, allow_successor=True)
 
-    def __hold_retry_move_collision(self, command: Command, file: ModelFile, prior_claim: CollisionClaim | None) -> bool:
-        settlement = self._collisions.settlement
-        if settlement is not None and isinstance(settlement.scope, RetryCollisionSettlement) and \
-                settlement.scope.merge_sync is not None and settlement.claim is prior_claim:
-            if settlement.scope.command is None:
-                settlement.scope.command = command
-            return settlement.scope.command is command
-        preparation = self._collisions.preparation
-        if preparation is not None and isinstance(preparation.intent, RetryFirstClaim) and \
-                preparation.intent.command is command:
-            return True
-        claim = self._collisions.claim
-        if claim is None or claim is prior_claim or (claim.pair_id, claim.file_id) != (file.path_pair_id, file.file_id):
-            return False
-        self.__adopt_retry_collision_claim(command, claim)
-        return False
-
-    def __adopt_retry_collision_claim(self, command: Command, claim: CollisionClaim) -> None:
-        self.__retry_moves.collision_claim = claim
+    def __notify_held_retry_claim(self, command: Command, claim: CollisionClaim) -> None:
         if command.retry_move_guard is not None:
             self.__retry_moves.arm_guarded_poll(
                 claim, self._collisions.comparison, self.__retry_move_incarnation,
@@ -5642,49 +5605,41 @@ class Controller:
             try:
                 force_scan_with_caller(self.__local_scan_process, claim.pair_id, caller="manual_move_retry")
             except Exception:
-                self.logger.warning("Unable to schedule the local scan for a held Retry Move claim")
+                with suppress(Exception):
+                    self.logger.warning("Unable to schedule the local scan for a held Retry Move claim")
 
     def __publish_retry_move_completion(
             self, file: ModelFile, result: MoveFromStagingResult, already_proved_final: bool,
-            *, resume_retirement_handled: bool = False, request_scans: bool = True,
-            markers_committed: bool = False,
     ) -> None:
-        self._clear_move_retry_state(file.file_id, clear_failure_marker=not markers_committed)
-        history = _PlacementHistory.RETAIN
-        if not markers_committed:
-            if not already_proved_final:
-                if resume_retirement_handled:
-                    self._record_download_completion(file, resume_retirement_handled=True)
-                else:
-                    self._record_download_completion(file)
-                history = _PlacementHistory.CLEAR_EXTRACTED
-            outcome = (DownloadCompletion.PLACED if result == MoveFromStagingResult.COMPLETED
-                       else DownloadCompletion.ALREADY_PLACED)
-            commit_terminal_markers(self.__persist, file.file_id, outcome)
-        elif not already_proved_final:
-            history = _PlacementHistory.PROJECT
-        self.__project_completed_placement(file, result, history=history, request_scans=request_scans)
+        completion = PlacementCompletion.retry(
+            published=result is MoveFromStagingResult.COMPLETED, already_final=already_proved_final,
+        )
+        self._clear_move_retry_state(file.file_id)
+        if completion.history is PlacementHistory.RECORD:
+            self._record_download_completion(file)
+        commit_terminal_markers(self.__persist, file.file_id, completion.marker)
+        self.__project_completed_placement(file, completion)
 
     def __project_completed_placement(
-            self, file: ModelFile, result: MoveFromStagingResult, *, history: _PlacementHistory, request_scans: bool,
+            self, file: ModelFile, completion: PlacementCompletion,
     ) -> None:
-        if history is _PlacementHistory.PROJECT:
+        if completion.history is PlacementHistory.PROJECT:
             self.__model_builder.set_downloaded_timestamps(self.__persist.downloaded_timestamps)
         if file.parent is None:
             self._record_completion_scan_join_breadcrumb(
                 file.file_id, "downloaded_marker_added",
                 {"marker_mutation": "inserted", "captured_monotonic_ns": time.monotonic_ns()},
             )
-        if result == MoveFromStagingResult.COMPLETED:
+        if completion.published:
             self._mark_successful_final_move_handoff(file.file_id)
-            if request_scans:
+            if completion.request_scans:
                 self._mark_current_process_final_publication(file.file_id)
             else:
                 self.__record_current_process_final_publication(file.file_id)
         self._download_starts.complete(file.file_id)
-        if history is _PlacementHistory.PROJECT:
+        if completion.history is PlacementHistory.PROJECT:
             self.__model_builder.set_extracted_files(self.__persist.extracted_file_names)
-        elif history is _PlacementHistory.CLEAR_EXTRACTED:
+        elif completion.history is PlacementHistory.RECORD:
             self.clear_extracted_marker(file)
         self._pending_completions.discard(file.file_id)
         self.__pending_completion_progress.clear_completed_presentation(file.file_id)
@@ -5696,15 +5651,14 @@ class Controller:
         if callable(record_completion_arbitration):
             record_completion_arbitration(
                 file.file_id,
-                "completed" if result == MoveFromStagingResult.COMPLETED
-                else "already_completed",
+                "completed" if completion.published else "already_completed",
                 self.has_current_process_final_publication(file),
             )
         self.__model_builder.set_move_failed_files({
             file_id for file_id, count in self.__persist.move_failure_counts.items()
             if count >= Controller.__MAX_MOVE_FAILURES
         })
-        if request_scans and history is not _PlacementHistory.RETAIN:
+        if completion.rescan_local:
             stage_publication.request_final_move_scan(
                 self.__local_scan_process, file.path_pair_id, self.logger, caller="manual_move_retry",
             )
@@ -8294,7 +8248,7 @@ class Controller:
 
     def __held_retry_move_claim(self) -> CollisionClaim | None:
         retry_moves = getattr(self, "_Controller__retry_moves", None)
-        return retry_moves.collision_claim if retry_moves is not None else None
+        return retry_moves.held_claim() if retry_moves is not None else None
 
     def take_manual_retry_status_refresh(self, now: datetime) -> bool:
         """Consume one native status poll request from the current guarded claim."""
@@ -8302,7 +8256,7 @@ class Controller:
         if retry_moves is None or not retry_moves.has_guarded_poll():
             return False
         return retry_moves.take_guarded_poll(
-            now, self._collisions, self.__retry_move_incarnation, self._ACTIVE_PROCESS_INTERVAL_SECONDS,
+            now, self.__retry_move_incarnation, self._ACTIVE_PROCESS_INTERVAL_SECONDS,
         )
 
     def get_retry_move_claim_observation(self, subject_sha256: str) -> dict[str, object]:
