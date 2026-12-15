@@ -65,12 +65,16 @@ from .effective_local_source import (
     effective_local_covers_completion, has_staging_collision_descendant, has_staging_descendant,
     inspect_split_source_presence, merge_split_local_tree, prove_split_source,
     select_effective_local_source,
-    staged_source_covers_completion,
 )
 from .extract import ExtractStatus, Extract
 from .queue_staging import QueueStagingLeaf
 from .final_leaf_inventory import (
     FinalLeafInventory, QueueExclusionObservations, matches_portable_final_identity, portable_final_inventory,
+)
+from .file_state_policy import (
+    ExtractWarning, LeafCompletion, RootCompletion, extraction_state, has_authoritative_root_bytes,
+    idle_completion, is_authoritative_local_file, persisted_download_state, running_completion,
+    stage_completion_eligible, terminal_state,
 )
 from .input_arbitration_witness import (
     InputArbitrationWitness, InputWitnessSources, InputWitnessTelemetry, NumericInputCredit, RootInputWitness,
@@ -146,9 +150,7 @@ class _BuiltRootFile:
 
 
 class _RenderedChildren(NamedTuple):
-    remote_leaves_downloaded: Optional[bool]
-    # None means the source scan did not admit a Stage completion check.
-    stage_leaf_bytes_complete: Optional[bool]
+    completion: LeafCompletion
     inherited_remote_queued_count: Optional[int]
 
 
@@ -284,7 +286,6 @@ class ModelBuilder:
         self.__cached_model_local_scan_authority: Optional[_LocalScanAuthority] = None
         self.__local_root_paths: dict[Optional[str], str] = {}
         self.__local_staging_paths: dict[Optional[str], str] = {}
-        self.__suppressed_ambiguous_extracted_file_names: set[str] = set()
         self.__cached_model: Optional[Model] = None
         # A cache miss by itself does not say whether rebuilding one root is
         # sound.  Keep the input categories that caused it until an
@@ -1850,7 +1851,7 @@ class ModelBuilder:
             return "persisted_extracted"
         if model_file.state == ModelFile.State.DOWNLOADED:
             return "persisted_downloaded"
-        if ModelBuilder.__is_authoritative_local_file(local):
+        if is_authoritative_local_file(local):
             return "authoritative_local"
         if transfer_state is not None:
             return "live_transfer"
@@ -2188,7 +2189,7 @@ class ModelBuilder:
             "staging_completion_without_live_status",
         ):
             return "completion"
-        if ModelBuilder.__is_authoritative_local_file(local_file) and \
+        if is_authoritative_local_file(local_file) and \
                 transfer_state is None and \
                 model_file.transferred_size is not None and \
                 model_file.transferred_size == local_file.size and \
@@ -2460,30 +2461,15 @@ class ModelBuilder:
         self.__trace_cycle_event("arbitration", payload)
 
     @staticmethod
-    def __is_authoritative_local_file(local_file: Optional[SystemFile]) -> bool:
-        return local_file is not None and \
-            not getattr(local_file, "is_staging", False) and \
-            not getattr(local_file, "has_staging_collision", False)
-
-    @staticmethod
     def __local_size_is_authoritative_progress(local_file: Optional[SystemFile],
                                                remote_file: Optional[SystemFile],
                                                retained_size_local: Optional[int]) -> bool:
-        if local_file is None or not ModelBuilder.__is_authoritative_local_file(local_file):
+        if local_file is None or not is_authoritative_local_file(local_file):
             return False
         if retained_size_local is None:
             return False
         return local_file.size >= retained_size_local or \
             (remote_file is not None and local_file.size >= remote_file.size)
-
-    @staticmethod
-    def __local_file_proves_download_completion(local_file: Optional[SystemFile],
-                                                remote_file: Optional[SystemFile]) -> bool:
-        if local_file is None or not ModelBuilder.__is_authoritative_local_file(local_file):
-            return False
-        if remote_file is None:
-            return False
-        return local_file.size >= remote_file.size
 
     @staticmethod
     def __authoritative_remote_leaf_progress_bytes(
@@ -2495,7 +2481,7 @@ class ModelBuilder:
                 getattr(local_file, "has_staging_collision", False):
             return 0
         if not remote_file.is_dir:
-            if not ModelBuilder.__is_authoritative_local_file(local_file):
+            if not is_authoritative_local_file(local_file):
                 return 0
             return min(local_file.size, remote_file.size)
         local_children = {child.name: child for child in local_file.iter_children()}
@@ -2527,7 +2513,7 @@ class ModelBuilder:
                     remote_file, local_file
                 ) >= retained_size_local
         if retained_size_local is None:
-            return ModelBuilder.__local_file_proves_download_completion(
+            return has_authoritative_root_bytes(
                 local_file, remote_file
             )
         return ModelBuilder.__local_size_is_authoritative_progress(
@@ -3453,7 +3439,7 @@ class ModelBuilder:
                                          remote_file: Optional[SystemFile]) -> bool:
         if local_file is None or remote_file is None:
             return False
-        if not ModelBuilder.__local_file_proves_download_completion(local_file, remote_file):
+        if not has_authoritative_root_bytes(local_file, remote_file):
             return True
         # Display timestamps are naive local datetimes.  They cannot establish
         # ordering between the seedbox and controller when their timezones
@@ -3684,7 +3670,7 @@ class ModelBuilder:
     ) -> Optional[_TransferState]:
         final_proven = self.__local_transfer_snapshot_is_caught_up(local, remote)
         authoritative_stopped_size = local.size if stopped_floor and not final_proven and local is not None \
-            and self.__is_authoritative_local_file(local) else None
+            and is_authoritative_local_file(local) else None
         state, eviction = retained_progress_without_counters(
             snapshot, remote_size=remote.size if remote is not None else None,
             final_proven=final_proven, authoritative_stopped_size=authoritative_stopped_size,
@@ -4334,7 +4320,7 @@ class ModelBuilder:
     ) -> RetainedSourceEvidence:
         if existing.is_staging:
             return RetainedSourceEvidence(local_staging=True)
-        authoritative = self.__is_authoritative_local_file(existing)
+        authoritative = is_authoritative_local_file(existing)
         if not authoritative or not active.is_staging:
             return RetainedSourceEvidence(local_authoritative=authoritative)
         if existing.size < active.size:
@@ -6479,7 +6465,6 @@ class ModelBuilder:
         self.__validation_statuses.clear()
         self.__move_failed_files.clear()
         self.__final_move_succeeded_files = set()
-        self.__suppressed_ambiguous_extracted_file_names.clear()
         self.__stop_resume_trace_last_signatures.clear()
         self.__direct_progress_deferred_active_scan_root_file_ids.clear()
         self.__direct_progress_active_scan_blocked_root_file_ids.clear()
@@ -6829,21 +6814,6 @@ class ModelBuilder:
                     self.__nested_lftp_status_root_file_id(status, remote_files) is None:
                 all_file_ids.add(status_file_id)
 
-        # A legacy name-only extraction marker cannot identify one of two
-        # path-pair-scoped roots. Establish that ambiguity before root states
-        # are rendered; the later visibility pass retains the suppression only
-        # while the ambiguity still exists.
-        self.__suppressed_ambiguous_extracted_file_names = set()
-        if self.__extracted_files:
-            seen_extracted_names: set[str] = set()
-            for file_id in all_file_ids:
-                source = effective_local_files.get(file_id) or remote_files.get(file_id) or self.__lftp_statuses.get(file_id)
-                name = source.name if source is not None else file_id
-                if name in self.__extracted_files:
-                    if name in seen_extracted_names:
-                        self.__suppressed_ambiguous_extracted_file_names.add(name)
-                    seen_extracted_names.add(name)
-
         built_root_files: List[_BuiltRootFile] = []
         candidate_regular_final_mtimes: dict[str, int] = {}
         for file_id in all_file_ids:
@@ -6953,22 +6923,30 @@ class ModelBuilder:
                 root_file_id=file_id,
                 input_witness=input_witness,
                 root_witness=root_witness,
-                check_stage_bytes=status is None and not is_stopped and staged_source_covers_completion(remote, local),
+                check_stage_bytes=stage_completion_eligible(
+                    remote, local, has_status=status is not None, explicitly_stopped=is_stopped,
+                ),
             )
             self.__estimate_eta(model_file)
             mixed_root_trace_enabled = self.__is_mixed_root_trace_enabled()
             initial_root_state = model_file.state
-            incomplete_children, arbitration_source = self.__check_root_downloaded(
-                file_id,
-                model_file,
-                remote,
-                local,
-                status,
-                is_stopped,
-                retained_transfer_state,
-                arbitration_source,
-                rendered_children,
-            )
+            completion = RootCompletion.NONE
+            if initial_root_state == ModelFile.State.DOWNLOADING:
+                completion = running_completion(
+                    remote, local, rendered_children.completion.stage,
+                    lambda: self.__resolve_recent_live_transfer_snapshot(file_id, model_file.file_id)[1] is not None,
+                )
+            elif initial_root_state == ModelFile.State.DEFAULT:
+                completion = idle_completion(
+                    remote, local, rendered_children.completion,
+                    retained_stop=is_stopped and retained_transfer_state is not None,
+                    downloaded_marker=(remote is None and self.__downloaded_files is not None
+                                       and model_file.file_id in self.__downloaded_files),
+                    verify_split=self.__trees_have_verified_complete_remote_identity,
+                )
+            completion_source = self.__apply_root_completion(file_id, model_file, status, completion)
+            if completion_source is not None:
+                arbitration_source = completion_source
             if mixed_root_trace_enabled and initial_root_state in (
                     ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING, ModelFile.State.QUEUED,
             ):
@@ -6979,7 +6957,7 @@ class ModelBuilder:
                         promotion_reason = "explicit_stop"
                     elif initial_root_state == ModelFile.State.QUEUED:
                         promotion_reason = "queued"
-                    elif model_file.is_dir and incomplete_children:
+                    elif completion == RootCompletion.INCOMPLETE_CHILDREN:
                         promotion_reason = "child_incomplete"
                     elif initial_root_state == ModelFile.State.DOWNLOADING:
                         promotion_reason = "completion_unproven"
@@ -7007,7 +6985,7 @@ class ModelBuilder:
                     model_file.download_progress = None
             else:
                 apply_local_only_union_progress(model_file, remote, self.__local_file(file_id))
-            self.__determine_state(model_file, local, incomplete_children)
+            self.__publish_lifecycle_state(model_file, local)
             if (
                 model_file.state == ModelFile.State.DOWNLOADED
                 and model_file.complete_local_coverage
@@ -7477,7 +7455,7 @@ class ModelBuilder:
                     live, recent=_child_recent_transfer_state is not None, is_dir=_is_dir,
                     local_complete=(
                         _remote_child is not None and _local_child is not None and
-                        self.__is_authoritative_local_file(_local_child) and _local_child.size >= _remote_child.size
+                        is_authoritative_local_file(_local_child) and _local_child.size >= _remote_child.size
                     ),
                     remote_present=_remote_child is not None, root_active=root_active,
                     root_has_status=root_has_status, explicitly_stopped=_child_is_stopped,
@@ -7519,10 +7497,10 @@ class ModelBuilder:
                         _child_model_file.state == ModelFile.State.DEFAULT and \
                         downloaded_files is not None and _child_file_id in downloaded_files and \
                         (_child_model_file.final_move_succeeded or
-                         (self.__local_file_proves_download_completion(
+                         (has_authoritative_root_bytes(
                               _local_child, _remote_child,
                           ) if _remote_child is not None else
-                          self.__is_authoritative_local_file(_local_child))):
+                          is_authoritative_local_file(_local_child))):
                     _child_model_file.state = ModelFile.State.DOWNLOADED
                 check_downloaded = check_rendered_completion and remote_leaves_downloaded is not False
                 if (check_downloaded or stage_leaf_bytes_complete is True) and not _is_dir and \
@@ -7590,8 +7568,7 @@ class ModelBuilder:
         if input_witness is not None:
             input_witness.omit_leaves(omitted_input_leaves)
         return _RenderedChildren(
-            remote_leaves_downloaded,
-            stage_leaf_bytes_complete,
+            LeafCompletion(remote_leaves_downloaded, stage_leaf_bytes_complete),
             min(inherited_remote_queued_child_count, 2**31 - 1)
             if trace_arbitration and root_model_file.is_dir else None,
         )
@@ -7752,7 +7729,7 @@ class ModelBuilder:
                 model_file.transferred_size = 0
         else:
             if model_file.transferred_size is None:
-                if ModelBuilder.__is_authoritative_local_file(local):
+                if is_authoritative_local_file(local):
                     model_file.transferred_size = min(local.size, remote.size)
                 elif model_file.state == ModelFile.State.QUEUED and local.status_sidecar_ready:
                     # Parsed staged coverage is display credit for an already
@@ -7846,141 +7823,78 @@ class ModelBuilder:
             remaining_size = max(model_file.remote_size - model_file.transferred_size, 0)
             model_file.eta = int(math.ceil(remaining_size / model_file.downloading_speed))
 
-    def __check_root_downloaded(
-        self,
-        file_id: str,
-        model_file: ModelFile,
-        remote: Optional[SystemFile],
-        local: Optional[SystemFile],
-        status: Optional[LftpJobStatus],
-        is_stopped: bool,
-        retained_transfer_state: Optional[_TransferState],
-        arbitration_source: str,
-        rendered_children: _RenderedChildren,
-    ) -> Tuple[bool, str]:
-        incomplete_children = False
-        stage_leaf_bytes_complete = rendered_children.stage_leaf_bytes_complete
-        staged_promotion = None
-
-        if model_file.state == ModelFile.State.DOWNLOADING and \
-                self.__local_file_proves_download_completion(local, remote) and \
-                effective_local_covers_completion(remote, local):
+    def __apply_root_completion(
+            self, file_id: str, model_file: ModelFile, status: Optional[LftpJobStatus], completion: RootCompletion,
+    ) -> Optional[str]:
+        if completion in (RootCompletion.FINAL_DURING_DOWNLOAD, RootCompletion.STAGE_AFTER_STATUS_LOSS):
             self.__evict_transfer_completion_snapshots(
-                file_id,
-                status.file_id if status is not None else model_file.file_id
+                file_id, status.file_id if status is not None else model_file.file_id,
             )
+        if completion.completed:
             model_file.state = ModelFile.State.DOWNLOADED
-            model_file.transferred_size = remote.size if remote is not None else model_file.local_size
-            model_file.download_progress = None
-            model_file.downloading_speed = None
-            model_file.eta = None
-            arbitration_source = "suppressed_by_authoritative_local_completion"
-        if model_file.state == ModelFile.State.DOWNLOADING and \
-                stage_leaf_bytes_complete is True and \
-                self.__resolve_recent_live_transfer_snapshot(
-                    file_id,
-                    model_file.file_id,
-                )[1] is not None:
-            self.__evict_transfer_completion_snapshots(file_id, model_file.file_id)
-            staged_promotion = "suppressed_by_staging_completion_after_live_status_lost"
 
-        if model_file.state == ModelFile.State.DEFAULT:
-            if not model_file.is_dir and \
-                    not (is_stopped and retained_transfer_state is not None) and \
-                    model_file.local_size is not None and \
-                    model_file.remote_size is not None and \
-                    self.__is_authoritative_local_file(local) and \
-                    effective_local_covers_completion(remote, local) and \
-                    model_file.local_size >= model_file.remote_size:
-                # root is a finished single file
-                model_file.state = ModelFile.State.DOWNLOADED
-            elif stage_leaf_bytes_complete is not None:
-                # Full-size Stage files and directories use the same
-                # scan-only promotion once the rendered leaves agree.
-                if stage_leaf_bytes_complete:
-                    staged_promotion = "staging_completion_without_live_status"
-            elif not model_file.is_dir and \
-                    model_file.local_size is not None and \
-                    model_file.remote_size is None and \
-                    self.__is_authoritative_local_file(local) and \
-                    self.__model_file_matches_persisted_name(model_file, self.__downloaded_files):
-                # keep previously-downloaded local-only files recognizable
-                model_file.state = ModelFile.State.DOWNLOADED
-            elif model_file.is_dir and model_file.remote_size is not None:
-                # A split root can finish through a delta-only LFTP job:
-                # final leaves omitted from Queue use the portable source
-                # identity, while staged leaves retain their physical
-                # completion proof. The same complete-tree proof is
-                # sufficient even before the child display states are
-                # individually promoted.
-                trusted_split_completion = self.__trees_have_verified_complete_remote_identity(
-                    remote, local
+        remote_size = model_file.remote_size
+        positive_remote_total = remote_size is not None and remote_size > 0
+        # A positive-size Downloaded row always publishes the exact terminal counter.
+        # Active and Stage handoffs also clear live metrics for zero-byte roots.
+        if model_file.state == ModelFile.State.DOWNLOADED and (
+                positive_remote_total or completion in (
+                    RootCompletion.FINAL_DURING_DOWNLOAD, RootCompletion.STAGE_AFTER_STATUS_LOSS,
+                    RootCompletion.SCAN_ONLY_STAGE,
                 )
-                # The verified tree already covers every remote leaf and
-                # permits only extras without staging or collision evidence.
-                if rendered_children.remote_leaves_downloaded is not None and (
-                        trusted_split_completion or
-                        (rendered_children.remote_leaves_downloaded and
-                         effective_local_covers_completion(remote, local))
-                ):
-                    model_file.state = ModelFile.State.DOWNLOADED
-                    if trusted_split_completion and status is None and not is_stopped:
-                        arbitration_source = "staging_completion_without_live_status"
-                else:
-                    incomplete_children = True
-
-        if staged_promotion is not None:
-            model_file.state = ModelFile.State.DOWNLOADED
-            model_file.transferred_size = model_file.remote_size
-            model_file.download_progress = None
-            model_file.downloading_speed = None
-            model_file.eta = None
-            arbitration_source = staged_promotion
-
-        # Every positive-size Downloaded publication must carry its exact
-        # terminal counter.  Completion can be proved by several independent
-        # scan/status paths above; normalize once here so later model updates
-        # cannot emit a null percentage after an earlier 100% payload.
-        if model_file.state == ModelFile.State.DOWNLOADED and remote is not None and remote.size > 0:
-            model_file.transferred_size = remote.size
-            model_file.download_progress = 100
+        ):
+            model_file.transferred_size = remote_size
+            model_file.download_progress = 100 if positive_remote_total else None
             model_file.downloading_speed = None
             model_file.eta = None
 
-        return incomplete_children, arbitration_source
+        if completion == RootCompletion.FINAL_DURING_DOWNLOAD:
+            return "suppressed_by_authoritative_local_completion"
+        if completion == RootCompletion.STAGE_AFTER_STATUS_LOSS:
+            return "suppressed_by_staging_completion_after_live_status_lost"
+        if completion == RootCompletion.SCAN_ONLY_STAGE or (
+                completion == RootCompletion.TRUSTED_SPLIT and status is None and not model_file.explicitly_stopped
+        ):
+            return "staging_completion_without_live_status"
+        return None
 
-    def __determine_state(self, model_file: ModelFile, local: Optional[SystemFile], incomplete_children: bool):
-        model_file.final_move_succeeded = model_file.file_id in self.__final_move_succeeded_files
-        downloaded_marker_present = model_file.file_id in (self.__downloaded_files or set())
-        final_move_marker_present = model_file.file_id in self.__final_move_succeeded_files
+    def __publish_lifecycle_state(self, model_file: ModelFile, local: Optional[SystemFile]) -> None:
+        file_id = model_file.file_id
+        downloaded_marker_present = self.__downloaded_files is not None and file_id in self.__downloaded_files
+        final_move_marker_present = file_id in self.__final_move_succeeded_files
+        model_file.final_move_succeeded = final_move_marker_present
+        unknown_local = model_file.path_pair_id in self.__unknown_local_path_pair_ids
+        local_size_present = model_file.local_size is not None
         lifecycle_subject = downloaded_marker_present or final_move_marker_present
         terminal_trace = os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") == "1"
         terminal_pre_state = getattr(model_file.state, "name", None) if terminal_trace else None
         if lifecycle_subject:
             self.__record_lifecycle_persist_breadcrumb("persist_authority_before", model_file, {
                 "local_present": local is not None,
-                "remote_present": self.__remote_file(model_file.file_id) is not None,
-                "local_size_present": model_file.local_size is not None,
+                "remote_present": self.__remote_file(file_id) is not None,
+                "local_size_present": local_size_present,
                 "downloaded_marker_present": downloaded_marker_present,
                 "final_move_marker_present": final_move_marker_present,
-                "unknown_local": model_file.path_pair_id in self.__unknown_local_path_pair_ids,
+                "unknown_local": unknown_local,
                 "pre_state": self.__state_category(model_file),
                 "fence": "none",
             })
-        self.__check_persist_authority(model_file, incomplete_children)
+        model_file.state = persisted_download_state(
+            model_file.state, local_present=local_size_present, local_unknown=unknown_local,
+            downloaded_marker=downloaded_marker_present,
+        )
         if terminal_trace:
             try:
                 from . import private_observation
                 selected = private_observation.terminal_target()
-                if selected is not None and model_file.file_id == selected[0]:
+                if selected is not None and file_id == selected[0]:
                     private_observation.emit_terminal(selected[0], "builder_persist", {
                         "local_present": local is not None,
                         "local_size": model_file.local_size,
-                        "remote_present": self.__remote_file(model_file.file_id) is not None,
-                        "unknown_local": model_file.path_pair_id in self.__unknown_local_path_pair_ids,
+                        "remote_present": self.__remote_file(file_id) is not None,
+                        "unknown_local": unknown_local,
                         "downloaded_marker": downloaded_marker_present,
-                        "downloaded_marker_matches": self.__downloaded_files is not None and
-                            self.__model_file_matches_persisted_name(model_file, self.__downloaded_files),
+                        "downloaded_marker_matches": downloaded_marker_present,
                         "final_move_marker": final_move_marker_present,
                         "pre_state": terminal_pre_state,
                         "post_state": getattr(model_file.state, "name", None),
@@ -7996,78 +7910,24 @@ class ModelBuilder:
                 "state_category": self.__state_category(model_file),
                 "fence": "none",
             })
-        self.__check_extracting(model_file)
+        extract_status = self.__extract_statuses.get(file_id)
+        state, warning = extraction_state(
+            model_file.state, is_dir=model_file.is_dir, local_present=local_size_present,
+            active_is_dir=extract_status.is_dir if extract_status is not None else None,
+            verified_marker=file_id in self.__extracted_files and is_authoritative_local_file(local),
+        )
+        if warning == ExtractWarning.LOCAL_MISSING:
+            self.logger.warning("File {} has extract status but doesn't exist locally!".format(model_file.name))
+        elif warning == ExtractWarning.INCOMPATIBLE_STATE:
+            self.logger.warning("File {} has extract status but is in state {}".format(model_file.name, str(state)))
 
-        # next we check if root is Extracted
-        # root is Extracted if it is in Downloaded state and in extracted files list
-        # Note: Default files aren't marked extracted because they can still be queued
-        #       for download, and it doesn't make sense to queue after extracting
-        #       If a Default file is extracted, it will return back to the Default state
-        has_exact_extracted_marker = model_file.file_id in self.__extracted_files
-        if self.__model_file_matches_persisted_name(model_file, self.__extracted_files) and \
-                model_file.state == ModelFile.State.DOWNLOADED and \
-                self.__is_authoritative_local_file(local) and \
-                (has_exact_extracted_marker or
-                 model_file.name not in self.__suppressed_ambiguous_extracted_file_names):
-                model_file.state = ModelFile.State.EXTRACTED
-
-        self.__check_validating(model_file)
-        # Terminal move failures are authoritative until an explicit local
-        # cleanup or a successful retry clears their canonical identity.
-        if model_file.file_id in self.__move_failed_files:
-            model_file.state = ModelFile.State.MOVE_FAILED
-
-    def __check_persist_authority(self, model_file: ModelFile, _incomplete_children: bool):
-        # next we check persisted markers for previously downloaded files
-        if self.__downloaded_files is None:
-            return
-        if model_file.path_pair_id in self.__unknown_local_path_pair_ids:
-            return
-        if model_file.state == ModelFile.State.DEFAULT and \
-                model_file.local_size is None and \
-                self.__model_file_matches_persisted_name(model_file, self.__downloaded_files):
-            model_file.state = ModelFile.State.DELETED
-
-    def __check_extracting(self, model_file: ModelFile):
-        # next we check if root is Extracting
-        # root is Extracting if it's part of an extract status, in an expected state,
-        # and exists locally
-        # if root is NOT in an expected state, then ignore the extract status
-        # and report a warning message, as this shouldn't be happening
-        if model_file.file_id not in self.__extract_statuses:
-            return
-        extract_status = self.__extract_statuses[model_file.file_id]
-        if model_file.is_dir != extract_status.is_dir:
-            raise ModelError("Mismatch in is_dir between file and extract status")
-        if model_file.state in (
-                ModelFile.State.DEFAULT,
-            ModelFile.State.DOWNLOADED
-        ) and model_file.local_size is not None:
-            model_file.state = ModelFile.State.EXTRACTING
-        else:
-            if model_file.local_size is None:
-                self.logger.warning("File {} has extract status but doesn't exist locally!".format(
-                    model_file.name
-                ))
-            else:
-                self.logger.warning("File {} has extract status but is in state {}".format(
-                    model_file.name,
-                    str(model_file.state)
-                ))
-
-    def __check_validating(self, model_file: ModelFile):
-        # next we check if root is Validating
-        # root is Validating if it has a validate status, is in an expected state, and exists locally
-        validation_status = self.__validation_statuses.get(model_file.file_id)
-        if validation_status is not None and model_file.state in (
-                ModelFile.State.DEFAULT,
-                ModelFile.State.DOWNLOADED,
-                ModelFile.State.EXTRACTED,
-                ModelFile.State.VALIDATING,
-                ModelFile.State.VALIDATED,
-                ModelFile.State.CORRUPT
-        ) and model_file.local_size is not None and model_file.remote_size is not None:
-            model_file.state = validation_status.state
-            model_file.validation_progress = validation_status.progress
-            model_file.validation_error = validation_status.error
-            model_file.corrupt_chunks = validation_status.corrupt_chunks
+        validation = self.__validation_statuses.get(file_id)
+        model_file.state, apply_validation = terminal_state(
+            state, validation.state if validation is not None else None,
+            both_sizes_present=local_size_present and model_file.remote_size is not None,
+            move_failed=file_id in self.__move_failed_files,
+        )
+        if apply_validation and validation is not None:
+            model_file.validation_progress = validation.progress
+            model_file.validation_error = validation.error
+            model_file.corrupt_chunks = validation.corrupt_chunks
