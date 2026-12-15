@@ -2544,34 +2544,26 @@ class Controller:
         if startup_validation_error is not None:
             raise ControllerError(startup_validation_error)
         self.logger.debug("Starting controller")
-        self._stop_samples = stop_trace.BoundarySampler()
-        # A restarted controller must not reuse scan authority from an earlier
-        # process generation.
-        self.__child_resumes.clear()
-        self.__reconciled_local_path_pair_ids = set()
-        self.__reconciled_remote_path_pair_ids = set()
-        self._active_demand = ActiveScanDemand()
-        self._final_moves = FinalMoveVisibility()
-        self.__begin_local_inventory_runtime_generation(self.__path_pairs_by_id)
-        runtime = self.__capture_path_pair_runtime()
-        runtime.paths.preflight(self.__context.config.controller)
-        # Keep partial startup failure separate so exit() can clean up already
-        # started workers without making process() look fully live.
-        self.__startup_failed = False
         try:
-            runtime.start()
-            self.__mp_logger.start()
+            self._stop_samples = stop_trace.BoundarySampler()
+            # A restarted controller must not reuse scan authority from an earlier
+            # process generation.
+            self.__child_resumes.clear()
+            self.__reconciled_local_path_pair_ids = set()
+            self.__reconciled_remote_path_pair_ids = set()
+            self._active_demand = ActiveScanDemand()
+            self._final_moves = FinalMoveVisibility()
+            self.__begin_local_inventory_runtime_generation(self.__path_pairs_by_id)
+            self._shutdown.start_runtime(
+                self.__capture_path_pair_runtime(), self.__context.config.controller, self.__mp_logger,
+                getattr(self, "_Controller__lock_monitor", None),
+                self.__lftp_owner if self.__uses_async_lftp_owner() else None,
+            )
         except Exception:
+            # Preflight already owns a backend and dormant worker handles.
             self.__startup_failed = True
             raise
-        self.__started = True
-        lock_monitor = getattr(self, "_Controller__lock_monitor", None)
-        if lock_monitor is not None:
-            lock_monitor.start()
-        # Startup configuration is intentionally synchronous. From here on,
-        # every LFTP PTY interaction is serialized by this sole owner.
-        if self.__uses_async_lftp_owner():
-            self.__lftp_owner.start()
+        self.__started, self.__startup_failed = True, False
         self.__record_breadcrumb(
             stage="controller",
             message="start",
@@ -2669,10 +2661,20 @@ class Controller:
             stage_timer.finish()
 
     def exit(self):
+        if not self._shutdown.begin_close():
+            return
         self.logger.debug("Exiting controller")
+        runtime_allocated = self.__started or getattr(self, "_Controller__startup_failed", False)
+        try:
+            self.__quiesce_before_runtime_exit(runtime_allocated)
+        finally:
+            if runtime_allocated:
+                self.__close_runtime()
+
+    def __quiesce_before_runtime_exit(self, runtime_allocated: bool) -> None:
         if (sampler := getattr(self, "_stop_samples", None)) is not None:
             sampler.close()
-        if self.__started or getattr(self, "_Controller__startup_failed", False):
+        if runtime_allocated:
             self.__command_processes.begin_close(self.__command_state_lock(), self.__rollback_delete_stop)
         with self.__work_state_lock:
             self.__native_children.stop_admitting()
@@ -2681,9 +2683,6 @@ class Controller:
             if isinstance(updater, ModelUpdater):
                 updater.startup_stage_reads.close()
         self.__close_folder_queue_writes()
-        lock_monitor = getattr(self, "_Controller__lock_monitor", None)
-        if lock_monitor is not None:
-            lock_monitor.stop()
         if self.__copy_ownership is not None:
             self.__copy_ownership.close()
         self.__native_children.close()
@@ -2694,28 +2693,7 @@ class Controller:
             self.__retire_lftp_status_future_locked()
         with self.__work_state_lock:
             retry_commands.extend(self.__native_children.take_directory_commands())
-            preparation = self._collisions.preparation
-            if preparation is not None and isinstance(preparation.intent, RetryFirstClaim):
-                preparation.cancelled.set()
-                if preparation.intent.command is not None:
-                    retry_commands.append(preparation.intent.command)
-                    preparation.intent.command = None
-            settlement = self._collisions.settlement
-            if settlement is not None and isinstance(settlement.scope, RetryCollisionSettlement):
-                settlement.cancelled.set()
-                scope = settlement.scope
-                self._release_move_attempt(scope.retired.authority.target.file_id, scope.retired.authority)
-                if (command := scope.take_command()) is not None:
-                    retry_commands.append(command)
-            with self.__command_queue.mutex:
-                for command in tuple(self.__command_queue.queue):
-                    receipt = command.retry_collision_result
-                    if receipt is not None:
-                        self.__command_queue.queue.remove(command)
-                        command.retry_collision_result = None
-                        retry_commands.append(command)
-                        if isinstance(receipt, RetiredRetryCollision):
-                            self._release_move_attempt(receipt.authority.target.file_id, receipt.authority)
+            retry_commands.extend(self.__retry_moves.close_collision_requests(self.__command_queue))
             starting = self.__auxiliary_starts.take_all(self._pair_work.dispatching)
         for command in retry_commands:
             for callback in command.callbacks:
@@ -2729,48 +2707,44 @@ class Controller:
                     "auxiliary start callback", lambda: callback.on_failure(self.__auxiliary_unavailable(command), 503),
                 )
         self._collisions.shutdown()
-        if self.__started or getattr(self, "_Controller__startup_failed", False):
-            try:
-                self.__lftp_owner.begin_closing()
-                for intent in tuple(self.__deferred_queue_intents.values()):
-                    if intent.stop_settlement is not None:
-                        self.__notify_stop_callbacks(
-                            intent.stop_settlement.take_callbacks() or [], False,
-                            "Stop outcome unavailable during shutdown", 503,
-                        )
-                for operation in self.__lftp_owner.operations():
-                    if getattr(operation, "stop", None) is not None:
-                        self.__settle_stop_callbacks(operation, False, "Stop outcome unavailable during shutdown", 503)
-                    dispatch = getattr(operation, "pending_dispatch", None)
-                    if operation.action == "queue" and isinstance(dispatch, PendingQueueDispatch) and \
-                            (guarded := dispatch.take_guard()) is not None:
-                        self.__notify_queue_failure_callbacks(guarded.command, "transfer backend is shutting down", 503)
-                forced = getattr(self.__lftp, "force_close", None)
-                self.__lftp_owner.shutdown(
-                    self.__lftp.exit, partial(self._shutdown.attempt, "lftp forced close", forced)
-                    if callable(forced) else None, self._shutdown.timeout, self.logger,
-                )
-            except LftpError as exc:
-                self.logger.warning("Ignoring lftp teardown failure: {}".format(exc))
-            except Exception:
-                self.logger.exception("Ignoring lftp teardown failure; continuing shutdown")
-            finally:
-                self.__cancel_local_delete_proofs()
-                self.__command_processes.close(self._shutdown.stop, self.__command_state_lock())
-                active_scan_process_stopped = self._shutdown.scanners(
-                    self.__active_scan_process, self.__local_scan_process, self.__remote_scan_process,
-                )
-                self.__extract_worker.close()
-                self.__validate_worker.close()
-                if active_scan_process_stopped:
-                    self._shutdown.attempt("active scanner close", self.__active_scanner.close)
-                retirement = getattr(self, "_Controller__retired_path_pair_scanners", None)
-                if retirement is not None:
-                    retirement.close(self._shutdown.timeout * 3)
-                self._shutdown.attempt("mp logger stop", self.__mp_logger.stop)
-                self.__started = False
-                self.__startup_failed = False
-                self.logger.info("Exited controller")
+
+    def __close_runtime(self) -> None:
+        try:
+            self.__lftp_owner.begin_closing()
+            for intent in tuple(self.__deferred_queue_intents.values()):
+                if intent.stop_settlement is not None:
+                    self.__notify_stop_callbacks(
+                        intent.stop_settlement.take_callbacks() or [], False,
+                        "Stop outcome unavailable during shutdown", 503,
+                    )
+            for operation in self.__lftp_owner.operations():
+                if getattr(operation, "stop", None) is not None:
+                    self.__settle_stop_callbacks(operation, False, "Stop outcome unavailable during shutdown", 503)
+                dispatch = getattr(operation, "pending_dispatch", None)
+                if operation.action == "queue" and isinstance(dispatch, PendingQueueDispatch) and \
+                        (guarded := dispatch.take_guard()) is not None:
+                    self.__notify_queue_failure_callbacks(guarded.command, "transfer backend is shutting down", 503)
+            forced = getattr(self.__lftp, "force_close", None)
+            self.__lftp_owner.shutdown(
+                self.__lftp.exit, partial(self._shutdown.attempt, "lftp forced close", forced)
+                if callable(forced) else None, self._shutdown.timeout, self.logger,
+            )
+        except LftpError as exc:
+            self.logger.warning("Ignoring lftp teardown failure: {}".format(exc))
+        except Exception:
+            self.logger.exception("Ignoring lftp teardown failure; continuing shutdown")
+        finally:
+            self._shutdown.attempt("local delete proofs", self.__cancel_local_delete_proofs)
+            self._shutdown.attempt(
+                "command processes", self.__command_processes.close, self._shutdown.stop, self.__command_state_lock(),
+            )
+            self._shutdown.close_runtime(
+                self.__capture_path_pair_runtime(), self.__extract_worker, self.__validate_worker,
+                getattr(self, "_Controller__retired_path_pair_scanners", None), self.__mp_logger,
+                getattr(self, "_Controller__lock_monitor", None),
+            )
+            self.__started = self.__startup_failed = False
+            self.logger.info("Exited controller")
 
     def get_model_files(self) -> List[ModelFile]:
         self.__count_model_read("model_full_snapshot_requests")

@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 import hashlib
 import os
+from queue import Queue
 import time
 from typing import TYPE_CHECKING
 
@@ -411,6 +412,27 @@ class RetryMoveCoordinator:
                     self._logger.exception("Could not finish private Retry Move cleanup during shutdown")
             interrupted.append(attempt.command)
         return interrupted
+
+    def close_collision_requests(self, inbox: Queue[Command]) -> list[Command]:
+        commands, authority = self._collisions.cancel_retry_work()
+        releases = [authority] if authority is not None else []
+        with inbox.mutex:
+            remaining = []
+            for command in inbox.queue:
+                receipt = command.retry_collision_result
+                if receipt is None:
+                    remaining.append(command)
+                    continue
+                command.retry_collision_result = None
+                commands.append(command)
+                if isinstance(receipt, RetiredRetryCollision):
+                    releases.append(receipt.authority)
+            if len(remaining) != len(inbox.queue):
+                inbox.queue.clear()
+                inbox.queue.extend(remaining)
+        for authority in releases:
+            self._operations.release(authority.target.file_id, authority)
+        return commands
 
     def _guard_current(self, file: ModelFile, guard: str) -> bool:
         subject = hashlib.sha256(file.file_id.encode("utf-8")).hexdigest()

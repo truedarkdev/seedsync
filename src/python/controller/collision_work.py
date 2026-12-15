@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from .queue_collision import CollisionLeaf, CollisionLeafTrace
     from .queue_retry import DeferredQueueOwner, InitialScanHandoff
     from .retry_move import RetryCollisionDecision
-    from .retry_root_proof import RootProofTarget
+    from .retry_root_proof import RootProofAuthority, RootProofTarget
     from .scan import ScannerProcess
     from .scan.authority import ScanToken
 
@@ -823,6 +823,25 @@ class CollisionWork:
                     settlement.cancelled.set()
                 return
         self._watch(attempt)
+
+    def cancel_retry_work(self) -> tuple[list[Command], RootProofAuthority | None]:
+        """Detach replies while the collision owner retains physical cleanup."""
+        commands = []
+        authority = None
+        with self.lock:
+            preparation = self.preparation
+            if preparation is not None and isinstance(intent := preparation.intent, RetryFirstClaim):
+                preparation.cancelled.set()
+                if intent.command is not None:
+                    commands.append(intent.command)
+                    intent.command = None
+            settlement = self.settlement
+            if settlement is not None and isinstance(scope := settlement.scope, RetryCollisionSettlement):
+                settlement.cancelled.set()
+                authority = scope.retired.authority
+                if (command := scope.take_command()) is not None:
+                    commands.append(command)
+        return commands, authority
 
     def shutdown(self) -> None:
         with self.lock:

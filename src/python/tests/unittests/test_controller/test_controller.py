@@ -40,7 +40,7 @@ from controller.delete import DeleteLocalProcess
 from controller.delete.delete_plan import LocalDeleteMode, LocalDeleteScope
 from controller.auxiliary_process import AuxiliaryProcess, PendingAuxiliaryStarts
 from controller import retirement_journal, stop_trace
-from controller import AutoQueue, AutoQueuePersist, Controller, ControllerPersist, ModelBuilder
+from controller import AutoQueue, AutoQueuePersist, Controller, ControllerJob, ControllerPersist, ModelBuilder
 from controller.bounded_render import OrdinaryStopPeerProgress
 from controller.lftp_status_intake import PositiveStatusRows, StatusReceipt
 from controller.pending_completion_floor import PendingFloorEvidence
@@ -4432,6 +4432,110 @@ class TestController(unittest.TestCase):
         active.join.side_effect = observe_join
         controller.exit()
         self.assertEqual(observations, [[(1, 0), (1, 0)]])
+        self._assert_exit_teardown()
+
+    def test_inventory_startup_failure_before_preflight_closes_configured_backend(self):
+        controller = self.controller
+        self._set_exit_worker_processes_not_alive()
+        job = ControllerJob(controller._Controller__context, controller, MagicMock())
+        error = RuntimeError("local inventory unavailable")
+        with patch.object(controller, "_Controller__begin_local_inventory_runtime_generation", side_effect=error):
+            job.run()
+        with self.assertRaises(RuntimeError) as rejected:
+            job.propagate_exception()
+        self.assertIs(rejected.exception, error)
+        controller._Controller__lftp.exit.assert_called_once_with()
+        self._assert_exit_teardown()
+
+    def test_controller_job_preflight_failure_closes_allocated_workers(self):
+        controller = self.controller
+        processes = (controller._Controller__active_scan_process, controller._Controller__local_scan_process,
+                     controller._Controller__remote_scan_process)
+        for process in processes:
+            process.pid = None
+        auto_queue = MagicMock()
+        job = ControllerJob(controller._Controller__context, controller, auto_queue)
+        error = ControllerError("storage root is unavailable")
+        with patch.object(PathPairRuntimePaths, "preflight", side_effect=error):
+            job.run()
+
+        with self.assertRaises(ControllerError) as rejected:
+            job.propagate_exception()
+        self.assertIs(rejected.exception, error)
+        auto_queue.process.assert_not_called()
+        for process in processes:
+            process.start.assert_not_called()
+        controller._Controller__lftp.exit.assert_called_once_with()
+        self._assert_exit_teardown()
+
+    @patch.object(PathPairRuntimePaths, "preflight")
+    def test_start_keeps_processing_fenced_until_lftp_owner_activates(self, _preflight):
+        controller = self.controller
+        self._set_exit_worker_processes_not_alive()
+        controller._Controller__lftp.backend_name = "lftp"
+        with patch.object(controller._Controller__lftp_owner, "start", side_effect=RuntimeError("owner unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "owner unavailable"):
+                controller.start()
+        try:
+            self.assertFalse(controller._Controller__started)
+            self.assertTrue(controller._Controller__startup_failed)
+            with self.assertRaisesRegex(ControllerError, "controller startup failed"):
+                controller.process()
+        finally:
+            controller.exit()
+        self._assert_exit_teardown()
+
+    def test_exit_releases_independent_auxiliary_worker_during_held_start(self):
+        controller = self.controller
+        controller._Controller__started = True
+        self._set_exit_worker_processes_not_alive()
+        extract, validate = controller.extract_process, controller.validate_process
+        entered, release, validate_released = (threading.Event() for _ in range(3))
+
+        def held_start():
+            entered.set()
+            self.assertTrue(release.wait(5))
+            extract.pid = 123
+
+        extract.start.side_effect = held_start
+        validate.close_queues.side_effect = validate_released.set
+        controller._Controller__extract_worker.ready(False)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            shutdown = executor.submit(controller.exit)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(validate_released.wait(2), "Validate cleanup waited for the held Extract start")
+                self.assertFalse(shutdown.done())
+                extract.close_queues.assert_not_called()
+                controller._Controller__mp_logger.stop.assert_not_called()
+            finally:
+                release.set()
+            shutdown.result(timeout=3)
+        self._assert_exit_teardown()
+
+    def test_exit_continue_after_auxiliary_teardown_failure_and_reentry(self):
+        controller = self.controller
+        controller._Controller__started = True
+        self._set_exit_worker_processes_not_alive()
+        extract = controller._Controller__extract_worker
+        extract._teardown = MagicMock(side_effect=RuntimeError("auxiliary cleanup failed"))
+        with patch.object(controller._Controller__lftp, "exit", side_effect=controller.exit) as close_lftp:
+            controller.exit()
+        controller._Controller__validate_worker.process.close_queues.assert_called_once_with()
+        controller._Controller__mp_logger.stop.assert_called_once_with()
+        self.assertFalse(controller._Controller__started)
+        close_lftp.assert_called_once_with()
+        extract._teardown.assert_called_once()
+
+    def test_exit_preserves_early_cleanup_error_after_stopping_runtime(self):
+        controller = self.controller
+        controller._Controller__started = True
+        self._set_exit_worker_processes_not_alive()
+        with patch.object(controller._collisions, "shutdown", side_effect=RuntimeError("collision cleanup failed")):
+            with self.assertRaisesRegex(RuntimeError, "collision cleanup failed"):
+                controller.exit()
+        controller._Controller__lftp.exit.assert_called_once_with()
         self._assert_exit_teardown()
 
     def test_exit_ignores_lftp_teardown_failure_and_continues_shutdown(self):

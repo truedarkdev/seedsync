@@ -1,12 +1,15 @@
 import logging
+from queue import Queue
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
 from controller.collision_claim import CollisionClaim
-from controller.collision_work import CollisionWork
+from controller.collision_work import CollisionWork, PendingSettlement, RetryFirstClaim
+from controller.command import Command
 from controller.placement_completion import DownloadCompletion, PlacementCompletion, PlacementHistory
-from controller.retry_move import RetryMoveCoordinator
+from controller.retry_move import RetiredRetryCollision, RetryCollisionSettlement, RetryMoveCoordinator
 from controller.retry_root_proof import RootProofTarget
 from system import SystemFile
 
@@ -67,6 +70,48 @@ def test_retry_cleanup_failure_releases_the_exact_reservation():
 
     assert released == [("selected", copy)]
     assert command.retry_move_copy is None
+
+
+def test_shutdown_detaches_only_collision_retry_replies_and_keeps_physical_owners():
+    logger = logging.getLogger(__name__)
+    collisions = CollisionWork(lambda: None, logger)
+    inbox, released = Queue(), []
+
+    def release(file_id, authority):
+        assert not inbox.mutex.locked()
+        assert not collisions.lock.locked()
+        released.append((file_id, authority))
+
+    coordinator = RetryMoveCoordinator(lambda: None, logger, SimpleNamespace(release=release), collisions)
+    preparing, settling, retired, refused = (
+        Command(Command.Action.RETRY_MOVE, name) for name in ("preparing", "settling", "retired", "refused")
+    )
+    ordinary = [Command(Command.Action.QUEUE, name) for name in ("first", "second", "third")]
+
+    def target(name):
+        return SimpleNamespace(file_id=name)
+
+    first = RetryFirstClaim(preparing, target("preparing"), None, None, 0)
+    collisions.preparation = preparation = SimpleNamespace(intent=first, cancelled=Event())
+    claim = CollisionClaim("source", "private", "final", (), "sidecar", "pair", "selected")
+    settling_authority = SimpleNamespace(target=target("settling"))
+    queued_authority = SimpleNamespace(target=target("retired"))
+    scope = RetryCollisionSettlement(
+        root="selected", pair_id="pair", scanner=None, invalidation=1, tracker=None, command=settling,
+        retired=RetiredRetryCollision(claim, settling_authority, frozenset(), ()),
+    )
+    collisions.settlement = settlement = PendingSettlement(claim=claim, epoch=0, scope=scope)
+    retired.retry_collision_result = RetiredRetryCollision(claim, queued_authority, frozenset(), ())
+    refused.retry_collision_result = scope.RETRY_LATER
+    for command in (ordinary[0], retired, ordinary[1], refused, ordinary[2]):
+        inbox.put(command)
+
+    assert coordinator.close_collision_requests(inbox) == [preparing, settling, retired, refused]
+    assert list(inbox.queue) == ordinary
+    assert first.command is scope.command is retired.retry_collision_result is refused.retry_collision_result is None
+    assert collisions.preparation is preparation and preparation.cancelled.is_set()
+    assert collisions.settlement is settlement and settlement.cancelled.is_set()
+    assert released == [("settling", settling_authority), ("retired", queued_authority)]
 
 
 def test_retry_claim_adoption_ignores_replaced_comparison_and_exact_forget():

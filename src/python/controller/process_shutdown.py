@@ -1,20 +1,71 @@
-"""Bounded shutdown shared by command, scanner and auxiliary workers."""
+"""Worker activation and bounded shutdown for the controller runtime."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from _thread import LockType
+from dataclasses import dataclass, field
 from logging import Logger
-from typing import TYPE_CHECKING, Callable
+from threading import Lock
+from typing import TYPE_CHECKING, Callable, Protocol
 
 if TYPE_CHECKING:
-    from common import AppProcess
+    from common import AppProcess, Config, MultiprocessingLogger
+    from .lftp_operation_owner import LftpOperationOwner
+    from .observed_lock import ControllerLockMonitor
+    from .path_pair_runtime import PathPairRuntime, RetiredPathPairScanners
     from .scan import ScannerProcess
+
+
+class _AuxiliaryShutdown(Protocol):
+    def begin_close(self) -> None: ...
+
+    def close(self) -> None: ...
 
 
 @dataclass
 class ProcessShutdown:
     logger: Logger
     timeout: float = 2
+    _closing: bool = field(default=False, init=False)
+    _close_lock: LockType = field(default_factory=Lock, init=False, repr=False)
+
+    @staticmethod
+    def start_runtime(
+            runtime: PathPairRuntime, config: Config.Controller, logs: MultiprocessingLogger,
+            monitor: ControllerLockMonitor | None, lftp: LftpOperationOwner | None,
+    ) -> None:
+        runtime.paths.preflight(config)
+        runtime.start()
+        logs.start()
+        if monitor is not None:
+            monitor.start()
+        if lftp is not None:
+            lftp.start()
+
+    def begin_close(self) -> bool:
+        with self._close_lock:
+            if self._closing:
+                return False
+            self._closing = True
+            return True
+
+    def close_runtime(
+            self, runtime: PathPairRuntime, extract: _AuxiliaryShutdown, validate: _AuxiliaryShutdown,
+            retirement: RetiredPathPairScanners | None, logs: MultiprocessingLogger, monitor: ControllerLockMonitor | None,
+    ) -> None:
+        if monitor is not None:
+            self.attempt("lock monitor stop", monitor.stop)
+        active_stopped = self.scanners(runtime.active_process, runtime.local_process, runtime.remote_process)
+        auxiliary = (("extract", extract), ("validate", validate))
+        for label, worker in auxiliary:
+            self.attempt(f"{label} worker begin close", worker.begin_close)
+        for label, worker in auxiliary:
+            self.attempt(f"{label} worker close", worker.close)
+        if active_stopped and runtime.active_scanner is not None:
+            self.attempt("active scanner close", runtime.active_scanner.close)
+        if retirement is not None:
+            self.attempt("retired scan close", retirement.close, self.timeout * 3)
+        self.attempt("mp logger stop", logs.stop)
 
     def attempt(self, label: str, action: Callable, *args: object) -> None:
         try:

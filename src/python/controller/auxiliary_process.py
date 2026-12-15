@@ -165,6 +165,9 @@ class AuxiliaryProcess(Generic[_Process]):
         self._start_controls: dict[str, Callable[[_Process], None]] = {}
         self._idle_reap: _IdleReap[_Process] | None = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"seedsync-{name}-lifecycle")
+        self._closing = False
+        self._closed = False
+        self._close_future: Future[None] | None = None
 
     @property
     def process(self) -> _Process:
@@ -197,6 +200,8 @@ class AuxiliaryProcess(Generic[_Process]):
             update(self.control_process)
 
     def ready(self, pending: bool) -> _Process | AuxiliaryStartReceipt:
+        if self._closing:
+            raise IdleReapInProgress(f"{self._name} worker is closing")
         if self._idle_reap is not None:
             raise IdleReapInProgress(f"{self._name} worker is retiring")
         if self._start is not None:
@@ -347,13 +352,38 @@ class AuxiliaryProcess(Generic[_Process]):
         elif reap.stop.done() and not reap.stop.result() and self._idle_retry_due(now, grace):
             reap.stop = self._submit(self._stop_idle_process, reap.old)
 
+    def begin_close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        # A late start or existing reap keeps ownership until its lane
+        # settles. Other auxiliary workers can close on their own lanes.
+        try:
+            self._close_future = self._executor.submit(self._dispose)
+        except RuntimeError:
+            # If the lane is already shut down, dispose after joining it.
+            pass
+
     def close(self) -> None:
-        self._executor.shutdown(wait=True)
+        if self._closed:
+            return
+        self.begin_close()
+        try:
+            self._executor.shutdown(wait=True)
+            if self._close_future is None:
+                self._dispose()
+            else:
+                self._close_future.result()
+        finally:
+            self._closed = True
+
+    def _dispose(self) -> None:
         reap = self._idle_reap
         label = f"{self._name} process"
         if reap is None:
             self._teardown(label, self._process)
-        else:
+            return
+        try:
             if reap.disposal is None:
                 if reap.stop.result():
                     self._close_idle_queues(reap.old)
@@ -361,4 +391,5 @@ class AuxiliaryProcess(Generic[_Process]):
                     self._teardown(label, reap.old)
             elif not reap.disposal.result():
                 self._close_idle_queues(reap.old)
+        finally:
             self._teardown(label, reap.replacement)
