@@ -13597,19 +13597,23 @@ class ModelUpdater(_ControllerCoreAccess):
                 _record_active_delta_rejection_summary(
                     controller, model, "active_delta_selector_rejected", selector_rejection_diagnostics,
                 )
-                if self._completion_gate_trace_enabled():
-                    delta_diagnostics = getattr(model_builder, "active_transfer_delta_diagnostics", None)
-                    details = delta_diagnostics() if callable(delta_diagnostics) else {}
-                    controller._Controller__record_breadcrumb(
-                        stage="model_delta",
-                        message="active_transfer_delta_rejected",
-                        details=details,
-                        event_type="diagnostic",
-                        category="completion.gate",
-                        level="info",
-                        corr_id="model_update:aggregate",
-                        trace_scope="aggregate",
-                    )
+                # Optional evidence must never abandon the full reconciliation.
+                try:
+                    if self._completion_gate_trace_enabled():
+                        delta_diagnostics = getattr(model_builder, "active_transfer_delta_diagnostics", None)
+                        details = delta_diagnostics() if callable(delta_diagnostics) else {}
+                        controller._Controller__record_breadcrumb(
+                            stage="model_delta",
+                            message="active_transfer_delta_rejected",
+                            details=details,
+                            event_type="diagnostic",
+                            category="completion.gate",
+                            level="info",
+                            corr_id="model_update:aggregate",
+                            trace_scope="aggregate",
+                        )
+                except Exception:
+                    pass
         if active_delta_file_ids is not None:
             active_delta_timing: dict[str, object] = {}
             # The partial builder copies this generation. If it already
