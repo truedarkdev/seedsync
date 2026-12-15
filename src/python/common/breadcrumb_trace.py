@@ -4009,15 +4009,15 @@ class BreadcrumbTraceCollector:
         return health
 
     def record_progress_lineage(
-            self, correlation: object, phase: object, details: object = None,
+            self, correlation: object, phase: object, details: object = None, *, observed_ns: int | None = None,
     ) -> bool:
         return bool(self.__run_direct_mutation(
-            lambda: self.__record_progress_lineage_body(correlation, phase, details),
+            lambda: self.__record_progress_lineage_body(correlation, phase, details, observed_ns=observed_ns),
             lambda: False,
         ))
 
     def __record_progress_lineage_body(
-            self, correlation: object, phase: object, details: object = None,
+            self, correlation: object, phase: object, details: object = None, *, observed_ns: int | None = None,
     ) -> bool:
         """Append one opaque active-progress causal step outside event retention.
 
@@ -4071,7 +4071,8 @@ class BreadcrumbTraceCollector:
         except Exception:
             health["reject_counts"]["details_error"] += 1
             return False
-        step = {"phase": phase, "monotonic_ms": time.monotonic_ns() // 1_000_000, "details": safe}
+        observed = observed_ns if type(observed_ns) is int and observed_ns >= 0 else time.monotonic_ns()
+        step = {"phase": phase, "monotonic_ms": observed // 1_000_000, "details": safe}
         with self.__lock:
             span = self.__progress_lineage.get(correlation)
             if span is None:

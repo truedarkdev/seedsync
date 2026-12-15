@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
+import time
 from functools import partial
 import secrets
 from typing import Callable, Mapping, Sized
 
-from common.breadcrumb_trace import breadcrumb_effectively_enabled, safe_lftp_poll_correlation
+from common.breadcrumb_trace import BreadcrumbTraceCollector, breadcrumb_effectively_enabled, safe_lftp_poll_correlation
 from .active_progress_trace import CATEGORY as ACTIVE_PROGRESS
 
 
@@ -23,9 +26,40 @@ def enabled(trace: object, gate: Callable[[object, str, str], bool] = breadcrumb
     return any(gate(trace, category, level) for category, level in _CONSUMERS)
 
 
+# Only the calling context participates. Other pairs publishing on another
+# thread keep their own clocks and never wait for this transaction to drain.
+_pending = ContextVar("pending_progress_steps", default=None)
+
+
+@contextmanager
+def deferred_publications():
+    """Defer this transaction's lineage writes until the model lock is free."""
+    if _pending.get() is not None:
+        yield
+        return
+    steps = []
+    token = _pending.set(steps)
+    try:
+        yield
+    finally:
+        _pending.reset(token)
+        for trace, correlation, phase, details, stamp in steps:
+            with suppress(Exception):
+                emit = getattr(trace, "record_progress_lineage", None)
+                if isinstance(trace, BreadcrumbTraceCollector):
+                    emit(correlation, phase, details, observed_ns=stamp)
+                elif callable(emit):
+                    emit(correlation, phase, details)
+
+
 def record(trace: object, correlation: object, phase: str, details: Mapping[str, object] | None = None) -> None:
     try:
         if safe_lftp_poll_correlation(correlation) is not None:
+            steps = _pending.get()
+            if steps is not None:
+                # The updater supplies small immutable scalars in fresh detail dictionaries.
+                steps.append((trace, correlation, phase, details, time.monotonic_ns()))
+                return
             emit = getattr(trace, "record_progress_lineage", None)
             if callable(emit):
                 emit(correlation, phase, details)

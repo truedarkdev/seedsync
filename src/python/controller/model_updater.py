@@ -100,9 +100,8 @@ from .active_progress_trace import ActiveProgressTrace, direct_counter_details, 
 from . import poll_trace
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan, MeasuredLock
 from .direct_progress import CounterPoll, DirectProgress
+from .active_delta import reconcile_active_delta
 from .active_progress_publication import (
-    ActiveDeltaAuthorization, active_delta_replacement_roots, rendered_active_delta_roots,
-    selected_active_delta_roots,
     replacement_status_evidence, status_rows_by_file_id,
     unique_status_rows,
 )
@@ -6330,209 +6329,86 @@ class ModelUpdater:
                 pending_completion_matches=pending_completion_matches if fresh_healthy_status else None,
             )
 
-        active_transfer_delta_applied = False
-        active_transfer_delta_adopted = False
-        late_older_overlay_only = bool(direct.preserve) and not direct.reconcile
-        active_transfer_delta_rejected = late_older_overlay_only or \
-            direct.outcome in {"lifecycle_epoch", "job_identity"} or \
-            (direct.outcome == "status_identity" and not direct.preserve) or \
-            not fresh_healthy_status
-        active_delta_selection_rejected = False
-        active_delta_selector = getattr(model_builder, "active_transfer_delta_file_ids", None)
-        active_delta_pending = getattr(model_builder, "has_pending_active_transfer_delta", None)
-        active_delta_builder = getattr(model_builder, "build_active_transfer_roots", None)
-        active_delta_authorizer = getattr(model_builder, "authorize_active_transfer_delta", None)
-        active_delta_adopter = getattr(model_builder, "adopt_active_transfer_delta", None)
-        active_delta_file_ids: Optional[set[str]] = None
-        active_delta_authorization_rejected = False
-        selector_rejection_diagnostics: object = {}
-        active_delta_diagnostics_only = active_transfer_delta_rejected and \
-            intake.source == "cached_retry" and \
-            _active_delta_rejection_trace_enabled(controller)
-        if not direct.accepted and (
-                not active_transfer_delta_rejected or active_delta_diagnostics_only
-        ) and authoritative_pair_candidate is None and callable(active_delta_pending) and bool(active_delta_pending()) and \
-                callable(active_delta_selector) and callable(active_delta_builder) and \
-                callable(active_delta_authorizer) and callable(active_delta_adopter):
-            trace_enabled = _active_delta_rejection_trace_enabled(controller)
-            missing_status_target: tuple[str, str | None] | None = None
-            try:
-                with controller._Controller__model_lock:
-                    if trace_enabled and isinstance(model_builder, ModelBuilder):
-                        def note_missing_status(file_id: str, pair_id: str | None) -> dict[str, bool]:
-                            nonlocal missing_status_target
-                            missing_status_target = (file_id, pair_id)
-                            return {}
+        def install_delta(replacements) -> bool:
+            publication = StructuralRootInstall(model)
 
-                        candidate_file_ids = active_delta_selector(
-                            model_contains_root, status_match_evidence=note_missing_status,
+            def replace() -> None:
+                for old_file, new_file in replacements:
+                    annotate_folder_move(new_file, old_file)
+                    floor_disposition, _ = apply_candidate_completion_floor(new_file)
+                    if old_file != new_file:
+                        identity = structural_identity_for(new_file)
+                        publication.update(
+                            old_file, new_file, identity,
+                            publication_route_floor_context(new_file, "active_delta", identity, floor_disposition),
                         )
-                    else:
-                        candidate_file_ids = active_delta_selector(model_contains_root)
-                _record_progress_lineage(controller, lftp_status_poll_correlation, "active_delta_selector")
-                active_delta_file_ids = selected_active_delta_roots(
-                    candidate_file_ids, diagnostics_only=active_delta_diagnostics_only,
-                )
-            except Exception:
-                active_delta_file_ids = None
-            else:
-                if active_delta_file_ids is None and trace_enabled:
-                    try:
-                        provenance = _active_delta_status_missing_provenance(
-                            controller, source=intake.source, fresh=lftp_status_snapshot_fresh,
-                            healthy=lftp_status_poll_healthy, poll_error=intake.observation.error,
-                            raw_count=raw_lftp_status_count, filtered_count=post_filter_lftp_status_count,
-                            active_scan_root_present=bool(latest_active_scan is not None and latest_active_scan.files),
-                            poll_decision=poll_decision_diagnostics,
-                        )
-                        if missing_status_target is not None:
-                            try:
-                                project_match = _active_delta_status_match_evidence(
-                                    raw_lftp_statuses, post_filter_lftp_statuses,
-                                )
-                                provenance.update(project_match(*missing_status_target))
-                            except Exception:
-                                pass
-                        selector_rejection_diagnostics = _active_delta_diagnostics_snapshot(
-                            getattr(model_builder, "active_transfer_delta_diagnostics", None),
-                            status_missing_provenance=provenance,
-                        )
-                    except Exception:
-                        pass
-            if active_delta_file_ids is None:
-                active_delta_selection_rejected = True
-                _record_active_delta_rejection_summary(
-                    controller, model, "active_delta_selector_rejected", selector_rejection_diagnostics,
-                )
+
+            apply_progress_replacement(replace)
+            return finish_partial_install(publication)
+
+        blocked = (
+            (bool(direct.preserve) and not direct.reconcile)
+            or direct.outcome in {"lifecycle_epoch", "job_identity"}
+            or (direct.outcome == "status_identity" and not direct.preserve)
+            or not fresh_healthy_status
+        )
+        trace_delta = _active_delta_rejection_trace_enabled(controller)
+        delta = reconcile_active_delta(
+            model_builder, model, controller._Controller__model_lock,
+            contains=model_contains_root, install=install_delta,
+            eligible=not direct.accepted and authoritative_pair_candidate is None,
+            blocked=blocked, diagnostics_only=blocked and intake.source == "cached_retry" and trace_delta,
+            trace=trace_delta, lineage=partial(_record_progress_lineage, controller, lftp_status_poll_correlation),
+        )
+        if delta.selection_rejected:
+            selector_details = {}
+            if trace_delta:
+                with suppress(Exception):
+                    provenance = _active_delta_status_missing_provenance(
+                        controller, source=intake.source, fresh=lftp_status_snapshot_fresh,
+                        healthy=lftp_status_poll_healthy, poll_error=intake.observation.error,
+                        raw_count=raw_lftp_status_count, filtered_count=post_filter_lftp_status_count,
+                        active_scan_root_present=bool(latest_active_scan is not None and latest_active_scan.files),
+                        poll_decision=poll_decision_diagnostics,
+                    )
+                    if delta.missing_status is not None:
+                        with suppress(Exception):
+                            project = _active_delta_status_match_evidence(raw_lftp_statuses, post_filter_lftp_statuses)
+                            provenance.update(project(*delta.missing_status))
+                    selector_details = _active_delta_diagnostics_snapshot(
+                        getattr(model_builder, "active_transfer_delta_diagnostics", None),
+                        status_missing_provenance=provenance,
+                    )
+            _record_active_delta_rejection_summary(
+                controller, model, "active_delta_selector_rejected", selector_details,
+            )
+            with suppress(Exception):
                 if self.completion_trace.enabled():
-                    delta_diagnostics = getattr(model_builder, "active_transfer_delta_diagnostics", None)
-                    details = delta_diagnostics() if callable(delta_diagnostics) else {}
+                    reader = getattr(model_builder, "active_transfer_delta_diagnostics", None)
                     controller._Controller__record_breadcrumb(
-                        stage="model_delta",
-                        message="active_transfer_delta_rejected",
-                        details=details,
-                        event_type="diagnostic",
-                        category="completion.gate",
-                        level="info",
-                        corr_id="model_update:aggregate",
+                        stage="model_delta", message="active_transfer_delta_rejected",
+                        details=reader() if callable(reader) else {}, event_type="diagnostic",
+                        category="completion.gate", level="info", corr_id="model_update:aggregate",
                         trace_scope="aggregate",
                     )
-        if active_delta_file_ids is not None:
-            active_delta_timing: dict[str, object] = {}
-            # The partial builder copies this generation. If it already
-            # differs from the live model, the render cannot pass authorization.
-            timestamp_overlay_rejected = type(model_builder) is ModelBuilder and isinstance(model, Model) and (
-                model_builder.downloaded_timestamp_overlay_generation != model.downloaded_timestamp_overlay_generation
-            )
-            def record_active_delta_timing(phase: str, duration_ms: int) -> None:
-                key = {
-                    "selected_pair": "selected_pair_duration_bucket",
-                    "global_copy": "global_copy_duration_bucket",
-                    "partial_build": "partial_build_duration_bucket",
-                }.get(phase)
-                if key is not None:
-                    active_delta_timing[key] = duration_bucket(duration_ms)
-            partial_build = None
-            partial_model = None
-            prepared_roots = None
-            if not timestamp_overlay_rejected:
-                try:
-                    if isinstance(model_builder, ModelBuilder) and _active_delta_rejection_trace_enabled(controller):
-                        partial_build = active_delta_builder(active_delta_file_ids, record_active_delta_timing)
-                    else:
-                        partial_build = active_delta_builder(active_delta_file_ids)
-                    partial_model = partial_build.model
-                except Exception:
-                    # Preserve the dirty builder for the ordinary full reconciliation.
-                    partial_build = None
-                _record_progress_lineage(
-                    controller, lftp_status_poll_correlation, "active_delta_builder", active_delta_timing,
-                )
-
-            # The real renderer owns this private Model. Keep all reads of
-            # the live Model, including compatibility adapters, under its lock.
-            if type(partial_model) is Model and partial_model is not model:
-                prepared_roots = rendered_active_delta_roots(partial_model, active_delta_file_ids)
-            authorization = (
-                ActiveDeltaAuthorization.STALE_TIMESTAMP if timestamp_overlay_rejected
-                else ActiveDeltaAuthorization.UNRENDERED
-            )
-            replacement_roots = []
-            with controller._Controller__model_lock:
-                if partial_build is not None and partial_model is not None:
-                    try:
-                        authorized = bool(active_delta_authorizer(
-                            model_contains_root, active_delta_file_ids, partial_build, model,
-                        ))
-                    except Exception:
-                        authorization = ActiveDeltaAuthorization.ERROR
-                    else:
-                        authorization = (
-                            ActiveDeltaAuthorization.ACCEPTED if authorized else ActiveDeltaAuthorization.REJECTED
-                        )
-                    _record_progress_lineage(
-                        controller, lftp_status_poll_correlation, "active_delta_authorization",
-                        {"outcome": authorization.lineage_outcome},
+        if delta.file_ids:
+            if delta.rejected:
+                with suppress(Exception):
+                    details = _active_delta_diagnostics_snapshot(
+                        getattr(model_builder, "active_transfer_delta_diagnostics", None), delta.file_ids,
+                    ) if trace_delta else {}
+                    _record_active_delta_rejection_summary(
+                        controller, model, "active_delta_authorization_rejected", details, delta.file_ids,
                     )
-                if authorization is not ActiveDeltaAuthorization.ACCEPTED:
-                    # A progressive partial may be eligible only because it
-                    # carries active status. If its timestamp overlay differs
-                    # from the live model, it cannot publish selected roots
-                    # and must not suppress the established full-build path.
-                    active_transfer_delta_rejected = True
-                    active_delta_authorization_rejected = authorization.requires_full_build
-                else:
-                    if prepared_roots is None:
-                        prepared_roots = rendered_active_delta_roots(partial_model, active_delta_file_ids)
-                    replacement_roots = active_delta_replacement_roots(model, prepared_roots)
-                if replacement_roots:
-                    publication = StructuralRootInstall(model)
-
-                    def apply_replacement_roots() -> None:
-                        for old_file, new_file in replacement_roots:
-                            annotate_folder_move(new_file, old_file)
-                            # An active scan can touch a retired mirror while a peer still
-                            # transfers. Apply only retained evidence, just as on a scan delta.
-                            floor_disposition, _ = apply_candidate_completion_floor(new_file)
-                            if old_file != new_file:
-                                structural_identity = structural_identity_for(new_file)
-                                publication.update(
-                                    old_file, new_file, structural_identity,
-                                    publication_route_floor_context(
-                                        new_file, "active_delta", structural_identity, floor_disposition,
-                                    ),
-                                )
-
-                    _record_progress_lineage(
-                        controller, lftp_status_poll_correlation, "active_delta_adoption",
-                    )
-                    apply_progress_replacement(apply_replacement_roots)
-                    active_transfer_delta_applied = finish_partial_install(publication)
-                    # Even when the rendered root happens to be equal, the
-                    # builder can safely cache the live authoritative model;
-                    # otherwise the unchanged status would force a needless
-                    # full rebuild next tick.
-                    active_delta_adopter(model, active_delta_file_ids, partial_build)
-                    active_transfer_delta_adopted = True
-            if active_transfer_delta_rejected:
-                authorization_rejection_diagnostics = _active_delta_diagnostics_snapshot(
-                    getattr(model_builder, "active_transfer_delta_diagnostics", None), active_delta_file_ids,
-                ) if _active_delta_rejection_trace_enabled(controller) else {}
-                _record_active_delta_rejection_summary(
-                    controller, model, "active_delta_authorization_rejected",
-                    authorization_rejection_diagnostics, active_delta_file_ids,
-                )
             if diagnostics is not None:
-                try:
-                    diagnostics.increment("active_transfer_delta_root_visits", len(active_delta_file_ids))
-                    if active_transfer_delta_applied:
+                with suppress(Exception):
+                    diagnostics.increment("active_transfer_delta_root_visits", len(delta.file_ids))
+                    if delta.applied:
                         diagnostics.increment("active_transfer_delta_publications")
-                except Exception:
-                    pass
 
         candidate_lifecycle_triggered = authoritative_pair_candidate is not None
-        defer_nonfresh_active_only_inputs = active_transfer_delta_rejected and \
-            not active_delta_authorization_rejected and callable(active_only_change) and \
+        defer_nonfresh_active_only_inputs = delta.rejected and \
+            not delta.requires_full_build and callable(active_only_change) and \
             not (scan_plan.final and scan_plan.required) and \
             (bool(active_only_change()) or (
                 unknown_overlay_only and not fresh_healthy_status
@@ -6540,7 +6416,7 @@ class ModelUpdater:
             direct.outcome != "status_identity"
         full_build_triggered = bool(retired_final_folder_file_ids) or candidate_lifecycle_triggered or \
             direct.reconcile or (
-            model_builder.has_changes() and (not progressive_delta_eligible or active_transfer_delta_rejected) and \
+            model_builder.has_changes() and (not progressive_delta_eligible or delta.rejected) and \
             not defer_nonfresh_active_only_inputs and \
             not direct.accepted
         )
@@ -6644,7 +6520,7 @@ class ModelUpdater:
         # the final build predicate have settled.  A selected delta is not yet
         # an active-delta outcome: it can still be rejected and fall back to a
         # full build.
-        decision_ids = sorted(active_delta_file_ids or set())[:128]
+        decision_ids = sorted(delta.file_ids or set())[:128]
         if candidate_lifecycle_triggered:
             self._record_root_progress_decision(
                 "model-update",
@@ -6653,7 +6529,7 @@ class ModelUpdater:
                 decision="active_delta_or_full_build",
                 target_count=1,
             )
-        elif active_transfer_delta_adopted:
+        elif delta.adopted:
             for decision_id in decision_ids or ["model-update"]:
                 self._record_root_progress_decision(
                     decision_id,
@@ -6663,9 +6539,9 @@ class ModelUpdater:
                     target_count=len(decision_ids),
                 )
         elif full_build_triggered:
-            if active_transfer_delta_rejected:
+            if delta.rejected:
                 build_reason = "active_delta_authorization_rejected"
-            elif active_delta_selection_rejected:
+            elif delta.selection_rejected:
                 build_reason = "active_delta_selector_rejected"
             else:
                 build_reason = "pending_changes"
@@ -6677,12 +6553,12 @@ class ModelUpdater:
                     decision="active_delta_or_full_build",
                     target_count=len(decision_ids),
                 )
-        elif active_transfer_delta_rejected or active_delta_selection_rejected:
+        elif delta.rejected or delta.selection_rejected:
             self._record_root_progress_decision(
                 "model-update",
                 outcome="rejected",
                 reason=("active_delta_authorization_rejected"
-                        if active_transfer_delta_rejected else "active_delta_selector_rejected"),
+                        if delta.rejected else "active_delta_selector_rejected"),
                 decision="active_delta_or_full_build",
             )
         else:
@@ -6696,7 +6572,7 @@ class ModelUpdater:
             controller, lftp_status_poll_correlation, "updater_decision",
             {
                 "decision": "full_build" if full_build_triggered else
-                "active_delta" if active_transfer_delta_adopted else "cached",
+                "active_delta" if delta.adopted else "cached",
                 "build_kind": "candidate" if candidate_lifecycle_triggered else
                 "full" if full_build_triggered else "none",
                 "model_version": getattr(model, "version", None),
@@ -8352,7 +8228,7 @@ class ModelUpdater:
                     "build_kind": lifecycle_publication_build_kind,
                     "full": full_build_triggered, "pair_adopted": authoritative_pair_delta_applied,
                     "progressive_applied": progressive_delta_applied,
-                    "active_applied": active_transfer_delta_applied,
+                    "active_applied": delta.applied,
                     "local_scan_arrived": latest_local_scan is not None,
                     "local_generation": getattr(latest_local_scan, "generation", None),
                     "local_session": trace_session_digest(getattr(latest_local_scan, "session_token", None)),
@@ -8438,7 +8314,7 @@ class ModelUpdater:
                     choice = "full"
                 elif candidate_lifecycle_triggered or progressive_delta_applied or authoritative_pair_delta_applied:
                     choice = "progressive"
-                elif active_transfer_delta_applied:
+                elif delta.applied:
                     choice = "active"
                 else:
                     choice = "noop"
@@ -8585,8 +8461,8 @@ class ModelUpdater:
                 sources_adopted=progressive_source_buckets_adopted,
                 model="full" if full_build_triggered else "partial" if progressive_delta_applied else "unchanged",
                 pair_fallback=authoritative_pair_fallback_reason is not None,
-                active_rejection="authorization" if active_delta_authorization_rejected else
-                "progress" if active_transfer_delta_rejected else "none",
+                active_rejection="authorization" if delta.requires_full_build else
+                "progress" if delta.rejected else "none",
                 staged_pair=bool(authoritative_pair_delta_staged_count),
             ),
             legacy_model=model,
@@ -8663,7 +8539,7 @@ class ModelUpdater:
                             controller._Controller__model.iter_files(),
                             _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT + 1,
                         ))
-                    fast_path_rejection_reason = "active_delta" if active_transfer_delta_rejected else (
+                    fast_path_rejection_reason = "active_delta" if delta.rejected else (
                         "pair_fallback" if settled.facts.pair_delta_fallback else None
                     )
                     _record_scan_adoption_breadcrumb(
@@ -8804,4 +8680,4 @@ class ModelUpdater:
                     )
                 private_observation.record_retained(selected[0], snapshot, latest_local_scan, latest_remote_scan)
         return added_local_source_pair is not None or full_build_triggered or progressive_delta_applied or authoritative_pair_delta_applied or \
-            active_transfer_delta_applied
+            delta.applied

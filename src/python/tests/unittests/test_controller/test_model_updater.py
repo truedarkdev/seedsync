@@ -19982,6 +19982,42 @@ class TestModelUpdater(unittest.TestCase):
         self.assertTrue(summary["corr_id"].startswith("root-progress:"))
         self.assertEqual(16, len(summary["corr_id"].removeprefix("root-progress:")))
 
+    def test_completion_trace_failure_cannot_abandon_rejected_delta_reconciliation(self):
+        for enabled, fault in ((False, "read"), (True, "read"), (True, "record"), (True, None)):
+            with self.subTest(enabled=enabled, fault=fault):
+                files = [SystemFile("item.bin", 100, False) for _ in range(2)]
+                for file, pair in zip(files, ("first", "second")):
+                    file.path_pair_id = pair
+                builder = ModelBuilder()
+                builder.set_remote_files(files)
+                builder.set_extracted_files({"item.bin"})
+                live = builder.build_model()
+                status = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "item.bin", "")
+                status.path_pair_id = "first"
+                builder.set_lftp_statuses([status])
+                controller, _ = self._make_progressive_update_controller(
+                    None, local_scan=None, model_builder=builder, model=live,
+                )
+                controller._Controller__context.breadcrumb_trace = BreadcrumbTraceCollector(
+                    lambda: enabled, policy={"default": "off", "rules": {"completion.gate": "info"}},
+                )
+                controller._Controller__lftp.status.return_value = [status]
+                builder.active_transfer_delta_diagnostics = MagicMock(
+                    wraps=builder.active_transfer_delta_diagnostics,
+                    side_effect=RuntimeError("read failed") if fault == "read" else None,
+                )
+                def record(**fields):
+                    if fault == "record" and fields.get("message") == "active_transfer_delta_rejected":
+                        raise RuntimeError("record failed")
+
+                controller._Controller__record_breadcrumb = MagicMock(side_effect=record)
+                builder.build_model = MagicMock(wraps=builder.build_model)
+                ModelUpdater(controller).update()
+                builder.build_model.assert_called_once()
+                self.assertEqual(enabled, builder.active_transfer_delta_diagnostics.called)
+                selected = live.get_file(ModelFile.build_file_id("item.bin", "first"))
+                self.assertEqual(ModelFile.State.DOWNLOADING, selected.state)
+
     def test_active_delta_selector_rejection_replaces_older_authorization_summary(self):
         first = SystemFile("private-release.bin", 100, False)
         first.path_pair_id = "first"
