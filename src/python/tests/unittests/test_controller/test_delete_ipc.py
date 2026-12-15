@@ -13,8 +13,10 @@ import pytest
 from controller import Controller
 from controller.command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses
 from controller.delete_ingress import AutoPurgeRequest, DeleteAdmissionKind
+from controller.delete.delete_plan import LocalDeleteProof, LocalDeleteScope
 from controller.delete.delete_process import DeleteLocalProcess
 from lftp import LftpError
+from model import ModelFile
 from ssh import RemoteRemovePermissionError
 
 
@@ -86,6 +88,81 @@ def _until(cleanup, processes, done):
         _run_cleanup(cleanup, processes)
         time.sleep(0.01)
     assert done()
+
+
+def test_thread_refusal_after_inline_start_preserves_the_native_report(tmp_path):
+    file = ModelFile("selected", False)
+    command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
+    processes = CommandProcesses(lambda: None, 2)
+    lock = RLock()
+    admission = processes.admissions.admit(command, file.file_id, waiter_limit=2, backlog_limit=4)
+    assert admission.kind is DeleteAdmissionKind.ENQUEUE
+    assert processes.admissions.claim(command)
+    process = DeleteLocalProcess(str(tmp_path), file.name)
+
+    def accepted_then_refused(work):
+        work()
+        raise RuntimeError("thread unavailable after dispatch")
+
+    try:
+        with (patch.object(processes, "submit", side_effect=accepted_then_refused),
+              patch.object(process, "start", side_effect=OSError("native startup unavailable")) as start):
+            owner = processes.launch(command, file, lambda: process, Mock(), Mock(), lock)
+        assert owner is not None and list(processes) == [owner]
+        start.assert_called_once_with()
+        assert isinstance(owner.startup.result(timeout=1).error, OSError)
+        assert owner.worker_receipt.result(timeout=1) is None
+    finally:
+        processes.close(_teardown, lock)
+        process.close_queues()
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_refused_native_submission_releases_delete_lease_and_both_result_ends(tmp_path, queued):
+    final, stage = tmp_path / "final", tmp_path / "stage"
+    final.mkdir()
+    stage.mkdir()
+    for root in (final, stage):
+        (root / "selected").write_bytes(b"selected")
+    file = ModelFile("selected", False)
+    command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
+    callback = Mock()
+    command.add_callback(callback)
+    processes = CommandProcesses(lambda: None, 2)
+    lock = RLock()
+    admission = processes.admissions.admit(command, file.file_id, waiter_limit=2, backlog_limit=4)
+    assert admission.kind is DeleteAdmissionKind.ENQUEUE
+    assert processes.admissions.claim(command)
+    scope = LocalDeleteScope(str(final), str(stage), str(stage), "selected", False, True, False)
+    receipt = LocalDeleteProof(scope, scope.prepare())
+    reader, writer = multiprocessing.Pipe(duplex=False)
+    process = DeleteLocalProcess(proof=receipt, result_writer=writer)
+    submitted = []
+
+    def refuse(work):
+        if queued:
+            submitted.append(work)
+        raise RuntimeError("executor refused")
+
+    try:
+        with (patch("controller.command_cleanup.Pipe", return_value=(reader, writer)),
+              patch("controller.command_cleanup.DeleteLocalProcess", return_value=process),
+              patch.object(processes, "submit", side_effect=refuse)):
+            assert processes.launch(command, file, receipt, Mock(), Mock(), lock) is None
+            if queued:
+                assert submitted[0]() is None
+            assert process.pid is None
+        assert not processes.admissions.pending(file.file_id, command.action)
+        assert not processes
+        assert reader.closed and writer.closed
+        callback.on_failure.assert_called_once_with("Controller is busy", 503)
+        callback.on_success.assert_not_called()
+        assert (final / "selected").is_file() and (stage / "selected").is_file()
+    finally:
+        processes.close(_teardown, lock)
+        process.close_queues()
+        reader.close()
+        writer.close()
 
 
 @pytest.mark.parametrize("refresh", [False, True])

@@ -274,9 +274,25 @@ class CommandProcesses:
             return False
         startup: Future[_DeleteStartReceipt] = Future()
         owner.startup = startup
-        worker = self.submit(lambda: self._start_and_read(owner.process, startup))
+        # A pool can enqueue the callable, even run it, before submit
+        # reports a thread-start failure. Keep the receipt independently.
+        receipt: Future[Exception | None] = Future()
+
+        def run() -> None:
+            try:
+                receipt.set_result(self._start_and_read(owner.process, startup))
+            except BaseException as error:
+                receipt.set_exception(error)
+
+        try:
+            self.submit(run)
+        except RuntimeError:
+            if startup.cancel():
+                self.admissions.retire_process(owner)
+                return False
+            # Native start won the race. Keep the lease until its report.
         if isinstance(owner.process, DeleteProcess):
-            owner.worker_receipt = worker
+            owner.worker_receipt = receipt
         return True
 
     def _start_and_read(self, process: AppOneShotProcess, startup: Future[_DeleteStartReceipt]) -> Exception | None:
