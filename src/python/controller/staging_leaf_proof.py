@@ -1,9 +1,10 @@
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import datetime
-from typing import Literal
+from typing import Literal, Optional
 
 from system import SystemFile
 
+from .effective_local_source import has_staging_descendant
 from .final_leaf_inventory import (
     addressable_component, children_by_identity, exact_scan_name, matches_portable_final_identity,
 )
@@ -238,3 +239,110 @@ def verified_complete_transfer_tree(
     if remote is None or local is None or not visit(remote, local, "") or saw_staging != require_staging:
         return None
     return tuple(eligible_paths)
+
+
+def verified_staging_collision_identity(
+        remote_root: SystemFile | None, effective_root: SystemFile | None, active_root: SystemFile | None,
+        *, claimed_paths: tuple[str, ...] | None = None, retired_original: bool = False,
+) -> bool:
+    """Verify native staging collision metadata against the exact remote leaves."""
+    if remote_root is None or claimed_paths == () or (retired_original and not claimed_paths):
+        return False
+    claimed_original, claim_artifacts = (None, frozenset()) if claimed_paths is None else (
+        claimed_paths[0], frozenset(claimed_paths[1:]),
+    )
+    verified_claimed_original = False
+
+    def visit(
+            remote_file: SystemFile,
+            effective_file: Optional[SystemFile],
+            active_file: Optional[SystemFile],
+            ancestor_has_collision: bool = False,
+            relative: str = "",
+    ) -> bool:
+        nonlocal verified_claimed_original
+        if not exact_scan_name(remote_file) or (effective_file is not None and not exact_scan_name(effective_file)) or \
+                (active_file is not None and not exact_scan_name(active_file)):
+            return False
+        is_claimed_original = not remote_file.is_dir and relative == claimed_original
+        if retired_original and is_claimed_original:
+            # The surviving Final inode is checked again by the move
+            # boundary, independent of any previous Stage projection.
+            verified_claimed_original = True
+            return True
+        if effective_file is None or remote_file.is_dir != effective_file.is_dir:
+            return False
+        has_collision = ancestor_has_collision or effective_file.has_staging_collision
+        if remote_file.is_dir:
+            if active_file is not None and not active_file.is_dir:
+                return False
+            remote_children = children_by_identity(remote_file)
+            effective_children = children_by_identity(effective_file)
+            active_children = children_by_identity(active_file) if active_file is not None else {}
+            if any(None in group.values() for group in (remote_children, effective_children, active_children)):
+                return False
+            prefix = relative + "/" if relative else ""
+            if claimed_original is not None:
+                for name, child in effective_children.items():
+                    assert child is not None
+                    if not exact_scan_name(child):
+                        return False
+                    if name in remote_children or (not child.is_dir and prefix + name in claim_artifacts):
+                        continue
+                    if child.is_staging or has_staging_descendant(child):
+                        return False
+            for name, child in remote_children.items():
+                assert child is not None
+                if not visit(
+                    child, effective_children.get(name), active_children.get(name), has_collision,
+                    prefix + name if claimed_original is not None else "",
+                ):
+                    return False
+            return True
+        if not has_collision and not is_claimed_original:
+            return claimed_original is None or effective_file.size >= remote_file.size
+        if not matches_staging_leaf_metadata(remote_file, effective_file):
+            return False
+        verified = active_file is None or matches_staging_leaf_metadata(
+            remote_file, active_file
+        )
+        if is_claimed_original:
+            verified_claimed_original = verified
+        return verified
+
+    return visit(remote_root, effective_root, active_root) and (
+        claimed_original is None or verified_claimed_original
+    )
+
+
+def staging_collision_paths(effective_root: SystemFile | None) -> tuple[str, ...]:
+    """Return root-relative leaves covered by collision metadata."""
+    if effective_root is None:
+        return ()
+    paths: list[str] = []
+
+    def visit(system_file: SystemFile, relative: str, ancestor_has_collision: bool = False) -> None:
+        has_collision = ancestor_has_collision or system_file.has_staging_collision
+        if system_file.is_dir:
+            for child in system_file.iter_children():
+                child_relative = child.name if not relative else relative + "/" + child.name
+                visit(child, child_relative, has_collision)
+        elif has_collision:
+            paths.append(relative)
+
+    visit(effective_root, "")
+    return tuple(sorted(set(paths)))
+
+
+def staging_collision_child(root: SystemFile | None, children: Sequence[str]) -> bool | None:
+    current = root
+    inherited = False
+    for part in children:
+        if current is None or not current.is_dir:
+            return False
+        inherited = inherited or current.has_staging_collision
+        matches = [child for child in current.iter_children() if child.name == part]
+        if len(matches) > 1:
+            return None
+        current = matches[0] if matches else None
+    return current is not None and not current.is_dir and (inherited or current.has_staging_collision)

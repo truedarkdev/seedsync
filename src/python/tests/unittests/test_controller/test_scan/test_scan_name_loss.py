@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 
 import scan_fs
-from controller import ModelBuilder
+from controller.active_scan_sources import _same_tree_structure, _strict_root_match
 from controller.scan import LocalScanner, MultiPathLocalScanner, MultiPathRemoteScanner, RemoteScanner
 from system import SystemFile
 
@@ -96,9 +96,9 @@ def test_name_loss_survives_copy_and_changes_fingerprint_with_identical_visible_
     assert len({scan_fs.stream_root_fingerprint(node) for node in (literal, lossy, legacy)}) == 3
     assert scan_fs.stream_root_fingerprint(SystemFile.from_dict(literal.to_dict())) == \
         scan_fs.stream_root_fingerprint(literal)
-    assert not ModelBuilder._ModelBuilder__active_root_identity_matches_except_progress(literal, lossy)
-    assert not ModelBuilder._ModelBuilder__active_root_identity_matches_except_progress_and_mtime(literal, legacy)
-    assert ModelBuilder._ModelBuilder__active_root_identity_matches_except_progress(literal, literal.copy())
+    assert not _strict_root_match(literal, lossy)
+    assert not _same_tree_structure(literal, legacy)
+    assert _strict_root_match(literal, literal.copy())
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX raw byte filenames")

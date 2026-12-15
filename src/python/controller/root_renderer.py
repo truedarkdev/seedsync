@@ -1,0 +1,179 @@
+"""Render a selected source root and its descendant rows."""
+
+from collections.abc import Callable, Mapping, Set
+from typing import NamedTuple
+import re
+
+from lftp import LftpJobStatus
+from model import ModelFile
+from system import SystemFile
+
+from .child_renderer import ChildObserver, ChildRenderer
+from .child_source_plan import ChildSourcePlan
+from .effective_local_source import effective_local_covers_completion
+from .file_state_policy import (
+    RootCompletionProjection, credit_independent_stage_placement, settle_root_completion, stage_completion_eligible,
+)
+from .final_leaf_inventory import matches_portable_final_identity
+from .input_arbitration_witness import InputArbitrationWitness, RootInputWitness
+from .model_row_projection import _RenderedTransfer, apply_path_pair_metadata, estimate_eta, is_stoppable_model_file
+from .retained_transfer_progress import LiveTransferObservation
+from .root_render_plan import RootRenderInput
+from .root_transfer_selection import RootTransferSelection
+from .split_root_progress import apply_local_only_union_progress
+from .staging_leaf_proof import has_staging_ambiguity_descendant
+from .startup_resume import SavedFolderQueueStatus
+from .transfer_retention import TransferRetention, read_transfer_state
+
+
+_RETIREMENT_CLAIM_NAME = re.compile(r"\.seedsync-retire-[0-9a-f]{48}")
+
+
+class RootLocalFacts(NamedTuple):
+    scanned: SystemFile | None
+    stopped: bool
+    unknown: bool
+    child_owned: bool
+    move_pending: bool
+    downloaded: Set[str] | None
+    active: bool
+
+
+class RootRenderResult(NamedTuple):
+    row: ModelFile
+    local_origin: str
+    final_mtime: int | None
+    retain_independent_stage: bool
+    seen_file_ids: set[str]
+    hidden_reason: str | None
+    transfer: RootTransferSelection
+    completion: RootCompletionProjection
+    inherited_remote_queued_child_count: int | None
+    witness: RootInputWitness | None
+
+    @property
+    def arbitration_source(self) -> str:
+        return self.completion.arbitration_source or self.transfer.source
+
+
+class RootRenderer:
+    def __init__(self, children: ChildRenderer, active_sources: Mapping[str, SystemFile],
+                 retention: TransferRetention) -> None:
+        self.children = children
+        self.active_sources = active_sources
+        self.retention = retention
+
+    def render(
+            self, selected: RootRenderInput, facts: RootLocalFacts,
+            choose_transfer: Callable[[RootRenderInput, ModelFile, LiveTransferObservation | None, bool | None],
+                                      RootTransferSelection],
+            fill_row: Callable[[ModelFile, RootRenderInput, RootTransferSelection, LiveTransferObservation | None, bool],
+                               _RenderedTransfer],
+            apply_lifecycle: Callable[[ModelFile, SystemFile | None], None],
+            verify_stage: Callable[[], bool], *,
+            witness: InputArbitrationWitness | None = None,
+            observe_completion: Callable[[ChildSourcePlan, ModelFile, RootCompletionProjection], None] | None = None,
+            observe_child: ChildObserver | None = None,
+    ) -> RootRenderResult:
+        file_id, remote, local, status = selected
+        shape = selected.shape()
+        row = ModelFile(shape.name, shape.is_dir)
+        row.explicitly_stopped = facts.stopped
+        apply_path_pair_metadata(row, shape.pair_id, shape.pair_name)
+
+        root_witness = witness.begin_root(file_id, remote, local) if witness is not None else None
+        sources = ChildSourcePlan(remote, local, root_path=shape.name, pair_id=shape.pair_id,
+                                  active=self.active_sources, observe_coverage=observe_completion is not None)
+        origin, collided = sources.local_origin()
+        collision_coverage = None
+        if collided:
+            observer = witness.split_observer(file_id) if witness is not None else None
+            collision_coverage = effective_local_covers_completion(
+                remote, local, terminal_collision=True,
+                collision_leaf_observer=observer.cached_collision if observer is not None else None,
+            )
+        row.complete_local_coverage = sources.covers_remote(remote, local)
+        if (not collided and local is not None and local.is_dir and local.has_staging_origin is True
+                and row.complete_local_coverage
+                and not has_staging_ambiguity_descendant(local, candidate_final_provenance=True)):
+            origin = "final"
+
+        observation = None
+        if status is not None and status.state == LftpJobStatus.State.RUNNING:
+            observation = LiveTransferObservation(status, status.file_id, read_transfer_state(status.total_transfer_state))
+        transfer = choose_transfer(selected, row, observation, collision_coverage)
+        row.state = transfer.state
+        root_credit = fill_row(row, selected, transfer, observation, sources.has_remote_content(remote))
+        if root_witness is not None and root_witness.credit is not None:
+            root_witness.credit.live = root_credit.owns_counter
+            root_witness.credit.root_bytes = row.transferred_size if root_credit.owns_counter else None
+        children = self.children.render(
+            row, sources, status, root_credit.owns_counter, root_file_id=file_id,
+            input_witness=witness, root_witness=root_witness, observer=observe_child,
+            check_stage_bytes=stage_completion_eligible(
+                remote, local, has_status=status is not None, explicitly_stopped=facts.stopped,
+            ),
+        )
+        estimate_eta(row)
+        completion = settle_root_completion(
+            row, remote, local, children.completion,
+            has_status=status is not None, has_retained_transfer=transfer.retained is not None,
+            downloaded_marker=remote is None and row.file_id in (facts.downloaded or ()),
+            has_recent_transfer=lambda: self.retention.resolve_recent(file_id, row.file_id)[1] is not None,
+        )
+        if completion.evict_live_transfer:
+            self.retention.discard_completed(file_id, status.file_id if status is not None else row.file_id)
+        if observe_completion is not None:
+            observe_completion(sources, row, completion)
+        independent_placement = credit_independent_stage_placement(
+            row, remote, staged=origin == "staging",
+            placement_blocked=status is not None or facts.child_owned or facts.move_pending,
+            verify_stage=verify_stage,
+        )
+        if isinstance(status, SavedFolderQueueStatus) and not facts.stopped:
+            if transfer.retained is None:
+                row.transferred_size = None
+                row.download_progress = None
+        else:
+            apply_local_only_union_progress(row, remote, facts.scanned)
+        apply_lifecycle(row, local)
+        final_mtime = None
+        if (row.state == ModelFile.State.DOWNLOADED and row.complete_local_coverage and origin == "final"
+                and remote is not None and local is not None and type(local.mtime_ns) is int
+                and matches_portable_final_identity(remote, local)):
+            final_mtime = local.mtime_ns
+        keep_stage = completion.mark_pending_placement(
+            row, staged=origin == "staging", independent=independent_placement,
+        )
+        row.is_stoppable = is_stoppable_model_file(row, local, transfer.current, status)
+        hidden_reason = self._hidden_reason(row, selected, facts)
+        return RootRenderResult(
+            row=row, local_origin=origin, final_mtime=final_mtime, retain_independent_stage=keep_stage,
+            seen_file_ids=children.seen_file_ids, hidden_reason=hidden_reason, transfer=transfer, completion=completion,
+            inherited_remote_queued_child_count=children.inherited_remote_queued_count, witness=root_witness,
+        )
+
+    @staticmethod
+    def _hidden_reason(row: ModelFile, selected: RootRenderInput, facts: RootLocalFacts) -> str | None:
+        _, remote, local, status = selected
+        if status is None and local is None and not row.remote_has_transferable_content:
+            return "remote_empty_tree"
+        if (remote is None and status is None and local is not None and local is facts.scanned
+                and not (facts.stopped or facts.active or facts.child_owned or facts.unknown)
+                and row.state == ModelFile.State.DEFAULT and not row.is_stoppable
+                and _RETIREMENT_CLAIM_NAME.fullmatch(local.name) is not None
+                and empty_staging_directory_tree(local)):
+            return "empty_staging_retirement"
+        return None
+
+
+def empty_staging_directory_tree(local: SystemFile) -> bool:
+    if not local.is_staging or local.size != 0:
+        return False
+    pending = [local]
+    while pending:
+        entry = pending.pop()
+        if not entry.is_dir or not entry.is_staging or entry.has_staging_collision:
+            return False
+        pending.extend(entry.iter_children())
+    return True

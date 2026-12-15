@@ -3,15 +3,11 @@
 import os
 import logging
 from datetime import datetime, timezone
-from collections import Counter, OrderedDict, defaultdict
 from copy import copy
-from dataclasses import dataclass, field, replace
-from enum import Enum
+from dataclasses import dataclass, field
 from functools import cache
-from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, MutableMapping, NamedTuple, Optional, Set, Tuple, cast
-import math
+from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, MutableMapping, Optional, Set, Tuple
 import json
-import re
 import time
 from itertools import islice
 
@@ -25,15 +21,6 @@ from common.root_progress_trace import RootProgressTrace
 from common.performance_diagnostics import (
     begin_optional_duration,
     finish_optional_duration,
-    COUNTER_PAIR_SAFETY_REJECT_CROSS_PAIR_TOUCH,
-    COUNTER_PAIR_SAFETY_REJECT_DIRTY_INPUT,
-    COUNTER_PAIR_SAFETY_REJECT_EXTRACTED_BARE_MARKER,
-    COUNTER_PAIR_SAFETY_REJECT_LOCAL_ROOT_ARBITRATION,
-    COUNTER_PAIR_SAFETY_REJECT_STATUS_ONLY_NAME,
-    COUNTER_PAIR_SAFETY_REJECT_ACTIVE_ONLY_NAME,
-    COUNTER_PAIR_SAFETY_REJECT_ORPHAN_ACTIVE,
-    COUNTER_PAIR_SAFETY_REJECT_ORPHAN_STATUS,
-    COUNTER_PAIR_SAFETY_REJECT_UNKNOWN_AUTHORITY,
     DURATION_MODEL_BUILDER_SET_ACTIVE_FILES,
     DURATION_MODEL_BUILDER_SET_LFTP_STATUSES,
     DURATION_MODEL_BUILDER_SET_LOCAL_FILES,
@@ -57,136 +44,68 @@ from common.performance_diagnostics import (
     MODEL_BUILDER_INVALIDATION_UNKNOWN_LOCAL_PAIRS,
     MODEL_BUILDER_INVALIDATION_VALIDATION_STATUSES,
 )
+from .active_scan_sources import ActiveScanSources, collect_active_file_ids
 from .archive_trace import ArchiveTrace
-from .child_source_plan import ChildSourcePlan
-from .child_transfer_projection import (
-    RootChildTransferIndex, canonical_child_status_eligible, select_child_live_status, select_child_rendering,
-)
-from .directory_transfer_credit import DirectoryTransferRollup
+from .child_renderer import ChildArbitration, ChildMarkers, ChildRenderer, ChildTransfers
 from .effective_local_source import (
-    RetainedSourceEvidence, SplitLeafObserver, SplitSourceEvidence,
     effective_local_covers_completion, has_staging_collision_descendant, has_staging_descendant,
-    inspect_split_source_presence, merge_split_local_tree, prove_split_source,
-    select_effective_local_source,
 )
-from .extract import ExtractStatus, Extract
+from .extract import ExtractStatus
 from .queue_staging import QueueStagingLeaf
 from .staging_leaf_proof import (
-    finalizable_staging_paths, has_staging_ambiguity_descendant, matches_staging_leaf_metadata,
-    portable_mtime_second, queue_staging_leaves, remote_resume_identity, resolve_scan_path, staging_leaf_reason,
-    verified_complete_transfer_tree,
+    finalizable_staging_paths, has_staging_ambiguity_descendant,
+    queue_staging_leaves, remote_resume_identity, resolve_scan_path,
+    staging_collision_child, staging_collision_paths, staging_leaf_reason, verified_complete_transfer_tree,
+    verified_staging_collision_identity,
 )
 from .final_leaf_inventory import (
-    FinalLeafInventory, QueueExclusionObservations, children_by_identity, exact_scan_name,
-    matches_portable_final_identity, portable_final_inventory,
-)
-from .file_state_policy import (
-    ExtractWarning, LeafCompletion, credit_independent_stage_placement,
-    extraction_state, has_authoritative_root_bytes, is_authoritative_local_file, persisted_download_state,
-    settle_root_completion, stage_completion_eligible, terminal_state,
+    FinalLeafInventory, QueueExclusionObservations,
+    matches_portable_final_identity,
 )
 from .input_arbitration_witness import (
-    InputArbitrationWitness, InputWitnessSources, InputWitnessTelemetry, RootInputWitness,
+    InputArbitrationWitness, InputWitnessSources, InputWitnessTelemetry,
 )
+from .lifecycle_publication_trace import LifecyclePublicationTrace
+from .live_progress_projection import LiveProgressSources, known_roots
 from .local_library_inventory import LocalInventory, LocalLibraryInventory
+from .local_render_sources import LocalRenderSources, StagePlacementProof, _LocalScanAuthority, _LocalScanScope, normalize_scan_authority
 from .local_scan_sources import LocalRootProof, LocalScanSources, LocalScanToken, SourceBuckets
 from .mirror_final_credit import MirrorFinalCredit
+from .model_render_trace import ModelRenderTrace
+from .model_row_projection import (
+    _RenderedTransfer, completion_file_path, fill_model_file, staged_remote_leaf_bytes,
+)
 from .pending_completion_floor import completion_job_identity
+from .pget_display_progress import Floor, PgetDisplayProgress
 from .recent_transfer_evidence import (
-    RecentTransferEvidence, RecentTransferReuse, bind_snapshot, find_snapshot, snapshot_root_aliases,
+    RecentTransferEvidence, RecentTransferReuse, find_snapshot, snapshot_root_aliases,
 )
+from .render_arbitration_trace import ArbitrationDecision, rendered_row_details
+from .render_invalidations import RenderInvalidations
+from .rendered_lifecycle import FileLifecycleRows
 from .retained_transfer_progress import (
-    _RecentLiveTransferSnapshot, _TransferState, RetainedProgressEviction,
-    LiveTransferObservation, coalesce_resumed_progress, completed_snapshot_handoffs,
-    evict_scoped_transfer_snapshots, normalize_download_progress,
-    retained_progress_without_counters, snapshot_matches_job,
+    _RecentLiveTransferSnapshot, _TransferState, LiveTransferObservation, completed_snapshot_handoffs,
+    evict_scoped_transfer_snapshots, snapshot_matches_job,
 )
-from .root_decision_trace import ROOT_DEFAULT_CATEGORY, TRACE_SIGNATURE_LIMIT, RootDecisionTrace, TraceSignatureHistory
-from .root_render_plan import RootRenderPlan
+from .root_decision_trace import ROOT_DEFAULT_CATEGORY, TRACE_SIGNATURE_LIMIT, RootDecisionTrace
+from .root_render_plan import RootRenderInput, RootRenderPlan
+from .root_renderer import RootLocalFacts, RootRenderer, RootRenderResult
+from .root_visibility import RenderedRoot, RenderedRoots, RootVisibility, visible_roots
 from .root_transfer_selection import (
     RootTransferAdmission, RootTransferSelection, admit_root_transfer, counterless_transfer, observed_stop,
     queued_transfer, running_transfer, status_without_observation, stopped_without_status, transfer_without_status,
 )
 from .scan.scanner_process import _record_root_shape_breadcrumb
 from .split_root_progress import (
-    add_split_root_scan_credit, apply_local_only_union_progress, mirror_reports_subset, percent_of_root,
-    project_split_root_counters, retain_split_root_live_floor, split_root_stage_checkpoint_limit,
+    add_split_root_scan_credit, mirror_reports_subset, project_split_root_counters, retain_split_root_live_floor, split_root_stage_checkpoint_limit,
     transfer_with_root_bytes,
 )
+from .startup_folder_progress import StartupFolderProgresses
 from .startup_resume import SavedFolderQueueStatus
-from .validate import ValidateStatus
-
-
-# Diagnostics expose only these generic classes, never the invalidation
-# constants themselves.  The order below is the stable precedence exported by
-# ``active_transfer_delta_diagnostics``.
-_ACTIVE_TRANSFER_DELTA_REJECTION_CATEGORY_ORDER = (
-    "scan", "lifecycle", "status", "root_identity", "ambiguity", "authority", "overlay", "unknown",
+from .transfer_retention import (
+    TransferRetention, local_transfer_snapshot_is_caught_up, read_transfer_state, stopped_stage_transfer, trusted_final_leaf_bytes,
 )
-_ACTIVE_TRANSFER_DELTA_SELECTOR_FAILURES = frozenset({
-    "invalid_invalidation_scope", "no_selected_roots", "unknown_root", "lftp_regressed",
-    "active_root_not_selected", "status_missing", "status_file_id_mismatch",
-    "status_not_queued_or_running", "ambiguous_global_visibility",
-})
-_ACTIVE_TRANSFER_DELTA_STATUS_MATCH_KEYS = frozenset({
-    "raw_status_match", "filtered_status_match", "canonical_match",
-    "file_id_match", "pair_match",
-})
-_ACTIVE_TRANSFER_DELTA_INVALIDATION_CATEGORIES = {
-    MODEL_BUILDER_INVALIDATION_LOCAL_FILES: "scan",
-    MODEL_BUILDER_INVALIDATION_REMOTE_FILES: "scan",
-    MODEL_BUILDER_INVALIDATION_LOCAL_ROOT_PATHS: "scan",
-    MODEL_BUILDER_INVALIDATION_ACTIVE_FILES: "status",
-    MODEL_BUILDER_INVALIDATION_LFTP_STATUSES: "status",
-    MODEL_BUILDER_INVALIDATION_CONFIRMED_LOCAL_DELETIONS: "lifecycle",
-    MODEL_BUILDER_INVALIDATION_STOPPED_FILES: "lifecycle",
-    MODEL_BUILDER_INVALIDATION_DOWNLOADED_FILES: "lifecycle",
-    MODEL_BUILDER_INVALIDATION_EXTRACT_STATUSES: "lifecycle",
-    MODEL_BUILDER_INVALIDATION_MOVE_FAILED_FILES: "lifecycle",
-    MODEL_BUILDER_INVALIDATION_FINAL_MOVE_SUCCEEDED_FILES: "lifecycle",
-    MODEL_BUILDER_INVALIDATION_VALIDATION_STATUSES: "lifecycle",
-    MODEL_BUILDER_INVALIDATION_DOWNLOADED_TIMESTAMPS: "overlay",
-    MODEL_BUILDER_INVALIDATION_UNKNOWN_LOCAL_PAIRS: "unknown",
-    MODEL_BUILDER_INVALIDATION_CLEAR: "authority",
-    MODEL_BUILDER_INVALIDATION_EXPLICIT: "authority",
-}
-
-_LIFECYCLE_COMPLETION_OUTCOMES = frozenset({"completed", "already_completed"})
-_RETIREMENT_CLAIM_NAME = re.compile(r"\.seedsync-retire-[0-9a-f]{48}")
-_LocalScanScope = tuple[str, int, int]
-_LocalScanAuthority = tuple[str, int, frozenset[Optional[str]], dict[str, _LocalScanScope]]
-
-
-@dataclass
-class _BuiltRootFile:
-    model_file: ModelFile
-    normalized_local_root_path: Optional[str]
-    is_local_only: bool
-    seen_file_ids: set[str]
-
-
-class _RenderedChildren(NamedTuple):
-    completion: LeafCompletion
-    inherited_remote_queued_count: Optional[int]
-
-
-class _RenderedTransfer(NamedTuple):
-    owns_counter: bool
-    leaf_bytes: int | None
-
-
-@dataclass(frozen=True)
-class _StartupFolderProgress:
-    source: SystemFile
-    fingerprint: str
-    stage_bytes: int
-    queued_final_bytes: int = 0
-    job_id: Optional[int] = None
-    positive_counter_seen: bool = False
-    accepted_successor: Optional[SystemFile] = None
-
-    def matches_source(self, source: Optional[SystemFile]) -> bool:
-        return source is not None and (source is self.source or source is self.accepted_successor)
+from .validate import ValidateStatus
 
 
 @dataclass
@@ -245,8 +164,6 @@ class ModelBuilder:
     __STOP_RESUME_TRACE_SIGNATURE_CACHE_SIZE = TRACE_SIGNATURE_LIMIT
 
     __QUEUE_EXCLUSION_TRACE_SCHEMA = "fractional_mtime_redownload.queue_exclusion.v2"
-    __MODEL_PRESENTATION_TRACE_SCHEMA = "model_builder.model_presentation.v1"
-    __MODEL_PRESENTATION_TRACE_COUNT_MAX = 256
     __LOCAL_SOURCE_ADOPTION_TRACE_SCHEMA = "model_builder.local_source_adoption.v1"
 
     def __init__(self, *, publish_rendered_roots: bool = True):
@@ -267,41 +184,27 @@ class ModelBuilder:
         # It deliberately never participates in model rendering or tree
         # traversal on the web-summary path.
         self.__local_inventory = LocalLibraryInventory()
-        self.__active_files: dict[str, SystemFile] = {}
+        self.__active_sources = ActiveScanSources()
         self.__remote_files_by_pair: dict[Optional[str], dict[str, SystemFile]] = {}
-        self.__active_file_ids: set[str] = set()
         self.__lftp_statuses: dict[str, LftpJobStatus] = {}
         # Raw duplicate rows are retained only as an ambiguity marker.  The
         # canonical status map deliberately excludes them, and any live
         # snapshot for that root is retired at the same boundary.
         self.__ambiguous_lftp_status_file_ids: set[str] = set()
-        self.__recent_live_transfer_snapshots = RecentTransferEvidence()
+        self.__transfer_retention = TransferRetention()
         # Restart handoff only: these are display floors persisted by the
         # controller, never lifecycle/completion evidence.
-        self.__startup_folder_progress: dict[str, _StartupFolderProgress] = {}
-        self.__persisted_display_progress_floors: dict[str, tuple[int, int, int, int, int]] = {}
-        # Exact old LFTP identities revoked by a Controller lifecycle epoch.
-        # This is bounded transient suppression, not lifecycle authority.
-        self.__lifecycle_revoked_status_identities: dict[str, tuple[int, str]] = {}
-        self.__retained_stopped_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot] = {}
-        self.__downloaded_files: Optional[set[str]] = None
-        self.__downloaded_timestamps: dict[str, float] = {}
+        self.__startup_progress = StartupFolderProgresses()
+        self.__pget_display = PgetDisplayProgress()
         # One builder-owned revision identifies all roots rendered from the
         # current persisted timestamp overlay.
+        self.__lifecycle = FileLifecycleRows()
         self.__downloaded_timestamp_overlay_generation = 0
-        self.__extract_statuses: dict[str, ExtractStatus] = {}
-        self.__extracted_files: set[str] = set()
-        self.__stopped_files: set[str] = set()
-        self.__validation_statuses: dict[str, ValidateStatus] = {}
-        self.__move_failed_files: set[str] = set()
-        self.__final_move_succeeded_files: set[str] = set()
-        self.__unknown_local_path_pair_ids: set[Optional[str]] = set()
         self.__mirror_final_credit = MirrorFinalCredit()
-        self.__verified_staged_placement_views: OrderedDict[str, tuple[SystemFile, SystemFile, str]] = OrderedDict()
+        self.__stage_placement = StagePlacementProof()
         # This is only the input key for the cached render; proof eligibility
         # is rechecked against the current proof map and exact source each use.
         self.__cached_model_local_scan_authority: Optional[_LocalScanAuthority] = None
-        self.__local_root_paths: dict[Optional[str], str] = {}
         self.__local_staging_paths: dict[Optional[str], str] = {}
         self.__cached_model: Optional[Model] = None
         # A cache miss by itself does not say whether rebuilding one root is
@@ -309,55 +212,24 @@ class ModelBuilder:
         # authoritative full build (or a proven active-transfer delta) has
         # been applied.  This deliberately fails closed: a new setter must be
         # explicitly classified before it can participate in a partial build.
-        self.__invalidation_reasons: set[str] = set()
+        self.__invalidations = RenderInvalidations()
         self.__current_child_ownership: set[str] = set()
         self.__current_child_directories: set[str] = set()
-        self.__active_transfer_delta_selector_failure: Optional[str] = None
-        self.__active_transfer_delta_status_missing_match: dict[str, bool] | None = None
-        self.__active_progress_overlay_admission_outcome = "not_attempted"
-        self.__next_invalidation_token = 0
-        self.__pending_invalidation_tokens: dict[
-            int, tuple[str, Optional[frozenset[str]]]
-        ] = {}
-        self.__lftp_touched_root_file_ids: set[str] = set()
-        self.__active_touched_root_file_ids: set[str] = set()
         # A same-tick active scan may advance only the root byte counter while
         # LFTP remains the authoritative running counter.  Keep that narrow
         # classification separate from a normal active-scan invalidation.
-        self.__active_progress_equivalent_root_file_ids: set[str] = set()
-        self.__direct_progress_equivalent_root_file_ids: set[str] = set()
         # Diagnostic-only reason why an active scan could not share the old
         # strict same-tick projection.  This is an identity-free enum; it
         # must never grant authority or affect invalidation consumption.
-        self.__direct_progress_active_scan_equivalence_failure: Optional[str] = None
-        self.__direct_progress_deferred_active_scan_root_file_ids: set[str] = set()
-        self.__direct_progress_active_scan_blocked_root_file_ids: set[str] = set()
-        self.__direct_progress_structural_blocked_root_file_ids: set[str] = set()
-        self.__lftp_regressed_root_file_ids: set[str] = set()
-        self.__source_name_counts: dict[str, int] = {}
-        # Global rendering hides local roots that collide by configured local
-        # root path and basename.  Keep the small derived index alongside the
-        # source buckets so a pair-final safety check never walks unrelated
-        # roots just to prove that arbitration is independent.
-        self.__local_root_name_counts: dict[tuple[str, str], int] = {}
-        self.__status_only_file_names: dict[str, str] = {}
-        self.__status_only_name_counts: dict[str, int] = {}
-        self.__active_only_file_names: dict[str, str] = {}
-        self.__active_only_name_counts: dict[str, int] = {}
+        self.__visibility = RootVisibility()
         self.__cached_staging_collision_coverage: dict[str, bool] = {}
-        self.__stop_resume_trace_cycle_id: Optional[int] = None
-        self.__stop_resume_trace_cycle_context: dict[str, object] = {}
-        self.__stop_resume_trace_breadcrumb: Optional[BreadcrumbTraceEmitter] = None
-        self.__stop_resume_trace_last_signatures = TraceSignatureHistory()
-        self.__stop_resume_trace_last_enabled = False
-        self.__model_publication_trace_last_enabled = False
-        self.__model_publication_trace_epoch = 0
-        self.__model_publication_trace_build_kind = "full"
+        self.__render_trace = ModelRenderTrace(self.logger)
         self.__performance_diagnostics: object | None = None
 
     def set_base_logger(self, base_logger: logging.Logger) -> None:
         self.logger = base_logger.getChild("ModelBuilder")
         self.__archive_trace.logger = self.logger.getChild("TargetArchiveTrace")
+        self.__render_trace.logger = self.logger
 
     def set_performance_diagnostics(self, diagnostics: object | None) -> None:
         """Attach the shared fixed-counter diagnostics collector."""
@@ -542,116 +414,52 @@ class ModelBuilder:
         )
 
     def __invalidate_cache(
-            self,
-            counter: str,
-            touched_lftp_root_file_ids: Optional[Set[str]] = None,
-            touched_active_root_file_ids: Optional[Set[str]] = None,
-            affected_file_ids: Optional[Set[str]] = None,
+            self, counter: str, touched_lftp_root_file_ids: Optional[Set[str]] = None,
+            touched_active_root_file_ids: Optional[Set[str]] = None, affected_file_ids: Optional[Set[str]] = None,
     ) -> int:
         self.__cached_model = None
-        self.__invalidation_reasons.add(counter)
-        if counter == MODEL_BUILDER_INVALIDATION_LFTP_STATUSES and touched_lftp_root_file_ids:
-            self.__lftp_touched_root_file_ids.update(touched_lftp_root_file_ids)
-        if counter == MODEL_BUILDER_INVALIDATION_ACTIVE_FILES and touched_active_root_file_ids:
-            self.__active_touched_root_file_ids.update(touched_active_root_file_ids)
-        self.__next_invalidation_token += 1
-        token = self.__next_invalidation_token
-        if affected_file_ids is None:
-            if counter == MODEL_BUILDER_INVALIDATION_LFTP_STATUSES:
-                affected_file_ids = touched_lftp_root_file_ids
-            elif counter == MODEL_BUILDER_INVALIDATION_ACTIVE_FILES:
-                affected_file_ids = touched_active_root_file_ids
-        self.__pending_invalidation_tokens[token] = (
-            counter,
-            None if affected_file_ids is None else frozenset(affected_file_ids),
-        )
+        token = self.__invalidations.add(counter, touched_lftp_root_file_ids, touched_active_root_file_ids, affected_file_ids)
         self.__record_cache_invalidation(counter)
         return token
 
-    def __refresh_source_name_counts(self) -> None:
-        counts: dict[str, int] = {}
-        local_files = self.__local_files()
-        remote_files = self.__remote_files()
-        for file_id in set(local_files).union(remote_files):
-            source = local_files.get(file_id) or remote_files[file_id]
-            counts[source.name] = counts.get(source.name, 0) + 1
-        self.__source_name_counts = counts
-        self.__status_only_file_names = {
-            file_id: status.name for file_id, status in self.__lftp_statuses.items()
-            if self.__local_file(file_id) is None and self.__remote_file(file_id) is None
-        }
-        status_counts: dict[str, int] = {}
-        for name in self.__status_only_file_names.values():
-            status_counts[name] = status_counts.get(name, 0) + 1
-        self.__status_only_name_counts = status_counts
-        self.__active_only_file_names = {
-            file_id: file.name for file_id, file in self.__active_files.items()
-            if self.__local_file(file_id) is None and self.__remote_file(file_id) is None
-        }
-        active_counts: dict[str, int] = {}
-        for name in self.__active_only_file_names.values():
-            active_counts[name] = active_counts.get(name, 0) + 1
-        self.__active_only_name_counts = active_counts
+    def __has_scan_source(self, file_id: str) -> bool:
+        return self.__local_file(file_id) is not None or self.__remote_file(file_id) is not None
 
-    def __local_root_name_key(
-            self, local_file: SystemFile, path_pair_id: Optional[str],
-    ) -> Optional[tuple[str, str]]:
-        normalized_root = self.__resolve_normalized_local_root_path(
-            local_file, path_pair_id,
-        )
-        if normalized_root is None:
-            return None
-        return normalized_root, local_file.name
+    def __refresh_source_name_counts(self) -> None:
+        self.__visibility.refresh_sources(self.__local_files(), self.__remote_files(), self.__lftp_statuses,
+                                          self.__active_sources.roots, self.__has_scan_source)
 
     def __refresh_local_root_name_counts(self) -> None:
-        counts: dict[tuple[str, str], int] = {}
-        for path_pair_id, files in self.__local_files_by_pair.items():
-            for local_file in files.values():
-                key = self.__local_root_name_key(local_file, path_pair_id)
-                if key is not None:
-                    counts[key] = counts.get(key, 0) + 1
-        self.__local_root_name_counts = counts
+        self.__visibility.refresh_local(self.__local_files_by_pair)
         self.__mirror_final_credit.forget_missing(self.__local_file, self.__remote_file)
 
-    def __adjust_local_root_name_count(
-            self, local_file: SystemFile, path_pair_id: Optional[str], delta: int,
-    ) -> None:
-        key = self.__local_root_name_key(local_file, path_pair_id)
-        if key is None:
-            return
-        count = self.__local_root_name_counts.get(key, 0) + delta
-        if count > 0:
-            self.__local_root_name_counts[key] = count
-        else:
-            self.__local_root_name_counts.pop(key, None)
-
     def __update_status_only_name_count(self, file_id: str) -> None:
-        previous_name = self.__status_only_file_names.pop(file_id, None)
-        if previous_name is not None:
-            remaining = self.__status_only_name_counts.get(previous_name, 0) - 1
-            if remaining > 0:
-                self.__status_only_name_counts[previous_name] = remaining
-            else:
-                self.__status_only_name_counts.pop(previous_name, None)
         status = self.__lftp_statuses.get(file_id)
-        if status is None or self.__local_file(file_id) is not None or self.__remote_file(file_id) is not None:
-            return
-        self.__status_only_file_names[file_id] = status.name
-        self.__status_only_name_counts[status.name] = self.__status_only_name_counts.get(status.name, 0) + 1
+        name = status.name if status is not None and not self.__has_scan_source(file_id) else None
+        self.__visibility.status_without_source(file_id, name)
 
     def __update_active_only_name_count(self, file_id: str) -> None:
-        previous_name = self.__active_only_file_names.pop(file_id, None)
-        if previous_name is not None:
-            remaining = self.__active_only_name_counts.get(previous_name, 0) - 1
-            if remaining > 0:
-                self.__active_only_name_counts[previous_name] = remaining
-            else:
-                self.__active_only_name_counts.pop(previous_name, None)
-        active_file = self.__active_files.get(file_id)
-        if active_file is None or self.__local_file(file_id) is not None or self.__remote_file(file_id) is not None:
-            return
-        self.__active_only_file_names[file_id] = active_file.name
-        self.__active_only_name_counts[active_file.name] = self.__active_only_name_counts.get(active_file.name, 0) + 1
+        active = self.__active_sources.roots.get(file_id)
+        name = active.name if active is not None and not self.__has_scan_source(file_id) else None
+        self.__visibility.active_without_source(file_id, name)
+
+    def __pair_delta_is_globally_safe(
+            self, pair: str | None, local_files: dict[str, SystemFile], remote_files: dict[str, SystemFile],
+            unknown_local_path_pair_ids: set[str | None],
+    ) -> bool:
+        refusal = self.__visibility.pair_refusal(
+            pair, local_files, remote_files, unknown_local_path_pair_ids,
+            previous_local=self.__local_files_by_pair.get(pair, {}), previous_remote=self.__remote_files_by_pair.get(pair, {}),
+            unknown_before=self.__lifecycle.unknown_pairs, extracted=self.__lifecycle.extracted,
+            statuses=self.__lftp_statuses, active=self.__active_sources.roots, reasons=self.__invalidations.reasons,
+            touched=self.__invalidations.status_touched | self.__invalidations.active_touched,
+        )
+        return refusal is None or self.__reject_pair_safety(refusal)
+
+    def __active_transfer_delta_global_state_is_safe(self, root_file_ids: Set[str]) -> bool:
+        return self.__visibility.active_delta_safe(root_file_ids,
+                                                   lambda file_id: self.__remote_file(file_id) or self.__local_file(file_id),
+                                                   self.__lifecycle.extracted)
 
     @staticmethod
     def __build_dummy_model_logger() -> logging.Logger:
@@ -660,694 +468,61 @@ class ModelBuilder:
         logger.propagate = False
         return logger
 
-    def set_stop_resume_trace_breadcrumb(self, emitter: Optional[BreadcrumbTraceEmitter]) -> None:
-        """Attach the shared opt-in bounded breadcrumb emitter."""
-        if emitter is not self.__stop_resume_trace_breadcrumb:
-            self.__model_publication_trace_last_enabled = False
-            for signature_key in [
-                    key for key in self.__stop_resume_trace_last_signatures
-                    if key[1] == "remote_publication"
-            ]:
-                self.__stop_resume_trace_last_signatures.pop(signature_key, None)
-            for signature_key in [
-                    key for key in self.__stop_resume_trace_last_signatures
-                    if key[0].startswith("local-source-adoption:")
-            ]:
-                self.__stop_resume_trace_last_signatures.pop(signature_key, None)
-        self.__stop_resume_trace_breadcrumb = emitter
+    def __lifecycle_local_flow_details(self, file_id: str, **facts: object) -> dict[str, object]:
+        return LifecyclePublicationTrace(self.__render_trace).local_flow_details(file_id, self.__local_file, **facts)
 
-    def __lifecycle_local_flow_details(
-            self, file_id: str, *, local_scan_snapshot: object, local_scan_authority: object,
-            local_pair_authority_tokens: object, local_completed_pair_ids: object,
-            local_incomplete_pair_ids: object, local_process_session: object,
-            local_process_generation: object,
-            local_accumulator_session: object, pre_poll_file_ids: object,
-    ) -> dict[str, object]:
-        """Join one lifecycle marker to current local input and bucket facts."""
-        path_pair_id = None
-        root_name = file_id
-        canonical_root_id = False
-        try:
-            decoded_id = json.loads(file_id)
-            if isinstance(decoded_id, list) and len(decoded_id) == 2 and \
-                    isinstance(decoded_id[0], str) and isinstance(decoded_id[1], str):
-                path_pair_id, root_name = decoded_id
-            canonical_root_id = bool(root_name) and "/" not in root_name and "\\" not in root_name and \
-                ModelFile.build_file_id(root_name, path_pair_id) == file_id
-        except (TypeError, ValueError):
-            pass
-        root_key = (path_pair_id, root_name)
-        source = local_scan_snapshot.get(root_key) \
-            if canonical_root_id and isinstance(local_scan_snapshot, dict) else None
-        authority_source = local_scan_authority.get(root_key) \
-            if canonical_root_id and isinstance(local_scan_authority, dict) else None
-        input_state = "unknown"
-        authority_state = "unknown"
-        authority_entry = "unknown"
-        input_generation = None
-        pair_token = local_pair_authority_tokens.get(path_pair_id) \
-            if isinstance(local_pair_authority_tokens, dict) else None
-        pair_complete = path_pair_id in local_completed_pair_ids \
-            if isinstance(local_completed_pair_ids, (set, frozenset)) else None
-        pair_incomplete = path_pair_id in local_incomplete_pair_ids \
-            if isinstance(local_incomplete_pair_ids, (set, frozenset)) else None
-        if canonical_root_id and isinstance(local_scan_authority, dict):
-            if root_key in local_scan_authority:
-                authority_entry = "known_none" if authority_source is None else (
-                    "present" if isinstance(authority_source, SystemFile) and
-                    authority_source.name == root_name and authority_source.path_pair_id == path_pair_id
-                    else "malformed"
-                )
-            elif pair_complete is True and pair_incomplete is False:
-                authority_entry = "absent_complete"
-            elif pair_incomplete is True:
-                authority_entry = "absent_incomplete"
-            else:
-                authority_entry = "absent_unknown"
-        source_member = isinstance(source, SystemFile) and source.name == root_name and \
-            source.path_pair_id == path_pair_id
-        pair_completed = pair_complete is True and pair_incomplete is False
-        if canonical_root_id and source_member:
-            input_state = "member"
-        elif canonical_root_id and pair_completed and isinstance(local_scan_snapshot, dict) and \
-                root_key not in local_scan_snapshot:
-            input_state = "no_member"
-        if canonical_root_id:
-            sessions_current = isinstance(local_process_session, str) and bool(local_process_session) and \
-                isinstance(local_accumulator_session, str) and bool(local_accumulator_session) and \
-                local_process_session == local_accumulator_session and \
-                isinstance(pair_token, tuple) and len(pair_token) == 2 and \
-                pair_token[0] == local_process_session and type(pair_token[1]) is int and pair_token[1] >= 0 and \
-                type(local_process_generation) is int and pair_token[1] == local_process_generation
-            source_authority_current = isinstance(local_scan_snapshot, dict) and \
-                isinstance(local_scan_authority, dict) and (
-                    source_member and authority_source is source or
-                    root_key not in local_scan_snapshot and root_key not in local_scan_authority
-                )
-            if sessions_current and pair_completed and source_authority_current:
-                authority_state = "accepted_current"
-                input_generation = pair_token[1]
-        pre_poll_selected = file_id in pre_poll_file_ids \
-            if isinstance(pre_poll_file_ids, (set, frozenset)) else None
-        bucket_state = "unknown"
-        if canonical_root_id:
-            try:
-                bucket_file = self.__local_file(file_id)
-                bucket_state = "no_member" if bucket_file is None else (
-                    "member" if isinstance(bucket_file, SystemFile) and
-                    bucket_file.name == root_name and bucket_file.path_pair_id == path_pair_id else "unknown"
-                )
-            except Exception:
-                bucket_state = "unknown"
-        return {
-            "local_flow_schema": "exact_local_flow_join.v1",
-            "local_flow_pre_poll_selected": pre_poll_selected,
-            "local_flow_input": input_state,
-            "local_flow_basis": authority_state,
-            "local_flow_input_entry": authority_entry,
-            "local_flow_pair_complete": pair_complete,
-            "local_flow_pair_incomplete": pair_incomplete,
-            "local_flow_generation": input_generation,
-            "local_flow_bucket": bucket_state,
-        }
-
-    def record_lifecycle_candidate_publication(
-            self, candidate: Model, build_kind: str, *, local_scan_snapshot: object = None,
-            local_scan_authority: object = None, local_pair_authority_tokens: object = None,
-            local_completed_pair_ids: object = None, local_incomplete_pair_ids: object = None,
-            local_process_session: object = None, local_accumulator_session: object = None,
-            local_process_generation: object = None,
-            pre_poll_file_ids: object = None,
-            current_process_final_publication_file_ids: object = None,
-            live: Optional[Model] = None,
-    ) -> set[str]:
-        """Trace global-marker subjects before a candidate reaches the live model."""
-        if not self.__is_stop_resume_trace_enabled("lifecycle.persist", "info"):
-            return set()
-        subject_ids = set(self.__downloaded_files or set()) | set(self.__final_move_succeeded_files)
-        for file_id in tuple(subject_ids):
-            try:
-                candidate_file = candidate.get_file(file_id)
-            except ModelError:
-                self.__record_lifecycle_persist_breadcrumb_for_file_id("model_candidate", file_id, {
-                    "selected_root_ref": opaque_trace_correlation(file_id),
-                    "candidate_state": "absent",
-                    "build_kind": build_kind,
-                    "adoption_kind": "pending",
-                    "candidate_version": candidate.version,
-                    "live_version": getattr(live, "version", None),
-                    **self.__lifecycle_local_flow_details(
-                        file_id,
-                        local_scan_snapshot=local_scan_snapshot,
-                        local_scan_authority=local_scan_authority,
-                        local_pair_authority_tokens=local_pair_authority_tokens,
-                        local_completed_pair_ids=local_completed_pair_ids,
-                        local_incomplete_pair_ids=local_incomplete_pair_ids,
-                        local_process_session=local_process_session,
-                        local_process_generation=local_process_generation,
-                        local_accumulator_session=local_accumulator_session,
-                        pre_poll_file_ids=pre_poll_file_ids,
-                    ),
-                })
-                continue
-            self.__record_lifecycle_persist_breadcrumb("model_candidate", candidate_file, {
-                "selected_root_ref": opaque_trace_correlation(file_id),
-                "candidate_state": self.__state_category(candidate_file),
-                "candidate_local_size": self.__lifecycle_uint63(candidate_file.local_size),
-                "candidate_complete_local_coverage": candidate_file.complete_local_coverage
-                if type(candidate_file.complete_local_coverage) is bool else None,
-                "current_process_final_publication": (
-                    file_id in current_process_final_publication_file_ids
-                    if isinstance(current_process_final_publication_file_ids, (set, frozenset)) else None
-                ),
-                "build_kind": build_kind,
-                "adoption_kind": "pending",
-                "candidate_version": candidate.version,
-                "live_version": getattr(live, "version", None),
-                **self.__lifecycle_local_flow_details(
-                    file_id,
-                    local_scan_snapshot=local_scan_snapshot,
-                    local_scan_authority=local_scan_authority,
-                    local_pair_authority_tokens=local_pair_authority_tokens,
-                    local_completed_pair_ids=local_completed_pair_ids,
-                    local_incomplete_pair_ids=local_incomplete_pair_ids,
-                    local_process_session=local_process_session,
-                    local_process_generation=local_process_generation,
-                    local_accumulator_session=local_accumulator_session,
-                    pre_poll_file_ids=pre_poll_file_ids,
-                ),
-            })
-        return subject_ids
+    def record_lifecycle_candidate_publication(self, candidate: Model, build_kind: str, **facts: object) -> set[str]:
+        return LifecyclePublicationTrace(self.__render_trace).candidate(
+            candidate, build_kind, source_lookup=self.__local_file,
+            downloaded=self.__lifecycle.downloaded, finalized=self.__lifecycle.finalized, **facts,
+        )
 
     def record_lifecycle_live_publication(
-            self, candidate: Model, live: Model, subject_ids: set[str],
-            build_kind: str, adoption_kind: str, *, local_scan_snapshot: object = None,
-            local_scan_authority: object = None, local_pair_authority_tokens: object = None,
-            local_completed_pair_ids: object = None, local_incomplete_pair_ids: object = None,
-            local_process_session: object = None, local_accumulator_session: object = None,
-            local_process_generation: object = None,
-            pre_poll_file_ids: object = None,
-            current_process_final_publication_file_ids: object = None,
+            self, candidate: Model, live: Model, subject_ids: set[str], build_kind: str, adoption_kind: str,
+            **facts: object,
     ) -> None:
-        """Trace the resulting live state for the same ephemeral candidate subjects."""
-        if not self.__is_stop_resume_trace_enabled("lifecycle.persist", "info"):
-            return
-        for file_id in subject_ids:
-            candidate_state = "absent"
-            live_state = "absent"
-            candidate_file = None
-            try:
-                candidate_file = candidate.get_file(file_id)
-                candidate_state = self.__state_category(candidate_file)
-            except ModelError:
-                pass
-            try:
-                live_file = live.get_file(file_id)
-                live_state = self.__state_category(live_file)
-            except ModelError:
-                live_file = None
-            live_scope_version = None
-            live_local_size = None
-            live_child_count = None
-            if live_file is not None:
-                try:
-                    live_scope_version = self.__lifecycle_uint63(
-                        live.scope_version(live_file.path_pair_id),
-                    )
-                except Exception:
-                    pass
-                try:
-                    live_local_size = self.__lifecycle_uint63(live_file.local_size)
-                except Exception:
-                    pass
-                try:
-                    live_child_count = self.__lifecycle_uint63(live_file.child_count)
-                except Exception:
-                    pass
-            self.__record_lifecycle_persist_breadcrumb_for_file_id("model_live_publication", file_id, {
-                "selected_root_ref": opaque_trace_correlation(file_id),
-                "candidate_state": candidate_state,
-                "live_state": live_state,
-                "candidate_local_size": (
-                    self.__lifecycle_uint63(candidate_file.local_size)
-                    if isinstance(candidate_file, ModelFile) else None
-                ),
-                "candidate_complete_local_coverage": (
-                    candidate_file.complete_local_coverage
-                    if isinstance(candidate_file, ModelFile) and
-                    type(candidate_file.complete_local_coverage) is bool else None
-                ),
-                "current_process_final_publication": (
-                    file_id in current_process_final_publication_file_ids
-                    if isinstance(current_process_final_publication_file_ids, (set, frozenset)) else None
-                ),
-                "live_complete_local_coverage": (
-                    live_file.complete_local_coverage
-                    if isinstance(live_file, ModelFile) and type(live_file.complete_local_coverage) is bool else None
-                ),
-                "build_kind": build_kind,
-                "adoption_kind": adoption_kind,
-                "candidate_version": candidate.version,
-                "live_version": live.version,
-                "scope_version": live_scope_version,
-                "local_size": live_local_size,
-                "child_count": live_child_count,
-                **self.__lifecycle_local_flow_details(
-                    file_id,
-                    local_scan_snapshot=local_scan_snapshot,
-                    local_scan_authority=local_scan_authority,
-                    local_pair_authority_tokens=local_pair_authority_tokens,
-                    local_completed_pair_ids=local_completed_pair_ids,
-                    local_incomplete_pair_ids=local_incomplete_pair_ids,
-                    local_process_session=local_process_session,
-                    local_process_generation=local_process_generation,
-                    local_accumulator_session=local_accumulator_session,
-                    pre_poll_file_ids=pre_poll_file_ids,
-                ),
-            })
-
-    @staticmethod
-    def __lifecycle_uint63(value: object) -> Optional[int]:
-        """Keep live publication shape facts finite without coercing booleans."""
-        return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+        LifecyclePublicationTrace(self.__render_trace).live_publication(
+            candidate, live, subject_ids, build_kind, adoption_kind, source_lookup=self.__local_file, **facts,
+        )
 
     def record_lifecycle_completion_arbitration(
-            self, file_id: str, completion_outcome: str,
-            current_process_final_publication: bool,
+            self, file_id: str, completion_outcome: str, current_process_final_publication: bool,
     ) -> None:
-        """Record raw post-finalization inputs without inferring a winner."""
-        if not self.__is_stop_resume_trace_enabled("lifecycle.persist", "info"):
-            return
-        if not isinstance(file_id, str) or completion_outcome not in _LIFECYCLE_COMPLETION_OUTCOMES:
-            return
-        try:
-            downloaded_marker_present = self.__downloaded_files is not None and \
-                file_id in self.__downloaded_files
-        except Exception:
-            downloaded_marker_present = False
-        try:
-            final_move_marker_present = file_id in self.__final_move_succeeded_files
-        except Exception:
-            final_move_marker_present = False
-        details: dict[str, object] = {
-            "completion_outcome": completion_outcome,
-            "arbitration_source": "unresolved",
-            "direct_child_status_observed": "unknown",
-            "root_status_observed": False,
-            "root_status_state": "absent",
-            "root_status_active_child_match": False,
-            "root_status_active_child_state": "not_observed",
-            "snapshot_candidate_present": False,
-            "downloaded_marker_present": downloaded_marker_present,
-            "final_move_marker_present": final_move_marker_present,
-            "current_process_final_publication": current_process_final_publication is True,
-            "built_model_state": "unknown",
-        }
-        try:
-            details.update(self.__completion_status_observations(file_id))
-        except Exception:
-            pass
-        try:
-            snapshot = self.__completion_snapshot_candidate(file_id)
-            details["snapshot_candidate_present"] = snapshot is not None
-            if snapshot is not None:
-                try:
-                    updated_at_ns = getattr(snapshot, "updated_at_ns", None)
-                    if type(updated_at_ns) is int and updated_at_ns > 0:
-                        age_ms = (time.monotonic_ns() - updated_at_ns) // 1_000_000
-                        details["snapshot_age_ms"] = max(0, min(age_ms, 2_147_483_647))
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        try:
-            cached_model = self.__cached_model
-            if cached_model is not None:
-                details["built_model_state"] = self.__state_category(cached_model.get_file(file_id))
-        except Exception:
-            pass
-        try:
-            self.__record_lifecycle_persist_breadcrumb_for_file_id(
-                "completion_finalized_arbitration", file_id, details,
-            )
-        except Exception:
-            # Diagnostics must never affect the completion or publication path.
-            try:
-                self.logger.debug("Ignoring lifecycle completion arbitration failure", exc_info=True)
-            except Exception:
-                pass
+        LifecyclePublicationTrace(self.__render_trace).completed(
+            file_id, completion_outcome, current_process_final_publication,
+            downloaded=self.__lifecycle.downloaded, finalized=self.__lifecycle.finalized,
+            cached_model=self.__cached_model, statuses=self.__lftp_statuses, retention=self.__transfer_retention,
+            local_lookup=self.__local_file, remote_lookup=self.__remote_file,
+        )
 
-    def __completion_snapshot_candidate(
-            self, file_id: str,
-    ) -> Optional[_RecentLiveTransferSnapshot]:
-        """Read one pure-resolved snapshot candidate without judging eligibility."""
-        remote = self.__remote_file(file_id)
-        local = self.__local_file(file_id)
-        root_file_id = self.__resolve_root_file_id(file_id, remote, local)
-        for snapshots in (
-                self.__recent_live_transfer_snapshots,
-                self.__retained_stopped_transfer_snapshots,
-        ):
-            _, snapshot = self.__resolve_transfer_snapshot(
-                snapshots, file_id, root_file_id,
-            )
-            if snapshot is not None:
-                return snapshot
-        return None
+    def set_stop_resume_trace_breadcrumb(self, emitter: Optional[BreadcrumbTraceEmitter]) -> None:
+        self.__render_trace.set_emitter(emitter)
 
-    @staticmethod
-    def __completion_status_state(status: Optional[LftpJobStatus]) -> str:
-        if status is None:
-            return "absent"
-        try:
-            if status.state == LftpJobStatus.State.RUNNING:
-                return "running"
-            if status.state == LftpJobStatus.State.QUEUED:
-                return "queued"
-        except Exception:
-            pass
-        return "unknown"
+    def set_stop_resume_trace_cycle_context(self, context: Optional[dict[str, object]]) -> None:
+        self.__render_trace.set_cycle_context(context)
 
-    @staticmethod
-    def __completion_file_path(file_id: str) -> tuple[Optional[str], Optional[str]]:
-        """Return the local path/pair projection of an existing model id."""
-        if not isinstance(file_id, str):
-            return None, None
-        try:
-            parsed = json.loads(file_id)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return file_id, None
-        if isinstance(parsed, list) and len(parsed) == 2 and \
-                isinstance(parsed[0], str) and isinstance(parsed[1], str):
-            return parsed[1], parsed[0]
-        return file_id, None
-
-    def __completion_status_observations(self, file_id: str) -> dict[str, object]:
-        """Capture direct/root status observations without selecting authority."""
-        child_path, child_pair_id = self.__completion_file_path(file_id)
-        direct_status = self.__lftp_statuses.get(file_id)
-        observations: dict[str, object] = {
-            "direct_child_status_observed": self.__completion_status_state(direct_status),
-        }
-        if not isinstance(child_path, str):
-            return observations
-        for status in self.__lftp_statuses.values():
-            if status.file_id == file_id or status.path_pair_id != child_pair_id:
-                continue
-            root_path = status.name
-            if not isinstance(root_path, str) or not child_path.startswith(root_path + os.sep):
-                continue
-            observations["root_status_observed"] = True
-            observations["root_status_state"] = self.__completion_status_state(status)
-            child_status_path = "/".join(child_path.split(os.sep)[1:])
-            try:
-                active_paths = status.get_active_file_transfer_states()
-            except Exception:
-                continue
-            if any(active_name == child_status_path for active_name, _ in active_paths):
-                observations["root_status_active_child_match"] = True
-                observations["root_status_active_child_state"] = observations["root_status_state"]
-            break
-        return observations
+    def begin_stop_resume_trace_cycle(self, cycle_id: int) -> None:
+        self.__render_trace.begin_cycle(cycle_id)
 
     def is_stop_resume_trace_enabled(self) -> bool:
         """Expose the current fail-closed diagnostic gate to stream emitters."""
-        return self.__is_stop_resume_trace_enabled()
-
-    def set_stop_resume_trace_cycle_context(self, context: Optional[dict[str, object]]) -> None:
-        self.__stop_resume_trace_cycle_context = dict(context or {})
+        return self.__render_trace.lifecycle_enabled()
 
     def stop_resume_trace_metadata_for_file(self, model_file: Optional[ModelFile]) -> Optional[dict[str, object]]:
         """Return metadata for active/recent transfer SSE correlation."""
-        if model_file is None or not self.__is_stop_resume_trace_enabled("model.lifecycle", "info") or \
+        if model_file is None or not self.__render_trace.lifecycle_enabled("model.lifecycle", "info") or \
                 not self.__is_relevant_trace_file(model_file):
             return None
-        cycle = self.__stop_resume_trace_cycle_id
+        cycle = self.__render_trace.cycle_id
         if cycle is None:
             return None
         return {
             "cycle": cycle,
             "corr_id": "stop-resume:{}:{}".format(model_file.file_id, cycle),
             "file_id": model_file.file_id,
-            "context": dict(self.__stop_resume_trace_cycle_context),
+            "context": dict(self.__render_trace.context),
             "backend_timestamp_ms": int(time.time_ns() / 1_000_000),
         }
-
-    def __is_stop_resume_trace_enabled(
-            self, category: str = "model.lifecycle", level: str = "info",
-    ) -> bool:
-        emitter = self.__stop_resume_trace_breadcrumb
-        if emitter is None:
-            self.__stop_resume_trace_last_enabled = False
-            return False
-        try:
-            enabled = _breadcrumb_effectively_enabled(emitter, category, level)
-        except Exception:
-            enabled = False
-        if enabled and not self.__stop_resume_trace_last_enabled:
-            self.__stop_resume_trace_last_signatures.clear()
-        self.__stop_resume_trace_last_enabled = enabled
-        return enabled
-
-    def __is_model_presentation_trace_enabled(self) -> bool:
-        """Read the presentation category gate without changing trace state."""
-        emitter = self.__stop_resume_trace_breadcrumb
-        if emitter is None:
-            return False
-        effective = getattr(emitter, "is_effectively_enabled", None)
-        if not callable(effective):
-            return False
-        try:
-            return effective("model.presentation", "info") is True
-        except Exception:
-            return False
-
-    def __is_model_publication_trace_enabled(self) -> bool:
-        """Require an explicit policy rule for bounded per-file diagnostics."""
-        emitter = self.__stop_resume_trace_breadcrumb
-        if emitter is None:
-            enabled = False
-        elif not _breadcrumb_effectively_enabled(emitter, "model.publication", "info"):
-            enabled = False
-        else:
-            configured = getattr(emitter, "is_explicitly_configured", None)
-            try:
-                enabled = callable(configured) and configured("model.publication") is True
-            except Exception:
-                enabled = False
-        if enabled and not self.__model_publication_trace_last_enabled:
-            self.__model_publication_trace_epoch += 1
-            for signature_key in [
-                    key for key in self.__stop_resume_trace_last_signatures
-                    if key[1] == "remote_publication"
-            ]:
-                self.__stop_resume_trace_last_signatures.pop(signature_key, None)
-        self.__model_publication_trace_last_enabled = enabled
-        return enabled
-
-    def __record_queue_exclusion_trace(
-            self, file_id: str, details: dict[str, object],
-    ) -> None:
-        """Emit one bounded, identity-free Queue exclusion decision."""
-        if not self.__is_stop_resume_trace_enabled("queue.exclusion", "info"):
-            return
-        breadcrumb = self.__stop_resume_trace_breadcrumb
-        if breadcrumb is None:
-            return
-        correlation = "fractional-mtime:{}".format(opaque_trace_correlation(file_id))
-        try:
-            breadcrumb.record(
-                "model_builder",
-                "queue_exclusion_decision",
-                details,
-                stage="queue_exclusion",
-                event_type="diagnostic",
-                category="queue.exclusion",
-                level="info",
-                corr_id=correlation,
-                trace_scope="flow",
-            )
-        except Exception:
-            self.logger.debug("Ignoring Queue exclusion breadcrumb failure", exc_info=True)
-
-    @staticmethod
-    def __state_category(model_file: ModelFile) -> str:
-        state = getattr(model_file, "state", None)
-        name = getattr(state, "name", None)
-        return name.lower() if isinstance(name, str) else "unknown"
-
-    @staticmethod
-    def __model_presentation_visible_state(model_file: ModelFile) -> str:
-        """Mirror the web presentation arbitration for diagnostic comparison."""
-        if model_file.local_present and not model_file.remote_has_transferable_content:
-            return "local_only"
-        has_display_union = model_file.display_size_total is not None and \
-            model_file.display_transferred_size is not None
-        has_complete_display_union = model_file.display_size_total is not None and \
-            model_file.display_transferred_size is not None and \
-            model_file.display_size_total > 0 and \
-            model_file.display_transferred_size >= model_file.display_size_total
-        progress_total = model_file.display_size_total if has_display_union else model_file.remote_size
-        progress_transferred = model_file.display_transferred_size \
-            if has_display_union else model_file.transferred_size
-        has_complete_progress = model_file.complete_local_coverage and \
-            (not has_display_union or has_complete_display_union) and \
-            not model_file.explicitly_stopped
-        has_retained_progress = (
-            model_file.remote_has_transferable_content
-            and (progress_total or 0) > 0
-            and ((progress_transferred or 0) > 0 or (model_file.download_progress or 0) > 0)
-        )
-        if model_file.state in (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED) and \
-                model_file.explicitly_stopped and not model_file.final_move_succeeded:
-            return "stopped"
-        if model_file.state == ModelFile.State.DEFAULT:
-            if has_complete_progress:
-                return "downloaded"
-            if has_retained_progress:
-                return "stopped"
-        if model_file.state == ModelFile.State.DOWNLOADED and model_file.final_move_succeeded:
-            return "move_succeeded"
-        return ModelBuilder.__state_category(model_file)
-
-    def __record_model_presentation_anomaly(self, model_file: ModelFile) -> None:
-        """Emit identity-free evidence for a raw/visible or root/child split."""
-        if not self.__is_model_presentation_trace_enabled():
-            return
-
-        child_counts = {
-            "total": 0,
-            "remote_only": 0,
-            "local_only": 0,
-            "both": 0,
-            "downloaded_presentation": 0,
-            "local_only_presentation": 0,
-        }
-        root_remote_present = bool(model_file.remote_present)
-        root_local_present = bool(model_file.local_present)
-        child_presence_split = False
-        max_children = self.__MODEL_PRESENTATION_TRACE_COUNT_MAX
-        for index, child in enumerate(model_file.iter_children()):
-            if index >= max_children:
-                break
-            child_counts["total"] += 1
-            child_remote_present = bool(child.remote_present)
-            child_local_present = bool(child.local_present)
-            if child_remote_present and child_local_present:
-                child_counts["both"] += 1
-            elif child_remote_present:
-                child_counts["remote_only"] += 1
-            elif child_local_present:
-                child_counts["local_only"] += 1
-            child_presence_split |= (
-                child_remote_present != root_remote_present or
-                child_local_present != root_local_present
-            )
-            child_visible_state = self.__model_presentation_visible_state(child)
-            if child_visible_state == "downloaded":
-                child_counts["downloaded_presentation"] += 1
-            elif child_visible_state == "local_only":
-                child_counts["local_only_presentation"] += 1
-
-        derived_visible_state = self.__model_presentation_visible_state(model_file)
-        raw_state = self.__state_category(model_file)
-        if raw_state == derived_visible_state and not child_presence_split:
-            return
-
-        details: dict[str, object] = {
-            "schema": self.__MODEL_PRESENTATION_TRACE_SCHEMA,
-            "version": 1,
-            "raw_state": raw_state,
-            "derived_visible_state": derived_visible_state,
-            "presence": {
-                "remote_present": root_remote_present,
-                "local_present": root_local_present,
-                "root_child_split": child_presence_split,
-            },
-            "transferable": bool(model_file.remote_has_transferable_content),
-            "coverage": bool(model_file.complete_local_coverage),
-            "stopped": bool(model_file.explicitly_stopped),
-            "child_counts": child_counts,
-        }
-        try:
-            breadcrumb = self.__stop_resume_trace_breadcrumb
-            if breadcrumb is not None:
-                breadcrumb.record(
-                    "model_builder",
-                    "model_presentation_anomaly",
-                    details,
-                    stage="model_presentation",
-                    event_type="diagnostic",
-                    category="model.presentation",
-                    level="info",
-                    corr_id=opaque_trace_correlation(model_file.file_id),
-                    trace_scope="flow",
-                )
-        except Exception:
-            self.logger.debug("Ignoring model presentation breadcrumb failure", exc_info=True)
-
-    def __has_root_lifecycle_marker(self, file_id: str) -> bool:
-        return (
-            file_id in (self.__downloaded_files or ()) or file_id in self.__final_move_succeeded_files
-            or file_id in self.__extracted_files or file_id in self.__move_failed_files
-        )
-
-    def __record_lifecycle_persist_breadcrumb(
-            self, event: str, model_file: ModelFile, details: dict[str, object],
-    ) -> None:
-        """Emit deduplicated generic persist-arbitration evidence under the shared gate."""
-        self.__record_lifecycle_persist_breadcrumb_for_file_id(event, model_file.file_id, details)
-
-    @staticmethod
-    def __lifecycle_trace_coalesce_key(
-            event: str, stage: str, file_id: str, details: dict[str, object],
-    ) -> str:
-        """Create a private semantic key without retaining any source identity."""
-        payload = {
-            "event": event,
-            "stage": stage,
-            "corr_id": opaque_trace_correlation(file_id),
-            "details": details,
-        }
-        return opaque_trace_correlation(json.dumps(payload, sort_keys=True, default=str))
-
-    def __record_lifecycle_persist_breadcrumb_for_file_id(
-            self, event: str, file_id: str, details: dict[str, object],
-    ) -> None:
-        """Retain a subject's opaque correlation even when a candidate lost it."""
-        if not self.__is_stop_resume_trace_enabled("lifecycle.persist", "info"):
-            return
-        try:
-            signature_details = details
-            if event in ("model_candidate", "model_live_publication"):
-                signature_details = {
-                    key: value for key, value in details.items()
-                    if key not in ("candidate_version", "live_version")
-                }
-            signature = json.dumps(signature_details, sort_keys=True, default=str)
-            signature_key = (file_id, event)
-            if self.__stop_resume_trace_last_signatures.get(signature_key) == "retained:" + signature:
-                self.__stop_resume_trace_last_signatures.move_to_end(signature_key)
-                return
-            breadcrumb = self.__stop_resume_trace_breadcrumb
-            if breadcrumb is not None:
-                outcome = breadcrumb.record(
-                    "model_builder", event, {**details, "monotonic_ms": int(time.monotonic_ns() / 1_000_000)},
-                    stage="persist_authority", event_type="diagnostic",
-                    category="lifecycle.persist", level="info",
-                    corr_id=opaque_trace_correlation(file_id), trace_scope="flow",
-                    _coalesce_key=self.__lifecycle_trace_coalesce_key(
-                        event, "persist_authority", file_id, signature_details,
-                    ),
-                )
-                # Enqueued signatures are bounded bookkeeping only; they are
-                # never used to suppress retry. The collector coalesces them
-                # using the private opaque key above.
-                self.__remember_trace_signature(signature_key, signature, outcome == "retained")
-                return
-            self.__remember_trace_signature(signature_key, signature, True)
-        except Exception:
-            self.logger.debug("Ignoring lifecycle persist breadcrumb failure", exc_info=True)
 
     def __is_relevant_trace_file(
             self, model_file: ModelFile, is_stopped: Optional[bool] = None, *, file_id: Optional[str] = None,
@@ -1355,7 +530,7 @@ class ModelBuilder:
         """Keep tracing focused on transfer state, not every scanned file."""
         if file_id is None:
             file_id = model_file.file_id
-        if file_id in self.__recent_live_transfer_snapshots or file_id in self.__retained_stopped_transfer_snapshots:
+        if file_id in self.__transfer_retention.recent or file_id in self.__transfer_retention.stopped:
             return True
         # A live LFTP root can reconcile to a terminal model state before its
         # transfer snapshot is evicted.  Keep that canonical status membership
@@ -1368,116 +543,17 @@ class ModelBuilder:
             return True
         return model_file.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
 
-    @staticmethod
-    def __summarize_target_archive_source(arbitration_source: str,
-                                          model_file: ModelFile,
-                                          local: Optional[SystemFile],
-                                          transfer_state: Optional[_TransferState]) -> str:
-        if arbitration_source in (
-            "recent_live_snapshot",
-            "live_status",
-        ):
-            return "live_transfer"
-        if arbitration_source in (
-            "retained_recent_live_snapshot",
-            "retained_stopped_snapshot",
-            "retained_stopped_snapshot_from_live_status",
-            "retained_stopped_snapshot_without_live_progress",
-            "live_status_coalesced_with_retained_floor",
-        ):
-            return "retained_snapshot"
-        if arbitration_source == "staging_completion_without_live_status":
-            return "staging_only"
-        if arbitration_source == "suppressed_by_authoritative_local_completion":
-            return "authoritative_local"
-        if model_file.state == ModelFile.State.EXTRACTED:
-            return "persisted_extracted"
-        if model_file.state == ModelFile.State.DOWNLOADED:
-            return "persisted_downloaded"
-        if is_authoritative_local_file(local):
-            return "authoritative_local"
-        if transfer_state is not None:
-            return "live_transfer"
-        return "scan_only"
-
-    def __trace_target_archive_arbitration(self,
-                                           model_file: ModelFile,
-                                           root_file_id: str,
-                                           is_stopped: bool,
-                                           remote_present: bool,
-                                           local_present: bool,
-                                           local: Optional[SystemFile],
-                                           active_present: bool,
-                                           local_freshness: str,
-                                           status: Optional[LftpJobStatus],
-                                           transfer_state: Optional[_TransferState],
-                                           arbitration_source: str) -> None:
-        if not self.__archive_trace.matches(model_file.name, model_file.file_id, root=model_file.file_id == root_file_id):
-            return
-
-        self.__archive_trace.emit("arbitration", {
-            "model_source": "rebuilt",
-            "source_kind": ModelBuilder.__summarize_target_archive_source(
-                arbitration_source,
-                model_file,
-                local,
-                transfer_state,
-            ),
-            "local_freshness": local_freshness,
-            "resolved_identity": {
-                "file_id": model_file.file_id,
-                "root_file_id": root_file_id,
-                "path_pair_id": model_file.path_pair_id,
-                "path_pair_name": model_file.path_pair_name,
-            },
-            "markers": {
-                "downloaded": self.__model_file_matches_persisted_name(model_file, self.__downloaded_files),
-                "extracted": self.__model_file_matches_persisted_name(model_file, self.__extracted_files),
-                "stopped": is_stopped,
-            },
-            "raw_lftp_status": {
-                "state": ModelBuilder.__enum_name(status.state) if status is not None else None,
-                "job_id": status.id if status is not None else None,
-                "file_id": status.file_id if status is not None else None,
-                "transfer": ModelBuilder.__summarize_transfer_state(transfer_state),
-            },
-            "matched_local": {
-                "name": local.name if local is not None else None,
-                "path": self.__resolve_local_disk_path(model_file, local),
-            },
-            "local_data_role": ModelBuilder.__summarize_local_data_role(
-                model_file,
-                local,
-                transfer_state,
-                arbitration_source,
-            ),
-            "local_size_apparent": local.size if local is not None else None,
-            "local_size_allocated": self.__get_allocated_local_size(model_file, local),
-            "presence": {
-                "remote": remote_present,
-                "local": local_present,
-                "active": active_present,
-                "live_transfer": transfer_state is not None,
-            },
-            "arbitration_source": arbitration_source,
-            "final_model": ModelBuilder.__summarize_rendered_model(model_file),
-        })
-
-    def begin_stop_resume_trace_cycle(self, cycle_id: int) -> None:
-        self.__stop_resume_trace_cycle_id = cycle_id
-        self.__stop_resume_trace_cycle_context = {}
-
     def finish_stop_resume_trace_cycle(self, model: Model, build_triggered: bool) -> None:
-        if not self.__is_stop_resume_trace_enabled() or build_triggered:
+        if not self.__render_trace.lifecycle_enabled() or build_triggered:
             return
         # Every relevant trace subject is already owned by one of these
         # runtime sets. Walking the complete model here made a no-rebuild
         # breadcrumb cycle O(all scanned roots) even when no transfer existed.
-        candidate_file_ids = set(self.__recent_live_transfer_snapshots)
-        candidate_file_ids.update(self.__retained_stopped_transfer_snapshots)
+        candidate_file_ids = set(self.__transfer_retention.recent)
+        candidate_file_ids.update(self.__transfer_retention.stopped)
         candidate_file_ids.update(self.__lftp_statuses)
-        candidate_file_ids.update(self.__stopped_files)
-        candidate_file_ids.update(self.__active_file_ids)
+        candidate_file_ids.update(self.__lifecycle.stopped)
+        candidate_file_ids.update(self.__active_sources.file_ids)
         for file_id in candidate_file_ids:
             try:
                 model_file = model.get_file(file_id)
@@ -1485,11 +561,11 @@ class ModelBuilder:
                 continue
             if not self.__is_relevant_trace_file(model_file):
                 continue
-            self.__trace_cycle_event("no_rebuild", {
+            self.__render_trace.cycle_event("no_rebuild", {
                 "model_source": "cached",
                 "file_id": model_file.file_id,
-                "final_model": self.__summarize_rendered_model(model_file),
-                "update_context": dict(self.__stop_resume_trace_cycle_context),
+                "final_model": rendered_row_details(model_file),
+                "update_context": dict(self.__render_trace.context),
             })
 
     @staticmethod
@@ -1545,156 +621,23 @@ class ModelBuilder:
                             child.file_id in self.__current_child_directories)
 
     @staticmethod
-    def __model_file_matches_persisted_name(model_file: ModelFile, persisted_names: Optional[set[str]]) -> bool:
-        if persisted_names is None:
-            return False
-        if model_file.file_id in persisted_names:
-            return True
-        return False
-
-    @staticmethod
     def __extract_status_key(status: ExtractStatus) -> str:
         if status.file_id is not None:
             return status.file_id
         return ModelFile.build_file_id(status.name, status.path_pair_id)
 
-    @staticmethod
-    def __candidate_stopped_file_ids(file_id: Optional[str],
-                                     remote: Optional[SystemFile] = None,
-                                     local: Optional[SystemFile] = None,
-                                     status: Optional[LftpJobStatus] = None) -> set[str]:
-        candidate_ids: set[str] = set()
-        if file_id is not None:
-            candidate_ids.add(file_id)
+    @property
+    def __extract_statuses(self) -> dict[str, ExtractStatus]:
+        return self.__lifecycle.extract_statuses
 
-        path_pair_id = remote.path_pair_id if remote and remote.path_pair_id is not None else \
-            local.path_pair_id if local and local.path_pair_id is not None else \
-            status.path_pair_id if status and status.path_pair_id is not None else None
-        if path_pair_id is None:
-            return candidate_ids
+    @property
+    def __validation_statuses(self) -> dict[str, ValidateStatus]:
+        return self.__lifecycle.validation_statuses
 
-        full_path = status.name if status is not None else \
-            remote.name if remote is not None else \
-            local.name if local is not None else None
-        if full_path is None:
-            return candidate_ids
-
-        candidate_ids.add(ModelFile.build_file_id(full_path, path_pair_id))
-        return candidate_ids
-
-    def __is_stopped_file(self,
-                          file_id: str,
-                          remote: Optional[SystemFile] = None,
-                          local: Optional[SystemFile] = None,
-                          status: Optional[LftpJobStatus] = None) -> bool:
-        if any(candidate_id in self.__stopped_files for candidate_id in
-               self.__candidate_stopped_file_ids(file_id, remote, local, status)):
-            return True
-        if remote is None:
-            remote = self.__remote_file(file_id)
-        if local is None:
-            local = self.__local_file(file_id)
-        if remote is None and local is None and status is None:
-            status = self.__lftp_statuses.get(file_id)
-        if status is not None and status.name in self.__stopped_files:
-            return True
-        return (remote is not None and remote.name in self.__stopped_files) or \
-               (local is not None and local.name in self.__stopped_files)
-
-    @staticmethod
-    def __apply_path_pair_metadata(
-        model_file: ModelFile, path_pair_id: Optional[str], path_pair_name: Optional[str]
-    ) -> None:
-        model_file.path_pair_id = path_pair_id
-        model_file.path_pair_name = path_pair_name
-
-    @staticmethod
-    def __enum_name(value: Optional[Enum]) -> Optional[str]:
-        return value.name if value is not None else None
-
-    @staticmethod
-    def __collect_active_file_ids(system_file: SystemFile,
-                                  file_ids: set[str],
-                                  parent_path: Optional[str] = None,
-                                  path_pair_id: Optional[str] = None) -> None:
-        current_path = system_file.name if parent_path is None else os.path.join(parent_path, system_file.name)
-        effective_path_pair_id = system_file.path_pair_id if system_file.path_pair_id is not None else path_pair_id
-        file_ids.add(ModelFile.build_file_id(current_path, effective_path_pair_id))
-        for child in system_file.iter_children():
-            ModelBuilder.__collect_active_file_ids(child, file_ids, current_path, effective_path_pair_id)
-
-    @staticmethod
-    def __summarize_transfer_state(
-        transfer_state: Optional[_TransferState]
-    ) -> Optional[dict[str, object]]:
-        if transfer_state is None:
-            return None
-        return {
-            "size_local": transfer_state.size_local,
-            "size_remote": transfer_state.size_remote,
-            "percent_local": transfer_state.percent_local,
-            "speed": transfer_state.speed,
-            "eta": transfer_state.eta,
-        }
-
-    @staticmethod
-    def __summarize_rendered_model(model_file: Optional[ModelFile]) -> Optional[dict[str, object]]:
-        if model_file is None:
-            return None
-        return {
-            "state": ModelBuilder.__enum_name(model_file.state),
-            "transferred_size": model_file.transferred_size,
-            "download_progress": model_file.download_progress,
-            "downloading_speed": model_file.downloading_speed,
-            "eta": model_file.eta,
-        }
-
-    @staticmethod
-    def __summarize_local_freshness(local_file: Optional[SystemFile]) -> str:
-        if local_file is None:
-            return "missing"
-        return "staging" if getattr(local_file, "is_staging", False) else "authoritative"
-
-    @staticmethod
-    def __summarize_local_data_role(model_file: Optional[ModelFile],
-                                    local_file: Optional[SystemFile],
-                                    transfer_state: Optional[_TransferState],
-                                    arbitration_source: str) -> Optional[str]:
-        if local_file is None or model_file is None:
-            return None
-        if arbitration_source in (
-            "suppressed_by_authoritative_local_completion",
-            "suppressed_by_staging_completion_after_live_status_lost",
-            "staging_completion_without_live_status",
-        ):
-            return "completion"
-        if is_authoritative_local_file(local_file) and \
-                transfer_state is None and \
-                model_file.transferred_size is not None and \
-                model_file.transferred_size == local_file.size and \
-                model_file.state != ModelFile.State.DOWNLOADED:
-            return "progress"
-        return "presence"
-
-    @staticmethod
-    def __is_stoppable_model_file(model_file: ModelFile,
-                                  local_file: Optional[SystemFile],
-                                  current_transfer_state: Optional[_TransferState],
-                                  status: Optional[LftpJobStatus] = None) -> bool:
-        if model_file.state == ModelFile.State.QUEUED:
-            return True
-        if model_file.state != ModelFile.State.DOWNLOADING:
-            return False
-        if current_transfer_state is None:
-            return False
-        if model_file.is_dir:
-            return True
-        # Parallel pget continuation needs its segment sidecar to stop safely.
-        # A single-stream GET continuation has no map by design, but a parsed
-        # authoritative running GET status identifies that narrower safe case.
-        return (local_file is not None and getattr(local_file, "status_sidecar_ready", False)) or \
-            (status is not None and status.state == LftpJobStatus.State.RUNNING and
-             status.type == getattr(LftpJobStatus.Type, "GET", None))
+    def __is_stopped_file(self, file_id: str, remote: SystemFile | None = None, local: SystemFile | None = None,
+                          status: LftpJobStatus | None = None) -> bool:
+        return self.__lifecycle.is_stopped(file_id, remote, local, status, remote_for=self.__remote_file,
+                                           local_for=self.__local_file, status_for=self.__lftp_statuses.get)
 
     def set_local_root_paths(self,
                              local_root_paths: Dict[Optional[str], str],
@@ -1703,16 +646,16 @@ class ModelBuilder:
         next_local_staging_paths = {
             path_pair_id: path for path_pair_id, path in (local_staging_paths or {}).items() if path
         }
-        if next_local_root_paths != self.__local_root_paths or next_local_staging_paths != self.__local_staging_paths:
-            for file_id in tuple(self.__startup_folder_progress):
+        if next_local_root_paths != self.__visibility.local_paths or next_local_staging_paths != self.__local_staging_paths:
+            for file_id in tuple(self.__startup_progress.entries):
                 pair_id = self.__file_id_path_pair_id(file_id)
-                if next_local_root_paths.get(pair_id) != self.__local_root_paths.get(pair_id) or \
+                if next_local_root_paths.get(pair_id) != self.__visibility.local_paths.get(pair_id) or \
                         next_local_staging_paths.get(pair_id) != self.__local_staging_paths.get(pair_id):
                     self.clear_startup_folder_progress(file_id)
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_ROOT_PATHS)
             self.__mirror_final_credit.clear()
-            self.__verified_staged_placement_views.clear()
-        self.__local_root_paths = next_local_root_paths
+            self.__stage_placement.clear()
+        self.__visibility.local_paths = next_local_root_paths
         self.__local_staging_paths = next_local_staging_paths
         self.__refresh_local_root_name_counts()
 
@@ -1721,21 +664,11 @@ class ModelBuilder:
                                   local_file: Optional[SystemFile]) -> Optional[str]:
         if local_file is None:
             return None
-        root_paths = self.__local_staging_paths if getattr(local_file, "is_staging", False) else self.__local_root_paths
+        root_paths = self.__local_staging_paths if getattr(local_file, "is_staging", False) else self.__visibility.local_paths
         resolved_root = root_paths.get(model_file.path_pair_id)
         if resolved_root is None:
             return None
         return os.path.join(resolved_root, model_file.full_path)
-
-    def __resolve_normalized_local_root_path(self,
-                                             local_file: Optional[SystemFile],
-                                             path_pair_id: Optional[str]) -> Optional[str]:
-        if local_file is not None and getattr(local_file, "is_staging", False):
-            return None
-        resolved_root = self.__local_root_paths.get(path_pair_id)
-        if resolved_root is None:
-            return None
-        return os.path.normcase(os.path.normpath(resolved_root.replace("\\", "/")))
 
     def __get_allocated_local_size(self, model_file: ModelFile, local_file: Optional[SystemFile]) -> Optional[int]:
         local_path = self.__resolve_local_disk_path(model_file, local_file)
@@ -1753,254 +686,13 @@ class ModelBuilder:
         except (TypeError, ValueError, OverflowError):
             return None
 
-    @staticmethod
-    def __summarize_snapshot_source(arbitration_source: str) -> str:
-        if arbitration_source == "recent_live_snapshot":
-            return "recent_live_snapshot"
-        if arbitration_source == "retained_recent_live_snapshot":
-            return "retained_recent_live_snapshot"
-        if arbitration_source in (
-            "retained_stopped_snapshot",
-            "retained_stopped_snapshot_from_live_status",
-            "retained_stopped_snapshot_without_live_progress",
-            "live_status_coalesced_with_retained_floor",
-        ):
-            return "retained_stopped_snapshot"
-        return "none"
+    @property
+    def __recent_live_transfer_snapshots(self) -> RecentTransferEvidence:
+        return self.__transfer_retention.recent
 
-    def __trace_cycle_event(self, event: str, payload: dict[str, object]) -> None:
-        if not self.__is_stop_resume_trace_enabled():
-            return
-        resolved_identity = payload.get("resolved_identity")
-        resolved_identity_dict = cast(Dict[object, object], resolved_identity) \
-            if isinstance(resolved_identity, dict) else None
-        file_id_value = payload.get("file_id")
-        if not isinstance(file_id_value, str) and resolved_identity_dict is not None:
-            file_id_value = resolved_identity_dict.get("file_id")
-        file_id = file_id_value if isinstance(file_id_value, str) else None
-        if file_id is None:
-            return
-        trace_payload: dict[str, object] = {
-            "cycle": self.__stop_resume_trace_cycle_id,
-            "event": event,
-            "context": dict(self.__stop_resume_trace_cycle_context),
-        }
-        trace_payload.update(payload)
-        signature_payload = dict(trace_payload)
-        signature_payload.pop("cycle", None)
-        try:
-            signature = json.dumps(signature_payload, sort_keys=True, default=str)
-        except Exception:
-            signature = repr(signature_payload)
-        signature_key = (file_id, event)
-        previous_signature = self.__stop_resume_trace_last_signatures.get(signature_key)
-        if previous_signature == "retained:" + signature:
-            # Keep recently used keys near the tail while preserving one
-            # signature per canonical file/event pair.
-            self.__stop_resume_trace_last_signatures.move_to_end(signature_key)
-            return
-        breadcrumb = self.__stop_resume_trace_breadcrumb
-        if breadcrumb is not None:
-            final_model = payload.get("final_model")
-            details: dict[str, object] = {
-                "event": event,
-                "cycle": self.__stop_resume_trace_cycle_id,
-                "file_id": file_id,
-                "context": dict(self.__stop_resume_trace_cycle_context),
-                "update_context": payload.get(
-                    "update_context",
-                    dict(self.__stop_resume_trace_cycle_context),
-                ),
-            }
-            safe_detail_keys = (
-                "model_source",
-                "update_context",
-                "snapshot_source",
-                "recent_snapshot_present",
-                "retained_snapshot_present",
-                "resolved_identity",
-                "raw_lftp_status",
-                "matched_local",
-                "local_freshness",
-                "local_data_role",
-                "local_size_apparent",
-                "local_size_allocated",
-                "presence",
-                "arbitration_source",
-                "stopped",
-                "inherited_remote_queued_child_count",
-            )
-            for key in safe_detail_keys:
-                if key in payload:
-                    details[key] = payload[key]
-            if isinstance(final_model, dict):
-                details["final_model"] = final_model
-            try:
-                breadcrumb_stage = {
-                    "arbitration": "model_arbitration",
-                    "no_rebuild": "model_no_rebuild",
-                    "target_not_rendered": "model_target_not_rendered",
-                }.get(event, "model_trace")
-                outcome = breadcrumb.record(
-                    "model_builder",
-                    "stop_resume_trace",
-                    details,
-                    stage=breadcrumb_stage,
-                    event_type="diagnostic",
-                    category="model.lifecycle",
-                    level="info",
-                    corr_id="stop-resume:{}:{}".format(
-                        file_id,
-                        self.__stop_resume_trace_cycle_id,
-                    ),
-                    file_id=file_id,
-                    trace_scope="flow",
-                    _coalesce_key=opaque_trace_correlation(signature),
-                )
-                self.__remember_trace_signature(signature_key, signature, outcome == "retained")
-            except Exception:
-                self.logger.debug("Ignoring stop/resume breadcrumb emission failure", exc_info=True)
-
-    def __remember_trace_signature(
-            self, signature_key: tuple[str, str], signature: str, retained: bool,
-    ) -> None:
-        """Bound signature bookkeeping; only retained entries suppress retries."""
-        self.__stop_resume_trace_last_signatures.remember(signature_key, signature, retained)
-
-    def __trace_target_arbitration(self,
-                                   model_file: ModelFile,
-                                   file_id: str,
-                                   root_file_id: str,
-                                   is_stopped: bool,
-                                   remote_present: bool,
-                                   local_present: bool,
-                                   local: Optional[SystemFile],
-                                   active_present: bool,
-                                   local_freshness: str,
-                                   status: Optional[LftpJobStatus],
-                                   transfer_state: Optional[_TransferState],
-                                   arbitration_source: str,
-                                   inherited_remote_queued_child_count: Optional[int] = None) -> None:
-        if not self.__is_stop_resume_trace_enabled():
-            return
-        if not self.__is_relevant_trace_file(model_file, is_stopped, file_id=file_id):
-            return
-        payload: dict[str, object] = {
-            "model_source": "rebuilt",
-            "snapshot_source": ModelBuilder.__summarize_snapshot_source(arbitration_source),
-            "local_freshness": local_freshness,
-            "recent_snapshot_present": arbitration_source == "recent_live_snapshot",
-            "retained_snapshot_present": arbitration_source in (
-                "retained_recent_live_snapshot",
-                "retained_stopped_snapshot",
-                "retained_stopped_snapshot_from_live_status",
-                "retained_stopped_snapshot_without_live_progress",
-                "live_status_coalesced_with_retained_floor",
-            ),
-            "resolved_identity": {
-                "file_id": file_id,
-                "root_file_id": root_file_id,
-                "path_pair_id": model_file.path_pair_id,
-                "path_pair_name": model_file.path_pair_name,
-            },
-            "stopped": is_stopped,
-            "raw_lftp_status": {
-                "state": ModelBuilder.__enum_name(status.state) if status is not None else None,
-                "job_id": status.id if status is not None else None,
-                "file_id": status.file_id if status is not None else None,
-                "transfer": ModelBuilder.__summarize_transfer_state(transfer_state),
-            },
-            "matched_local": {
-                "present": local is not None,
-                "is_staging": bool(getattr(local, "is_staging", False)) if local is not None else None,
-            },
-            "local_data_role": ModelBuilder.__summarize_local_data_role(
-                model_file,
-                local,
-                transfer_state,
-                arbitration_source,
-            ),
-            "local_size_apparent": local.size if local is not None else None,
-            "local_size_allocated": self.__get_allocated_local_size(model_file, local),
-            "presence": {
-                "remote": remote_present,
-                "local": local_present,
-                "active": active_present,
-            },
-            "arbitration_source": arbitration_source,
-            "final_model": ModelBuilder.__summarize_rendered_model(model_file),
-        }
-        if inherited_remote_queued_child_count is not None:
-            payload["inherited_remote_queued_child_count"] = inherited_remote_queued_child_count
-        self.__trace_cycle_event("arbitration", payload)
-
-    @staticmethod
-    def __local_size_is_authoritative_progress(local_file: Optional[SystemFile],
-                                               remote_file: Optional[SystemFile],
-                                               retained_size_local: Optional[int]) -> bool:
-        if local_file is None or not is_authoritative_local_file(local_file):
-            return False
-        if retained_size_local is None:
-            return False
-        return local_file.size >= retained_size_local or \
-            (remote_file is not None and local_file.size >= remote_file.size)
-
-    @staticmethod
-    def __authoritative_remote_leaf_progress_bytes(
-            remote_file: Optional[SystemFile],
-            local_file: Optional[SystemFile]) -> int:
-        """Count local bytes that belong to matching remote leaves only."""
-        if remote_file is None or local_file is None or \
-                remote_file.is_dir != local_file.is_dir or \
-                getattr(local_file, "has_staging_collision", False):
-            return 0
-        if not remote_file.is_dir:
-            if not is_authoritative_local_file(local_file):
-                return 0
-            return min(local_file.size, remote_file.size)
-        local_children = {child.name: child for child in local_file.iter_children()}
-        return sum(
-            ModelBuilder.__authoritative_remote_leaf_progress_bytes(
-                remote_child, local_children.get(remote_child.name)
-            )
-            for remote_child in remote_file.iter_children()
-        )
-
-    @staticmethod
-    def __local_transfer_snapshot_is_caught_up(
-            local_file: Optional[SystemFile],
-            remote_file: Optional[SystemFile],
-            retained_size_local: Optional[int] = None) -> bool:
-        """Whether local scan evidence can retire a transfer snapshot.
-
-        Directory aggregate sizes include local-only leaves, so they cannot
-        establish that a remote tree caught up.  Use the existing recursive
-        completion proof when the snapshot's own node is a directory; retain
-        the established size-based behavior for child and single-file nodes.
-        """
-        if remote_file is not None and remote_file.is_dir:
-            if effective_local_covers_completion(
-                    remote_file, local_file):
-                return True
-            return retained_size_local is not None and \
-                ModelBuilder.__authoritative_remote_leaf_progress_bytes(
-                    remote_file, local_file
-                ) >= retained_size_local
-        if retained_size_local is None:
-            return has_authoritative_root_bytes(
-                local_file, remote_file
-            )
-        return ModelBuilder.__local_size_is_authoritative_progress(
-            local_file, remote_file, retained_size_local
-        )
-
-    @staticmethod
-    def __trusted_final_leaf_bytes(remote_file: Optional[SystemFile],
-                                   local_file: Optional[SystemFile],
-                                   ancestor_has_staging_collision: bool = False) -> int:
-        return portable_final_inventory(
-            remote_file, local_file, ancestor_has_collision=ancestor_has_staging_collision,
-        ).byte_count
+    @property
+    def __retained_stopped_transfer_snapshots(self) -> dict[str, _RecentLiveTransferSnapshot]:
+        return self.__transfer_retention.stopped
 
     __leaf_matches_remote_queue_exclusion_identity = staticmethod(matches_portable_final_identity)
 
@@ -2012,8 +704,8 @@ class ModelBuilder:
         local_roots = self.__local_files_by_pair.get(pair_id)
         return self.__mirror_final_credit.running_bytes(
             file_id, remote, local_roots.get(file_id) if local_roots is not None else None,
-            self.__active_files.get(file_id), status,
-            local_refreshing=pair_id in self.__unknown_local_path_pair_ids,
+            self.__active_sources.roots.get(file_id), status,
+            local_refreshing=pair_id in self.__lifecycle.unknown_pairs,
             verify_counterless=verify_counterless,
         )
 
@@ -2057,13 +749,13 @@ class ModelBuilder:
             return transfer
 
         final_bytes = verified_mirror_final_bytes if verified_mirror_final_bytes is not None else \
-            ModelBuilder.__trusted_final_leaf_bytes(remote_file, local_file)
+            trusted_final_leaf_bytes(remote_file, local_file)
         stage_limit = split_root_stage_checkpoint_limit(
             raw_bytes, matching_snapshot, previous_observed=previous_snapshot is not None, final_bytes=final_bytes,
         )
         checkpoint_bytes = 0
         if stage_limit != 0 and type(transfer.size_local) is int:
-            staged_bytes = ModelBuilder.__staged_remote_leaf_bytes(remote_file, local_file)
+            staged_bytes = staged_remote_leaf_bytes(remote_file, local_file)
             checkpoint_bytes = staged_bytes if stage_limit is None else min(staged_bytes, stage_limit)
         if raw_bytes == 0 and matching_snapshot is not None:
             checkpoint_bytes = max(checkpoint_bytes, fresh_checkpoint_bytes)
@@ -2082,7 +774,7 @@ class ModelBuilder:
     ) -> None:
         """Adopt exact Local sources and invalidate consumers of changed scan proof."""
         trace_enabled = _breadcrumb_effectively_enabled(
-            self.__stop_resume_trace_breadcrumb, "scan.root_shape", "info",
+            self.__render_trace.emitter, "scan.root_shape", "info",
         )
         cached_authority = self.__cached_model_local_scan_authority
         try:
@@ -2100,7 +792,7 @@ class ModelBuilder:
             affected = {
                 file_id
                 for pair, file_ids in adoption.changed_proofs.items()
-                if pair in self.__unknown_local_path_pair_ids and pair in cached_authority[2]
+                if pair in self.__lifecycle.unknown_pairs and pair in cached_authority[2]
                 for file_id in file_ids
             }
             if affected:
@@ -2131,17 +823,17 @@ class ModelBuilder:
                 for file_id in old.keys() | new.keys():
                     before, after = old.get(file_id), new.get(file_id)
                     if before is not None:
-                        self.__adjust_local_root_name_count(before, pair, -1)
+                        self.__visibility.adjust_local(before, pair, -1)
                     if after is not None:
-                        self.__adjust_local_root_name_count(after, pair, 1)
+                        self.__visibility.adjust_local(after, pair, 1)
                     if file_id not in remote and (before is None) != (after is None):
                         source = before if before is not None else after
                         assert source is not None
-                        count = self.__source_name_counts.get(source.name, 0) + (1 if after is not None else -1)
+                        count = self.__visibility.source_names.get(source.name, 0) + (1 if after is not None else -1)
                         if count > 0:
-                            self.__source_name_counts[source.name] = count
+                            self.__visibility.source_names[source.name] = count
                         else:
-                            self.__source_name_counts.pop(source.name, None)
+                            self.__visibility.source_names.pop(source.name, None)
                     self.__update_status_only_name_count(file_id)
                     self.__update_active_only_name_count(file_id)
             self.__mirror_final_credit.forget_missing(self.__local_file, self.__remote_file)
@@ -2226,19 +918,6 @@ class ModelBuilder:
             details["expected"] = "match" if proof[2] is expected_source else "mismatch"
         return details
 
-    @staticmethod
-    def __normalize_current_local_scan_authority(
-            session_token: object, generation: object, reconciled_remote_path_pair_ids: object,
-            local_scan_scope_tokens: Optional[Mapping[str, _LocalScanScope]] = None,
-    ) -> Optional[_LocalScanAuthority]:
-        if not isinstance(session_token, str) or not session_token or \
-                type(generation) is not int or generation < 0 or \
-                not isinstance(reconciled_remote_path_pair_ids, (set, frozenset)) or \
-                any(pair_id is not None and not isinstance(pair_id, str)
-                    for pair_id in reconciled_remote_path_pair_ids):
-            return None
-        return session_token, generation, frozenset(reconciled_remote_path_pair_ids), dict(local_scan_scope_tokens or {})
-
     def get_trusted_final_leaf_paths(
             self, file_id: str, *, local_scan_session: object = None,
             local_scan_generation: object = None, remote_path_pair_ready: bool = False,
@@ -2253,11 +932,11 @@ class ModelBuilder:
             self, file_id: str, *, local_scan_session: object = None,
             local_scan_generation: object = None, remote_path_pair_ready: bool = False,
     ) -> FinalLeafInventory:
-        trace_enabled = self.__is_stop_resume_trace_enabled("queue.exclusion", "info")
+        trace_enabled = self.__render_trace.lifecycle_enabled("queue.exclusion", "info")
         remote_root = self.__remote_file(file_id)
         local_root = self.__local_file(file_id)
         pair_id = self.__file_id_path_pair_id(file_id)
-        pair_local_unknown = pair_id in self.__unknown_local_path_pair_ids
+        pair_local_unknown = pair_id in self.__lifecycle.unknown_pairs
         root_proof_current = (
             pair_local_unknown and remote_path_pair_ready is True and
             self.has_current_local_root_scan_proof(file_id, local_scan_session, local_scan_generation)
@@ -2279,7 +958,7 @@ class ModelBuilder:
                 readiness_reason = "target_root_proven"
             else:
                 readiness_reason = "unknown" if unknown_local else "local"
-            self.__record_queue_exclusion_trace(file_id, {
+            self.__render_trace.queue_exclusion(file_id, {
                 "schema": self.__QUEUE_EXCLUSION_TRACE_SCHEMA,
                 "readiness_reason": readiness_reason,
                 "readiness": {
@@ -2307,7 +986,7 @@ class ModelBuilder:
         active-only paths that only inflate aggregate directory size.
         """
         remote_file = self.__remote_file(file_id)
-        local_scan_authority = self.__normalize_current_local_scan_authority(
+        local_scan_authority = normalize_scan_authority(
             local_scan_session, local_scan_generation, reconciled_remote_path_pair_ids,
             local_scan_scope_tokens,
         )
@@ -2378,7 +1057,7 @@ class ModelBuilder:
         This derives proof from existing scan inputs only; it stores no new
         state.
         """
-        local_scan_authority = self.__normalize_current_local_scan_authority(
+        local_scan_authority = normalize_scan_authority(
             local_scan_session, local_scan_generation, reconciled_remote_path_pair_ids,
         )
         return self.__trees_have_verified_complete_remote_identity(
@@ -2431,23 +1110,6 @@ class ModelBuilder:
             return False
         return has_staging_collision_descendant(local_file)
 
-    def has_staging_collision_child(self, name: str, pair_id: str | None) -> bool | None:
-        root, *children = name.split("/")
-        if not children or any(part in ("", ".", "..") or "\\" in part for part in (root, *children)):
-            return None
-        root_id = ModelFile.build_file_id(root, pair_id)
-        current = self.__build_effective_local_files(only_file_id=root_id).get(root_id)
-        inherited = False
-        for part in children:
-            if current is None or not current.is_dir:
-                return False
-            inherited = inherited or current.has_staging_collision
-            matches = [child for child in current.iter_children() if child.name == part]
-            if len(matches) > 1:
-                return None
-            current = matches[0] if matches else None
-        return current is not None and not current.is_dir and (inherited or current.has_staging_collision)
-
     def get_unresolved_staging_collision_file_ids(self) -> set[str]:
         """Return a copy of collision roots computed for the cached model."""
         return set(self.__cached_staging_collision_coverage) if self.__cached_model is not None else set()
@@ -2461,117 +1123,24 @@ class ModelBuilder:
             self, file_id: str, *, claimed_paths: Optional[tuple[str, ...]] = None,
             retired_original: bool = False,
     ) -> bool:
-        """Whether a cached terminal collision has exact remote leaf identity.
-
-        ``get_terminalizable_staging_collision_file_ids`` deliberately uses
-        apparent size only to classify complete collision roots.  A manual
-        retry may invoke the byte comparator only after every remote-covered
-        leaf below the collision is also backed by scanner identity: exact
-        size and raw epoch mtime at the portable whole-second precision LFTP
-        preserves.  If an active scan supplies the same leaf, it is evidence
-        for the current staging tree and must carry that identity too.
-        Missing or malformed metadata fails closed; byte equality remains the
-        final proof before staging cleanup. A controller-owned completed claim
-        may account for the original leaf and its two private staging paths.
-        After the controller retires that exact leaf, its native Final receipt
-        supplies the proof for that leaf while this traversal checks the rest.
-        """
-        if retired_original:
-            if not claimed_paths:
-                return False
-        elif self.__cached_model is None or (
-                claimed_paths is None and not self.__cached_staging_collision_coverage.get(file_id)
-        ):
+        """Apply collision identity proof using the current selected scan sources."""
+        if not retired_original and (self.__cached_model is None or
+                (claimed_paths is None and not self.__cached_staging_collision_coverage.get(file_id))):
             return False
-        remote_root = self.__remote_file(file_id)
-        effective_root = self.__build_effective_local_files(only_file_id=file_id).get(file_id)
-        active_root = self.__active_files.get(file_id)
-        if remote_root is None:
-            return False
-        claimed_original, claim_artifacts = (None, frozenset()) if claimed_paths is None else (
-            claimed_paths[0], frozenset(claimed_paths[1:]),
-        )
-        verified_claimed_original = False
-
-        def visit(
-                remote_file: SystemFile,
-                effective_file: Optional[SystemFile],
-                active_file: Optional[SystemFile],
-                ancestor_has_collision: bool = False,
-                relative: str = "",
-        ) -> bool:
-            nonlocal verified_claimed_original
-            if not exact_scan_name(remote_file) or (effective_file is not None and not exact_scan_name(effective_file)) or \
-                    (active_file is not None and not exact_scan_name(active_file)):
-                return False
-            is_claimed_original = not remote_file.is_dir and relative == claimed_original
-            if retired_original and is_claimed_original:
-                # The surviving Final inode is checked again by the move
-                # boundary, independent of any previous Stage projection.
-                verified_claimed_original = True
-                return True
-            if effective_file is None or remote_file.is_dir != effective_file.is_dir:
-                return False
-            has_collision = ancestor_has_collision or effective_file.has_staging_collision
-            if remote_file.is_dir:
-                if active_file is not None and not active_file.is_dir:
-                    return False
-                remote_children = children_by_identity(remote_file)
-                effective_children = children_by_identity(effective_file)
-                active_children = children_by_identity(active_file) if active_file is not None else {}
-                if any(None in group.values() for group in (remote_children, effective_children, active_children)):
-                    return False
-                prefix = relative + "/" if relative else ""
-                if claimed_original is not None:
-                    for name, child in effective_children.items():
-                        assert child is not None
-                        if not exact_scan_name(child):
-                            return False
-                        if name in remote_children or (not child.is_dir and prefix + name in claim_artifacts):
-                            continue
-                        if child.is_staging or has_staging_descendant(child):
-                            return False
-                for name, child in remote_children.items():
-                    assert child is not None
-                    if not visit(
-                        child, effective_children.get(name), active_children.get(name), has_collision,
-                        prefix + name if claimed_original is not None else "",
-                    ):
-                        return False
-                return True
-            if not has_collision and not is_claimed_original:
-                return claimed_original is None or effective_file.size >= remote_file.size
-            if not matches_staging_leaf_metadata(remote_file, effective_file):
-                return False
-            verified = active_file is None or matches_staging_leaf_metadata(
-                remote_file, active_file
-            )
-            if is_claimed_original:
-                verified_claimed_original = verified
-            return verified
-
-        return visit(remote_root, effective_root, active_root) and (
-            claimed_original is None or verified_claimed_original
+        return verified_staging_collision_identity(
+            self.__remote_file(file_id), self.__build_effective_local_files(only_file_id=file_id).get(file_id),
+            self.__active_sources.roots.get(file_id), claimed_paths=claimed_paths, retired_original=retired_original,
         )
 
     def get_staging_collision_relative_paths(self, file_id: str) -> tuple[str, ...]:
-        """Return current remote-relative leaves covered by collision metadata."""
-        effective_root = self.__build_effective_local_files(only_file_id=file_id).get(file_id)
-        if effective_root is None:
-            return ()
-        paths: list[str] = []
+        return staging_collision_paths(self.__build_effective_local_files(only_file_id=file_id).get(file_id))
 
-        def visit(system_file: SystemFile, relative: str, ancestor_has_collision: bool = False) -> None:
-            has_collision = ancestor_has_collision or system_file.has_staging_collision
-            if system_file.is_dir:
-                for child in system_file.iter_children():
-                    child_relative = child.name if not relative else relative + "/" + child.name
-                    visit(child, child_relative, has_collision)
-            elif has_collision:
-                paths.append(relative)
-
-        visit(effective_root, "")
-        return tuple(sorted(set(paths)))
+    def has_staging_collision_child(self, name: str, pair_id: str | None) -> bool | None:
+        root, *children = name.split("/")
+        if not children or any(part in ("", ".", "..") or "\\" in part for part in (root, *children)):
+            return None
+        root_id = ModelFile.build_file_id(root, pair_id)
+        return staging_collision_child(self.__build_effective_local_files(only_file_id=root_id).get(root_id), children)
 
     def get_queue_collision_source_identity(
             self, file_id: str, relative_path: str,
@@ -2605,51 +1174,20 @@ class ModelBuilder:
         current, _ = resolve_scan_path(self.__remote_file(file_id), tuple(relative_path.split("/")))
         return current is not None and not current.is_dir
 
-    def __is_lifecycle_revoked_status_identity(
-            self, file_id: str, job_id: Optional[int], job_type: Optional[str],
-    ) -> bool:
-        revoked = self.__lifecycle_revoked_status_identities.get(file_id)
-        if revoked is None or type(job_id) is not int:
-            return False
-        normalized_type = job_type.value if isinstance(job_type, LftpJobStatus.Type) else job_type
-        return isinstance(normalized_type, str) and revoked == (job_id, normalized_type)
+    def __get_recent_live_transfer_state(
+            self, file_id: str, remote: SystemFile | None, local: SystemFile | None,
+            root_remote: SystemFile | None = None, root_local: SystemFile | None = None,
+            observation: LiveTransferObservation | None = None, *,
+            child_root_scope: tuple[str, tuple[str, ...]] | None = None,
+    ) -> RecentTransferReuse | None:
+        return self.__transfer_retention.recent_transfer(
+            file_id, remote, local, root_remote, root_local, observation,
+            statuses=self.__lftp_statuses, is_stopped=self.__is_stopped_file,
+            child_root_scope=child_root_scope,
+        )
 
-    @staticmethod
-    def __transfer_state(value: object) -> _TransferState:
-        if not isinstance(value, tuple):
-            raise ModelError("Invalid transfer state")
-        transfer_tuple = cast(tuple[object, ...], value)
-        if len(transfer_tuple) != 5:
-            raise ModelError("Invalid transfer state")
-        size_local, size_remote, percent_local, speed, eta = transfer_tuple
-        if size_local is not None and not isinstance(size_local, int):
-            raise ModelError("Invalid local transfer size")
-        if size_remote is not None and not isinstance(size_remote, int):
-            raise ModelError("Invalid remote transfer size")
-        if percent_local is not None and not isinstance(percent_local, (int, float)):
-            raise ModelError("Invalid transfer progress")
-        if speed is not None and not isinstance(speed, int):
-            raise ModelError("Invalid transfer speed")
-        if eta is not None and not isinstance(eta, int):
-            raise ModelError("Invalid transfer ETA")
-        return _TransferState(size_local, size_remote, percent_local, speed, eta)
-
-    @staticmethod
-    def __remote_indicates_newer_content(local_file: Optional[SystemFile],
-                                         remote_file: Optional[SystemFile]) -> bool:
-        if local_file is None or remote_file is None:
-            return False
-        if not has_authoritative_root_bytes(local_file, remote_file):
-            return True
-        # Display timestamps are naive local datetimes.  They cannot establish
-        # ordering between the seedbox and controller when their timezones
-        # differ, so retain the authoritative final file unless raw epoch
-        # provenance proves the remote content is newer.
-        local_mtime_second = portable_mtime_second(local_file)
-        remote_mtime_second = portable_mtime_second(remote_file)
-        if local_mtime_second is None or remote_mtime_second is None:
-            return False
-        return remote_mtime_second > local_mtime_second
+    def __stop_status(self, file_id: str, status: LftpJobStatus | None) -> bool:
+        return self.__is_stopped_file(file_id, status=status)
 
     def __store_recent_live_transfer_snapshot(self,
                                               file_id: str,
@@ -2660,595 +1198,87 @@ class ModelBuilder:
                                               lftp_job_type: Optional[str] = None,
                                               merge_matching_subset_floor: bool = True,
                                               resolve_root_alias: bool = True) -> None:
-        snapshot = self.__recent_live_transfer_snapshots.record(
+        snapshot = self.__transfer_retention.recent.record(
             file_id, root_file_id, transfer_state, raw_transfer_state, lftp_job_id, lftp_job_type,
-            self.__lifecycle_revoked_status_identities, merge_matching_subset_floor=merge_matching_subset_floor,
+            self.__transfer_retention.revoked, merge_matching_subset_floor=merge_matching_subset_floor,
             resolve_root_alias=resolve_root_alias,
         )
         if snapshot is not None:
             self.__promote_recent_live_pget_snapshot_to_display_floor(file_id, root_file_id, snapshot, raw_transfer_state)
 
-    def __promote_recent_live_pget_snapshot_to_display_floor(
-            self,
-            file_id: str,
-            root_file_id: str,
-            snapshot: _RecentLiveTransferSnapshot,
-            raw_transfer_state: Optional[_TransferState],
-    ) -> None:
-        """Synchronously hand off an accepted PGET snapshot to its display floor.
-
-        This closes the interval before the updater's trailing harvest.  It
-        intentionally mirrors that harvest's evidence requirements and only
-        changes presentation state; lifecycle transitions still clear the map.
-        """
-        status = self.__lftp_statuses.get(root_file_id)
-        remote = self.__remote_file(file_id)
-        local = self.__active_files.get(root_file_id) or self.__local_file(file_id)
-        raw = raw_transfer_state
-        if status is not None and status.state == LftpJobStatus.State.RUNNING and \
-                status.type == LftpJobStatus.Type.PGET and raw is not None and raw.size_local == 0:
-            # A real zero is the existing reset boundary.  Retire the prior
-            # presentation handoff before a later positive sample arrives.
-            self.__persisted_display_progress_floors.pop(file_id, None)
-            return
-        if status is None or status.state != LftpJobStatus.State.RUNNING or \
-                status.type != LftpJobStatus.Type.PGET or remote is None or remote.is_dir or \
-                self.__is_stopped_file(file_id, remote, local, status) or \
-                not getattr(local, "status_sidecar_ready", False) or raw is None or \
-                type(raw.size_local) is not int or type(raw.size_remote) is not int or \
-                not 0 < raw.size_local <= raw.size_remote <= remote.size or \
-                type(remote.mtime_ns) is not int or snapshot.size_local is None or \
-                not 0 < snapshot.size_local < remote.size:
-            return
-        percent = min(99, int(round(snapshot.size_local * 100 / remote.size)))
-        self.__persisted_display_progress_floors[file_id] = (
-            snapshot.size_local, percent, remote.size,
-            remote.mtime_ns // 1_000_000_000, raw.size_remote,
-        )
-
-    def __store_retained_stopped_transfer_snapshot(self,
-                                                   file_id: str,
-                                                   root_file_id: str,
-                                                   transfer_state: _TransferState,
-                                                   raw_transfer_state: Optional[_TransferState] = None,
-                                                   lftp_job_id: Optional[int] = None,
-                                                   lftp_job_type: Optional[str] = None) -> None:
-        if self.__is_lifecycle_revoked_status_identity(root_file_id, lftp_job_id, lftp_job_type):
-            return
-        if transfer_state.size_local is None:
-            return
-        self.__retained_stopped_transfer_snapshots[file_id] = _RecentLiveTransferSnapshot(
-            root_file_id=root_file_id,
-            size_local=transfer_state.size_local,
-            percent_local=normalize_download_progress(transfer_state.percent_local),
-            speed=transfer_state.speed,
-            eta=transfer_state.eta,
-            lftp_job_id=lftp_job_id,
-            lftp_job_type=lftp_job_type,
-            subset_size_local=raw_transfer_state.size_local if raw_transfer_state is not None else None,
-            subset_size_remote=raw_transfer_state.size_remote if raw_transfer_state is not None else None,
-            updated_at_ns=time.monotonic_ns(),
-        )
-
     __candidate_snapshot_root_aliases = staticmethod(snapshot_root_aliases)
     __resolve_transfer_snapshot = staticmethod(find_snapshot)
 
-    def __resolve_retained_stopped_transfer_snapshot(
-            self,
-            file_id: str,
-            root_file_id: Optional[str] = None) -> Tuple[Optional[str], Optional[_RecentLiveTransferSnapshot]]:
-        snapshots = self.__retained_stopped_transfer_snapshots
-        key, _ = find_snapshot(snapshots, file_id, root_file_id)
-        return bind_snapshot(snapshots, key, file_id, root_file_id)
-
-    def __resolve_recent_live_transfer_snapshot(
-            self, file_id: str, root_file_id: Optional[str] = None,
-    ) -> Tuple[Optional[str], Optional[_RecentLiveTransferSnapshot]]:
-        return self.__recent_live_transfer_snapshots.resolve(file_id, root_file_id)
-
-    def __resolve_transfer_checkpoint_snapshot(
-            self, file_id: str, root_file_id: str,
-            lftp_job_id: Optional[int], lftp_job_type: Optional[LftpJobStatus.Type],
-            raw_size_local: Optional[int],
-    ) -> Tuple[Optional[str], Optional[_RecentLiveTransferSnapshot]]:
-        resolved, snapshot = self.__resolve_recent_live_transfer_snapshot_for_job(
-            file_id, root_file_id, lftp_job_id, lftp_job_type,
-        )
-        if snapshot is None and raw_size_local == 0:
-            # A stopped owner can have retired its recent-live snapshot. Its
-            # retained raw counters still distinguish resume from first start.
-            return self.__resolve_retained_stopped_transfer_snapshot(file_id, root_file_id)
-        return resolved, snapshot
-
-    def __resolve_recent_live_transfer_snapshot_for_job(
-            self,
-            file_id: str,
-            root_file_id: Optional[str],
-            lftp_job_id: Optional[int],
-            lftp_job_type: Optional[LftpJobStatus.Type | str],
-    ) -> Tuple[Optional[str], Optional[_RecentLiveTransferSnapshot]]:
-        return self.__recent_live_transfer_snapshots.resolve_for_job(
-            file_id, root_file_id, lftp_job_id, lftp_job_type, self.__lifecycle_revoked_status_identities,
-        )
-
-    def __evict_retained_stopped_transfer_snapshots(self,
-                                                    resolved_file_id: str,
-                                                    root_file_id: Optional[str] = None) -> None:
-        self.__retained_stopped_transfer_snapshots.pop(resolved_file_id, None)
-
-    def __evict_transfer_completion_snapshots(self,
-                                              file_id: str,
-                                              root_file_id: Optional[str] = None) -> None:
-        recent_snapshot_key, _ = self.__resolve_recent_live_transfer_snapshot(file_id, root_file_id)
-        if recent_snapshot_key is not None:
-            self.__recent_live_transfer_snapshots.pop(recent_snapshot_key, None)
-
-        retained_snapshot_key, _ = self.__resolve_retained_stopped_transfer_snapshot(file_id, root_file_id)
-        if retained_snapshot_key is not None:
-            self.__retained_stopped_transfer_snapshots.pop(retained_snapshot_key, None)
-
-    @staticmethod
-    def __resolve_root_file_id(file_id: str,
-                               root_remote: Optional[SystemFile],
-                               root_local: Optional[SystemFile]) -> str:
-        if root_remote is not None:
-            return ModelBuilder.__root_file_id(root_remote.name, root_remote.path_pair_id)
-        if root_local is not None:
-            return ModelBuilder.__root_file_id(root_local.name, root_local.path_pair_id)
-        return file_id
-
-    def __sweep_recent_live_transfer_snapshots(self, seen_file_ids: Optional[Set[str]] = None) -> None:
-        for file_id, snapshot in list(self.__recent_live_transfer_snapshots.items()):
-            root_status = self.__lftp_statuses.get(snapshot.root_file_id)
-            if self.__is_stopped_file(file_id) or self.__is_stopped_file(snapshot.root_file_id, status=root_status):
-                if seen_file_ids is not None and file_id not in seen_file_ids:
-                    self.__recent_live_transfer_snapshots.pop(file_id, None)
-                continue
-            if self.__lftp_statuses.get(snapshot.root_file_id) is not None:
-                continue
-            if seen_file_ids is not None and file_id not in seen_file_ids:
-                self.__recent_live_transfer_snapshots.pop(file_id, None)
-
-    def __evict_recent_live_transfer_snapshots(self, root_file_id: str) -> None:
-        self.__recent_live_transfer_snapshots.evict_root(root_file_id)
-
-    def __has_pending_recent_live_transfer_snapshots(self) -> bool:
-        for file_id, snapshot in self.__recent_live_transfer_snapshots.items():
-            root_status = self.__lftp_statuses.get(snapshot.root_file_id)
-            if self.__is_stopped_file(file_id) or self.__is_stopped_file(snapshot.root_file_id, status=root_status):
-                continue
-            if self.__lftp_statuses.get(snapshot.root_file_id) is None:
-                return True
-        return False
-
-    def __get_recent_live_transfer_state(
-            self, file_id: str, remote: Optional[SystemFile], local: Optional[SystemFile],
-            root_remote: Optional[SystemFile] = None, root_local: Optional[SystemFile] = None,
-            observation: LiveTransferObservation | None = None, *,
-            child_root_scope: tuple[str, tuple[str, ...]] | None = None,
-    ) -> RecentTransferReuse | None:
-        if not self.__recent_live_transfer_snapshots:
-            return None
-        root_file_id, aliases = child_root_scope if child_root_scope is not None else (
-            self.__resolve_root_file_id(file_id, root_remote, root_local), None,
-        )
-        return self.__recent_live_transfer_snapshots.reuse(
-            file_id, root_file_id, remote.size if remote is not None and local is not None else None,
-            observation, self.__lifecycle_revoked_status_identities,
-            status_for=self.__lftp_statuses.get,
-            is_stopped=lambda root, status: self.__is_stopped_file(root, root_remote or remote, root_local or local, status),
-            parse_transfer=self.__transfer_state,
-            scan_caught_up=lambda size: self.__local_transfer_snapshot_is_caught_up(local, remote, size),
-            local_progress_bytes=lambda: self.__authoritative_remote_leaf_progress_bytes(remote, local),
-            root_aliases=aliases,
-        )
-
-    def __coalesce_retained_stopped_transfer_state(
-            self, file_id: str, root_file_id: Optional[str], remote: Optional[SystemFile],
-            current: _TransferState, raw: Optional[_TransferState], lftp_job_id: Optional[int],
-            lftp_job_type: Optional[LftpJobStatus.Type],
-    ) -> _TransferState:
-        snapshot_key, snapshot = self.__resolve_retained_stopped_transfer_snapshot(file_id, root_file_id)
-        if snapshot is None:
-            return current
-        job_type = lftp_job_type.value if isinstance(lftp_job_type, LftpJobStatus.Type) else lftp_job_type
-        state, eviction = coalesce_resumed_progress(
-            current, snapshot, remote_size=remote.size if remote is not None else None,
-            job_id=lftp_job_id, job_type=job_type,
-            raw_mirror_bytes=raw.size_local if raw is not None and lftp_job_type == LftpJobStatus.Type.MIRROR else None,
-        )
-        if eviction == RetainedProgressEviction.STOPPED:
-            self.__evict_retained_stopped_transfer_snapshots(
-                snapshot_key if snapshot_key is not None else file_id, snapshot.root_file_id,
-            )
-        return state
-
-    def __retained_snapshot_without_counters(
-            self, file_id: str, root_file_id: Optional[str], snapshot_key: Optional[str],
-            snapshot: _RecentLiveTransferSnapshot, remote: Optional[SystemFile], local: Optional[SystemFile],
-            *, stopped_floor: bool = False, preserve_when_local_growth_only: bool = False,
-            final_proof: Callable[[], bool] | None = None,
-    ) -> Optional[_TransferState]:
-        final_proven = (
-            final_proof() if final_proof is not None else self.__local_transfer_snapshot_is_caught_up(local, remote)
-        )
-        authoritative_stopped_size = local.size if stopped_floor and not final_proven and local is not None \
-            and is_authoritative_local_file(local) else None
-        state, eviction = retained_progress_without_counters(
-            snapshot, remote_size=remote.size if remote is not None else None,
-            final_proven=final_proven, authoritative_stopped_size=authoritative_stopped_size,
-            use_local_growth=stopped_floor and not preserve_when_local_growth_only
-            and not (remote is not None and remote.is_dir),
-        )
-        if eviction == RetainedProgressEviction.COMPLETED:
-            self.__evict_transfer_completion_snapshots(file_id, root_file_id)
-        elif eviction == RetainedProgressEviction.STOPPED:
-            self.__evict_retained_stopped_transfer_snapshots(
-                snapshot_key if snapshot_key is not None else file_id, snapshot.root_file_id,
-            )
-        return state
-
-    def __get_retained_stopped_transfer_state_without_live_progress(
-            self, file_id: str, root_file_id: Optional[str], remote: Optional[SystemFile],
-            local: Optional[SystemFile], preserve_when_local_growth_only: bool = False,
-            lftp_job_id: Optional[int] = None, lftp_job_type: Optional[str] = None,
-            *, final_proof: Callable[[], bool] | None = None,
-    ) -> Optional[_TransferState]:
-        snapshot_key, snapshot = self.__resolve_retained_stopped_transfer_snapshot(file_id, root_file_id)
-        if snapshot is None or snapshot.size_local is None:
-            return None
-        if (lftp_job_id is not None or lftp_job_type is not None) and \
-                not snapshot_matches_job(snapshot, lftp_job_id, lftp_job_type):
-            self.__evict_retained_stopped_transfer_snapshots(
-                snapshot_key if snapshot_key is not None else file_id, snapshot.root_file_id,
-            )
-            return None
-        return self.__retained_snapshot_without_counters(
-            file_id, root_file_id, snapshot_key, snapshot, remote, local,
-            stopped_floor=True, preserve_when_local_growth_only=preserve_when_local_growth_only,
-            final_proof=final_proof,
-        )
-
-    def __handoff_recent_stop_progress(
-            self, file_id: str, model_root_id: str, remote: Optional[SystemFile], local: Optional[SystemFile],
-            final_proof: Callable[[], bool],
-    ) -> Optional[_TransferState]:
-        source_root_id = self.__resolve_root_file_id(file_id, remote, local)
-        snapshot_key, snapshot = self.__resolve_recent_live_transfer_snapshot(file_id, source_root_id)
-        if snapshot is None:
-            return None
-        if snapshot.size_local is None:
-            self.__recent_live_transfer_snapshots.pop(snapshot_key if snapshot_key is not None else file_id, None)
-            return None
-        state = self.__retained_snapshot_without_counters(
-            file_id, source_root_id, snapshot_key, snapshot, remote, local, final_proof=final_proof,
-        )
-        if state is not None:
-            if source_root_id != model_root_id:
-                # Legacy rows can be rendered under a different root alias. Rebind that scope explicitly.
-                _, snapshot = self.__resolve_recent_live_transfer_snapshot(file_id, model_root_id)
-            if snapshot is not None:
-                # Keep the recent copy available during status loss and the stopped floor for resume.
-                self.__retained_stopped_transfer_snapshots[file_id] = snapshot
-        return state
-
-    @staticmethod
-    def __staged_remote_leaf_bytes(
-            remote_file: Optional[SystemFile],
-            local_file: Optional[SystemFile],
-            selected_file_ids: Optional[Set[str]] = None,
-            file_id: Optional[str] = None) -> int:
-        """Count staged bytes only on remote-matching leaves."""
-        if remote_file is None or local_file is None or \
-                remote_file.is_dir != local_file.is_dir or \
-                getattr(local_file, "has_staging_collision", False):
-            return 0
-        if not remote_file.is_dir:
-            if selected_file_ids is not None and file_id not in selected_file_ids:
-                return 0
-            if not getattr(local_file, "is_staging", False) or \
-                    not getattr(local_file, "status_sidecar_ready", False):
-                return 0
-            return min(local_file.size, remote_file.size)
-        local_children = {child.name: child for child in local_file.iter_children()}
-        return sum(
-            ModelBuilder.__staged_remote_leaf_bytes(
-                remote_child,
-                local_children.get(remote_child.name),
-                selected_file_ids,
-                ModelFile.build_file_id(
-                    (ModelBuilder.__completion_file_path(file_id)[0] or "") + "/" + remote_child.name,
-                    ModelBuilder.__completion_file_path(file_id)[1],
-                ) if selected_file_ids is not None else None,
-            )
-            for remote_child in remote_file.iter_children()
-        )
-
-    def __get_stopped_staging_transfer_state_without_live_progress(
-            self, remote: Optional[SystemFile], local: Optional[SystemFile], final_proof: Callable[[], bool],
-    ) -> Optional[_TransferState]:
-        """Reconstruct stopped directory progress from the current staging scan."""
-        if remote is None or local is None or not remote.is_dir or not local.is_dir:
-            return None
-        if final_proof():
-            return None
-        staged_bytes = ModelBuilder.__staged_remote_leaf_bytes(remote, local)
-        final_bytes = ModelBuilder.__trusted_final_leaf_bytes(remote, local)
-        if staged_bytes == 0 and final_bytes == 0:
-            return None
-
-        staged_state = _TransferState(
-            staged_bytes,
-            remote.size,
-            percent_of_root(staged_bytes, remote.size),
-            None,
-            None,
-        )
-        if has_staging_descendant(local):
-            staged_state = project_split_root_counters(
-                staged_state, remote.size, None, mirror=False, pget=False,
-            ).transfer
-            return add_split_root_scan_credit(
-                staged_state, remote.size, final_bytes=final_bytes, checkpoint_bytes=0, verified_mirror_subset=False,
-            )
-        return _TransferState(
-            final_bytes,
-            remote.size,
-            percent_of_root(final_bytes, remote.size),
-            None,
-            None,
-        )
+    @property
+    def __active_files(self) -> dict[str, SystemFile]:
+        return self.__active_sources.roots
 
     def set_active_files(self, active_files: List[SystemFile]) -> None:
         started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_ACTIVE_FILES)
         try:
-            previous_active_files = self.__active_files
-            next_active_file_ids: set[str] = set()
-            next_active_files: dict[str, SystemFile] = {}
-            numeric_active_roots = []
-            for file in active_files:
-                if file.path_pair_id is None:
-                    matching_pair_ids = {
-                        status.path_pair_id
-                        for status in self.__lftp_statuses.values()
-                        if status.name == file.name and status.path_pair_id is not None
-                    }
-                    if len(matching_pair_ids) == 1:
-                        file.path_pair_id = next(iter(matching_pair_ids))
-                # Active scanners read the staging path.  Some scanner paths do
-                # not carry that location tag into their SystemFile roots, so make
-                # the semantic boundary explicit here without changing sidecar or
-                # collision metadata.
-                self.__mark_active_tree_staging(file)
-                self.__collect_active_file_ids(file, next_active_file_ids)
-                next_active_files[self.__root_file_id(file.name, file.path_pair_id)] = file
-                try:
-                    tracer = getattr(self, "_ModelBuilder__numeric_progress_trace", None)
-                    digest = opaque_trace_correlation(self.__root_file_id(file.name, file.path_pair_id))
-                    if tracer is not None and tracer.numeric_subject_selected(digest):
-                        cycle = self.__stop_resume_trace_cycle_context
-                        numeric_active_roots.append((digest, file.size))
-                except Exception:
-                    pass
-            if next_active_files != previous_active_files:
-                self.__active_files = next_active_files
-                self.__active_file_ids = next_active_file_ids
-                touched_file_ids = {
-                    file_id for file_id in set(previous_active_files).union(next_active_files)
-                    if previous_active_files.get(file_id) != next_active_files.get(file_id)
-                }
-                for file_id in touched_file_ids:
+            change = self.__active_sources.adopt(active_files, self.__lftp_statuses, self.__invalidations.status_touched)
+            if change is not None:
+                for file_id in change.touched:
                     self.__update_active_only_name_count(file_id)
-                if self.__active_files_are_progress_equivalent(
-                        previous_active_files, next_active_files, touched_file_ids,
-                ):
-                    self.__active_progress_equivalent_root_file_ids = set(touched_file_ids)
+                if change.strict_progress:
+                    self.__invalidations.strict_progress = set(change.touched)
                 else:
-                    self.__active_progress_equivalent_root_file_ids.clear()
-                    self.__invalidate_cache(
-                        MODEL_BUILDER_INVALIDATION_ACTIVE_FILES,
-                        touched_active_root_file_ids=touched_file_ids,
-                    )
-                if self.__active_files_are_direct_progress_equivalent(
-                        previous_active_files, next_active_files, touched_file_ids,
-                ):
-                    self.__direct_progress_equivalent_root_file_ids = set(touched_file_ids)
-                    self.__direct_progress_active_scan_equivalence_failure = None
-                    self.__direct_progress_deferred_active_scan_root_file_ids = {
-                        file_id for file_id in touched_file_ids
-                        if self.__active_root_has_descendant_progress_or_mtime_change(
-                            previous_active_files[file_id], next_active_files[file_id],
-                        )
-                    }
+                    self.__invalidations.strict_progress.clear()
+                    self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_ACTIVE_FILES, touched_active_root_file_ids=change.touched)
+                self.__invalidations.direct_failure = change.direct_failure
+                if change.direct_failure is None:
+                    self.__invalidations.direct_progress = set(change.touched)
+                    self.__invalidations.deferred_active = change.deferred_roots
                 else:
-                    failure = self.__direct_progress_active_scan_equivalence_failure_reason(
-                        previous_active_files, next_active_files, touched_file_ids,
-                    )
-                    self.__direct_progress_active_scan_equivalence_failure = failure
-                    self.__direct_progress_active_scan_blocked_root_file_ids.update(touched_file_ids)
-                    if failure in {"type", "pair", "sidecar", "collision", "topology"}:
-                        self.__direct_progress_structural_blocked_root_file_ids.update(touched_file_ids)
-                    self.__direct_progress_equivalent_root_file_ids.clear()
-                    self.__direct_progress_deferred_active_scan_root_file_ids.clear()
-            try:
-                tracer = getattr(self, "_ModelBuilder__numeric_progress_trace", None)
-                for digest, size in numeric_active_roots[:8]:
-                    cycle = self.__stop_resume_trace_cycle_context
-                    tracer.record_numeric(digest, "active_scan", {
-                        "active_bytes": size, "active_adopted": True,
-                        **cycle.get("active_scan_provenance", {}),
-                        **cycle.get("input_provenance", {}),
-                    })
-            except Exception:
-                pass
+                    self.__invalidations.blocked_active.update(change.touched)
+                    if change.direct_failure in {"type", "pair", "sidecar", "collision", "topology"}:
+                        self.__invalidations.structural_blocked_active.update(change.touched)
+                    self.__invalidations.direct_progress.clear()
+                    self.__invalidations.deferred_active.clear()
+            self.__record_active_scan_numeric(active_files)
         finally:
             finish_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_ACTIVE_FILES, started_at)
 
-    @staticmethod
-    def __active_root_identity_matches_except_progress(
-            previous: SystemFile, current: SystemFile,
-    ) -> bool:
-        """Accept only a root byte-counter change; all tree facts stay exact."""
-        return (
-            previous.name == current.name and
-            previous.name_lossy == current.name_lossy and
-            previous.is_dir == current.is_dir and
-            previous.timestamp_created == current.timestamp_created and
-            previous.timestamp_modified == current.timestamp_modified and
-            previous.mtime_ns == current.mtime_ns and
-            previous.path_pair_id == current.path_pair_id and
-            previous.path_pair_name == current.path_pair_name and
-            previous.is_staging == current.is_staging and
-            previous.has_staging_collision == current.has_staging_collision and
-            previous.status_sidecar_ready == current.status_sidecar_ready and
-            list(previous.iter_children()) == list(current.iter_children())
-        )
-
-    def __active_files_are_progress_equivalent(
-            self,
-            previous_files: dict[str, SystemFile], next_files: dict[str, SystemFile],
-            touched_file_ids: set[str],
-    ) -> bool:
-        """Prove active input cannot alter the cached topology/lifecycle base."""
-        if not touched_file_ids or touched_file_ids != self.__lftp_touched_root_file_ids:
-            return False
-        for file_id in touched_file_ids:
-            previous = previous_files.get(file_id)
-            current = next_files.get(file_id)
-            status = self.__lftp_statuses.get(file_id)
-            if previous is None or current is None or status is None or \
-                    status.file_id != file_id or status.state != LftpJobStatus.State.RUNNING or \
-                    not self.__active_root_identity_matches_except_progress(previous, current):
-                return False
-        return True
-
-    @staticmethod
-    def __active_root_identity_matches_except_progress_and_mtime(
-            previous: SystemFile, current: SystemFile,
-    ) -> bool:
-        if not (
-            previous.name == current.name and
-            previous.name_lossy == current.name_lossy and
-            previous.is_dir == current.is_dir and
-            previous.timestamp_created == current.timestamp_created and
-            previous.path_pair_id == current.path_pair_id and previous.path_pair_name == current.path_pair_name and
-            previous.is_staging == current.is_staging and
-            previous.has_staging_collision == current.has_staging_collision and
-            previous.status_sidecar_ready == current.status_sidecar_ready
-        ):
-            return False
-
-        previous_children = tuple(previous.iter_children())
-        current_children = tuple(current.iter_children())
-        return len(previous_children) == len(current_children) and all(
-            ModelBuilder.__active_root_identity_matches_except_progress_and_mtime(
-                previous_child, current_child,
-            )
-            for previous_child, current_child in zip(previous_children, current_children)
-        )
-
-    @staticmethod
-    def __active_root_has_descendant_progress_or_mtime_change(
-            previous: SystemFile, current: SystemFile,
-    ) -> bool:
-        if previous.size != current.size or \
-                previous.timestamp_modified != current.timestamp_modified or \
-                previous.mtime_ns != current.mtime_ns:
-            return True
-        previous_children = tuple(previous.iter_children())
-        current_children = tuple(current.iter_children())
-        if len(previous_children) != len(current_children):
-            return False
-        return any(
-            previous_child.size != current_child.size or
-            previous_child.timestamp_modified != current_child.timestamp_modified or
-            previous_child.mtime_ns != current_child.mtime_ns or
-            ModelBuilder.__active_root_has_descendant_progress_or_mtime_change(
-                previous_child, current_child,
-            )
-            for previous_child, current_child in zip(previous_children, current_children)
-        )
-
-    def __active_files_are_direct_progress_equivalent(
-            self, previous_files: dict[str, SystemFile], next_files: dict[str, SystemFile],
-            touched_file_ids: set[str],
-    ) -> bool:
-        if not touched_file_ids or not touched_file_ids.issubset(self.__lftp_touched_root_file_ids):
-            return False
-        for file_id in touched_file_ids:
-            previous, current, status = previous_files.get(file_id), next_files.get(file_id), self.__lftp_statuses.get(file_id)
-            if previous is None or current is None or status is None or status.file_id != file_id or \
-                    status.state != LftpJobStatus.State.RUNNING or not \
-                    self.__active_root_identity_matches_except_progress_and_mtime(previous, current):
-                return False
-        return True
-
-    @classmethod
-    def __active_root_direct_progress_difference(
-            cls, previous: SystemFile, current: SystemFile,
-    ) -> Optional[str]:
-        """Classify a strict active-tree mismatch without exposing a path."""
-        if previous.name != current.name or previous.is_dir != current.is_dir:
-            return "type"
-        if previous.path_pair_id != current.path_pair_id or \
-                previous.path_pair_name != current.path_pair_name:
-            return "pair"
-        if previous.is_staging != current.is_staging or \
-                previous.status_sidecar_ready != current.status_sidecar_ready:
-            return "sidecar"
-        if previous.has_staging_collision != current.has_staging_collision:
-            return "collision"
-        if previous.timestamp_created != current.timestamp_created:
-            return "metadata"
-        previous_children = tuple(previous.iter_children())
-        current_children = tuple(current.iter_children())
-        if len(previous_children) != len(current_children):
-            return "topology"
-        for previous_child, current_child in zip(previous_children, current_children):
-            difference = cls.__active_root_direct_progress_difference(previous_child, current_child)
-            if difference is not None:
-                return difference
-        return None
-
-    def __direct_progress_active_scan_equivalence_failure_reason(
-            self, previous_files: dict[str, SystemFile], next_files: dict[str, SystemFile],
-            touched_file_ids: set[str],
-    ) -> str:
-        if not touched_file_ids or not touched_file_ids.issubset(self.__lftp_touched_root_file_ids):
-            return "root_set"
-        for file_id in touched_file_ids:
-            previous, current = previous_files.get(file_id), next_files.get(file_id)
-            status = self.__lftp_statuses.get(file_id)
-            if previous is None or current is None:
-                return "unknown"
-            if status is None or status.file_id != file_id or \
-                    status.state != LftpJobStatus.State.RUNNING:
-                return "status"
-            difference = self.__active_root_direct_progress_difference(previous, current)
-            if difference is not None:
-                return difference
-        return "unknown"
+    def __record_active_scan_numeric(self, active_files: list[SystemFile]) -> None:
+        tracer = getattr(self, "_ModelBuilder__numeric_progress_trace", None)
+        if tracer is None:
+            return
+        recorded = 0
+        for file in active_files:
+            try:
+                digest = opaque_trace_correlation(ModelFile.build_file_id(file.name, file.path_pair_id))
+                if tracer.numeric_subject_selected(digest):
+                    cycle = self.__render_trace.context
+                    tracer.record_numeric(digest, "active_scan", {
+                        "active_bytes": file.size, "active_adopted": True,
+                        **cycle.get("active_scan_provenance", {}), **cycle.get("input_provenance", {}),
+                    })
+                    recorded += 1
+                    if recorded == 8:
+                        return
+            except Exception:
+                pass
 
     def direct_progress_active_scan_equivalence_failure(self) -> Optional[str]:
         """Return the last fixed active-scan comparator classification."""
-        return self.__direct_progress_active_scan_equivalence_failure
+        return self.__invalidations.direct_failure
 
     def evict_active_file_ids(self, file_ids: Set[str]) -> None:
         """Drop exact active-scan roots during a completed move handoff."""
         if not file_ids:
             return
-        removed_active_file_ids = set(self.__active_files).intersection(file_ids)
+        removed_active_file_ids = set(self.__active_sources.roots).intersection(file_ids)
         retained_active_files = {
             root_file_id: active_file
-            for root_file_id, active_file in self.__active_files.items()
+            for root_file_id, active_file in self.__active_sources.roots.items()
             if root_file_id not in file_ids
         }
-        if len(retained_active_files) == len(self.__active_files):
+        if len(retained_active_files) == len(self.__active_sources.roots):
             return
-        self.__active_files = retained_active_files
-        self.__active_file_ids = set()
+        self.__active_sources.roots = retained_active_files
+        self.__active_sources.file_ids = set()
         for active_file in retained_active_files.values():
-            self.__collect_active_file_ids(active_file, self.__active_file_ids)
+            collect_active_file_ids(active_file, self.__active_sources.file_ids)
         self.__invalidate_cache(
             MODEL_BUILDER_INVALIDATION_ACTIVE_FILES,
             touched_active_root_file_ids=removed_active_file_ids,
@@ -3261,7 +1291,7 @@ class ModelBuilder:
             file_id: str, root: SystemFile, path_pair_id: Optional[str],
     ) -> Optional[Tuple[str, ...]]:
         """Resolve a model ID under one exact root without scanning other branches."""
-        target_path, target_pair_id = ModelBuilder.__completion_file_path(file_id)
+        target_path, target_pair_id = completion_file_path(file_id)
         if not isinstance(target_path, str) or target_pair_id != path_pair_id:
             return None
         separator = os.sep
@@ -3285,18 +1315,18 @@ class ModelBuilder:
         changed_file_ids: set[str] = set()
         for file_id in file_ids:
             pair_id = self.__file_id_path_pair_id(file_id)
-            target_path, _ = self.__completion_file_path(file_id)
+            target_path, _ = completion_file_path(file_id)
             local_changed, removed_paths = self.__local_sources.confirm_delete(pair_id, file_id, target_path, scan_cut)
             if local_changed:
                 changed_file_ids.add(file_id)
             for root_file_id, path_segments in removed_paths:
                 self.__mirror_final_credit.forget_path(root_file_id, path_segments)
 
-            active_root = self.__active_files.pop(file_id, None)
+            active_root = self.__active_sources.roots.pop(file_id, None)
             if active_root is not None:
                 changed_file_ids.add(file_id)
             else:
-                for root_file_id, root in tuple(self.__active_files.items()):
+                for root_file_id, root in tuple(self.__active_sources.roots.items()):
                     if root.path_pair_id != pair_id:
                         continue
                     path_segments = self.__completion_relative_path_segments(
@@ -3306,12 +1336,12 @@ class ModelBuilder:
                         continue
                     updated_root = root.without_confirmed_path(path_segments)
                     if updated_root is not None and updated_root is not root:
-                        self.__active_files[root_file_id] = updated_root
+                        self.__active_sources.roots[root_file_id] = updated_root
                         changed_file_ids.add(file_id)
                         break
             for snapshots in (
-                self.__recent_live_transfer_snapshots,
-                self.__retained_stopped_transfer_snapshots,
+                self.__transfer_retention.recent,
+                self.__transfer_retention.stopped,
             ):
                 for snapshot_id, snapshot in list(snapshots.items()):
                     if snapshot_id == file_id or snapshot.root_file_id == file_id:
@@ -3319,9 +1349,9 @@ class ModelBuilder:
                         changed_file_ids.add(file_id)
         if not changed_file_ids:
             return
-        self.__active_file_ids = set()
-        for active_file in self.__active_files.values():
-            self.__collect_active_file_ids(active_file, self.__active_file_ids)
+        self.__active_sources.file_ids = set()
+        for active_file in self.__active_sources.roots.values():
+            collect_active_file_ids(active_file, self.__active_sources.file_ids)
         self.__refresh_source_name_counts()
         self.__refresh_local_root_name_counts()
         self.__invalidate_cache(
@@ -3329,219 +1359,19 @@ class ModelBuilder:
             affected_file_ids=changed_file_ids,
         )
 
-    @staticmethod
-    def __mark_active_tree_staging(system_file: SystemFile) -> None:
-        system_file.is_staging = True
-        for child in system_file.iter_children():
-            ModelBuilder.__mark_active_tree_staging(child)
-
-    @staticmethod
-    def __final_tree_matches_remote(
-            remote: SystemFile, local: Optional[SystemFile],
-    ) -> bool:
-        if local is None or local.is_dir != remote.is_dir or local.has_staging_collision:
-            return False
-        if not remote.is_dir:
-            return not local.is_staging and not local.status_sidecar_ready and \
-                ModelBuilder.__leaf_matches_remote_queue_exclusion_identity(remote, local)
-        local_children = {child.name: child for child in local.iter_children()}
-        return all(
-            ModelBuilder.__final_tree_matches_remote(child, local_children.get(child.name))
-            for child in remote.iter_children()
-        )
-
-    def __selected_final_over_empty_stage(
-            self, file_id: str, local: SystemFile, remote: SystemFile, active: SystemFile,
-            authority: Optional[_LocalScanAuthority],
-    ) -> bool:
-        """Use a selected scan when unrelated local failures leave the pair unknown."""
-        pair_id = local.path_pair_id
-        if (
-            not remote.is_dir or remote.size <= 0
-            or file_id in self.__lftp_statuses or file_id in self.__current_child_directories
-            or self.__is_stopped_file(file_id, remote, local)
-            or not self.__is_empty_staging_directory_tree(active)
-            or not self.__selected_local_root_is_current(file_id, local, authority)
-        ):
-            return False
-        if any(
-            status.path_pair_id in (None, pair_id)
-            and (status.name == local.name or status.name.startswith(local.name + "/"))
-            for status in self.__lftp_statuses.values()
-        ):
-            return False
-        return self.__final_tree_matches_remote(remote, local)
-
-    def __selected_local_root_is_current(
-            self, file_id: str, root: SystemFile, authority: Optional[_LocalScanAuthority],
-    ) -> bool:
-        pair_id = root.path_pair_id
-        if authority is None or pair_id is None or pair_id not in authority[2]:
-            return False
-        # A newer scan in another pair cannot revoke this root's accepted proof.
-        return self.__local_sources.has_scoped_proof(pair_id, file_id, root, authority[0], authority[3].get(pair_id))
-
-    def __has_independently_placeable_staging(
-            self, file_id: str, remote: SystemFile, authority: Optional[_LocalScanAuthority],
-    ) -> bool:
-        scanned = self.__local_file(file_id)
-        pair_id = remote.path_pair_id
-        if scanned is None or pair_id is None or (authority is not None and pair_id not in authority[2]):
-            return False
-        authoritative = pair_id not in self.__unknown_local_path_pair_ids or \
-            self.__selected_local_root_is_current(file_id, scanned, authority)
-        if not authoritative:
-            previous = self.__verified_staged_placement_views.get(file_id)
-            if previous is None or authority is None:
-                return False
-            previous_remote, previous_scanned, previous_session = previous
-            # A temporary scope rescan can render the same verified Stage
-            # source again. Its visible pending state can follow that source
-            # during the scan; publication authorization remains independent.
-            if previous_remote is not remote or previous_scanned is not scanned or previous_session != authority[0]:
-                return False
-        # Unmatched Final payload and empty Stage scaffolding can block a
-        # whole-root move even as the ordinary child placer can work safely.
-        staged_paths = verified_complete_transfer_tree(
-            remote, scanned, allow_final_scaffolding=True, collect_staging_paths=True,
-        )
-        if not staged_paths:
-            return False
-        for relative in staged_paths:
-            child_name = remote.name + "/" + relative
-            child_id = ModelFile.build_file_id(child_name, pair_id)
-            if (child_id in self.__stopped_files or child_name in self.__stopped_files or
-                    child_id in self.__lftp_statuses or child_id in self.__ambiguous_lftp_status_file_ids):
-                return False
-        if authoritative and authority is not None:
-            self.__verified_staged_placement_views[file_id] = (remote, scanned, authority[0])
-            self.__verified_staged_placement_views.move_to_end(file_id)
-            while len(self.__verified_staged_placement_views) > 16:
-                self.__verified_staged_placement_views.popitem(last=False)
-        return True
-
-    def __effective_local_split_evidence(
-            self, file_id: str, existing: SystemFile, remote: SystemFile, active: SystemFile,
-            authority: Optional[_LocalScanAuthority], observations: Optional[SplitLeafObserver],
-    ) -> SplitSourceEvidence:
-        presence = inspect_split_source_presence(existing)
-        # A known collision already requires a merge. Only a selected
-        # witness can still use the separate Final-leaf proof on that route.
-        if not presence.staging_descendant and (not presence.collision_descendant or observations is None):
-            return presence
-        pair_id = self.__file_id_path_pair_id(file_id)
-        allow_portable = pair_id not in self.__unknown_local_path_pair_ids
-        if not allow_portable and authority is not None:
-            session, generation, reconciled_remote_ids, _ = authority
-            allow_portable = pair_id in reconciled_remote_ids and self.has_current_local_root_scan_proof(
-                file_id, session, generation, expected_source=existing,
-            )
-        return prove_split_source(
-            existing, remote, active, presence, allow_portable=allow_portable, observations=observations,
-        )
-
-    def __effective_local_retained_evidence(
-            self, file_id: str, existing: SystemFile, remote: Optional[SystemFile], active: SystemFile,
-            split: SplitSourceEvidence, authority: Optional[_LocalScanAuthority], retain_final_for_model: bool,
-    ) -> RetainedSourceEvidence:
-        if existing.is_staging:
-            return RetainedSourceEvidence(local_staging=True)
-        authoritative = is_authoritative_local_file(existing)
-        if not authoritative or not active.is_staging:
-            return RetainedSourceEvidence(local_authoritative=authoritative)
-        if existing.size < active.size:
-            return RetainedSourceEvidence(local_authoritative=authoritative, local_size_ge_active=False)
-        remote_newer = self.__remote_indicates_newer_content(existing, remote)
-        evidence = RetainedSourceEvidence(
-            local_authoritative=authoritative, local_size_ge_active=True, remote_indicates_newer=remote_newer,
-        )
-        if not remote_newer or split.staging_descendant is not False or split.collision_descendant is not False or \
-                not existing.is_dir:
-            return evidence
-
-        pair_id = existing.path_pair_id
-        if pair_id in self.__unknown_local_path_pair_ids:
-            if remote is not None and self.__selected_final_over_empty_stage(file_id, existing, remote, active, authority):
-                return evidence._replace(empty_stage_retention="selected")
-            return evidence
-
-        # An empty Active Stage root cannot revoke current Final custody.
-        # The model can retain the admitted Local source while MIRROR has no
-        # counters, just as it can after the job retires.
-        if not (retain_final_for_model and pair_id is not None and existing.size > 0 and
-                active.is_dir and active.size == 0 and next(active.iter_children(), None) is None) or \
-                self.__is_stopped_file(file_id, remote, existing):
-            return evidence
-        status = self.__lftp_statuses.get(file_id)
-        if status is None:
-            return evidence._replace(empty_stage_retention="retired")
-        if (
-            status.file_id == file_id and status.path_pair_id == pair_id
-            and status.type == LftpJobStatus.Type.MIRROR and status.state == LftpJobStatus.State.RUNNING
-            and status.total_transfer_state.size_local is None and status.total_transfer_state.percent_local is None
-            and (not status.mirror_exclusion_patterns or bool(self.__running_mirror_final_bytes(
-                file_id, remote, status, verify_counterless=True,
-            )))
-        ):
-            return evidence._replace(empty_stage_retention="counterless_mirror")
-        return evidence
-
     def __build_effective_local_files(
             self, input_witness: InputArbitrationWitness | None = None, *,
-            local_scan_authority: Optional[_LocalScanAuthority] = None,
-            private_selection: Optional[dict] = None,
-            retain_final_for_model: bool = False,
-            only_file_id: Optional[str] = None,
-            completion_active_sources: Optional[dict[str, SystemFile]] = None,
-            root_plan: RootRenderPlan | None = None,
-    ) -> Dict[str, SystemFile]:
-        if only_file_id is None:
-            effective_local_files = self.__local_files()
-            active_files = self.__active_files.items()
-        else:
-            retained = self.__local_sources.render_source(self.__file_id_path_pair_id(only_file_id), only_file_id)
-            effective_local_files = {only_file_id: retained} if retained is not None else {}
-            active = self.__active_files.get(only_file_id)
-            active_files = ((only_file_id, active),) if active is not None else ()
-        if not active_files:
-            return effective_local_files
-        if root_plan is None:
-            root_plan = RootRenderPlan(self.__remote_files_by_pair)
-        for file_id, active_file in active_files:
-            # Descendant PGET rows are inserted while building the owned root.
-            if root_plan.active_owner(active_file) is not None:
-                if private_selection is not None and file_id == private_selection.get("root_id"):
-                    private_selection["reason"] = "nested_active_omitted"
-                if input_witness is not None:
-                    input_witness.selection(file_id, "nested_active_omitted")
-                continue
-            existing = effective_local_files.get(file_id)
-            remote = self.__remote_file(file_id)
-            selected_observations = None
-            if input_witness is not None:
-                input_witness.observe_active_target(file_id)
-                selected_observations = input_witness.split_observer(file_id)
-            split = self.__effective_local_split_evidence(
-                file_id, existing, remote, active_file, local_scan_authority, selected_observations,
-            ) if existing is not None and remote is not None else SplitSourceEvidence()
-            retained = self.__effective_local_retained_evidence(
-                file_id, existing, remote, active_file, split, local_scan_authority, retain_final_for_model,
-            ) if existing is not None and not split.requires_merge else RetainedSourceEvidence()
-            choice = select_effective_local_source(split, retained)
-            if private_selection is not None and file_id == private_selection.get("root_id"):
-                private_selection["reason"] = choice.reason
-            if selected_observations is not None:
-                input_witness.selection(file_id, choice.reason, split, retained)
-            if choice.source == "split":
-                assert existing is not None
-                effective_local_files[file_id] = merge_split_local_tree(
-                    existing, active_file, remote, selected_observations,
-                )
-            elif choice.source == "active":
-                effective_local_files[file_id] = active_file
-            elif completion_active_sources is not None and choice.retain_for_presentation_only:
-                completion_active_sources[file_id] = active_file
-        return effective_local_files
+            local_scan_authority: _LocalScanAuthority | None = None, private_selection: dict | None = None,
+            retain_final_for_model: bool = False, only_file_id: str | None = None,
+            completion_active_sources: dict[str, SystemFile] | None = None, root_plan: RootRenderPlan | None = None,
+    ) -> dict[str, SystemFile]:
+        return LocalRenderSources(
+            self.__local_sources, self.__remote_files_by_pair, self.__active_sources.roots, self.__lftp_statuses,
+            unknown_pairs=self.__lifecycle.unknown_pairs, child_owned=self.__current_child_directories,
+            is_stopped=self.__is_stopped_file, mirror_credit=self.__mirror_final_credit,
+        ).select(input_witness, local_scan_authority=local_scan_authority, private_selection=private_selection,
+                 retain_final_for_model=retain_final_for_model, only_file_id=only_file_id,
+                 completion_active_sources=completion_active_sources, root_plan=root_plan)
 
     @staticmethod
     def __changed_checkpoint_leaf_ids(
@@ -3555,8 +1385,8 @@ class ModelBuilder:
             old_collision = old_collision or bool(old and old.has_staging_collision)
             new_collision = new_collision or bool(new and new.has_staging_collision)
             if not remote_file.is_dir:
-                old_bytes = 0 if old_collision else ModelBuilder.__staged_remote_leaf_bytes(remote_file, old)
-                new_bytes = 0 if new_collision else ModelBuilder.__staged_remote_leaf_bytes(remote_file, new)
+                old_bytes = 0 if old_collision else staged_remote_leaf_bytes(remote_file, old)
+                new_bytes = 0 if new_collision else staged_remote_leaf_bytes(remote_file, new)
                 if new_bytes > 0 and new_bytes != old_bytes:
                     changed.add(ModelFile.build_file_id(path, pair_id))
                 return
@@ -3579,31 +1409,31 @@ class ModelBuilder:
         if remote is not None and not remote.is_dir:
             admitted = any(reason == MODEL_BUILDER_INVALIDATION_LOCAL_FILES and
                 affected is not None and file_id in affected
-                for reason, affected in self.__pending_invalidation_tokens.values())
-            return self.__staged_remote_leaf_bytes(remote, local) if admitted else 0
+                for reason, affected in self.__invalidations.tokens.values())
+            return staged_remote_leaf_bytes(remote, local) if admitted else 0
         selected = set().union(*(
             affected or frozenset()
-            for reason, affected in self.__pending_invalidation_tokens.values()
+            for reason, affected in self.__invalidations.tokens.values()
             if reason == MODEL_BUILDER_INVALIDATION_LOCAL_FILES
         ))
-        path, pair_id = self.__completion_file_path(file_id)
+        path, pair_id = completion_file_path(file_id)
         if not selected or path is None:
             return 0
         selected = {candidate for candidate in selected
-            if self.__completion_file_path(candidate)[1] == pair_id and (
-                self.__completion_file_path(candidate)[0] == path or
-                (self.__completion_file_path(candidate)[0] or "").startswith(path + "/"))}
+            if completion_file_path(candidate)[1] == pair_id and (
+                completion_file_path(candidate)[0] == path or
+                (completion_file_path(candidate)[0] or "").startswith(path + "/"))}
         if not selected:
             return 0
-        return self.__staged_remote_leaf_bytes(remote, local, selected, file_id)
+        return staged_remote_leaf_bytes(remote, local, selected, file_id)
 
     def __stage_checkpoint_invalidations(self, partial: "ModelBuilder") -> None:
         # A staged render reads the same evidence without consuming its owner.
-        partial.__pending_invalidation_tokens = {
-            token: event for token, event in self.__pending_invalidation_tokens.items()
+        partial.__invalidations.tokens = {
+            token: event for token, event in self.__invalidations.tokens.items()
             if event[0] == MODEL_BUILDER_INVALIDATION_LOCAL_FILES
         }
-        partial.__next_invalidation_token = self.__next_invalidation_token
+        partial.__invalidations.next_token = self.__invalidations.next_token
         changed = self.__changed_checkpoint_leaf_ids(
             self.__local_files_by_pair, partial.__local_files_by_pair, partial.__remote_files_by_pair,
         )
@@ -3621,7 +1451,7 @@ class ModelBuilder:
         started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_LOCAL_FILES)
         try:
             trace_enabled = _breadcrumb_effectively_enabled(
-                self.__stop_resume_trace_breadcrumb, "scan.root_shape", "info",
+                self.__render_trace.emitter, "scan.root_shape", "info",
             )
             previous_local_files = self.__local_files_by_pair
             next_local_files = self.__bucket_files(local_files)
@@ -3678,7 +1508,7 @@ class ModelBuilder:
             stage: str,
     ) -> None:
         """Emit one opaque, finite top-level source join per changed pair."""
-        breadcrumb = self.__stop_resume_trace_breadcrumb
+        breadcrumb = self.__render_trace.emitter
         try:
             if not _breadcrumb_effectively_enabled(breadcrumb, "scan.root_shape", "info"):
                 return
@@ -3733,8 +1563,8 @@ class ModelBuilder:
                             (left_root is right_root) if left_root is not None and right_root is not None else None
                 signature = json.dumps(details, sort_keys=True, separators=(",", ":"))
                 signature_key = ("local-source-adoption:" + pair_correlation, stage)
-                if self.__stop_resume_trace_last_signatures.get(signature_key) == "retained:" + signature:
-                    self.__stop_resume_trace_last_signatures.move_to_end(signature_key)
+                if self.__render_trace.signatures.get(signature_key) == "retained:" + signature:
+                    self.__render_trace.signatures.move_to_end(signature_key)
                     continue
                 if breadcrumb is None:
                     continue
@@ -3753,7 +1583,7 @@ class ModelBuilder:
                     trace_scope="aggregate",
                     _coalesce_key=opaque_trace_correlation(signature),
                 )
-                self.__remember_trace_signature(signature_key, signature, outcome == "retained")
+                self.__render_trace._remember_signature(signature_key, signature, outcome == "retained")
         except Exception:
             # Source-adoption diagnostics cannot change committed source state.
             return
@@ -3761,7 +1591,7 @@ class ModelBuilder:
     def set_remote_files(self, remote_files: List[SystemFile]) -> None:
         started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_REMOTE_FILES)
         try:
-            breadcrumb = self.__stop_resume_trace_breadcrumb
+            breadcrumb = self.__render_trace.emitter
             root_shape_trace_enabled = _breadcrumb_effectively_enabled(
                 breadcrumb, "scan.root_shape", "info",
             )
@@ -3784,9 +1614,9 @@ class ModelBuilder:
                 self.__mirror_final_credit.forget_missing(self.__local_file, self.__remote_file)
                 # Unchanged scanner roots retain their admitted object. A
                 # different source needs a new validated staging proof.
-                for file_id, progress in tuple(self.__startup_folder_progress.items()):
+                for file_id, progress in tuple(self.__startup_progress.entries.items()):
                     if not progress.matches_source(self.__remote_file(file_id)):
-                        self.__startup_folder_progress.pop(file_id)
+                        self.__startup_progress.entries.pop(file_id)
                 self.__refresh_source_name_counts()
                 self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_REMOTE_FILES)
             if root_shape_trace_enabled:
@@ -3816,15 +1646,7 @@ class ModelBuilder:
         partial.__current_child_directories = set(self.__current_child_directories)
         partial.logger = self.logger
         partial.__archive_trace.logger = self.__archive_trace.logger
-        partial.__stop_resume_trace_cycle_id = self.__stop_resume_trace_cycle_id
-        partial.__stop_resume_trace_cycle_context = dict(self.__stop_resume_trace_cycle_context)
-        partial.__stop_resume_trace_breadcrumb = self.__stop_resume_trace_breadcrumb
-        partial.__numeric_progress_trace = getattr(self, "_ModelBuilder__numeric_progress_trace", None)
-        partial.__stop_resume_trace_last_signatures = TraceSignatureHistory(self.__stop_resume_trace_last_signatures)
-        partial.__stop_resume_trace_last_enabled = self.__stop_resume_trace_last_enabled
-        partial.__model_publication_trace_last_enabled = self.__model_publication_trace_last_enabled
-        partial.__model_publication_trace_epoch = self.__model_publication_trace_epoch
-        partial.__model_publication_trace_build_kind = "partial_candidate"
+        partial.__render_trace = self.__render_trace.fork(partial.logger)
         return partial
 
     def __copy_partial_projection_inputs(
@@ -3833,44 +1655,44 @@ class ModelBuilder:
     ) -> None:
         """Bind retained counters and lifecycle inputs after selecting source roots."""
         partial.__mirror_final_credit = self.__mirror_final_credit.copy_for_roots(root_ids)
-        partial.__recent_live_transfer_snapshots = self.__recent_live_transfer_snapshots.copy_for_roots(root_ids)
-        partial.__retained_stopped_transfer_snapshots = {
-            file_id: snapshot for file_id, snapshot in self.__retained_stopped_transfer_snapshots.items()
+        partial.__transfer_retention.recent = self.__transfer_retention.recent.copy_for_roots(root_ids)
+        partial.__transfer_retention.stopped = {
+            file_id: snapshot for file_id, snapshot in self.__transfer_retention.stopped.items()
             if file_id in root_ids or snapshot.root_file_id in root_ids
         }
-        partial.__persisted_display_progress_floors = {
-            file_id: floor for file_id, floor in self.__persisted_display_progress_floors.items()
+        partial.__pget_display.floors = {
+            file_id: floor for file_id, floor in self.__pget_display.floors.items()
             if file_id in root_ids
         }
-        partial.__startup_folder_progress = {
-            file_id: progress for file_id, progress in self.__startup_folder_progress.items()
+        partial.__startup_progress.entries = {
+            file_id: progress for file_id, progress in self.__startup_progress.entries.items()
             if progress.matches_source(partial.__remote_file(file_id))
         }
-        partial.__lifecycle_revoked_status_identities = {
-            file_id: identity for file_id, identity in self.__lifecycle_revoked_status_identities.items()
+        partial.__transfer_retention.revoked = {
+            file_id: identity for file_id, identity in self.__transfer_retention.revoked.items()
             if file_id in root_ids
         }
-        partial.__downloaded_files = None if self.__downloaded_files is None else set(self.__downloaded_files)
-        partial.__downloaded_timestamps = dict(self.__downloaded_timestamps)
+        partial.__lifecycle.downloaded = None if self.__lifecycle.downloaded is None else set(self.__lifecycle.downloaded)
+        partial.__lifecycle.downloaded_timestamps = dict(self.__lifecycle.downloaded_timestamps)
         partial.__downloaded_timestamp_overlay_generation = self.__downloaded_timestamp_overlay_generation
-        partial.__extracted_files = set(self.__extracted_files)
-        partial.__stopped_files = set(self.__stopped_files)
+        partial.__lifecycle.extracted = set(self.__lifecycle.extracted)
+        partial.__lifecycle.stopped = set(self.__lifecycle.stopped)
         if status_pair_ids is None:
-            partial.__extract_statuses = dict(self.__extract_statuses)
-            partial.__validation_statuses = dict(self.__validation_statuses)
+            partial.__lifecycle.extract_statuses = dict(self.__lifecycle.extract_statuses)
+            partial.__lifecycle.validation_statuses = dict(self.__lifecycle.validation_statuses)
         else:
-            partial.__extract_statuses = {
-                file_id: status for file_id, status in self.__extract_statuses.items()
+            partial.__lifecycle.extract_statuses = {
+                file_id: status for file_id, status in self.__lifecycle.extract_statuses.items()
                 if getattr(status, "path_pair_id", None) in status_pair_ids
             }
-            partial.__validation_statuses = {
-                file_id: status for file_id, status in self.__validation_statuses.items()
+            partial.__lifecycle.validation_statuses = {
+                file_id: status for file_id, status in self.__lifecycle.validation_statuses.items()
                 if getattr(status, "path_pair_id", None) in status_pair_ids
             }
-        partial.__move_failed_files = set(self.__move_failed_files)
-        partial.__final_move_succeeded_files = set(self.__final_move_succeeded_files)
-        partial.__unknown_local_path_pair_ids = set(unknown_local_path_pair_ids)
-        partial.__local_root_paths = dict(self.__local_root_paths)
+        partial.__lifecycle.move_failed = set(self.__lifecycle.move_failed)
+        partial.__lifecycle.finalized = set(self.__lifecycle.finalized)
+        partial.__lifecycle.unknown_pairs = set(unknown_local_path_pair_ids)
+        partial.__visibility.local_paths = dict(self.__visibility.local_paths)
         partial.__local_staging_paths = dict(self.__local_staging_paths)
 
     def build_progressive_roots(
@@ -3901,11 +1723,11 @@ class ModelBuilder:
             key: source for key, source in self.__transient_final_sources.items() if key in selected_file_ids
         }
         partial.__remote_files_by_pair = partial.__bucket_files(remote_files)
-        partial.__active_files = {
-            file_id: file for file_id, file in self.__active_files.items()
+        partial.__active_sources.roots = {
+            file_id: file for file_id, file in self.__active_sources.roots.items()
             if file_id in selected_file_ids or file.path_pair_id in selected_pair_ids
         }
-        partial.__active_file_ids = set(self.__active_file_ids).intersection(selected_file_ids)
+        partial.__active_sources.file_ids = set(self.__active_sources.file_ids).intersection(selected_file_ids)
         partial.__lftp_statuses = {
             file_id: status for file_id, status in self.__lftp_statuses.items()
             if file_id in selected_file_ids or status.path_pair_id in selected_pair_ids
@@ -3920,94 +1742,6 @@ class ModelBuilder:
         )
         self.__stage_checkpoint_invalidations(partial)
         return partial.build_model(diagnostic_target_root_ids=diagnostic_target_root_ids)
-
-    def __pair_delta_is_globally_safe(
-            self, path_pair_id: Optional[str], local_files: dict[str, SystemFile],
-            remote_files: dict[str, SystemFile], unknown_local_path_pair_ids: set[Optional[str]],
-    ) -> bool:
-        """Fail closed when a pair render would rely on global root identity.
-
-        The final-pair path may replace or remove roots, so it is deliberately
-        stricter than the presence-only progressive path.  Legacy marker names,
-        duplicate basenames across pairs, orphan status roots, incomplete local
-        coverage, ambiguous bare-name markers, and unrelated dirty inputs
-        retain the normal full build; canonical cross-pair names stay scoped.
-        """
-        if path_pair_id is None or path_pair_id in unknown_local_path_pair_ids or \
-                self.__unknown_local_path_pair_ids.symmetric_difference(
-                    unknown_local_path_pair_ids
-                ).difference({path_pair_id}):
-            return self.__reject_pair_safety(COUNTER_PAIR_SAFETY_REJECT_UNKNOWN_AUTHORITY)
-        current_local = self.__local_files_by_pair.get(path_pair_id, {})
-        current_remote = self.__remote_files_by_pair.get(path_pair_id, {})
-        old_sources = {
-            file_id: current_local.get(file_id) or current_remote.get(file_id)
-            for file_id in set(current_local).union(current_remote)
-        }
-        next_sources = {
-            file_id: local_files.get(file_id) or remote_files.get(file_id)
-            for file_id in set(local_files).union(remote_files)
-        }
-        old_names: dict[str, int] = {}
-        next_names: dict[str, int] = {}
-        for source in old_sources.values():
-            if source is not None:
-                old_names[source.name] = old_names.get(source.name, 0) + 1
-        for source in next_sources.values():
-            if source is not None:
-                next_names[source.name] = next_names.get(source.name, 0) + 1
-        for name in set(old_names).union(next_names):
-            # A bare marker cannot safely be assigned to this pair.  Pairless
-            # root ids are also bare, so preserving the global fallback is the
-            # only sound interpretation there.
-            if name in self.__extracted_files:
-                return self.__reject_pair_safety(COUNTER_PAIR_SAFETY_REJECT_EXTRACTED_BARE_MARKER)
-            # Canonical source identities include the pair, so another
-            # pair's source basename is safe here. Source-less status/active
-            # names still lack that proven source ownership.
-            if self.__status_only_name_counts.get(name, 0) > 0:
-                return self.__reject_pair_safety(COUNTER_PAIR_SAFETY_REJECT_STATUS_ONLY_NAME)
-            if self.__active_only_name_counts.get(name, 0) > 0:
-                return self.__reject_pair_safety(COUNTER_PAIR_SAFETY_REJECT_ACTIVE_ONLY_NAME)
-        # ``build_model`` applies a second, path-aware visibility arbitration:
-        # a local-only root is hidden if a managed root shares its configured
-        # local root path and basename, and local-only peers choose one winner.
-        # Reusing untouched live root objects would bypass that global pass, so
-        # reject whenever either the old or staged selected local bucket shares
-        # an arbitration key with another pair.  The maintained count keeps
-        # this proof bounded even with a large unrelated source set.
-        selected_old_counts = Counter(
-            key for local_file in current_local.values()
-            if (key := self.__local_root_name_key(local_file, path_pair_id)) is not None
-        )
-        selected_local_keys = selected_old_counts.keys() | {
-            key for local_file in local_files.values()
-            if (key := self.__local_root_name_key(local_file, path_pair_id)) is not None
-        }
-        if any(self.__local_root_name_counts.get(key, 0) > selected_old_counts[key] for key in selected_local_keys):
-            return self.__reject_pair_safety(COUNTER_PAIR_SAFETY_REJECT_LOCAL_ROOT_ARBITRATION)
-        source_ids = set(next_sources)
-        if any(
-                status.path_pair_id == path_pair_id and status.file_id not in source_ids
-                for status in self.__lftp_statuses.values()
-        ):
-            return self.__reject_pair_safety(COUNTER_PAIR_SAFETY_REJECT_ORPHAN_STATUS)
-        if any(
-                file.path_pair_id == path_pair_id and file_id not in source_ids
-                for file_id, file in self.__active_files.items()
-        ):
-            return self.__reject_pair_safety(COUNTER_PAIR_SAFETY_REJECT_ORPHAN_ACTIVE)
-        allowed_reasons = {
-            MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
-            MODEL_BUILDER_INVALIDATION_ACTIVE_FILES,
-            MODEL_BUILDER_INVALIDATION_UNKNOWN_LOCAL_PAIRS,
-        }
-        if not self.__invalidation_reasons.issubset(allowed_reasons):
-            return self.__reject_pair_safety(COUNTER_PAIR_SAFETY_REJECT_DIRTY_INPUT)
-        touched_ids = self.__lftp_touched_root_file_ids | self.__active_touched_root_file_ids
-        if not all(self.__file_id_path_pair_id(file_id) == path_pair_id for file_id in touched_ids):
-            return self.__reject_pair_safety(COUNTER_PAIR_SAFETY_REJECT_CROSS_PAIR_TOUCH)
-        return True
 
     @staticmethod
     def __completed_pair_bucket(
@@ -4051,11 +1785,11 @@ class ModelBuilder:
             if source.path_pair_id == path_pair_id and key in selected_root_ids
         }
         partial.__remote_files_by_pair = {path_pair_id: dict(next_remote)}
-        partial.__active_files = {
-            file_id: file for file_id, file in self.__active_files.items()
+        partial.__active_sources.roots = {
+            file_id: file for file_id, file in self.__active_sources.roots.items()
             if file.path_pair_id == path_pair_id
         }
-        partial.__active_file_ids = self.__active_file_ids.intersection(selected_root_ids)
+        partial.__active_sources.file_ids = self.__active_sources.file_ids.intersection(selected_root_ids)
         partial.__lftp_statuses = {
             file_id: status for file_id, status in self.__lftp_statuses.items()
             if status.path_pair_id == path_pair_id
@@ -4070,7 +1804,7 @@ class ModelBuilder:
         self.__stage_checkpoint_invalidations(partial)
         pair_build = self.__capture_pair_replacement(
             path_pair_id, next_local, next_remote, current_unknown_ids,
-            invalidation_tokens=frozenset(self.__pending_invalidation_tokens),
+            invalidation_tokens=frozenset(self.__invalidations.tokens),
         )
 
         def render(staged: _AuthoritativePairBuild) -> None:
@@ -4080,8 +1814,8 @@ class ModelBuilder:
             )
             staged.staging_collision_coverage = partial.__cached_staging_collision_coverage.copy() \
                 if partial.__cached_model is not None else {}
-            staged.recent_live_transfer_snapshots = dict(partial.__recent_live_transfer_snapshots)
-            staged.retained_stopped_transfer_snapshots = dict(partial.__retained_stopped_transfer_snapshots)
+            staged.recent_live_transfer_snapshots = dict(partial.__transfer_retention.recent)
+            staged.retained_stopped_transfer_snapshots = dict(partial.__transfer_retention.stopped)
 
         if defer_render:
             pair_build.render = render
@@ -4093,7 +1827,7 @@ class ModelBuilder:
         """Skip a deferred render if input intake already invalidated its stage."""
         render = pair_build.render
         pair_build.render = None
-        if render is not None and pair_build.invalidation_tokens == frozenset(self.__pending_invalidation_tokens):
+        if render is not None and pair_build.invalidation_tokens == frozenset(self.__invalidations.tokens):
             render(pair_build)
 
     def authorize_authoritative_pair_delta(
@@ -4105,7 +1839,7 @@ class ModelBuilder:
                 self.__local_files_by_pair.get(pair_id, {}), pair_build.previous_local_files,
         ) or self.__remote_files_by_pair.get(pair_id, {}) != pair_build.previous_remote_files:
             return False
-        if frozenset(self.__pending_invalidation_tokens) != pair_build.invalidation_tokens:
+        if frozenset(self.__invalidations.tokens) != pair_build.invalidation_tokens:
             return False
         if not self.__pair_delta_is_globally_safe(
                 pair_id, pair_build.local_files, pair_build.remote_files,
@@ -4154,40 +1888,40 @@ class ModelBuilder:
                 if relevant(key, snapshot):
                     target.pop(key, None)
             target.update({key: snapshot for key, snapshot in staged.items() if relevant(key, snapshot)})
-        replace_snapshots(self.__recent_live_transfer_snapshots, pair_build.recent_live_transfer_snapshots)
-        replace_snapshots(self.__retained_stopped_transfer_snapshots, pair_build.retained_stopped_transfer_snapshots)
+        replace_snapshots(self.__transfer_retention.recent, pair_build.recent_live_transfer_snapshots)
+        replace_snapshots(self.__transfer_retention.stopped, pair_build.retained_stopped_transfer_snapshots)
         self.__cached_staging_collision_coverage = {
             file_id: complete for file_id, complete in self.__cached_staging_collision_coverage.items()
             if self.__file_id_path_pair_id(file_id) != pair_build.path_pair_id
         } | pair_build.staging_collision_coverage
-        self.__unknown_local_path_pair_ids = set(pair_build.unknown_local_path_pair_ids)
+        self.__lifecycle.unknown_pairs = set(pair_build.unknown_local_path_pair_ids)
         consumed_tokens = set(pair_build.invalidation_tokens)
         consumed_tokens.update(applied_invalidation_tokens or set())
         for token in consumed_tokens:
-            self.__pending_invalidation_tokens.pop(token, None)
-        self.__invalidation_reasons = {
-            reason for reason, _ in self.__pending_invalidation_tokens.values()
+            self.__invalidations.tokens.pop(token, None)
+        self.__invalidations.reasons = {
+            reason for reason, _ in self.__invalidations.tokens.values()
         }
-        self.__lftp_touched_root_file_ids = set().union(*(
+        self.__invalidations.status_touched = set().union(*(
             file_ids or set()
-            for reason, file_ids in self.__pending_invalidation_tokens.values()
+            for reason, file_ids in self.__invalidations.tokens.values()
             if reason == MODEL_BUILDER_INVALIDATION_LFTP_STATUSES
-        )) if self.__pending_invalidation_tokens else set()
-        self.__active_touched_root_file_ids = set().union(*(
+        )) if self.__invalidations.tokens else set()
+        self.__invalidations.active_touched = set().union(*(
             file_ids or set()
-            for reason, file_ids in self.__pending_invalidation_tokens.values()
+            for reason, file_ids in self.__invalidations.tokens.values()
             if reason == MODEL_BUILDER_INVALIDATION_ACTIVE_FILES
-        )) if self.__pending_invalidation_tokens else set()
-        self.__lftp_regressed_root_file_ids.intersection_update(self.__lftp_touched_root_file_ids)
-        self.__cached_model = applied_model if not self.__pending_invalidation_tokens else None
-        self.__direct_progress_active_scan_blocked_root_file_ids.difference_update(
-            selected_root_ids.difference(self.__active_touched_root_file_ids),
+        )) if self.__invalidations.tokens else set()
+        self.__invalidations.status_regressed.intersection_update(self.__invalidations.status_touched)
+        self.__cached_model = applied_model if not self.__invalidations.tokens else None
+        self.__invalidations.blocked_active.difference_update(
+            selected_root_ids.difference(self.__invalidations.active_touched),
         )
-        self.__direct_progress_structural_blocked_root_file_ids.difference_update(
-            selected_root_ids.difference(self.__active_touched_root_file_ids),
+        self.__invalidations.structural_blocked_active.difference_update(
+            selected_root_ids.difference(self.__invalidations.active_touched),
         )
-        self.__active_transfer_delta_selector_failure = None
-        self.__active_transfer_delta_status_missing_match = None
+        self.__invalidations.selector_failure = None
+        self.__invalidations.missing_status_match = None
 
 
     def commit_authoritative_pair_sources_for_full_rebuild(
@@ -4206,7 +1940,7 @@ class ModelBuilder:
         self.__record_local_inventory_after_pair_source_commit(
             pair_build.path_pair_id, local_sources_changed,
         )
-        self.__unknown_local_path_pair_ids = set(pair_build.unknown_local_path_pair_ids)
+        self.__lifecycle.unknown_pairs = set(pair_build.unknown_local_path_pair_ids)
         self.request_rebuild()
         return True
 
@@ -4228,7 +1962,7 @@ class ModelBuilder:
         """
         next_local = self.__completed_pair_bucket(path_pair_id, local_files, self.__local_files_by_pair)
         next_remote = self.__completed_pair_bucket(path_pair_id, remote_files, self.__remote_files_by_pair)
-        next_unknown_local_path_pair_ids = set(self.__unknown_local_path_pair_ids) \
+        next_unknown_local_path_pair_ids = set(self.__lifecycle.unknown_pairs) \
             if unknown_local_path_pair_ids is None else set(unknown_local_path_pair_ids)
         replacement = self.__capture_pair_replacement(
             path_pair_id, next_local, next_remote, next_unknown_local_path_pair_ids,
@@ -4236,7 +1970,7 @@ class ModelBuilder:
         local_sources_changed = self.__replace_authoritative_pair_sources(replacement)
         if local_files is not None:
             self.__record_local_inventory_after_pair_source_commit(path_pair_id, local_sources_changed)
-        self.__unknown_local_path_pair_ids = next_unknown_local_path_pair_ids
+        self.__lifecycle.unknown_pairs = next_unknown_local_path_pair_ids
         self.request_rebuild()
 
     def __replace_authoritative_pair_sources(self, pair_build: _AuthoritativePairBuild) -> bool:
@@ -4244,7 +1978,7 @@ class ModelBuilder:
         pair_id = pair_build.path_pair_id
         previous_local = self.__local_files_by_pair.get(pair_id, {})
         previous_remote = self.__remote_files_by_pair.get(pair_id, {})
-        breadcrumb = self.__stop_resume_trace_breadcrumb
+        breadcrumb = self.__render_trace.emitter
         root_shape_trace_enabled = _breadcrumb_effectively_enabled(
             breadcrumb, "scan.root_shape", "info",
         )
@@ -4271,18 +2005,18 @@ class ModelBuilder:
         }
         for source in old_sources.values():
             if source is not None:
-                remaining = self.__source_name_counts.get(source.name, 0) - 1
+                remaining = self.__visibility.source_names.get(source.name, 0) - 1
                 if remaining > 0:
-                    self.__source_name_counts[source.name] = remaining
+                    self.__visibility.source_names[source.name] = remaining
                 else:
-                    self.__source_name_counts.pop(source.name, None)
+                    self.__visibility.source_names.pop(source.name, None)
         for source in next_sources.values():
             if source is not None:
-                self.__source_name_counts[source.name] = self.__source_name_counts.get(source.name, 0) + 1
+                self.__visibility.source_names[source.name] = self.__visibility.source_names.get(source.name, 0) + 1
         for local_file in previous_local.values():
-            self.__adjust_local_root_name_count(local_file, pair_id, -1)
+            self.__visibility.adjust_local(local_file, pair_id, -1)
         for local_file in pair_build.local_files.values():
-            self.__adjust_local_root_name_count(local_file, pair_id, 1)
+            self.__visibility.adjust_local(local_file, pair_id, 1)
         self.__local_sources.replace_pair(pair_id, pair_build.local_files)
         if pair_build.remote_files:
             self.__remote_files_by_pair[pair_id] = dict(pair_build.remote_files)
@@ -4318,41 +2052,29 @@ class ModelBuilder:
         return local_source_changed
 
     def has_pending_active_transfer_delta(self) -> bool:
-        """Cheap hot-path gate; does not inspect model roots or source maps."""
-        return bool(self.__invalidation_reasons.intersection({
-            MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
-            MODEL_BUILDER_INVALIDATION_ACTIVE_FILES,
-            MODEL_BUILDER_INVALIDATION_CONFIRMED_LOCAL_DELETIONS,
-            MODEL_BUILDER_INVALIDATION_STOPPED_FILES,
-            MODEL_BUILDER_INVALIDATION_DOWNLOADED_FILES,
-            MODEL_BUILDER_INVALIDATION_DOWNLOADED_TIMESTAMPS,
-        }))
+        return self.__invalidations.has_active_inputs()
 
     def has_only_live_progress_inputs(self) -> bool:
-        """Whether no non-progress authority is pending.
-
-        This is a read-only gate for the Model-owned LFTP root-counter
-        projection.  It deliberately neither admits a builder delta nor
-        consumes/coalesces any pending invalidation token.
-        """
-        return self.__invalidation_reasons.issubset({
-            MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
-            MODEL_BUILDER_INVALIDATION_ACTIVE_FILES,
-        })
+        return self.__invalidations.only_live_progress()
 
     def has_only_live_progress_with_active_scan(self) -> bool:
-        """Whether an active scan is the sole non-LFTP pending input."""
-        return MODEL_BUILDER_INVALIDATION_ACTIVE_FILES in self.__invalidation_reasons and \
-            self.has_only_live_progress_inputs()
+        return self.__invalidations.only_live_progress_with_active_scan()
+
+    def has_only_pending_active_transfer_delta(self) -> bool:
+        return self.__invalidations.only_active_inputs()
+
+    @property
+    def __pending_invalidation_tokens(self) -> dict[int, tuple[str, frozenset[str] | None]]:
+        return self.__invalidations.tokens
 
     def __split_running_transfer_state(
             self, file_id: str, status: LftpJobStatus, remote: Optional[SystemFile],
             local: Optional[SystemFile], source: _TransferState,
     ) -> _TransferState:
-        _, previous = self.__resolve_transfer_checkpoint_snapshot(
+        _, previous = self.__transfer_retention.resolve_checkpoint(
             file_id, status.file_id, status.id, status.type, source.size_local,
         )
-        resumed = self.__startup_folder_progress.get(file_id)
+        resumed = self.__startup_progress.entries.get(file_id)
         resumed_bytes = resumed.stage_bytes if resumed is not None and resumed.matches_source(remote) and \
             status.file_id == file_id and status.type == LftpJobStatus.Type.MIRROR and resumed.job_id == status.id else 0
         transfer = self.__combine_split_root_transfer_state(
@@ -4372,271 +2094,72 @@ class ModelBuilder:
             self, file_id: str, status: LftpJobStatus, remote: Optional[SystemFile],
             local: Optional[SystemFile],
     ) -> tuple[_TransferState, _TransferState]:
-        source = self.__transfer_state(status.total_transfer_state)
+        source = read_transfer_state(status.total_transfer_state)
         current = self.__split_running_transfer_state(file_id, status, remote, local, source)
-        current = self.__coalesce_retained_stopped_transfer_state(
+        current = self.__transfer_retention.coalesce_running(
             file_id, status.file_id, remote, current, source, status.id, status.type,
         )
         return self.__apply_persisted_display_progress_floor(file_id, current, source, remote, local, status), source
+
+    def __live_progress_sources(self) -> LiveProgressSources:
+        return LiveProgressSources(self.__lftp_statuses, self.__remote_file, self.__local_file, self.__is_stopped_file)
 
     def build_read_only_lftp_root_counter_overlays(
             self, known_root_file_ids: Set[str] | Callable[[str], bool],
             display_transfer_safe: Optional[Callable[[str], bool]] = None,
     ) -> Optional[dict[str, ActiveProgressOverlay]]:
-        """Normalize fresh LFTP root counters without consuming builder state."""
-        root_ids = set(self.__lftp_touched_root_file_ids)
-        if not root_ids or self.__direct_progress_structural_blocked_root_file_ids.intersection(root_ids):
+        """Normalize fresh LFTP root counters without consuming invalidations."""
+        root_ids = set(self.__invalidations.status_touched)
+        if not root_ids or self.__invalidations.structural_blocked_active.intersection(root_ids) or \
+                not known_roots(root_ids, known_root_file_ids):
             return None
-        if callable(known_root_file_ids):
-            try:
-                if not all(known_root_file_ids(file_id) for file_id in root_ids):
-                    return None
-            except Exception:
-                return None
-        elif not root_ids.issubset(known_root_file_ids):
-            return None
-        overlays: dict[str, ActiveProgressOverlay] = {}
-        for file_id in root_ids:
-            if display_transfer_safe is not None:
-                try:
-                    if not display_transfer_safe(file_id):
-                        return None
-                except Exception:
-                    return None
-            status = self.__lftp_statuses.get(file_id)
-            remote, local = self.__remote_file(file_id), self.__local_file(file_id)
-            if status is None or status.file_id != file_id or \
-                    status.state != LftpJobStatus.State.RUNNING or \
-                    self.__is_stopped_file(file_id, remote, local, status):
-                return None
-            try:
-                current, _ = self.__project_running_overlay_transfer(file_id, status, remote, local)
-                progress = normalize_download_progress(current.percent_local)
-            except (ModelError, TypeError, ValueError):
-                return None
-            if current.size_local is None and progress is None:
-                return None
-            overlays[file_id] = ActiveProgressOverlay(progress, current.size_local, current.speed, current.eta)
-        return overlays
-
-    def record_read_only_lftp_root_counter_overlays(
-            self, overlays: dict[str, ActiveProgressOverlay],
-    ) -> bool:
-        """Record a successfully published direct projection for later rebuilds.
-
-        The Model owns the currently rendered overlay, while this builder owns
-        the recent-live snapshot used by an authoritative replacement.  Keep
-        those two publications paired: a later status retirement must not
-        replace a freshly published root counter with an older scan value.
-        Validate every root before mutating the snapshot store so ambiguity,
-        explicit Stop, or malformed values fail closed without a partial
-        snapshot update.
-        """
-        if not isinstance(overlays, dict) or not overlays:
-            return False
-        pending: list[tuple[str, str, _TransferState, _TransferState, int, str]] = []
-        for file_id, overlay in overlays.items():
-            try:
-                status = self.__lftp_statuses.get(file_id)
-                remote, local = self.__remote_file(file_id), self.__local_file(file_id)
-                status_type_value = status.type.value if status is not None else None
-                stopped = self.__is_stopped_file(file_id, remote, local, status)
-            except (AttributeError, TypeError, ValueError):
-                return False
-            if not isinstance(file_id, str) or not isinstance(overlay, ActiveProgressOverlay) or \
-                    status is None or status.file_id != file_id or \
-                    status.state != LftpJobStatus.State.RUNNING or \
-                    type(status.id) is not int or status.id < 0 or \
-                    not isinstance(status_type_value, str) or not status_type_value or stopped:
-                return False
-            if type(overlay.transferred_size) is not int or overlay.transferred_size < 0 or \
-                    (overlay.download_progress is not None and (
-                        type(overlay.download_progress) is not int or
-                        not 0 <= overlay.download_progress <= 100
-                    )) or \
-                    (overlay.downloading_speed is not None and (
-                        type(overlay.downloading_speed) is not int or
-                        overlay.downloading_speed < 0
-                    )) or \
-                    (overlay.eta is not None and (
-                        type(overlay.eta) is not int or overlay.eta < 0
-                    )):
-                return False
-            try:
-                source = self.__transfer_state(status.total_transfer_state)
-            except (ModelError, TypeError, ValueError):
-                return False
-            current = _TransferState(
-                overlay.transferred_size,
-                remote.size if remote is not None else source.size_remote,
-                overlay.download_progress,
-                overlay.downloading_speed,
-                overlay.eta,
-            )
-            pending.append((file_id, status.file_id, current, source, status.id, status.type.value))
-        for file_id, root_file_id, current, source, job_id, job_type in pending:
-            self.__store_recent_live_transfer_snapshot(
-                file_id, root_file_id, current, source, job_id, job_type,
-            )
-        return True
-
-    def has_only_pending_active_transfer_delta(self) -> bool:
-        """Whether live transfer inputs are the only outstanding invalidation.
-
-        Progressive scan roots and a live-status repaint can then be published
-        independently in the same controller tick without walking unrelated
-        retained roots.
-        """
-        return (
-            bool(self.__invalidation_reasons.intersection({
-                MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
-                MODEL_BUILDER_INVALIDATION_ACTIVE_FILES,
-                MODEL_BUILDER_INVALIDATION_CONFIRMED_LOCAL_DELETIONS,
-                MODEL_BUILDER_INVALIDATION_STOPPED_FILES,
-                MODEL_BUILDER_INVALIDATION_DOWNLOADED_FILES,
-                MODEL_BUILDER_INVALIDATION_DOWNLOADED_TIMESTAMPS,
-            }))
-            and self.__invalidation_reasons.issubset({
-                MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
-                MODEL_BUILDER_INVALIDATION_ACTIVE_FILES,
-                MODEL_BUILDER_INVALIDATION_CONFIRMED_LOCAL_DELETIONS,
-                MODEL_BUILDER_INVALIDATION_STOPPED_FILES,
-                MODEL_BUILDER_INVALIDATION_DOWNLOADED_FILES,
-                MODEL_BUILDER_INVALIDATION_DOWNLOADED_TIMESTAMPS,
-            })
+        projected, _ = self.__live_progress_sources().project(
+            root_ids, self.__project_running_overlay_transfer, display_transfer_safe, retain_receipts=False,
         )
+        return projected.overlays if projected is not None else None
+
+    def record_read_only_lftp_root_counter_overlays(self, overlays: dict[str, ActiveProgressOverlay]) -> bool:
+        receipts = self.__live_progress_sources().published_receipts(overlays)
+        if receipts is None:
+            return False
+        for receipt in receipts:
+            self.__store_recent_live_transfer_snapshot(*receipt)
+        return True
 
     def build_active_progress_overlays(
             self, known_root_file_ids: Set[str] | Callable[[str], bool],
             display_transfer_safe: Optional[Callable[[str], bool]] = None,
     ) -> Optional[dict[str, ActiveProgressOverlay]]:
-        """Build a root-only live-progress projection without walking trees.
-
-        Only a healthy, running canonical LFTP root is admitted.  Scans,
-        lifecycle overlays, stopped state, missing/retired status, and active
-        scanner changes retain the existing full/partial rebuild path.
-        """
-        def reject(outcome: str) -> None:
-            self.__active_progress_overlay_admission_outcome = outcome
-
-        direct_root_ids = self.__direct_progress_equivalent_root_file_ids.intersection(
-            self.__lftp_touched_root_file_ids,
+        root_ids = self.__invalidations.overlay_roots(known_root_file_ids, self.__active_transfer_delta_global_state_is_safe)
+        if root_ids is None:
+            return None
+        projected, outcome = self.__live_progress_sources().project(
+            root_ids, self.__project_running_overlay_transfer, display_transfer_safe,
         )
-        direct_active_input = self.__invalidation_reasons == {
-            MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
-            MODEL_BUILDER_INVALIDATION_ACTIVE_FILES,
-        } and direct_root_ids == self.__direct_progress_equivalent_root_file_ids and \
-            bool(direct_root_ids) and \
-            self.__active_touched_root_file_ids.intersection(
-                direct_root_ids,
-            ) == direct_root_ids
-        if self.__invalidation_reasons != {MODEL_BUILDER_INVALIDATION_LFTP_STATUSES} and not direct_active_input:
-            non_lftp_reasons = self.__invalidation_reasons.difference({
-                MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
-            })
-            generic_categories = {
-                _ACTIVE_TRANSFER_DELTA_INVALIDATION_CATEGORIES.get(reason)
-                for reason in non_lftp_reasons
-            }
-            generic_categories.discard(None)
-            # ``status`` is intentionally not promoted here: only LFTP status
-            # has root-total authority; active-scan status remains a mixed
-            # source and must not look like a safe LFTP admission reason.
-            category_outcomes = {
-                "scan": "invalidation_scan",
-                "lifecycle": "invalidation_lifecycle",
-                "overlay": "invalidation_overlay",
-                "authority": "invalidation_authority",
-                "unknown": "invalidation_unknown",
-            }
-            if non_lftp_reasons and len(generic_categories) == 1 and \
-                    next(iter(generic_categories)) in category_outcomes:
-                reject(category_outcomes[next(iter(generic_categories))])
-            elif non_lftp_reasons:
-                reject("invalidation_mixed")
-            else:
-                reject("invalidation_scope")
+        self.__invalidations.overlay_admission = outcome
+        if projected is None:
             return None
-        root_ids = direct_root_ids if direct_active_input else set(self.__lftp_touched_root_file_ids)
-        if self.__direct_progress_active_scan_blocked_root_file_ids.intersection(root_ids):
-            reject("invalidation_scan")
-            return None
-        if not root_ids or self.__lftp_regressed_root_file_ids.intersection(root_ids):
-            reject("roots")
-            return None
-        if callable(known_root_file_ids):
-            try:
-                if not all(known_root_file_ids(file_id) for file_id in root_ids):
-                    reject("unknown_root")
-                    return None
-            except Exception:
-                reject("unknown_root")
-                return None
-        elif not root_ids.issubset(known_root_file_ids):
-            reject("unknown_root")
-            return None
-        if not self.__active_transfer_delta_global_state_is_safe(root_ids):
-            reject("global_safety")
-            return None
-        if not direct_active_input and \
-                self.__active_progress_equivalent_root_file_ids != self.__lftp_touched_root_file_ids:
-            reject("invalidation_scope")
-            return None
-        overlays: dict[str, ActiveProgressOverlay] = {}
-        for file_id in root_ids:
-            if display_transfer_safe is not None:
-                try:
-                    if not display_transfer_safe(file_id):
-                        reject("invalidation_overlay")
-                        return None
-                except Exception:
-                    reject("invalidation_overlay")
-                    return None
-            status = self.__lftp_statuses.get(file_id)
-            remote = self.__remote_file(file_id)
-            local = self.__local_file(file_id)
-            if status is None or status.file_id != file_id or \
-                    status.state != LftpJobStatus.State.RUNNING or \
-                    self.__is_stopped_file(file_id, remote, local, status):
-                reject("status_shape")
-                return None
-            # The status total is LFTP's root counter.  It is the only value
-            # this slice projects: no child/ancestor aggregation is inferred.
-            try:
-                current, source = self.__project_running_overlay_transfer(file_id, status, remote, local)
-            except (ModelError, TypeError, ValueError):
-                reject("status_shape")
-                return None
-            progress = normalize_download_progress(current.percent_local)
-            if current.size_local is None and progress is None:
-                reject("status_shape")
-                return None
-            self.__store_recent_live_transfer_snapshot(
-                file_id, status.file_id, current, source, status.id, status.type.value,
-            )
-            overlays[file_id] = ActiveProgressOverlay(
-                progress, current.size_local, current.speed, current.eta,
-            )
-        self.__active_progress_overlay_admission_outcome = "accepted"
-        return overlays
+        for receipt in projected.receipts:
+            self.__store_recent_live_transfer_snapshot(*receipt)
+        return projected.overlays
 
     def active_progress_overlay_admission_outcome(self) -> str:
         """Return the last fixed, identity-free overlay admission outcome."""
-        return self.__active_progress_overlay_admission_outcome
+        return self.__invalidations.overlay_admission
 
     def adopt_active_progress_overlays(self, applied_model: Optional[Model] = None) -> None:
         """Commit only the consumed status invalidation after projection."""
-        preserve_active_scan = MODEL_BUILDER_INVALIDATION_ACTIVE_FILES in self.__invalidation_reasons and \
-            bool(self.__direct_progress_deferred_active_scan_root_file_ids)
+        preserve_active_scan = MODEL_BUILDER_INVALIDATION_ACTIVE_FILES in self.__invalidations.reasons and \
+            bool(self.__invalidations.deferred_active)
         try:
             tracer = getattr(self, "_ModelBuilder__numeric_progress_trace", None)
             if tracer is not None and preserve_active_scan:
-                for file_id in islice(self.__direct_progress_deferred_active_scan_root_file_ids, 8):
+                for file_id in islice(self.__invalidations.deferred_active, 8):
                     digest = opaque_trace_correlation(file_id)
                     if tracer.numeric_subject_selected(digest):
                         tracer.record_numeric(digest, "builder", {
                             "overlay_deferred": True, "builder_cache_present": self.__cached_model is not None,
-                            **self.__stop_resume_trace_cycle_context.get("input_provenance", {}),
+                            **self.__render_trace.context.get("input_provenance", {}),
                         })
         except Exception:
             pass
@@ -4650,7 +2173,7 @@ class ModelBuilder:
             # cadence tokens: the latest scan supersedes earlier counter/mtime
             # observations while the source remains in the same safe shape.
             remaining_tokens = {
-                token: event for token, event in self.__pending_invalidation_tokens.items()
+                token: event for token, event in self.__invalidations.tokens.items()
                 if event[0] != MODEL_BUILDER_INVALIDATION_LFTP_STATUSES
             }
             active_tokens = {
@@ -4665,28 +2188,28 @@ class ModelBuilder:
                 } | {
                     latest_active_token: active_tokens[latest_active_token],
                 }
-            self.__pending_invalidation_tokens = remaining_tokens
-            self.__invalidation_reasons = {
+            self.__invalidations.tokens = remaining_tokens
+            self.__invalidations.reasons = {
                 reason for reason, _ in remaining_tokens.values()
             }
         else:
-            self.__invalidation_reasons.clear()
-            self.__pending_invalidation_tokens.clear()
-        self.__lftp_touched_root_file_ids.clear()
-        self.__active_progress_equivalent_root_file_ids.clear()
+            self.__invalidations.reasons.clear()
+            self.__invalidations.tokens.clear()
+        self.__invalidations.status_touched.clear()
+        self.__invalidations.strict_progress.clear()
         if not preserve_active_scan:
-            self.__active_touched_root_file_ids.clear()
-            self.__direct_progress_equivalent_root_file_ids.clear()
-            self.__direct_progress_deferred_active_scan_root_file_ids.clear()
-        self.__lftp_regressed_root_file_ids.clear()
+            self.__invalidations.active_touched.clear()
+            self.__invalidations.direct_progress.clear()
+            self.__invalidations.deferred_active.clear()
+        self.__invalidations.status_regressed.clear()
 
     def unknown_local_path_pair_ids_snapshot(self) -> frozenset[Optional[str]]:
         """Return the derived unknown-pair overlay without transferring ownership."""
-        return frozenset(self.__unknown_local_path_pair_ids)
+        return frozenset(self.__lifecycle.unknown_pairs)
 
     def has_only_pending_unknown_local_path_pairs(self) -> bool:
         """Whether the derived safety overlay is the only pending render input."""
-        return self.__invalidation_reasons == {
+        return self.__invalidations.reasons == {
             MODEL_BUILDER_INVALIDATION_UNKNOWN_LOCAL_PAIRS,
         }
 
@@ -4694,194 +2217,22 @@ class ModelBuilder:
             self, root_file_ids: Optional[Set[str]] = None,
             status_missing_provenance: Optional[dict[str, object]] = None,
     ) -> dict[str, object]:
-        """Return identity-free bounded evidence for a rejected root delta."""
-        categories = {
-            _ACTIVE_TRANSFER_DELTA_INVALIDATION_CATEGORIES[reason]
-            for reason in self.__invalidation_reasons
-            if reason in _ACTIVE_TRANSFER_DELTA_INVALIDATION_CATEGORIES
-        }
-        if self.__lftp_regressed_root_file_ids:
-            categories.add("status")
-        if self.__active_touched_root_file_ids and not self.__lftp_touched_root_file_ids:
-            categories.add("root_identity")
-        diagnostic_root_ids = set(root_file_ids or set())
-        if not diagnostic_root_ids:
-            diagnostic_root_ids.update(self.__lftp_touched_root_file_ids)
-            diagnostic_root_ids.update(self.__active_touched_root_file_ids)
-            for reason, affected in self.__pending_invalidation_tokens.values():
-                if affected is not None:
-                    if reason == MODEL_BUILDER_INVALIDATION_LOCAL_FILES:
-                        for file_id in affected:
-                            path, pair_id = self.__completion_file_path(file_id)
-                            if path is not None:
-                                diagnostic_root_ids.add(self.__root_file_id(path.split("/")[0], pair_id))
-                    else:
-                        diagnostic_root_ids.update(affected)
-        # Mirror the selector's global-safety condition: a legacy marker is
-        # ambiguous only when it applies to a selected/touched root and that
-        # name has non-unique source/status visibility.
-        if diagnostic_root_ids and not self.__active_transfer_delta_global_state_is_safe(
-                diagnostic_root_ids,
-        ):
-            categories.add("ambiguity")
-        result: dict[str, object] = {
-            "invalidation_reasons": sorted(self.__invalidation_reasons),
-            "rejection_categories": [
-                category for category in _ACTIVE_TRANSFER_DELTA_REJECTION_CATEGORY_ORDER
-                if category in categories
-            ],
-            "selector_failure": self.__active_transfer_delta_selector_failure,
-            "lftp_touched_count": len(self.__lftp_touched_root_file_ids),
-            "active_touched_count": len(self.__active_touched_root_file_ids),
-            "lftp_regressed_count": len(self.__lftp_regressed_root_file_ids),
-            "pending_token_count": len(self.__pending_invalidation_tokens),
-            "token_reason_counts": {
-                reason: sum(1 for candidate, _ in self.__pending_invalidation_tokens.values()
-                            if candidate == reason)
-                for reason in sorted({reason for reason, _ in self.__pending_invalidation_tokens.values()})
-            },
-        }
-        if self.__active_transfer_delta_selector_failure == "status_missing" and \
-                isinstance(status_missing_provenance, dict):
-            provenance = dict(status_missing_provenance)
-            if self.__active_transfer_delta_status_missing_match is not None:
-                provenance.update(self.__active_transfer_delta_status_missing_match)
-            result["status_missing_provenance"] = provenance
-        return result
+        return self.__invalidations.diagnostics(root_file_ids, status_missing_provenance,
+                                                globally_safe=self.__active_transfer_delta_global_state_is_safe)
 
     def active_transfer_delta_poll_decision_diagnostics(self) -> dict[str, object]:
-        """Return bounded pre-scan active-delta inputs for an opt-in poll trace."""
-        return {
-            "builder_pending_active_delta": self.has_pending_active_transfer_delta(),
-            "builder_active_touched_count_bucket": self.__active_delta_count_bucket(
-                len(self.__active_touched_root_file_ids),
-            ),
-            "builder_lftp_touched_count_bucket": self.__active_delta_count_bucket(
-                len(self.__lftp_touched_root_file_ids),
-            ),
-        }
-
-    @staticmethod
-    def __active_delta_count_bucket(count: int) -> str:
-        return "0" if count < 1 else "1" if count == 1 else "2-4" if count <= 4 else "5+"
+        return self.__invalidations.poll_receipt()
 
     def active_transfer_delta_file_ids(
             self, known_root_file_ids: Set[str] | Callable[[str], bool], *,
             status_match_evidence: Optional[Callable[[str, Optional[str]], Mapping[str, object]]] = None,
     ) -> Optional[set[str]]:
-        """Return roots eligible for a transfer-lifecycle partial publication.
-
-        Status disappearance, a new status-only root, or any invalidation
-        outside live status, active-scan, and stopped-state inputs requires the
-        normal full model build.  In particular, this method never grants
-        partial authority to remove a root.
-        """
-        self.__active_transfer_delta_selector_failure = None
-        self.__active_transfer_delta_status_missing_match = None
-
-        def reject(reason: str, file_id: Optional[str] = None) -> None:
-            self.__active_transfer_delta_selector_failure = reason
-            if reason == "status_missing" and file_id is not None and callable(status_match_evidence):
-                root = self.__remote_file(file_id) or self.__local_file(file_id) or self.__active_files.get(file_id)
-                path_pair_id = getattr(root, "path_pair_id", None)
-                try:
-                    evidence = status_match_evidence(file_id, path_pair_id)
-                except Exception:
-                    evidence = None
-                if isinstance(evidence, Mapping):
-                    self.__active_transfer_delta_status_missing_match = {
-                        key: value for key, value in evidence.items()
-                        if key in _ACTIVE_TRANSFER_DELTA_STATUS_MATCH_KEYS and type(value) is bool
-                    }
-            return None
-
-        if not self.__invalidation_reasons.issubset({
-                MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
-                MODEL_BUILDER_INVALIDATION_ACTIVE_FILES,
-                MODEL_BUILDER_INVALIDATION_CONFIRMED_LOCAL_DELETIONS,
-                MODEL_BUILDER_INVALIDATION_STOPPED_FILES,
-                MODEL_BUILDER_INVALIDATION_DOWNLOADED_FILES,
-                MODEL_BUILDER_INVALIDATION_DOWNLOADED_TIMESTAMPS,
-        }) or not self.__invalidation_reasons.intersection({
-                MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
-                MODEL_BUILDER_INVALIDATION_ACTIVE_FILES,
-                MODEL_BUILDER_INVALIDATION_CONFIRMED_LOCAL_DELETIONS,
-                MODEL_BUILDER_INVALIDATION_STOPPED_FILES,
-                MODEL_BUILDER_INVALIDATION_DOWNLOADED_FILES,
-                MODEL_BUILDER_INVALIDATION_DOWNLOADED_TIMESTAMPS,
-        }):
-            return reject("invalid_invalidation_scope")
-        file_ids = set(self.__lftp_touched_root_file_ids)
-        file_ids.update(self.__active_touched_root_file_ids)
-        file_ids.update(
-            file_id
-            for reason, affected in self.__pending_invalidation_tokens.values()
-            if reason in {
-                MODEL_BUILDER_INVALIDATION_STOPPED_FILES,
-                MODEL_BUILDER_INVALIDATION_DOWNLOADED_FILES,
-                MODEL_BUILDER_INVALIDATION_DOWNLOADED_TIMESTAMPS,
-                MODEL_BUILDER_INVALIDATION_CONFIRMED_LOCAL_DELETIONS,
-            } and affected is not None
-            for file_id in affected
-        )
-        if callable(known_root_file_ids):
-            try:
-                roots_known = all(known_root_file_ids(file_id) for file_id in file_ids)
-            except Exception:
-                roots_known = False
-        else:
-            roots_known = file_ids.issubset(known_root_file_ids)
-        if not file_ids:
-            return reject("no_selected_roots")
-        if not roots_known:
-            return reject("unknown_root")
-        stopped_file_ids = {
-            file_id for file_id in file_ids if file_id in self.__stopped_files
-        }
-        if not self.__active_touched_root_file_ids.issubset(file_ids):
-            return reject("active_root_not_selected")
-        if MODEL_BUILDER_INVALIDATION_LFTP_STATUSES in self.__invalidation_reasons:
-            for file_id in self.__lftp_touched_root_file_ids:
-                status = self.__lftp_statuses.get(file_id)
-                if status is None and file_id in stopped_file_ids:
-                    continue
-                if status is None:
-                    return reject("status_missing", file_id)
-                if status.file_id != file_id:
-                    return reject("status_file_id_mismatch")
-                if status.state not in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
-                    return reject("status_not_queued_or_running")
-        # Inspect the current status shape before the aggregate regression
-        # marker. A fresh empty poll is both a regression and a missing row,
-        # but ``status_missing`` carries the bounded poll-match provenance
-        # needed to explain why the active delta failed closed. Present
-        # non-running transitions retain the broader regression reason.
-        if self.__lftp_regressed_root_file_ids.intersection(file_ids).difference(stopped_file_ids):
-            return reject("lftp_regressed")
-        if not self.__active_transfer_delta_global_state_is_safe(file_ids):
-            return reject("ambiguous_global_visibility")
-        return file_ids
-
-    def __active_transfer_delta_global_state_is_safe(self, root_file_ids: Set[str]) -> bool:
-        """Reject root deltas whose rendering depends on global root visibility.
-
-        ``build_model`` suppresses legacy name-only extraction markers when a
-        name is ambiguous across path pairs.  Rendering one root cannot prove
-        that absence, so reject the fast path before creating a misleading
-        EXTRACTED state.  Collision and local-only winner caches are only
-        authoritative after full builds; this delta never updates them.
-        """
-        selected_names = {
-            (self.__remote_file(file_id) or self.__local_file(file_id)).name
-            for file_id in root_file_ids
-            if self.__remote_file(file_id) is not None or self.__local_file(file_id) is not None
-        }
-        if not selected_names.intersection(self.__extracted_files):
-            return True
-        return all(
-            self.__source_name_counts.get(name, 0) + self.__status_only_name_counts.get(name, 0) +
-            self.__active_only_name_counts.get(name, 0) <= 1
-            for name in selected_names
+        return self.__invalidations.select_roots(
+            known_root_file_ids, status_match_evidence=status_match_evidence,
+            statuses=self.__lftp_statuses, stopped=self.__lifecycle.stopped,
+            root_pair=lambda file_id: getattr(self.__remote_file(file_id) or self.__local_file(file_id)
+                                              or self.__active_sources.roots.get(file_id), "path_pair_id", None),
+            globally_safe=self.__active_transfer_delta_global_state_is_safe,
         )
 
     def build_active_transfer_roots(
@@ -4932,13 +2283,13 @@ class ModelBuilder:
             key: source for key, source in self.__transient_final_sources.items() if key in root_file_ids
         }
         partial.__remote_files_by_pair = selected_sources(self.__remote_files_by_pair)
-        partial.__active_files = {
-            file_id: file for file_id, file in self.__active_files.items()
+        partial.__active_sources.roots = {
+            file_id: file for file_id, file in self.__active_sources.roots.items()
             if file_id in root_file_ids
         }
-        partial.__active_file_ids = set()
-        for active_file in partial.__active_files.values():
-            partial.__collect_active_file_ids(active_file, partial.__active_file_ids)
+        partial.__active_sources.file_ids = set()
+        for active_file in partial.__active_sources.roots.values():
+                collect_active_file_ids(active_file, partial.__active_sources.file_ids)
         root_plan = RootRenderPlan(self.__remote_files_by_pair)
         partial.__lftp_statuses = {
             file_id: status for file_id, status in self.__lftp_statuses.items()
@@ -4951,7 +2302,7 @@ class ModelBuilder:
             file_id for file_id in self.__ambiguous_lftp_status_file_ids
             if file_id in root_file_ids
         }
-        self.__copy_partial_projection_inputs(partial, root_file_ids, self.__unknown_local_path_pair_ids)
+        self.__copy_partial_projection_inputs(partial, root_file_ids, self.__lifecycle.unknown_pairs)
         timed("global_copy", started_ns)
         started_ns = time.monotonic_ns() if timing is not None else 0
         self.__stage_checkpoint_invalidations(partial)
@@ -4959,75 +2310,43 @@ class ModelBuilder:
         timed("partial_build", started_ns)
         return _ActiveTransferRootBuild(
             model=built_model,
-            recent_live_transfer_snapshots=dict(partial.__recent_live_transfer_snapshots),
-            retained_stopped_transfer_snapshots=dict(partial.__retained_stopped_transfer_snapshots),
+            recent_live_transfer_snapshots=dict(partial.__transfer_retention.recent),
+            retained_stopped_transfer_snapshots=dict(partial.__transfer_retention.stopped),
         )
 
     def set_startup_folder_progress(
             self, file_id: str, source: SystemFile, fingerprint: str, stage_bytes: int, *, queued_final_bytes: int = 0,
     ) -> None:
-        """Retain display-only bytes from the verified saved-folder dispatch."""
-        if stage_bytes + queued_final_bytes > 0 and self.__remote_file(file_id) is source and file_id not in self.__stopped_files:
-            self.__startup_folder_progress[file_id] = _StartupFolderProgress(source, fingerprint, stage_bytes, queued_final_bytes)
+        if self.__startup_progress.install(file_id, source, fingerprint, stage_bytes, queued_final_bytes=queued_final_bytes,
+                                           current=self.__remote_file(file_id), stopped=file_id in self.__lifecycle.stopped):
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES, {file_id})
 
     def has_startup_folder_final_progress(self) -> bool:
-        return any(progress.queued_final_bytes for progress in self.__startup_folder_progress.values())
+        return self.__startup_progress.has_final_bytes()
 
     def revoke_changed_startup_folder_final_progress(self, changed_roots: set[tuple[Optional[str], str]]) -> None:
-        revoked = set()
-        for file_id, progress in self.__startup_folder_progress.items():
-            if progress.queued_final_bytes and (progress.source.path_pair_id, progress.source.name) in changed_roots:
-                self.__startup_folder_progress[file_id] = replace(progress, queued_final_bytes=0)
-                revoked.add(file_id)
-        if revoked:
+        if revoked := self.__startup_progress.revoke_final_bytes(changed_roots):
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES, revoked)
 
     def rebind_startup_folder_progress_sources(
             self, accepted_root: Callable[[Optional[str], str], Optional[tuple[SystemFile, str]]],
     ) -> None:
-        for file_id, progress in tuple(self.__startup_folder_progress.items()):
-            receipt = accepted_root(self.__file_id_path_pair_id(file_id), progress.source.name)
-            if receipt is None:
-                continue
-            source, fingerprint = receipt
-            if fingerprint != progress.fingerprint:
-                self.clear_startup_folder_progress(file_id)
-                continue
-            current = self.__remote_file(file_id)
-            if progress.matches_source(current):
-                self.__startup_folder_progress[file_id] = replace(
-                    progress, source=current, accepted_successor=source,
-                )
+        for file_id in self.__startup_progress.rebind(accepted_root, self.__remote_file):
+            self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES, {file_id})
 
     def confirm_startup_folder_progress(self, file_id: str, status: LftpJobStatus) -> None:
-        progress = self.__startup_folder_progress.get(file_id)
-        if progress is not None and progress.job_id is None and status.file_id == file_id and \
-                status.type == LftpJobStatus.Type.MIRROR and status.state == LftpJobStatus.State.RUNNING:
-            self.__startup_folder_progress[file_id] = replace(progress, job_id=status.id)
+        self.__startup_progress.confirm_job(file_id, status)
 
     def clear_startup_folder_progress(self, file_id: str) -> None:
-        if self.__startup_folder_progress.pop(file_id, None) is not None:
+        if self.__startup_progress.discard(file_id):
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES, {file_id})
 
     def __observe_startup_folder_jobs(self) -> None:
-        for file_id, progress in tuple(self.__startup_folder_progress.items()):
-            status = self.__lftp_statuses.get(file_id)
-            if file_id in self.__ambiguous_lftp_status_file_ids or (
-                    progress.job_id is not None and (status is None or status.state != LftpJobStatus.State.RUNNING)) or (
-                    status is not None and status.type != LftpJobStatus.Type.MIRROR):
-                self.clear_startup_folder_progress(file_id)
-                continue
-            if status is None or progress.job_id is None:
-                continue
-            raw = self.__transfer_state(status.total_transfer_state).size_local
-            if progress.job_id != status.id or (raw == 0 and progress.positive_counter_seen):
-                self.clear_startup_folder_progress(file_id)
-                self.__evict_recent_live_transfer_snapshots(file_id)
-            elif not progress.positive_counter_seen and raw is not None and raw > 0:
-                self.__startup_folder_progress[file_id] = replace(
-                    progress, positive_counter_seen=True, queued_final_bytes=0,
-                )
+        gone, retired_recent = self.__startup_progress.observe_jobs(self.__lftp_statuses, self.__ambiguous_lftp_status_file_ids)
+        for file_id in gone:
+            self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES, {file_id})
+        for file_id in retired_recent:
+            self.__transfer_retention.recent.evict_root(file_id)
 
     def set_lftp_statuses(self, lftp_statuses: List[LftpJobStatus], *,
                           retired_final_folder_file_ids: Iterable[str] = ()) -> None:
@@ -5055,16 +2374,16 @@ class ModelBuilder:
             # A Queue/Stop lifecycle can observe the previous RUNNING row for
             # one final poll.  Only a different (id, type) proves the new
             # lifecycle is current and may publish fresh snapshots again.
-            for file_id, revoked_identity in list(self.__lifecycle_revoked_status_identities.items()):
+            for file_id, revoked_identity in list(self.__transfer_retention.revoked.items()):
                 status = self.__lftp_statuses.get(file_id)
                 if status is not None and (status.id, status.type.value) != revoked_identity:
-                    self.__lifecycle_revoked_status_identities.pop(file_id, None)
+                    self.__transfer_retention.revoked.pop(file_id, None)
             # A duplicate poll is not a status retirement.  It is an
             # ambiguous replacement, so do not let a previously published
             # live snapshot silently become the full-build fallback.
             for snapshots in (
-                    self.__recent_live_transfer_snapshots,
-                    self.__retained_stopped_transfer_snapshots,
+                    self.__transfer_retention.recent,
+                    self.__transfer_retention.stopped,
             ):
                 for snapshot_id, snapshot in list(snapshots.items()):
                     if snapshot_id in self.__ambiguous_lftp_status_file_ids or \
@@ -5082,7 +2401,7 @@ class ModelBuilder:
                     (file_id in prev_ambiguous_lftp_status_file_ids) != \
                     (file_id in self.__ambiguous_lftp_status_file_ids)
                 }
-                self.__lftp_regressed_root_file_ids.update({
+                self.__invalidations.status_regressed.update({
                     file_id for file_id in touched_file_ids
                     if prev_lftp_statuses.get(file_id) is not None and
                     prev_lftp_statuses[file_id].state == LftpJobStatus.State.RUNNING and
@@ -5098,102 +2417,32 @@ class ModelBuilder:
         finally:
             finish_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_LFTP_STATUSES, started_at)
 
-    def set_persisted_display_progress_floors(
-            self, floors: Mapping[str, tuple[int, int, int, int, int]],
+    def __pget_local_source(self, file_id: str, root_file_id: str) -> SystemFile | None:
+        return self.__active_sources.roots.get(root_file_id) or self.__local_file(file_id)
+
+    def __promote_recent_live_pget_snapshot_to_display_floor(
+            self, file_id: str, root_file_id: str, snapshot: _RecentLiveTransferSnapshot, raw: _TransferState | None,
     ) -> None:
-        """Install restart-only display floors from ControllerPersist.
+        status = self.__lftp_statuses.get(root_file_id)
+        remote, local = self.__remote_file(file_id), self.__pget_local_source(file_id, root_file_id)
+        self.__pget_display.observe(file_id, snapshot, raw, status=status, remote=remote, local=local,
+                                    stopped=self.__is_stopped_file(file_id, remote, local, status))
 
-        Validation happens again at use time against the current scan/status;
-        this setter deliberately has no lifecycle side effects.
-        """
-        self.__persisted_display_progress_floors = {
-            file_id: floor for file_id, floor in floors.items()
-            if isinstance(file_id, str) and isinstance(floor, tuple) and len(floor) == 5 and
-            all(type(value) is int for value in floor) and file_id not in self.__stopped_files
-        }
+    def set_persisted_display_progress_floors(self, floors: Mapping[str, Floor]) -> None:
+        self.__pget_display.install(floors, self.__lifecycle.stopped)
 
-    def persisted_display_progress_floors(self) -> dict[str, tuple[int, int, int, int, int]]:
-        """Return only live, sidecar-backed, non-terminal display floors."""
-        floors: dict[str, tuple[int, int, int, int, int]] = {}
-        # Do not let a progressive/pair/active partial that did not select a
-        # root erase a restart handoff owned by the full builder.  Retain it
-        # only while current authority has not disproved it.
-        for file_id, floor in self.__persisted_display_progress_floors.items():
-            status = self.__lftp_statuses.get(file_id)
-            remote = self.__remote_file(file_id)
-            local = self.__active_files.get(file_id) or self.__local_file(file_id)
-            if file_id in self.__stopped_files or status is None or \
-                    status.state != LftpJobStatus.State.RUNNING or status.type != LftpJobStatus.Type.PGET:
-                continue
-            if self.__is_lifecycle_revoked_status_identity(file_id, status.id, status.type):
-                continue
-            if remote is None or remote.is_dir or type(remote.mtime_ns) is not int:
-                continue
-            if local is not None and not getattr(local, "status_sidecar_ready", False):
-                continue
-            raw = self.__transfer_state(status.total_transfer_state)
-            if type(raw.size_local) is not int or type(raw.size_remote) is not int or \
-                    not 0 < raw.size_local <= raw.size_remote <= remote.size:
-                continue
-            bytes_floor, percent_floor, source_size, source_mtime, subset_total = floor
-            if source_size == remote.size and source_mtime == remote.mtime_ns // 1_000_000_000 and \
-                    subset_total == raw.size_remote and 0 < bytes_floor < remote.size and \
-                    percent_floor == min(99, int(round(bytes_floor * 100 / remote.size))):
-                floors[file_id] = floor
-        for file_id, snapshot in self.__recent_live_transfer_snapshots.items():
-            status = self.__lftp_statuses.get(snapshot.root_file_id)
-            remote = self.__remote_file(file_id)
-            local = self.__active_files.get(snapshot.root_file_id) or self.__local_file(file_id)
-            raw = self.__transfer_state(status.total_transfer_state) if status is not None and \
-                status.state == LftpJobStatus.State.RUNNING else None
-            if status is None or status.type != LftpJobStatus.Type.PGET or \
-                    self.__is_stopped_file(file_id, remote, local, status) or \
-                    remote is None or remote.is_dir or not getattr(local, "status_sidecar_ready", False) or \
-                    raw is None or type(raw.size_remote) is not int or not 0 < raw.size_remote <= remote.size or \
-                    type(raw.size_local) is not int or not 0 < raw.size_local <= raw.size_remote or \
-                    type(remote.mtime_ns) is not int or snapshot.size_local is None or \
-                    snapshot.size_local <= 0 or snapshot.size_local >= remote.size:
-                continue
-            if self.__is_lifecycle_revoked_status_identity(snapshot.root_file_id, status.id, status.type):
-                continue
-            percent = min(99, int(round(snapshot.size_local * 100 / remote.size)))
-            floors[file_id] = (snapshot.size_local, percent, remote.size,
-                               remote.mtime_ns // 1_000_000_000, raw.size_remote)
-        return floors
+    def persisted_display_progress_floors(self) -> dict[str, Floor]:
+        return self.__pget_display.harvest(self.__lftp_statuses, self.__transfer_retention,
+                                           stopped_files=self.__lifecycle.stopped, stopped=self.__is_stopped_file,
+                                           remote_for=self.__remote_file, local_for=self.__pget_local_source)
 
     def __apply_persisted_display_progress_floor(
-            self, file_id: str, state: _TransferState, raw_state: _TransferState,
-            remote: Optional[SystemFile], local: Optional[SystemFile], status: Optional[LftpJobStatus],
+            self, file_id: str, state: _TransferState, raw: _TransferState,
+            remote: SystemFile | None, local: SystemFile | None, status: LftpJobStatus | None,
     ) -> _TransferState:
-        """Apply a conservative post-restart presentation floor.
-
-        A valid sidecar and exact source/subset topology are required.  This
-        only changes the rendered counter for a currently running transfer;
-        zero/reset, stop, Queue replacement, and completion retain their
-        existing authoritative paths.
-        """
-        floor = self.__persisted_display_progress_floors.get(file_id)
-        if floor is None or status is None or status.state != LftpJobStatus.State.RUNNING or \
-                status.type != LftpJobStatus.Type.PGET or \
-                remote is None or remote.is_dir or not getattr(
-                    local or self.__active_files.get(status.file_id), "status_sidecar_ready", False
-                ) or \
-                type(raw_state.size_local) is not int or type(raw_state.size_remote) is not int or \
-                not 0 < raw_state.size_local <= raw_state.size_remote or \
-                not 0 < raw_state.size_remote <= remote.size or \
-                type(remote.mtime_ns) is not int:
-            return state
-        if self.__is_lifecycle_revoked_status_identity(file_id, status.id, status.type):
-            return state
-        bytes_floor, percent_floor, source_size, source_mtime, subset_total = floor
-        if source_size != remote.size or source_mtime != remote.mtime_ns // 1_000_000_000 or \
-                not 0 < subset_total <= source_size or subset_total != raw_state.size_remote or \
-                not 0 < bytes_floor < remote.size or \
-                percent_floor != min(99, int(round(bytes_floor * 100 / remote.size))):
-            return state
-        size_local = max(state.size_local or 0, bytes_floor)
-        percent = max(normalize_download_progress(state.percent_local) or 0, percent_floor)
-        return _TransferState(min(size_local, remote.size), state.size_remote, min(percent, 99), state.speed, state.eta)
+        if local is None and status is not None:
+            local = self.__active_sources.roots.get(status.file_id)
+        return self.__pget_display.apply(file_id, state, raw, remote, local, status, self.__transfer_retention)
 
     def evict_ambiguous_lftp_status_snapshots(self, file_ids: Set[str]) -> None:
         """Retire live floors for raw status roots rejected before intake.
@@ -5211,7 +2460,7 @@ class ModelBuilder:
         for file_id in ambiguous_file_ids:
             self.clear_startup_folder_progress(file_id)
         if evict_scoped_transfer_snapshots(
-                ambiguous_file_ids, self.__recent_live_transfer_snapshots, self.__retained_stopped_transfer_snapshots,
+                ambiguous_file_ids, self.__transfer_retention.recent, self.__transfer_retention.stopped,
         ):
             self.__invalidate_cache(
                 MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
@@ -5221,13 +2470,13 @@ class ModelBuilder:
 
     def evict_recent_live_transfer_snapshots_missing_roots(self, active_root_file_ids: Set[str]) -> None:
         removed = False
-        for file_id, snapshot in list(self.__recent_live_transfer_snapshots.items()):
+        for file_id, snapshot in list(self.__transfer_retention.recent.items()):
             if snapshot.root_file_id in active_root_file_ids:
                 continue
             root_status = self.__lftp_statuses.get(snapshot.root_file_id)
             if self.__is_stopped_file(file_id) or self.__is_stopped_file(snapshot.root_file_id, status=root_status):
                 continue
-            self.__recent_live_transfer_snapshots.pop(file_id, None)
+            self.__transfer_retention.recent.pop(file_id, None)
             removed = True
         if removed:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES)
@@ -5253,10 +2502,10 @@ class ModelBuilder:
         evidence and fails closed when that evidence is unavailable.
         """
         handoffs = completed_snapshot_handoffs(completed_file_ids, retired_job_identities)
-        if not handoffs or not self.__recent_live_transfer_snapshots:
+        if not handoffs or not self.__transfer_retention.recent:
             return
         root_snapshots: dict[str, _RecentLiveTransferSnapshot] = {}
-        for snapshot in self.__recent_live_transfer_snapshots.values():
+        for snapshot in self.__transfer_retention.recent.values():
             root_snapshots.setdefault(snapshot.root_file_id, snapshot)
         canonical_claims_by_legacy_root = None
         preserved_file_ids = {
@@ -5287,7 +2536,7 @@ class ModelBuilder:
                 expected.add(identity)
 
         removed = False
-        for file_id, snapshot in list(self.__recent_live_transfer_snapshots.items()):
+        for file_id, snapshot in list(self.__transfer_retention.recent.items()):
             expected = retired_identities_by_root.get(snapshot.root_file_id)
             if expected is None or (expected and (snapshot.lftp_job_id, snapshot.lftp_job_type) not in expected):
                 continue
@@ -5297,7 +2546,7 @@ class ModelBuilder:
                 # Keep the accepted PGET floor until a scan proves completion
                 # or a reset. Status retirement only starts physical completion.
                 continue
-            self.__recent_live_transfer_snapshots.pop(file_id, None)
+            self.__transfer_retention.recent.pop(file_id, None)
             removed = True
         if removed:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES)
@@ -5308,7 +2557,7 @@ class ModelBuilder:
         """Return completion identity evidence before status replacement."""
         identities: dict[str, tuple[int, str]] = {}
         for file_id in file_ids:
-            _, snapshot = self.__resolve_recent_live_transfer_snapshot(file_id, file_id)
+            _, snapshot = self.__transfer_retention.resolve_recent(file_id, file_id)
             if snapshot is not None:
                 identity = completion_job_identity((snapshot.lftp_job_id, snapshot.lftp_job_type))
                 if identity is not None:
@@ -5330,7 +2579,7 @@ class ModelBuilder:
         source_unavailable = False
         for candidate_id in (file_id, snapshot.root_file_id):
             remote = self.__remote_file(candidate_id)
-            local = self.__active_files.get(candidate_id) or self.__local_file(candidate_id)
+            local = self.__active_sources.roots.get(candidate_id) or self.__local_file(candidate_id)
             if remote is None or local is None or not getattr(local, "is_staging", False):
                 source_unavailable = source_unavailable or remote is None or local is None
                 continue
@@ -5358,13 +2607,13 @@ class ModelBuilder:
         for file_id in file_ids:
             status = self.__lftp_statuses.get(file_id)
             if status is not None and status.state == LftpJobStatus.State.RUNNING:
-                self.__lifecycle_revoked_status_identities[file_id] = (status.id, status.type.value)
+                self.__transfer_retention.revoked[file_id] = (status.id, status.type.value)
         removed = evict_scoped_transfer_snapshots(
-            file_ids, self.__recent_live_transfer_snapshots, self.__retained_stopped_transfer_snapshots,
+            file_ids, self.__transfer_retention.recent, self.__transfer_retention.stopped,
         )
         for file_id in file_ids:
             self.clear_startup_folder_progress(file_id)
-            if self.__persisted_display_progress_floors.pop(file_id, None) is not None:
+            if self.__pget_display.floors.pop(file_id, None) is not None:
                 removed = True
         if removed:
             self.__invalidate_cache(
@@ -5378,11 +2627,11 @@ class ModelBuilder:
     ) -> dict[str, set[str]]:
         """Build one completion-local census of canonical legacy-alias claims."""
         authoritative_file_ids = completed_file_ids.union(
-            self.__active_files, self.__lftp_statuses, self.__stopped_files,
+            self.__active_sources.roots, self.__lftp_statuses, self.__lifecycle.stopped,
             *self.__local_files_by_pair.values(), *self.__remote_files_by_pair.values(),
         )
         candidate_file_ids = set(authoritative_file_ids)
-        for snapshots in (self.__recent_live_transfer_snapshots, self.__retained_stopped_transfer_snapshots):
+        for snapshots in (self.__transfer_retention.recent, self.__transfer_retention.stopped):
             for file_id, snapshot in snapshots.items():
                 candidate_file_ids.add(file_id)
                 if self.__file_id_path_pair_id(snapshot.root_file_id) is not None:
@@ -5402,15 +2651,15 @@ class ModelBuilder:
         return claims_by_legacy_root
 
     def set_downloaded_files(self, downloaded_files: Set[str]) -> Optional[int]:
-        prev_downloaded_files = self.__downloaded_files
-        self.__downloaded_files = set(downloaded_files)
+        prev_downloaded_files = self.__lifecycle.downloaded
+        self.__lifecycle.downloaded = set(downloaded_files)
         # Invalidate the cache
-        if self.__downloaded_files != prev_downloaded_files:
-            changed_file_ids = set(self.__downloaded_files or set())
+        if self.__lifecycle.downloaded != prev_downloaded_files:
+            changed_file_ids = set(self.__lifecycle.downloaded or set())
             changed_file_ids.update(prev_downloaded_files or set())
             changed_file_ids = {
                 file_id for file_id in changed_file_ids
-                if (file_id in (self.__downloaded_files or set())) !=
+                if (file_id in (self.__lifecycle.downloaded or set())) !=
                 (file_id in (prev_downloaded_files or set()))
             }
             return self.__invalidate_cache(
@@ -5424,12 +2673,12 @@ class ModelBuilder:
     ) -> None:
         """Keep persisted markers from becoming Deleted while local evidence is incomplete."""
         normalized = set(path_pair_ids)
-        previous = self.__unknown_local_path_pair_ids
+        previous = self.__lifecycle.unknown_pairs
         if normalized == previous:
             return
         added = normalized.difference(previous)
         removed = previous.difference(normalized)
-        self.__unknown_local_path_pair_ids = normalized
+        self.__lifecycle.unknown_pairs = normalized
         cached_model = self.__cached_model
         if cached_model is None and not removed and len(added) == 1 and standing_local_progress_model is not None:
             # A Remote refresh can invalidate Queue authority while leaving
@@ -5447,7 +2696,7 @@ class ModelBuilder:
             for file_id in cached_model.get_file_ids()
         )
         added_has_local_active_root = cached_model is not None and any(
-            file_id in self.__active_files
+            file_id in self.__active_sources.roots
             for path_pair_id in added
             for file_id in self.__local_files_by_pair.get(path_pair_id, {})
         )
@@ -5455,19 +2704,19 @@ class ModelBuilder:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_UNKNOWN_LOCAL_PAIRS)
 
     def __has_same_running_mirror_delta(self, path_pair_id: Optional[str], model: Model) -> bool:
-        if not self.__invalidation_reasons or not self.__invalidation_reasons <= {
+        if not self.__invalidations.reasons or not self.__invalidations.reasons <= {
                 MODEL_BUILDER_INVALIDATION_ACTIVE_FILES, MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
         }:
             return False
-        touched = self.__active_touched_root_file_ids | self.__lftp_touched_root_file_ids
+        touched = self.__invalidations.active_touched | self.__invalidations.status_touched
         if len(touched) != 1:
             return False
         file_id = next(iter(touched))
         status = self.__lftp_statuses.get(file_id)
-        staged = self.__active_files.get(file_id)
+        staged = self.__active_sources.roots.get(file_id)
         if status is None or status.path_pair_id != path_pair_id or staged is None or not staged.is_dir or \
                 status.type != LftpJobStatus.Type.MIRROR or status.state != LftpJobStatus.State.RUNNING or \
-                self.__is_lifecycle_revoked_status_identity(file_id, status.id, status.type.value):
+                self.__transfer_retention.revoked_identity(file_id, status.id, status.type.value):
             return False
         size = status.total_transfer_state.size_local if status.total_transfer_state is not None else None
         if type(size) is not int or size <= 0:
@@ -5480,13 +2729,13 @@ class ModelBuilder:
             not (published.explicitly_stopped or published.final_move_pending or published.final_move_succeeded)
 
     def set_downloaded_timestamps(self, downloaded_timestamps: Dict[str, float]) -> None:
-        previous = self.__downloaded_timestamps
-        self.__downloaded_timestamps = dict(downloaded_timestamps)
-        if self.__downloaded_timestamps != previous:
+        previous = self.__lifecycle.downloaded_timestamps
+        self.__lifecycle.downloaded_timestamps = dict(downloaded_timestamps)
+        if self.__lifecycle.downloaded_timestamps != previous:
             self.__downloaded_timestamp_overlay_generation += 1
             changed_file_ids = {
-                file_id for file_id in set(previous).union(self.__downloaded_timestamps)
-                if previous.get(file_id) != self.__downloaded_timestamps.get(file_id)
+                file_id for file_id in set(previous).union(self.__lifecycle.downloaded_timestamps)
+                if previous.get(file_id) != self.__lifecycle.downloaded_timestamps.get(file_id)
             }
             self.__invalidate_cache(
                 MODEL_BUILDER_INVALIDATION_DOWNLOADED_TIMESTAMPS,
@@ -5498,44 +2747,44 @@ class ModelBuilder:
         return self.__downloaded_timestamp_overlay_generation
 
     def set_extract_statuses(self, extract_statuses: List[ExtractStatus]) -> None:
-        prev_extract_statuses = self.__extract_statuses
-        self.__extract_statuses = {
+        prev_extract_statuses = self.__lifecycle.extract_statuses
+        self.__lifecycle.extract_statuses = {
             self.__extract_status_key(status): status for status in extract_statuses
         }
         # Invalidate the cache
-        if self.__extract_statuses != prev_extract_statuses:
+        if self.__lifecycle.extract_statuses != prev_extract_statuses:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_EXTRACT_STATUSES)
 
     def set_extracted_files(self, extracted_files: Set[str]) -> None:
-        prev_extracted_files = self.__extracted_files
-        self.__extracted_files = set(extracted_files)
+        prev_extracted_files = self.__lifecycle.extracted
+        self.__lifecycle.extracted = set(extracted_files)
         # Invalidate the cache
-        if self.__extracted_files != prev_extracted_files:
+        if self.__lifecycle.extracted != prev_extracted_files:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_EXTRACTED_FILES)
 
     def set_stopped_files(self, stopped_files: Set[str]) -> None:
         started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_STOPPED_FILES)
         try:
-            prev_stopped_files = self.__stopped_files
-            self.__stopped_files = set(stopped_files)
-            for file_id in self.__stopped_files:
-                self.__persisted_display_progress_floors.pop(file_id, None)
+            prev_stopped_files = self.__lifecycle.stopped
+            self.__lifecycle.stopped = set(stopped_files)
+            for file_id in self.__lifecycle.stopped:
+                self.__pget_display.floors.pop(file_id, None)
                 self.clear_startup_folder_progress(file_id)
-            self.__sweep_recent_live_transfer_snapshots()
+            self.__transfer_retention.sweep_recent(self.__lftp_statuses, self.__stop_status)
             # Invalidate the cache
-            if self.__stopped_files != prev_stopped_files:
+            if self.__lifecycle.stopped != prev_stopped_files:
                 self.__invalidate_cache(
                     MODEL_BUILDER_INVALIDATION_STOPPED_FILES,
-                    affected_file_ids=self.__stopped_files.symmetric_difference(prev_stopped_files),
+                    affected_file_ids=self.__lifecycle.stopped.symmetric_difference(prev_stopped_files),
                 )
         finally:
             finish_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_STOPPED_FILES, started_at)
 
     def set_move_failed_files(self, move_failed_files: Set[str]) -> Optional[int]:
-        previous = self.__move_failed_files
-        self.__move_failed_files = set(move_failed_files)
-        if self.__move_failed_files != previous:
-            changed_file_ids = self.__move_failed_files.symmetric_difference(previous)
+        previous = self.__lifecycle.move_failed
+        self.__lifecycle.move_failed = set(move_failed_files)
+        if self.__lifecycle.move_failed != previous:
+            changed_file_ids = self.__lifecycle.move_failed.symmetric_difference(previous)
             return self.__invalidate_cache(
                 MODEL_BUILDER_INVALIDATION_MOVE_FAILED_FILES,
                 affected_file_ids=changed_file_ids,
@@ -5543,56 +2792,51 @@ class ModelBuilder:
         return None
 
     def set_final_move_succeeded_files(self, file_ids: Set[str]) -> None:
-        previous = self.__final_move_succeeded_files
-        self.__final_move_succeeded_files = set(file_ids)
-        if self.__final_move_succeeded_files != previous:
+        previous = self.__lifecycle.finalized
+        self.__lifecycle.finalized = set(file_ids)
+        if self.__lifecycle.finalized != previous:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_FINAL_MOVE_SUCCEEDED_FILES)
 
     def set_validation_statuses(self, validation_statuses: List[ValidateStatus]) -> None:
-        prev_validation_statuses = self.__validation_statuses
-        self.__validation_statuses = {status.file_id: status for status in validation_statuses}
-        if self.__validation_statuses != prev_validation_statuses:
+        prev_validation_statuses = self.__lifecycle.validation_statuses
+        self.__lifecycle.validation_statuses = {status.file_id: status for status in validation_statuses}
+        if self.__lifecycle.validation_statuses != prev_validation_statuses:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_VALIDATION_STATUSES)
 
     def clear(self) -> None:
-        self.__verified_staged_placement_views.clear()
-        self.__active_transfer_delta_selector_failure = None
-        self.__active_transfer_delta_status_missing_match = None
+        self.__stage_placement.clear()
+        self.__invalidations.selector_failure = None
+        self.__invalidations.missing_status_match = None
         self.__local_sources.clear()
         self.__transient_final_sources.clear()
         self.__local_inventory.clear()
-        self.__active_files.clear()
+        self.__active_sources.roots.clear()
         self.__remote_files_by_pair.clear()
-        self.__source_name_counts.clear()
-        self.__local_root_name_counts.clear()
-        self.__status_only_file_names.clear()
-        self.__status_only_name_counts.clear()
-        self.__active_only_file_names.clear()
-        self.__active_only_name_counts.clear()
-        self.__active_file_ids.clear()
+        self.__visibility.clear()
+        self.__active_sources.file_ids.clear()
         self.__lftp_statuses.clear()
         self.__current_child_ownership.clear()
         self.__current_child_directories.clear()
         self.__ambiguous_lftp_status_file_ids.clear()
-        self.__recent_live_transfer_snapshots.clear()
-        self.__retained_stopped_transfer_snapshots.clear()
-        self.__persisted_display_progress_floors.clear()
-        self.__startup_folder_progress.clear()
-        self.__lifecycle_revoked_status_identities.clear()
-        self.__downloaded_files = None
-        if self.__downloaded_timestamps:
+        self.__transfer_retention.recent.clear()
+        self.__transfer_retention.stopped.clear()
+        self.__pget_display.floors.clear()
+        self.__startup_progress.entries.clear()
+        self.__transfer_retention.revoked.clear()
+        self.__lifecycle.downloaded = None
+        if self.__lifecycle.downloaded_timestamps:
             self.__downloaded_timestamp_overlay_generation += 1
-        self.__downloaded_timestamps = {}
-        self.__extract_statuses.clear()
-        self.__extracted_files = set()
-        self.__stopped_files.clear()
-        self.__validation_statuses.clear()
-        self.__move_failed_files.clear()
-        self.__final_move_succeeded_files = set()
-        self.__stop_resume_trace_last_signatures.clear()
-        self.__direct_progress_deferred_active_scan_root_file_ids.clear()
-        self.__direct_progress_active_scan_blocked_root_file_ids.clear()
-        self.__direct_progress_structural_blocked_root_file_ids.clear()
+        self.__lifecycle.downloaded_timestamps = {}
+        self.__lifecycle.extract_statuses.clear()
+        self.__lifecycle.extracted = set()
+        self.__lifecycle.stopped.clear()
+        self.__lifecycle.validation_statuses.clear()
+        self.__lifecycle.move_failed.clear()
+        self.__lifecycle.finalized = set()
+        self.__render_trace.signatures.clear()
+        self.__invalidations.deferred_active.clear()
+        self.__invalidations.blocked_active.clear()
+        self.__invalidations.structural_blocked_active.clear()
         self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_CLEAR)
         self.__cached_staging_collision_coverage.clear()
 
@@ -5612,16 +2856,16 @@ class ModelBuilder:
         self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_EXPLICIT)
 
     def pending_invalidation_token_ids(self) -> frozenset[int]:
-        return frozenset(self.__pending_invalidation_tokens)
+        return frozenset(self.__invalidations.tokens)
 
     def invalidation_token_matches_file(self, token: int, file_id: str) -> bool:
         """Return whether a token changed exactly one known file identity."""
-        event = self.__pending_invalidation_tokens.get(token)
+        event = self.__invalidations.tokens.get(token)
         return event is not None and event[1] == frozenset({file_id})
 
     def active_staging_custody(self, file_id: str) -> Optional[tuple]:
         """Use the already-scanned inode membership of one exact staged root."""
-        return self.scanned_staging_custody(self.__active_files.get(file_id))
+        return self.scanned_staging_custody(self.__active_sources.roots.get(file_id))
 
     @staticmethod
     def scanned_staging_custody(root: Optional[SystemFile]) -> Optional[tuple]:
@@ -5646,9 +2890,9 @@ class ModelBuilder:
         return tuple(sorted(entries))
 
     def __owner_source_context_clear(self, pair: str) -> bool:
-        dynamic = (self.__active_files, self.__lftp_statuses, self.__transient_final_sources)
-        return (pair not in self.__unknown_local_path_pair_ids
-                and len(self.__local_root_paths) <= 16 and len(self.__local_staging_paths) <= 16
+        dynamic = (self.__active_sources.roots, self.__lftp_statuses, self.__transient_final_sources)
+        return (pair not in self.__lifecycle.unknown_pairs
+                and len(self.__visibility.local_paths) <= 16 and len(self.__local_staging_paths) <= 16
                 and sum(map(len, dynamic)) <= 64
                 and not any(self.__file_id_path_pair_id(key) in (None, pair)
                             for group in dynamic for key in group))
@@ -5656,10 +2900,10 @@ class ModelBuilder:
     def __owner_source_marker_clear(self, pair: str, path: str) -> bool:
         file_id = ModelFile.build_file_id(path, pair)
         groups = (
-            self.__downloaded_files or set(), self.__downloaded_timestamps, self.__extracted_files,
-            self.__stopped_files, self.__move_failed_files, self.__final_move_succeeded_files,
-            self.__extract_statuses, self.__validation_statuses, self.__persisted_display_progress_floors,
-            self.__lifecycle_revoked_status_identities,
+            self.__lifecycle.downloaded or set(), self.__lifecycle.downloaded_timestamps, self.__lifecycle.extracted,
+            self.__lifecycle.stopped, self.__lifecycle.move_failed, self.__lifecycle.finalized,
+            self.__lifecycle.extract_statuses, self.__lifecycle.validation_statuses, self.__pget_display.floors,
+            self.__transfer_retention.revoked,
         )
         return not any(file_id in group or path in group for group in groups)
 
@@ -5673,12 +2917,12 @@ class ModelBuilder:
                 or not self.__owner_source_context_clear(pair)
                 or live is not None and self.__cached_model not in (None, live)):
             return False
-        key = self.__local_root_name_key(source, pair)
+        key = self.__visibility.local_key(source, pair)
         inventory = self.__local_inventory.get(pair)
-        return (key is not None and not self.__local_root_name_counts.get(key)
-                and not self.__source_name_counts.get(name)
-                and not self.__active_only_name_counts.get(name)
-                and not self.__status_only_name_counts.get(name)
+        return (key is not None and not self.__visibility.local_names.get(key)
+                and not self.__visibility.source_names.get(name)
+                and not self.__visibility.active_names.get(name)
+                and not self.__visibility.status_names.get(name)
                 and self.__owner_source_marker_clear(pair, name)
                 and inventory is not None and inventory.state in ("scanning", "up_to_date")
                 and inventory.file_count is not None and inventory.size is not None)
@@ -5706,7 +2950,7 @@ class ModelBuilder:
         renderer = ModelBuilder(publish_rendered_roots=self.__publish_rendered_roots)
         renderer.logger = self.__build_dummy_model_logger()
         renderer.__archive_trace.logger = renderer.logger
-        renderer.__local_root_paths = dict(self.__local_root_paths)
+        renderer.__visibility.local_paths = dict(self.__visibility.local_paths)
         renderer.__local_staging_paths = dict(self.__local_staging_paths)
         renderer.__downloaded_timestamp_overlay_generation = self.__downloaded_timestamp_overlay_generation
         renderer.__local_sources.replace_pair(pair, {file_id: captured})
@@ -5721,8 +2965,8 @@ class ModelBuilder:
         current = dict(previous)
         current[file_id] = source
         self.__local_sources.replace_pair(pair, current)
-        self.__source_name_counts[source.name] = 1
-        self.__adjust_local_root_name_count(source, pair, 1)
+        self.__visibility.source_names[source.name] = 1
+        self.__visibility.adjust_local(source, pair, 1)
         self.__local_inventory.add_regular_file(pair, source.size)
         self.__record_local_source_adoption(
             {pair: previous}, {pair: current}, {pair: current}, "authoritative_pair_commit",
@@ -5751,29 +2995,29 @@ class ModelBuilder:
         """
         if self.__cached_model is built_model:
             self.__cached_model = applied_model
-            self.__pending_invalidation_tokens.clear()
-            self.__direct_progress_deferred_active_scan_root_file_ids.clear()
-            self.__direct_progress_active_scan_blocked_root_file_ids.clear()
-            self.__direct_progress_structural_blocked_root_file_ids.clear()
-            self.__active_transfer_delta_selector_failure = None
-            self.__active_transfer_delta_status_missing_match = None
+            self.__invalidations.tokens.clear()
+            self.__invalidations.deferred_active.clear()
+            self.__invalidations.blocked_active.clear()
+            self.__invalidations.structural_blocked_active.clear()
+            self.__invalidations.selector_failure = None
+            self.__invalidations.missing_status_match = None
             return
-        if not self.__pending_invalidation_tokens or not applied_invalidation_tokens:
+        if not self.__invalidations.tokens or not applied_invalidation_tokens:
             return
-        if not set(self.__pending_invalidation_tokens).issubset(applied_invalidation_tokens):
+        if not set(self.__invalidations.tokens).issubset(applied_invalidation_tokens):
             return
         self.__cached_model = applied_model
-        self.__invalidation_reasons.clear()
-        self.__pending_invalidation_tokens.clear()
-        self.__lftp_touched_root_file_ids.clear()
-        self.__active_touched_root_file_ids.clear()
-        self.__active_progress_equivalent_root_file_ids.clear()
-        self.__direct_progress_deferred_active_scan_root_file_ids.clear()
-        self.__direct_progress_active_scan_blocked_root_file_ids.clear()
-        self.__direct_progress_structural_blocked_root_file_ids.clear()
-        self.__lftp_regressed_root_file_ids.clear()
-        self.__active_transfer_delta_selector_failure = None
-        self.__active_transfer_delta_status_missing_match = None
+        self.__invalidations.reasons.clear()
+        self.__invalidations.tokens.clear()
+        self.__invalidations.status_touched.clear()
+        self.__invalidations.active_touched.clear()
+        self.__invalidations.strict_progress.clear()
+        self.__invalidations.deferred_active.clear()
+        self.__invalidations.blocked_active.clear()
+        self.__invalidations.structural_blocked_active.clear()
+        self.__invalidations.status_regressed.clear()
+        self.__invalidations.selector_failure = None
+        self.__invalidations.missing_status_match = None
 
     def authorize_active_transfer_delta(
             self, known_root_file_ids: Set[str] | Callable[[str], bool], root_file_ids: Set[str],
@@ -5802,36 +3046,36 @@ class ModelBuilder:
             target.update({key: snapshot for key, snapshot in staged.items() if relevant(key, snapshot)})
 
         replace_snapshot_roots(
-            self.__recent_live_transfer_snapshots,
+            self.__transfer_retention.recent,
             partial_build.recent_live_transfer_snapshots,
         )
         replace_snapshot_roots(
-            self.__retained_stopped_transfer_snapshots,
+            self.__transfer_retention.stopped,
             partial_build.retained_stopped_transfer_snapshots,
         )
         self.__cached_model = applied_model
-        self.__invalidation_reasons.clear()
-        self.__pending_invalidation_tokens.clear()
-        self.__lftp_touched_root_file_ids.clear()
-        self.__active_touched_root_file_ids.clear()
-        self.__active_progress_equivalent_root_file_ids.clear()
-        self.__direct_progress_deferred_active_scan_root_file_ids.clear()
-        self.__direct_progress_active_scan_blocked_root_file_ids.difference_update(root_file_ids)
-        self.__direct_progress_structural_blocked_root_file_ids.difference_update(root_file_ids)
-        self.__lftp_regressed_root_file_ids.clear()
-        self.__active_transfer_delta_selector_failure = None
-        self.__active_transfer_delta_status_missing_match = None
+        self.__invalidations.reasons.clear()
+        self.__invalidations.tokens.clear()
+        self.__invalidations.status_touched.clear()
+        self.__invalidations.active_touched.clear()
+        self.__invalidations.strict_progress.clear()
+        self.__invalidations.deferred_active.clear()
+        self.__invalidations.blocked_active.difference_update(root_file_ids)
+        self.__invalidations.structural_blocked_active.difference_update(root_file_ids)
+        self.__invalidations.status_regressed.clear()
+        self.__invalidations.selector_failure = None
+        self.__invalidations.missing_status_match = None
 
     def __begin_input_witness(self, target_ids: object = None) -> InputArbitrationWitness | None:
-        if not self.__is_stop_resume_trace_enabled("scan.authority", "info"):
+        if not self.__render_trace.lifecycle_enabled("scan.authority", "info"):
             return None
         try:
             return InputArbitrationWitness(
-                self.__stop_resume_trace_breadcrumb, target_ids,
-                InputWitnessSources(self.__local_file, self.__active_files, self.__local_root_proof),
+                self.__render_trace.emitter, target_ids,
+                InputWitnessSources(self.__local_file, self.__active_sources.roots, self.__local_root_proof),
                 InputWitnessTelemetry(
-                    self.__stop_resume_trace_cycle_context, getattr(self, "_ModelBuilder__numeric_progress_trace", None),
-                    self.__lftp_statuses.get, self.__direct_progress_deferred_active_scan_root_file_ids,
+                    self.__render_trace.context, getattr(self, "_ModelBuilder__numeric_progress_trace", None),
+                    self.__lftp_statuses.get, self.__invalidations.deferred_active,
                     self.__cached_model is not None,
                 ),
             )
@@ -5853,7 +3097,7 @@ class ModelBuilder:
             ], None]] = None,
             private_completion_coverage: Optional[set[str]] = None,
     ) -> Model:
-        local_scan_authority = self.__normalize_current_local_scan_authority(
+        local_scan_authority = normalize_scan_authority(
             local_scan_session, local_scan_generation, reconciled_remote_path_pair_ids,
             local_scan_scope_tokens,
         )
@@ -5865,7 +3109,7 @@ class ModelBuilder:
                     if witness is not None:
                         if witness.needs_active_targets:
                             root_plan = RootRenderPlan(self.__remote_files_by_pair)
-                            for file_id, active in self.__active_files.items():
+                            for file_id, active in self.__active_sources.roots.items():
                                 if root_plan.active_owner(active) is None:
                                     witness.observe_active_target(file_id)
                                     if not witness.needs_active_targets:
@@ -5886,10 +3130,10 @@ class ModelBuilder:
         )
         # Model publication is a high-volume diagnostic. Snapshot its explicit
         # opt-in once so a disabled build does not enter per-node trace code.
-        model_publication_trace_enabled = self.__is_model_publication_trace_enabled()
+        model_publication_trace_enabled = self.__render_trace.publication_enabled()
         root_trace = RootDecisionTrace.begin(
-            self.__stop_resume_trace_breadcrumb, self.__stop_resume_trace_last_signatures,
-            self.__local_inventory, self.__stop_resume_trace_cycle_id,
+            self.__render_trace.emitter, self.__render_trace.signatures,
+            self.__local_inventory, self.__render_trace.cycle_id,
         )
         input_witness = self.__begin_input_witness(diagnostic_target_root_ids)
         private_selection = None
@@ -5914,249 +3158,171 @@ class ModelBuilder:
             )
         for file_id, final_source in self.__transient_final_sources.items():
             effective_local_files.setdefault(file_id, final_source)
-        candidate_local_source_origins: dict[str, str] = {}
+        roots = self.__render_model_roots(
+            root_plan, effective_local_files, input_witness, root_trace, local_scan_authority,
+            private_selection, private_selected_callback, model_publication_trace_enabled,
+        )
+        self.__publish_model_rows(model, roots, model_publication_trace_enabled)
+        self.__cached_model = model
+        self.__cached_model_local_scan_authority = local_scan_authority
+        self.__invalidations.reasons.clear()
+        self.__invalidations.tokens.clear()
+        self.__invalidations.status_touched.clear()
+        self.__invalidations.active_touched.clear()
+        self.__invalidations.deferred_active.clear()
+        self.__invalidations.blocked_active.clear()
+        self.__invalidations.structural_blocked_active.clear()
+        self.__invalidations.status_regressed.clear()
+        self.__invalidations.selector_failure = None
+        self.__invalidations.missing_status_match = None
+        if input_witness is not None:
+            input_witness.finish()
+        return model
+
+    def __render_model_roots(
+            self, plan: RootRenderPlan, local_files: Mapping[str, SystemFile],
+            witness: InputArbitrationWitness | None, trace: RootDecisionTrace | None,
+            authority: _LocalScanAuthority | None, private_selection: Mapping[str, str] | None,
+            private_selected_callback: Callable[[SystemFile | None, SystemFile | None, SystemFile | None, str], None] | None,
+            publication_trace_enabled: bool,
+    ) -> RenderedRoots:
+        renderer = RootRenderer(
+            ChildRenderer(
+                ChildMarkers(self.__lifecycle.stopped, self.__lifecycle.downloaded, self.__lifecycle.finalized),
+                ChildTransfers(
+                    self.__lftp_statuses, self.__is_stopped_file, self.__transfer_retention,
+                    self.__combine_split_root_transfer_state, self.__fresh_checkpoint_bytes, self.__lifecycle.downloaded_timestamps,
+                    self.__promote_recent_live_pget_snapshot_to_display_floor,
+                ),
+            ), self.__active_sources.roots, self.__transfer_retention,
+        )
+        roots = RenderedRoots([], {}, {})
         self.__cached_staging_collision_coverage = {}
-        built_root_files: List[_BuiltRootFile] = []
-        candidate_regular_final_mtimes: dict[str, int] = {}
-        for root_input in root_plan.roots(effective_local_files, self.__lftp_statuses):
-            file_id, remote, local, status = root_input
-            root_witness = input_witness.begin_root(file_id, remote, local) if input_witness is not None else None
-            input_credit = root_witness.credit if root_witness is not None else None
-            is_stopped = self.__is_stopped_file(file_id, remote, local)
-            name, is_dir, path_pair_id, path_pair_name = root_input.shape()
-
+        for selected in plan.roots(local_files, self.__lftp_statuses):
+            file_id, remote, local, status = selected
             if private_selection is not None and private_selected_callback is not None and \
-                    file_id == private_selected_root_id:
+                    file_id == private_selection["root_id"]:
                 try:
-                    private_selected_callback(remote, local, self.__active_files.get(file_id),
-                                              private_selection["reason"])
+                    private_selected_callback(remote, local, self.__active_sources.roots.get(file_id), private_selection["reason"])
                 except Exception:
                     pass
-            model_file = ModelFile(name, is_dir)
-            model_file.explicitly_stopped = is_stopped
-            # Presentation proof requires each remote leaf; lifecycle state
-            # retains its separate staging-root size fallback.
-            child_sources = ChildSourcePlan(
-                remote, local, root_path=name, pair_id=path_pair_id, active=self.__active_files,
-                observe_coverage=root_trace is not None,
+            facts = RootLocalFacts(
+                self.__local_file(file_id), self.__is_stopped_file(file_id, remote, local),
+                local is not None and local.path_pair_id in self.__lifecycle.unknown_pairs,
+                file_id in self.__current_child_directories,
+                file_id in self.__lifecycle.move_failed or file_id in self.__lifecycle.finalized,
+                self.__lifecycle.downloaded, file_id in self.__active_sources.file_ids,
             )
-            local_origin, collided = child_sources.local_origin()
-            if collided:
-                split_observer = input_witness.split_observer(file_id) if input_witness is not None else None
-                self.__cached_staging_collision_coverage[file_id] = effective_local_covers_completion(
-                    remote, local, terminal_collision=True,
-                    collision_leaf_observer=split_observer.cached_collision if split_observer is not None else None,
-                )
-            model_file.complete_local_coverage = child_sources.covers_remote(remote, local)
-            if (not collided and local is not None and local.is_dir and local.has_staging_origin is True
-                    and model_file.complete_local_coverage and not self.__has_staging_ambiguity_descendant(
-                        local, candidate_final_provenance=True)):
-                local_origin = "final"
-            candidate_local_source_origins[file_id] = local_origin
-            self.__apply_path_pair_metadata(model_file, path_pair_id, path_pair_name)
-            root_seen_file_ids: set[str] = set()
-            observation = None
-            if status is not None and status.state == LftpJobStatus.State.RUNNING:
-                observation = LiveTransferObservation(status, status.file_id, self.__transfer_state(status.total_transfer_state))
-            transfer = self.__resolve_root_transfer_state(
-                file_id, model_file.file_id if is_stopped else file_id, remote, local,
-                status, observation, is_stopped=is_stopped,
-            )
-            model_file.state = transfer.state
-            root_transfer = self.__fill_model_file(
-                model_file,
-                remote,
-                local,
-                transfer.displayed,
-                remote_has_content=child_sources.has_remote_content(remote),
-                live_observation=observation if transfer.current is not None else None,
-                file_id=file_id,
-            )
-            if input_credit is not None:
-                input_credit.live = root_transfer.owns_counter
-                input_credit.root_bytes = model_file.transferred_size if input_credit.live else None
-            rendered_children = self.__build_children(
-                model_file,
-                child_sources,
-                status,
-                root_seen_file_ids,
-                root_transfer.owns_counter,
-                root_file_id=file_id,
-                input_witness=input_witness,
-                root_witness=root_witness,
-                check_stage_bytes=stage_completion_eligible(
-                    remote, local, has_status=status is not None, explicitly_stopped=is_stopped,
-                ),
-            )
-            self.__estimate_eta(model_file)
-            completion_projection = settle_root_completion(
-                model_file, remote, local, rendered_children.completion,
-                has_status=status is not None, has_retained_transfer=transfer.retained is not None,
-                downloaded_marker=remote is None and model_file.file_id in (self.__downloaded_files or ()),
-                has_recent_transfer=lambda: self.__resolve_recent_live_transfer_snapshot(file_id, model_file.file_id)[1] is not None,
-            )
-            if completion_projection.evict_live_transfer:
-                self.__evict_transfer_completion_snapshots(
-                    file_id, status.file_id if status is not None else model_file.file_id,
-                )
-            arbitration_source = completion_projection.arbitration_source or transfer.source
             root_observation = None
-            if root_trace is not None and child_sources.coverage_observation is not None:
-                root_observation = root_trace.observe(
-                    root_input, child_sources.coverage_observation,
-                    presentation_coverage=model_file.complete_local_coverage, explicitly_stopped=is_stopped,
-                )
-                if root_observation is not None:
-                    root_observation.coverage(self.__stop_resume_trace_breadcrumb)
-                    root_observation.promotion(
-                        self.__stop_resume_trace_breadcrumb, completion_projection, model_file.state,
+
+            def observe_completion(sources, row, completion):
+                nonlocal root_observation
+                if trace is not None and sources.coverage_observation is not None:
+                    root_observation = trace.observe(
+                        selected, sources.coverage_observation,
+                        presentation_coverage=row.complete_local_coverage, explicitly_stopped=facts.stopped,
                     )
-            awaiting_child_placement = credit_independent_stage_placement(
-                model_file, remote, staged=local_origin == "staging",
-                placement_blocked=(
-                    status is not None or file_id in self.__current_child_directories
-                    or file_id in self.__move_failed_files or file_id in self.__final_move_succeeded_files
+                    if root_observation is not None:
+                        root_observation.coverage(self.__render_trace.emitter)
+                        root_observation.promotion(self.__render_trace.emitter, completion, row.state)
+
+            result = renderer.render(
+                selected, facts, self.__choose_render_transfer, self.__fill_root_model_file,
+                lambda row, local: self.__lifecycle.apply(row, local, self.__render_trace, self.__remote_file),
+                lambda: self.__stage_placement.verify(
+                    self.__local_sources, file_id, remote, authority, unknown_pairs=self.__lifecycle.unknown_pairs,
+                    stopped=self.__lifecycle.stopped, statuses=self.__lftp_statuses,
+                    ambiguous_status=self.__ambiguous_lftp_status_file_ids,
                 ),
-                verify_stage=lambda: self.__has_independently_placeable_staging(file_id, remote, local_scan_authority),
+                witness=witness, observe_completion=observe_completion if trace is not None else None,
+                observe_child=(lambda child: self.__observe_rendered_child(file_id, child))
+                if self.__render_trace.lifecycle_enabled() else None,
             )
-            if isinstance(status, SavedFolderQueueStatus) and not is_stopped:
-                if transfer.retained is None:
-                    model_file.transferred_size = None
-                    model_file.download_progress = None
-            else:
-                apply_local_only_union_progress(model_file, remote, self.__local_file(file_id))
-            self.__publish_lifecycle_state(model_file, local)
-            if (
-                model_file.state == ModelFile.State.DOWNLOADED
-                and model_file.complete_local_coverage
-                and local_origin == "final"
-                and remote is not None
-                and local is not None
-                and type(local.mtime_ns) is int
-                and self.__leaf_matches_remote_queue_exclusion_identity(remote, local)
-            ):
-                candidate_regular_final_mtimes[file_id] = local.mtime_ns
-            if not completion_projection.mark_pending_placement(
-                model_file, staged=local_origin == "staging", independent=awaiting_child_placement,
-            ):
-                self.__verified_staged_placement_views.pop(file_id, None)
+            model_file = result.row
+            roots.local_source_origins[file_id] = result.local_origin
+            if result.final_mtime is not None:
+                roots.regular_final_mtimes[file_id] = result.final_mtime
+            if not result.retain_independent_stage:
+                self.__stage_placement.forget(file_id)
             self.__apply_current_child_presentation(model_file)
-            if input_witness is not None:
-                input_witness.record_root(root_witness, model_file)
-            if self.__is_stop_resume_trace_enabled(ROOT_DEFAULT_CATEGORY, "info") and root_observation is not None:
+            if witness is not None:
+                witness.record_root(result.witness, model_file)
+            if self.__render_trace.lifecycle_enabled(ROOT_DEFAULT_CATEGORY, "info") and root_observation is not None:
                 root_observation.default(
-                    self.__stop_resume_trace_breadcrumb, model_file.state,
-                    lifecycle_marker=self.__has_root_lifecycle_marker(file_id),
-                    move_failed_marker=file_id in self.__move_failed_files,
-                    transfer_hint=status is not None or transfer.displayed is not None,
+                    self.__render_trace.emitter, model_file.state,
+                    lifecycle_marker=self.__lifecycle.has_root_marker(file_id),
+                    move_failed_marker=file_id in self.__lifecycle.move_failed,
+                    transfer_hint=status is not None or result.transfer.displayed is not None,
                 )
-            model_file.is_stoppable = self.__is_stoppable_model_file(
-                model_file,
-                local,
-                transfer.current,
-                status,
-            )
-
-            # Empty remote directory trees are metadata only. Keep a local
-            # counterpart visible as Local Only, but do not create a row for a
-            # remote-only tree with no transferable descendants.
-            if (
-                status is None
-                and local is None
-                and not model_file.remote_has_transferable_content
-            ):
-                if model_publication_trace_enabled:
-                    self.__record_remote_publication_breadcrumb(
-                        file_id, model_file, "suppressed", "remote_empty_tree",
-                    )
+            if result.hidden_reason == "remote_empty_tree" and publication_trace_enabled:
+                self.__render_trace.publication(file_id, model_file, "suppressed", result.hidden_reason)
+            if result.hidden_reason is not None:
                 continue
-
-            if (
-                remote is None and status is None and not is_stopped
-                and model_file.state == ModelFile.State.DEFAULT and not model_file.is_stoppable
-                and file_id not in self.__active_file_ids
-                and file_id not in self.__current_child_directories
-                and local is not None and local.path_pair_id not in self.__unknown_local_path_pair_ids
-                and local is self.__local_file(file_id)
-                and self.__is_empty_staging_retirement_claim(local)
-            ):
-                continue
-
-            if self.__is_stop_resume_trace_enabled():
-                model_file_id = model_file.file_id
-                self.__trace_target_arbitration(
-                    model_file,
-                    model_file_id,
-                    status.file_id if status is not None else model_file_id,
-                    is_stopped,
-                    remote is not None,
-                    local is not None,
-                    local,
-                    model_file_id in self.__active_file_ids,
-                    ModelBuilder.__summarize_local_freshness(local),
-                    status,
-                    transfer.projected,
-                    arbitration_source,
-                    rendered_children.inherited_remote_queued_count,
-                )
-            if self.__archive_trace.enabled():
-                try:
-                    self.__trace_target_archive_arbitration(
-                        model_file,
-                        status.file_id if status is not None else model_file.file_id,
-                        is_stopped,
-                        remote is not None,
-                        local is not None,
-                        local,
-                        model_file.file_id in self.__active_file_ids,
-                        ModelBuilder.__summarize_local_freshness(local),
-                        status,
-                        transfer.projected,
-                        arbitration_source
-                    )
-                except Exception:
-                    # Optional target diagnostics cannot interrupt model publication.
-                    pass
-
-            built_root_files.append(_BuiltRootFile(
-                model_file=model_file,
-                normalized_local_root_path=self.__resolve_normalized_local_root_path(
-                    local,
-                    path_pair_id,
-                ),
-                is_local_only=local is not None
-                and not model_file.remote_has_transferable_content
-                and status is None,
-                seen_file_ids=root_seen_file_ids,
+            self.__observe_root_arbitration(selected, result)
+            roots.rows.append(RenderedRoot(
+                model_file, self.__visibility.normalized_path(local, model_file.path_pair_id),
+                local is not None and not model_file.remote_has_transferable_content and status is None,
+                result.seen_file_ids,
             ))
+        return roots
 
-        managed_names_by_path: defaultdict[str, set[str]] = defaultdict(set)
-        local_only_root_winners: dict[tuple[str, str], _BuiltRootFile] = {}
-        for built_root_file in built_root_files:
-            path = built_root_file.normalized_local_root_path
-            if path is None:
-                continue
-            row = built_root_file.model_file
-            if not built_root_file.is_local_only:
-                managed_names_by_path[path].add(row.name)
-                continue
-            key = (path, row.name)
-            winner = local_only_root_winners.get(key)
-            if winner is None or (row.state.value, row.file_id) > (
-                    winner.model_file.state.value, winner.model_file.file_id):
-                local_only_root_winners[key] = built_root_file
+    def __choose_render_transfer(
+            self, selected: RootRenderInput, row: ModelFile, observation: LiveTransferObservation | None,
+            collision_coverage: bool | None,
+    ) -> RootTransferSelection:
+        file_id, remote, local, status = selected
+        if collision_coverage is not None:
+            self.__cached_staging_collision_coverage[file_id] = collision_coverage
+        return self.__resolve_root_transfer_state(
+            file_id, row.file_id if row.explicitly_stopped else file_id, remote, local,
+            status, observation, is_stopped=row.explicitly_stopped,
+        )
 
-        visible_root_files: List[_BuiltRootFile] = []
-        for built_root_file in built_root_files:
-            if built_root_file.is_local_only and (path := built_root_file.normalized_local_root_path) is not None:
-                name = built_root_file.model_file.name
-                if name in managed_names_by_path.get(path, ()) or local_only_root_winners[path, name] is not built_root_file:
-                    continue
-            visible_root_files.append(built_root_file)
+    def __fill_root_model_file(
+            self, row: ModelFile, selected: RootRenderInput, transfer: RootTransferSelection,
+            observation: LiveTransferObservation | None, remote_has_content: bool,
+    ) -> _RenderedTransfer:
+        return self.__fill_model_file(
+            row, selected.remote, selected.local, transfer.displayed, remote_has_content=remote_has_content,
+            live_observation=observation if transfer.current is not None else None, file_id=selected.file_id,
+        )
 
-        if self.__is_model_presentation_trace_enabled():
+    def __observe_root_arbitration(self, selected: RootRenderInput, result: RootRenderResult) -> None:
+        _, remote, local, status = selected
+        row = result.row
+        record_lifecycle = self.__render_trace.lifecycle_enabled()
+        record_archive = self.__archive_trace.enabled()
+        if not (record_lifecycle or record_archive):
+            return
+        file_id = row.file_id
+        decision = ArbitrationDecision(row, file_id, status.file_id if status is not None else file_id,
+                                       remote is not None, local, file_id in self.__active_sources.file_ids, status,
+                                       result.transfer.projected, result.arbitration_source,
+                                       result.inherited_remote_queued_child_count)
+        if record_lifecycle:
+            self.__observe_arbitration_decision(decision)
+        if record_archive:
+            try:
+                decision.archive(self.__archive_trace, lambda: self.__get_allocated_local_size(row, local),
+                                 lambda: self.__resolve_local_disk_path(row, local),
+                                 self.__lifecycle.downloaded, self.__lifecycle.extracted)
+            except Exception:
+                pass
+
+    def __observe_arbitration_decision(self, decision: ArbitrationDecision) -> None:
+        if self.__render_trace.lifecycle_enabled() and self.__is_relevant_trace_file(
+                decision.row, decision.row.explicitly_stopped, file_id=decision.file_id,
+        ):
+            decision.lifecycle(self.__render_trace, lambda: self.__get_allocated_local_size(decision.row, decision.local))
+
+    def __publish_model_rows(
+            self, model: Model, roots: RenderedRoots, model_publication_trace_enabled: bool,
+    ) -> None:
+        visible_root_files = visible_roots(roots.rows)
+
+        if self.__render_trace.presentation_enabled():
             for built_root_file in visible_root_files:
-                self.__record_model_presentation_anomaly(built_root_file.model_file)
+                self.__render_trace.presentation_anomaly(built_root_file.model_file)
 
         seen_file_ids: set[str] = set()
         add_root = model.add_file if self.__publish_rendered_roots else model.add_unpublished_candidate_root
@@ -6165,29 +3331,14 @@ class ModelBuilder:
             seen_file_ids.update(built_root_file.seen_file_ids)
             add_root(built_root_file.model_file)
             if model_publication_trace_enabled:
-                self.__record_published_model_tree(built_root_file.model_file)
+                self.__render_trace.published_root(built_root_file.model_file)
 
-        self.__sweep_recent_live_transfer_snapshots(seen_file_ids)
+        self.__transfer_retention.sweep_recent(self.__lftp_statuses, self.__stop_status, seen_file_ids)
         model.set_tree_file_count(len(seen_file_ids))
         # Keep this source fact only on the temporary candidate consumed by
         # ModelUpdater. ModelFile/API and persisted records remain unchanged.
-        model._model_builder_candidate_local_source_origins = candidate_local_source_origins
-        model._model_builder_candidate_regular_final_mtimes = candidate_regular_final_mtimes
-        self.__cached_model = model
-        self.__cached_model_local_scan_authority = local_scan_authority
-        self.__invalidation_reasons.clear()
-        self.__pending_invalidation_tokens.clear()
-        self.__lftp_touched_root_file_ids.clear()
-        self.__active_touched_root_file_ids.clear()
-        self.__direct_progress_deferred_active_scan_root_file_ids.clear()
-        self.__direct_progress_active_scan_blocked_root_file_ids.clear()
-        self.__direct_progress_structural_blocked_root_file_ids.clear()
-        self.__lftp_regressed_root_file_ids.clear()
-        self.__active_transfer_delta_selector_failure = None
-        self.__active_transfer_delta_status_missing_match = None
-        if input_witness is not None:
-            input_witness.finish()
-        return model
+        model._model_builder_candidate_local_source_origins = roots.local_source_origins
+        model._model_builder_candidate_regular_final_mtimes = roots.regular_final_mtimes
 
     def __resolve_root_transfer_state(
             self, file_id: str, model_root_id: str, remote: Optional[SystemFile], local: Optional[SystemFile],
@@ -6216,11 +3367,11 @@ class ModelBuilder:
                 observation.status.id, observation.status.type.value,
             )
             self.__store_recent_live_transfer_snapshot(*snapshot, merge_matching_subset_floor=False)
-            self.__store_retained_stopped_transfer_snapshot(*snapshot)
+            self.__transfer_retention.remember_stopped(*snapshot)
             return selection
         if admission is RootTransferAdmission.RUNNING:
             assert observation is not None and projected is not None
-            current = self.__coalesce_retained_stopped_transfer_state(
+            current = self.__transfer_retention.coalesce_running(
                 file_id, observation.file_id, remote, projected, observation.raw,
                 observation.status.id, observation.status.type,
             )
@@ -6229,7 +3380,7 @@ class ModelBuilder:
         # A status without usable counters first checks the exact job's retained floor.
         # This also retires stale records before a recent or startup candidate wins.
         assert status is not None
-        retained = self.__get_retained_stopped_transfer_state_without_live_progress(
+        retained = self.__transfer_retention.retained_on_stop(
             file_id, status.file_id, remote, local, preserve_when_local_growth_only=is_stopped,
             lftp_job_id=status.id, lftp_job_type=status.type.value,
         )
@@ -6238,7 +3389,7 @@ class ModelBuilder:
             recent = self.__get_recent_live_transfer_state(file_id, remote, local, observation=observation)
             return counterless_transfer(projected, recent, retained)
         if admission is RootTransferAdmission.QUEUED:
-            self.__evict_recent_live_transfer_snapshots(status.file_id)
+            self.__transfer_retention.recent.evict_root(status.file_id)
             return queued_transfer(retained, self.__queued_root_progress(file_id, remote, status, retained))
         return status_without_observation(retained, stopped=is_stopped)
 
@@ -6256,7 +3407,7 @@ class ModelBuilder:
                     progress.stage_bytes + progress.final_bytes,
                 )
             return None
-        resumed = self.__startup_folder_progress.get(file_id)
+        resumed = self.__startup_progress.entries.get(file_id)
         if resumed is not None and resumed.matches_source(remote) and status.type == LftpJobStatus.Type.MIRROR:
             return transfer_with_root_bytes(
                 _TransferState(None, None, None, None, None), remote.size,
@@ -6269,506 +3420,62 @@ class ModelBuilder:
     ) -> RootTransferSelection:
         @cache
         def final_proven() -> bool:
-            return self.__local_transfer_snapshot_is_caught_up(local, remote)
+            return local_transfer_snapshot_is_caught_up(local, remote)
 
         return stopped_without_status(
-            lambda: self.__get_retained_stopped_transfer_state_without_live_progress(
+            lambda: self.__transfer_retention.retained_on_stop(
                 file_id, model_root_id, remote, local,
                 preserve_when_local_growth_only=True, final_proof=final_proven,
             ),
-            lambda: self.__handoff_recent_stop_progress(file_id, model_root_id, remote, local, final_proven),
-            lambda: self.__get_stopped_staging_transfer_state_without_live_progress(remote, local, final_proven),
+            lambda: self.__transfer_retention.handoff_stop(file_id, model_root_id, remote, local, final_proven),
+            lambda: stopped_stage_transfer(remote, local, final_proven),
         )
 
-    def __build_children(
-        self,
-        root_model_file: ModelFile,
-        sources: ChildSourcePlan,
-        status: Optional[LftpJobStatus],
-        seen_file_ids: Set[str],
-        root_owns_counter: bool,
-        *, root_file_id: str,
-        input_witness: InputArbitrationWitness | None = None,
-        root_witness: RootInputWitness | None = None,
-        check_stage_bytes: bool = False,
-    ) -> _RenderedChildren:
-        remote, local = sources.remote, sources.local
-        input_credit = root_witness.credit if root_witness is not None else None
-        directory_rollup = None
-        directory_rows: list[ModelFile] = []
-        omitted_input_leaves = 0
-        trace_arbitration = self.__is_stop_resume_trace_enabled()
-        inherited_remote_queued_child_count = 0
-        downloaded_files = self.__downloaded_files
-        pair_id, pair_name = root_model_file.path_pair_id, root_model_file.path_pair_name
-        root_transfers = None
-        root_has_status = status is not None
-        recent_child_scope: tuple[str, tuple[str, ...]] | None = None
-        root_active = root_model_file.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
-        check_rendered_completion = root_model_file.state == ModelFile.State.DEFAULT and remote is not None
-        remote_leaves_downloaded = None
-        stage_leaf_bytes_complete = True if check_stage_bytes else None
-        if (remote or local) and status is not None and status.state == LftpJobStatus.State.RUNNING and \
-                not self.__is_stopped_file(status.file_id, remote, local, status):
-            root_transfers = RootChildTransferIndex(status)
-        parent_index = -1
-        for child in sources:
-            if directory_rollup is None:
-                directory_rollup = DirectoryTransferRollup(root_owns_counter=root_owns_counter)
-                directory_rows.append(root_model_file)
-            _directory_index = child.parent_index
-            if _directory_index != parent_index:
-                parent_index = _directory_index
-                parent = directory_rows[parent_index]
-                verified_unique = parent.child_count == 0 and child.plain_sibling_names
-            _remote_child, _local_child, _is_dir = child.remote, child.local, child.is_dir
-            _child_file_id, _child_full_path = child.file_id, child.full_path
-            _ancestor_has_staging_collision = child.ancestor_collision
-            _child_model_file = ModelFile(child.name, _is_dir)
-            self.__apply_path_pair_metadata(_child_model_file, pair_id, pair_name)
-            parent.add_child(_child_model_file, _verified_unique=verified_unique)
-            seen_file_ids.add(_child_file_id)
-            _child_is_stopped = _child_file_id in self.__stopped_files
-            _child_model_file.explicitly_stopped = _child_is_stopped
-            _child_model_file.complete_local_coverage = not _ancestor_has_staging_collision and \
-                sources.covers_remote(_remote_child, _local_child)
-
-            _child_status = self.__lftp_statuses.get(_child_file_id)
-            canonical = None
-            if not _child_is_stopped and _child_status is not None and \
-                    canonical_child_status_eligible(_child_status, root_has_status=root_has_status) and \
-                    not self.__is_stopped_file(_child_status.file_id, remote, local, _child_status):
-                canonical = _child_status
-            live = select_child_live_status(
-                canonical, root_transfers if not _child_is_stopped else None, _child_full_path,
-            )
-            _child_live_status = live.status
-            observation = None
-            if live.has_current_transfer:
-                assert _child_live_status is not None
-                observation = LiveTransferObservation(
-                    _child_live_status, _child_live_status.file_id, self.__transfer_state(live.raw_transfer),
-                )
-            _child_current_transfer_state = observation.raw if observation is not None else None
-            _child_recent_transfer_state = None
-            if (_child_current_transfer_state is None and not root_has_status and _child_status is None
-                    and self.__recent_live_transfer_snapshots):
-                # The root names are fixed for the traversal. The store
-                # itself can change as individual children promote snapshots.
-                if recent_child_scope is None:
-                    snapshot_root_id = self.__resolve_root_file_id(_child_file_id, remote, local)
-                    recent_child_scope = (snapshot_root_id, tuple(self.__candidate_snapshot_root_aliases(snapshot_root_id)))
-                recent_child = self.__get_recent_live_transfer_state(
-                    _child_file_id, _remote_child, _local_child, remote, local, child_root_scope=recent_child_scope,
-                )
-                if recent_child is not None:
-                    _child_recent_transfer_state = recent_child.transfer
-            rendering = select_child_rendering(
-                live, recent=_child_recent_transfer_state is not None, is_dir=_is_dir,
-                local_complete=(
-                    _remote_child is not None and _local_child is not None and
-                    is_authoritative_local_file(_local_child) and _local_child.size >= _remote_child.size
-                ),
-                remote_present=_remote_child is not None, root_active=root_active,
-                root_has_status=root_has_status, explicitly_stopped=_child_is_stopped,
-            )
-            _child_model_file.state = rendering.state
-            _child_arbitration_source = rendering.source
-
-            if observation is not None and not _ancestor_has_staging_collision and not _is_dir:
-                _child_current_transfer_state = self.__combine_split_root_transfer_state(
-                    observation.raw, _remote_child, _local_child,
-                    self.__recent_live_transfer_snapshots.get(_child_file_id) or
-                    self.__retained_stopped_transfer_snapshots.get(_child_file_id),
-                    observation.status.id, observation.status.type,
-                    self.__fresh_checkpoint_bytes(_child_file_id, _remote_child, _local_child)
-                    if observation.raw.size_local == 0 else 0,
-                )
-            # fill the rest
-            transfer = self.__fill_model_file(
-                _child_model_file,
-                _remote_child,
-                _local_child,
-                _child_current_transfer_state or _child_recent_transfer_state,
-                live_observation=observation,
-                file_id=_child_file_id,
-                is_child=True,
-                remote_has_content=sources.has_remote_content(_remote_child),
-            )
-            if transfer.leaf_bytes is not None:
-                reaches_root = directory_rollup.credit_leaf(_directory_index, transfer.leaf_bytes)
-                if input_credit is not None and reaches_root:
-                    input_credit.descendant(
-                        root_file_id, transfer.leaf_bytes, transfer.owns_counter, root_owns_counter,
-                    )
-            # A successful child finalization persists an exact child
-            # identity before its staging entry is retired.  The raw
-            # child view can subsequently contain only the active
-            # sibling tree, so preserve that completed leaf's lifecycle
-            # presentation without promoting its parent directory.
-            _child_model_file.final_move_succeeded = (
-                _child_file_id in self.__final_move_succeeded_files
-            )
-            if not _child_model_file.is_dir and \
-                    _child_model_file.state == ModelFile.State.DEFAULT and \
-                    downloaded_files is not None and _child_file_id in downloaded_files and \
-                    (_child_model_file.final_move_succeeded or
-                     (has_authoritative_root_bytes(
-                          _local_child, _remote_child,
-                      ) if _remote_child is not None else
-                      is_authoritative_local_file(_local_child))):
-                _child_model_file.state = ModelFile.State.DOWNLOADED
-            check_downloaded = check_rendered_completion and remote_leaves_downloaded is not False
-            if (check_downloaded or stage_leaf_bytes_complete is True) and not _is_dir and \
-                    (remote_size := _child_model_file.remote_size) is not None:
-                if check_downloaded:
-                    remote_leaves_downloaded = _child_model_file.state == ModelFile.State.DOWNLOADED
-                if stage_leaf_bytes_complete is True:
-                    local_size = _child_model_file.local_size
-                    stage_leaf_bytes_complete = local_size is not None and local_size >= remote_size
-            _child_model_file.is_stoppable = self.__is_stoppable_model_file(
-                _child_model_file,
-                _local_child,
-                _child_current_transfer_state,
-                _child_live_status,
-            )
-            if input_witness is not None and _remote_child is not None and not _remote_child.is_dir:
-                if root_witness is not None and input_witness.has_leaf_slots:
-                    # This parent is still rendering its direct children. Their credit is already
-                    # known, while contributions from deeper directories have yet to be visited.
-                    input_witness.record_leaf(
-                        root_witness, _remote_child, _child_model_file,
-                        ancestor_bytes=directory_rollup.direct_bytes(_directory_index),
-                    )
-                else:
-                    omitted_input_leaves += 1
-            if trace_arbitration:
-                # The root row covers leaves that only inherited its
-                # queue state. Keep individual evidence for any child
-                # selected or observed independently of that state.
-                inherits_queue_only = (
-                    _child_arbitration_source == "queued_by_root_state"
-                    and _local_child is None
-                    and _child_status is None
-                    and _child_file_id != self.__archive_trace.selector
-                    and _child_file_id not in self.__active_file_ids
-                    and _child_file_id not in self.__ambiguous_lftp_status_file_ids
-                    and _child_file_id not in self.__recent_live_transfer_snapshots
-                    and _child_file_id not in self.__retained_stopped_transfer_snapshots
-                    and _child_file_id not in self.__current_child_ownership
-                    and not _child_model_file.final_move_succeeded
-                    and (downloaded_files is None or _child_file_id not in downloaded_files)
-                    and _child_file_id not in self.__move_failed_files
-                    and (_child_file_id, "arbitration") not in self.__stop_resume_trace_last_signatures
-                )
-                if inherits_queue_only:
-                    inherited_remote_queued_child_count += 1
-                else:
-                    self.__trace_target_arbitration(
-                        _child_model_file,
-                        _child_file_id,
-                        root_file_id,
-                        _child_is_stopped,
-                        _remote_child is not None,
-                        _local_child is not None,
-                        _local_child,
-                        _child_file_id in self.__active_file_ids,
-                        ModelBuilder.__summarize_local_freshness(_local_child),
-                        _child_live_status,
-                        _child_current_transfer_state,
-                        _child_arbitration_source,
-                    )
-            if child.descendant_index is not None:
-                index = directory_rollup.add_directory(_directory_index, owns_counter=transfer.owns_counter)
-                assert index == child.descendant_index
-                directory_rows.append(_child_model_file)
-        if directory_rollup is not None:
-            for directory, amount in zip(directory_rows, directory_rollup.totals()):
-                if amount is not None:
-                    directory.transferred_size = amount
-        if input_witness is not None:
-            input_witness.omit_leaves(omitted_input_leaves)
-        return _RenderedChildren(
-            LeafCompletion(remote_leaves_downloaded, stage_leaf_bytes_complete),
-            min(inherited_remote_queued_child_count, 2**31 - 1)
-            if trace_arbitration and root_model_file.is_dir else None,
+    def __observe_rendered_child(self, root_file_id: str, observation: ChildArbitration) -> bool:
+        (_child_model_file, _child_file_id, _remote_child, _local_child, _child_status,
+         _child_live_status, _child_current_transfer_state, _child_arbitration_source) = observation
+        downloaded_files = self.__lifecycle.downloaded
+        # The root row covers leaves that only inherited its
+        # queue state. Keep individual evidence for any child
+        # selected or observed independently of that state.
+        inherits_queue_only = (
+            _child_arbitration_source == "queued_by_root_state"
+            and _local_child is None
+            and _child_status is None
+            and _child_file_id != self.__archive_trace.selector
+            and _child_file_id not in self.__active_sources.file_ids
+            and _child_file_id not in self.__ambiguous_lftp_status_file_ids
+            and _child_file_id not in self.__transfer_retention.recent
+            and _child_file_id not in self.__transfer_retention.stopped
+            and _child_file_id not in self.__current_child_ownership
+            and not _child_model_file.final_move_succeeded
+            and (downloaded_files is None or _child_file_id not in downloaded_files)
+            and _child_file_id not in self.__lifecycle.move_failed
+            and (_child_file_id, "arbitration") not in self.__render_trace.signatures
         )
+        if inherits_queue_only:
+            return True
+        else:
+            self.__observe_arbitration_decision(ArbitrationDecision(
+                _child_model_file, _child_file_id, root_file_id, _remote_child is not None, _local_child,
+                _child_file_id in self.__active_sources.file_ids, _child_live_status, _child_current_transfer_state,
+                _child_arbitration_source,
+            ))
+        return False
 
     def __fill_model_file(
-        self,
-        model_file: ModelFile,
-        remote: Optional[SystemFile],
-        local: Optional[SystemFile],
-        transfer_state: Optional[_TransferState],
-        *, remote_has_content: bool,
-        live_observation: LiveTransferObservation | None = None,
-        file_id: Optional[str] = None,
-        is_child: bool = False,
+            self, model_file: ModelFile, remote: SystemFile | None, local: SystemFile | None,
+            transfer_state: _TransferState | None, *, remote_has_content: bool,
+            live_observation: LiveTransferObservation | None = None,
+            file_id: str | None = None, is_child: bool = False,
     ) -> _RenderedTransfer:
         effective_file_id = file_id if file_id is not None else model_file.file_id
-        # set local and remote sizes
-        model_file.remote_present = remote is not None
-        model_file.local_present = local is not None
-        model_file.remote_has_transferable_content = remote_has_content
-        if remote:
-            model_file.remote_size = remote.size
-        if local:
-            model_file.local_size = local.size
-        model_file.resume_checkpoint_present = bool(
-            local is not None and getattr(local, "status_sidecar_ready", False)
-        )
-
-        # LFTP counters are normalized to whole-root progress before this
-        # point because resumed jobs can report only their remaining subset.
-
-        # set the downloading speed and eta
-        if transfer_state:
-            if live_observation is not None:
-                self.__store_recent_live_transfer_snapshot(
-                    effective_file_id,
-                    live_observation.file_id,
-                    transfer_state,
-                    live_observation.raw,
-                    live_observation.status.id,
-                    live_observation.status.type.value,
-                    resolve_root_alias=not is_child,
-                )
-            download_progress = normalize_download_progress(transfer_state.percent_local)
-            if download_progress is not None:
-                model_file.download_progress = download_progress
-            if transfer_state.size_local is not None:
-                model_file.transferred_size = transfer_state.size_local
-            model_file.downloading_speed = transfer_state.speed
-            model_file.eta = transfer_state.eta
-
-        # A parsed PGET sidecar is resumability metadata, not an owned live
-        # progress report. Once its RUNNING status has retired, presenting its
-        # physical bytes as retained DEFAULT progress makes the web state look
-        # like Stop even though no Stop occurred. Keep explicit Stop behavior,
-        # and already-arbitrated QUEUED ownership. Queued credit remains a
-        # scanned checkpoint, without live counters or completion authority.
-        owns_counter = transfer_state is not None and transfer_state.size_local is not None
-        leaf_bytes = None
-        if local and remote and not (
-                transfer_state is None and getattr(local, "status_sidecar_ready", False) and
-                not model_file.explicitly_stopped and model_file.state != ModelFile.State.QUEUED
-        ):
-            self.__fill_scan_transferred_size(model_file, remote, local)
-            if not model_file.is_dir:
-                leaf_bytes = model_file.transferred_size
-
-        # set the is_extractable flag
-        self.__update_extractable_flag(model_file)
-
-        # set the timestamps
-        self.__update_timestamps(model_file, remote, local)
-        downloaded_timestamp = self.__downloaded_timestamps.get(effective_file_id)
-        if downloaded_timestamp is not None:
-            try:
-                model_file.downloaded_timestamp = datetime.fromtimestamp(downloaded_timestamp)
-            except (OverflowError, OSError, ValueError):
-                # Persisted values are schema-validated as finite/nonnegative,
-                # but platform datetime ranges are narrower than float epochs.
-                # Treat an unrepresentable value as unknown rather than
-                # breaking model refresh.
-                model_file.downloaded_timestamp = None
-        return _RenderedTransfer(owns_counter, leaf_bytes)
-
-    def __record_remote_publication_breadcrumb(
-            self, file_id: str, model_file: ModelFile, result: str, reason: str,
-    ) -> None:
-        """Bounded, opaque evidence for a final model visibility decision."""
-        if not self.__is_model_publication_trace_enabled():
-            return
-        details = {
-            "schema": "model.remote_publication.v1",
-            "pair_scope": "scoped" if model_file.path_pair_id else "unscoped",
-            "remote": "present" if model_file.remote_present else "absent",
-            "local": "present" if model_file.local_present else "absent",
-            "transferable": bool(model_file.remote_has_transferable_content),
-            "snapshot_kind": "model",
-            "snapshot_provenance": self.__model_publication_trace_build_kind,
-            "trace_epoch": self.__model_publication_trace_epoch,
-            "result": result,
-            "reason": reason,
-            "remote_decision": "suppressed" if result == "suppressed" else
-            "retained" if model_file.remote_present else "dropped",
-        }
-        signature = json.dumps(details, sort_keys=True)
-        signature_key = (file_id, "remote_publication")
-        if self.__stop_resume_trace_last_signatures.get(signature_key) == "retained:" + signature:
-            return
-        try:
-            outcome = self.__stop_resume_trace_breadcrumb.record(
-                "model_builder", "remote_publication", details,
-                stage="model_remote_publication", event_type="diagnostic",
-                category="model.publication", level="info",
-                corr_id=opaque_trace_correlation(file_id), trace_scope="flow",
-                _coalesce_key=self.__lifecycle_trace_coalesce_key(
-                    "remote_publication", "model_remote_publication", file_id, details,
-                ),
+        if transfer_state is not None and live_observation is not None:
+            self.__store_recent_live_transfer_snapshot(
+                effective_file_id, live_observation.file_id, transfer_state, live_observation.raw,
+                live_observation.status.id, live_observation.status.type.value, resolve_root_alias=not is_child,
             )
-            self.__remember_trace_signature(signature_key, signature, outcome == "retained")
-        except Exception:
-            self.logger.debug("Ignoring remote publication breadcrumb failure", exc_info=True)
-
-    def __record_published_model_tree(self, root_file: ModelFile) -> None:
-        """Record the root that survived final visibility arbitration."""
-        if not self.__is_model_publication_trace_enabled():
-            return
-        self.__record_remote_publication_breadcrumb(
-            self.__model_publication_identity(root_file), root_file,
-            "published", "visible_model",
+        return fill_model_file(
+            model_file, remote, local, transfer_state, remote_has_content=remote_has_content,
+            downloaded_timestamp=self.__lifecycle.downloaded_timestamps.get(effective_file_id),
         )
-
-    @staticmethod
-    def __model_publication_identity(model_file: ModelFile) -> str:
-        """Rebuild the canonical identity without invoking ModelFile's hot property."""
-        full_path = model_file.full_path
-        if model_file.path_pair_id is None:
-            return full_path
-        return json.dumps([model_file.path_pair_id, full_path], separators=(",", ":"))
-
-    @staticmethod
-    def __fill_scan_transferred_size(model_file: ModelFile, remote: SystemFile, local: SystemFile) -> None:
-        if model_file.transferred_size is not None:
-            return
-        if model_file.is_dir:
-            model_file.transferred_size = 0
-        elif is_authoritative_local_file(local):
-            model_file.transferred_size = min(local.size, remote.size)
-        elif model_file.state == ModelFile.State.QUEUED and local.status_sidecar_ready:
-            # Parsed staged coverage is display credit for an already queued leaf.
-            model_file.transferred_size = ModelBuilder.__staged_remote_leaf_bytes(remote, local)
-
-    @staticmethod
-    def __is_empty_staging_retirement_claim(local: SystemFile) -> bool:
-        """Recognize the reserved, directory-only residue for model publication."""
-        return _RETIREMENT_CLAIM_NAME.fullmatch(local.name) is not None and \
-            ModelBuilder.__is_empty_staging_directory_tree(local)
-
-    @staticmethod
-    def __is_empty_staging_directory_tree(local: SystemFile) -> bool:
-        if not local.is_staging or local.size != 0:
-            return False
-        pending = [local]
-        while pending:
-            entry = pending.pop()
-            if not entry.is_dir or not entry.is_staging or entry.has_staging_collision:
-                return False
-            pending.extend(entry.iter_children())
-        return True
-
-    @staticmethod
-    def __update_extractable_flag(model_file: ModelFile) -> None:
-        if not model_file.is_dir and Extract.is_archive_fast(model_file.name):
-            model_file.is_extractable = True
-            # Also set the flag for all of its parents
-            _parent_file = model_file.parent
-            while _parent_file is not None:
-                _parent_file.is_extractable = True
-                _parent_file = _parent_file.parent
-
-    @staticmethod
-    def __update_timestamps(
-        model_file: ModelFile,
-        remote: Optional[SystemFile],
-        local: Optional[SystemFile],
-    ) -> None:
-        if local:
-            if local.timestamp_created:
-                model_file.local_created_timestamp = local.timestamp_created
-            if local.timestamp_modified:
-                model_file.local_modified_timestamp = local.timestamp_modified
-        if remote:
-            if remote.timestamp_created:
-                model_file.remote_created_timestamp = remote.timestamp_created
-            if remote.timestamp_modified:
-                model_file.remote_modified_timestamp = remote.timestamp_modified
-
-    @staticmethod
-    def __estimate_eta(model_file: ModelFile) -> None:
-        # estimate the ETA for the root if it's not available
-        if model_file.state == ModelFile.State.DOWNLOADING and \
-                model_file.eta is None and \
-                model_file.downloading_speed is not None and \
-                model_file.downloading_speed > 0 and \
-                model_file.remote_size is not None and \
-                model_file.transferred_size is not None:
-            # First-order estimate
-            remaining_size = max(model_file.remote_size - model_file.transferred_size, 0)
-            model_file.eta = int(math.ceil(remaining_size / model_file.downloading_speed))
-
-    def __publish_lifecycle_state(self, model_file: ModelFile, local: Optional[SystemFile]) -> None:
-        file_id = model_file.file_id
-        downloaded_marker_present = self.__downloaded_files is not None and file_id in self.__downloaded_files
-        final_move_marker_present = file_id in self.__final_move_succeeded_files
-        model_file.final_move_succeeded = final_move_marker_present
-        unknown_local = model_file.path_pair_id in self.__unknown_local_path_pair_ids
-        local_size_present = model_file.local_size is not None
-        lifecycle_subject = downloaded_marker_present or final_move_marker_present
-        terminal_trace = os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") == "1"
-        terminal_pre_state = getattr(model_file.state, "name", None) if terminal_trace else None
-        if lifecycle_subject:
-            self.__record_lifecycle_persist_breadcrumb("persist_authority_before", model_file, {
-                "local_present": local is not None,
-                "remote_present": self.__remote_file(file_id) is not None,
-                "local_size_present": local_size_present,
-                "downloaded_marker_present": downloaded_marker_present,
-                "final_move_marker_present": final_move_marker_present,
-                "unknown_local": unknown_local,
-                "pre_state": self.__state_category(model_file),
-                "fence": "none",
-            })
-        model_file.state = persisted_download_state(
-            model_file.state, local_present=local_size_present, local_unknown=unknown_local,
-            downloaded_marker=downloaded_marker_present,
-        )
-        if terminal_trace:
-            try:
-                from . import private_observation
-                selected = private_observation.terminal_target()
-                if selected is not None and file_id == selected[0]:
-                    private_observation.emit_terminal(selected[0], "builder_persist", {
-                        "local_present": local is not None,
-                        "local_size": model_file.local_size,
-                        "remote_present": self.__remote_file(file_id) is not None,
-                        "unknown_local": unknown_local,
-                        "downloaded_marker": downloaded_marker_present,
-                        "downloaded_marker_matches": downloaded_marker_present,
-                        "final_move_marker": final_move_marker_present,
-                        "pre_state": terminal_pre_state,
-                        "post_state": getattr(model_file.state, "name", None),
-                    })
-            except Exception:
-                try:
-                    if selected is not None:
-                        private_observation.incomplete(selected[0], "terminal_builder_persist")
-                except Exception:
-                    pass
-        if lifecycle_subject:
-            self.__record_lifecycle_persist_breadcrumb("persist_authority_after", model_file, {
-                "state_category": self.__state_category(model_file),
-                "fence": "none",
-            })
-        extract_status = self.__extract_statuses.get(file_id)
-        state, warning = extraction_state(
-            model_file.state, is_dir=model_file.is_dir, local_present=local_size_present,
-            active_is_dir=extract_status.is_dir if extract_status is not None else None,
-            verified_marker=file_id in self.__extracted_files and is_authoritative_local_file(local),
-        )
-        if warning == ExtractWarning.LOCAL_MISSING:
-            self.logger.warning("File {} has extract status but doesn't exist locally!".format(model_file.name))
-        elif warning == ExtractWarning.INCOMPATIBLE_STATE:
-            self.logger.warning("File {} has extract status but is in state {}".format(model_file.name, str(state)))
-
-        validation = self.__validation_statuses.get(file_id)
-        model_file.state, apply_validation = terminal_state(
-            state, validation.state if validation is not None else None,
-            both_sizes_present=local_size_present and model_file.remote_size is not None,
-            move_failed=file_id in self.__move_failed_files,
-        )
-        if apply_validation and validation is not None:
-            model_file.validation_progress = validation.progress
-            model_file.validation_error = validation.error
-            model_file.corrupt_chunks = validation.corrupt_chunks

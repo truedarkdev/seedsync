@@ -1,0 +1,284 @@
+"""Render descendant rows from one selected root and its admitted transfers."""
+
+from collections.abc import Callable, Mapping, Set
+from typing import NamedTuple, Optional
+
+from lftp import LftpJobStatus
+from model import ModelFile
+from system import SystemFile
+
+from .child_source_plan import ChildSourcePlan
+from .child_transfer_projection import (
+    RootChildTransferIndex, canonical_child_status_eligible, select_child_live_status, select_child_rendering,
+)
+from .directory_transfer_credit import DirectoryTransferRollup
+from .file_state_policy import LeafCompletion, has_authoritative_root_bytes, is_authoritative_local_file
+from .input_arbitration_witness import InputArbitrationWitness, RootInputWitness
+from .model_row_projection import _RenderedTransfer, apply_path_pair_metadata, fill_model_file, is_stoppable_model_file
+from .recent_transfer_evidence import RecentTransferReuse, snapshot_root_aliases
+from .retained_transfer_progress import LiveTransferObservation, _RecentLiveTransferSnapshot, _TransferState
+from .transfer_retention import StopSource, TransferRetention, read_transfer_state, resolve_transfer_root_id
+
+
+class ChildMarkers(NamedTuple):
+    stopped: Set[str]
+    downloaded: Set[str] | None
+    finalized: Set[str]
+
+
+class ChildArbitration(NamedTuple):
+    row: ModelFile
+    file_id: str
+    remote: SystemFile | None
+    local: SystemFile | None
+    canonical_status: LftpJobStatus | None
+    live_status: LftpJobStatus | None
+    transfer: _TransferState | None
+    source: str
+
+
+ChildObserver = Callable[[ChildArbitration], bool]
+
+
+class RenderedChildren(NamedTuple):
+    completion: LeafCompletion
+    inherited_remote_queued_count: int | None
+    seen_file_ids: set[str]
+
+
+SplitChildTransfer = Callable[[
+    _TransferState, SystemFile | None, SystemFile | None, _RecentLiveTransferSnapshot | None,
+    int, LftpJobStatus.Type, int,
+], _TransferState]
+
+
+class ChildTransfers:
+    def __init__(
+            self, statuses: Mapping[str, LftpJobStatus], is_stopped: StopSource,
+            retention: TransferRetention, combine: SplitChildTransfer,
+            checkpoint_bytes: Callable[[str, SystemFile | None, SystemFile | None], int],
+            timestamps: Mapping[str, float],
+            promote_live: Callable[[str, str, _RecentLiveTransferSnapshot, _TransferState | None], None],
+    ) -> None:
+        self.statuses = statuses
+        self.is_stopped = is_stopped
+        self.retention = retention
+        self.combine = combine
+        self.checkpoint_bytes = checkpoint_bytes
+        self.timestamps = timestamps
+        self.promote_live = promote_live
+
+    def recent(
+            self, file_id: str, remote: SystemFile | None, local: SystemFile | None,
+            root_remote: SystemFile | None, root_local: SystemFile | None, *,
+            child_root_scope: tuple[str, tuple[str, ...]],
+    ) -> RecentTransferReuse | None:
+        return self.retention.recent_transfer(
+            file_id, remote, local, root_remote, root_local,
+            statuses=self.statuses, is_stopped=self.is_stopped, child_root_scope=child_root_scope,
+        )
+
+    def write_row(
+            self, row: ModelFile, remote: SystemFile | None, local: SystemFile | None,
+            transfer: _TransferState | None, *, live_observation: LiveTransferObservation | None,
+            file_id: str, remote_has_content: bool,
+    ) -> _RenderedTransfer:
+        if transfer is not None and live_observation is not None:
+            snapshot = self.retention.recent.record(
+                file_id, live_observation.file_id, transfer, live_observation.raw,
+                live_observation.status.id, live_observation.status.type.value,
+                self.retention.revoked, merge_matching_subset_floor=True, resolve_root_alias=False,
+            )
+            if snapshot is not None:
+                self.promote_live(file_id, live_observation.file_id, snapshot, live_observation.raw)
+        return fill_model_file(row, remote, local, transfer, remote_has_content=remote_has_content,
+                               downloaded_timestamp=self.timestamps.get(file_id))
+
+
+class ChildRenderer:
+    def __init__(self, markers: ChildMarkers, transfers: ChildTransfers) -> None:
+        self.markers = markers
+        self.transfers = transfers
+
+    def render(
+        self,
+        root_model_file: ModelFile,
+        sources: ChildSourcePlan,
+        status: Optional[LftpJobStatus],
+        root_owns_counter: bool,
+        *, root_file_id: str,
+        input_witness: InputArbitrationWitness | None = None,
+        root_witness: RootInputWitness | None = None,
+        check_stage_bytes: bool = False,
+        observer: ChildObserver | None = None,
+    ) -> RenderedChildren:
+        remote, local = sources.remote, sources.local
+        input_credit = root_witness.credit if root_witness is not None else None
+        directory_rollup = None
+        directory_rows: list[ModelFile] = []
+        omitted_input_leaves = 0
+        inherited_remote_queued_child_count = 0
+        seen_file_ids: set[str] = set()
+        downloaded_files = self.markers.downloaded
+        pair_id, pair_name = root_model_file.path_pair_id, root_model_file.path_pair_name
+        root_transfers = None
+        root_has_status = status is not None
+        recent_child_scope: tuple[str, tuple[str, ...]] | None = None
+        root_active = root_model_file.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
+        check_rendered_completion = root_model_file.state == ModelFile.State.DEFAULT and remote is not None
+        remote_leaves_downloaded = None
+        stage_leaf_bytes_complete = True if check_stage_bytes else None
+        if (remote or local) and status is not None and status.state == LftpJobStatus.State.RUNNING and \
+                not self.transfers.is_stopped(status.file_id, remote, local, status):
+            root_transfers = RootChildTransferIndex(status)
+        parent_index = -1
+        for child in sources:
+            if directory_rollup is None:
+                directory_rollup = DirectoryTransferRollup(root_owns_counter=root_owns_counter)
+                directory_rows.append(root_model_file)
+            _directory_index = child.parent_index
+            if _directory_index != parent_index:
+                parent_index = _directory_index
+                parent = directory_rows[parent_index]
+                verified_unique = parent.child_count == 0 and child.plain_sibling_names
+            _remote_child, _local_child, _is_dir = child.remote, child.local, child.is_dir
+            _child_file_id, _child_full_path = child.file_id, child.full_path
+            _ancestor_has_staging_collision = child.ancestor_collision
+            _child_model_file = ModelFile(child.name, _is_dir)
+            apply_path_pair_metadata(_child_model_file, pair_id, pair_name)
+            parent.add_child(_child_model_file, _verified_unique=verified_unique)
+            seen_file_ids.add(_child_file_id)
+            _child_is_stopped = _child_file_id in self.markers.stopped
+            _child_model_file.explicitly_stopped = _child_is_stopped
+            _child_model_file.complete_local_coverage = not _ancestor_has_staging_collision and \
+                sources.covers_remote(_remote_child, _local_child)
+
+            _child_status = self.transfers.statuses.get(_child_file_id)
+            canonical = None
+            if not _child_is_stopped and _child_status is not None and \
+                    canonical_child_status_eligible(_child_status, root_has_status=root_has_status) and \
+                    not self.transfers.is_stopped(_child_status.file_id, remote, local, _child_status):
+                canonical = _child_status
+            live = select_child_live_status(
+                canonical, root_transfers if not _child_is_stopped else None, _child_full_path,
+            )
+            _child_live_status = live.status
+            observation = None
+            if live.has_current_transfer:
+                assert _child_live_status is not None
+                observation = LiveTransferObservation(
+                    _child_live_status, _child_live_status.file_id, read_transfer_state(live.raw_transfer),
+                )
+            _child_current_transfer_state = observation.raw if observation is not None else None
+            _child_recent_transfer_state = None
+            if (_child_current_transfer_state is None and not root_has_status and _child_status is None
+                    and self.transfers.retention.recent):
+                # The root names are fixed for the traversal. The store
+                # itself can change as individual children promote snapshots.
+                if recent_child_scope is None:
+                    snapshot_root_id = resolve_transfer_root_id(_child_file_id, remote, local)
+                    recent_child_scope = (snapshot_root_id, tuple(snapshot_root_aliases(snapshot_root_id)))
+                recent_child = self.transfers.recent(
+                    _child_file_id, _remote_child, _local_child, remote, local, child_root_scope=recent_child_scope,
+                )
+                if recent_child is not None:
+                    _child_recent_transfer_state = recent_child.transfer
+            rendering = select_child_rendering(
+                live, recent=_child_recent_transfer_state is not None, is_dir=_is_dir,
+                local_complete=(
+                    _remote_child is not None and _local_child is not None and
+                    is_authoritative_local_file(_local_child) and _local_child.size >= _remote_child.size
+                ),
+                remote_present=_remote_child is not None, root_active=root_active,
+                root_has_status=root_has_status, explicitly_stopped=_child_is_stopped,
+            )
+            _child_model_file.state = rendering.state
+            _child_arbitration_source = rendering.source
+
+            if observation is not None and not _ancestor_has_staging_collision and not _is_dir:
+                _child_current_transfer_state = self.transfers.combine(
+                    observation.raw, _remote_child, _local_child,
+                    self.transfers.retention.recent.get(_child_file_id) or
+                    self.transfers.retention.stopped.get(_child_file_id),
+                    observation.status.id, observation.status.type,
+                    self.transfers.checkpoint_bytes(_child_file_id, _remote_child, _local_child)
+                    if observation.raw.size_local == 0 else 0,
+                )
+            # fill the rest
+            transfer = self.transfers.write_row(
+                _child_model_file,
+                _remote_child,
+                _local_child,
+                _child_current_transfer_state or _child_recent_transfer_state,
+                live_observation=observation,
+                file_id=_child_file_id,
+                remote_has_content=sources.has_remote_content(_remote_child),
+            )
+            if transfer.leaf_bytes is not None:
+                reaches_root = directory_rollup.credit_leaf(_directory_index, transfer.leaf_bytes)
+                if input_credit is not None and reaches_root:
+                    input_credit.descendant(
+                        root_file_id, transfer.leaf_bytes, transfer.owns_counter, root_owns_counter,
+                    )
+            # A successful child finalization persists an exact child
+            # identity before its staging entry is retired.  The raw
+            # child view can subsequently contain only the active
+            # sibling tree, so preserve that completed leaf's lifecycle
+            # presentation without promoting its parent directory.
+            _child_model_file.final_move_succeeded = (
+                _child_file_id in self.markers.finalized
+            )
+            if not _child_model_file.is_dir and \
+                    _child_model_file.state == ModelFile.State.DEFAULT and \
+                    downloaded_files is not None and _child_file_id in downloaded_files and \
+                    (_child_model_file.final_move_succeeded or
+                     (has_authoritative_root_bytes(
+                          _local_child, _remote_child,
+                      ) if _remote_child is not None else
+                      is_authoritative_local_file(_local_child))):
+                _child_model_file.state = ModelFile.State.DOWNLOADED
+            check_downloaded = check_rendered_completion and remote_leaves_downloaded is not False
+            if (check_downloaded or stage_leaf_bytes_complete is True) and not _is_dir and \
+                    (remote_size := _child_model_file.remote_size) is not None:
+                if check_downloaded:
+                    remote_leaves_downloaded = _child_model_file.state == ModelFile.State.DOWNLOADED
+                if stage_leaf_bytes_complete is True:
+                    local_size = _child_model_file.local_size
+                    stage_leaf_bytes_complete = local_size is not None and local_size >= remote_size
+            _child_model_file.is_stoppable = is_stoppable_model_file(
+                _child_model_file,
+                _local_child,
+                _child_current_transfer_state,
+                _child_live_status,
+            )
+            if input_witness is not None and _remote_child is not None and not _remote_child.is_dir:
+                if root_witness is not None and input_witness.has_leaf_slots:
+                    # This parent is still rendering its direct children. Their credit is already
+                    # known, while contributions from deeper directories have yet to be visited.
+                    input_witness.record_leaf(
+                        root_witness, _remote_child, _child_model_file,
+                        ancestor_bytes=directory_rollup.direct_bytes(_directory_index),
+                    )
+                else:
+                    omitted_input_leaves += 1
+            if observer is not None and observer(ChildArbitration(
+                _child_model_file, _child_file_id, _remote_child, _local_child, _child_status,
+                _child_live_status, _child_current_transfer_state, _child_arbitration_source,
+            )):
+                inherited_remote_queued_child_count += 1
+            if child.descendant_index is not None:
+                index = directory_rollup.add_directory(_directory_index, owns_counter=transfer.owns_counter)
+                assert index == child.descendant_index
+                directory_rows.append(_child_model_file)
+        if directory_rollup is not None:
+            for directory, amount in zip(directory_rows, directory_rollup.totals()):
+                if amount is not None:
+                    directory.transferred_size = amount
+        if input_witness is not None:
+            input_witness.omit_leaves(omitted_input_leaves)
+        return RenderedChildren(
+            LeafCompletion(remote_leaves_downloaded, stage_leaf_bytes_complete),
+            min(inherited_remote_queued_child_count, 2**31 - 1)
+            if observer is not None and root_model_file.is_dir else None,
+            seen_file_ids,
+        )

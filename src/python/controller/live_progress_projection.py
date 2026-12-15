@@ -1,0 +1,129 @@
+"""Project exact LFTP root counters and prepare their retention receipts."""
+
+from collections.abc import Callable, Mapping, Set
+from typing import NamedTuple
+
+from lftp import LftpJobStatus
+from model import ActiveProgressOverlay, ModelError
+from system import SystemFile
+
+from .retained_transfer_progress import _TransferState, normalize_download_progress
+from .transfer_retention import StopSource, read_transfer_state
+
+
+SourceLookup = Callable[[str], SystemFile | None]
+RunningProjection = Callable[[str, LftpJobStatus, SystemFile | None, SystemFile | None],
+                             tuple[_TransferState, _TransferState]]
+
+
+class LiveRoot(NamedTuple):
+    status: LftpJobStatus
+    remote: SystemFile | None
+    local: SystemFile | None
+
+
+class LiveProgressReceipt(NamedTuple):
+    file_id: str
+    root_file_id: str
+    projected: _TransferState
+    raw: _TransferState
+    job_id: int
+    job_type: str
+
+
+class LiveProgressProjection(NamedTuple):
+    overlays: dict[str, ActiveProgressOverlay]
+    receipts: list[LiveProgressReceipt]
+
+
+class LiveProgressSources:
+    def __init__(self, statuses: Mapping[str, LftpJobStatus], remote: SourceLookup, local: SourceLookup,
+                 is_stopped: StopSource) -> None:
+        self._statuses = statuses
+        self._remote = remote
+        self._local = local
+        self._is_stopped = is_stopped
+
+    def running_root(self, file_id: str) -> LiveRoot | None:
+        status = self._statuses.get(file_id)
+        remote, local = self._remote(file_id), self._local(file_id)
+        if status is None or status.file_id != file_id or status.state != LftpJobStatus.State.RUNNING or \
+                self._is_stopped(file_id, remote, local, status):
+            return None
+        return LiveRoot(status, remote, local)
+
+    def project(self, root_ids: Set[str], project_running: RunningProjection,
+                display_safe: Callable[[str], bool] | None, *,
+                retain_receipts: bool = True) -> tuple[LiveProgressProjection | None, str]:
+        overlays: dict[str, ActiveProgressOverlay] = {}
+        receipts: list[LiveProgressReceipt] = []
+        for file_id in root_ids:
+            if display_safe is not None:
+                try:
+                    if not display_safe(file_id):
+                        return None, "invalidation_overlay"
+                except Exception:
+                    return None, "invalidation_overlay"
+            root = self.running_root(file_id)
+            if root is None:
+                return None, "status_shape"
+            try:
+                current, raw = project_running(file_id, *root)
+                progress = normalize_download_progress(current.percent_local)
+            except (ModelError, TypeError, ValueError):
+                return None, "status_shape"
+            if current.size_local is None and progress is None:
+                return None, "status_shape"
+            overlays[file_id] = ActiveProgressOverlay(progress, current.size_local, current.speed, current.eta)
+            if retain_receipts:
+                status = root.status
+                receipts.append(LiveProgressReceipt(file_id, status.file_id, current, raw, status.id, status.type.value))
+        return LiveProgressProjection(overlays, receipts), "accepted"
+
+    def published_receipts(self, overlays: object) -> list[LiveProgressReceipt] | None:
+        """Validate the entire delivered projection before changing retained transfer evidence."""
+        if not isinstance(overlays, dict) or not overlays:
+            return None
+        pending = []
+        for file_id, overlay in overlays.items():
+            if not isinstance(file_id, str) or not isinstance(overlay, ActiveProgressOverlay):
+                return None
+            try:
+                root = self.running_root(file_id)
+                if root is None:
+                    return None
+                status, remote, _ = root
+                status_type = status.type.value
+                if type(status.id) is not int or status.id < 0 or not isinstance(status_type, str) or not status_type:
+                    return None
+                raw = read_transfer_state(status.total_transfer_state)
+            except (AttributeError, ModelError, TypeError, ValueError):
+                return None
+            if not _valid_overlay(overlay):
+                return None
+            current = _TransferState(
+                overlay.transferred_size, remote.size if remote is not None else raw.size_remote,
+                overlay.download_progress, overlay.downloading_speed, overlay.eta,
+            )
+            pending.append(LiveProgressReceipt(file_id, status.file_id, current, raw, status.id, status_type))
+        return pending
+
+
+def known_roots(root_ids: Set[str], known: Set[str] | Callable[[str], bool]) -> bool:
+    if callable(known):
+        try:
+            return all(known(file_id) for file_id in root_ids)
+        except Exception:
+            return False
+    return root_ids.issubset(known)
+
+
+def _valid_overlay(overlay: ActiveProgressOverlay) -> bool:
+    return (
+        type(overlay.transferred_size) is int and overlay.transferred_size >= 0
+        and (overlay.download_progress is None or
+             type(overlay.download_progress) is int and 0 <= overlay.download_progress <= 100)
+        and (overlay.downloading_speed is None or
+             type(overlay.downloading_speed) is int and overlay.downloading_speed >= 0)
+        and (overlay.eta is None or type(overlay.eta) is int and overlay.eta >= 0)
+    )

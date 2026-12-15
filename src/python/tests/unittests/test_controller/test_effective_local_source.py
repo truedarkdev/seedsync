@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from controller.effective_local_source import inspect_split_source_presence, merge_split_local_tree
+from controller.local_render_sources import LocalRenderSources
 from controller.model_builder import ModelBuilder
 from controller.scan import LocalScanner, MultiPathActiveScanner
 from lftp import LftpJobStatus
@@ -235,13 +236,13 @@ def test_single_root_coverage_uses_only_selected_split_source():
     builder.set_local_files(local)
     builder.set_active_files(active)
     selected = ModelFile.build_file_id("release", "selected")
-    select_split = builder._ModelBuilder__effective_local_split_evidence
+    select_split = LocalRenderSources._split_evidence
 
-    def select_exact(file_id, *args):
+    def select_exact(owner, file_id, *args):
         assert file_id == selected
-        return select_split(file_id, *args)
+        return select_split(owner, file_id, *args)
 
-    with patch.object(builder, "_ModelBuilder__effective_local_split_evidence", side_effect=select_exact):
+    with patch.object(LocalRenderSources, "_split_evidence", autospec=True, side_effect=select_exact):
         assert builder.has_complete_local_coverage(selected)
         assert builder.has_verified_complete_staging_remote_identity(selected)
         assert not builder.has_unresolved_staging_collision(selected)

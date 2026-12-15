@@ -10369,7 +10369,7 @@ class TestModelUpdater(unittest.TestCase):
             {ModelFile.build_file_id("new.bin", "pair-a"), ModelFile.build_file_id("idle.bin", "pair-b")},
             live_model.get_file_ids(),
         )
-        self.assertEqual({"pair-b"}, builder._ModelBuilder__unknown_local_path_pair_ids)
+        self.assertEqual({"pair-b"}, builder._ModelBuilder__lifecycle.unknown_pairs)
         builder.build_model.assert_called_once()
 
     def test_candidate_lifecycle_exception_commits_pair_sources_for_global_recovery(self):

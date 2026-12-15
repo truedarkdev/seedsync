@@ -79,7 +79,7 @@ def test_lossy_parent_cannot_exclude_an_exact_child_from_queue(tmp_path, monkeyp
     builder = ModelBuilder()
     builder.set_remote_files(LocalScanner(str(remote), use_temp_file=False).scan())
     builder.set_local_files(LocalScanner(str(final), use_temp_file=False).scan())
-    monkeypatch.setattr(builder, "_ModelBuilder__is_stop_resume_trace_enabled", lambda *args: trace)
+    monkeypatch.setattr(builder._ModelBuilder__render_trace, "lifecycle_enabled", lambda *args: trace)
     assert builder.get_trusted_final_leaf_paths("folder") == ("peer.bin",)
     assert not builder.has_verified_final_folder_identity("folder")
     assert builder.get_remote_resume_source_identity("folder/nested\ufffd/child.bin", None) is None

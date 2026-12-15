@@ -235,12 +235,12 @@ class NestedParentLeafState(unittest.TestCase):
         changed.total_transfer_state = LftpJobStatus.TransferState(800, REMOTE_SIZE, 80, 12, 30)
         self.builder.set_lftp_statuses([changed])
         self.builder.set_current_child_ownership({changed.file_id})
-        self.assertNotIn(MODEL_BUILDER_INVALIDATION_EXPLICIT, self.builder._ModelBuilder__invalidation_reasons)
+        self.assertNotIn(MODEL_BUILDER_INVALIDATION_EXPLICIT, self.builder._ModelBuilder__invalidations.reasons)
         self.builder.build_model()
         sibling = status(LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "Show/Season/Other.mkv", 100)
         self.builder.set_lftp_statuses([sibling])
         self.builder.set_current_child_ownership({sibling.file_id})
-        self.assertNotIn(MODEL_BUILDER_INVALIDATION_EXPLICIT, self.builder._ModelBuilder__invalidation_reasons)
+        self.assertNotIn(MODEL_BUILDER_INVALIDATION_EXPLICIT, self.builder._ModelBuilder__invalidations.reasons)
 
     def test_presentation_appears_and_clears_in_page_and_sse(self):
         from web.serialize.serialize_model import SerializeModel

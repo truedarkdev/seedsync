@@ -27,6 +27,8 @@ from controller.effective_local_source import (
 )
 from controller.scan import LocalScanner, MultiPathLocalScanner
 from controller.persist_keys import model_marker_ids
+from controller.model_row_projection import staged_remote_leaf_bytes
+from controller.transfer_retention import trusted_final_leaf_bytes
 from controller.model_builder import (
     _RecentLiveTransferSnapshot, _TransferState,
 )
@@ -520,13 +522,13 @@ class TestModelBuilder(unittest.TestCase):
         second = ModelFile.build_file_id("archive-b", "history")
         extracted = {first}
         builder.set_extracted_files(extracted)
-        owned_inputs = builder._ModelBuilder__extracted_files
+        owned_inputs = builder._ModelBuilder__lifecycle.extracted
         builder.build_model()
         extracted.add(second)
         self.assertEqual(owned_inputs, {first})
 
         builder.set_extracted_files(extracted)
-        self.assertEqual(builder._ModelBuilder__extracted_files, {first, second})
+        self.assertEqual(builder._ModelBuilder__lifecycle.extracted, {first, second})
         token, (reason, _) = next(iter(builder._ModelBuilder__pending_invalidation_tokens.items()))
         self.assertIsInstance(token, int)
         self.assertEqual(reason, MODEL_BUILDER_INVALIDATION_EXTRACTED_FILES)
@@ -901,8 +903,8 @@ class TestModelBuilder(unittest.TestCase):
         collector = BreadcrumbTraceCollector(lambda: True, max_entries=2, policy={"default": "off", "rules": {"model.publication": "info"}})
         self.model_builder.set_stop_resume_trace_breadcrumb(collector.create_emitter())
         file = ModelFile("private-child.bin", False); file.path_pair_id = "pair-a"; file.remote_present = True
-        self.model_builder._ModelBuilder__record_remote_publication_breadcrumb(file.file_id, file, "published", "visible_model")
-        self.model_builder._ModelBuilder__record_remote_publication_breadcrumb(file.file_id, file, "published", "visible_model")
+        self.model_builder._ModelBuilder__render_trace.publication(file.file_id, file, "published", "visible_model")
+        self.model_builder._ModelBuilder__render_trace.publication(file.file_id, file, "published", "visible_model")
         entries = self.__trace_entries(collector, include_root_decisions=True)
         self.assertEqual(1, len(entries)); self.assertNotIn("private-child.bin", str(entries[0]))
 
@@ -911,8 +913,8 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_stop_resume_trace_breadcrumb(collector.create_emitter())
         first = ModelFile("same-name.bin", False); first.path_pair_id = "pair-a"
         second = ModelFile("same-name.bin", False); second.path_pair_id = "pair-b"
-        self.model_builder._ModelBuilder__record_remote_publication_breadcrumb(first.file_id, first, "published", "visible_model")
-        self.model_builder._ModelBuilder__record_remote_publication_breadcrumb(second.file_id, second, "published", "visible_model")
+        self.model_builder._ModelBuilder__render_trace.publication(first.file_id, first, "published", "visible_model")
+        self.model_builder._ModelBuilder__render_trace.publication(second.file_id, second, "published", "visible_model")
         entries = self.__trace_entries(collector, include_root_decisions=True)
         self.assertEqual(2, len(entries)); self.assertEqual({"dropped"}, {entry["details"]["remote_decision"] for entry in entries})
         self.assertEqual(2, len({entry["corr_id"] for entry in entries}))
@@ -922,7 +924,7 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_stop_resume_trace_breadcrumb(collector.create_emitter())
         for name in ("first.bin", "second.bin"):
             model_file = ModelFile(name, False); model_file.path_pair_id = "pair-a"
-            self.model_builder._ModelBuilder__record_remote_publication_breadcrumb(
+            self.model_builder._ModelBuilder__render_trace.publication(
                 model_file.file_id, model_file, "published", "visible_model",
             )
 
@@ -933,12 +935,12 @@ class TestModelBuilder(unittest.TestCase):
         collector = BreadcrumbTraceCollector(lambda: True, max_entries=8, policy={"default": "info"})
         self.model_builder.set_stop_resume_trace_breadcrumb(collector.create_emitter())
         model_file = ModelFile("sample.bin", False); model_file.path_pair_id = "pair-a"; model_file.remote_present = True
-        recorder = self.model_builder._ModelBuilder__record_remote_publication_breadcrumb
+        recorder = self.model_builder._ModelBuilder__render_trace.publication
         recorder(model_file.file_id, model_file, "published", "visible_model")
         self.assertEqual([], self.__trace_entries(collector, include_root_decisions=True))
         collector.apply_policy({"default": "off", "rules": {"model.publication": "info"}}); recorder(model_file.file_id, model_file, "published", "visible_model")
         self.assertEqual(1, len(self.__trace_entries(collector, include_root_decisions=True)))
-        collector.apply_policy({"default": "off"}); self.assertFalse(self.model_builder._ModelBuilder__is_model_publication_trace_enabled())
+        collector.apply_policy({"default": "off"}); self.assertFalse(self.model_builder._ModelBuilder__render_trace.publication_enabled())
         collector.apply_policy({"default": "off", "rules": {"model.publication": "info"}}); recorder(model_file.file_id, model_file, "published", "visible_model")
         self.assertEqual(2, len(self.__trace_entries(collector, include_root_decisions=True)))
 
@@ -946,7 +948,7 @@ class TestModelBuilder(unittest.TestCase):
         first_collector = BreadcrumbTraceCollector(lambda: True, policy={"default": "off", "rules": {"model.publication": "info"}})
         model_file = ModelFile("sample.bin", False); model_file.path_pair_id = "pair-a"; model_file.remote_present = True
         self.model_builder.set_stop_resume_trace_breadcrumb(first_collector.create_emitter())
-        recorder = self.model_builder._ModelBuilder__record_remote_publication_breadcrumb
+        recorder = self.model_builder._ModelBuilder__render_trace.publication
         recorder(model_file.file_id, model_file, "published", "visible_model")
         self.assertEqual(1, len(self.__trace_entries(first_collector, include_root_decisions=True)))
 
@@ -961,7 +963,7 @@ class TestModelBuilder(unittest.TestCase):
         remote = SystemFile("sample.bin", 7); remote.path_pair_id = "pair-a"
         self.model_builder.set_remote_files([remote])
 
-        recorder_path = "controller.model_builder.ModelBuilder._ModelBuilder__record_remote_publication_breadcrumb"
+        recorder_path = "controller.model_render_trace.ModelRenderTrace.publication"
         with patch(recorder_path, autospec=True) as recorder:
             self.model_builder.build_model()
 
@@ -983,7 +985,7 @@ class TestModelBuilder(unittest.TestCase):
         nested.add_child(ModelFile("sample.bin", False))
         root.add_child(nested)
 
-        self.model_builder._ModelBuilder__record_published_model_tree(root)
+        self.model_builder._ModelBuilder__render_trace.published_root(root)
 
         entries = self.__trace_entries(collector, include_root_decisions=True)
         self.assertEqual(1, len(entries))
@@ -1202,7 +1204,7 @@ class TestModelBuilder(unittest.TestCase):
         self.assertTrue(self.model_builder.authorize_authoritative_pair_delta(
             lambda file_id: file_id in live_model.get_file_ids(), pair_build,
         ))
-        self.model_builder._ModelBuilder__active_transfer_delta_selector_failure = "unknown_root"
+        self.model_builder._ModelBuilder__invalidations.selector_failure = "unknown_root"
         live_model.remove_file(ModelFile.build_file_id("old.bin", "pair-a"))
         live_model.add_file(pair_build.model.get_file(ModelFile.build_file_id("new.bin", "pair-a")))
         self.model_builder.adopt_authoritative_pair_delta(live_model, pair_build)
@@ -1270,9 +1272,9 @@ class TestModelBuilder(unittest.TestCase):
         live_model = builder.build_model()
         peer_id = ModelFile.build_file_id(peer.name, "pair-b")
         peer_before = live_model.get_file(peer_id)
-        local_root_key = builder._ModelBuilder__local_root_name_key
+        local_root_key = builder._ModelBuilder__visibility.local_key
 
-        with patch.object(builder, "_ModelBuilder__local_root_name_key", wraps=local_root_key) as visits:
+        with patch.object(builder._ModelBuilder__visibility, "local_key", wraps=local_root_key) as visits:
             pair_build = builder.build_authoritative_pair_roots(
                 "pair-a", incoming, [], set(), defer_render=True,
             )
@@ -1280,7 +1282,7 @@ class TestModelBuilder(unittest.TestCase):
         self.assertIsNotNone(pair_build)
         assert pair_build is not None
         builder.render_authoritative_pair_if_current(pair_build)
-        with patch.object(builder, "_ModelBuilder__local_root_name_key", wraps=local_root_key) as visits:
+        with patch.object(builder._ModelBuilder__visibility, "local_key", wraps=local_root_key) as visits:
             self.assertTrue(builder.authorize_authoritative_pair_delta(live_model.has_root_file, pair_build))
             authorize_visits = visits.call_count
 
@@ -1453,7 +1455,7 @@ class TestModelBuilder(unittest.TestCase):
                 )
                 self.assertIsNotNone(candidate)
                 assert candidate is not None
-                with patch("controller.model_builder.merge_split_local_tree", wraps=merge_split_local_tree) as visits:
+                with patch("controller.local_render_sources.merge_split_local_tree", wraps=merge_split_local_tree) as visits:
                     builder.render_authoritative_pair_if_current(candidate)
                 self.assertEqual(mode == "split", file_id in candidate.complete_local_coverage_file_ids)
                 self.assertEqual(
@@ -1880,7 +1882,7 @@ class TestModelBuilder(unittest.TestCase):
             "active.bin", 60, 60, 1, 1, 7, "pget",
         )
 
-        resolved_file_id, snapshot = self.model_builder._ModelBuilder__resolve_recent_live_transfer_snapshot_for_job(
+        resolved_file_id, snapshot = self.model_builder._ModelBuilder__transfer_retention.resolve_job(
             file_id, "active.bin", 7, "pget",
         )
 
@@ -1905,7 +1907,7 @@ class TestModelBuilder(unittest.TestCase):
                     snapshot_root_file_id, 40, 40, 1, 1, 7, "pget",
                 )
 
-                resolved_file_id, snapshot = self.model_builder._ModelBuilder__resolve_recent_live_transfer_snapshot_for_job(
+                resolved_file_id, snapshot = self.model_builder._ModelBuilder__transfer_retention.resolve_job(
                     file_id, "active.bin", 7, "pget",
                 )
 
@@ -1928,7 +1930,7 @@ class TestModelBuilder(unittest.TestCase):
             file_id, 50, 50, 603, 1, 7, "pget", updated_at_ns=30,
         )
 
-        _, snapshot = self.model_builder._ModelBuilder__resolve_recent_live_transfer_snapshot_for_job(
+        _, snapshot = self.model_builder._ModelBuilder__transfer_retention.resolve_job(
             file_id, "active.bin", 7, "pget",
         )
 
@@ -1952,7 +1954,7 @@ class TestModelBuilder(unittest.TestCase):
                     for key, size, stamp in rows
                 })
                 expected_snapshot = store.get(expected) if expected is not None else None
-                resolved, chosen = builder._ModelBuilder__resolve_recent_live_transfer_snapshot_for_job(
+                resolved, chosen = builder._ModelBuilder__transfer_retention.resolve_job(
                     root_id, "active.bin", 7, LftpJobStatus.Type.PGET,
                 )
                 if expected is None:
@@ -1982,7 +1984,7 @@ class TestModelBuilder(unittest.TestCase):
                 # The lifecycle operation may leave one trailing old status
                 # poll; identity revocation must still suppress its alias.
                 builder.evict_transfer_progress_for_lifecycle({file_id})
-                resolved_file_id, snapshot = builder._ModelBuilder__resolve_recent_live_transfer_snapshot_for_job(
+                resolved_file_id, snapshot = builder._ModelBuilder__transfer_retention.resolve_job(
                     file_id, status.file_id, 7, "pget",
                 )
 
@@ -2268,7 +2270,7 @@ class TestModelBuilder(unittest.TestCase):
                 snapshots = builder._ModelBuilder__recent_live_transfer_snapshots
                 snapshots[child_id] = snapshot
                 self.assertEqual((None, None),
-                    builder._ModelBuilder__resolve_recent_live_transfer_snapshot_for_job(
+                    builder._ModelBuilder__transfer_retention.resolve_job(
                         root_id, "bundle", 7, LftpJobStatus.Type.MIRROR))
                 self.assertEqual({child_id: snapshot}, snapshots)
 
@@ -2401,7 +2403,7 @@ class TestModelBuilder(unittest.TestCase):
         # No status-only invalidation cannot enter the overlay path.
         self.assertIsNone(self.model_builder.build_active_progress_overlays(set()))
         self.assertEqual("invalidation_scope", self.model_builder.active_progress_overlay_admission_outcome())
-        self.model_builder._ModelBuilder__invalidation_reasons = {
+        self.model_builder._ModelBuilder__invalidations.reasons = {
             MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
         }
         self.assertIsNone(self.model_builder.build_active_progress_overlays(set()))
@@ -2689,7 +2691,7 @@ class TestModelBuilder(unittest.TestCase):
             active_tree("unsafe", 10, 1, extra_children=1), active_tree("target", 10, 1),
         ])
         self.assertIsNone(builder.build_active_progress_overlays(model.get_file_ids()))
-        self.assertEqual({"unsafe"}, builder._ModelBuilder__direct_progress_active_scan_blocked_root_file_ids)
+        self.assertEqual({"unsafe"}, builder._ModelBuilder__invalidations.blocked_active)
 
         builder.set_lftp_statuses([
             running_status(1, "unsafe", 21), running_status(2, "target", 21),
@@ -3531,21 +3533,21 @@ class TestModelBuilder(unittest.TestCase):
         )
 
     def test_active_delta_selector_failure_clears_at_finalization_boundaries(self):
-        marker_name = "_ModelBuilder__active_transfer_delta_selector_failure"
+        marker_name = "selector_failure"
         self.model_builder.set_remote_files([SystemFile("root.bin", 100, False)])
         self.model_builder.build_model()
 
-        setattr(self.model_builder, marker_name, "unknown_root")
+        setattr(self.model_builder._ModelBuilder__invalidations, marker_name, "unknown_root")
         self.model_builder.request_rebuild()
         self.model_builder.build_model()
         self.assertIsNone(self.model_builder.active_transfer_delta_diagnostics()["selector_failure"])
 
-        setattr(self.model_builder, marker_name, "unknown_root")
+        setattr(self.model_builder._ModelBuilder__invalidations, marker_name, "unknown_root")
         self.model_builder.clear()
         self.assertIsNone(self.model_builder.active_transfer_delta_diagnostics()["selector_failure"])
 
     def test_active_delta_selector_failure_clears_after_delta_adoption(self):
-        marker_name = "_ModelBuilder__active_transfer_delta_selector_failure"
+        marker_name = "selector_failure"
         self.model_builder.set_remote_files([SystemFile("root.bin", 100, False)])
         live_model = self.model_builder.build_model()
         status = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "root.bin", "")
@@ -3554,7 +3556,7 @@ class TestModelBuilder(unittest.TestCase):
         assert root_ids is not None
         partial = self.model_builder.build_active_transfer_roots(root_ids)
 
-        setattr(self.model_builder, marker_name, "unknown_root")
+        setattr(self.model_builder._ModelBuilder__invalidations, marker_name, "unknown_root")
         self.model_builder.adopt_active_transfer_delta(live_model, root_ids, partial)
 
         self.assertIsNone(self.model_builder.active_transfer_delta_diagnostics()["selector_failure"])
@@ -4069,9 +4071,9 @@ class TestModelBuilder(unittest.TestCase):
         self.assertEqual(ModelFile.State.DEFAULT, rebuilt.get_file(tv_id).state)
         self.assertFalse(rebuilt.get_file(movies_id).final_move_succeeded)
         self.assertFalse(rebuilt.get_file(tv_id).final_move_succeeded)
-        self.assertEqual(raw_marker, self.model_builder._ModelBuilder__downloaded_files)
-        self.assertEqual(raw_marker, self.model_builder._ModelBuilder__extracted_files)
-        self.assertEqual(raw_marker, self.model_builder._ModelBuilder__final_move_succeeded_files)
+        self.assertEqual(raw_marker, self.model_builder._ModelBuilder__lifecycle.downloaded)
+        self.assertEqual(raw_marker, self.model_builder._ModelBuilder__lifecycle.extracted)
+        self.assertEqual(raw_marker, self.model_builder._ModelBuilder__lifecycle.finalized)
 
     def test_move_failed_overlay_survives_remote_absence_and_rebuild(self):
         local = SystemFile("movie.mkv", 100, False)
@@ -4296,7 +4298,7 @@ class TestModelBuilder(unittest.TestCase):
         self.assertEqual(("complete.bin",),
                          self.model_builder.get_trusted_final_leaf_paths(canonical_id))
         self.assertEqual(4_000_000_000,
-                         ModelBuilder._ModelBuilder__trusted_final_leaf_bytes(remote, local))
+                         trusted_final_leaf_bytes(remote, local))
         model = self.model_builder.build_model()
         canonical = model.get_file(canonical_id)
         self.assertTrue(canonical.remote_present and canonical.local_present)
@@ -4903,7 +4905,7 @@ class TestModelBuilder(unittest.TestCase):
                 builder.set_remote_files([peer, remote])
                 self.assertEqual(61, builder.build_model().published_file(file_id).transferred_size)
                 self.assertNotIn(ModelFile.build_file_id(peer.name, peer.path_pair_id),
-                                 builder._ModelBuilder__startup_folder_progress)
+                                 builder._ModelBuilder__startup_progress.entries)
 
                 successor = SystemFile("release", 100, True, mtime_ns=stamp)
                 successor.path_pair_id = "pair-a"
@@ -4930,7 +4932,7 @@ class TestModelBuilder(unittest.TestCase):
                     builder.evict_transfer_progress_for_lifecycle({file_id})
                     builder.set_stopped_files({file_id})
                 builder.set_lftp_statuses([next_status, next_status] if boundary == "ambiguous" else [next_status])
-                self.assertNotIn(file_id, builder._ModelBuilder__startup_folder_progress)
+                self.assertNotIn(file_id, builder._ModelBuilder__startup_progress.entries)
                 after = builder.build_model().published_file(file_id)
                 self.assertFalse(after.complete_local_coverage)
                 if boundary in ("zero", "new_job", "changed_source"):
@@ -5186,8 +5188,8 @@ class TestModelBuilder(unittest.TestCase):
         collector = self.__enable_trace(False)
 
         with patch.object(
-                self.model_builder,
-                "_ModelBuilder__record_model_presentation_anomaly",
+                self.model_builder._ModelBuilder__render_trace,
+                "presentation_anomaly",
                 side_effect=AssertionError("disabled presentation trace did trace-only work"),
         ), patch(
                 "controller.model_builder.opaque_trace_correlation",
@@ -5296,7 +5298,7 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_local_files([local_root])
         collector = self.__enable_trace()
         self.model_builder.set_unknown_local_path_pair_ids({None})
-        emitter = self.model_builder._ModelBuilder__stop_resume_trace_breadcrumb
+        emitter = self.model_builder._ModelBuilder__render_trace.emitter
         record = MagicMock(wraps=emitter.record)
         emitter.record = record
 
@@ -5331,8 +5333,8 @@ class TestModelBuilder(unittest.TestCase):
                 "controller.model_builder.QueueExclusionObservations",
                 side_effect=AssertionError("disabled Queue trace allocated observations"),
         ), patch.object(
-                self.model_builder,
-                "_ModelBuilder__record_queue_exclusion_trace",
+                self.model_builder._ModelBuilder__render_trace,
+                "queue_exclusion",
                 side_effect=AssertionError("disabled Queue trace emitted a breadcrumb"),
         ):
             self.assertEqual(
@@ -5365,7 +5367,7 @@ class TestModelBuilder(unittest.TestCase):
         emitter.is_enabled.return_value = True
         emitter.record.side_effect = ("dropped", "enqueued")
         self.model_builder.set_stop_resume_trace_breadcrumb(emitter)
-        recorder = self.model_builder._ModelBuilder__record_lifecycle_persist_breadcrumb_for_file_id
+        recorder = self.model_builder._ModelBuilder__render_trace.persist_file
 
         recorder("persist_authority_before", "opaque-subject", {"state": "default"})
         recorder("persist_authority_before", "opaque-subject", {"state": "default"})
@@ -5374,7 +5376,7 @@ class TestModelBuilder(unittest.TestCase):
 
     def test_lifecycle_coalescing_keeps_event_and_subject_identity_isolated(self):
         collector = self.__enable_trace()
-        recorder = self.model_builder._ModelBuilder__record_lifecycle_persist_breadcrumb_for_file_id
+        recorder = self.model_builder._ModelBuilder__render_trace.persist_file
         details = {"state": "default"}
 
         recorder("persist_authority_before", "subject-a", details)
@@ -6703,7 +6705,7 @@ class TestModelBuilder(unittest.TestCase):
         self.assertTrue(local_root.has_staging_collision)
         self.assertEqual(
             0,
-            ModelBuilder._ModelBuilder__trusted_final_leaf_bytes(remote_root, local_root),
+            trusted_final_leaf_bytes(remote_root, local_root),
         )
 
     def test_split_root_nested_type_collision_does_not_trust_descendant_from_scanner_tree(self):
@@ -7236,9 +7238,9 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_local_files([local])
 
         with patch.object(
-                self.model_builder,
-                "_ModelBuilder__resolve_recent_live_transfer_snapshot",
-                wraps=self.model_builder._ModelBuilder__resolve_recent_live_transfer_snapshot,
+                self.model_builder._ModelBuilder__transfer_retention,
+                "resolve_recent",
+                wraps=self.model_builder._ModelBuilder__transfer_retention.resolve_recent,
         ) as resolve:
             model = self.model_builder.build_model()
 
@@ -7524,9 +7526,9 @@ class TestModelBuilder(unittest.TestCase):
             root_file_id=peer_id, size_local=10, percent_local=50, speed=1, eta=10,
         )
         selected_id = ModelFile.build_file_id(remote.name, selected)
-        derive_aliases = ModelBuilder._ModelBuilder__candidate_snapshot_root_aliases
+        from controller.recent_transfer_evidence import snapshot_root_aliases
 
-        with patch.object(ModelBuilder, "_ModelBuilder__candidate_snapshot_root_aliases", wraps=derive_aliases) as aliases:
+        with patch("controller.child_renderer.snapshot_root_aliases", wraps=snapshot_root_aliases) as aliases:
             root = builder.build_model().get_file(selected_id)
 
         selected_resolutions = [call for call in aliases.call_args_list if call.args == (selected_id,)]
@@ -10583,7 +10585,7 @@ class TestModelBuilder(unittest.TestCase):
             self.assertEqual(ModelFile.State.DOWNLOADING, leaf.state)
             self.assertFalse(root.complete_local_coverage)
             self.assertFalse(root.final_move_succeeded)
-            self.assertEqual(0, ModelBuilder._ModelBuilder__staged_remote_leaf_bytes(
+            self.assertEqual(0, staged_remote_leaf_bytes(
                 remote.children[0], SystemFile(remote.children[0].name, 10, True, is_staging=True)))
 
     def test_mixed_directory_zero_reset_clears_stopped_floor_before_new_lifecycle(self):
@@ -11568,7 +11570,7 @@ class TestModelBuilder(unittest.TestCase):
         m_da = m_d_ch["da"]
         self.assertEqual(None, m_da.eta)
 
-    @patch("controller.model_builder.Extract")
+    @patch("controller.model_row_projection.Extract")
     def test_build_sets_is_extractable(self, mock_extract_module):
         mock_is_archive_fast = mock_extract_module.is_archive_fast
         is_archive_list = []
@@ -13875,7 +13877,7 @@ class TestModelBuilder(unittest.TestCase):
                 "controller.model_builder.opaque_trace_correlation",
                 side_effect=AssertionError("disabled persistence correlation was built"),
         ):
-            self.model_builder._ModelBuilder__record_lifecycle_persist_breadcrumb_for_file_id(
+            self.model_builder._ModelBuilder__render_trace.persist_file(
                 "persist_authority_before", "opaque-file-id", {"state": "default"},
             )
 
@@ -14137,7 +14139,7 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.begin_stop_resume_trace_cycle(30)
         cache_limit = self.model_builder._ModelBuilder__STOP_RESUME_TRACE_SIGNATURE_CACHE_SIZE
         for index in range(cache_limit + 32):
-            self.model_builder._ModelBuilder__trace_cycle_event(
+            self.model_builder._ModelBuilder__render_trace.cycle_event(
                 "arbitration",
                 {
                     "file_id": "churn-{}".format(index),
@@ -14145,13 +14147,13 @@ class TestModelBuilder(unittest.TestCase):
                 },
             )
 
-        cache = self.model_builder._ModelBuilder__stop_resume_trace_last_signatures
+        cache = self.model_builder._ModelBuilder__render_trace.signatures
         self.assertEqual(cache_limit, len(cache))
         self.assertNotIn(("churn-0", "arbitration"), cache)
         self.assertIn(("churn-{}".format(cache_limit + 31), "arbitration"), cache)
         self.assertTrue(self.__trace_entries(collector))
         self.model_builder.clear()
-        self.assertEqual(0, len(self.model_builder._ModelBuilder__stop_resume_trace_last_signatures))
+        self.assertEqual(0, len(self.model_builder._ModelBuilder__render_trace.signatures))
 
     def test_trace_metadata_uses_canonical_path_pair_identity(self):
         remote_file = SystemFile("backup.zip", 1000, False)
@@ -14599,10 +14601,10 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_remote_files(remote_files)
         self.model_builder.set_local_files(local_files)
 
-        recorder = self.model_builder._ModelBuilder__record_lifecycle_persist_breadcrumb
+        recorder = self.model_builder._ModelBuilder__render_trace.persist_row
         with patch.object(
-                self.model_builder,
-                "_ModelBuilder__record_lifecycle_persist_breadcrumb",
+                self.model_builder._ModelBuilder__render_trace,
+                "persist_row",
                 wraps=recorder,
         ) as record:
             model = self.model_builder.build_model()
@@ -14616,10 +14618,10 @@ class TestModelBuilder(unittest.TestCase):
 
         subject_id = ModelFile.build_file_id("stable-0.bin", None)
         self.model_builder.set_downloaded_files({subject_id})
-        recorder = self.model_builder._ModelBuilder__record_lifecycle_persist_breadcrumb
+        recorder = self.model_builder._ModelBuilder__render_trace.persist_row
         with patch.object(
-                self.model_builder,
-                "_ModelBuilder__record_lifecycle_persist_breadcrumb",
+                self.model_builder._ModelBuilder__render_trace,
+                "persist_row",
                 wraps=recorder,
         ) as record:
             self.model_builder.build_model()
@@ -14640,10 +14642,10 @@ class TestModelBuilder(unittest.TestCase):
         final_move_subject_id = ModelFile.build_file_id("stable-1.bin", None)
         self.model_builder.set_downloaded_files(set())
         self.model_builder.set_final_move_succeeded_files({final_move_subject_id})
-        recorder = self.model_builder._ModelBuilder__record_lifecycle_persist_breadcrumb
+        recorder = self.model_builder._ModelBuilder__render_trace.persist_row
         with patch.object(
-                self.model_builder,
-                "_ModelBuilder__record_lifecycle_persist_breadcrumb",
+                self.model_builder._ModelBuilder__render_trace,
+                "persist_row",
                 wraps=recorder,
         ) as record:
             self.model_builder.build_model()
@@ -14662,8 +14664,8 @@ class TestModelBuilder(unittest.TestCase):
                 raise AssertionError("disabled lifecycle recorder enumerated markers")
 
         self.__enable_trace(False)
-        self.model_builder._ModelBuilder__downloaded_files = IterationSentinel()
-        self.model_builder._ModelBuilder__final_move_succeeded_files = IterationSentinel()
+        self.model_builder._ModelBuilder__lifecycle.downloaded = IterationSentinel()
+        self.model_builder._ModelBuilder__lifecycle.finalized = IterationSentinel()
 
         self.assertEqual(set(), self.model_builder.record_lifecycle_candidate_publication(Model(), "full_build"))
         self.model_builder.record_lifecycle_live_publication(Model(), Model(), {"ignored"}, "full_build", "pending")

@@ -7,6 +7,7 @@ import pytest
 
 from controller.effective_local_source import matches_exact_remote_leaf
 from controller.model_builder import ModelBuilder
+from controller.transfer_retention import trusted_final_leaf_bytes
 from controller.scan import LocalScanner
 from model import ModelFile
 from system import SystemFile
@@ -42,7 +43,7 @@ def test_ambiguous_leaf_grants_neither_queue_exclusion_nor_byte_credit(duplicate
     builder.set_local_files([local])
     file_id = ModelFile.build_file_id("bundle", "pair-a")
     assert builder.get_trusted_final_leaf_paths(file_id) == ("safe",)
-    assert ModelBuilder._ModelBuilder__trusted_final_leaf_bytes(remote, local) == 5
+    assert trusted_final_leaf_bytes(remote, local) == 5
 
     emitter = Mock()
     emitter.is_effectively_enabled.return_value = True
@@ -63,7 +64,7 @@ def test_portable_final_inventory_does_not_upgrade_exact_completion_identity():
     builder.set_local_files([local])
     file_id = ModelFile.build_file_id("bundle", "pair-a")
     assert builder.get_trusted_final_leaf_paths(file_id) == ("safe",)
-    assert ModelBuilder._ModelBuilder__trusted_final_leaf_bytes(remote, local) == 5
+    assert trusted_final_leaf_bytes(remote, local) == 5
     assert not matches_exact_remote_leaf(remote_leaf, local_leaf)
 
 
@@ -86,4 +87,4 @@ def test_real_local_scan_normalizes_distinct_names_without_proving_either_leaf(t
     file_id = ModelFile.build_file_id("bundle", "pair-a")
 
     assert builder.get_trusted_final_leaf_paths(file_id) == ("safe",)
-    assert ModelBuilder._ModelBuilder__trusted_final_leaf_bytes(remote, local) == 5
+    assert trusted_final_leaf_bytes(remote, local) == 5

@@ -10,6 +10,7 @@ from controller.model_builder import ModelBuilder
 from lftp import LftpJobStatus, LftpJobStatusParser
 from model import ModelFile
 from system import SystemFile
+from web.serialize.serialize_model import SerializeModel
 
 
 def leaf_status(size, total=100):
@@ -247,3 +248,13 @@ def test_nested_counters_roll_up_until_exact_directory_owner_across_rebuilds(dia
     assert published_bytes(refreshed, peer) == (73, 73, 0, 18, 72)
     assert published_bytes(first, selected) == (34, 34, 0, 8, 72)
     assert_trace(tracer, 33, 9, 4)
+
+    selected_id = file_id(selected, "bundle")
+    peer_id = file_id(peer, "bundle")
+    peer_before = refreshed.get_file(peer_id)
+    scoped = builder.build_active_transfer_roots({selected_id}).model
+    assert scoped.get_file_ids() == {selected_id}
+    row_json = SerializeModel._SerializeModel__model_file_to_json_dict
+    assert row_json(scoped.get_file(selected_id)) == row_json(refreshed.get_file(selected_id))
+    assert refreshed.get_file(peer_id) is peer_before
+    assert published_bytes(refreshed, peer) == (73, 73, 0, 18, 72)
