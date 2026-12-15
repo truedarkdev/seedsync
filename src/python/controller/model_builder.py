@@ -7,6 +7,7 @@ from collections import Counter, OrderedDict, defaultdict, deque
 from copy import copy
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from functools import cache
 from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, MutableMapping, NamedTuple, Optional, Set, Tuple, cast
 import math
 import json
@@ -88,9 +89,13 @@ from .recent_transfer_evidence import (
 )
 from .retained_transfer_progress import (
     _RecentLiveTransferSnapshot, _TransferState, RetainedProgressEviction,
-    LiveTransferObservation, build_retained_transfer_state, coalesce_resumed_progress, completed_snapshot_handoffs,
+    LiveTransferObservation, coalesce_resumed_progress, completed_snapshot_handoffs,
     evict_scoped_transfer_snapshots, normalize_download_progress,
     retained_progress_without_counters, snapshot_matches_job,
+)
+from .root_transfer_selection import (
+    RootTransferAdmission, RootTransferSelection, admit_root_transfer, counterless_transfer, observed_stop,
+    queued_transfer, running_transfer, status_without_observation, stopped_without_status, transfer_without_status,
 )
 from .scan.scanner_process import _record_root_shape_breadcrumb
 from .split_root_progress import (
@@ -3673,8 +3678,11 @@ class ModelBuilder:
             self, file_id: str, root_file_id: Optional[str], snapshot_key: Optional[str],
             snapshot: _RecentLiveTransferSnapshot, remote: Optional[SystemFile], local: Optional[SystemFile],
             *, stopped_floor: bool = False, preserve_when_local_growth_only: bool = False,
+            final_proof: Callable[[], bool] | None = None,
     ) -> Optional[_TransferState]:
-        final_proven = self.__local_transfer_snapshot_is_caught_up(local, remote)
+        final_proven = (
+            final_proof() if final_proof is not None else self.__local_transfer_snapshot_is_caught_up(local, remote)
+        )
         authoritative_stopped_size = local.size if stopped_floor and not final_proven and local is not None \
             and is_authoritative_local_file(local) else None
         state, eviction = retained_progress_without_counters(
@@ -3695,6 +3703,7 @@ class ModelBuilder:
             self, file_id: str, root_file_id: Optional[str], remote: Optional[SystemFile],
             local: Optional[SystemFile], preserve_when_local_growth_only: bool = False,
             lftp_job_id: Optional[int] = None, lftp_job_type: Optional[str] = None,
+            *, final_proof: Callable[[], bool] | None = None,
     ) -> Optional[_TransferState]:
         snapshot_key, snapshot = self.__resolve_retained_stopped_transfer_snapshot(file_id, root_file_id)
         if snapshot is None or snapshot.size_local is None:
@@ -3708,19 +3717,31 @@ class ModelBuilder:
         return self.__retained_snapshot_without_counters(
             file_id, root_file_id, snapshot_key, snapshot, remote, local,
             stopped_floor=True, preserve_when_local_growth_only=preserve_when_local_growth_only,
+            final_proof=final_proof,
         )
 
-    def __get_retained_recent_transfer_state(
-            self, file_id: str, remote: Optional[SystemFile], local: Optional[SystemFile],
+    def __handoff_recent_stop_progress(
+            self, file_id: str, model_root_id: str, remote: Optional[SystemFile], local: Optional[SystemFile],
+            final_proof: Callable[[], bool],
     ) -> Optional[_TransferState]:
-        root_file_id = self.__resolve_root_file_id(file_id, remote, local)
-        snapshot_key, snapshot = self.__resolve_recent_live_transfer_snapshot(file_id, root_file_id)
+        source_root_id = self.__resolve_root_file_id(file_id, remote, local)
+        snapshot_key, snapshot = self.__resolve_recent_live_transfer_snapshot(file_id, source_root_id)
         if snapshot is None:
             return None
         if snapshot.size_local is None:
             self.__recent_live_transfer_snapshots.pop(snapshot_key if snapshot_key is not None else file_id, None)
             return None
-        return self.__retained_snapshot_without_counters(file_id, root_file_id, snapshot_key, snapshot, remote, local)
+        state = self.__retained_snapshot_without_counters(
+            file_id, source_root_id, snapshot_key, snapshot, remote, local, final_proof=final_proof,
+        )
+        if state is not None:
+            if source_root_id != model_root_id:
+                # Legacy rows can be rendered under a different root alias. Rebind that scope explicitly.
+                _, snapshot = self.__resolve_recent_live_transfer_snapshot(file_id, model_root_id)
+            if snapshot is not None:
+                # Keep the recent copy available during status loss and the stopped floor for resume.
+                self.__retained_stopped_transfer_snapshots[file_id] = snapshot
+        return state
 
     @staticmethod
     def __staged_remote_leaf_bytes(
@@ -3755,13 +3776,12 @@ class ModelBuilder:
         )
 
     def __get_stopped_staging_transfer_state_without_live_progress(
-            self,
-            remote: Optional[SystemFile],
-            local: Optional[SystemFile]) -> Optional[_TransferState]:
+            self, remote: Optional[SystemFile], local: Optional[SystemFile], final_proof: Callable[[], bool],
+    ) -> Optional[_TransferState]:
         """Reconstruct stopped directory progress from the current staging scan."""
         if remote is None or local is None or not remote.is_dir or not local.is_dir:
             return None
-        if effective_local_covers_completion(remote, local):
+        if final_proof():
             return None
         staged_bytes = ModelBuilder.__staged_remote_leaf_bytes(remote, local)
         final_bytes = ModelBuilder.__trusted_final_leaf_bytes(remote, local)
@@ -3789,21 +3809,6 @@ class ModelBuilder:
             None,
             None,
         )
-
-    def __promote_recent_live_transfer_snapshot_to_stopped_floor(
-            self,
-            file_id: str,
-            root_file_id: Optional[str]) -> None:
-        _, snapshot = self.__resolve_recent_live_transfer_snapshot(
-            file_id,
-            root_file_id
-        )
-        if snapshot is None:
-            return
-        # Keep the recent-live copy available for the existing no-status
-        # resume window; the retained copy provides the stopped floor once a
-        # queued or running status returns.
-        self.__retained_stopped_transfer_snapshots[file_id] = snapshot
 
     def set_active_files(self, active_files: List[SystemFile]) -> None:
         started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_ACTIVE_FILES)
@@ -6888,27 +6893,17 @@ class ModelBuilder:
             observation = None
             if status is not None and status.state == LftpJobStatus.State.RUNNING:
                 observation = LiveTransferObservation(status, status.file_id, self.__transfer_state(status.total_transfer_state))
-            (
-                current_transfer_state,
-                recent_transfer_state,
-                retained_transfer_state,
-                raw_current_transfer_state,
-                arbitration_source,
-            ) = self.__resolve_root_transfer_state(
-                file_id,
-                model_file,
-                remote,
-                local,
-                status,
-                is_stopped,
-                observation,
+            transfer = self.__resolve_root_transfer_state(
+                file_id, model_file.file_id if is_stopped else file_id, remote, local,
+                status, observation, is_stopped=is_stopped,
             )
+            model_file.state = transfer.state
             root_transfer = self.__fill_model_file(
                 model_file,
                 remote,
                 local,
-                current_transfer_state or recent_transfer_state or retained_transfer_state,
-                live_observation=observation if current_transfer_state is not None else None,
+                transfer.displayed,
+                live_observation=observation if transfer.current is not None else None,
                 file_id=file_id,
                 build_local_predicate_cache=build_local_predicate_cache,
             )
@@ -6942,14 +6937,13 @@ class ModelBuilder:
             elif initial_root_state == ModelFile.State.DEFAULT:
                 completion = idle_completion(
                     remote, local, rendered_children.completion,
-                    retained_stop=is_stopped and retained_transfer_state is not None,
+                    retained_stop=is_stopped and transfer.retained is not None,
                     downloaded_marker=(remote is None and self.__downloaded_files is not None
                                        and model_file.file_id in self.__downloaded_files),
                     verify_split=self.__trees_have_verified_complete_remote_identity,
                 )
             completion_source = self.__apply_root_completion(file_id, model_file, status, completion)
-            if completion_source is not None:
-                arbitration_source = completion_source
+            arbitration_source = completion_source if completion_source is not None else transfer.source
             if mixed_root_trace_enabled and initial_root_state in (
                     ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING, ModelFile.State.QUEUED,
             ):
@@ -6983,7 +6977,7 @@ class ModelBuilder:
                 model_file.transferred_size = remote.size
                 model_file.download_progress = 100
             if isinstance(status, SavedFolderQueueStatus) and not is_stopped:
-                if retained_transfer_state is None:
+                if transfer.retained is None:
                     model_file.transferred_size = None
                     model_file.download_progress = None
             else:
@@ -7040,14 +7034,13 @@ class ModelBuilder:
                         is_stopped,
                         model_file.complete_local_coverage,
                         effective_tree_proof,
-                        status is not None or current_transfer_state is not None or
-                        recent_transfer_state is not None or retained_transfer_state is not None,
+                        status is not None or transfer.displayed is not None,
                         self.__state_category(model_file),
                     )
             model_file.is_stoppable = self.__is_stoppable_model_file(
                 model_file,
                 local,
-                current_transfer_state,
+                transfer.current,
                 status,
             )
 
@@ -7089,7 +7082,7 @@ class ModelBuilder:
                     model_file_id in self.__active_file_ids,
                     ModelBuilder.__summarize_local_freshness(local),
                     status,
-                    raw_current_transfer_state,
+                    transfer.projected,
                     arbitration_source,
                     rendered_children.inherited_remote_queued_count,
                 )
@@ -7105,7 +7098,7 @@ class ModelBuilder:
                         model_file.file_id in self.__active_file_ids,
                         ModelBuilder.__summarize_local_freshness(local),
                         status,
-                        raw_current_transfer_state,
+                        transfer.projected,
                         arbitration_source
                     )
                 except Exception:
@@ -7184,156 +7177,94 @@ class ModelBuilder:
         return model
 
     def __resolve_root_transfer_state(
-        self,
-        file_id: str,
-        model_file: ModelFile,
-        remote: Optional[SystemFile],
-        local: Optional[SystemFile],
-        status: Optional[LftpJobStatus],
-        is_stopped: bool,
-        observation: LiveTransferObservation | None,
-    ) -> Tuple[
-        Optional[_TransferState],
-        Optional[_TransferState],
-        Optional[_TransferState],
-        Optional[_TransferState],
-        str
-    ]:
-        # set the file state
-        # for now we only set to Queued or Downloading
-        # later after all children are built, we can set to Downloaded after performing a check
-        recent_transfer_state = None
-        retained_transfer_state = None
-        arbitration_source = "scan_only"
-        raw_current_transfer_state = None
+            self, file_id: str, model_root_id: str, remote: Optional[SystemFile], local: Optional[SystemFile],
+            status: Optional[LftpJobStatus], observation: LiveTransferObservation | None, *, is_stopped: bool,
+    ) -> RootTransferSelection:
+        projected = None
         if observation is not None:
-            raw_current_transfer_state = self.__split_running_transfer_state(
+            current = self.__split_running_transfer_state(
                 file_id, observation.status, remote, local, observation.raw,
             )
-            raw_current_transfer_state = self.__apply_persisted_display_progress_floor(
-                file_id, raw_current_transfer_state, observation.raw, remote, local, observation.status,
+            projected = self.__apply_persisted_display_progress_floor(
+                file_id, current, observation.raw, remote, local, observation.status,
             )
-        current_transfer_state = raw_current_transfer_state if not is_stopped else None
-        counterless_current_transfer_state = None
-        if current_transfer_state is not None and \
-                current_transfer_state.size_local is None and \
-                current_transfer_state.percent_local is None:
-            # A status row with only target/lifecycle data is not a usable
-            # counter publication. Keep its speed/ETA available as a
-            # best-effort status detail, but let the same-job recent snapshot
-            # own the displayed bytes/progress during the handoff below.
-            counterless_current_transfer_state = current_transfer_state
-            current_transfer_state = None
-        if is_stopped and observation is not None and raw_current_transfer_state is not None:
-            retained_transfer_state = build_retained_transfer_state(
-                raw_current_transfer_state.size_local,
-                remote.size if remote else None,
-                raw_current_transfer_state.percent_local
-            )
+        admission = admit_root_transfer(status, projected, explicitly_stopped=is_stopped)
+
+        if admission is RootTransferAdmission.STOPPED_NO_STATUS:
+            return self.__read_stopped_root_after_status_loss(file_id, model_root_id, remote, local)
+        if admission is RootTransferAdmission.NO_STATUS:
+            return transfer_without_status(self.__get_recent_live_transfer_state(file_id, remote, local))
+
+        if admission is RootTransferAdmission.STOPPED_OBSERVED:
+            assert observation is not None and projected is not None
+            selection = observed_stop(projected, remote.size if remote is not None else None)
             snapshot = (
-                model_file.file_id, observation.file_id, raw_current_transfer_state, observation.raw,
+                model_root_id, observation.file_id, projected, observation.raw,
                 observation.status.id, observation.status.type.value,
             )
             self.__store_recent_live_transfer_snapshot(*snapshot, merge_matching_subset_floor=False)
             self.__store_retained_stopped_transfer_snapshot(*snapshot)
-            arbitration_source = "retained_stopped_snapshot_from_live_status"
-        elif observation is not None and current_transfer_state is not None:
-            current_transfer_state = self.__coalesce_retained_stopped_transfer_state(
-                file_id, observation.file_id, remote, current_transfer_state, observation.raw,
+            return selection
+        if admission is RootTransferAdmission.RUNNING:
+            assert observation is not None and projected is not None
+            current = self.__coalesce_retained_stopped_transfer_state(
+                file_id, observation.file_id, remote, projected, observation.raw,
                 observation.status.id, observation.status.type,
             )
-            arbitration_source = "live_status"
-            if current_transfer_state != raw_current_transfer_state:
-                arbitration_source = "live_status_coalesced_with_retained_floor"
-        elif status is not None:
-            retained_transfer_state = self.__get_retained_stopped_transfer_state_without_live_progress(
-                file_id,
-                status.file_id,
-                remote,
-                local,
-                preserve_when_local_growth_only=is_stopped,
-                lftp_job_id=status.id,
-                lftp_job_type=status.type.value,
-            )
-            arbitration_source = "retained_stopped_snapshot_without_live_progress" \
-                if retained_transfer_state is not None else \
-                "suppressed_stopped_live_status" if is_stopped else "live_status_without_transfer_state"
-        if current_transfer_state is None and observation is not None and not is_stopped:
-            # A target-bearing RUNNING status can briefly publish no usable
-            # root counters while its completion/scan handoff is in flight.
-            # Reuse the Builder-owned snapshot only for the same LFTP job;
-            # replacement identities must fail closed rather than inherit an
-            # older lifecycle's progress.
+            return running_transfer(projected, current)
+
+        # A status without usable counters first checks the exact job's retained floor.
+        # This also retires stale records before a recent or startup candidate wins.
+        assert status is not None
+        retained = self.__get_retained_stopped_transfer_state_without_live_progress(
+            file_id, status.file_id, remote, local, preserve_when_local_growth_only=is_stopped,
+            lftp_job_id=status.id, lftp_job_type=status.type.value,
+        )
+        if admission is RootTransferAdmission.COUNTERLESS:
+            assert projected is not None
             recent = self.__get_recent_live_transfer_state(file_id, remote, local, observation=observation)
-            if recent is not None:
-                recent_transfer_state = recent.transfer
-                if recent.newer_job:
-                    # A trailing counterless poll leaves the newer projection stoppable.
-                    current_transfer_state = recent_transfer_state
-                arbitration_source = "recent_live_snapshot_with_live_status"
-            elif counterless_current_transfer_state is not None:
-                current_transfer_state = counterless_current_transfer_state
-                arbitration_source = "live_status_without_transfer_counters"
-        if current_transfer_state is None and status is None and not is_stopped:
-            recent = self.__get_recent_live_transfer_state(file_id, remote, local)
-            if recent is not None:
-                recent_transfer_state = recent.transfer
-                arbitration_source = "recent_live_snapshot"
-        if retained_transfer_state is None and status is None and is_stopped:
-            retained_transfer_state = self.__get_retained_stopped_transfer_state_without_live_progress(
-                file_id,
-                model_file.file_id,
-                remote,
-                local,
-                preserve_when_local_growth_only=True
-            )
-            if retained_transfer_state is not None:
-                arbitration_source = "retained_stopped_snapshot"
-        if retained_transfer_state is None and status is None and is_stopped:
-            retained_transfer_state = self.__get_retained_recent_transfer_state(file_id, remote, local)
-            if retained_transfer_state is not None:
-                self.__promote_recent_live_transfer_snapshot_to_stopped_floor(
-                    file_id,
-                    model_file.file_id
+            return counterless_transfer(projected, recent, retained)
+        if admission is RootTransferAdmission.QUEUED:
+            self.__evict_recent_live_transfer_snapshots(status.file_id)
+            return queued_transfer(retained, self.__queued_root_progress(file_id, remote, status, retained))
+        return status_without_observation(retained, stopped=is_stopped)
+
+    def __queued_root_progress(
+            self, file_id: str, remote: Optional[SystemFile], status: LftpJobStatus,
+            retained: Optional[_TransferState],
+    ) -> Optional[_TransferState]:
+        collided = file_id in self.__cached_staging_collision_coverage
+        if isinstance(status, SavedFolderQueueStatus):
+            progress = status.progress
+            if (progress is not None and remote is progress.request.source.source and not collided
+                    and (status.path_pair_id is not None or self.__local_file(file_id) is progress.local)):
+                return transfer_with_root_bytes(
+                    _TransferState(None, None, None, None, None), remote.size,
+                    progress.stage_bytes + progress.final_bytes,
                 )
-                arbitration_source = "retained_recent_live_snapshot"
-        if retained_transfer_state is None and status is None and is_stopped:
-            retained_transfer_state = self.__get_stopped_staging_transfer_state_without_live_progress(
-                remote, local
+            return None
+        resumed = self.__startup_folder_progress.get(file_id)
+        if resumed is not None and resumed.matches_source(remote) and status.type == LftpJobStatus.Type.MIRROR:
+            return transfer_with_root_bytes(
+                _TransferState(None, None, None, None, None), remote.size,
+                resumed.stage_bytes + (0 if collided else resumed.queued_final_bytes),
             )
-            if retained_transfer_state is not None:
-                arbitration_source = "derived_stopped_staging_scan"
-        if status and not is_stopped:
-            model_file.state = ModelFile.State.QUEUED if status.state == LftpJobStatus.State.QUEUED \
-                               else ModelFile.State.DOWNLOADING
-            if status.state == LftpJobStatus.State.QUEUED:
-                self.__evict_recent_live_transfer_snapshots(status.file_id)
-                resumed = self.__startup_folder_progress.get(file_id)
-                if isinstance(status, SavedFolderQueueStatus):
-                    progress = status.progress
-                    retained_transfer_state = None
-                    if (progress is not None and remote is progress.request.source.source
-                            and file_id not in self.__cached_staging_collision_coverage
-                            and (status.path_pair_id is not None or self.__local_file(file_id) is progress.local)):
-                        retained_transfer_state = transfer_with_root_bytes(
-                            _TransferState(None, None, None, None, None), remote.size,
-                            progress.stage_bytes + progress.final_bytes,
-                        )
-                elif resumed is not None and resumed.matches_source(remote) and status.type == LftpJobStatus.Type.MIRROR:
-                    final_bytes = resumed.queued_final_bytes if file_id not in self.__cached_staging_collision_coverage else 0
-                    retained_transfer_state = transfer_with_root_bytes(
-                        _TransferState(None, None, None, None, None), remote.size, resumed.stage_bytes + final_bytes,
-                    )
-                if arbitration_source == "scan_only":
-                    arbitration_source = "live_status_queued"
-        elif recent_transfer_state:
-            model_file.state = ModelFile.State.DOWNLOADING
-        return (
-            current_transfer_state,
-            recent_transfer_state,
-            retained_transfer_state,
-            raw_current_transfer_state,
-            arbitration_source,
+        return retained
+
+    def __read_stopped_root_after_status_loss(
+            self, file_id: str, model_root_id: str, remote: Optional[SystemFile], local: Optional[SystemFile],
+    ) -> RootTransferSelection:
+        @cache
+        def final_proven() -> bool:
+            return self.__local_transfer_snapshot_is_caught_up(local, remote)
+
+        return stopped_without_status(
+            lambda: self.__get_retained_stopped_transfer_state_without_live_progress(
+                file_id, model_root_id, remote, local,
+                preserve_when_local_growth_only=True, final_proof=final_proven,
+            ),
+            lambda: self.__handoff_recent_stop_progress(file_id, model_root_id, remote, local, final_proven),
+            lambda: self.__get_stopped_staging_transfer_state_without_live_progress(remote, local, final_proven),
         )
 
     def __build_children(
