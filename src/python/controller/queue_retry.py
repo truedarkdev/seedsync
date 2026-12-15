@@ -12,6 +12,8 @@ import time
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
+    from model import ModelFile
+
     from .collision_claim import CollisionClaim
     from .queue_collision import CollisionLeafTrace, QueueCollisionBatch
     from .queue_admission import QueueStagingPlan
@@ -298,6 +300,20 @@ class DeferredQueueOwner(Mapping[str, DeferredQueueIntent]):
 
     def retain(self, intent: DeferredQueueIntent) -> None:
         self._intents[intent.file_id] = intent
+
+    def park_scan(
+            self, command: Command, file: ModelFile, intent: DeferredQueueIntent | None = None, *, stopped: bool = False,
+            stage_wait: StagingQueueScanWait | None = None, timeout: float = 0,
+    ) -> DeferredQueueIntent:
+        """Keep the initial carrier and its deadline, or make a new scoped Stage wait."""
+        if intent is not None:
+            return intent
+        intent = DeferredQueueIntent(command, file.file_id, file.path_pair_id, stage_wait,
+                                     phase="initial_rescan", stop_marker_at_defer=stopped)
+        if stage_wait is not None:
+            intent.accept_scan_request("initial_rescan", timeout, hard_at=command.queue_deadline_monotonic)
+        self.retain(intent)
+        return intent
 
     def claim(self, intent: DeferredQueueIntent) -> bool:
         return (not intent.stop_requested and not intent.failure_notified and

@@ -867,6 +867,96 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_guarded_queue_waits_for_current_periodic_local_scan(self):
         self._exercise_guarded_queue_during_local_scan("queue")
 
+    def test_authenticated_initial_queue_joins_held_scan_without_blocking_a_peer(self):
+        name, leaf = "initial-wait-folder", "transfer.bin"
+        pair, peer = self.movies_pair_id, self.tv_pair_id
+        selected_id, peer_id = (ModelFile.build_file_id(name, scope) for scope in (pair, peer))
+        selected_size, peer_size = 3 * 1024 * 1024, 2 * 1024 * 1024
+        for root, size in ((self.remote_movies, selected_size), (self.remote_tv, peer_size)):
+            folder = Path(root, name)
+            folder.mkdir()
+            self._write_file(folder, leaf, size)
+            self._allow_group_access(root)
+        # A present Final namespace rules out the exact missing-root shortcut.
+        Path(self.local_movies, name).mkdir()
+        self.context.config.controller.interval_ms_local_scan = 10_000
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.lftp.num_max_parallel_downloads = 2
+        self._start_controller()
+        controller = self.controller
+        self._process_until(lambda: all(controller.is_path_pair_reconciled(scope) for scope in (pair, peer)),
+                            "Both Queue scopes must start reconciled")
+        scanner = controller._Controller__local_scan_process
+        native_scanner = scanner._ScannerProcess__scanner
+        scan = native_scanner.scan
+        held, release = Event(), Event()
+        app = self._authenticated_delete_app()
+        native_queue = Lftp.queue
+        sends = []
+
+        def hold_selected_scan():
+            if not held.is_set() and scanner._ScannerProcess__inline_scan_target_path_pair_ids == {pair}:
+                held.set()
+                self.assertTrue(release.wait(10))
+            return scan()
+
+        def observe_send(backend, target, is_dir, **kwargs):
+            if target == name:
+                sends.append(kwargs["remote_base_dir_path"])
+            return native_queue(backend, target, is_dir, **kwargs)
+
+        def queue(scope, file_id):
+            query = urlencode({"file_id": file_id, "path_pair_id": scope})
+            return app.post(f"/server/command/queue/{name}?{query}", expect_errors=True)
+
+        def peer_is_growing():
+            records = controller.get_model_root_updates(peer, [peer_id])["records"]
+            return records and 0 < (records[0]["transferred_size"] or 0) < peer_size
+
+        with patch.object(native_scanner, "scan", hold_selected_scan), patch.object(Lftp, "queue", observe_send), \
+                ThreadPoolExecutor(max_workers=3) as requests:
+            try:
+                scanner.prioritize_scan(pair, require_successor=True)
+                self.assertTrue(held.wait(3), "The selected native Local scan did not enter")
+                token = scanner.current_targeted_scan_token(pair)
+                self.assertIsNotNone(token)
+                # Model the selected pair losing its earlier aggregate publication. The actual
+                # in-flight targeted generation must provide the replacement evidence.
+                with controller._Controller__model_lock:
+                    controller._Controller__reconciled_local_path_pair_ids.discard(pair)
+                selected = requests.submit(queue, pair, selected_id)
+                intents = controller._Controller__deferred_queue_intents
+                self._process_until(lambda: selected.done() or selected_id in intents, "Queue did not park for scan")
+                self.assertFalse(selected.done())
+                carrier = intents[selected_id]
+                self.assertEqual("initial_rescan", carrier.phase)
+                self.assertIsNone(carrier.staging_scan_wait)
+                self.assertEqual(token, carrier.joined_rescan_tokens["local"])
+                duplicate = requests.submit(queue, pair, selected_id)
+                unselected = requests.submit(queue, peer, peer_id)
+                self._process_until(lambda: unselected.done() and len(carrier.command.callbacks) == 2,
+                                    "Peer admission or duplicate coalescing waited for the selected scan")
+                self.assertIs(carrier, intents[selected_id])
+                self.assertEqual(200, unselected.result().status_int)
+                self._process_until(peer_is_growing, "Peer did not publish progress while Local scan was held")
+                self.assertEqual([self.remote_tv], sends)
+                self.assertFalse(selected.done() or duplicate.done())
+            finally:
+                release.set()
+
+            self._process_until(lambda: selected.done() and duplicate.done(), "Selected Queue did not join the scan")
+            self.assertEqual([200, 200], [selected.result().status_int, duplicate.result().status_int])
+            replay = requests.submit(queue, pair, selected_id)
+            self._process_until(replay.done, "Idempotent Queue did not settle")
+            self.assertEqual(200, replay.result().status_int)
+            self.assertEqual([self.remote_tv, self.remote_movies], sends)
+
+            selected_final, peer_final = (Path(local, name, leaf) for local in (self.local_movies, self.local_tv))
+            self._process_until(lambda: selected_final.is_file() and peer_final.is_file(), "The Queues did not reach Final")
+            self.assertEqual(bytes([255]) * selected_size, selected_final.read_bytes())
+            self.assertEqual(bytes([255]) * peer_size, peer_final.read_bytes())
+
     def test_guarded_queue_survives_unrelated_remote_folder_change(self):
         self._exercise_guarded_queue_during_local_scan("peer_change")
 

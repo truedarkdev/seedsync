@@ -84,6 +84,40 @@ def test_queue_rejoins_the_initial_scan_only_after_fresh_evidence_and_no_private
     bind_stop.assert_not_called()
 
 
+def test_idempotent_queue_rechecks_a_replaced_claim_before_restoring(tmp_path):
+    work = CollisionWork(Mock(), logging.getLogger("test"))
+    folder = ModelFile("selected", True)
+    folder.path_pair_id = "pair"
+    stage, final = tmp_path / "stage", tmp_path / "final"
+    paths = (stage, final, stage / folder.name, final / folder.name)
+    paths[2].mkdir(parents=True)
+    paths[3].mkdir(parents=True)
+    source, destination = paths[2] / "leaf", paths[3] / "leaf"
+    source.write_bytes(b"first claim")
+    destination.write_bytes(b"first claim")
+    claim = collision_claim.begin_comparison(str(source), str(destination), folder.path_pair_id, folder.file_id,
+                                             None, None, None, work.logger)
+    work.claim = claim
+    resolve = Mock(return_value=tuple(map(str, paths)))
+    command = Command(Command.Action.QUEUE, folder.file_id)
+    intent, bound = work.idempotent_queue_claim(command, folder, True, resolve)
+    assert intent is not None and intent.stop_marker_at_defer
+    assert bound is not None and bound.claim is claim
+    resolve.assert_called_once_with(folder.name, folder.path_pair_id)
+
+    replacement = claim._replace(destination=str(final / "other" / "leaf"))
+    work.claim = replacement
+    try:
+        with patch.object(work, "request_restore", wraps=work.request_restore) as restore:
+            assert work.restore_queue(intent, resolve, bound=bound) is DeferredQueueRetirement.RETIRED
+        restore.assert_not_called()
+        assert resolve.call_count == 2 and work.claim is replacement
+        assert Path(claim.private).read_bytes() == b"first claim" and not source.exists()
+    finally:
+        work.clear()
+        claim.restore_cancelled()
+
+
 @pytest.mark.parametrize("interrupt", ["settle", "shutdown"])
 def test_claim_io_does_not_hold_state_lock_or_lose_private_file(tmp_path, interrupt):
     source, target = tmp_path / "source", tmp_path / "target"

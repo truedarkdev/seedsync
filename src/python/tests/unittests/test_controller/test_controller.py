@@ -51,7 +51,7 @@ from controller.extract import ExtractRequest, ExtractStatus
 from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll, lftp_executor_exception_family
 from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
-from controller.queue_admission import QueueAdmission, QueueCollisionObservation, QueueStagingPlan
+from controller.queue_admission import QueueCollisionObservation, QueueStagingPlan
 from controller.queue_dispatch_registry import (
     PendingFinalFolderQueue, QueueDispatchRegistry,
 )
@@ -9220,10 +9220,14 @@ class TestController(unittest.TestCase):
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         command.add_callback(callback)
         self.controller._collisions.request_restore = MagicMock(return_value=Future())
+        resolve = self.controller._Controller__resolve_safe_final_move_paths
 
         try:
             self.controller.queue_command(command)
-            self.controller._Controller__process_commands()
+            with patch.object(self.controller, "_Controller__resolve_safe_final_move_paths", wraps=resolve) as paths:
+                self.controller._Controller__process_commands()
+
+            paths.assert_called_once_with(file.full_path, file.path_pair_id)
 
             self.controller._Controller__lftp.queue.assert_not_called()
             callback.on_success.assert_not_called()
@@ -19849,7 +19853,10 @@ class TestController(unittest.TestCase):
         duplicate_command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         duplicate_command.add_callback(duplicate_callback)
         self.controller.queue_command(duplicate_command)
-        self.controller._Controller__process_commands()
+        with patch.object(self.controller, "_Controller__has_pending_completion_transaction", wraps=
+                          self.controller._Controller__has_pending_completion_transaction) as completion:
+            self.controller._Controller__process_commands()
+        completion.assert_not_called()
 
         self.controller._Controller__scan_authority_tokens = {
             "local": {"pair-a": ("local-test-session", 1)},
@@ -19891,7 +19898,7 @@ class TestController(unittest.TestCase):
         frozen = Controller.Command(Controller.Command.Action.QUEUE, peer.file_id, origin="auto_queue")
         plan = QueueStagingPlan(SystemFile(file.name, 0, True), (), None)
         wait = _StagingQueueScanWait(plan, ("/other", "/final", "/stage"), (), ("scan", 1))
-        QueueAdmission.defer_scan(intents, frozen, peer, stage_wait=wait, timeout=controller._initial_rescan_timeout_seconds())
+        intents.park_scan(frozen, peer, stage_wait=wait, timeout=controller._initial_rescan_timeout_seconds())
         controller._Controller__model.get_file.side_effect = {file.file_id: file, peer.file_id: peer}.__getitem__
 
         ordinary_callback = MagicMock()
@@ -20138,7 +20145,7 @@ class TestController(unittest.TestCase):
         command.queue_deadline_monotonic = 0.0
         plan = QueueStagingPlan(SystemFile(file.name, 0, True), (), None)
         wait = _StagingQueueScanWait(plan, ("/remote", "/final", "/stage"), (), ("scan", 1))
-        QueueAdmission.defer_scan(controller._Controller__deferred_queue_intents, command, file,
+        controller._Controller__deferred_queue_intents.park_scan(command, file,
                                   stage_wait=wait, timeout=controller._initial_rescan_timeout_seconds())
         for queued in (command, waiter, peer, waiter):
             controller.queue_command(queued)

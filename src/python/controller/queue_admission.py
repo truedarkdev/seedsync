@@ -174,15 +174,18 @@ class QueueAdmission:
         return intent.join_waiter(command, promote_manual=True) if intent is not None else DeferredQueueWaiter.OWNER
 
     @classmethod
-    def select(cls, file: ModelFile, intent: DeferredQueueIntent | None, ownership: QueueOwnership, *, saved_folder: bool,
-               read_directory: Callable[[], tuple[bool, bool]], read_collision: Callable[[], QueueCollisionObservation],
+    def select(cls, file: ModelFile, intent: DeferredQueueIntent | None, ownership: QueueOwnership, builder: ModelBuilder, *,
+               saved_folder: bool, read_directory: Callable[[], tuple[bool, bool]],
+               active_comparison: Callable[[], bool],
                ) -> QueueAdmission:
-        if intent is not None and intent.staging_scan_wait is not None:
-            collision = read_collision()
-        else:
-            collision = (QueueCollisionObservation("absent", verified_file_id=file.file_id)
-                         if saved_folder else QueueCollisionObservation())
+        staging = intent is not None and intent.staging_scan_wait is not None
+        collision = (observe_queue_collision(file.file_id, builder, name=file.full_path, pair_id=file.path_pair_id) if staging
+                     else QueueCollisionObservation("absent", verified_file_id=file.file_id) if saved_folder
+                     else QueueCollisionObservation())
         route, local_proof = ownership.plan(file, read_directory)
+        if staging and (route is not QueueRoute.COLLISION_PREFLIGHT or ownership.stop_boundary
+                        or collision.state != "absent" or active_comparison()):
+            route = QueueRoute.STAGING_CHANGED
         return cls(intent, ownership, route, local_proof, collision)
 
     @property
@@ -192,26 +195,6 @@ class QueueAdmission:
     @property
     def collision_intent(self) -> DeferredQueueIntent | None:
         return None if self.staging_owner is not None else self.intent
-
-    def route_after_stage_check(self, active_comparison: Callable[[], bool]) -> QueueRoute:
-        if self.staging_owner is not None and (self.route is not QueueRoute.COLLISION_PREFLIGHT
-                or self.ownership.stop_boundary or self.collision.state != "absent" or active_comparison()):
-            return QueueRoute.STAGING_CHANGED
-        return self.route
-
-    @staticmethod
-    def defer_scan(
-            intents: DeferredQueueOwner, command: Command, file: ModelFile, intent: DeferredQueueIntent | None = None, *,
-            stopped: bool = False, stage_wait: StagingQueueScanWait | None = None, timeout: float = 0,
-    ) -> DeferredQueueIntent:
-        if intent is not None:
-            return intent
-        intent = DeferredQueueIntent(command, file.file_id, file.path_pair_id, stage_wait,
-                                     phase="initial_rescan", stop_marker_at_defer=stopped)
-        if stage_wait is not None:
-            intent.accept_scan_request("initial_rescan", timeout, hard_at=command.queue_deadline_monotonic)
-        intents.retain(intent)
-        return intent
 
     def complete_preflight(
             self, result: QueueCollisionCheck, command: Command, file_id: str, intents: DeferredQueueOwner,

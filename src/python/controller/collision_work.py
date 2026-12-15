@@ -155,6 +155,11 @@ class QueueClaimAccess(NamedTuple):
     reason: str = "collision_claim_identity_unknown"
 
 
+class QueueClaimBinding(NamedTuple):
+    intent: DeferredQueueIntent
+    claim: CollisionClaim
+
+
 class CollisionWork:
     def __init__(self, wake: Callable[[], None], logger: Logger) -> None:
         self.wake = wake
@@ -253,14 +258,28 @@ class CollisionWork:
         except Exception:
             return False
 
-    def restore_queue(self, intent: DeferredQueueIntent, resolve_paths: _ResolveCollisionPaths) -> DeferredQueueRetirement:
+    def idempotent_queue_claim(
+            self, command: Command, file: ModelFile, stopped: bool, resolve_paths: _ResolveCollisionPaths,
+    ) -> tuple[DeferredQueueIntent | None, QueueClaimBinding | None]:
+        """Keep exact or ambiguous private custody on an already-accepted Queue."""
+        claim = self.claim
+        if claim is None and not self.comparing():
+            return None, None
+        intent = DeferredQueueIntent(command, file.file_id, file.path_pair_id, stop_marker_at_defer=stopped)
+        matched = self.match_queue_claim(intent, resolve_paths)
+        if matched is False:
+            return None, None
+        return intent, QueueClaimBinding(intent, claim) if matched and claim is not None and claim is self.claim else None
+
+    def restore_queue(self, intent: DeferredQueueIntent, resolve_paths: _ResolveCollisionPaths, *,
+                      bound: QueueClaimBinding | None = None) -> DeferredQueueRetirement:
         """Settle only the selected Queue's preparation or exact collision claim."""
         preparation = self.preparation
         if preparation is not None and isinstance(preparation.intent, DeferredQueueIntent) and preparation.intent.file_id == intent.file_id:
             preparation.cancelled.set()
             return DeferredQueueRetirement.RESTORING
         claim = self.claim
-        matched = self.match_queue_claim(intent, resolve_paths)
+        matched = True if bound is not None and bound.intent is intent and bound.claim is claim else self.match_queue_claim(intent, resolve_paths)
         if matched is True:
             if claim is None:
                 matched = self.claim is not None

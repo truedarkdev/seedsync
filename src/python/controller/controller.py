@@ -36,7 +36,7 @@ from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.publication import stamp_scan_authority_snapshot
 from . import collision_claim, directory_merge, retirement_journal
 from .collision_work import (
-    CollisionReadError, CollisionWork, CollisionPreparation, PendingSettlement, QueueCollisionTerminal, RetryFirstClaim,
+    CollisionReadError, CollisionWork, CollisionPreparation, PendingSettlement, QueueClaimBinding, QueueCollisionTerminal, RetryFirstClaim,
 )
 from .collision_claim import CollisionClaim
 from .retry_claim import observe_retry_claim
@@ -6259,11 +6259,13 @@ class Controller:
 
     def __retire_deferred_queue_intent(
             self, intent: DeferredQueueIntent | None, reason: str, error_code: int = 409, *, reply: bool = False,
+            bound_claim: QueueClaimBinding | None = None,
     ) -> DeferredQueueRetirement:
         if intent is None:
             return DeferredQueueRetirement.RETIRED
         retirement = self.__deferred_queue_intents.retire(
-            intent, reason, error_code, partial(self._collisions.restore_queue, resolve_paths=self.__resolve_safe_final_move_paths),
+            intent, reason, error_code, partial(self._collisions.restore_queue, resolve_paths=self.__resolve_safe_final_move_paths,
+                                               bound=bound_claim),
         )
         if retirement is not DeferredQueueRetirement.RETIRED:
             return retirement
@@ -7620,24 +7622,14 @@ class Controller:
             ownership: QueueOwnership, *, stopped_marked: bool, trace_origin: str,
             fail: Callable[[Command, str, int, ModelFile | None], None],
     ) -> None:
-        if deferred_queue_intent is None and (
-                self._collisions.claim is not None or
-                self._collisions.comparison is not None
-        ):
-            candidate_intent = DeferredQueueIntent(
-                command,
-                file.file_id,
-                file.path_pair_id,
-                stop_marker_at_defer=stopped_marked,
+        bound = None
+        if deferred_queue_intent is None:
+            deferred_queue_intent, bound = self._collisions.idempotent_queue_claim(
+                command, file, stopped_marked, self.__resolve_safe_final_move_paths,
             )
-            claim_match = self._collisions.match_queue_claim(candidate_intent, self.__resolve_safe_final_move_paths)
-            if claim_match is not False:
-                # Preserve an exact or ambiguous owner claim as a
-                # terminal intent; only a known different owner
-                # may pass through this idempotent no-op branch.
-                self.__deferred_queue_intents.retain(candidate_intent)
-                deferred_queue_intent = candidate_intent
-        retired = self.__retire_deferred_queue_intent(deferred_queue_intent, "idempotent_queue")
+            if deferred_queue_intent is not None:
+                self.__deferred_queue_intents.retain(deferred_queue_intent)
+        retired = self.__retire_deferred_queue_intent(deferred_queue_intent, "idempotent_queue", bound_claim=bound)
         if retired is not DeferredQueueRetirement.RETIRED:
             # An idempotent Queue must not clear Stop or report
             # success while its exact collision claim remains
@@ -7686,8 +7678,8 @@ class Controller:
         )
 
     def __defer_queue_initial_scan(
-            self, command: Command, file: ModelFile, deferred_queue_intent: DeferredQueueIntent | None,
-            *, stopped_marked: bool, local_root_proven: bool,
+            self, command: Command, file: ModelFile, intent: DeferredQueueIntent | None, *,
+            stopped_marked: bool, local_root_proven: bool,
     ) -> None:
         # Keep ownership of the callbacks while the targeted two-sided scan
         # establishes a trustworthy local and remote model boundary.
@@ -7698,13 +7690,9 @@ class Controller:
             "queue_final_decision",
             lambda: self.__queue_scan_defer_details(file, local_root_proven),
         )
-        deferred_queue_intent = QueueAdmission.defer_scan(
-            self.__deferred_queue_intents, command, file, deferred_queue_intent, stopped=stopped_marked,
-        )
-        if not deferred_queue_intent.rescan_requested and not self.__queue_scoped_rescan(
-                deferred_queue_intent, phase="initial_rescan",
-        ):
-            self.__retire_deferred_queue_intent(deferred_queue_intent, "scoped_rescan_request_failed", reply=True)
+        intent = self.__deferred_queue_intents.park_scan(command, file, intent, stopped=stopped_marked)
+        if not self.__queue_scoped_rescan(intent, phase="initial_rescan"):
+            self.__retire_deferred_queue_intent(intent, "scoped_rescan_request_failed", reply=True)
             return
         self.__trace_queue_without_transport(file, "deferred", "pending", reason="initial_scan_authority_pending")
 
@@ -7805,7 +7793,6 @@ class Controller:
                 return None
             folder_resume_progress = proof
 
-        startup_recovery_owns_request = file.file_id in self.__startup_recovery_owners
         if self.__startup_recovery_owners.conflicts(file.file_id, file.full_path, file.path_pair_id):
             fail(command, "Transfer is still pending or active; Queue was rejected", 409, file)
             return None
@@ -7828,7 +7815,6 @@ class Controller:
             )
             return None
 
-        pending_completion_recovery = self.__has_pending_completion_transaction(file.file_id)
         deferred_queue_intent = self.__deferred_queue_intents.get(file.file_id)
         stopped_marked = self.__queue_stop_state(command, file, deferred_queue_intent, fail)
         if stopped_marked is None:
@@ -7851,13 +7837,14 @@ class Controller:
             self.__trace_queue_admission(file, trace_origin, "deferred", "duplicate_waiter_coalesced")
             return None
         ownership = self.__pending_queues.ownership(
-            file, self.__lftp_owner.operations(), recovering=startup_recovery_owns_request,
-            stop_boundary=stop_boundary, pending_completion=pending_completion_recovery,
+            file, self.__lftp_owner.operations(), recovering=file.file_id in self.__startup_recovery_owners,
+            stop_boundary=stop_boundary, pending_completion=self.__has_pending_completion_transaction(file.file_id),
             pending_timeout=max(1, getattr(getattr(self, "_lftp_status", None), "max_age_seconds", 3)),
         )
         admission = QueueAdmission.select(
-            file, deferred_queue_intent, ownership, saved_folder=folder_resume_progress is not None, read_directory=read_directory,
-            read_collision=partial(observe_queue_collision, file.file_id, self.__model_builder, name=file.full_path, pair_id=file.path_pair_id),
+            file, deferred_queue_intent, ownership, self.__model_builder,
+            saved_folder=folder_resume_progress is not None, read_directory=read_directory,
+            active_comparison=partial(self._has_active_collision_comparison, file.full_path, file.path_pair_id),
         )
         local_root_proof = admission.local_proof
         self.__record_queue_readiness_trace(file.file_id, "queue_model_boundary", lambda: readiness_fields(
@@ -7868,7 +7855,7 @@ class Controller:
             local_root_scan_proof_current=(self.__has_current_local_root_scan_proof(file) if local_root_proof is None else local_root_proof),
             remote_available=file.remote_size is not None, transferable_remote_content=file.remote_has_transferable_content,
         ))
-        route = admission.route_after_stage_check(partial(self._has_active_collision_comparison, file.full_path, file.path_pair_id))
+        route = admission.route
         if route is QueueRoute.STAGING_CHANGED:
             self.__retire_deferred_queue_intent(admission.staging_owner, "staging_ownership_changed", reply=True)
             return None
@@ -7956,8 +7943,8 @@ class Controller:
             self.__decline_queue_route(command, file, STAGING_PLAN_UNAVAILABLE, fail)
             return
         if isinstance(staging_plan, _StagingQueueScanWait):
-            QueueAdmission.defer_scan(self.__deferred_queue_intents, command, file, stage_wait=staging_plan,
-                                      timeout=self._initial_rescan_timeout_seconds())
+            self.__deferred_queue_intents.park_scan(command, file, stage_wait=staging_plan,
+                                                   timeout=self._initial_rescan_timeout_seconds())
             self.__trace_queue_without_transport(file, "deferred", "pending", reason="staging_local_scan_pending")
             return
         if staging_plan is None:

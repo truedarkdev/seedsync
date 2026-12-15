@@ -94,24 +94,30 @@ def test_stage_admission_checks_exact_current_route_before_querying_physical_col
     intent = DeferredQueueIntent(Command(Command.Action.QUEUE, file.file_id), file.file_id, file.path_pair_id, Mock())
     active_comparison = Mock(return_value=False)
     read_directory = Mock(return_value=(True, True))
-    read_collision = Mock(return_value=QueueCollisionObservation("absent", verified_file_id=file.file_id))
+    builder = Mock()
+    builder.has_unresolved_staging_collision.return_value = False
+    builder.get_terminalizable_staging_collision_file_ids.return_value = set()
     ownership = QueueOwnership(False, False, False, False)
 
-    selection = QueueAdmission.select(file, intent, ownership, saved_folder=False,
-                                      read_directory=read_directory, read_collision=read_collision)
+    def select(current=ownership):
+        return QueueAdmission.select(file, intent, current, builder, saved_folder=False, read_directory=read_directory,
+                                     active_comparison=active_comparison)
+
+    selection = select()
     assert selection.staging_owner is intent and selection.collision_intent is None
-    assert selection.route_after_stage_check(active_comparison) is QueueRoute.COLLISION_PREFLIGHT
+    assert selection.route is QueueRoute.COLLISION_PREFLIGHT
     active_comparison.assert_called_once_with()
     read_directory.assert_called_once_with()
-    read_collision.assert_called_once_with()
+    builder.has_unresolved_staging_collision.assert_called_once_with(file.file_id)
     active_comparison.reset_mock()
-    assert replace(selection, route=QueueRoute.ALREADY_ACCEPTED).route_after_stage_check(active_comparison) is QueueRoute.STAGING_CHANGED
-    assert replace(selection, ownership=replace(ownership, stop_boundary=True)).route_after_stage_check(active_comparison) is QueueRoute.STAGING_CHANGED
-    assert replace(selection, collision=QueueCollisionObservation()).route_after_stage_check(active_comparison) is QueueRoute.STAGING_CHANGED
+    assert select(replace(ownership, already_dispatched=True)).route is QueueRoute.STAGING_CHANGED
+    assert select(replace(ownership, stop_boundary=True)).route is QueueRoute.STAGING_CHANGED
+    builder.has_unresolved_staging_collision.side_effect = OSError
+    assert select().route is QueueRoute.STAGING_CHANGED
     active_comparison.assert_not_called()
 
 
-def test_queue_admission_defers_the_same_carrier_and_gives_new_stage_wait_the_ingress_deadline():
+def test_queue_owner_parks_the_same_carrier_and_gives_new_stage_wait_the_ingress_deadline():
     folder, peer = ModelFile("same-name", True), ModelFile("same-name", True)
     folder.path_pair_id, peer.path_pair_id = "one", "two"
     original = Command(Command.Action.QUEUE, folder.file_id)
@@ -119,11 +125,11 @@ def test_queue_admission_defers_the_same_carrier_and_gives_new_stage_wait_the_in
     queued_stage.queue_deadline_monotonic = 100.0
     owner = DeferredQueueOwner()
 
-    initial = QueueAdmission.defer_scan(owner, original, folder, stopped=True)
+    initial = owner.park_scan(original, folder, stopped=True)
     assert initial.phase == "initial_rescan" and initial.stop_marker_at_defer and not initial.rescan_requested
-    assert QueueAdmission.defer_scan(owner, original, folder, initial) is initial
+    assert owner.park_scan(original, folder, initial) is initial
     wait = Mock()
-    staged = QueueAdmission.defer_scan(owner, queued_stage, peer, stage_wait=wait, timeout=5.0)
+    staged = owner.park_scan(queued_stage, peer, stage_wait=wait, timeout=5.0)
     assert staged.rescan_requested and staged.staging_scan_wait is wait
     assert staged.initial_scan_deadline.hard_at == 100.0
     assert owner[folder.file_id] is initial and owner[peer.file_id] is staged
