@@ -1,7 +1,7 @@
 """Stop HTTP settlement through the controller's actual executor and status seam."""
 import threading
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -13,7 +13,9 @@ from controller import Controller
 from controller.lftp_status_intake import StatusReceipt
 from controller.controller import _LftpOperation
 from controller.controller_persist import ControllerPersist
-from controller.stop_settlement import StopAdmission, StopSettlement
+from controller.folder_write_lifecycle import FolderWrites
+from controller.stop_command import StopLaunch, StopRoute
+from controller.stop_settlement import StopAdmission, StopRestore, StopSettlement
 from lftp import Lftp, LftpJobStatus, LftpJobStatusParser
 from model import ModelFile
 import tests.unittests.test_controller.test_controller as controller_fixture
@@ -438,6 +440,61 @@ def test_shutdown_settles_pending_stop_as_unavailable_once():
     controller.exit()
     assert received == [503]
     assert operation.stop.callbacks is None
+
+
+def test_shutdown_joins_queued_stop_restore_and_replies_once(tmp_path):
+    ct = controller_fixture.TestController()
+    ct.setUp()
+    controller = ct.controller
+    path = str(tmp_path / "controller.json")
+    file = ModelFile("target", True)
+    selected = file.file_id
+    identity = ("a" * 64, "b" * 64)
+    persist = controller._Controller__persist = ControllerPersist()
+    persist.stopped_file_names.add(selected)
+    persist.to_file(path)
+    persist.stopped_file_names.discard(selected)
+    controller._Controller__persist_controller_path = path
+    writes = controller._Controller__folder_writes = FolderWrites(persist, controller.wake_process, controller.logger)
+    callback = MagicMock()
+    command = Controller.Command(Controller.Command.Action.STOP, selected)
+    command.add_callback(callback)
+    admission = StopAdmission(False, (selected, identity), durable_folder_stop=True)
+    stop = StopSettlement([callback], admission)
+    launch = StopLaunch(command, file, StopRoute.TRANSFER, admission)
+    restore = StopRestore.prepare(selected, controller._Controller__pending_queues.next_sequence(selected),
+                                  stop, admission, ("Transfer backend is shutting down", 503), launch)
+    release, closing = threading.Event(), threading.Event()
+    begin_shutdown = writes.begin_shutdown
+
+    def observe_shutdown():
+        begin_shutdown()
+        closing.set()
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as writer, ThreadPoolExecutor(max_workers=1) as shutdown:
+            writes._executor = writer
+            writer.submit(release.wait, 5)
+            assert controller._Controller__park_stop_restore(restore)
+            with patch.object(writes, "begin_shutdown", observe_shutdown):
+                result = shutdown.submit(controller._Controller__close_folder_queue_writes)
+                try:
+                    assert closing.wait(2)
+                    callback.on_success.assert_not_called()
+                    assert not result.done()
+                finally:
+                    release.set()
+                result.result(timeout=3)
+        stop.settle(controller.logger, True)
+        callback.on_failure.assert_called_once_with("Stop outcome unavailable during shutdown", 503)
+        callback.on_success.assert_not_called()
+        saved = ControllerPersist.from_file(path)
+        assert saved.folder_resume_intents == {selected: identity}
+        assert selected not in saved.stopped_file_names
+        assert selected not in controller._pair_work.dispatching
+    finally:
+        release.set()
+        ct.doCleanups()
 
 
 def test_stop_handler_receives_shutdown_failure_while_worker_is_blocked():

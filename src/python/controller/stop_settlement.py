@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import time
 from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Optional, Protocol, Sequence
 
+from .controller_persist import FolderIntentWrite
 from .transfer_inventory import StopCensus
 
 if TYPE_CHECKING:
-    from .lftp_operation_settlement import LftpOperation
+    from logging import Logger
+
     from .download_start_lifecycle import DownloadStartLifecycleEntry
-    from .queue_dispatch_registry import PendingQueueDispatch
+    from .lftp_operation_settlement import LftpOperation
+    from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
+    from .stop_command import StopLaunch
 
 
 class StopCallback(Protocol):
@@ -60,6 +65,17 @@ class StopSettlement:
     lifecycle_epoch: int = 0
 
     @staticmethod
+    def pending_for(
+            file_id: str, operations: Iterable[LftpOperation], pending: QueueDispatchRegistry,
+            parked: StopSettlement | None,
+    ) -> StopSettlement | None:
+        for operation in operations:
+            if (operation.file_id == file_id and (stop := getattr(operation, "stop", None)) is not None
+                    and stop.callbacks is not None and pending.operation_is_current(operation)):
+                return stop
+        return parked if parked is not None and parked.callbacks is not None else None
+
+    @staticmethod
     def admit_callbacks(callbacks: Sequence[StopCallback],
                         existing: Optional[StopSettlement]) -> tuple[list[StopCallback] | None, list[StopCallback]]:
         """Join an existing Stop or identify the callback owner of a new one."""
@@ -75,6 +91,42 @@ class StopSettlement:
     def take_callbacks(self) -> Optional[list[StopCallback]]:
         callbacks, self.callbacks = self.callbacks, None
         return callbacks
+
+    @staticmethod
+    def notify(callbacks: Sequence[StopCallback], logger: Logger, success: bool, message: str = "", status: int = 409) -> None:
+        for callback in callbacks:
+            try:
+                if success:
+                    callback.on_success()
+                else:
+                    callback.on_failure(message, status)
+            except Exception:
+                with suppress(Exception):
+                    logger.warning("Stop callback failed", exc_info=True)
+
+    def settle(
+            self, logger: Logger, success: bool, message: str = "", status: int = 409, *,
+            finalize_completion: Callable[[], None] | None = None,
+    ) -> None:
+        callbacks = self.take_callbacks()
+        if callbacks is None:
+            return
+        if success and self.pending_completion and finalize_completion is not None:
+            try:
+                finalize_completion()
+            except Exception:
+                success, message, status = False, "Stop outcome could not be finalized", 500
+                with suppress(Exception):
+                    logger.exception("Unable to finalize stopped completion transaction")
+        self.notify(callbacks, logger, success, message, status)
+
+    def deferred_result(
+            self, refresh_generation: int | None, lifecycle_epoch: int, refreshing: bool,
+    ) -> tuple[list[StopCallback], tuple[str, int] | None]:
+        callbacks = self.take_callbacks() or []
+        if refreshing or self.refresh_generation != refresh_generation or self.lifecycle_epoch != lifecycle_epoch:
+            return callbacks, ("Stop was superseded", 409)
+        return callbacks, None
 
     def begin_observing(self, epoch: int, now: float) -> None:
         self.waiting = True
@@ -93,6 +145,37 @@ class StopSettlement:
         if not isinstance(retry_seconds, (int, float)) or retry_seconds <= 0:
             retry_seconds = 1
         return now + timedelta(seconds=retry_seconds)
+
+
+@dataclass(frozen=True)
+class StopRestore:
+    """Keep the original Stop result pending while its durable inverse joins."""
+
+    file_id: str
+    sequence: int
+    stop: StopSettlement
+    edit: FolderIntentWrite
+    failure: tuple[str, int]
+    failed_launch: StopLaunch | None
+
+    @classmethod
+    def prepare(
+            cls, file_id: str, sequence: int, stop: StopSettlement, admission: StopAdmission,
+            failure: tuple[str, int], failed_launch: StopLaunch | None = None,
+    ) -> StopRestore | None:
+        if not admission.durable_folder_stop or admission.folder_resume is None:
+            return None
+        folder_id, identity = admission.folder_resume
+        edit = FolderIntentWrite(folder_id, identity, (file_id, admission.marker_before))
+        return cls(file_id, sequence, stop, edit, failure, failed_launch)
+
+    def is_current(
+            self, pending: QueueDispatchRegistry, intents: Mapping[str, tuple[str, str]], markers: set[str],
+    ) -> bool:
+        return (
+            self.edit.file_id not in intents and (self.file_id in markers) == self.stop.admission.marker_before
+            and pending.sequence(self.file_id) == self.sequence
+        )
 
 
 @dataclass(frozen=True, slots=True)

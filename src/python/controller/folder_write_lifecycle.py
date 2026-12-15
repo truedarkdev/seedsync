@@ -162,7 +162,9 @@ class FolderWrites(Generic[Launch, Waiter]):
     def begin_shutdown(self) -> None:
         self._closing = True
         for write in self._pending.values():
-            write.future.cancel()
+            # A Stop restore repairs a record already changed on disk.
+            if write.kind is not FolderWriteKind.RESTORE or write.retire_previous:
+                write.future.cancel()
 
     def shutdown(self, current: Callable[[Launch], bool], retire: Callable[[str], None]
                  ) -> list[FolderWriteCompletion[Launch, Waiter]]:

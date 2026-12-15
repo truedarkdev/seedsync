@@ -1,14 +1,17 @@
+from concurrent.futures import Future
 from unittest.mock import Mock
 
 import pytest
 
 from controller.command import Command
 from controller.download_start_lifecycle import DownloadStartLifecycle
+from controller.lftp_operation_settlement import LftpOperation
 from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
+from controller.queue_retry import DeferredQueueIntent
 from controller.stop_command import (
-    StopDispatch, StopLaunch, StopRefusal, StopRoute, dispatch_stop, idle_stop_confirmed, plan_stop,
+    StopDispatch, StopLaunch, StopRefusal, StopRoute, idle_stop_confirmed, plan_stop,
 )
-from controller.stop_settlement import StopAdmission
+from controller.stop_settlement import StopAdmission, StopRestore, StopSettlement
 from lftp import LftpError, LftpJobStatusParserError
 from model import ModelFile
 from transfer import RcloneTransferError
@@ -80,15 +83,35 @@ def test_idle_proof_requires_current_complete_native_inventory():
     (False, RcloneTransferError("failed"), StopDispatch("error", "backend_error", "Transfer backend error: failed", 500)),
 ])
 def test_dispatch_stop_classifies_one_selected_effect(asynchronous, result, expected):
-    invoke = Mock(side_effect=result) if isinstance(result, Exception) else Mock(return_value=result)
-    assert dispatch_stop(invoke, asynchronous=asynchronous, filename="target") == expected
-    invoke.assert_called_once_with()
+    file = ModelFile("target", True)
+    file.path_pair_id = "selected"
+    command = Command(Command.Action.STOP, file.name)
+    launch = StopLaunch(command, file, StopRoute.TRANSFER, StopAdmission(False),
+                        remote_path="/remote/target", local_path="/stage")
+    stop = launch.claim(file.file_id, QueueDispatchRegistry(), DownloadStartLifecycle(), set(), set(), None)
+    backend = Mock()
+    submit = Mock() if asynchronous else None
+    invoke = submit if asynchronous else backend.kill
+    if isinstance(result, Exception):
+        invoke.side_effect = result
+    else:
+        invoke.return_value = result
+    assert launch.dispatch_kill(backend, stop, submit) == expected
+    invoke.assert_called_once()
+    if asynchronous:
+        backend.kill.assert_not_called()
+        assert submit.call_args.kwargs == {"stop": stop, "stop_poll_correlation": None}
+        submit.call_args.args[0]()
+    backend.kill.assert_called_once_with("target", path_pair_id="selected", remote_path="/remote/target", local_path="/stage")
 
 
 def test_dispatch_stop_preserves_unexpected_backend_errors():
-    kill = Mock(side_effect=RuntimeError("backend unavailable"))
+    file = ModelFile("target", False)
+    launch = StopLaunch(Command(Command.Action.STOP, file.name), file, StopRoute.TRANSFER, StopAdmission(False))
+    backend = Mock()
+    backend.kill.side_effect = RuntimeError("backend unavailable")
     with pytest.raises(RuntimeError, match="backend unavailable"):
-        dispatch_stop(kill, asynchronous=False, filename="target")
+        launch.dispatch_kill(backend, StopSettlement([]), None)
 
 
 @pytest.mark.parametrize("route", [StopRoute.TRANSFER, StopRoute.DEFERRED_QUEUE])
@@ -112,7 +135,8 @@ def test_stop_launch_claim_displaces_only_the_selected_transfer_that_it_can_stop
     prepared = StopAdmission(False, saved, predecessor_sequence=prior.operation_sequence)
     launch = StopLaunch(command, file, route, prepared).saved(retire_previous=False)
 
-    admission = launch.claim(file.file_id, pending, starts, markers, stopped_in_turn, before)
+    stop = launch.claim(file.file_id, pending, starts, markers, stopped_in_turn, before)
+    admission = stop.admission
 
     assert markers == {file.file_id, peer_id}
     assert stopped_in_turn == {file.file_id}
@@ -124,3 +148,80 @@ def test_stop_launch_claim_displaces_only_the_selected_transfer_that_it_can_stop
         assert admission.dispatch is prior and file.file_id not in pending
     else:
         assert admission.dispatch is None and pending[file.file_id] is prior
+
+
+@pytest.mark.parametrize("change", ["none", "refresh", "generation", "lifecycle"])
+def test_deferred_stop_has_one_owner_for_duplicate_and_terminal_reply(change):
+    file = ModelFile("target", True)
+    file.path_pair_id = "selected"
+    selected, peer = file.file_id, ModelFile.build_file_id(file.name, "peer")
+    callback = Mock()
+    command = Command(Command.Action.STOP, selected)
+    command.add_callback(callback)
+    deferred = DeferredQueueIntent(Command(Command.Action.QUEUE, selected), selected, file.path_pair_id)
+    folder_resume = selected, ("source", "identity")
+    launch = StopLaunch(command, file, StopRoute.DEFERRED_QUEUE, StopAdmission(False, folder_resume), deferred=deferred)
+    edit = launch.restart_revocation()
+    assert (edit.file_id, edit.identity, edit.stop) == (selected, None, (selected, True))
+    assert launch.saved(retire_previous=False).restart_revocation() is None
+
+    pending = QueueDispatchRegistry()
+    stop = launch.claim(selected, pending, DownloadStartLifecycle(), set(), set(), None)
+    assert launch.wait_for_cleanup(stop, 12, 1, 2) is deferred
+    assert deferred.stop_settlement is stop
+    assert not stop.expired(16.99)
+    assert stop.expired(17)
+    old_seq = pending.next_sequence(selected)
+    stale = LftpOperation("stop", Future(), selected, old_seq, stop=StopSettlement([]))
+    pending.next_sequence(selected)
+    peer_stop = LftpOperation("stop", Future(), peer, pending.next_sequence(peer), stop=StopSettlement([]))
+    assert StopSettlement.pending_for(selected, (peer_stop, stale), pending, stop) is stop
+    joined = Mock()
+    assert StopSettlement.admit_callbacks([joined], stop) == (None, [])
+
+    callbacks, failure = stop.deferred_result(2 if change == "generation" else 1,
+                                             3 if change == "lifecycle" else 2, change == "refresh")
+    assert callbacks == [callback, joined]
+    assert failure == (("Stop was superseded", 409) if change != "none" else None)
+    assert StopSettlement.pending_for(selected, (peer_stop, stale), pending, stop) is None
+    assert stop.take_callbacks() is None
+
+
+def test_restart_restore_requires_the_original_sequence_marker_and_vacant_saved_slot():
+    file = ModelFile("target", True)
+    file.path_pair_id = "selected"
+    selected, peer = file.file_id, ModelFile.build_file_id(file.name, "peer")
+    pending = QueueDispatchRegistry()
+    sequence = pending.next_sequence(selected)
+    identity = ("source", "identity")
+    admission = StopAdmission(False, (selected, identity), durable_folder_stop=True)
+    stop = StopSettlement([], admission)
+    restored = StopRestore.prepare(selected, sequence, stop, admission, ("Transfer backend is shutting down", 503))
+
+    assert (restored.edit.file_id, restored.edit.identity, restored.edit.stop) == (selected, identity, (selected, False))
+    assert restored.is_current(pending, {peer: identity}, {peer})
+    assert not restored.is_current(pending, {selected: identity}, {peer})
+    assert not restored.is_current(pending, {}, {selected})
+    pending.next_sequence(selected)
+    assert not restored.is_current(pending, {}, set())
+
+
+def test_stop_completion_owns_one_terminal_result_even_if_callbacks_and_reporting_fail():
+    first, peer = Mock(), Mock()
+    first.on_failure.side_effect = OSError("callback unavailable")
+    logger = Mock()
+    logger.exception.side_effect = logger.warning.side_effect = OSError("logger unavailable")
+    stop = StopSettlement([first, peer], pending_completion=True)
+
+    def finalize():
+        stop.settle(logger, False, "Reentrant duplicate", 409)
+        raise OSError("failed to finish the completion record")
+
+    stop.settle(logger, True, finalize_completion=finalize)
+    stop.settle(logger, True)
+
+    for callback in (first, peer):
+        callback.on_failure.assert_called_once_with("Stop outcome could not be finalized", 500)
+        callback.on_success.assert_not_called()
+    logger.exception.assert_called_once()
+    logger.warning.assert_called_once()

@@ -7,13 +7,14 @@ from dataclasses import dataclass, replace
 from enum import Enum
 import os
 import secrets
-from typing import TYPE_CHECKING, Callable, Literal
+from typing import TYPE_CHECKING, Callable, Literal, Protocol
 
 from lftp import Lftp, LftpError, LftpJobStatusParserError
 from lftp import lftp as native_lftp
 from model import ModelFile
 from transfer import RcloneTransferError
 
+from .controller_persist import FolderIntentWrite
 from .stop_settlement import StopAdmission, StopSettlement
 
 if TYPE_CHECKING:
@@ -24,6 +25,10 @@ if TYPE_CHECKING:
     from .download_start_lifecycle import DownloadStartLifecycle, DownloadStartLifecycleEntry
     from .queue_dispatch_registry import QueueDispatchRegistry
     from .queue_retry import DeferredQueueIntent
+
+
+class SubmitStop(Protocol):
+    def __call__(self, send: Callable[[], object], *, stop: StopSettlement, stop_poll_correlation: str | None) -> bool: ...
 
 
 class StopRoute(Enum):
@@ -92,20 +97,40 @@ class StopLaunch:
             admission, durable_folder_stop=True, folder_resume=None if retire_previous else admission.folder_resume,
         ))
 
+    def restart_revocation(self) -> FolderIntentWrite | None:
+        folder = self.admission.folder_resume
+        if folder is not None and not self.admission.durable_folder_stop:
+            return FolderIntentWrite(folder[0], None, (self.file.file_id, True))
+        return None
+
     def claim(
             self, file_id: str, pending: QueueDispatchRegistry, starts: DownloadStartLifecycle, markers: set[str],
             stopped_in_turn: set[str], download_start: DownloadStartLifecycleEntry | None,
-    ) -> StopAdmission:
+    ) -> StopSettlement:
         """Publish the Stop with the exact Queue and download state it displaced."""
         markers.add(file_id)
         dispatch = None if self.route is StopRoute.DEFERRED_QUEUE else pending.detach(file_id)
         stopped_in_turn.add(file_id)
         starts.suppress(file_id)
-        return replace(self.admission, dispatch=dispatch, download_start=download_start)
+        return StopSettlement(
+            list(self.command.callbacks), admission=replace(self.admission, dispatch=dispatch, download_start=download_start),
+            remote_path=self.remote_path, pair_id=self.file.path_pair_id, is_dir=self.file.is_dir,
+            pending_completion=self.completion,
+        )
 
-    def bind_kill(
-            self, backend: Lftp | RcloneTransferBackend, admission: StopAdmission, *, asynchronous: bool,
-    ) -> tuple[Callable[[], object], StopSettlement | None, str | None]:
+    def wait_for_cleanup(
+            self, stop: StopSettlement, now: float, refresh_generation: int | None, lifecycle_epoch: int,
+    ) -> DeferredQueueIntent:
+        assert self.route is StopRoute.DEFERRED_QUEUE and self.deferred is not None
+        stop.deadline = now + 5.0
+        stop.refresh_generation = refresh_generation
+        stop.lifecycle_epoch = lifecycle_epoch
+        self.deferred.stop_settlement = stop
+        return self.deferred
+
+    def dispatch_kill(
+            self, backend: Lftp | RcloneTransferBackend, stop: StopSettlement, submit: SubmitStop | None,
+    ) -> StopDispatch:
         assert self.route is StopRoute.TRANSFER
         poll = None
         with suppress(Exception):
@@ -118,11 +143,16 @@ class StopLaunch:
             trace = {"trace_poll_correlation": poll} if poll else {}
             return backend.kill(name, path_pair_id=pair_id, remote_path=self.remote_path, local_path=self.local_path, **trace)
 
-        settlement = StopSettlement(
-            list(self.command.callbacks), admission=admission, remote_path=self.remote_path,
-            pair_id=pair_id, is_dir=self.file.is_dir, pending_completion=self.completion,
-        ) if asynchronous else None
-        return send, settlement, poll
+        try:
+            accepted = bool(send() if submit is None else submit(send, stop=stop, stop_poll_correlation=poll))
+        except (LftpError, LftpJobStatusParserError, RcloneTransferError) as error:
+            return StopDispatch("error", "backend_error", f"Transfer backend error: {error}", 500, poll)
+        if accepted:
+            return StopDispatch("success" if submit is None else "pending", poll_correlation=poll)
+        if submit is not None:
+            return StopDispatch("rejected", "executor_unavailable", "Transfer backend is shutting down", 503, poll)
+        error = StopRefusal.NOT_STOPPABLE.value.format(self.command.filename)
+        return StopDispatch("rejected", "backend_rejected", error, 409, poll)
 
     def record_dispatch(self, record: CommandRecorder) -> None:
         with suppress(Exception):
@@ -135,18 +165,4 @@ class StopDispatch:
     reason: Literal["none", "executor_unavailable", "backend_rejected", "backend_error"] = "none"
     error: str | None = None
     status: int = 0
-
-
-def dispatch_stop(
-        invoke: Callable[[], object], *, asynchronous: bool, filename: str,
-) -> StopDispatch:
-    """Classify the selected inline kill or executor admission."""
-    try:
-        accepted = bool(invoke())
-    except (LftpError, LftpJobStatusParserError, RcloneTransferError) as error:
-        return StopDispatch("error", "backend_error", f"Transfer backend error: {error}", 500)
-    if accepted:
-        return StopDispatch("pending" if asynchronous else "success")
-    if asynchronous:
-        return StopDispatch("rejected", "executor_unavailable", "Transfer backend is shutting down", 503)
-    return StopDispatch("rejected", "backend_rejected", StopRefusal.NOT_STOPPABLE.value.format(filename), 409)
+    poll_correlation: str | None = None

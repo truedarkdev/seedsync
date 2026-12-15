@@ -575,6 +575,9 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_rejected_stop_restores_exact_restart_intent_without_holding_peer(self):
         self._exercise_ordered_folder_stop("rejected")
 
+    def test_refused_stop_submission_restores_restart_intent_without_holding_peer(self):
+        self._exercise_ordered_folder_stop("executor_rejected")
+
     def test_failed_folder_stop_save_does_not_dispatch_native_kill(self):
         self._exercise_ordered_folder_stop("write_error")
 
@@ -608,7 +611,7 @@ class TestControllerMultiPath(unittest.TestCase):
         prepared, release, inverse, release_inverse, shutdown = (Event() for _ in range(5))
         prepare = persist._prepare_file
         backend_stop = controller._Controller__lftp.kill
-        kills = []
+        kills, refused_submissions = [], []
         identity = None
 
         @contextmanager
@@ -623,7 +626,8 @@ class TestControllerMultiPath(unittest.TestCase):
                         self.assertTrue(release.wait(10))
                         if outcome == "write_error":
                             raise OSError("injected folder Stop preparation failure")
-                    elif outcome == "rejected" and kills and intent == identity and not marker and not inverse.is_set():
+                    elif (kills or refused_submissions) and outcome in ("rejected", "executor_rejected") and \
+                            intent == identity and not marker and not inverse.is_set():
                         inverse.set()
                         self.assertTrue(release_inverse.wait(10))
                 yield tmp
@@ -635,6 +639,16 @@ class TestControllerMultiPath(unittest.TestCase):
                 if outcome == "rejected":
                     return False
             return backend_stop(target, **kwargs)
+
+        owner = controller._Controller__lftp_owner
+        submit_backend = owner.submit
+
+        def submit_command(command, *args, **kwargs):
+            if outcome == "executor_rejected" and command.action == "stop" and command.file_id == selected_id:
+                saved = ControllerPersist.from_file(path)
+                refused_submissions.append((selected_id in saved.stopped_file_names, selected_id in saved.folder_resume_intents))
+                return False
+            return submit_backend(command, *args, **kwargs)
 
         def run():
             while not shutdown.is_set():
@@ -652,6 +666,7 @@ class TestControllerMultiPath(unittest.TestCase):
             self.fail("Scoped progress and Stage bytes must grow before the selected write is released")
 
         with patch.object(persist, "_prepare_file", hold), patch.object(controller._Controller__lftp, "kill", stop_backend), \
+                patch.object(owner, "submit", submit_command), \
                 ThreadPoolExecutor(max_workers=3) as pool:
             driver = pool.submit(run)
             try:
@@ -673,10 +688,13 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertFalse(stopped.done())
                 self.assertFalse(kills)
                 release.set()
-                if outcome == "rejected":
+                if outcome in ("rejected", "executor_rejected"):
                     self.assertTrue(inverse.wait(4))
-                    self.assertEqual([(True, False)], kills)
+                    self.assertEqual([(True, False)], kills + refused_submissions)
                     self.assertFalse(stopped.done())
+                    before_inverse = ControllerPersist.from_file(path)
+                    self.assertIn(selected_id, before_inverse.stopped_file_names)
+                    self.assertNotIn(selected_id, before_inverse.folder_resume_intents)
                     progress(peer, peer_id, peer_stage, after=peer_progress)
                     release_inverse.set()
                 response = stopped.result(timeout=5)
@@ -694,12 +712,15 @@ class TestControllerMultiPath(unittest.TestCase):
             self.assertIn(selected_id, saved.stopped_file_names)
             self.assertNotIn(selected_id, saved.folder_resume_intents)
         else:
-            status, error = (409, "File could not be stopped") if outcome == "rejected" else (
-                503, "Folder restart intent could not be revoked",
-            )
+            status, error = {
+                "rejected": (409, "File could not be stopped"),
+                "executor_rejected": (503, "Transfer backend is shutting down"),
+                "write_error": (503, "Folder restart intent could not be revoked"),
+            }[outcome]
             self.assertEqual(status, response.status_int)
             self.assertIn(error, response.text)
             self.assertEqual([(True, False)] if outcome == "rejected" else [], kills)
+            self.assertEqual([(True, False)] if outcome == "executor_rejected" else [], refused_submissions)
             self.assertEqual(identity, saved.folder_resume_intents[selected_id])
             self.assertNotIn(selected_id, saved.stopped_file_names)
 
