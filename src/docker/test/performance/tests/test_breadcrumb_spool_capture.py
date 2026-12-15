@@ -48,7 +48,7 @@ try:
     )
     from model import Model, ModelFile
     from system import SystemFile
-    from controller import collision_claim, placement_publication
+    from controller import collision_claim, directory_merge, placement_publication, queue_collision
     from controller import Controller, ModelBuilder
     from controller.controller import DeferredQueueIntent, PendingQueueDispatch, _MoveMutationTracker
     from controller.scan import ScannerProcess, ScannerResult
@@ -1451,7 +1451,7 @@ def test_collision_batch_gates_survive_actual_finalizer_reader_and_sink(tmp_path
                 fixture = _ControllerFixture()
                 fixture.setUp()
                 try:
-                    root, intent, builder, _, _, _ = fixture._prepare_incomplete_collision_batch(
+                    root, intent, builder, _, _, staging = fixture._prepare_incomplete_collision_batch(
                         type_mismatch=case == "regular_type")
                     producer = fixture.controller
                     producer._Controller__context.breadcrumb_trace = collector
@@ -1464,16 +1464,16 @@ def test_collision_batch_gates_survive_actual_finalizer_reader_and_sink(tmp_path
                             change(collector, "record", side_effect=RuntimeError("private-emission-detail"))
                         if case == "owner": intent.path_pair_id = "other-pair"
                         elif case == "resolution": change(producer, "_Controller__resolve_safe_final_move_paths", return_value=None)
-                        elif case == "roots": change(producer, "_Controller__safe_existing_directory", return_value=False)
+                        elif case == "roots": change(directory_merge, "safe_existing_directory", return_value=False)
                         elif case == "authority": producer._Controller__reconciled_remote_path_pair_ids = set()
                         elif case in ("shape", "empty", "count", "relative"):
                             change(builder, "get_staging_collision_relative_paths", return_value={
-                                "shape": None, "empty": (), "count": ("leaf",) * 129, "relative": ("",),
+                                "shape": None, "empty": (), "count": ("leaf",) * 129, "relative": (None,),
                             }[case])
                         elif case == "mount": change(placement_publication, "reject_nested_mounts_or_reparse_points", side_effect=OSError("private-mount"))
                         elif case == "candidate":
-                            original = producer._Controller__safe_final_move_candidate
-                            change(producer, "_Controller__safe_final_move_candidate",
+                            original = queue_collision.safe_local_candidate
+                            change(queue_collision, "safe_local_candidate",
                                    side_effect=lambda base, name: None if "/" in name else original(base, name))
                         elif case in ("missing", "type", "permission"):
                             original = collision_claim.path_signature
@@ -1485,7 +1485,8 @@ def test_collision_batch_gates_survive_actual_finalizer_reader_and_sink(tmp_path
                                     raise error("private-signature-path")
                                 return original(path)
                             change(collision_claim, "path_signature", side_effect=signature)
-                        elif case == "temp": change(producer, "_Controller__source_has_lftp_temp_artifact", return_value=True)
+                        elif case == "temp":
+                            Path(staging, "release", "legacy", "extra.bin.lftp-pget-status").write_text("size=8\n", encoding="utf-8")
                         elif case in ("identity", "size", "mtime"):
                             change(builder, "get_queue_collision_source_identity", return_value={
                                 "identity": ("unknown", None, None), "size": ("file", 999, 1_700_000_000_000_000_000),
@@ -1494,11 +1495,26 @@ def test_collision_batch_gates_survive_actual_finalizer_reader_and_sink(tmp_path
                         elif case == "budget": stack.enter_context(patch("controller.collision_claim.COMPARE_MAX_BYTES", 1))
                         before = len(collector.snapshot()["entries"])
                         decision = producer._Controller__queue_collision_leaf_batch(root, intent)
+                        if case == "mount":
+                            assert decision[:2] == ("deferred", "comparison_pending")
+                            fixture._harvest_queue_collision_workers()
+                            decision = producer._Controller__queue_collision_leaf_batch(root, intent)
+                            assert decision[:2] == ("reject", "collision_preflight_error")
+                        elif case == "accepted":
+                            assert decision[:2] == ("deferred", "comparison_pending")
+                            fixture._harvest_queue_collision_workers()
+                            producer._collisions.comparison.result(timeout=5)
+                            assert producer._Controller__cancel_matching_deferred_collision_claim(intent)
+                            fixture._wait_for_collision_restoration()
                         decisions.append(decision[:2])
-                        rows = collector.snapshot()["entries"][before:]
+                        rows = [row for row in collector.snapshot()["entries"][before:]
+                                if row["message"] == "queue_preflight_outcome"]
                         if mode == "enabled":
-                            assert len(rows) == 1  # One summary, never one per leaf.
-                            facts = rows[0]["details"]
+                            assert len(rows) == (2 if case == "mount" else 1)  # One summary per turn.
+                            if case == "mount":
+                                assert rows[0]["details"]["collision_gate"] == "claim"
+                                expected.append(rows[0]["details"])
+                            facts = rows[-1]["details"]
                             assert facts["collision_gate"] == gate
                             assert facts["collision_examined_count"] <= 2
                             assert facts["collision_checked_count"] <= 2
@@ -1510,8 +1526,6 @@ def test_collision_batch_gates_survive_actual_finalizer_reader_and_sink(tmp_path
                             if case == "accepted": assert facts["collision_checked_count"] == 2 and facts["collision_total_bytes"] == 16
                             expected.append(facts)
                         else: assert rows == []
-                    future = getattr(producer, "_Controller__collision_compare_future", None)
-                    if future is not None: future.result(timeout=5)
                 finally:
                     fixture.doCleanups()
             assert decisions[0] == decisions[1] == decisions[2]
@@ -1526,7 +1540,14 @@ def test_collision_batch_gates_survive_actual_finalizer_reader_and_sink(tmp_path
         assert [row["created_ms"] for row in captured_rows] == [row["created_ms"] for row in finalized]
         assert [row["corr_hash"] for row in captured] == [capture._hash(row["corr_id"]) for row in finalized]
         assert len({row["corr_hash"] for row in captured}) == 1  # Repeated correlations retain distinct versions/order.
-        for row, facts in zip(captured, expected):
+        # The durable writer may finalize higher-priority refusals before earlier info rows.
+        def collision_facts(facts):
+            return {key: value for key, value in facts.items() if key.startswith("collision_")}
+
+        assert Counter(json.dumps(collision_facts(row["details"]), sort_keys=True) for row in finalized) == Counter(
+            json.dumps(collision_facts(facts), sort_keys=True) for facts in expected)
+        for row, event in zip(captured, finalized, strict=True):
+            facts = event["details"]
             assert row["queue_readiness"]["collision_gate"] == facts["collision_gate"]
             for key in facts:
                 if key.startswith("collision_"): assert row["queue_readiness"][key] == facts[key]
