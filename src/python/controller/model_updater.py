@@ -15,7 +15,6 @@ import copy
 import hashlib
 import json
 import os
-import stat
 import time
 from collections import Counter
 from functools import cache, partial
@@ -131,6 +130,7 @@ from .pending_completion_floor import (
     PendingFloorCandidate, PendingFloorDecision, PendingFloorEvidence, PendingFloorProvenance,
     completion_job_identity, project_pending_completion_floor, published_completion_floor_reason,
 )
+from .pending_folder import FolderEvidence, retains_activity, staged_partial_folders
 from .completion_gate import CompletionGate, CompletionPoll
 from .pending_completion_proof import (
     CompletionCandidateSources, CompletionDiff, CompletionPlacement,
@@ -7115,6 +7115,11 @@ class ModelUpdater:
                 unrelated_candidate_lifecycle_work_deferred = True
                 unrelated_candidate_lifecycle_deferred_reasons.add(reason)
 
+            resolve_folder = getattr(controller, "_Controller__resolve_safe_final_move_paths", None)
+            staged_partial = staged_partial_folders(
+                new_model, pending_completions.snapshot().file_ids - retirement_recovery_ids,
+                candidate_lifecycle_allows, resolve_folder,
+            ) if new_model is not model else set()
             timed_model_lock = _ModelUpdateTimedModelLock(
                 controller._Controller__model_lock, diagnostics,
                 controller, lftp_status_poll_correlation,
@@ -7144,30 +7149,6 @@ class ModelUpdater:
                 def discard_pending_completion_file(file_id: str) -> None:
                     pending_completions.discard(file_id)
                     self._clear_pending_completion_progress_floor(controller, file_id)
-
-                def pending_folder_path_evidence(file: ModelFile) -> tuple[bool, bool]:
-                    """Return whether staging is a directory and whether both paths are absent."""
-                    resolve = getattr(controller, "_Controller__resolve_safe_final_move_paths", None)
-                    if not callable(resolve):
-                        return False, False
-                    paths = resolve(file.full_path, file.path_pair_id)
-                    if not isinstance(paths, tuple) or len(paths) != 4:
-                        return False, False
-                    try:
-                        staged = os.lstat(paths[2])
-                    except FileNotFoundError:
-                        pass
-                    except OSError:
-                        return False, False
-                    else:
-                        return stat.S_ISDIR(staged.st_mode), False
-                    try:
-                        os.lstat(paths[3])
-                    except FileNotFoundError:
-                        return False, True
-                    except OSError:
-                        pass
-                    return False, False
 
                 def accepted_active_progress_overlay(file: ModelFile) -> Optional[ActiveProgressOverlay]:
                     """Return an identity-paired live projection, if one was accepted.
@@ -7709,20 +7690,16 @@ class ModelUpdater:
                         and pending_completions.contains_scope(new_file.full_path, new_file.path_pair_id)
                         and new_file.file_id not in retirement_recovery_ids
                     )
-                    staging_directory, folder_absent = (
-                        pending_folder_path_evidence(new_file) if folder_missing_from_scan else (False, False)
+                    folder_evidence = (
+                        FolderEvidence.read(new_file, resolve_folder) if folder_missing_from_scan else FolderEvidence.UNKNOWN
                     )
-                    if (
-                        staging_directory and old_file is not None
-                        and old_file.state == ModelFile.State.DOWNLOADING
-                        and new_file.remote_size is not None and new_file.remote_size == old_file.remote_size
-                        and not new_file.explicitly_stopped
-                        and not controller._Controller__is_explicitly_stopped(
-                            new_file.full_path, new_file.path_pair_id,
-                        )
+                    if retains_activity(
+                        old_file, new_file, folder_evidence,
+                        new_file is not None and new_file.file_id in staged_partial
+                        and new_file.file_id not in terminalized_collision_file_ids
+                        and pending_completions.contains_scope(new_file.full_path, new_file.path_pair_id),
+                        lambda path, pair: controller._Controller__is_explicitly_stopped(path, pair),
                     ):
-                        # Keep the existing completion presentation across a scan miss.
-                        # The candidate still has no authoritative local coverage or live speed.
                         new_file.state = ModelFile.State.DOWNLOADING
 
                     if (
@@ -7910,7 +7887,7 @@ class ModelUpdater:
                                 raise
                             completion = CompletionDiff.classify(
                                 new_file, old_file, reserved=pre_admitted is not None, stopped=explicitly_stopped,
-                                folder_waiting=folder_missing_from_scan and not folder_absent,
+                                folder_waiting=folder_missing_from_scan and folder_evidence is not FolderEvidence.ABSENT,
                                 recovering=file_id in retirement_recovery_ids,
                             )
                             if completion in (CompletionDiff.STOPPED, CompletionDiff.LOCAL_MISSING):
