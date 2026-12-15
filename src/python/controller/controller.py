@@ -7393,6 +7393,14 @@ class Controller:
             self.__successful_final_move_handoff_file_ids = set()
         self.__successful_final_move_handoff_file_ids.add(file_id)
 
+    def __request_local_scan_after_move(self, path_pair_id: Optional[str], caller: str) -> None:
+        # A failed wake cannot undo the move or turn it into a retry.
+        scope = () if path_pair_id is None else (path_pair_id,)
+        try:
+            force_scan_with_caller(self.__local_scan_process, *scope, caller=caller)
+        except Exception:
+            self.logger.warning("Local scan request failed after final publication", exc_info=True)
+
     def _mark_current_process_final_publication(self, file_id: str) -> None:
         if not hasattr(self, "_Controller__current_process_final_publication_file_ids"):
             self.__current_process_final_publication_file_ids = set()
@@ -7400,7 +7408,12 @@ class Controller:
         evict_active_file_ids = getattr(self.__model_builder, "evict_active_file_ids", None)
         if callable(evict_active_file_ids):
             evict_active_file_ids({file_id})
-        self.__active_scan_process.force_scan()
+        # Final is already published. A periodic Active scan can pick up
+        # the change if the immediate wake fails during scanner shutdown.
+        try:
+            self.__active_scan_process.force_scan()
+        except Exception:
+            self.logger.warning("Active scan request failed after final publication", exc_info=True)
 
     def _final_move_succeeded_files_for_model(self) -> set[str]:
         """Return move markers that represent a user-selected staging workflow."""
@@ -9663,10 +9676,7 @@ class Controller:
                     "result": "moved",
                 })
             if not scan_deferred:
-                if path_pair_id is None:
-                    force_scan_with_caller(self.__local_scan_process, caller="final_move")
-                else:
-                    force_scan_with_caller(self.__local_scan_process, path_pair_id, caller="final_move")
+                self.__request_local_scan_after_move(path_pair_id, "final_move")
             return Controller.MoveFromStagingResult.COMPLETED
         except _MovePublicationDeferred:
             if manual_move is not None and manual_move.pending_final_sync is not None:
@@ -13254,10 +13264,7 @@ class Controller:
             if count >= Controller.__MAX_MOVE_FAILURES
         })
         if not already_proved_final:
-            if file.path_pair_id is None:
-                force_scan_with_caller(self.__local_scan_process, caller="manual_move_retry")
-            else:
-                force_scan_with_caller(self.__local_scan_process, file.path_pair_id, caller="manual_move_retry")
+            self.__request_local_scan_after_move(file.path_pair_id, "manual_move_retry")
 
     def __complete_delete_local_lifecycle(
             self, file_id: str, path_pair_id: Optional[str], file_name: Optional[str] = None,

@@ -15229,6 +15229,34 @@ class TestController(unittest.TestCase):
         self.assertEqual(Controller.MoveFromStagingResult.DEFERRED, result)
         self.controller._Controller__local_scan_process.force_scan.assert_not_called()
 
+    def test_completed_rename_survives_local_scan_request_failure(self):
+        for error in (OSError(errno.EIO, "scan unavailable"), RuntimeError("scanner closed")):
+            with self.subTest(error=type(error)), tempfile.TemporaryDirectory() as work:
+                stage, final = Path(work, "stage"), Path(work, "final")
+                stage.mkdir()
+                final.mkdir()
+                source, destination = stage / "payload", final / "payload"
+                source.write_bytes(b"finished")
+                inode = source.stat().st_ino
+                self.controller._Controller__staging_path = str(stage)
+                self.controller._Controller__legacy_local_path = str(final)
+
+                observations = []
+
+                def fail_scan():
+                    observations.append((source.exists(), destination.stat().st_ino))
+                    raise error
+
+                with patch.object(self.controller._Controller__local_scan_process, "force_scan", side_effect=fail_scan) as scan:
+                    result = self.controller._Controller__move_from_staging("payload")
+
+                scan.assert_called_once_with()
+                self.assertEqual([(False, inode)], observations)
+                self.assertEqual(Controller.MoveFromStagingResult.COMPLETED, result)
+                self.assertFalse(source.exists())
+                self.assertEqual(b"finished", destination.read_bytes())
+                self.assertEqual(inode, destination.stat().st_ino)
+
     def test_move_from_staging_merges_missing_descendants_and_retains_collision_residue(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             staging_root = os.path.join(temp_dir, "incomplete")

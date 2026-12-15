@@ -18455,6 +18455,44 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual("downloaded", Controller._model_record_visible_state(model.get_file(file_id)))
         self.assertNotIn(file_id, controller._Controller__deferred_move_file_ids)
 
+    def test_deferred_move_requests_a_scan_without_reporting_a_failure(self):
+        controller = self._make_v092_pending_completion_controller()
+        controller.logger = MagicMock()
+        controller._Controller__move_from_staging.return_value = Controller.MoveFromStagingResult.DEFERRED
+        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+            ModelUpdater(controller).update()
+        controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
+        self.assertTrue(controller._Controller__pending_completion_file_names)
+        self.assertFalse(controller._Controller__persist.move_failure_counts)
+        self.assertFalse(any("failed staging move" in str(call) for call in controller.logger.warning.call_args_list))
+        controller.logger.info.assert_any_call("Staging move deferred pending a local scan")
+
+    def test_completed_move_settles_once_when_active_scan_request_fails(self):
+        controller = self._make_v092_pending_completion_controller()
+        updater = ModelUpdater(controller)
+        file_id = ModelFile.build_file_id("pending.bin", None)
+        controller._record_completion_scan_join_breadcrumb = MagicMock()
+        controller._mark_current_process_final_publication = Controller._mark_current_process_final_publication.__get__(controller)
+        requests = []
+
+        def request_scan():
+            if file_id in getattr(controller, "_Controller__current_process_final_publication_file_ids", ()):
+                requests.append(file_id)
+                raise RuntimeError("active scanner unavailable after placement")
+
+        controller._Controller__active_scan_process.force_scan.side_effect = request_scan
+        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+            updater.update()
+            self.assertEqual([file_id], requests)
+            self.assertIn(file_id, controller._Controller__persist.downloaded_file_names)
+            self.assertFalse(controller._Controller__pending_completion_file_names)
+            controller._Controller__model_builder.request_rebuild()
+            updater.update()
+
+        controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
+        controller._complete_download_start_lifecycle.assert_called_once_with(file_id)
+        controller._release_move_attempt.assert_called_once_with(file_id, True)
+
     def test_v092_pending_completion_publishes_moving_through_unlocked_copy(self):
         controller = self._make_v092_pending_completion_controller()
         model = controller._Controller__model

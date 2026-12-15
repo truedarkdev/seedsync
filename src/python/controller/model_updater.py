@@ -14859,10 +14859,13 @@ class ModelUpdater(_ControllerCoreAccess):
                         # A scan can rebuild the model while the same move is
                         # still deferred. Keep the pending move and let later
                         # authority changes retry it without another scan loop.
-                        controller.logger.warning(
-                            "Keeping download completion pending after failed staging move: %s",
-                            file.file_id,
-                        )
+                        if consume_budget:
+                            controller.logger.warning(
+                                "Keeping download completion pending after failed staging move: %s",
+                                file.file_id,
+                            )
+                        else:
+                            controller.logger.info("Staging move deferred pending a local scan")
                         if file.path_pair_id is None:
                             force_scan_with_caller(controller._Controller__local_scan_process, caller="failed_completion_move")
                         else:
