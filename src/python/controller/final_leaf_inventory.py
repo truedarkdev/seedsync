@@ -141,7 +141,23 @@ class QueueExclusionObservations:
         }
 
 
-def _children_by_identity(node: SystemFile) -> dict[str, SystemFile | None]:
+def addressable_component(name: str) -> bool:
+    return (
+        name not in ("", ".", "..")
+        and "/" not in name and "\\" not in name and "\x00" not in name
+        and (name.isascii() or not any("\ud800" <= char <= "\udfff" for char in name))
+    )
+
+
+def exact_scan_name(node: SystemFile) -> bool:
+    """Whether the scanner can attest to an addressable component spelling."""
+    name_lossy = node.name_lossy
+    return addressable_component(node.name) and name_lossy is not True and (
+        "\ufffd" not in node.name or name_lossy is False
+    )
+
+
+def children_by_identity(node: SystemFile) -> dict[str, SystemFile | None]:
     children: dict[str, SystemFile | None] = {}
     for child in node.iter_children():
         # A scanner can normalize distinct filesystem names to one decoded
@@ -160,6 +176,10 @@ def portable_final_inventory(
     needs_relative_path = include_paths or accepted_leaf is not None
 
     def visit(remote: SystemFile, local: SystemFile, relative: str, collision: bool) -> int:
+        if not exact_scan_name(remote) or not exact_scan_name(local):
+            if observations is not None:
+                observations.ambiguous_path()
+            return 0
         if remote.is_dir != local.is_dir:
             if observations is not None:
                 observations.remote_subtree(remote, "type_mismatch")
@@ -180,8 +200,8 @@ def portable_final_inventory(
         if collision and observations is None:
             return 0
 
-        remote_children = _children_by_identity(remote)
-        local_children = _children_by_identity(local)
+        remote_children = children_by_identity(remote)
+        local_children = children_by_identity(local)
         byte_count = 0
         for name, local_child in local_children.items():
             if name not in remote_children:

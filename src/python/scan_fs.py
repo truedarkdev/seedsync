@@ -53,6 +53,7 @@ class SystemFileData(SystemFileDataRequired, total=False):
     time_created: Optional[str]
     time_modified: Optional[str]
     mtime_ns: int
+    name_lossy: bool
     path_pair_id: Optional[str]
     path_pair_name: Optional[str]
     is_staging: bool
@@ -83,7 +84,8 @@ class SystemFile:
                  time_created: Optional[datetime] = None,
                  time_modified: Optional[datetime] = None,
                  is_staging: bool = False,
-                 mtime_ns: Optional[int] = None):
+                 mtime_ns: Optional[int] = None,
+                 name_lossy: Optional[bool] = None):
         if size < 0:
             raise ValueError("File size must be zero or greater")
         self.__name = name
@@ -92,6 +94,7 @@ class SystemFile:
         self.__timestamp_created = time_created
         self.__timestamp_modified = time_modified
         self.__mtime_ns = mtime_ns
+        self.__name_lossy = name_lossy
         self.__children: List[SystemFile] = []
         self.__path_pair_id: Optional[str] = None
         self.__path_pair_name: Optional[str] = None
@@ -110,6 +113,13 @@ class SystemFile:
     @property
     def name(self) -> str:
         return self.__name
+
+    @property
+    def name_lossy(self) -> Optional[bool]:
+        return self.__name_lossy
+
+    def _mark_name_ambiguous(self) -> None:
+        self.__name_lossy = True
 
     @property
     def size(self) -> int:
@@ -202,6 +212,8 @@ class SystemFile:
             d["time_modified"] = self.__timestamp_modified.isoformat()
         if self.__mtime_ns is not None:
             d["mtime_ns"] = self.__mtime_ns
+        if self.name_lossy is not None:
+            d["name_lossy"] = self.name_lossy
         if self.__path_pair_id is not None:
             d["path_pair_id"] = self.__path_pair_id
         if self.__path_pair_name is not None:
@@ -222,6 +234,7 @@ class SystemFile:
             time_created = datetime.fromisoformat(data["time_created"])
         if "time_modified" in data and data["time_modified"] is not None:
             time_modified = datetime.fromisoformat(data["time_modified"])
+        name_lossy = data.get("name_lossy")
         system_file = cls(
             name=data["name"],
             size=data["size"],
@@ -229,6 +242,7 @@ class SystemFile:
             time_created=time_created,
             time_modified=time_modified,
             mtime_ns=data.get("mtime_ns"),
+            name_lossy=name_lossy if type(name_lossy) is bool else None,
             is_staging=data.get("is_staging", False),
         )
         system_file.path_pair_id = data.get("path_pair_id")
@@ -410,9 +424,13 @@ class SystemScanner:
         Creates a system file from a DirEntry.
         """
         entry_stat = entry.stat()
+        raw_name = entry.name
+        name = raw_name.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
+        # A literal replacement character can be a valid UTF-8 path component.
+        # Record the distinction before a temporary-file suffix is removed.
+        name_lossy = name != raw_name if "\ufffd" in name else None
         if entry.is_dir():
             sub_children = self.__create_children(entry.path)
-            name = entry.name.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
             size = sum(sub_child.size for sub_child in sub_children)
             time_created = SystemScanner.__get_created_time(entry_stat)
             time_modified = datetime.fromtimestamp(entry_stat.st_mtime)
@@ -422,7 +440,8 @@ class SystemScanner:
                                   True,
                                   time_created=time_created,
                                   time_modified=time_modified,
-                                  mtime_ns=mtime_ns)
+                                  mtime_ns=mtime_ns,
+                                  name_lossy=name_lossy)
             for sub_child in sub_children:
                 sys_file.add_child(sub_child)
         else:
@@ -445,7 +464,7 @@ class SystemScanner:
                 # Temp files can be sparse or preallocated before LFTP writes
                 # the status sidecar, so do not trust the raw on-disk size.
                 file_size = 0
-            file_name = entry.name.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
+            file_name = name
             if self.__lftp_temp_file_suffix is not None and \
                     file_name != self.__lftp_temp_file_suffix and \
                     file_name.endswith(self.__lftp_temp_file_suffix):
@@ -458,12 +477,14 @@ class SystemScanner:
                                   False,
                                   time_created=time_created,
                                   time_modified=time_modified,
-                                  mtime_ns=mtime_ns)
+                                  mtime_ns=mtime_ns,
+                                  name_lossy=name_lossy)
             sys_file.status_sidecar_ready = status_sidecar_ready
         return sys_file
 
     def __create_children(self, path: str) -> List[SystemFile]:
         children: List[SystemFile] = []
+        possible_aliases: Dict[str, SystemFile] = {}
         # Files may get deleted while scanning, ignore the error.
         try:
             entries = os.scandir(path)
@@ -488,6 +509,12 @@ class SystemScanner:
                     except PermissionError:
                         self.scan_had_errors = True
                         continue
+                    if sys_file.name_lossy is not None:
+                        other = possible_aliases.setdefault(sys_file.name, sys_file)
+                        if other is not sys_file:
+                            # Full snapshots can be keyed by decoded name on receipt.
+                            other._mark_name_ambiguous()
+                            sys_file._mark_name_ambiguous()
                     children.append(sys_file)
             except PermissionError:
                 self.scan_had_errors = True
@@ -583,6 +610,8 @@ def _stream_shallow_file_data(file: SystemFile) -> SystemFileData:
         data["time_modified"] = file.timestamp_modified.isoformat()
     if file.mtime_ns is not None:
         data["mtime_ns"] = file.mtime_ns
+    if file.name_lossy is not None:
+        data["name_lossy"] = file.name_lossy
     if file.path_pair_id is not None:
         data["path_pair_id"] = file.path_pair_id
     if file.path_pair_name is not None:

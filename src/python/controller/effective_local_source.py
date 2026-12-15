@@ -147,10 +147,12 @@ def merge_split_local_tree(
             if source is None or retained.is_staging or not matches_exact_remote_leaf(source, retained):
                 result = stage.copy()
                 result.has_staging_collision = retained.has_staging_collision or stage.has_staging_collision
+                result.name_lossy = retained.merged_name_loss(stage)
                 return result
             # An overlapping Stage leaf needs its own exact identity. Portable
             # Final-only identity cannot reconcile a competing local pathname.
             result = retained.copy()
+            result.name_lossy = retained.merged_name_loss(stage)
             stage_matches = matches_exact_remote_leaf(source, stage)
             result.has_staging_collision = not stage_matches
             if observations is not None:
@@ -164,7 +166,13 @@ def merge_split_local_tree(
 
         source_children = {child.name: child for child in source.iter_children()} \
             if source is not None and source.is_dir else {}
-        stage_children = {child.name: child for child in stage.iter_children()} if stage is not None else {}
+        stage_children: dict[str, SystemFile] = {}
+        if stage is not None:
+            for child in stage.iter_children():
+                if child.name in stage_children:
+                    child = child.copy()
+                    child.name_lossy = True
+                stage_children[child.name] = child
         children = []
         for child in retained.iter_children():
             resolved = merge(child, stage_children.pop(child.name, None), source_children.get(child.name))
@@ -175,6 +183,7 @@ def merge_split_local_tree(
         children.extend(stage_children.values())
         children.sort(key=lambda child: child.name)
         result = retained.copy(children, is_staging=retained.is_staging and stage.is_staging)
+        result.name_lossy = retained.merged_name_loss(stage)
         if stage.is_staging or stage.has_staging_origin is True:
             result.has_staging_origin = True
         result.has_staging_collision = retained.has_staging_collision or stage.has_staging_collision

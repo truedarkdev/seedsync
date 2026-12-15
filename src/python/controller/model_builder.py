@@ -71,8 +71,14 @@ from .effective_local_source import (
 )
 from .extract import ExtractStatus, Extract
 from .queue_staging import QueueStagingLeaf
+from .staging_leaf_proof import (
+    finalizable_staging_paths, has_staging_ambiguity_descendant, matches_staging_leaf_metadata,
+    portable_mtime_second, queue_staging_leaves, remote_resume_identity, resolve_scan_path, staging_leaf_reason,
+    verified_complete_transfer_tree,
+)
 from .final_leaf_inventory import (
-    FinalLeafInventory, QueueExclusionObservations, matches_portable_final_identity, portable_final_inventory,
+    FinalLeafInventory, QueueExclusionObservations, children_by_identity, exact_scan_name,
+    matches_portable_final_identity, portable_final_inventory,
 )
 from .file_state_policy import (
     ExtractWarning, LeafCompletion, RootCompletion, extraction_state, has_authoritative_root_bytes,
@@ -384,11 +390,18 @@ class ModelBuilder:
             isinstance(value[0], str) and isinstance(value[1], str) else None
 
     @staticmethod
-    def __bucket_files(files: List[SystemFile]) -> dict[Optional[str], dict[str, SystemFile]]:
+    def __bucket_files(files: Iterable[SystemFile]) -> dict[Optional[str], dict[str, SystemFile]]:
         buckets: dict[Optional[str], dict[str, SystemFile]] = {}
         for file in files:
             pair_id = file.path_pair_id
-            buckets.setdefault(pair_id, {})[ModelBuilder.__root_file_id(file.name, pair_id)] = file
+            bucket = buckets.setdefault(pair_id, {})
+            root_id = ModelBuilder.__root_file_id(file.name, pair_id)
+            if root_id in bucket:
+                # The display still has one root per ID. An input that
+                # collapsed two scan entries cannot prove a native path.
+                file = file.copy()
+                file.name_lossy = True
+            bucket[root_id] = file
         return buckets
 
     @staticmethod
@@ -441,29 +454,18 @@ class ModelBuilder:
         precision, so a finer value would reject legitimate continuations
         while a missing raw value must fail closed.
         """
-        file_id = ModelFile.build_file_id(full_path, path_pair_id)
-        remote_file = self.__remote_files_by_pair.get(path_pair_id, {}).get(file_id)
-        if remote_file is None:
-            pair_id = path_pair_id
-            path = full_path
-            if not isinstance(path, str) or "\\" in path:
-                return None
-            parts = path.split("/")
-            if len(parts) < 2 or any(part in ("", ".", "..") for part in parts):
-                return None
-            remote_file = self.__remote_files_by_pair.get(pair_id, {}).get(
-                ModelFile.build_file_id(parts[0], pair_id),
-            )
-            for part in parts[1:]:
-                if remote_file is None or not remote_file.is_dir:
-                    return None
-                matches = [child for child in remote_file.iter_children() if child.name == part]
-                if len(matches) != 1:
-                    return None
-                remote_file = matches[0]
-        if remote_file is None or remote_file.is_dir or type(remote_file.mtime_ns) is not int:
+        if not isinstance(full_path, str):
             return None
-        return remote_file.size, remote_file.mtime_ns // 1_000_000_000
+        sources = self.__remote_files_by_pair.get(path_pair_id, {})
+        root = sources.get(ModelFile.build_file_id(full_path, path_pair_id))
+        if root is not None:
+            return remote_resume_identity(root, ())
+        root_name, *relative_parts = full_path.split("/")
+        if not relative_parts:
+            return None
+        return remote_resume_identity(
+            sources.get(ModelFile.build_file_id(root_name, path_pair_id)), tuple(relative_parts),
+        )
 
     def __local_files(self) -> dict[str, SystemFile]:
         """Flatten only callers that already need global authority."""
@@ -2477,40 +2479,7 @@ class ModelBuilder:
             remote_file, local_file, ancestor_has_collision=ancestor_has_staging_collision,
         ).byte_count
 
-    @staticmethod
-    def __mtime_epoch_second(system_file: SystemFile) -> Optional[int]:
-        """Return the finest portable mtime identity preserved by LFTP.
-
-        LFTP mirrors source mtimes at whole-second resolution, even when the
-        source filesystem reports nanoseconds.  Compare the raw epoch value at
-        that portable precision rather than falling back to timezone-dependent
-        display datetimes.
-        """
-        mtime_ns = system_file.mtime_ns
-        if type(mtime_ns) is not int:
-            return None
-        return mtime_ns // 1_000_000_000
-
     __leaf_matches_remote_queue_exclusion_identity = staticmethod(matches_portable_final_identity)
-
-    @staticmethod
-    def __leaf_matches_remote_collision_identity(remote_file: SystemFile,
-                                                  candidate_file: SystemFile) -> bool:
-        """Whether a collision leaf matches size and portable raw mtime.
-
-        Remote scanner mtimes may retain fractional nanoseconds while LFTP's
-        published final/staging leaves are second-precision.  Keep the raw
-        epoch value (rather than display datetimes), but compare the finest
-        precision common to both sides.  The controller's byte comparator is
-        still required before any collided staging leaf is removed.
-        """
-        local_mtime_ns = candidate_file.mtime_ns
-        remote_mtime_ns = remote_file.mtime_ns
-        return not remote_file.is_dir and not candidate_file.is_dir and \
-            candidate_file.size == remote_file.size and \
-            type(local_mtime_ns) is int and \
-            type(remote_mtime_ns) is int and \
-            local_mtime_ns // 1_000_000_000 == remote_mtime_ns // 1_000_000_000
 
     def __running_mirror_final_bytes(
             self, file_id: str, remote: Optional[SystemFile], status: Optional[LftpJobStatus],
@@ -2850,28 +2819,6 @@ class ModelBuilder:
         return local is None or (not effective_local_covers_completion(self.__remote_file(file_id), local)
                                  and not has_staging_collision_descendant(local))
 
-    @staticmethod
-    def __matching_staging_leaves(
-            remote_root: SystemFile, local_root: SystemFile,
-    ) -> Iterable[tuple[str, SystemFile, SystemFile]]:
-        def visit(remote_file: SystemFile, local_file: Optional[SystemFile], relative: str,
-                  collision_ancestor: bool = False) -> Iterable[tuple[str, SystemFile, SystemFile]]:
-            if local_file is None or remote_file.is_dir != local_file.is_dir:
-                return
-            collision = collision_ancestor or bool(getattr(local_file, "has_staging_collision", False))
-            if not remote_file.is_dir:
-                if relative and "\\" not in relative and not collision and bool(getattr(local_file, "is_staging", False)) and \
-                        not bool(getattr(local_file, "status_sidecar_ready", False)) and \
-                        ModelBuilder.__leaf_matches_remote_collision_identity(remote_file, local_file):
-                    yield relative, remote_file, local_file
-                return
-            local_children = {child.name: child for child in local_file.iter_children()}
-            for remote_child in remote_file.iter_children():
-                child_relative = remote_child.name if not relative else relative + "/" + remote_child.name
-                yield from visit(remote_child, local_children.get(remote_child.name), child_relative, collision)
-
-        return visit(remote_root, local_root, "")
-
     def get_finalizable_staging_leaf_candidates(self) -> tuple[tuple[str, str], ...]:
         """Return exact-identity staging leaves safe to publish independently."""
         candidates: list[tuple[str, str]] = []
@@ -2883,8 +2830,8 @@ class ModelBuilder:
             # presentation overlays must not authorize a physical move.
             local_root = self.__local_file(root_file_id)
             if local_root is not None:
-                candidates.extend((root_file_id, relative) for relative, _, _ in
-                                  self.__matching_staging_leaves(remote_root, local_root))
+                candidates.extend((root_file_id, relative) for relative in
+                                  finalizable_staging_paths(remote_root, local_root))
         return tuple(sorted(candidates))
 
     def get_queue_staging_leaves(
@@ -2897,69 +2844,17 @@ class ModelBuilder:
             return None
         if remote_root is None or local_root is None or not remote_root.is_dir:
             return ()
-        return tuple(
-            QueueStagingLeaf(relative, remote.size, remote.mtime_ns, local.mtime_ns, local.timestamp_created)
-            for relative, remote, local in self.__matching_staging_leaves(remote_root, local_root)
-            if type(remote.mtime_ns) is int and type(local.mtime_ns) is int and
-            isinstance(local.timestamp_created, datetime) and (
-                remote.mtime_ns == local.mtime_ns or local.mtime_ns % 1_000_000_000 == 0
-            )
-        )
+        return queue_staging_leaves(remote_root, local_root)
 
     def get_finalizable_staging_leaf_candidate_reason(
             self, root_file_id: str, relative_path: str,
     ) -> Optional[str]:
-        """Explain the staging predicate for one exact regular remote leaf.
-
-        ``None`` means the subject is not an extant regular leaf in this exact
-        Path Pair.  Otherwise the fixed result mirrors the full candidate
-        provider without scanning other roots or descendants.
-        """
-        if not isinstance(root_file_id, str) or not isinstance(relative_path, str) or \
-                not relative_path or "\\" in relative_path:
+        """Explain the staging predicate for one unambiguous regular remote leaf."""
+        if not isinstance(root_file_id, str) or not isinstance(relative_path, str):
             return None
-        parts = relative_path.split("/")
-        if any(not part for part in parts):
-            return None
-        remote = self.__remote_file(root_file_id)
-        local = self.__local_file(root_file_id)
-        if remote is None or not remote.is_dir:
-            return None
-
-        local_collision = False
-        for part in parts:
-            if not remote.is_dir:
-                return None
-            remote_child = next((child for child in remote.iter_children() if child.name == part), None)
-            if remote_child is None:
-                return None
-            if local is not None:
-                if local.is_dir != remote.is_dir:
-                    return "type"
-                local_collision |= bool(getattr(local, "has_staging_collision", False))
-                local = next((child for child in local.iter_children() if child.name == part), None)
-            remote = remote_child
-        if remote.is_dir:
-            return None
-        if local is not None and local.is_dir != remote.is_dir:
-            return "type"
-        if local is None:
-            return "missing"
-        local_collision |= bool(getattr(local, "has_staging_collision", False))
-        if local_collision:
-            return "collision"
-        if not bool(getattr(local, "is_staging", False)):
-            return "not_staging"
-        if bool(getattr(local, "status_sidecar_ready", False)):
-            return "sidecar"
-        if local.size != remote.size:
-            return "size"
-        local_mtime_ns = local.mtime_ns
-        remote_mtime_ns = remote.mtime_ns
-        if type(local_mtime_ns) is not int or type(remote_mtime_ns) is not int or \
-                local_mtime_ns // 1_000_000_000 != remote_mtime_ns // 1_000_000_000:
-            return "mtime"
-        return "match"
+        return staging_leaf_reason(
+            self.__remote_file(root_file_id), self.__local_file(root_file_id), relative_path,
+        )
 
     def has_verified_complete_staging_remote_identity(
             self, file_id: str, *, local_scan_session: object = None,
@@ -3020,88 +2915,11 @@ class ModelBuilder:
             remote_root: Optional[SystemFile], effective_root: Optional[SystemFile], *, require_staging: bool = True,
             allow_final_scaffolding: bool = False,
     ) -> bool:
-        if remote_root is None or effective_root is None or \
-                remote_root.is_dir != effective_root.is_dir:
-            return False
+        return verified_complete_transfer_tree(
+            remote_root, effective_root, require_staging=require_staging, allow_final_scaffolding=allow_final_scaffolding,
+        ) is not None
 
-        def visit(remote_file: SystemFile, effective_file: Optional[SystemFile]) -> tuple[bool, bool]:
-            if effective_file is None or remote_file.is_dir != effective_file.is_dir or \
-                    effective_file.has_staging_collision or (allow_final_scaffolding and "\\" in remote_file.name):
-                return False, False
-            if not remote_file.is_dir:
-                # A parsed pget map can describe a logical full size while
-                # the target is sparse, truncated, or otherwise not yet a
-                # physical completed file.  The sidecar is resume metadata,
-                # not completion proof: wait for LFTP to remove it and for a
-                # subsequent physical scanner result to carry the leaf.
-                if effective_file.status_sidecar_ready:
-                    return False, False
-                if getattr(effective_file, "is_staging", False):
-                    return (
-                        ModelBuilder.__leaf_matches_remote_collision_identity(
-                            remote_file, effective_file
-                        ),
-                        True,
-                    )
-                # A final leaf omitted from Queue must contribute the same
-                # portable LFTP identity to the root completion proof. Exact
-                # identity remains required by split-root merge/collision
-                # paths, which do not use this publication proof.
-                return ModelBuilder.__leaf_matches_remote_queue_exclusion_identity(
-                    remote_file, effective_file
-                ), False
-            remote_children = {child.name: child for child in remote_file.iter_children()}
-            effective_children = {child.name: child for child in effective_file.iter_children()}
-            for name, local_child in effective_children.items():
-                if name in remote_children:
-                    continue
-                if allow_final_scaffolding and not ModelBuilder.__has_staging_payload(local_child):
-                    continue
-                if local_child.has_staging_origin is not False or \
-                        ModelBuilder.__has_staging_ambiguity_descendant(local_child):
-                    return False, False
-            saw_leaf = False
-            for name, remote_child in remote_children.items():
-                verified, child_saw_leaf = visit(remote_child, effective_children.get(name))
-                if not verified:
-                    return False, False
-                saw_leaf = saw_leaf or child_saw_leaf
-            return True, saw_leaf
-
-        verified, saw_staging_leaf = visit(remote_root, effective_root)
-        return verified and saw_staging_leaf == require_staging
-
-    @staticmethod
-    def __has_staging_payload(node: SystemFile) -> bool:
-        if node.has_staging_collision or node.status_sidecar_ready:
-            return True
-        if not node.is_dir:
-            return node.is_staging
-        return any(ModelBuilder.__has_staging_payload(child) for child in node.iter_children())
-
-    @staticmethod
-    def __has_staging_ambiguity_descendant(
-            system_file: SystemFile, *, candidate_final_provenance: bool = False, inherited_final: bool = False,
-    ) -> bool:
-        """Find staged or colliding content, including ready sidecars."""
-        # A final-only scanned directory proves provenance for its descendants.
-        final = system_file.has_staging_origin is False or (
-            system_file.has_staging_origin is None and inherited_final
-        )
-        if system_file.is_staging or system_file.has_staging_collision or system_file.status_sidecar_ready:
-            return True
-        if candidate_final_provenance:
-            if not system_file.is_dir and not final:
-                return True
-        elif system_file.has_staging_origin is True:
-            return True
-        return any(
-            ModelBuilder.__has_staging_ambiguity_descendant(
-                child, candidate_final_provenance=candidate_final_provenance,
-                inherited_final=final,
-            )
-            for child in system_file.iter_children()
-        )
+    __has_staging_ambiguity_descendant = staticmethod(has_staging_ambiguity_descendant)
 
     def has_unresolved_staging_collision(self, file_id: str) -> bool:
         """Whether the effective root still has an unproven staging collision."""
@@ -3180,6 +2998,9 @@ class ModelBuilder:
                 relative: str = "",
         ) -> bool:
             nonlocal verified_claimed_original
+            if not exact_scan_name(remote_file) or (effective_file is not None and not exact_scan_name(effective_file)) or \
+                    (active_file is not None and not exact_scan_name(active_file)):
+                return False
             is_claimed_original = not remote_file.is_dir and relative == claimed_original
             if retired_original and is_claimed_original:
                 # The surviving Final inode is checked again by the move
@@ -3190,36 +3011,36 @@ class ModelBuilder:
                 return False
             has_collision = ancestor_has_collision or effective_file.has_staging_collision
             if remote_file.is_dir:
-                effective_children = {child.name: child for child in effective_file.iter_children()}
-                active_children = {
-                    child.name: child for child in active_file.iter_children()
-                } if active_file is not None and active_file.is_dir else {}
                 if active_file is not None and not active_file.is_dir:
                     return False
+                remote_children = children_by_identity(remote_file)
+                effective_children = children_by_identity(effective_file)
+                active_children = children_by_identity(active_file) if active_file is not None else {}
+                if any(None in group.values() for group in (remote_children, effective_children, active_children)):
+                    return False
+                prefix = relative + "/" if relative else ""
                 if claimed_original is not None:
-                    remote_names = {child.name for child in remote_file.iter_children()}
-                    prefix = relative + "/" if relative else ""
                     for name, child in effective_children.items():
-                        if name in remote_names or (not child.is_dir and prefix + name in claim_artifacts):
+                        assert child is not None
+                        if not exact_scan_name(child):
+                            return False
+                        if name in remote_children or (not child.is_dir and prefix + name in claim_artifacts):
                             continue
                         if child.is_staging or has_staging_descendant(child):
                             return False
-                return all(
-                    visit(
-                        remote_child,
-                        effective_children.get(remote_child.name),
-                        active_children.get(remote_child.name) if active_file is not None else None,
-                        has_collision,
-                        (relative + "/" + remote_child.name if relative else remote_child.name)
-                        if claimed_original is not None else "",
-                    )
-                    for remote_child in remote_file.iter_children()
-                )
+                for name, child in remote_children.items():
+                    assert child is not None
+                    if not visit(
+                        child, effective_children.get(name), active_children.get(name), has_collision,
+                        prefix + name if claimed_original is not None else "",
+                    ):
+                        return False
+                return True
             if not has_collision and not is_claimed_original:
                 return claimed_original is None or effective_file.size >= remote_file.size
-            if not ModelBuilder.__leaf_matches_remote_collision_identity(remote_file, effective_file):
+            if not matches_staging_leaf_metadata(remote_file, effective_file):
                 return False
-            verified = active_file is None or ModelBuilder.__leaf_matches_remote_collision_identity(
+            verified = active_file is None or matches_staging_leaf_metadata(
                 remote_file, active_file
             )
             if is_claimed_original:
@@ -3263,16 +3084,11 @@ class ModelBuilder:
                 pair_id not in reconciled_remote_path_pair_ids:
             return "unknown", None, None
         root = self.__remote_file(file_id)
-        if root is None or not root.is_dir or not relative_path or "\\" in relative_path:
+        if root is None or not root.is_dir or not relative_path:
             return "unknown", None, None
-        current = root
-        for component in relative_path.split("/"):
-            if component in ("", ".", "..") or not current.is_dir:
-                return "unknown", None, None
-            child = next((child for child in current.iter_children() if child.name == component), None)
-            if child is None:
-                return "absent", None, None
-            current = child
+        current, resolved = resolve_scan_path(root, tuple(relative_path.split("/")))
+        if current is None:
+            return ("absent" if resolved else "unknown"), None, None
         if current.is_dir:
             return "directory", None, None
         if type(current.mtime_ns) is not int or type(current.size) is not int:
@@ -3280,18 +3096,11 @@ class ModelBuilder:
         return "file", current.size, current.mtime_ns
 
     def is_remote_leaf_path(self, file_id: str, relative_path: str) -> bool:
-        """Whether a source-root-relative leaf is currently remote-listed."""
-        remote_file = self.__remote_file(file_id)
-        if remote_file is None or not relative_path:
+        """Whether an unambiguous source-root-relative leaf is remote-listed."""
+        if not relative_path:
             return False
-        current = remote_file
-        for component in relative_path.split("/"):
-            if not current.is_dir:
-                return False
-            current = next((child for child in current.iter_children() if child.name == component), None)
-            if current is None:
-                return False
-        return not current.is_dir
+        current, _ = resolve_scan_path(self.__remote_file(file_id), tuple(relative_path.split("/")))
+        return current is not None and not current.is_dir
 
     def __is_lifecycle_revoked_status_identity(
             self, file_id: str, job_id: Optional[int], job_type: Optional[str],
@@ -3333,8 +3142,8 @@ class ModelBuilder:
         # ordering between the seedbox and controller when their timezones
         # differ, so retain the authoritative final file unless raw epoch
         # provenance proves the remote content is newer.
-        local_mtime_second = ModelBuilder.__mtime_epoch_second(local_file)
-        remote_mtime_second = ModelBuilder.__mtime_epoch_second(remote_file)
+        local_mtime_second = portable_mtime_second(local_file)
+        remote_mtime_second = portable_mtime_second(remote_file)
         if local_mtime_second is None or remote_mtime_second is None:
             return False
         return remote_mtime_second > local_mtime_second
@@ -3779,6 +3588,7 @@ class ModelBuilder:
         """Accept only a root byte-counter change; all tree facts stay exact."""
         return (
             previous.name == current.name and
+            previous.name_lossy == current.name_lossy and
             previous.is_dir == current.is_dir and
             previous.timestamp_created == current.timestamp_created and
             previous.timestamp_modified == current.timestamp_modified and
@@ -3814,7 +3624,9 @@ class ModelBuilder:
             previous: SystemFile, current: SystemFile,
     ) -> bool:
         if not (
-            previous.name == current.name and previous.is_dir == current.is_dir and
+            previous.name == current.name and
+            previous.name_lossy == current.name_lossy and
+            previous.is_dir == current.is_dir and
             previous.timestamp_created == current.timestamp_created and
             previous.path_pair_id == current.path_pair_id and previous.path_pair_name == current.path_pair_name and
             previous.is_staging == current.is_staging and
@@ -4121,22 +3933,23 @@ class ModelBuilder:
                 return False
         # Unmatched Final payload and empty Stage scaffolding can block a
         # whole-root move even as the ordinary child placer can work safely.
-        if not self.__trees_have_verified_complete_remote_identity(remote, scanned, allow_final_scaffolding=True):
+        staged_paths = verified_complete_transfer_tree(
+            remote, scanned, allow_final_scaffolding=True, collect_staging_paths=True,
+        )
+        if not staged_paths:
             return False
-        has_candidate = False
-        for relative, _remote_leaf, _local_leaf in self.__matching_staging_leaves(remote, scanned):
-            has_candidate = True
+        for relative in staged_paths:
             child_name = remote.name + "/" + relative
             child_id = ModelFile.build_file_id(child_name, pair_id)
             if (child_id in self.__stopped_files or child_name in self.__stopped_files or
                     child_id in self.__lftp_statuses or child_id in self.__ambiguous_lftp_status_file_ids):
                 return False
-        if has_candidate and authoritative and authority is not None:
+        if authoritative and authority is not None:
             self.__verified_staged_placement_views[file_id] = (remote, scanned, authority[0])
             self.__verified_staged_placement_views.move_to_end(file_id)
             while len(self.__verified_staged_placement_views) > 16:
                 self.__verified_staged_placement_views.popitem(last=False)
-        return has_candidate
+        return True
 
     def __effective_local_split_evidence(
             self, file_id: str, existing: SystemFile, remote: SystemFile, active: SystemFile,
@@ -4738,7 +4551,7 @@ class ModelBuilder:
     ) -> dict[str, SystemFile]:
         if files is None:
             return dict(standing.get(pair_id, {}))
-        return {ModelBuilder.__root_file_id(file.name, pair_id): file for file in files if file.path_pair_id == pair_id}
+        return ModelBuilder.__bucket_files(file for file in files if file.path_pair_id == pair_id).get(pair_id, {})
 
     def __capture_pair_replacement(
             self, pair_id: Optional[str], local_files: dict[str, SystemFile], remote_files: dict[str, SystemFile],

@@ -492,6 +492,14 @@ class LocalScanner(IScanner):
             aggregation_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION)
             try:
                 all_names = sorted(root_names.union(staging_names))
+                # The accumulator uses decoded root names. A later literal
+                # spelling must not hide an earlier lossy root in this manifest.
+                lossy_root_names = set()
+                for raw_name in all_names:
+                    if not raw_name.isascii():
+                        decoded_name = raw_name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+                        if decoded_name != raw_name:
+                            lossy_root_names.add(decoded_name)
             finally:
                 finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
             aggregate_results: List[SystemFile] = []
@@ -669,6 +677,8 @@ class LocalScanner(IScanner):
                         self.__private_terminal_merge = {"state": "observation_failed",
                             "builder_source_identity": "not_established"}
                 if result is not None:
+                    if result.name in lossy_root_names:
+                        result.name_lossy = True
                     aggregation_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION)
                     try:
                         aggregate_results.append(result)
@@ -864,6 +874,7 @@ class LocalScanner(IScanner):
             mtime_ns=system_file.mtime_ns,
             is_staging=system_file.is_staging,
             has_staging_origin=system_file.has_staging_origin,
+            name_lossy=system_file.name_lossy,
         )
         cloned.path_pair_id = system_file.path_pair_id
         cloned.path_pair_name = system_file.path_pair_name
@@ -908,6 +919,7 @@ class LocalScanner(IScanner):
             mtime_ns=existing_file.mtime_ns,
             is_staging=False,
             has_staging_origin=True,
+            name_lossy=existing_file.merged_name_loss(staging_file),
         )
         merged_file.path_pair_id = existing_file.path_pair_id
         merged_file.path_pair_name = existing_file.path_pair_name
@@ -927,6 +939,7 @@ class LocalScanner(IScanner):
             merged_file = LocalScanner.__clone_system_file(existing_file)
             merged_file.has_staging_collision = True
             merged_file.has_staging_origin = True
+            merged_file.name_lossy = existing_file.merged_name_loss(staging_file)
             return merged_file
         # The final root is authoritative by location.  A split-root recovery
         # can contain a completed final leaf beside an older or sparse staging
@@ -936,4 +949,5 @@ class LocalScanner(IScanner):
         merged_file = LocalScanner.__clone_system_file(existing_file)
         merged_file.has_staging_collision = True
         merged_file.has_staging_origin = True
+        merged_file.name_lossy = existing_file.merged_name_loss(staging_file)
         return merged_file
