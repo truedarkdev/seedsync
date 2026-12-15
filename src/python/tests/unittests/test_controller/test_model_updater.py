@@ -87,6 +87,8 @@ from controller.model_updater import (
 from web.serialize.serialize_model import SerializeModel
 from controller.scan.active_demand import ActiveScanDemand
 from controller.scan.local_scanner import LocalScanner
+from controller.scan.publication_trace import ScanPublicationTrace
+from controller.scan.status_publication_trace import StatusPublication
 from controller.scan.reconciliation import JointScanReconciler, ScanSideState, filter_remote_roots
 from controller.scan.multi_path_scanner import MultiPathLocalScanner
 from controller.scan.scanner_process import _scan_pair_trace_token
@@ -3712,14 +3714,33 @@ class TestModelUpdater(unittest.TestCase):
 
     def test_scan_authority_publication_survives_disabled_and_throwing_diagnostics(self):
         snapshots = []
-        for mode in ("disabled", "enabled", "throwing"):
+        published_files = []
+        for mode in ("disabled", "enabled", "throwing", "status_throwing"):
             with self.subTest(mode=mode):
+                root = SystemFile("root", 1)
+                root.path_pair_id = "pair"
                 remote = ScannerResult(
-                    datetime.now(), [SystemFile("root", 1)], scanned_path_pair_ids={"pair"},
+                    datetime.now(), [root], scanned_path_pair_ids={"pair"},
                 )
-                controller, _ = self._make_progressive_update_controller(remote, authoritative=True)
+                builder = ModelBuilder()
+                builder.set_remote_files([root])
+                controller, _ = self._make_progressive_update_controller(
+                    remote, authoritative=True, model_builder=builder, model=builder.build_model(),
+                )
+                join_calls = []
+
+                def record_join(_source, message, details, **_metadata):
+                    join_calls.append((message, details))
+                    if mode == "throwing" or (mode == "status_throwing" and message == "scan_status_publication_join"):
+                        raise OSError("scan join sink failed")
+
+                factory = MagicMock(return_value=SimpleNamespace(
+                    is_effectively_enabled=lambda category, _level: mode != "disabled" and category == "scan.pair_join",
+                    record=record_join,
+                ))
                 controller._Controller__context.breadcrumb_trace = SimpleNamespace(
                     is_effectively_enabled=lambda category, _level="info": mode != "disabled" and category == "scan.authority",
+                    create_emitter=factory,
                 )
                 controller.notify_model_summary_changed = MagicMock()
                 calls = []
@@ -3735,15 +3756,28 @@ class TestModelUpdater(unittest.TestCase):
                 updater.update()
                 publication = dict(controller._Controller__scan_authority_snapshot)
                 snapshots.append(publication)
+                model = controller._Controller__model
+                published_files.append([(row.file_id, row.state, row.remote_present) for row in model.iter_files()])
                 controller.notify_model_summary_changed.assert_called_once_with()
+                factory.assert_called_once_with()
                 self.assertEqual(len(calls), 0 if mode == "disabled" else 1)
+                self.assertEqual(
+                    0 if mode == "disabled" else 1, sum(event == "scan_pair_join" for event, _ in join_calls),
+                )
+                if mode == "disabled":
+                    self.assertEqual([], join_calls)
+                if mode in ("enabled", "status_throwing"):
+                    details, = [details for event, details in join_calls if event == "scan_status_publication_join"]
+                    self.assertEqual(publication["publication_id"], details["pub"])
+                    self.assertEqual(publication["model_version"], details["ver"])
 
                 controller._Controller__remote_scan_process.pop_latest_result.return_value = None
                 updater.update()
                 self.assertEqual(publication, controller._Controller__scan_authority_snapshot)
                 self.assertEqual(len(calls), 0 if mode == "disabled" else 1)
-        self.assertEqual(snapshots[0], snapshots[1])
-        self.assertEqual(snapshots[0], snapshots[2])
+        self.assertTrue(published_files[0])
+        self.assertEqual([snapshots[0]] * 4, snapshots)
+        self.assertEqual([published_files[0]] * 4, published_files)
 
     def test_scan_authority_identity_only_repeat_does_not_notify_summary_but_transition_does(self):
         first_remote = ScannerResult(
@@ -14772,10 +14806,10 @@ class TestModelUpdater(unittest.TestCase):
                 durable_enabled=True, durable_path=trace_path,
             )
             controller._Controller__context.breadcrumb_trace = trace
-            updater = ModelUpdater(controller)
             status_admission_results = []
             bounded_status_metadata = []
-            join_emitter = updater._ModelUpdater__scan_pair_join_emitter
+            join_emitter = trace.create_emitter()
+            publication_trace = ScanPublicationTrace(join_emitter)
             original_record = join_emitter.record
             def record_with_receipt(*args, **kwargs):
                 result = original_record(*args, **kwargs)
@@ -14790,40 +14824,51 @@ class TestModelUpdater(unittest.TestCase):
                 return result
             join_emitter.record = record_with_receipt
             try:
-                updater._record_scan_pair_joins(
+                publication_trace.record(
+                    controller,
                     None, remote, authority, remote_scoped_snapshot=snapshot,
                     remote_filtered_snapshot=snapshot, progressive_delta_keys=set(snapshot),
                     reconciled_remote_roots=roots, model_builder=builder,
-                    raw_statuses=statuses, filtered_statuses=statuses[:4],
-                    consumed_statuses=[statuses[0], consumed_only, statuses[2]],
-                    raw_status_id_counts=raw_status_id_counts,
-                    active_status_file_ids={status.file_id for status in statuses},
-                    malformed_status_file_ids={statuses[2].file_id},
-                    status_source="cached_unhealthy", status_fresh=True, status_healthy=True,
+                    statuses=StatusPublication(
+                        raw_statuses=statuses, filtered_statuses=statuses[:4],
+                        consumed_statuses=[statuses[0], consumed_only, statuses[2]],
+                        raw_status_id_counts=raw_status_id_counts,
+                        active_status_file_ids={status.file_id for status in statuses},
+                        malformed_status_file_ids={statuses[2].file_id},
+                        status_source="cached_unhealthy", status_fresh=True, status_healthy=True,
+                    ),
                 )
                 # An untouched delta is not a lossless source replacement.
                 # Missing readers and a different published version stay unknown.
-                updater._record_scan_pair_joins(
+                publication_trace.record(
+                    controller,
                     None, remote, dict(authority, model_version=model.version + 1),
                     remote_scoped_snapshot=snapshot,
                     progressive_delta_keys=set(), reconciled_remote_roots=[],
-                    model_builder=object(), raw_statuses=statuses,
-                    filtered_statuses=statuses[:4],
-                    consumed_statuses=[statuses[0], statuses[2], statuses[1]],
-                    raw_status_id_counts={status.file_id: 1 for status in statuses},
-                    active_status_file_ids={status.file_id for status in statuses},
-                    malformed_status_file_ids={statuses[2].file_id},
+                    model_builder=object(),
+                    statuses=StatusPublication(
+                        raw_statuses=statuses,
+                        filtered_statuses=statuses[:4],
+                        consumed_statuses=[statuses[0], statuses[2], statuses[1]],
+                        raw_status_id_counts={status.file_id: 1 for status in statuses},
+                        active_status_file_ids={status.file_id for status in statuses},
+                        malformed_status_file_ids={statuses[2].file_id},
+                    ),
                 )
                 unknown_job = SimpleNamespace(
                     name=statuses[0].name, path_pair_id=statuses[0].path_pair_id,
                     file_id=statuses[0].file_id, job_correlation=None,
                 )
-                updater._record_scan_pair_joins(
+                publication_trace.record(
+                    controller,
                     None, remote, dict(authority, publication_id=None),
-                    model_builder=builder, raw_statuses=[unknown_job],
-                    filtered_statuses=[], consumed_statuses=statuses,
-                    raw_status_id_counts={unknown_job.file_id: 1},
-                    active_status_file_ids=set(), malformed_status_file_ids=set(),
+                    model_builder=builder,
+                    statuses=StatusPublication(
+                        raw_statuses=[unknown_job],
+                        filtered_statuses=[], consumed_statuses=statuses,
+                        raw_status_id_counts={unknown_job.file_id: 1},
+                        active_status_file_ids=set(), malformed_status_file_ids=set(),
+                    ),
                 )
             finally:
                 trace.close(2.0)
@@ -14959,11 +15004,9 @@ class TestModelUpdater(unittest.TestCase):
                 return "enqueued"
 
         emitter = Emitter()
-        controller._Controller__context.breadcrumb_trace = SimpleNamespace(
-            create_emitter=lambda: emitter,
-        )
-        updater = ModelUpdater(controller)
-        updater._record_scan_pair_joins(
+        publication_trace = ScanPublicationTrace(emitter)
+        publication_trace.record(
+            controller,
             None, remote, {"outcome": "adopt", "reason": "pair_delta_adopted"},
             effective_local_reconciled_ids=set(), builder_unknown_local_ids={pair_id},
         )
@@ -15000,10 +15043,8 @@ class TestModelUpdater(unittest.TestCase):
                 return "dropped"
 
         emitter = Emitter()
-        factory = MagicMock(return_value=emitter)
-        controller._Controller__context.breadcrumb_trace = SimpleNamespace(create_emitter=factory)
-        updater = ModelUpdater(controller)
-        self.assertEqual(1, factory.call_count)
+        publication_trace = ScanPublicationTrace(emitter)
+
         class StatusProbe(list):
             accesses = 0
 
@@ -15023,16 +15064,19 @@ class TestModelUpdater(unittest.TestCase):
         )
         authority = {"outcome": "reject", "reason": "authorization_rejected", "publication_id": 2}
 
-        updater._record_scan_pair_joins(
+        publication_trace.record(
+            controller,
             local, remote, authority,
-            raw_statuses=disabled_statuses, filtered_statuses=disabled_statuses,
-            consumed_statuses=disabled_statuses,
+            statuses=StatusPublication(
+                raw_statuses=disabled_statuses, filtered_statuses=disabled_statuses,
+                consumed_statuses=disabled_statuses,
+            ),
         )
         self.assertEqual([], emitter.records)
         self.assertEqual(0, disabled_statuses.accesses)
 
         emitter.enabled = True
-        updater._record_scan_pair_joins(local, remote, authority)
+        publication_trace.record(controller, local, remote, authority)
         self.assertEqual(8, len(emitter.records))
         for source, message, details, metadata in emitter.records:
             self.assertEqual(("model_updater", "scan_pair_join"), (source, message))
@@ -15044,16 +15088,19 @@ class TestModelUpdater(unittest.TestCase):
             self.assertLessEqual(len(details), 24)
             self.assertNotIn("private-pair", json.dumps(details))
         empty = ScannerResult(datetime.now(), [], scanned_path_pair_ids=set())
-        updater._record_scan_pair_joins(empty, None, authority)
+        publication_trace.record(controller, empty, None, authority)
         self.assertEqual(8, len(emitter.records))
 
         emitter.fail_status = True
         before_sink_failure = len(emitter.records)
-        updater._record_scan_pair_joins(
+        publication_trace.record(
+            controller,
             local, remote, authority, model_builder=object(),
-            raw_statuses=[], filtered_statuses=[], consumed_statuses=[],
-            raw_status_id_counts={}, active_status_file_ids=set(),
-            malformed_status_file_ids=set(),
+            statuses=StatusPublication(
+                raw_statuses=[], filtered_statuses=[], consumed_statuses=[],
+                raw_status_id_counts={}, active_status_file_ids=set(),
+                malformed_status_file_ids=set(),
+            ),
         )
         # The status sink fails only after this real nonempty pair path has
         # emitted its ordinary pair rows; the status event itself is isolated.

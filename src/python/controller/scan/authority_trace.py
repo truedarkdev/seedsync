@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
 import time
 from itertools import islice
 from logging import Logger
-from typing import TYPE_CHECKING, Callable, Mapping, NamedTuple
+from typing import TYPE_CHECKING, Callable, Iterator, Mapping, NamedTuple
 
 from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
 from model import ModelFile
@@ -92,6 +93,34 @@ def record_scan_join(emitter: object, message: str, details: dict[str, object], 
         "model_updater", message, details, stage="scan_authority", event_type="state_transition",
         category="scan.pair_join", level="info", corr_id=correlation, flow_id=correlation, trace_scope="flow",
     )
+
+
+@contextmanager
+def matching_scan_publication(
+        controller: object, authority: Mapping[str, object], *, require_publication_id: bool = False,
+) -> Iterator[object | None]:
+    """Lease the model for bounded reads of the specified settled publication."""
+    model = getattr(controller, "_Controller__model", None)
+    lock = getattr(controller, "_Controller__model_lock", None)
+    publication_id = authority.get("publication_id")
+    expected_version = authority.get("model_version")
+
+    def snapshot_matches() -> bool:
+        snapshot = getattr(controller, "_Controller__scan_authority_snapshot", None)
+        if not isinstance(snapshot, dict):
+            return False
+        current_id = snapshot.get("publication_id")
+        return (not require_publication_id or type(current_id) is int) and current_id == publication_id
+
+    if model is None or lock is None or type(expected_version) is not int or (
+            require_publication_id and (type(publication_id) is not int or publication_id < 0)
+    ) or not snapshot_matches():
+        yield None
+        return
+    with lock:
+        matches = (snapshot_matches() and getattr(controller, "_Controller__model", None) is model
+                   and getattr(model, "version", None) == expected_version)
+        yield model if matches else None
 
 
 class RemoteRootJoin(NamedTuple):

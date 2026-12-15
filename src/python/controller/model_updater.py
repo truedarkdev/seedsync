@@ -120,6 +120,7 @@ from .child_finalization import (
     active_child_transfers, normalize_child_candidates,
 )
 from .lftp_status_intake import (
+    LFTP_STATUS_SOURCES as _COMPLETION_GATE_LFTP_SOURCES,
     LftpStatusObservation, observe_status_poll, positive_running_mirror_identity,
 )
 from .completion_retirement import (
@@ -153,9 +154,9 @@ from .scan.trace_targets import (
 from .scan.final_visibility import FinalMoveVisibility
 from .scan.reconciliation import JointScanReconciler, reconcile_scan_publication
 from .scan.reconciliation_trace import record_reconciliation
-from .scan.authority_trace import (
-    record_remote_root_membership, record_scan_join, record_settled_scan_authority, select_remote_root_joins,
-)
+from .scan.authority_trace import record_settled_scan_authority
+from .scan.publication_trace import ScanPublicationTrace
+from .scan.status_publication_trace import StatusPublication
 from .scan.publication import (
     ScanPublicationInput, ScanSidePublication, SettledScanFacts, SettledScanPublication,
     scan_authority_semantic_snapshot, scan_generation, scan_pair_count, scan_result_final,
@@ -184,17 +185,9 @@ if TYPE_CHECKING:
     from .controller import Controller
 
 
-_COMPLETION_GATE_LFTP_SOURCES = frozenset({
-    "cached_error", "cached_idle", "cached_inflight", "cached_retry",
-    "cached_unhealthy", "error_empty", "fresh_healthy", "fresh_unhealthy",
-    "inflight_empty", "retry_empty", "unhealthy_empty",
-})
-
-
 _ACTIVE_DELTA_REJECTION_CORRELATION_TARGET_LIMIT = 16
 _ACTIVE_DELTA_REJECTION_CORRELATION_COUNT_LIMIT = 128
 _SCAN_ADOPTION_TRACE_CATEGORY = "scan.adoption"
-_SCAN_STATUS_PUBLICATION_JOIN_LIMIT = 4
 
 
 def _record_selected_root_scan_join(
@@ -3204,10 +3197,11 @@ class ModelUpdater:
         )
         emitter_factory = getattr(breadcrumb_trace, "create_emitter", None)
         try:
-            self.__scan_pair_join_emitter = emitter_factory() if callable(emitter_factory) else None
+            self.__trace_emitter = emitter_factory() if callable(emitter_factory) else None
         except Exception:
-            self.__scan_pair_join_emitter = None
-        self.__active_progress_trace = ActiveProgressTrace(self.__scan_pair_join_emitter)
+            self.__trace_emitter = None
+        self.__active_progress_trace = ActiveProgressTrace(self.__trace_emitter)
+        self.__scan_publication_trace = ScanPublicationTrace(self.__trace_emitter)
 
     def _completed_folder_move_binding(self, file_id: str, pair_id: Optional[str]) -> Optional[MoveBinding]:
         return _current_final_presentation_binding(self._controller, file_id, pair_id)
@@ -3388,446 +3382,6 @@ class ModelUpdater:
             return
         self.__publication_retry_pending = False
         self.__record_publication_retry("retry_adopted")
-
-    def _record_scan_pair_joins(
-            self, local_scan: Optional[ScannerResult], remote_scan: Optional[ScannerResult],
-            authority: Mapping[str, object], *,
-            effective_local_reconciled_ids: object = None,
-            builder_unknown_local_ids: object = None,
-            remote_scoped_snapshot: object = None,
-            remote_filtered_snapshot: object = None,
-            progressive_delta_keys: object = None,
-            reconciled_remote_roots: object = None,
-            model_builder: object = None,
-            raw_statuses: object = None,
-            filtered_statuses: object = None,
-            consumed_statuses: object = None,
-            raw_status_id_counts: object = None,
-            active_status_file_ids: object = None,
-            malformed_status_file_ids: object = None,
-            status_source: object = None,
-            status_fresh: object = None,
-            status_healthy: object = None,
-    ) -> None:
-        """Queue bounded pair joins for the settled source-authority outcome."""
-        emitter = self.__scan_pair_join_emitter
-        if emitter is None:
-            return
-        try:
-            enabled = getattr(emitter, "is_effectively_enabled", None)
-            if callable(enabled) and not enabled("scan.pair_join", "info"):
-                return
-            controller = self._controller
-            def pair_set(result: Optional[ScannerResult], field_name: str) -> set[str]:
-                values = getattr(result, field_name, ()) if result is not None else ()
-                if not isinstance(values, (set, frozenset, list, tuple)):
-                    return set()
-                try:
-                    return {value for value in values if isinstance(value, str) and value}
-                except TypeError:
-                    return set()
-
-            local_scanned = pair_set(local_scan, "scanned_path_pair_ids")
-            local_completed = pair_set(local_scan, "completed_path_pair_ids")
-            local_unknown = pair_set(local_scan, "unknown_path_pair_ids")
-            remote_scanned = pair_set(remote_scan, "scanned_path_pair_ids")
-            remote_completed = pair_set(remote_scan, "completed_path_pair_ids")
-            remote_unknown = pair_set(remote_scan, "unknown_path_pair_ids")
-            all_pairs = local_scanned | local_completed | local_unknown | remote_scanned | remote_completed | remote_unknown
-            if not all_pairs:
-                return
-
-            def generation(result: Optional[ScannerResult]) -> Optional[int]:
-                if result is None:
-                    return None
-                try:
-                    return int(getattr(result, "generation", 0))
-                except (TypeError, ValueError):
-                    return None
-
-            def membership(values: object) -> set[str]:
-                try:
-                    return {value for value in values if isinstance(value, str)}
-                except TypeError:
-                    return set()
-
-            def digest(result: Optional[ScannerResult], side: str) -> Optional[str]:
-                value = getattr(result, "session_token", None)
-                if not isinstance(value, str):
-                    process = getattr(controller, "_Controller__{}_scan_process".format(side), None)
-                    value = getattr(process, "session_token", None)
-                return trace_session_digest(value) if isinstance(value, str) else None
-
-            total = len(all_pairs)
-            pair_correlations = {
-                pair_id: opaque_trace_correlation("scan-pair|" + pair_id) for pair_id in sorted(all_pairs)[:8]
-            }
-            local_digest = digest(local_scan, "local")
-            remote_digest = digest(remote_scan, "remote")
-            local_generation = generation(local_scan)
-            remote_generation = generation(remote_scan)
-            local_reconciled = membership(getattr(
-                controller, "_Controller__reconciled_local_path_pair_ids", (),
-            ))
-            remote_reconciled = membership(getattr(
-                controller, "_Controller__reconciled_remote_path_pair_ids", (),
-            ))
-
-            def pair_membership(values: object, pair_id: str) -> object:
-                if not isinstance(values, (set, frozenset, list, tuple)):
-                    return "unknown"
-                try:
-                    return pair_id in values
-                except Exception:
-                    return "unknown"
-
-            def standing_side(side: str, pair_id: str) -> dict[str, object]:
-                result: dict[str, object] = {
-                    "generation": "unknown", "identity_digest": "unknown",
-                    "process_identity_digest": "unknown", "accumulator_completed": "unknown",
-                    "accumulator_incomplete": "unknown",
-                }
-                try:
-                    tokens = getattr(controller, "_Controller__scan_authority_tokens", None)
-                    side_tokens = tokens.get(side) if isinstance(tokens, dict) else None
-                    token = side_tokens.get(pair_id) if isinstance(side_tokens, dict) else None
-                    if isinstance(token, tuple) and len(token) == 2 and \
-                            isinstance(token[0], str) and token[0] and type(token[1]) is int:
-                        result["generation"] = token[1]
-                        result["identity_digest"] = trace_session_digest(token[0])
-                except Exception:
-                    pass
-                try:
-                    process = getattr(controller, "_Controller__{}_scan_process".format(side), None)
-                    session = getattr(process, "session_token", None)
-                    if isinstance(session, str) and session:
-                        result["process_identity_digest"] = trace_session_digest(session)
-                except Exception:
-                    pass
-                try:
-                    accumulator = getattr(
-                        controller, "_Controller__progressive_{}_scan_state".format(side), None,
-                    )
-                    if isinstance(accumulator, _ProgressiveScanAccumulator):
-                        result["accumulator_completed"] = pair_id in accumulator.completed_pairs()
-                        result["accumulator_incomplete"] = pair_id in accumulator.incomplete_pairs()
-                except Exception:
-                    pass
-                return result
-
-            for index, (pair_id, pair_token) in enumerate(pair_correlations.items()):
-                local_standing = standing_side("local", pair_id)
-                remote_standing = standing_side("remote", pair_id)
-                details: dict[str, object] = {
-                    "schema": "scan_pair_join.v1",
-                    "target_correlation": pair_token,
-                    "outcome": authority.get("outcome"),
-                    "reason": authority.get("reason"),
-                    "publication_id": authority.get("publication_id"),
-                    "local_scan_digest": local_digest,
-                    "local_generation": local_generation,
-                    "local_scanned": pair_id in local_scanned,
-                    "local_completed": pair_id in local_completed,
-                    "local_unknown": pair_id in local_unknown,
-                    "local_reconciled": pair_id in local_reconciled,
-                    "local_healthy": getattr(controller, "_Controller__last_local_reconciliation_healthy", None),
-                    "remote_scan_digest": remote_digest,
-                    "remote_generation": remote_generation,
-                    "remote_scanned": pair_id in remote_scanned,
-                    "remote_completed": pair_id in remote_completed,
-                    "remote_unknown": pair_id in remote_unknown,
-                    "remote_reconciled": pair_id in remote_reconciled,
-                    "remote_healthy": getattr(controller, "_Controller__last_remote_reconciliation_healthy", None),
-                    "pair_index": index,
-                    "pair_total": total,
-                    "pair_truncated": total > 8,
-                    "captured_monotonic_ns": time.monotonic_ns(),
-                    # Keep primitive fields one collection level below the
-                    # details map so the ingress sanitizer retains them.
-                    # Order: schema, local gen/id/process-id/completed/incomplete,
-                    # remote gen/id/process-id/completed/incomplete, raw local/remote,
-                    # effective local reconciliation, Builder unknown overlay.
-                    "standing_scan": [
-                        "scan_pair_standing_authority.v1",
-                        local_standing["generation"], local_standing["identity_digest"],
-                        local_standing["process_identity_digest"],
-                        local_standing["accumulator_completed"], local_standing["accumulator_incomplete"],
-                        remote_standing["generation"], remote_standing["identity_digest"],
-                        remote_standing["process_identity_digest"],
-                        remote_standing["accumulator_completed"], remote_standing["accumulator_incomplete"],
-                        pair_membership(
-                            getattr(controller, "_Controller__reconciled_local_path_pair_ids", None), pair_id,
-                        ),
-                        pair_membership(
-                            getattr(controller, "_Controller__reconciled_remote_path_pair_ids", None), pair_id,
-                        ),
-                        pair_membership(effective_local_reconciled_ids, pair_id),
-                        pair_membership(builder_unknown_local_ids, pair_id),
-                    ],
-                }
-                record_scan_join(emitter, "scan_pair_join", details, pair_token)
-
-            if isinstance(remote_scoped_snapshot, Mapping):
-                root_total = len(remote_scoped_snapshot)
-                selected_roots = select_remote_root_joins(remote_scoped_snapshot, pair_correlations)
-                if selected_roots:
-                    model_codes: dict[tuple[str, str], str] = {}
-                    model = getattr(controller, "_Controller__model", None)
-                    model_lock = getattr(controller, "_Controller__model_lock", None)
-                    expected_model_version = authority.get("model_version")
-                    standing = getattr(controller, "_Controller__scan_authority_snapshot", None)
-                    publication_matches = isinstance(standing, dict) and \
-                        standing.get("publication_id") == authority.get("publication_id")
-                    if model is not None and model_lock is not None and publication_matches and \
-                            type(expected_model_version) is int:
-                        try:
-                            with model_lock:
-                                published_model = getattr(controller, "_Controller__model", None)
-                                if published_model is model and \
-                                        getattr(published_model, "version", None) == expected_model_version:
-                                    for row in selected_roots:
-                                        try:
-                                            model_file = published_model.get_file(row.model_file_id)
-                                        except (KeyError, ModelError):
-                                            model_codes[row.key] = "m"
-                                        except Exception:
-                                            pass
-                                        else:
-                                            remote_present = getattr(model_file, "remote_present", None)
-                                            if type(remote_present) is bool:
-                                                model_codes[row.key] = "r" if remote_present else "l"
-                        except Exception:
-                            pass
-                    record_remote_root_membership(
-                        emitter, authority, pair_correlations, selected_roots, root_total,
-                        filtered=remote_filtered_snapshot, delta=progressive_delta_keys,
-                        reconciled=reconciled_remote_roots,
-                        builder_lookup=getattr(model_builder, "_ModelBuilder__remote_file", None),
-                        model_codes=model_codes,
-                        remote_authority=getattr(controller, "_Controller__reconciled_remote_path_pair_ids", None),
-                    )
-
-            # Sample bounded raw and consumed prefixes as one sibling of the
-            # scan publication join, sharing its event gate and cadence.
-            if raw_statuses is not None or filtered_statuses is not None or consumed_statuses is not None:
-                try:
-                    self._record_status_publication_join(
-                        emitter, controller, authority, model_builder,
-                        raw_statuses=raw_statuses,
-                        filtered_statuses=filtered_statuses,
-                        consumed_statuses=consumed_statuses,
-                        raw_status_id_counts=raw_status_id_counts,
-                        active_status_file_ids=active_status_file_ids,
-                        malformed_status_file_ids=malformed_status_file_ids,
-                        status_source=status_source,
-                        status_fresh=status_fresh,
-                        status_healthy=status_healthy,
-                        poll_correlation=getattr(self, "_ModelUpdater__progress_lineage_correlation", None),
-                    )
-                except Exception:
-                    logger = getattr(controller, "logger", None)
-                    if logger is not None:
-                        logger.debug("Ignoring status publication join breadcrumb failure", exc_info=True)
-        except Exception:
-            logger = getattr(self._controller, "logger", None)
-            if logger is not None:
-                try:
-                    logger.debug("Ignoring scan pair join breadcrumb failure", exc_info=True)
-                except Exception:
-                    pass
-
-    @staticmethod
-    def _record_status_publication_join(
-            emitter: object, controller: object, authority: Mapping[str, object],
-            builder: object, *, raw_statuses: object, filtered_statuses: object,
-            consumed_statuses: object, raw_status_id_counts: object,
-            active_status_file_ids: object, malformed_status_file_ids: object,
-            status_source: object, status_fresh: object, status_healthy: object,
-            poll_correlation: object = None,
-    ) -> None:
-        """Join bounded raw and consumed status prefixes to published roots."""
-        def count(value: object) -> Optional[int]:
-            return len(value) if isinstance(value, (list, tuple)) else None
-
-        raw_count, filtered_count, consumed_count = map(
-            count, (raw_statuses, filtered_statuses, consumed_statuses),
-        )
-        raw_limit = _SCAN_STATUS_PUBLICATION_JOIN_LIMIT // 2
-        consumed_limit = _SCAN_STATUS_PUBLICATION_JOIN_LIMIT - raw_limit
-        raw_sample = list(islice(raw_statuses, raw_limit)) \
-            if isinstance(raw_statuses, (list, tuple)) else []
-        consumed_sample = list(islice(consumed_statuses, consumed_limit)) \
-            if isinstance(consumed_statuses, (list, tuple)) else []
-        omitted = (
-            max(0, raw_count - raw_limit) + max(0, consumed_count - consumed_limit)
-            if raw_count is not None and consumed_count is not None else None
-        )
-        no_id = "u" * 16
-        rows: list[dict[str, object]] = []
-        consumed_map = getattr(builder, "_ModelBuilder__lftp_statuses", None)
-        sampled_statuses = [(status, "r") for status in raw_sample]
-        sampled_statuses.extend((status, "c") for status in consumed_sample)
-        for status, origin in sampled_statuses:
-            row: dict[str, object] = {
-                "id": None, "name": None, "pair": None, "job": "u" * 25,
-                "membership": "uuu", "source": "uu", "model_id": no_id,
-                "name_relation": "u", "model_presence": "uu", "relation": "u", "join": "u",
-                "origin": origin, "size": "uuu",
-            }
-            try:
-                name, pair_id, file_id = (getattr(status, key, None)
-                                          for key in ("name", "path_pair_id", "file_id"))
-                valid = isinstance(name, str) and bool(name) and (pair_id is None or isinstance(pair_id, str)) \
-                    and type(file_id) is str \
-                    and file_id == ModelFile.build_file_id(name, pair_id)
-                if valid:
-                    row.update({
-                        "id": file_id, "name": name, "pair": pair_id,
-                        "status_id": opaque_trace_correlation("status-root|" + file_id),
-                        "status_pair": opaque_trace_correlation("status-pair|" + (pair_id or "none")),
-                    })
-                job = getattr(status, "job_correlation", None)
-                if type(job) is str and job.startswith("lftp-job:") and len(job) == 25 and \
-                        all(character in "0123456789abcdef" for character in job[9:]):
-                    row["job"] = job
-                duplicate_count = raw_status_id_counts.get(file_id) \
-                    if valid and isinstance(raw_status_id_counts, Mapping) else None
-                duplicate = "d" if type(duplicate_count) is int and duplicate_count > 1 else \
-                    "s" if type(duplicate_count) is int and duplicate_count == 1 else "u"
-                if valid and isinstance(active_status_file_ids, (set, frozenset)) and \
-                        isinstance(malformed_status_file_ids, (set, frozenset)):
-                    filtered = "p" if file_id in active_status_file_ids and file_id not in malformed_status_file_ids \
-                        else "f" if file_id in active_status_file_ids else "a"
-                else:
-                    filtered = "u"
-                if valid and isinstance(consumed_map, Mapping):
-                    consumed_row = consumed_map.get(file_id)
-                    consumed_job = getattr(consumed_row, "job_correlation", None) \
-                        if consumed_row is not None else None
-                    consumed_job_known = type(consumed_job) is str and \
-                        consumed_job.startswith("lftp-job:") and len(consumed_job) == 25 and \
-                        all(character in "0123456789abcdef" for character in consumed_job[9:])
-                    consumed = "a" if consumed_row is None else \
-                        "u" if row["job"] == "u" * 25 or not consumed_job_known else \
-                        "p" if consumed_job == row["job"] else "o"
-                else:
-                    consumed = "u"
-                row["membership"] = filtered + consumed + duplicate
-            except Exception:
-                pass
-            rows.append(row)
-
-        publication_id = authority.get("publication_id")
-        expected_version = authority.get("model_version")
-        model = getattr(controller, "_Controller__model", None)
-        lock = getattr(controller, "_Controller__model_lock", None)
-        snapshot = getattr(controller, "_Controller__scan_authority_snapshot", None)
-        local_reader = getattr(builder, "_ModelBuilder__local_file", None)
-        remote_reader = getattr(builder, "_ModelBuilder__remote_file", None)
-        model_reader = getattr(model, "published_file", None)
-
-        def size_code(value: object) -> str:
-            if type(value) is not int or value < 0:
-                return "u"
-            return "z" if value == 0 else "p"
-
-        if model is not None and lock is not None and callable(model_reader) and \
-                type(publication_id) is int and publication_id >= 0 and \
-                isinstance(snapshot, dict) and type(snapshot.get("publication_id")) is int and \
-                snapshot.get("publication_id") == publication_id and \
-                type(expected_version) is int:
-            try:
-                with lock:
-                    if getattr(controller, "_Controller__model", None) is model and \
-                            getattr(model, "version", None) == expected_version:
-                        for row in rows:
-                            file_id, name, pair_id = row["id"], row["name"], row["pair"]
-                            if not isinstance(file_id, str) or not isinstance(name, str) or \
-                                    "/" in name or "\\" in name or not callable(local_reader) or \
-                                    not callable(remote_reader):
-                                continue
-                            try:
-                                local = local_reader(file_id)
-                                remote = remote_reader(file_id)
-                                row["source"] = ("p" if local is not None else "a") + \
-                                    ("p" if remote is not None else "a")
-                                model_file = model_reader(file_id)
-                                source_only = local is None and remote is None
-                                if model_file is None and source_only:
-                                    fallback_id = ModelFile.build_file_id(file_id, pair_id)
-                                    if fallback_id != file_id:
-                                        model_file = model_reader(fallback_id)
-                                if model_file is None:
-                                    row["relation"] = "m"
-                                    continue
-                                model_id = getattr(model_file, "file_id", None)
-                                model_name = getattr(model_file, "name", None)
-                                if not isinstance(model_id, str) or not isinstance(model_name, str):
-                                    continue
-                                try:
-                                    tracer = root_progress_tracer(getattr(
-                                        getattr(controller, "_Controller__context", None), "breadcrumb_trace", None))
-                                    if tracer is not None:
-                                        tracer.record_numeric(opaque_trace_correlation(model_id), "publication", {
-                                            "selected_bytes": model_file.transferred_size,
-                                            "local_bytes": model_file.local_size, "remote_bytes": model_file.remote_size,
-                                            "model_version": expected_version, "poll_correlation": poll_correlation,
-                                            "status_source": status_source, "status_fresh": status_fresh,
-                                            "status_healthy": status_healthy,
-                                            "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
-                                        })
-                                except Exception:
-                                    pass
-                                row["size"] = "".join(size_code(getattr(model_file, key, None)) for key in (
-                                    "remote_size", "local_size", "display_size_total",
-                                ))
-                                row["model_id"] = opaque_trace_correlation("published-root|" + model_id)
-                                row["name_relation"] = "s" if name == model_name else "d"
-                                local_present = getattr(model_file, "local_present", None)
-                                remote_present = getattr(model_file, "remote_present", None)
-                                row["model_presence"] = ("p" if local_present else "a") + \
-                                    ("p" if remote_present else "a") if type(local_present) is bool and \
-                                    type(remote_present) is bool else "uu"
-                                row["relation"] = "s" if model_id == file_id else \
-                                    "f" if source_only and model_id == ModelFile.build_file_id(file_id, pair_id) else "d"
-                                presence = row["source"], row["model_presence"]
-                                row["join"] = "a" if presence[0] == presence[1] and \
-                                    presence[0] in {"pp", "pa", "ap", "aa"} else \
-                                    "d" if presence[0] in {"pp", "pa", "ap", "aa"} and \
-                                    presence[1] in {"pp", "pa", "ap", "aa"} else "u"
-                            except Exception:
-                                continue
-            except Exception:
-                pass
-
-        safe_source = status_source if isinstance(status_source, str) and \
-            status_source in _COMPLETION_GATE_LFTP_SOURCES else "unknown"
-        correlation = opaque_trace_correlation(
-            "scan-status-publication|{}|{}".format(publication_id, expected_version),
-        )
-        record_scan_join(emitter, "scan_status_publication_join", {
-                "schema": "scan_status_publication_join.v2",
-                "pub": publication_id if type(publication_id) is int else None,
-                "ver": expected_version if type(expected_version) is int else None,
-                "raw": raw_count, "flt": filtered_count,
-                "con": consumed_count, "rows": len(rows),
-                "omitted": omitted, "sel": "raw_prefix_2_consumed_prefix_2",
-                "poll": safe_source,
-                "fresh": status_fresh if type(status_fresh) is bool else None,
-                "health": status_healthy if type(status_healthy) is bool else None,
-                "origin": "".join(cast(str, row["origin"]) for row in rows),
-                "sz": "".join(cast(str, row["size"]) for row in rows),
-                "job": "".join(cast(str, row["job"]) for row in rows),
-                "rid": "".join(cast(str, row.get("status_id", no_id)) for row in rows),
-                "pair": "".join(cast(str, row.get("status_pair", no_id)) for row in rows),
-                "mem": "".join(cast(str, row["membership"]) for row in rows),
-                "src": "".join(cast(str, row["source"]) for row in rows),
-                "mid": "".join(cast(str, row["model_id"]) for row in rows),
-                "name_rel": "".join(cast(str, row["name_relation"]) for row in rows),
-                "msrc": "".join(cast(str, row["model_presence"]) for row in rows),
-                "rel": "".join(cast(str, row["relation"]) for row in rows),
-                "join": "".join(cast(str, row["join"]) for row in rows),
-            }, correlation)
 
     def _evict_recent_completion_snapshots(
             self, evict_snapshots: Callable[..., object], completed_file_ids: set[str], *,
@@ -4824,7 +4378,7 @@ class ModelUpdater:
         controller = self._controller
         child_trace = ChildTrace(
             self.__child_history, getattr(getattr(controller, "_Controller__context", None), "breadcrumb_trace", None),
-            getattr(controller, "_Controller__record_breadcrumb", None), self.__scan_pair_join_emitter,
+            getattr(controller, "_Controller__record_breadcrumb", None), self.__trace_emitter,
         )
         diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
         model_builder = controller._Controller__model_builder
@@ -9989,8 +9543,8 @@ class ModelUpdater:
                     )
                     controller._Controller__scan_authority_publication_id = standing_snapshot["publication_id"]
                     controller._Controller__scan_authority_snapshot = dict(standing_snapshot)
-            self._record_scan_pair_joins(
-                latest_local_scan, latest_remote_scan, standing_snapshot,
+            self.__scan_publication_trace.record(
+                controller, latest_local_scan, latest_remote_scan, standing_snapshot,
                 effective_local_reconciled_ids=effective_local_reconciled_after_ids,
                 builder_unknown_local_ids=unknown_overlay_after_ids,
                 remote_scoped_snapshot=remote_scoped_snapshot,
@@ -9998,15 +9552,18 @@ class ModelUpdater:
                 progressive_delta_keys=progressive_joint_delta_keys,
                 reconciled_remote_roots=joint_remote_files,
                 model_builder=model_builder,
-                raw_statuses=raw_lftp_statuses,
-                filtered_statuses=post_filter_lftp_statuses,
-                consumed_statuses=lftp_statuses,
-                raw_status_id_counts=raw_status_id_counts,
-                active_status_file_ids=active_status_file_ids,
-                malformed_status_file_ids=controller._Controller__malformed_status_only_file_ids,
-                status_source=intake.source,
-                status_fresh=lftp_status_snapshot_fresh,
-                status_healthy=lftp_status_poll_healthy,
+                statuses=StatusPublication(
+                    raw_statuses=raw_lftp_statuses,
+                    filtered_statuses=post_filter_lftp_statuses,
+                    consumed_statuses=lftp_statuses,
+                    raw_status_id_counts=raw_status_id_counts,
+                    active_status_file_ids=active_status_file_ids,
+                    malformed_status_file_ids=controller._Controller__malformed_status_only_file_ids,
+                    status_source=intake.source,
+                    status_fresh=lftp_status_snapshot_fresh,
+                    status_healthy=lftp_status_poll_healthy,
+                    poll_correlation=getattr(self, "_ModelUpdater__progress_lineage_correlation", None),
+                ),
             )
             authority_publication_recorder = getattr(
                 controller, "_record_authority_handoff_publication", None,

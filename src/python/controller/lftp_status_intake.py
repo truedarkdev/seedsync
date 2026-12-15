@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import time
-from typing import Callable, Iterator, Literal, NamedTuple, Sequence
+from typing import Callable, Iterator, Literal, NamedTuple, Sequence, get_args
 
 from lftp import LftpError, LftpJobStatusParserError
 from lftp.job_status import LftpJobStatus
@@ -13,6 +13,7 @@ LftpStatusSource = Literal[
     "cached_error", "cached_idle", "cached_inflight", "cached_retry", "cached_unhealthy",
     "error_empty", "fresh_healthy", "fresh_unhealthy", "inflight_empty", "retry_empty", "unhealthy_empty",
 ]
+LFTP_STATUS_SOURCES = frozenset(get_args(LftpStatusSource))
 _PollReason = Literal[
     "manual_retry_claim", "active_scan_lftp_transition", "no_idle_authority", "cadence_due", "unhealthy_cached_status",
 ]

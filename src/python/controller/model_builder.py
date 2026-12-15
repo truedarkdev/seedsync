@@ -394,6 +394,10 @@ class ModelBuilder:
         """Return the admitted Local root without substituting Active or Final presentation."""
         return self.__local_file(file_id)
 
+    def get_lftp_status(self, file_id: str) -> Optional[LftpJobStatus]:
+        """Return the Builder's exact consumed status row for this file ID."""
+        return self.__lftp_statuses.get(file_id)
+
     def retained_path_pair_sources(self, pair: str, root_id: str) -> dict[str, Optional[SystemFile]]:
         """Look up one exact root on each retained side; an unavailable side has no key."""
         return {side: buckets[pair].get(root_id) for side, buckets in

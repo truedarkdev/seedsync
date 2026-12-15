@@ -1593,6 +1593,10 @@ class _ProgressiveScanAccumulator:
     def incomplete_pairs(self) -> set[Optional[str]]:
         return set(self.__incomplete_pairs)
 
+    def pair_scan_membership(self, pair_id: str) -> tuple[bool, bool]:
+        """Observe completed and incomplete membership for one pair."""
+        return pair_id in self.__completed_pairs, pair_id in self.__incomplete_pairs
+
     def completed_pair_token(self, pair_id) -> Optional[tuple[str, int]]:
         generation = self.__generation(pair_id)
         if (isinstance(self.__session_token, str) and type(generation) is int and generation >= 0
