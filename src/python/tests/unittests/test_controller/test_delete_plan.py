@@ -1,13 +1,18 @@
+from contextlib import contextmanager
 import os
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from controller.controller_persist import ControllerPersist
 from controller.delete.delete_plan import (
-    LocalDeleteMode, LocalDeleteProof, LocalDeleteScope, locate_local_delete_targets, plan_local_delete,
+    LocalDeleteMode, LocalDeleteProof, LocalDeleteScope, absent_repair_blocker, locate_local_delete_targets, plan_local_delete,
 )
 from controller.delete.delete_process import DeleteLocalProcess
+from controller.lftp_status_intake import LftpStatusState
 from lftp import LftpError
+from model import ModelFile
 
 
 def test_delete_plan_selects_exact_final_and_staged_temporary_payload_without_counting_it_twice(tmp_path):
@@ -61,6 +66,67 @@ def test_absent_local_target_keeps_worker_and_metadata_repair_distinct(
     plan = plan_local_delete(*targets, artifact, str(tmp_path), modeled_local=modeled_local, move_failed=move_failed)
     assert (plan.mode, plan.delete_primary, plan.requires_absence_proof) == (mode, delete, proof)
     assert plan.artifact_paths == artifact
+
+
+@pytest.mark.parametrize("change", [None, "final", "sidecar", "refresh"])
+def test_metadata_proof_only_joins_its_still_absent_saved_record(tmp_path, monkeypatch, change):
+    final, stage, state = (tmp_path / name for name in ("final", "stage", "controller.json"))
+    final.mkdir()
+    stage.mkdir()
+    scope = LocalDeleteScope(str(final), str(stage), str(stage), "target", False, False, True)
+    proof = LocalDeleteProof(scope, scope.prepare())
+    target, peer = ModelFile.build_file_id("target", "selected"), ModelFile.build_file_id("target", "peer")
+    saved = ("a" * 64, "b" * 64)
+    persist = ControllerPersist()
+    persist.folder_resume_intents = {target: saved, peer: saved}
+    persist.to_file(str(state))
+    prepare = persist._prepare_file
+    late = {"final": final / "target", "sidecar": stage / "target.lftp-pget-status"}.get(change)
+    refresh_pending = False
+
+    @contextmanager
+    def prepare_state(path, serialize):
+        nonlocal refresh_pending
+        with prepare(path, serialize) as staged:
+            if late is not None:
+                late.write_bytes(b"later owner")
+            refresh_pending = change == "refresh"
+            yield staged
+
+    monkeypatch.setattr(persist, "_prepare_file", prepare_state)
+    failure = proof.authorize_metadata_repair(
+        persist, str(state), (target, saved), authority_current=lambda: not refresh_pending, logger=Mock(),
+    )
+    expected = {peer: saved}
+    if change is not None:
+        expected[target] = saved
+        assert failure == ("Delete Local target could not be verified", 409)
+        if late is not None:
+            assert late.read_bytes() == b"later owner"
+    else:
+        assert failure is None
+    assert persist.folder_resume_intents == expected
+    assert ControllerPersist.from_file(str(state)).folder_resume_intents == expected
+
+
+def test_metadata_repair_uses_current_transfer_status_before_probing_path_owners():
+    file = ModelFile("target", False)
+    file.path_pair_id = "selected"
+    file.remote_size = 100
+    file.state = ModelFile.State.MOVE_FAILED
+    status = LftpStatusState()
+    scans_current, staging_busy, transfer_busy = Mock(return_value=True), Mock(return_value=False), Mock(return_value=True)
+    cases = (
+        ("Final move reset requires current transfer status", False, 0, 0),
+        ("Final move reset is blocked by active transfer work", True, 1, 1),
+    )
+    for expected, idle, stage_reads, transfer_reads in cases:
+        status.idle_authoritative = idle
+        assert absent_repair_blocker(
+            file, pair_enabled=True, terminal_failure=True, scans_current=scans_current,
+            status=status, poll_healthy=True, staging_busy=staging_busy, transfer_busy=transfer_busy,
+        ) == expected
+        assert (staging_busy.call_count, transfer_busy.call_count) == (stage_reads, transfer_reads)
 
 
 def test_native_delete_rechecks_both_roots_before_mutating_a_replaced_selection(tmp_path):

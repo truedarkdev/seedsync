@@ -34,7 +34,7 @@ from .delete_ingress import DeleteAdmissions, LocalDeletePreparation
 if TYPE_CHECKING:
     from common import MultiprocessingLogger
     from .command import Command
-    from .delete.delete_plan import LocalDeletePlan, LocalDeleteScope
+    from .delete.delete_plan import LocalDeleteScope
 
 
 _RESULT_TIMEOUT_SECONDS = 0.5
@@ -212,12 +212,9 @@ class CommandProcesses:
             self, command: Command, file_id: str, command_lock: ContextManager[object],
             deferred_commands: list[Command], scope: LocalDeleteScope, lifecycle: int, *,
             logger: Logger | None = None,
-    ) -> LocalDeletePlan | None:
+    ) -> LocalDeleteProof | None:
         preparation = command.local_delete_preparation
         if preparation is None:
-            if scope.move_failed and not scope.modeled_local:
-                # Metadata repair is admitted only after immediate exact absence.
-                return scope.prepare()
             if self.defer_delete_worker(command, deferred_commands, command_lock, logger=logger):
                 return None
             prepare = scope.prepare if command.auto_purge is None else lambda: scope.prepare(auto_purge=True)
@@ -226,7 +223,7 @@ class CommandProcesses:
         if (preparation.file_id, preparation.scope, preparation.lifecycle) != (file_id, scope, lifecycle):
             raise LftpError("Delete Local target could not be verified")
         if preparation.future.done():
-            return preparation.future.result()
+            return LocalDeleteProof(preparation.scope, preparation.future.result())
         with command_lock:
             if not self.admissions.park(command):
                 self.admissions.cancel_proof(preparation)

@@ -233,7 +233,8 @@ def test_unfinished_local_proof_keeps_the_same_parked_lease_and_reader():
                 file_id, selected_scope, lifecycle = binding
                 with pytest.raises(LftpError, match="Delete Local target could not be verified"):
                     owner.prepare_local_delete(command, file_id, lock, [], selected_scope, lifecycle)
-        assert owner.prepare_local_delete(command, "target", lock, [], scope, 4) is plan
+        proof = owner.prepare_local_delete(command, "target", lock, [], scope, 4)
+        assert proof.scope is scope and proof.plan is plan
     finally:
         owner.close(_teardown, lock)
 

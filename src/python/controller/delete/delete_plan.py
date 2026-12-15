@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass, replace
+from datetime import datetime
 from enum import Enum
 import os
 import stat
-from typing import Iterator, NamedTuple
+from typing import TYPE_CHECKING, Callable, Iterator, Literal, NamedTuple
 
 from common import Constants
 from lftp import Lftp, LftpError
+from model import ModelFile
+from ..controller_persist import ControllerPersist, FolderIntentWrite
 from ..storage_geometry import safe_local_candidate
+
+if TYPE_CHECKING:
+    from logging import Logger
+
+    from ..collision_work import CollisionWork
+    from ..lftp_status_intake import LftpStatusState
 
 
 class LocalDeleteTargets(NamedTuple):
@@ -75,6 +85,44 @@ class LocalDeleteMode(Enum):
     MISSING = "missing"
 
 
+def absent_repair_blocker(
+        file: ModelFile, *, pair_enabled: bool, terminal_failure: bool, scans_current: Callable[[], bool],
+        status: LftpStatusState, poll_healthy: bool, staging_busy: Callable[[], bool], transfer_busy: Callable[[], bool],
+) -> str | None:
+    """Apply the exact metadata repair gates before planning any durable edit."""
+    if file.path_pair_id is None or not pair_enabled:
+        return "Final move reset requires an enabled path pair"
+    if file.state != ModelFile.State.MOVE_FAILED or file.local_present or file.local_size is not None:
+        return "Final move reset requires authoritative local absence"
+    if not terminal_failure:
+        return "Final move reset requires a terminal failure marker"
+    if not file.remote_present or file.remote_size is None or not file.remote_has_transferable_content:
+        return "Final move reset requires transferable remote content"
+    if not scans_current():
+        return "Final move reset requires current local and remote scans"
+    expires = getattr(status, "expires_at", None)
+    if (not poll_healthy or getattr(status, "retry_active", False)
+            or not (getattr(status, "idle_authoritative", False) or isinstance(expires, datetime) and datetime.now() <= expires)):
+        return "Final move reset requires current transfer status"
+    if staging_busy():
+        return "Final move reset is blocked by unresolved staging work"
+    if transfer_busy():
+        return "Final move reset is blocked by active transfer work"
+    return None
+
+
+def local_delete_collision(
+        collisions: CollisionWork, *, colliding: bool, can_cancel: bool,
+) -> Literal["ready", "waiting", "blocked"]:
+    if not colliding or can_cancel and collisions.cancel_for_refresh():
+        return "ready"
+    settlement, comparison = collisions.settlement, collisions.comparison
+    if (settlement is not None and (comparison is None or comparison.done())
+            and settlement.attempt is not None and not settlement.attempt.done()):
+        return "waiting"
+    return "blocked"
+
+
 @dataclass(frozen=True)
 class LocalDeletePlan:
     primary_target: tuple[str, str]
@@ -103,16 +151,23 @@ class LocalDeleteScope:
         targets = locate_local_delete_targets(
             self.final_root, self.staging_root, self.relative_name, self.recursive,
         )
-        artifact_root = self.artifact_root
-        if self.recursive or not isinstance(artifact_root, str) or not artifact_root or not os.path.exists(artifact_root):
-            artifact_root = None
-        artifacts = Lftp.get_safe_file_artifact_delete_paths(artifact_root, self.relative_name) if artifact_root else ()
+        artifact_root, artifacts = self._artifacts()
         plan = plan_local_delete(*targets, artifacts, artifact_root,
                                  modeled_local=self.modeled_local, move_failed=self.move_failed)
         paths = tuple(os.path.join(root, name) for root, name, _ in targets.additional) + plan.artifact_paths
         if targets.count:
             paths = (os.path.join(*targets.primary), *paths)
         return replace(plan, witness=tuple(_witness(path) for path in paths))
+
+    def _artifacts(self) -> tuple[str | None, tuple[str, ...]]:
+        root = self.artifact_root
+        if self.recursive or not isinstance(root, str) or not root or not os.path.exists(root):
+            return None, ()
+        return root, Lftp.get_safe_file_artifact_delete_paths(root, self.relative_name)
+
+    def remains_absent(self) -> bool:
+        selected = _local_targets(self.final_root, self.staging_root, self.relative_name, self.recursive)
+        return next(selected, None) is None and not self._artifacts()[1]
 
     def _prepare_auto_purge(self) -> LocalDeletePlan:
         selected = next(_local_targets(self.final_root, self.staging_root, self.relative_name, False), None)
@@ -129,6 +184,50 @@ class LocalDeleteScope:
 class LocalDeleteProof:
     scope: LocalDeleteScope
     plan: LocalDeletePlan
+
+    def refusal(self, filename: str, repair_blocker: Callable[[], str | None]) -> tuple[str, int] | None:
+        if self.plan.mode is LocalDeleteMode.MISSING:
+            return f"File '{filename}' does not exist locally", 404
+        if self.plan.requires_absence_proof and (message := repair_blocker()) is not None:
+            return message, 409
+        return None
+
+    def authorize_metadata_repair(
+            self, persist: ControllerPersist, path: str | None, folder: tuple[str, tuple[str, str]] | None,
+            *, authority_current: Callable[[], bool], logger: Logger,
+    ) -> tuple[str, int] | None:
+        """Join saved-intent revocation only while the original absence is current."""
+        conflict = ("Delete Local target could not be verified", 409)
+        write_failed = ("Folder restart intent could not be revoked", 503)
+        if self.plan.mode is not LocalDeleteMode.METADATA_REPAIR:
+            return conflict
+
+        def absent() -> bool:
+            try:
+                return authority_current() and self.scope.remains_absent() and authority_current()
+            except (LftpError, OSError):
+                return False
+
+        if folder is None:
+            return None if absent() else conflict
+        if path is None:
+            return write_failed
+        folder_id, identity = folder
+        edit = FolderIntentWrite(folder_id, None)
+
+        def current() -> bool:
+            return persist.folder_resume_intents.get(folder_id) == identity and absent()
+
+        try:
+            receipt = persist.write_current_folder_intent(path, edit, current)
+        except (OSError, ValueError, TypeError):
+            with suppress(Exception):
+                logger.warning("Could not save folder restart intent", exc_info=True)
+            return write_failed
+        if receipt is None:
+            return conflict
+        persist.join_folder_intent(receipt)
+        return None
 
     def recheck(self) -> None:
         try:

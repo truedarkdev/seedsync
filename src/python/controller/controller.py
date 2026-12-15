@@ -230,7 +230,7 @@ from .folder_write_lifecycle import FolderWriteKind, FolderWriteResult, FolderWr
 from .model_summary import ModelProgressPresentation, model_record_visible_state
 from .delete import DeleteRemoteProcess
 from .delete.auto_purge import AutoPurgeCandidates, eligible_for_purge
-from .delete.delete_plan import LocalDeleteMode, LocalDeleteProof, LocalDeleteScope
+from .delete.delete_plan import LocalDeleteMode, LocalDeleteProof, LocalDeleteScope, absent_repair_blocker, local_delete_collision
 from system import SystemFile
 from scan_fs import stream_root_fingerprint
 
@@ -4728,38 +4728,22 @@ class Controller:
         )
 
     def __absent_move_failure_repair_blocker(self, file: ModelFile) -> Optional[str]:
-        """Return why an explicit metadata-only Delete Local repair is unsafe."""
         path_pair = self.__get_path_pair(file.path_pair_id)
-        if file.path_pair_id is None or path_pair is None or getattr(path_pair, "enabled", False) is not True:
-            return "Final move reset requires an enabled path pair"
-        if file.state != ModelFile.State.MOVE_FAILED or file.local_present or file.local_size is not None:
-            return "Final move reset requires authoritative local absence"
-        if self.__persist.move_failure_counts.get(file.file_id, 0) < Controller.__MAX_MOVE_FAILURES:
-            return "Final move reset requires a terminal failure marker"
-        if not file.remote_present or file.remote_size is None or not file.remote_has_transferable_content:
-            return "Final move reset requires transferable remote content"
-        if not bool(getattr(self, "_Controller__last_local_reconciliation_healthy", False)) or \
-                not bool(getattr(self, "_Controller__last_remote_reconciliation_healthy", False)) or \
-                not self.is_path_pair_reconciled(file.path_pair_id):
-            return "Final move reset requires current local and remote scans"
-
-        status_cache_expires_at = getattr(getattr(self, "_lftp_status", None), "expires_at", None)
-        current_status_authority = bool(getattr(getattr(self, "_lftp_status", None), "idle_authoritative", False)) or (
-            isinstance(status_cache_expires_at, datetime) and datetime.now() <= status_cache_expires_at
+        file_id, pair_id = file.file_id, file.path_pair_id
+        return absent_repair_blocker(
+            file, pair_enabled=getattr(path_pair, "enabled", False) is True,
+            terminal_failure=self.__persist.move_failure_counts.get(file_id, 0) >= Controller.__MAX_MOVE_FAILURES,
+            scans_current=lambda: (
+                bool(getattr(self, "_Controller__last_local_reconciliation_healthy", False))
+                and bool(getattr(self, "_Controller__last_remote_reconciliation_healthy", False))
+                and self.is_path_pair_reconciled(pair_id)
+            ),
+            status=self._lftp_status, poll_healthy=getattr(self.__lftp, "last_status_poll_healthy", False) is True,
+            staging_busy=lambda: (file_id in self.__model_builder.get_unresolved_staging_collision_file_ids()
+                                  or self._has_active_collision_comparison(file.full_path, pair_id)),
+            transfer_busy=lambda: (file_id in self.__path_pair_busy_file_ids_locked(pair_id, ignored_dispatch_file_id=file_id)
+                                   or file_id in self._root_retries.due),
         )
-        if getattr(self.__lftp, "last_status_poll_healthy", False) is not True or \
-                bool(getattr(getattr(self, "_lftp_status", None), "retry_active", False)) or \
-                not current_status_authority:
-            return "Final move reset requires current transfer status"
-        if file.file_id in self.__model_builder.get_unresolved_staging_collision_file_ids() or \
-                self._has_active_collision_comparison(file.full_path, file.path_pair_id):
-            return "Final move reset is blocked by unresolved staging work"
-
-        if file.file_id in self.__path_pair_busy_file_ids_locked(
-                file.path_pair_id, ignored_dispatch_file_id=file.file_id
-        ) or file.file_id in self._root_retries.due:
-            return "Final move reset is blocked by active transfer work"
-        return None
 
     def __has_current_lftp_ownership_census(self) -> bool:
         statuses = self._lftp_status.rows
@@ -6657,18 +6641,15 @@ class Controller:
 
         # A collision claim can own Stage under its private name until cleanup settles.
         try:
-            blocked = (self._has_active_collision_comparison(file.full_path, file.path_pair_id)
-                       and (auto_purge is not None or not self._collisions.cancel_for_refresh()))
-            if blocked:
-                cancellation = self._collisions.settlement
-                comparison = self._collisions.comparison
-                cleanup_pending = (cancellation is not None and (comparison is None or comparison.done())
-                                   and cancellation.attempt is not None and not cancellation.attempt.done())
+            collision = local_delete_collision(
+                self._collisions, colliding=self._has_active_collision_comparison(file.full_path, file.path_pair_id),
+                can_cancel=auto_purge is None,
+            )
         except (LftpError, OSError) as error:
             fail(command, str(error), 409, file)
             return
-        if blocked:
-            if cleanup_pending:
+        if collision != "ready":
+            if collision == "waiting":
                 self.__defer_delete_command(command, deferred_commands)
             else:
                 fail(command, "Local file is still being compared; Delete Local was rejected", 409, file)
@@ -6676,7 +6657,7 @@ class Controller:
 
         try:
             scope = self.__local_delete_scope(file)
-            plan = self.__command_processes.prepare_local_delete(
+            proof = self.__command_processes.prepare_local_delete(
                 command, file_id, self.__command_state_lock(), deferred_commands, scope,
                 self.__transfer_lifecycle_epochs.get(file_id, 0), logger=self.logger,
             )
@@ -6687,18 +6668,23 @@ class Controller:
             fail(command, str(error), 409, file)
             return
 
-        if plan is None:
+        if proof is None:
             return
-        if plan.mode is LocalDeleteMode.MISSING:
-            fail(command, f"File '{command.filename}' does not exist locally", 404, file)
+        if (failure := proof.refusal(command.filename, partial(self.__absent_move_failure_repair_blocker, file))) is not None:
+            fail(command, *failure, file)
             return
-        if plan.requires_absence_proof and (blocker := self.__absent_move_failure_repair_blocker(file)) is not None:
-            fail(command, blocker, 409, file)
-            return
-        if plan.mode is LocalDeleteMode.METADATA_REPAIR:
-            if not self.__cancel_folder_resume_for(file):
-                fail(command, "Folder restart intent could not be revoked", 503, file)
+        if proof.plan.mode is LocalDeleteMode.METADATA_REPAIR:
+            folder = self.__folder_resume_for(file)
+            repair_scope = PlacementCommandScope(file.full_path.split("/", 1)[0], file.full_path, file.path_pair_id)
+            failure = proof.authorize_metadata_repair(
+                self.__persist, getattr(self, "_Controller__persist_controller_path", None), folder,
+                authority_current=self._placement_fence(repair_scope).is_current, logger=self.logger,
+            )
+            if failure is not None:
+                fail(command, *failure, file)
                 return
+            if folder is not None:
+                self.__retire_startup_folder_presentation(folder[0])
             self.__persist.stopped_file_names.add(file_id)
             self.__validate_worker.control_process.clear(file_id)
             self.__complete_delete_local_lifecycle(file_id, file.path_pair_id, file.name)
@@ -6707,13 +6693,13 @@ class Controller:
             CommandReply().notify(command)
             self.__record_command_breadcrumb(
                 command=command, message="command_finished",
-                details={"command": "DELETE_LOCAL", "mode": plan.mode.value, "lifecycle_phase": "dispatch",
+                details={"command": "DELETE_LOCAL", "mode": proof.plan.mode.value, "lifecycle_phase": "dispatch",
                          "completion": "completed", "invalidated_ancestor_count": 0},
                 file=file,
             )
             return
 
-        self.__launch_delete_worker(command, file, deferred_commands, fail, LocalDeleteProof(scope, plan))
+        self.__launch_delete_worker(command, file, deferred_commands, fail, proof)
 
     def __process_delete_remote(
             self, command: Command, file: ModelFile, deferred_commands: list[Command],

@@ -13,7 +13,7 @@ from controller.model_query import ModelReads
 from controller.queue_admission import ChildQueueGuard, LftpQueueResult, StagingQueueGuard
 from controller import private_observation
 from controller.placement_commands import PlacementCommandScope
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import shutil
 import stat
 import threading
@@ -14496,6 +14496,15 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_builder.get_unresolved_staging_collision_file_ids.return_value = set()
         return file
 
+    def _settle_local_delete_preparation(self, command):
+        self.controller._Controller__process_commands()
+        if command.local_delete_preparation is not None:
+            preparation = command.local_delete_preparation
+            # The Controller reports worker exceptions when the parked command resumes.
+            done, _ = wait((preparation.future,), timeout=2)
+            self.assertEqual({preparation.future}, done)
+            self.controller._Controller__process_commands()
+
     @patch("controller.command_cleanup.DeleteLocalProcess")
     def test_delete_local_explicitly_repairs_absent_terminal_move_failure_metadata(self, delete_local_process):
         file = self._prepare_absent_terminal_move_delete()
@@ -14507,8 +14516,7 @@ class TestController(unittest.TestCase):
         command.add_callback(callback)
 
         self.controller.queue_command(command)
-        self.controller._Controller__process_commands()
-
+        self._settle_local_delete_preparation(command)
         delete_local_process.assert_not_called()
         callback.on_success.assert_called_once_with()
         callback.on_failure.assert_not_called()
@@ -14551,13 +14559,55 @@ class TestController(unittest.TestCase):
             late_stage = stage / file.name
             late_stage.write_bytes(b"arrived after modeled absence")
 
-            self.controller._Controller__process_commands()
+            self._settle_local_delete_preparation(command)
 
             callback.on_success.assert_not_called()
             callback.on_failure.assert_called_once_with("Delete Local target type or root is unsafe", 409)
             delete_local_process.assert_not_called()
             self.assertEqual(b"arrived after modeled absence", late_stage.read_bytes())
             self.assertEqual(4, self.controller._Controller__persist.move_failure_counts[file.file_id])
+
+    def test_delete_local_repair_keeps_saved_custody_when_stage_appears_during_save(self):
+        controller, file = self.controller, self._prepare_absent_terminal_move_delete()
+        identity = ("a" * 64, "b" * 64)
+        persist = controller._Controller__persist = ControllerPersist()
+        persist.move_failure_counts[file.file_id] = 4
+        persist.folder_resume_intents[file.file_id] = identity
+        command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
+        callback = MagicMock()
+        command.add_callback(callback)
+        with tempfile.TemporaryDirectory() as root:
+            final, stage, state = (Path(root, name) for name in ("final", "stage", "controller.json"))
+            final.mkdir()
+            stage.mkdir()
+            controller._Controller__path_pairs_by_id[file.path_pair_id].local_path = str(final)
+            controller._Controller__path_pair_staging_paths[file.path_pair_id] = str(stage)
+            controller._Controller__persist_controller_path = str(state)
+            controller._Controller__persist_controller_state = lambda: persist.to_file(str(state))
+            persist.to_file(str(state))
+            prepare = persist._prepare_file
+            late = stage / file.name / "payload.bin"
+
+            @contextmanager
+            def late_entry(path, serialize):
+                with prepare(path, serialize) as staged:
+                    late.parent.mkdir(exist_ok=True)
+                    late.write_bytes(b"arrived while saving")
+                    yield staged
+
+            controller.queue_command(command)
+            with patch.object(persist, "_prepare_file", late_entry), \
+                    patch("controller.command_cleanup.DeleteLocalProcess") as worker:
+                self._settle_local_delete_preparation(command)
+
+            worker.assert_not_called()
+            self.assertEqual(b"arrived while saving", late.read_bytes())
+            callback.on_success.assert_not_called()
+            callback.on_failure.assert_called_once_with("Delete Local target could not be verified", 409)
+            self.assertEqual(identity, persist.folder_resume_intents[file.file_id])
+            self.assertEqual(identity, ControllerPersist.from_file(str(state)).folder_resume_intents[file.file_id])
+            self.assertEqual(4, persist.move_failure_counts[file.file_id])
+            self.assertNotIn(file.file_id, persist.stopped_file_names)
 
     @patch("controller.command_cleanup.DeleteLocalProcess")
     def test_delete_local_absent_terminal_move_failure_repair_fails_closed(self, delete_local_process):
@@ -14592,7 +14642,7 @@ class TestController(unittest.TestCase):
                 command.add_callback(callback)
 
                 self.controller.queue_command(command)
-                self.controller._Controller__process_commands()
+                self._settle_local_delete_preparation(command)
 
                 callback.on_success.assert_not_called()
                 callback.on_failure.assert_called_once()

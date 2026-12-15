@@ -1966,12 +1966,19 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_held_delete_target_proof_allows_authenticated_peer_queue(self):
         self._assert_peer_queue_while_delete_is_held()
 
+    def test_held_absent_delete_proof_allows_authenticated_peer_queue(self):
+        self._assert_peer_queue_while_delete_is_held(metadata_repair=True)
+
     def test_held_delete_native_start_allows_authenticated_peer_folder_queue(self):
         self._assert_peer_queue_while_delete_is_held(native_start=True)
 
-    def _assert_peer_queue_while_delete_is_held(self, *, native_start=False):
+    def _assert_peer_queue_while_delete_is_held(self, *, native_start=False, metadata_repair=False):
         name = self.duplicate_name
-        self._write_file(self.local_movies, name, 16)
+        if metadata_repair:
+            selected_id = ModelFile.build_file_id(name, self.movies_pair_id)
+            self.controller_persist.move_failure_counts[selected_id] = 4
+        else:
+            self._write_file(self.local_movies, name, 16)
         if native_start:
             peer_root = os.path.join(self.remote_tv, name)
             os.unlink(peer_root)
@@ -1990,9 +1997,14 @@ class TestControllerMultiPath(unittest.TestCase):
         )
         selected = self._get_model_file_by_pair(self.movies_pair_id)
         peer = self._get_model_file_by_pair(self.tv_pair_id)
+        if metadata_repair:
+            self.assertEqual(ModelFile.State.MOVE_FAILED, selected.state)
+            self.assertFalse(selected.local_present)
+            self.assertIsNone(selected.local_size)
         stage = self.controller._Controller__get_staging_path(self.movies_pair_id)
         selected_path = os.path.join(self.local_movies, name)
-        self._write_file(stage, f"{name}.lftp-pget-status", 8)
+        if not metadata_repair:
+            self._write_file(stage, f"{name}.lftp-pget-status", 8)
         sidecar = os.path.join(stage, f"{name}.lftp-pget-status")
         app = self._authenticated_delete_app()
         selected_query = urlencode({"file_id": selected.file_id, "path_pair_id": self.movies_pair_id})
@@ -2045,8 +2057,10 @@ class TestControllerMultiPath(unittest.TestCase):
                 else:
                     self.fail(f"Peer did not publish positive progress while Delete {boundary} was held")
                 self.assertFalse(delete.done())
-                self.assertTrue(os.path.isfile(selected_path))
-                self.assertTrue(os.path.isfile(sidecar))
+                self.assertEqual(not metadata_repair, os.path.isfile(selected_path))
+                self.assertEqual(not metadata_repair, os.path.isfile(sidecar))
+                if metadata_repair:
+                    self.assertEqual(4, self.controller_persist.move_failure_counts[selected.file_id])
                 overlapping = executor.submit(app.post, f"/server/command/queue/{name}?{selected_query}", status=409)
                 self.assertEqual("Local deletion is still pending; Queue was rejected", overlapping.result(timeout=3).text)
                 duplicate = executor.submit(app.delete, f"/server/command/delete_local/{name}?{selected_query}")
@@ -2080,6 +2094,8 @@ class TestControllerMultiPath(unittest.TestCase):
                     cycle.result(timeout=5)
         self.assertFalse(os.path.exists(selected_path))
         self.assertFalse(os.path.exists(sidecar))
+        if metadata_repair:
+            self.assertNotIn(selected.file_id, self.controller_persist.move_failure_counts)
 
     def test_authenticated_delete_local_ambiguous_stage_proof_is_read_only(self):
         name = self.duplicate_name
