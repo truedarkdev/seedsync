@@ -75,6 +75,11 @@ class QueueRouteRefusal(NamedTuple):
     transport_reason: str | None = None
 
 
+QUEUE_ADMISSION_CHANGED = QueueRouteRefusal(
+    "queue_admission_changed", "Transfer is still pending or active; Queue was rejected", 409,
+)
+
+
 STAGING_PLAN_UNAVAILABLE = QueueRouteRefusal(
     "staging_plan_unavailable", "Current staging custody is unavailable; Queue was rejected", 409,
 )

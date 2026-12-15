@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Protocol
 
 from system import SystemFile
 
 from .queue_admission import (
-    STAGING_PLAN_UNAVAILABLE, QueueCollisionObservation, QueueOwnership, QueueRoute, QueueRouteRefusal,
+    QUEUE_ADMISSION_CHANGED, STAGING_PLAN_UNAVAILABLE, QueueCollisionObservation, QueueOwnership, QueueRoute, QueueRouteRefusal,
     QueueStageRoute, QueueStagingPlan, QueueTransportAdmission, StagingQueueGuard, observe_queue_collision, plan_queue_staging,
 )
 from .queue_dispatch import QueueTransfer, exclude_staging_leaves
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
     from .queue_admission import StagingPlan
     from .queue_collision import QueueCollisionCheck
     from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
-    from .queue_retry import DeferredQueueOwner
+    from .queue_retry import DeferredQueueOwner, JoinedQueueHandoff
     from .queue_trace import QueueTrace
     from .startup_resume import FileResumePermission, SavedFolderProof
 
@@ -80,9 +81,10 @@ class AdmittedQueueLaunch:
     target: QueueTarget
     transport: QueueTransportAdmission
     staging: QueueStagingPlan | None
+    operation_sequence: int
 
     def prepare(
-            self, sequence: int, refresh: int,
+            self, refresh: int,
             source_identity: tuple[int, int] | None, permission: FileResumePermission,
             download_start: DownloadStartLifecycleEntry | None, exclusions: str | list[str | ExactPathExclusion],
             selected_source: Callable[[], tuple[SystemFile | None, str | None]],
@@ -97,7 +99,7 @@ class AdmittedQueueLaunch:
             exclusions = exclude_staging_leaves(exclusions, stage_plan.leaves)
         transfer = QueueTransfer(target.relative_path, file.is_dir, pair.remote_path if pair is not None else None,
                                  target.stage, source_identity, permission, target.asynchronous)
-        dispatch = transfer.pending(file.path_pair_id, sequence, name=file.full_path,
+        dispatch = transfer.pending(file.path_pair_id, self.operation_sequence, name=file.full_path,
                                     download_start=download_start, staging_guard=guard)
         if target.native and file.is_dir and file.full_path == file.name and file.path_pair_id is not None:
             source, digest = (stage_plan.source, stage_plan.fingerprint) if stage_plan is not None else selected_source()
@@ -106,13 +108,30 @@ class AdmittedQueueLaunch:
         return transfer, dispatch, exclusions
 
 
-@dataclass(frozen=True)
 class QueueCommand:
-    command: Command
-    file: ModelFile
-    intents: DeferredQueueOwner
-    dispatches: QueueDispatchRegistry
-    trace: QueueTrace
+    def __init__(
+            self, command: Command, file: ModelFile, intents: DeferredQueueOwner,
+            dispatches: QueueDispatchRegistry, trace: QueueTrace, joined: JoinedQueueHandoff | None = None,
+            *, lifecycle_epochs: Mapping[str, int] | None = None,
+    ) -> None:
+        self.command, self.file = command, file
+        self.intents, self.dispatches, self.trace = intents, dispatches, trace
+        self.joined = joined
+        self._file_id = file.file_id
+        self._revision = dispatches.sequence(self._file_id)
+        self._epochs = lifecycle_epochs if lifecycle_epochs is not None else {}
+        self._lifecycle = self._epochs.get(self._file_id, 0)
+
+    def _current(self) -> bool:
+        return (self.file.file_id == self._file_id and self.dispatches.sequence(self._file_id) == self._revision
+                and self._epochs.get(self._file_id, 0) == self._lifecycle)
+
+    def _superseded(self, intent: DeferredQueueIntent | None) -> QueueRouteRefusal | None:
+        joined = self.joined.intent if self.joined is not None else None
+        for owner in (intent, joined):
+            if owner is not None and owner.command is self.command and (owner.failure_notified or owner.stop_requested):
+                return None
+        return QUEUE_ADMISSION_CHANGED
 
     @property
     def origin(self) -> str:
@@ -149,6 +168,8 @@ class QueueCommand:
         command, file = self.command, self.file
         file_id, stop_boundary = file.file_id, stopped_before or stopped
         if stop_boundary:
+            if not self._current():
+                return self._superseded(intent)
             self.dispatches.detach(file_id)
         if intent is not None:
             waiter = intent.join_waiter(command, promote_manual=True)
@@ -215,6 +236,8 @@ class QueueCommand:
                          and not carrier.failure_notified and not carrier.stop_requested
                          and (current is carrier or (current is None and carrier is not intent)))
         if outcome == "deferred" and exact_carrier:
+            if not self._current():
+                return self._superseded(carrier)
             if current is None:
                 self.intents.retain(carrier)
             self.decision("deferred", reason, **collision.trace_fields(unknown_is_null=True))
@@ -230,6 +253,11 @@ class QueueCommand:
             return None
         plan = plan_queue_staging(carrier, command, file, native_pair=target.native and target.pair is not None,
                                   stopped=target.stopped, read=stage.inspect)
+        # A newer Queue or Stop can run while the selected preflight yields.
+        if not self._current():
+            return self._superseded(carrier or intent)
+        if carrier is not None and (carrier.failure_notified or carrier.stop_requested):
+            return None
         if plan is QueueStageRoute.REFUSED:
             return self.decline(STAGING_PLAN_UNAVAILABLE, retire)
         if isinstance(plan, StagingQueueScanWait):
@@ -240,7 +268,9 @@ class QueueCommand:
             return None
         transport = QueueTransportAdmission(saved, owned.starts_lifecycle(saved_folder_resume=saved is not None),
                                             bool(local_proof), collision)
-        return AdmittedQueueLaunch(command, file, target, transport, plan if isinstance(plan, QueueStagingPlan) else None)
+        sequence = self.dispatches.next_sequence(file_id)
+        return AdmittedQueueLaunch(command, file, target, transport,
+                                   plan if isinstance(plan, QueueStagingPlan) else None, sequence)
 
     def _reject_collision(self, carrier: DeferredQueueIntent | None, collision: QueueCollisionObservation, reason: str,
                           collisions: CollisionWork, retire: RetireQueueIntent) -> None:

@@ -16,6 +16,7 @@ from .collision_work import RetryFirstClaim
 from .command import Command
 from .delete_ingress import DELETE_ACTIONS
 from .placement_commands import command_affects_transfer_paths
+from .queue_admission import QUEUE_ADMISSION_CHANGED
 
 if TYPE_CHECKING:
     from logging import Logger
@@ -27,6 +28,8 @@ if TYPE_CHECKING:
     from .folder_write_lifecycle import FolderWrites
     from .pair_work import PairWork
     from .queue_dispatch_registry import QueueDispatchRegistry
+    from .queue_retry import DeferredQueueRetries, JoinedQueueHandoff
+    from .startup_resume import StartupRecoveryOwners
 
 
 MIN_BATCH_SIZE = 64
@@ -133,11 +136,26 @@ class CommandDrain(Generic[_FolderLaunch]):
 
     def queue_target(
         self, command: Command, expected: str, pending: QueueDispatchRegistry,
+        retries: DeferredQueueRetries, joined: JoinedQueueHandoff | None,
     ) -> tuple[ModelFile | None, _Failure | None]:
+        if not retries.can_resume(joined):
+            return None, None
         file = self.resolve_target(exact=expected)
         if file is None:
             return None, (f"File '{command.filename}' not found", 404)
         return file, self.guarded_queue(expected, pending)
+
+    def queue_conflict(self, file: ModelFile, recovering: StartupRecoveryOwners) -> _Failure | None:
+        if recovering.conflicts(file.file_id, file.full_path, file.path_pair_id):
+            return QUEUE_ADMISSION_CHANGED.message, QUEUE_ADMISSION_CHANGED.status
+        # A manual deletion keeps the selected physical target until its
+        # outcome is joined. Auto-purge is cancelled before Queue can proceed.
+        action = Command.Action.DELETE_LOCAL
+        with self.lock:
+            self.admissions.cancel_auto_purge(file.file_id, action)
+            if self.admissions.pending(file.file_id, action):
+                return "Local deletion is still pending; Queue was rejected", 409
+        return None
 
     def admit_selected(
             self, command: Command, file: ModelFile | None, resumed_id: str | None,

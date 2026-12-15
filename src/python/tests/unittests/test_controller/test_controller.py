@@ -2999,6 +2999,87 @@ class TestController(unittest.TestCase):
         callback.on_failure.assert_called_once_with("Queue preflight cancelled: stopped", 409)
         self.assertFalse(owner.owns(intent))
 
+    def test_queue_admission_cannot_replace_a_dispatch_during_its_preflight(self):
+        controller = self.controller
+        file = ModelFile("same.bin", False)
+        file.remote_size = 100
+        controller._Controller__model = model = Model()
+        model.add_file(file)
+        callbacks = [MagicMock(), MagicMock()]
+        original, successor = [
+            Controller.Command(Controller.Command.Action.QUEUE, file.file_id) for _ in callbacks
+        ]
+        for command, callback in zip((original, successor), callbacks):
+            command.add_callback(callback)
+        preflight = controller._Controller__queue_collision_preflight
+
+        def reenter(file, command, *args, **kwargs):
+            result = preflight(file, command, *args, **kwargs)
+            if command is original:
+                self.assertEqual("clear", result[0])
+                controller.queue_command(successor)
+                controller._Controller__process_commands()
+            return result
+
+        controller.queue_command(original)
+        with patch.object(controller, "_Controller__queue_collision_preflight", side_effect=reenter):
+            controller._Controller__process_commands()
+
+        controller._Controller__lftp.queue.assert_called_once()
+        callbacks[1].on_success.assert_called_once_with()
+        callbacks[0].on_success.assert_not_called()
+        callbacks[0].on_failure.assert_called_once_with("Transfer is still pending or active; Queue was rejected", 409)
+
+    def test_queue_admission_cannot_start_after_stop_during_its_preflight(self):
+        self._exercise_queue_admission_interrupted_by_stop(pending_completion=False)
+
+    def test_queue_admission_preserves_stop_of_pending_completion_without_native_kill(self):
+        self._exercise_queue_admission_interrupted_by_stop(pending_completion=True)
+
+    def _exercise_queue_admission_interrupted_by_stop(self, *, pending_completion):
+        controller = self.controller
+        file = ModelFile("same.bin", False)
+        file.remote_size, file.is_stoppable = 100, True
+        if pending_completion:
+            file.state = ModelFile.State.DOWNLOADING
+            self._seed_pending_completion_command_recovery(file)
+            controller._lftp_status.idle_authoritative = True
+            epoch = getattr(controller, "_Controller__progress_publication_epoch", 0)
+            controller._lftp_status.latest = StatusReceipt([], epoch, None, ((), True, True, epoch, None))
+        else:
+            controller._Controller__model = model = Model()
+            model.add_file(file)
+        queue = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
+        stop = Controller.Command(Controller.Command.Action.STOP, file.file_id)
+        queued, stopped = MagicMock(), MagicMock()
+        queue.add_callback(queued)
+        stop.add_callback(stopped)
+        preflight = controller._Controller__queue_collision_preflight
+
+        def reenter(*args, **kwargs):
+            result = preflight(*args, **kwargs)
+            self.assertEqual("clear", result[0])
+            file.state = ModelFile.State.DOWNLOADING
+            controller.queue_command(stop)
+            controller._Controller__process_commands()
+            return result
+
+        controller.queue_command(queue)
+        with patch.object(controller, "_Controller__queue_collision_preflight", side_effect=reenter):
+            controller._Controller__process_commands()
+
+        if pending_completion:
+            controller._Controller__lftp.kill.assert_not_called()
+            self.assertNotIn(file.file_id, completion_progress_field(controller, "publications"))
+        else:
+            controller._Controller__lftp.kill.assert_called_once()
+        controller._Controller__lftp.queue.assert_not_called()
+        self.assertIn(file.file_id, controller._Controller__persist.stopped_file_names)
+        self.assertEqual(0 if pending_completion else 1, controller._Controller__pending_queues.sequence(file.file_id))
+        stopped.on_success.assert_called_once_with()
+        queued.on_success.assert_not_called()
+        queued.on_failure.assert_called_once_with("Transfer is still pending or active; Queue was rejected", 409)
+
     def test_parked_delete_protects_exact_legacy_and_configured_paths(self):
         controller = self.controller
         legacy = ModelFile("same", False)

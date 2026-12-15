@@ -139,9 +139,9 @@ def test_stage_admission_checks_exact_current_route_before_querying_physical_col
     selection = turn.admit(**dict(authority, intent=intent, stage=stage))
     assert isinstance(selection, AdmittedQueueLaunch) and selection.staging is plan
     selected_source = Mock()
-    _, dispatch, exclusions = selection.prepare(13, 5, None, FileResumePermission.NONE, None, "*.tmp", selected_source)
+    _, dispatch, exclusions = selection.prepare(5, None, FileResumePermission.NONE, None, "*.tmp", selected_source)
     assert dispatch.queue_guard.plan is plan and dispatch.queue_guard.command is command
-    assert dispatch.queue_guard.refresh_generation == 5 and dispatch.operation_sequence == 13
+    assert dispatch.queue_guard.refresh_generation == 5 and dispatch.operation_sequence == selection.operation_sequence == 1
     assert dispatch.final_folder.source is plan.source and dispatch.final_folder.fingerprint == "current"
     assert exclusions == ["*.tmp", ExactPathExclusion(leaf.relative_path)]
     selected_source.assert_not_called()
@@ -151,6 +151,7 @@ def test_stage_admission_checks_exact_current_route_before_querying_physical_col
     authority["preflight"].assert_called_once_with(None, QueueCollisionObservation("absent", verified_file_id=file.file_id))
     authority["collisions"].active_at.reset_mock()
     authority["ownership"].return_value = QueueOwnership(False, True, False, False)
+    turn = QueueCommand(command, file, turn.intents, turn.dispatches, turn.trace)
     assert turn.admit(**dict(authority, intent=intent, stage=stage)) is None
     authority["ownership"].return_value = QueueOwnership(False, False, True, False)
     assert turn.admit(**dict(authority, intent=intent, stage=stage, stopped=True)) is None
@@ -195,7 +196,7 @@ def test_queue_command_parks_then_joins_the_same_initial_scan_without_a_second_p
     assert turn.admit(**authority) is None
     intent = owner[folder.file_id]
     assert intent.command is command and intent.phase == "initial_rescan"
-    duplicate = replace(turn, command=Command(Command.Action.QUEUE, folder.file_id))
+    duplicate = QueueCommand(Command(Command.Action.QUEUE, folder.file_id), folder, owner, turn.dispatches, turn.trace)
     assert duplicate.admit(**dict(authority, intent=intent)) is DeferredQueueWaiter.ATTACH
     directory.request.assert_called_once_with(intent)
     directory.missing.assert_called_once_with()
@@ -319,6 +320,53 @@ def test_collision_admission_cannot_publish_after_its_preflight_owner_changes(ou
         authority["retire"].assert_not_called()
     assert owner[file.file_id] is (original if change == "stop" else replacement)
     authority["stage"].target.assert_not_called()
+
+
+@pytest.mark.parametrize("changed", ("selected", "peer"))
+def test_queue_reserves_only_the_revision_it_planned(changed):
+    file = ModelFile("same-name", False)
+    file.path_pair_id, file.remote_size, file.remote_has_transferable_content = "selected", 64, True
+    peer_id = ModelFile.build_file_id(file.name, "peer")
+    pending = QueueDispatchRegistry()
+    command = Command(Command.Action.QUEUE, file.file_id)
+    turn = QueueCommand(command, file, DeferredQueueOwner(), pending, Mock())
+    authority = _queue_authority(file)
+    clear = QueueCollisionObservation("absent", verified_file_id=file.file_id)
+
+    def preflight(*_args):
+        target = file.file_id if changed == "selected" else peer_id
+        pending.admit(target, PendingQueueDispatch(0, operation_sequence=pending.next_sequence(target)))
+        return "clear", "test", None, clear
+
+    result = turn.admit(**dict(authority, preflight=preflight))
+    if changed == "selected":
+        assert result.status == 409
+        assert pending.sequence(file.file_id) == pending[file.file_id].operation_sequence == 1
+    else:
+        assert result.operation_sequence == 1
+        assert pending[peer_id].operation_sequence == 1
+
+
+def test_queue_plan_preserves_the_terminal_reply_of_its_late_carrier():
+    file = ModelFile("folder", True)
+    file.remote_size, file.remote_has_transferable_content = 64, True
+    command = Command(Command.Action.QUEUE, file.file_id)
+    pending = QueueDispatchRegistry()
+    carrier = DeferredQueueIntent(command, file.file_id, file.path_pair_id)
+    turn = QueueCommand(command, file, DeferredQueueOwner(), pending, Mock())
+    authority = _queue_authority(file)
+    clear = QueueCollisionObservation("absent", verified_file_id=file.file_id)
+    authority["preflight"].return_value = ("clear", "test", carrier, clear)
+    target = authority["stage"].target.return_value
+
+    def interrupt(*_args):
+        assert carrier.reserve_failure_delivery()
+        pending.next_sequence(file.file_id)
+        return target
+
+    authority["stage"].target.side_effect = interrupt
+    assert turn.admit(**authority) is None
+    assert pending.sequence(file.file_id) == 1
 
 
 def test_queue_ownership_separates_exact_attempt_age_startup_and_stop(monkeypatch):

@@ -81,7 +81,7 @@ from .placement_observation import (
     _MoveMutationOutcome, _MoveMutationTracker,
 )
 from .queue_admission import (
-    ChildQueueGuard, QueueCollisionObservation, QueueGuard, QueueOwnership, QueueRouteRefusal,
+    QUEUE_ADMISSION_CHANGED, ChildQueueGuard, QueueCollisionObservation, QueueGuard, QueueOwnership, QueueRouteRefusal,
     QueueStageRoute, QueueStagingAuthority as _QueueStagingAuthority, QueueStagingPlan, QueueSubmission, StagingPlan,
     StagingQueueGuard, invoke_queue, staging_wait_floor,
 )
@@ -6873,7 +6873,7 @@ class Controller:
         reservation = launch.reserve(pending, intents, joined, fence)
         if reservation is not QueueReservation.RESERVED:
             if reservation is QueueReservation.REFUSED:
-                fail(command, "Transfer is still pending or active; Queue was rejected", 409, file)
+                fail(command, QUEUE_ADMISSION_CHANGED.message, QUEUE_ADMISSION_CHANGED.status, file)
             elif reservation is not QueueReservation.ALREADY_REPLIED:
                 if reservation is QueueReservation.RETRY_LOCAL:
                     self.__command_queue.put(command)
@@ -7105,7 +7105,7 @@ class Controller:
         self.__record_queue_readiness_trace(file.file_id, "queue_dispatch_boundary", launch.dispatch_trace)
         outcome = launch.submit(self.__pending_queues, partial(self.__model_builder.get_local_source_root, file.file_id))
         if outcome is None:
-            fail(command, "Transfer is still pending or active; Queue was rejected", 409, file)
+            fail(command, QUEUE_ADMISSION_CHANGED.message, QUEUE_ADMISSION_CHANGED.status, file)
             return
         submission, error_text = outcome
         if not submission.submitted:
@@ -7235,12 +7235,13 @@ class Controller:
             lock.release()
 
     def __read_queue_ingress(
-            self, command: Command, file: ModelFile, joined_handoff: JoinedQueueHandoff | None,
+            self, turn: QueueCommand, drain: CommandDrain[_FolderWriteCommand],
             fail: Callable[[Command, str, int, ModelFile | None], None],
     ) -> tuple[DeferredQueueIntent | None, bool, SavedFolderProof | None] | None:
         """Read ingress authority before choosing a Queue route."""
-        if joined_handoff is not None:
-            joined_intent, allow_local_root_proof = joined_handoff
+        command, file = turn.command, turn.file
+        if turn.joined is not None:
+            joined_intent, allow_local_root_proof = turn.joined
             # A scanner can admit newer scoped work while this
             # command waits in the drain. Keep the original intent
             # and deadline until its selected root still proves ready.
@@ -7271,26 +7272,8 @@ class Controller:
                 return None
             folder_resume_progress = proof
 
-        if self.__startup_recovery_owners.conflicts(file.file_id, file.full_path, file.path_pair_id):
-            fail(command, "Transfer is still pending or active; Queue was rejected", 409, file)
-            return None
-
-        # A Delete Local process owns the physical target until it
-        # settles.  Do not turn a retained completion publication
-        # into a new LFTP lifecycle while that delete can still
-        # succeed or fail for this exact canonical file identity.
-        with self.__command_state_lock():
-            admissions = self.__command_processes.admissions
-            action = Controller.Command.Action.DELETE_LOCAL
-            admissions.cancel_auto_purge(file.file_id, action)
-            deleting = admissions.pending(file.file_id, action)
-        if deleting:
-            fail(
-                command,
-                "Local deletion is still pending; Queue was rejected",
-                409,
-                file,
-            )
+        if failure := drain.queue_conflict(file, self.__startup_recovery_owners):
+            fail(command, *failure, file)
             return None
 
         deferred_queue_intent = self.__deferred_queue_intents.get(file.file_id)
@@ -7336,14 +7319,16 @@ class Controller:
 
     def __dispatch_queue_command(
             self, command: Command, file: ModelFile, joined_handoff: JoinedQueueHandoff | None,
-            stopped_queue_lifecycle_ids: set[str], fail: Callable[[Command, str, int, ModelFile | None], None],
+            drain: CommandDrain[_FolderWriteCommand], fail: Callable[[Command, str, int, ModelFile | None], None],
     ) -> None:
         """Gather Queue authority and hand one prepared launch to the dispatch owner."""
-        ingress = self.__read_queue_ingress(command, file, joined_handoff, fail)
+        turn = QueueCommand(command, file, self.__deferred_queue_intents, self.__pending_queues,
+                            Controller.__queue_trace(self), joined_handoff,
+                            lifecycle_epochs=self.__transfer_lifecycle_epochs)
+        ingress = self.__read_queue_ingress(turn, drain, fail)
         if ingress is None:
             return
         intent, stopped, saved = ingress
-        turn = QueueCommand(command, file, self.__deferred_queue_intents, self.__pending_queues, Controller.__queue_trace(self))
 
         def ownership(stop_boundary: bool) -> QueueOwnership:
             return self.__pending_queues.ownership(
@@ -7361,7 +7346,7 @@ class Controller:
             ), QueueStageEvidence(
                 lambda current: self.__read_queue_launch_target(command, file, current, fail),
                 partial(self.__queue_staging_plan, file), self._initial_rescan_timeout_seconds,
-            ), intent, stopped=stopped, stopped_before=file.file_id in stopped_queue_lifecycle_ids, saved=saved,
+            ), intent, stopped=stopped, stopped_before=file.file_id in drain.stopped, saved=saved,
             ownership=ownership,
             collisions=self._collisions,
             preflight=lambda current, collision: self.__queue_collision_preflight(file, command, current, collision=collision),
@@ -7383,8 +7368,7 @@ class Controller:
             return
         target, transport = admitted.target, admitted.transport
         saved_proof, stopped_marked = transport.folder_resume_progress, target.stopped
-        # A Stage wait owns no native attempt or exclusion serialization.
-        operation_sequence = self.__pending_queues.next_sequence(file.file_id)
+        operation_sequence = admitted.operation_sequence
         queue_trace_flow_id = Controller.__fractional_queue_flow_id(self, file.file_id, operation_sequence)
         command_trace.bind_queue_callbacks(command, file.file_id, queue_trace_flow_id)
         startup_final = self.__model_builder.get_trusted_final_leaf_inventory(file.file_id) if saved_proof else None
@@ -7407,7 +7391,7 @@ class Controller:
             with suppress(Exception):
                 queue_diagnostic_recorder = self.__incoming_recovery_flow_recorder(file.file_id, operation_sequence)
         transfer, dispatch, exclude_patterns = admitted.prepare(
-            operation_sequence, refresh, source_identity, permission,
+            refresh, source_identity, permission,
             self._download_starts.snapshot(file.file_id), exclude_patterns, partial(self.__selected_remote_source, file),
         )
         staging_guard = dispatch.queue_guard
@@ -7441,7 +7425,7 @@ class Controller:
                          dispatch if target.asynchronous else None, queue_diagnostic_recorder)
         launch = _QueueLaunch(command, file, dispatch, submit, transfer, stopped_marked,
                               transport, exclude_patterns, startup_final)
-        self.__start_queue_launch(launch, joined_handoff, stopped_queue_lifecycle_ids, fail)
+        self.__start_queue_launch(launch, joined_handoff, drain.stopped, fail)
 
     def __process_commands_impl(
             self, drain: CommandDrain[_FolderWriteCommand], deliveries: list[Callable[[], None]],
@@ -7556,14 +7540,11 @@ class Controller:
                     remote_size=file.remote_size, is_dir=file.is_dir,
                 )
             if action is ControllerCommand.Action.QUEUE:
-                if not retries.can_resume(joined_handoff):
-                    continue
-                file, failure = drain.queue_target(command, file_id, pending_queue_dispatches)
+                file, failure = drain.queue_target(command, file_id, pending_queue_dispatches, retries, joined_handoff)
                 if failure is not None:
                     _notify_failure(command, *failure, file)
-                    continue
-                assert file is not None
-                self.__dispatch_queue_command(command, file, joined_handoff, drain.stopped, _notify_failure)
+                elif file is not None:
+                    self.__dispatch_queue_command(command, file, joined_handoff, drain, _notify_failure)
                 continue
             elif action is ControllerCommand.Action.STOP:
                 self.__process_stop_command(command, file, drain.stopped, _notify_failure)
