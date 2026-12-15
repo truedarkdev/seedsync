@@ -98,12 +98,17 @@ class StagingArtifactScope:
     def remote_leaf_exists(self, relative: str) -> bool | None:
         return scanned_remote_leaf(self.remote, relative)
 
+    def is_artifact(self, relative: str) -> bool:
+        # Manifests start at ".", while a live walk uses paths relative to the root.
+        # Remove only that leading marker. Interior dot segments remain invalid.
+        path = relative.removeprefix("." + os.sep).replace(os.sep, "/")
+        return is_lftp_artifact(path, self.remote_leaf_exists)
+
     def check_entry(self, path: str, info: os.stat_result, staging_root: str) -> None:
         if stat.S_ISLNK(info.st_mode) or not path_is_within(os.path.realpath(path), staging_root):
             raise StagingArtifactBlocked(path)
         if not stat.S_ISDIR(info.st_mode):
-            relative = os.path.relpath(path, self.source).replace(os.sep, "/")
-            if is_lftp_artifact(relative, self.remote_leaf_exists):
+            if self.is_artifact(os.path.relpath(path, self.source)):
                 raise StagingArtifactBlocked(path)
 
 

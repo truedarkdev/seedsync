@@ -19,7 +19,7 @@ from typing import Callable, Literal, Optional, Protocol, Tuple, TypeVar, cast
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAdmission
 from .native_child_placement import NativeChildPlacement
-from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, StagingArtifactWitness, is_lftp_artifact
+from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, StagingArtifactWitness
 from .placement_manifest import TreeManifest, publication_tree_manifest, verify_published_tree
 from .placement_namespace import (
     PRIVATE_COLLISION_ARTIFACT, can_copy_instead_of_link, file_stamp, is_no_replace_capability_error,
@@ -1409,11 +1409,7 @@ def _try_publish_native_stage(
             manifest = publication_tree_manifest(src)
         if intent is None:
             if retry_stage is not None and any(
-                    kind == stat.S_IFLNK or (
-                        kind != stat.S_IFDIR and is_lftp_artifact(
-                            relative, retry_stage.artifacts.remote_leaf_exists,
-                        )
-                    )
+                    kind == stat.S_IFLNK or (kind != stat.S_IFDIR and retry_stage.artifacts.is_artifact(relative))
                     for relative, kind, _, _, _, _ in manifest
             ):
                 raise MovePublicationDeferred()

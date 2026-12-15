@@ -7,6 +7,7 @@ from controller import ModelBuilder
 from controller.placement_artifacts import (
     StagingArtifactBlocked, StagingArtifactScope, source_has_artifact, staging_artifacts_present,
 )
+from controller.placement_manifest import publication_tree_manifest
 from controller.scan import LocalScanner
 from controller.stage_publication import StagePublication
 
@@ -68,6 +69,11 @@ def test_scanned_stem_ambiguity_is_not_artifact_absence(tmp_path, names, blocked
     assert candidate._admissible_stage(builder) is not blocked
     assert candidate.report.warn.called is blocked
     scope = StagingArtifactScope(str(stage), str(stage_source), builder.get_remote_source_root("bundle"))
+    manifest = publication_tree_manifest(str(stage_source))
+    paths = [entry[0] for entry in manifest if entry[0].endswith(".lftp")]
+    assert paths == [os.path.join(".", "nested", payload.name)]
+    assert scope.is_artifact(paths[0]) is blocked
+    assert scope.is_artifact("./nested/../nested/" + payload.name)
     if blocked:
         with pytest.raises(StagingArtifactBlocked):
             scope.check_entry(str(payload), payload.stat(), str(stage))

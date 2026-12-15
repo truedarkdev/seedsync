@@ -424,17 +424,25 @@ class TestControllerMultiPath(unittest.TestCase):
                 fields = details() if callable(details) else details
                 if fields.get("outcome") in ("reject", "rejected"):
                     refusals.append((fields.get("reason"), fields.get("collision_gate"),
-                                     owner._Controller__scan_authority_tokens["remote"].get(pair)))
+                                     owner.scan_authority.tokens["remote"].get(pair)))
             return record_readiness(file_id, event, details)
 
         ingress_queue = owner._Controller__command_queue
+        native_enqueue = ingress_queue.put
+        queued_during_walk = []
+
+        def observe_enqueue(command, *args, **kwargs):
+            if held.is_set() and not release.is_set():
+                queued_during_walk.append(command)
+            return native_enqueue(command, *args, **kwargs)
+
         with patch.object(placement_publication, "reject_nested_mounts_or_reparse_points", hold_mount), \
                 patch.object(QueueCollisionBatch, "select", hold_rejoin), \
                 patch.object(QueueCollisionBatch, "prove_successor", observe_successor), \
                 patch.object(collision_claim, "begin_comparison", wraps=claim) as claimed, \
                 patch.object(collision_claim, "write_sidecar", wraps=sidecar) as sidecars, \
                 patch.object(owner, "queue_command", side_effect=observe_ingress), \
-                patch.object(ingress_queue, "put", wraps=ingress_queue.put) as enqueued, \
+                patch.object(ingress_queue, "put", side_effect=observe_enqueue), \
                 patch.object(owner.queue_events, "record", side_effect=observe_readiness), \
                 patch.object(owner._Controller__lftp, "queue", wraps=native) as sent, \
                 ThreadPoolExecutor(max_workers=2) as requests, ThreadPoolExecutor(max_workers=1) as processing:
@@ -445,33 +453,28 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertTrue(held.wait(5))
                 turn.result(timeout=0.75)
                 preparation = owner._collisions.preparation
-                enqueued.reset_mock()
                 self.assertEqual(tuple(str(path if child else path.parent) for path in (stage, final)),
                                  preparation.queue_mount_roots)
                 self.assertFalse(target.done())
                 self.assertTrue(stage.is_file() and not list(stage.parent.glob(".seedsync-retire-*")))
-                queue = owner._Controller__command_queue
-                with patch.object(queue, "put", wraps=queue.put) as enqueue:
-                    peer = requests.submit(action, "queue", peer_name, peer_id)
-                    self._process_until(peer.done, "Peer Queue waited for the selected mount walk")
-                    self.assertEqual(200, peer.result().status_int)
-                    samples = set()
+                peer = requests.submit(action, "queue", peer_name, peer_id)
+                self._process_until(peer.done, "Peer Queue waited for the selected mount walk")
+                self.assertEqual(200, peer.result().status_int)
+                samples = set()
 
-                    def peer_progress():
-                        records = owner.get_model_root_updates(model_scope_id(peer_pair), [peer_id])["records"]
-                        if records and 0 < (records[0]["transferred_size"] or 0) < peer_size:
-                            samples.add(records[0]["transferred_size"])
-                        return len(samples) >= 2
+                def peer_progress():
+                    records = owner.get_model_root_updates(model_scope_id(peer_pair), [peer_id])["records"]
+                    if records and 0 < (records[0]["transferred_size"] or 0) < peer_size:
+                        samples.add(records[0]["transferred_size"])
+                    return len(samples) >= 2
 
-                    self._process_until(peer_progress, "Peer native progress did not advance under the held walk")
+                self._process_until(peer_progress, "Peer native progress did not advance under the held walk")
                 self.assertFalse(release.is_set())
                 if duplicate:
                     attached = requests.submit(action, "queue", name, selected_id)
                     self._process_until(lambda: len(preparation.intent.command.callbacks) == 2,
                                         "Second authenticated Queue did not join the retained caller")
                     self.assertFalse(attached.done())
-                self.assertFalse(any(call.args[0] is preparation.intent.command for call in enqueued.call_args_list),
-                                 "Held preparation must keep its carrier out of the command drain")
                 stop = None
                 renewed_token, fingerprint = preparation.scan_token, None
                 if success or stop_at_rejoin or outcome == "stale-final":
@@ -480,7 +483,7 @@ class TestControllerMultiPath(unittest.TestCase):
                     self.assertIsNotNone(accepted)
                     owner._Controller__remote_scan_process.force_scan(pair, caller="collision_mount_test")
                     self._process_until(
-                        lambda: owner._Controller__scan_authority_tokens["remote"].get(pair) != preparation.scan_token
+                        lambda: owner.scan_authority.tokens["remote"].get(pair) != preparation.scan_token
                         and owner.scans.reconciled(pair),
                         "Unchanged successor did not reach the Controller while the mount walk was held",
                     )
@@ -488,7 +491,7 @@ class TestControllerMultiPath(unittest.TestCase):
                     self.assertEqual(accepted[1], renewed[1])
                     self.assertIs(renewed[0], builder.get_remote_source_root(root_id))
                     fingerprint = renewed[1]
-                    renewed_token = owner._Controller__scan_authority_tokens["remote"][pair]
+                    renewed_token = owner.scan_authority.tokens["remote"][pair]
                 if stop_at_rejoin:
                     release.set()
                     rejoin_turn = processing.submit(self._process_until, joining.is_set, "Selected Queue missed its rejoin")
@@ -501,7 +504,7 @@ class TestControllerMultiPath(unittest.TestCase):
                     self._write_file(source.parent, "remaining.bin", 32 * 1024)
                     owner._Controller__remote_scan_process.force_scan(pair, caller="collision_mount_test")
                     self._process_until(
-                        lambda: owner._Controller__scan_authority_tokens["remote"].get(pair) != preparation.scan_token
+                        lambda: owner.scan_authority.tokens["remote"].get(pair) != preparation.scan_token
                         and owner._Controller__model.published_file(selected_id).remote_size == len(retained) + 32 * 1024,
                         "Genuine changed Remote source did not reach the Controller",
                     )
@@ -520,7 +523,7 @@ class TestControllerMultiPath(unittest.TestCase):
                     self.assertIn(f"File '{stop_id}' is not Queued or Downloading", stop.result().text)
                 elif child:
                     self.assertIn("Collision custody is still pending", stop.result().text)
-            self.assertFalse(any(call.args[0] is preparation.intent.command for call in enqueue.call_args_list),
+            self.assertFalse(any(command is preparation.intent.command for command in queued_during_walk),
                              "Queue restarted preflight while its preparation was still running")
             self.assertEqual(200 if success else 409, target.result().status_int,
                              (target.result().text, refusals))
