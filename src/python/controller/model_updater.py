@@ -8509,6 +8509,9 @@ class ModelUpdater(_ControllerCoreAccess):
         controller = self._controller
         current_downloading_file_names_set = set(current_downloading_file_names)
         previous_downloading_file_names = controller._Controller__prev_downloading_file_names
+        # The display label can change while the same transfer is still running.
+        running_scopes = {entry[:2] for entry in current_downloading_file_names_set}
+        continuing = {entry for entry in previous_downloading_file_names if entry[:2] in running_scopes}
         completion_trace_enabled = self._completion_gate_trace_enabled()
         poll_authoritative = bool(
             should_process_completion_detection
@@ -8550,7 +8553,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             "poll": poll_correlation, "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
                             "pair_ref": opaque_trace_correlation(pair_id), "decision": decision,
                             "reason": reason, "previous_active": entry in previous_downloading_file_names,
-                            "current_active": entry in current_downloading_file_names_set,
+                            "current_active": entry[:2] in running_scopes,
                             "poll_authoritative": poll_authoritative, "poll_fresh": poll_snapshot_fresh,
                             "poll_healthy": poll_healthy, "poll_source": poll_source,
                         })
@@ -8578,7 +8581,7 @@ class ModelUpdater(_ControllerCoreAccess):
                 "poll_healthy": poll_healthy,
                 "poll_source": poll_source,
                 "previous_active": entry in previous_downloading_file_names,
-                "current_active": entry in current_downloading_file_names_set,
+                "current_active": entry[:2] in running_scopes,
                 "decision": decision,
                 "reason": reason,
                 "marker_observed": marker_observed,
@@ -8639,7 +8642,7 @@ class ModelUpdater(_ControllerCoreAccess):
         if not should_process_completion_detection or not poll_authoritative:
             # Retain the existing early return and state behavior, but expose
             # why an observed retirement could not be considered authoritative.
-            blocked_file_names = previous_downloading_file_names - current_downloading_file_names_set
+            blocked_file_names = previous_downloading_file_names - continuing
             if retired_queue_dispatches:
                 blocked_file_names.update(retired_queue_dispatches)
             for entry in sorted(blocked_file_names, key=_completion_entry_sort_key):
@@ -8652,9 +8655,9 @@ class ModelUpdater(_ControllerCoreAccess):
                 )
             return set(), set(), {}
 
-        just_completed_file_names = previous_downloading_file_names - current_downloading_file_names_set
+        just_completed_file_names = previous_downloading_file_names - continuing
         for entry in sorted(
-                previous_downloading_file_names & current_downloading_file_names_set,
+                continuing,
                 key=_completion_entry_sort_key,
         ):
             record_decision(
@@ -15513,7 +15516,8 @@ class ModelUpdater(_ControllerCoreAccess):
                     ):
                         yield from model_diff
 
-                # Apply changes to the new model.
+                # Include pending subjects admitted during candidate preparation.
+                pending_scopes = {entry[:2] for entry in controller._Controller__pending_completion_file_names}
                 for diff in timed_model_diff_application():
                     old_file = getattr(diff, "old_file", None)
                     new_file = getattr(diff, "new_file", None)
@@ -15535,8 +15539,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         and new_file.state == ModelFile.State.DEFAULT
                         and (
                             new_file.complete_local_coverage is False
-                            or (new_file.name, new_file.path_pair_id, new_file.path_pair_name)
-                            in getattr(controller, "_Controller__pending_completion_file_names", set())
+                            or (new_file.name, new_file.path_pair_id) in pending_scopes
                         )
                     )
                     if publication_probe_candidate:
@@ -15558,8 +15561,7 @@ class ModelUpdater(_ControllerCoreAccess):
                         isinstance(new_file, ModelFile) and new_file.parent is None and new_file.is_dir
                         and new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None
                         and candidate_lifecycle_allows(new_file.file_id)
-                        and (new_file.name, new_file.path_pair_id, new_file.path_pair_name)
-                        in controller._Controller__pending_completion_file_names
+                        and (new_file.name, new_file.path_pair_id) in pending_scopes
                         and new_file.file_id not in retirement_recovery_ids
                     )
                     staging_directory, folder_absent = (
@@ -15682,8 +15684,7 @@ class ModelUpdater(_ControllerCoreAccess):
                     if diff.change in (ModelDiff.Change.ADDED, ModelDiff.Change.UPDATED) and \
                             isinstance(new_file, ModelFile) and new_file.parent is None and \
                             candidate_lifecycle_allows(new_file.file_id) and \
-                            (new_file.name, new_file.path_pair_id, new_file.path_pair_name) in \
-                            controller._Controller__pending_completion_file_names and \
+                            (new_file.name, new_file.path_pair_id) in pending_scopes and \
                             not new_file.explicitly_stopped and \
                             not new_file.final_move_succeeded and \
                             new_file.file_id not in persist.final_move_succeeded_file_names and \
@@ -15780,14 +15781,7 @@ class ModelUpdater(_ControllerCoreAccess):
                             file_id = new_file.file_id
                             if not isinstance(published_after, ModelFile):
                                 raise ModelError("Published root is unavailable")
-                            pending_entries = getattr(
-                                controller, "_Controller__pending_completion_file_names", set(),
-                            )
-                            pending = (
-                                new_file.name,
-                                new_file.path_pair_id,
-                                new_file.path_pair_name,
-                            ) in pending_entries
+                            pending = (new_file.name, new_file.path_pair_id) in pending_scopes
                             floors = getattr(
                                 controller, "_Controller__pending_completion_progress_floors", {},
                             )
@@ -16095,7 +16089,11 @@ class ModelUpdater(_ControllerCoreAccess):
                 # A pending file often has no subsequent model diff. Drive its
                 # initial attempt and retry budget from the durable pending
                 # identity instead of relying on incidental scan changes.
-                for file_name, path_pair_id, _ in list(controller._Controller__pending_completion_file_names):
+                for entry in tuple(controller._Controller__pending_completion_file_names):
+                    # An earlier label for this subject may already have completed it.
+                    if entry not in controller._Controller__pending_completion_file_names:
+                        continue
+                    file_name, path_pair_id, _ = entry
                     file_id = ModelFile.build_file_id(file_name, path_pair_id)
                     if selected_pending_join is not None and file_id == selected_pending_id:
                         selected_pending_join["candidate_visited"] = True

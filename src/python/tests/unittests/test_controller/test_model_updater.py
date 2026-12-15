@@ -20635,6 +20635,53 @@ class TestModelUpdater(unittest.TestCase):
         self.assertTrue(builder.has_changes())
         self.assertIsNot(live_model, builder.build_model())
 
+    def test_running_transfer_survives_label_change_until_the_scope_actually_retires(self):
+        old = ("same.bin", "first", "Old")
+        current = ("same.bin", "first", "New")
+        peer = ("same.bin", "second", "Old")
+        controller = self._make_lftp_completion_controller({old, peer})
+        updater = ModelUpdater(controller)
+        updater._handle_lftp_completion_detection([current, peer], True)
+        controller._Controller__local_scan_process.force_scan.assert_not_called()
+        controller._Controller__model_builder.evict_recent_live_transfer_snapshots_for_completed_file_ids.assert_not_called()
+        self.assertEqual({current, peer}, controller._Controller__prev_downloading_file_names)
+        updater._handle_lftp_completion_detection([current], True)
+        controller._Controller__local_scan_process.force_scan.assert_called_once_with("second")
+        self.assertEqual({current}, controller._Controller__prev_downloading_file_names)
+
+    def test_terminal_candidate_uses_pending_scope_after_pair_label_changes(self):
+        pair, name = "selected", "pending.bin"
+        controller = self._make_v092_pending_completion_controller(complete=False, path_pair_id=pair)
+        builder, model = controller._Controller__model_builder, controller._Controller__model
+        controller._Controller__pending_completion_file_names = {(name, pair, "Former label")}
+        controller._Controller__prev_downloading_file_names.clear()
+        complete = SystemFile(name, 10, False, is_staging=True, mtime_ns=1)
+        complete.path_pair_id, complete.path_pair_name = pair, "Current label"
+        builder.set_local_files([complete])
+        listener = MagicMock()
+        model.add_listener(listener)
+
+        ModelUpdater(controller).update()
+
+        controller._Controller__move_from_staging.assert_called_once_with(name, pair)
+        states = [Controller._model_record_visible_state(call.args[1]) for call in listener.file_updated.call_args_list]
+        self.assertEqual("moving", states[0])
+        self.assertEqual("downloaded", states[-1])
+        self.assertFalse(controller._Controller__pending_completion_file_names)
+
+    def test_quiet_completion_does_not_move_a_retired_id_again_under_an_old_pair_label(self):
+        controller = self._make_v092_pending_completion_controller()
+        controller._Controller__prev_downloading_file_names.clear()
+        controller._Controller__pending_completion_file_names = {
+            ("pending.bin", None, "Former label"), ("pending.bin", None, "Current label"),
+        }
+        with patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
+            ModelUpdater(controller).update()
+
+        controller._Controller__move_from_staging.assert_called_once_with("pending.bin", None)
+        self.assertEqual({"pending.bin"}, controller._Controller__persist.downloaded_file_names)
+        self.assertFalse(controller._Controller__pending_completion_file_names)
+
     def test_handle_lftp_completion_detection_records_completed_downloads_and_forces_rescan(self):
         completion_entry = ("movie.mkv", "movies", "Movies")
         still_downloading_entry = ("episode.mkv", "tv", "TV")
