@@ -75,7 +75,6 @@ from .settled_copy_recovery import (
 from .placement_commands import (
     PlacementCommand, PlacementCommandScope, ScopedOwnerOverlap, command_affects_transfer_paths, retry_paths_overlap,
 )
-from .placement_publication import MovePublicationDeferred as _MovePublicationDeferred
 from .placement_observation import (
     LocalMovePublication,
     _MoveMutationOutcome, _MoveMutationTracker,
@@ -3509,16 +3508,8 @@ class Controller:
         )
         if resolved is None:
             return MoveFromStagingResult.FAILED
-        staging_path, final_path, src, dst = resolved
-        native_owner = automatic_move_boundary.native_placement if isinstance(automatic_move_boundary, _ChildPublicationBoundary) else None
+        staging_path, final_path = resolved[:2]
         native_children = self.__native_children
-        if (native_owner is None and native_children.unresolved_root(path_pair_id, name)) or \
-                self._collisions.io_overlaps(src, dst) or \
-                native_children.overlaps(src, dst, native_owner):
-            return MoveFromStagingResult.DEFERRED
-
-        if observation is not None:
-            observation.observe_paths(src, dst)
 
         trace_file_id = ModelFile.build_file_id(name, path_pair_id)
         report = MoveReport(self.logger, self.__archive_trace, name, path_pair_id, staging_path, final_path, trace_file_id)
@@ -3538,66 +3529,38 @@ class Controller:
             copy_placement=automatic.copy_placement if automatic is not None else None,
             retired_collision=retired_collision,
         )
-        if require_collision_proof:
-            relatives = self.__collision_move_relative_paths(trace_file_id) if retired_collision is None else None
-            claim = self.__held_retry_move_claim() if retired_collision is None else None
-            if not move.admit_collision(self._collisions, relatives, claim):
-                return MoveFromStagingResult.DEFERRED
-        report.attempt(src, dst)
-        if retirement_journal_enabled and move.pending_final is None:
-            read_copy = (partial(self.__check_copy_retirement, name, path_pair_id, automatic.directory_recovery_source)
-                         if automatic is not None and path_pair_id is not None else None)
-            try:
-                config, remote = self.__retirement_config_path(), self.__retirement_remote_path(path_pair_id)
-            except (OSError, ValueError, TypeError, KeyError):
-                return MoveFromStagingResult.DEFERRED
-            replay = move.prepare_retirement(config, remote, self.__local_scan_process, read_copy)
-            if replay is not None:
-                return replay
-        if (source_outcome := move.source_outcome(self._collisions)) is not None:
-            return source_outcome
-        try:
-            # Re-resolve immediately before the mutation to narrow the window
-            # for a path component to be replaced with a symlink.
-            if anchored_paths is None:
-                current = self.__resolve_safe_final_move_paths(name, path_pair_id, exact_placement=True)
-                if current is None or current[2:] != (src, dst):
-                    return MoveFromStagingResult.FAILED
-            claim_leaf = partial(self.__prepare_retry_first_claim, retry_first_claim) if retry_first_claim is not None else None
-            settled = move.prepare_retry_merge(
-                self.__local_scan_process, self._collisions, claim_leaf, self._FINALIZED_RETRY_MAX_DEPTH,
+        def plan_automatic_merge():
+            assert automatic is not None and path_pair_id is not None
+            stopped = partial(self.__is_explicitly_stopped, path_pair_id=path_pair_id)
+            native = None
+            if (self.__retirement_config_path() and self.__copy_ownership is not None
+                    and isinstance(self.__local_scan_process, ScannerProcess)):
+                native = stage_publication.NativeMergeAdmission(self._placement_fence, self._child_placement_source_proof)
+            merge = move.plan_merge(
+                native_children, self._collisions.claim, partial(self.__placement_peer_roots, path_pair_id),
+                self.__model_builder, automatic, stopped, native,
             )
-            if settled is not None:
-                return move.settle(settled, self.__start_collision_terminal)
-            merge_preflight = None
-            if not require_collision_proof and path_pair_id is not None and automatic is not None:
-                native = None
-                stopped = partial(self.__is_explicitly_stopped, path_pair_id=path_pair_id)
-                if (self.__retirement_config_path() and self.__copy_ownership is not None
-                        and isinstance(self.__local_scan_process, ScannerProcess)):
-                    native = stage_publication.NativeMergeAdmission(self._placement_fence, self._child_placement_source_proof)
-                merge = move.plan_merge(
-                    native_children, self._collisions.claim, partial(self.__placement_peer_roots, path_pair_id),
-                    self.__model_builder, automatic, stopped, native,
-                )
-                if isinstance(merge, child_placement.ChildPlacementOffer):
-                    return merge.submit_merge(native_children, self.__child_retries, stopped, self.__place_staging_child)
-                merge_preflight = merge
+            if isinstance(merge, child_placement.ChildPlacementOffer):
+                return merge.submit_merge(native_children, self.__child_retries, stopped, self.__place_staging_child)
+            return merge
 
-            result = move.publish(
-                self.__local_scan_process, self._collisions, native_children, self.__model_builder,
-                held_claim=self.__held_retry_move_claim, claim_leaf=claim_leaf, planned=merge_preflight,
-                claim_limit=_COLLISION_CLAIM_SCAN_LIMIT, create_parent=anchored_paths is None, record=self.__record_breadcrumb,
-            )
-            return move.settle(result, self.__start_collision_terminal)
-        except _MovePublicationDeferred as error:
-            return move.defer(error)
-        except OSError as error:
-            report.rejected(error)
-            return (MoveFromStagingResult.CONFLICT if isinstance(error, FileExistsError)
-                    else MoveFromStagingResult.FAILED)
-        finally:
-            move.finish(native_children, self.__local_scan_process)
+        return move.run(
+            lambda: self.__local_scan_process, self._collisions, native_children, self.__model_builder,
+            observe_paths=observation.observe_paths if observation is not None else None,
+            collision_paths=self.__collision_move_relative_paths if require_collision_proof else None,
+            recheck_paths=partial(self.__resolve_safe_final_move_paths, name, path_pair_id, exact_placement=True)
+            if anchored_paths is None else None,
+            retirement_context=(lambda: (self.__retirement_config_path(), self.__retirement_remote_path(path_pair_id)))
+            if retirement_journal_enabled else None,
+            read_copy=partial(self.__check_copy_retirement, name, path_pair_id, automatic.directory_recovery_source)
+            if automatic is not None and path_pair_id is not None else None,
+            held_claim=self.__held_retry_move_claim,
+            claim_leaf=partial(self.__prepare_retry_first_claim, retry_first_claim) if retry_first_claim is not None else None,
+            retry_depth=self._FINALIZED_RETRY_MAX_DEPTH, claim_limit=_COLLISION_CLAIM_SCAN_LIMIT,
+            plan_automatic_merge=plan_automatic_merge
+            if automatic is not None and path_pair_id is not None and not require_collision_proof else None,
+            submit_terminal=self.__start_collision_terminal, record=self.__record_breadcrumb,
+        )
 
     def __retirement_config_path(self) -> Optional[str]:
         return getattr(self.__context.config, "file_path", None)

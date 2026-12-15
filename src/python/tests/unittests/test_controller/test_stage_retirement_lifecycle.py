@@ -28,6 +28,16 @@ from tests.unittests.test_controller.test_private_copy_controller_isolation impo
 requires_native_retirement = pytest.mark.skipif(sys.platform != "linux", reason="requires native hard-link recovery")
 
 
+def _run_stage(move, scanner, collisions, **options):
+    kwargs = dict(
+        observe_paths=None, collision_paths=None, recheck_paths=None, retirement_context=None, read_copy=None,
+        held_claim=lambda: pytest.fail("unexpected collision"), claim_leaf=None, retry_depth=64, claim_limit=128,
+        plan_automatic_merge=None, submit_terminal=lambda *_: pytest.fail("unexpected collision settlement"),
+        record=Mock(),
+    )
+    return move.run(lambda: scanner, collisions, NativeChildRecovery(), Mock(), **(kwargs | options))
+
+
 def test_cleanup_trace_rejects_unknown_labels_and_bounds_counts(monkeypatch):
     trace = Mock(spec=["record"])
     rows = [
@@ -72,18 +82,82 @@ def test_stage_reuses_entry_journal_and_keeps_custody_when_cleanup_diagnostics_f
         return replay(src, dst, retirement, *args, **kwargs)
 
     monkeypatch.setattr(placement_publication, "replay_stage_retirement", observe)
-    assert move.prepare_retirement(str(tmp_path / "settings.cfg"), "/remote", scanner) is None
-    assert not claim.exists()
-    assert move.source_outcome(registry) is None
-    assert move.publish(
-        scanner, registry, NativeChildRecovery(), Mock(),
-        held_claim=lambda: pytest.fail("unexpected collision"), claim_leaf=None, planned=None, claim_limit=128,
-        create_parent=True, record=lambda **event: trace.record("controller", event["message"], event["details"]()),
+    assert _run_stage(
+        move, scanner, registry,
+        retirement_context=lambda: (str(tmp_path / "settings.cfg"), "/remote"),
+        recheck_paths=lambda: tuple(map(str, (stage, final, source, destination))),
+        record=lambda **event: trace.record("controller", event["message"], event["details"]()),
     ) is Controller.MoveFromStagingResult.COMPLETED
+    assert not claim.exists()
     scanner.force_scan.assert_called_once()
     assert len(bindings) == 2 and bindings[0] is bindings[1] and bindings[0].replay_at_entry
     assert not source.exists() and destination.read_bytes() == b"complete contents"
     assert {call.args[1] for call in trace.record.call_args_list} >= {"retirement_cleanup", "final_move_before_local_scan"}
+
+
+@requires_native_retirement
+def test_stage_failed_fallback_copy_keeps_source_and_closes_the_scan_fence(tmp_path, monkeypatch):
+    staging, final = tmp_path / "stage", tmp_path / "final"
+    staging.mkdir()
+    final.mkdir()
+    source, destination = staging / "leaf", final / "leaf"
+    source.write_bytes(b"staged payload")
+    scanner = SimpleNamespace(generation=7, force_scan=Mock())
+    finish = Mock()
+    report = Mock(spec=MoveReport)
+    paths = tuple(map(str, (staging, final, source, destination)))
+    move = stage_publication.StagePublication(
+        "leaf", None, paths, None,
+        LocalMovePublication("leaf", None, begin=Mock(return_value=4), finish=finish, pending=None, bind=None, record=None),
+        report,
+    )
+    error = OSError(errno.ENOSPC, "copy failed")
+    copy = Mock(side_effect=error)
+    monkeypatch.setattr(placement_publication, "rename_no_replace", Mock(side_effect=OSError(errno.EXDEV, "copy required")))
+    monkeypatch.setattr(placement_publication, "copy_regular_file_to_temporary", copy)
+
+    outcome = _run_stage(move, scanner, CollisionWork(Mock(), getLogger(__name__)), recheck_paths=lambda: paths)
+
+    assert outcome is Controller.MoveFromStagingResult.FAILED
+    copy.assert_called_once()
+    assert source.read_bytes() == b"staged payload" and not list(final.iterdir())
+    report.rejected.assert_called_once_with(error)
+    finish.assert_called_once_with("leaf", None, 4, True)
+    scanner.force_scan.assert_not_called()
+
+
+def test_stage_refuses_rebound_paths_after_entry_replay_before_publication(tmp_path, monkeypatch):
+    staging, final, other_final = (tmp_path / name for name in ("stage", "final", "other-final"))
+    for root in (staging, final, other_final):
+        root.mkdir()
+    source, destination = staging / "leaf", final / "leaf"
+    source.write_bytes(b"complete contents")
+    current = Mock(return_value=tuple(map(str, (staging, final, source, destination))))
+
+    def replay(*args, **kwargs):
+        current.return_value = tuple(map(str, (staging, other_final, source, other_final / "leaf")))
+        return None
+
+    monkeypatch.setattr(placement_publication, "replay_stage_retirement", replay)
+    scanner = SimpleNamespace(generation=7, force_scan=Mock())
+    begin = Mock()
+    logger = getLogger(__name__)
+    move = stage_publication.StagePublication(
+        "leaf", None, current.return_value, None,
+        LocalMovePublication("leaf", None, begin=begin, finish=None, pending=None, bind=None, record=None),
+        MoveReport(logger, None, "leaf", None, str(staging), str(final), ModelFile.build_file_id("leaf", None)),
+    )
+
+    outcome = _run_stage(
+        move, scanner, CollisionWork(Mock(), logger), recheck_paths=current,
+        retirement_context=lambda: (str(tmp_path / "settings.cfg"), "/remote"),
+    )
+
+    assert outcome is Controller.MoveFromStagingResult.FAILED
+    current.assert_called_once_with()
+    begin.assert_not_called()
+    scanner.force_scan.assert_not_called()
+    assert source.read_bytes() == b"complete contents" and not destination.exists() and not list(other_final.iterdir())
 
 
 @requires_native_retirement
@@ -423,21 +497,28 @@ def test_optional_recovery_failure_cancels_only_its_pending_scan_token(tmp_path,
 @pytest.mark.parametrize("step,transfers", [(placement_publication.NativeChildPublishStep.PREPARE, False),
                                            (placement_publication.NativeChildPublishStep.RENAME, True),
                                            (placement_publication.NativeChildPublishStep.SETTLE, True)])
-def test_stage_publication_transfers_only_the_admitted_native_child_fence(step, transfers):
+def test_stage_publication_transfers_only_the_admitted_native_child_fence(tmp_path, monkeypatch, step, transfers):
     accumulator = _ProgressiveScanAccumulator()
-    scan = _publication(accumulator)
+    captured = []
+    scan = _publication(accumulator, bind=lambda pair, root, generation, token: captured.append((root, token)))
     child = Mock(spec=ChildPublicationBoundary)
     child.native_placement = None
+    stage, final = tmp_path / "stage", tmp_path / "final"
+    source, destination = stage / "root/leaf", final / "root/leaf"
+    source.parent.mkdir(parents=True)
+    destination.parent.mkdir(parents=True)
+    source.write_bytes(b"staged bytes")
     move = stage_publication.StagePublication(
-        "root/leaf", "pair", ("/stage", "/final", "/stage/root/leaf", "/final/root/leaf"),
+        "root/leaf", "pair", tuple(map(str, (stage, final, source, destination))),
         child, scan, Mock(spec=MoveReport),
     )
-    scan.begin(5)
-    root, token = scan.invalidation
     error = placement_publication.NativeChildMoveDeferred(step)
+    monkeypatch.setattr(stage_publication, "publish_bound_stage", Mock(side_effect=error))
 
-    assert move.defer(error) is Controller.MoveFromStagingResult.DEFERRED
-    move.finish(NativeChildRecovery(), Mock())
+    assert _run_stage(
+        move, SimpleNamespace(generation=5), CollisionWork(Mock(), getLogger(__name__)),
+    ) is Controller.MoveFromStagingResult.DEFERRED
+    (root, token), = captured
     assert child.native_continuation is error
     assert accumulator.has_pending_root_move("pair", root, token) is transfers
     if transfers:
@@ -461,23 +542,25 @@ def test_missing_stage_settles_only_its_exact_completed_comparison(tmp_path, cha
         claim = collisions.claim
         assert claim is not None and not source.exists()
         pair = "other" if change == "other_pair" else "pair"
+        report = Mock(spec=MoveReport)
         move = stage_publication.StagePublication(
             "leaf", pair, (str(source.parent), str(final.parent), str(source), str(final)),
-            None, _publication(_ProgressiveScanAccumulator()), Mock(spec=MoveReport),
+            None, _publication(_ProgressiveScanAccumulator()), report,
         )
-        admitted = move.admit_collision(collisions, ("",), claim)
-        assert admitted == (change != "other_pair")
         if change == "replaced_final":
-            replacement = tmp_path / "replacement"
-            replacement.write_bytes(b"identical")
-            os.utime(replacement, (1000, 1000))
-            replacement.replace(final)
+            def replace_final(*_):
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(b"identical")
+                os.utime(replacement, (1000, 1000))
+                replacement.replace(final)
+
+            report.attempt.side_effect = replace_final
+        outcome = _run_stage(move, Mock(), collisions, collision_paths=lambda _: ("",), held_claim=lambda: claim)
         if change == "unchanged":
-            assert move.source_outcome(collisions) is Controller.MoveFromStagingResult.ALREADY_COMPLETED
+            assert outcome is Controller.MoveFromStagingResult.ALREADY_COMPLETED
             assert collisions.claim is None
         else:
-            if admitted:
-                assert move.source_outcome(collisions) is Controller.MoveFromStagingResult.DEFERRED
+            assert outcome is Controller.MoveFromStagingResult.DEFERRED
             assert collisions.claim is claim
             assert Path(claim.private).read_bytes() == b"identical"
         assert final.read_bytes() == b"identical"
