@@ -3,6 +3,7 @@ import io
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pexpect
@@ -10,6 +11,7 @@ import pexpect
 import lftp.lftp as lftp_mod
 from common.breadcrumb_trace import BreadcrumbTraceCollector
 from lftp import Lftp, LftpJobStatus, LftpJobStatusParser, LftpJobStatusParserError
+from tests.unittests.test_lftp import patch_lftp_os
 
 
 class _RealisticStatusPty:
@@ -409,8 +411,8 @@ class TestLftpStatusDiagnostics(unittest.TestCase):
         read_fd, write_fd = os.pipe()
         try:
             def emit():
-                self.assertEqual(3, os.write(write_fd, b"ipc"))
-                self.assertEqual(11, os.write(2, b"diagnostic\n"))
+                self.assertEqual(3, lftp_mod.os.write(write_fd, b"ipc"))
+                self.assertEqual(11, lftp_mod.os.write(2, b"diagnostic\n"))
                 return "result"
 
             result, lines = self._capture_docker_lines(emit)
@@ -447,9 +449,10 @@ class TestLftpStatusDiagnostics(unittest.TestCase):
                 raise OSError("unavailable")
             return [], writable, []
 
-        with patch("lftp.lftp.sys.stderr", MagicMock(fileno=MagicMock(return_value=2))), \
-                patch("lftp.lftp.select.select", side_effect=select_stderr), \
-                patch("lftp.lftp.os.write", side_effect=capture_stderr):
+        stderr = MagicMock(fileno=MagicMock(return_value=2))
+        with patch.object(lftp_mod, "sys", SimpleNamespace(stderr=stderr)), \
+                patch.object(lftp_mod, "select", SimpleNamespace(select=select_stderr)), \
+                patch_lftp_os(write=capture_stderr):
             result = call()
         return result, [data.decode("ascii") for _fd, data in writes]
 

@@ -3,11 +3,12 @@
 import os
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from lftp import Lftp, LftpError, LftpJobStatus
 from common.exclude_patterns import ExactPathExclusion
 from common.lftp_status import LftpPgetStatus, parse_lftp_pget_status
+from tests.unittests.test_lftp import patch_lftp_os
 
 
 class TestLftpQueueCommand(unittest.TestCase):
@@ -620,7 +621,7 @@ class TestLftpQueueCommand(unittest.TestCase):
                 return real_stat(path, *args, **kwargs)
 
             lftp = self._make_lftp()
-            with patch("lftp.lftp.os.stat", side_effect=stat_with_race):
+            with patch_lftp_os(stat=stat_with_race):
                 with self.assertRaisesRegex(LftpError, "target is unsafe"):
                     lftp.queue("movie.mkv", False, local_base_dir_path=local_dir)
             lftp._Lftp__run_command.assert_not_called()

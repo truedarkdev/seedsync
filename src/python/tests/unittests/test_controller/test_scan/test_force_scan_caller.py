@@ -21,6 +21,7 @@ def test_force_caller_reaches_final_collector_with_bounded_values():
         assert "private-unknown" not in repr(entries)
     finally:
         process.close_queues()
+        collector.close()
 
 
 def test_disabled_or_failed_trace_does_not_change_force_request():
@@ -35,6 +36,7 @@ def test_disabled_or_failed_trace_does_not_change_force_request():
             assert list(process._ScannerProcess__scan_target_queue.queue) == ["pair"]
         finally:
             process.close_queues()
+            collector.close()
 
 
 def test_failed_sink_does_not_change_force_request():
@@ -48,6 +50,7 @@ def test_failed_sink_does_not_change_force_request():
         assert list(process._ScannerProcess__scan_target_queue.queue) == ["pair"]
     finally:
         process.close_queues()
+        collector.close()
 
 
 def test_failed_trace_gate_does_not_change_force_request():
@@ -83,6 +86,7 @@ def test_real_full_scan_producer_reaches_native_force_collector():
         assert entries[0]["details"]["caller"] == "debug_full_scan"
     finally:
         process.close_queues()
+        collector.close()
 
 
 def test_full_scan_invokes_the_checked_adapter_even_if_its_binding_changes(monkeypatch):

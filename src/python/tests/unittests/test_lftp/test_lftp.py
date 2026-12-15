@@ -14,6 +14,7 @@ import time
 import unittest
 import stat
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 from unittest.mock import call
 from unittest.mock import patch
@@ -24,6 +25,7 @@ import pytest
 from pexpect.expect import Expecter, searcher_re
 
 from tests.utils import TestUtils, requires_live_ssh
+from tests.unittests.test_lftp import patch_lftp_os
 from common import ConfigError
 from common.breadcrumb_trace import BreadcrumbTraceCollector
 from common.exclude_patterns import ExactPathExclusion
@@ -573,31 +575,38 @@ class TestLftp(unittest.TestCase):
         lftp.set_breadcrumb_trace(trace)
         stderr = MagicMock()
         stderr.fileno.return_value = 19
+        write = MagicMock()
         original_remaining = lftp_mod._PREPARSE_STDERR_REMAINING
         try:
-            with patch.dict(os.environ, {"SEEDSYNC_LFTP_PREPARSE_STDERR": "1"}, clear=True), \
-                    patch("lftp.lftp.sys.stderr", stderr), \
-                    patch("lftp.lftp.select.select", return_value=([], [19], [])), \
-                    patch("lftp.lftp.os.write") as write:
+            with tempfile.TemporaryFile() as unrelated, \
+                    patch_lftp_os(environ={"SEEDSYNC_LFTP_PREPARSE_STDERR": "1"}, write=write), \
+                    patch.object(lftp_mod, "sys", SimpleNamespace(stderr=stderr)), \
+                    patch.object(lftp_mod, "select", SimpleNamespace(select=MagicMock(return_value=([], [19], [])))):
                 worker = threading.Thread(
                     target=lftp.status,
                     kwargs={"trace_poll_correlation": "lftp-poll:0123456789abcdef"},
                 )
                 worker.start()
-                self.assertTrue(entered.wait(timeout=1))
-                phases = [entry["details"]["phase"] for entry in trace.snapshot()["entries"]]
-                self.assertIn("parse_started", phases)
-                self.assertNotIn("parse_complete", phases)
-                self.assertNotIn("parse_error", phases)
-                self.assertNotIn("health", phases)
-                self.assertNotIn("jobs -v", repr(trace.snapshot()))
-                self.assertIn(
-                    b"seedsync_lftp_preparse corr=lftp-poll:0123456789abcdef",
-                    write.call_args.args[1],
-                )
-
-                release.set()
-                worker.join(timeout=1)
+                try:
+                    self.assertTrue(entered.wait(timeout=1))
+                    os.write(unrelated.fileno(), b"unrelated write")
+                    phases = [entry["details"]["phase"] for entry in trace.snapshot()["entries"]]
+                    self.assertIn("parse_started", phases)
+                    self.assertNotIn("parse_complete", phases)
+                    self.assertNotIn("parse_error", phases)
+                    self.assertNotIn("health", phases)
+                    self.assertNotIn("jobs -v", repr(trace.snapshot()))
+                    self.assertIn(
+                        b"seedsync_lftp_preparse corr=lftp-poll:0123456789abcdef",
+                        write.call_args.args[1],
+                    )
+                    write.assert_called_once()
+                    self.assertEqual(19, write.call_args.args[0])
+                    unrelated.seek(0)
+                    self.assertEqual(b"unrelated write", unrelated.read())
+                finally:
+                    release.set()
+                    worker.join(timeout=1)
                 self.assertFalse(worker.is_alive())
         finally:
             lftp_mod._PREPARSE_STDERR_REMAINING = original_remaining
@@ -612,17 +621,17 @@ class TestLftp(unittest.TestCase):
         lftp.set_breadcrumb_trace(trace)
         stderr = MagicMock()
         stderr.fileno.return_value = 19
+        write = MagicMock()
+        env = {}
         original_remaining = lftp_mod._PREPARSE_STDERR_REMAINING
         try:
-            with patch.dict(os.environ, {}, clear=True), patch("lftp.lftp.sys.stderr", stderr), \
-                    patch("lftp.lftp.os.write") as write:
+            with patch_lftp_os(environ=env, write=write), \
+                    patch.object(lftp_mod, "sys", SimpleNamespace(stderr=stderr)), \
+                    patch.object(lftp_mod, "select", SimpleNamespace(select=MagicMock(return_value=([], [19], [])))):
                 self.assertEqual([], lftp.status(trace_poll_correlation="lftp-poll:0123456789abcdef"))
                 write.assert_not_called()
 
-            with patch.dict(os.environ, {"SEEDSYNC_LFTP_PREPARSE_STDERR": "1"}, clear=True), \
-                    patch("lftp.lftp.sys.stderr", stderr), \
-                    patch("lftp.lftp.select.select", return_value=([], [19], [])), \
-                    patch("lftp.lftp.os.write") as write:
+                env["SEEDSYNC_LFTP_PREPARSE_STDERR"] = "1"
                 self.assertEqual([], lftp.status(trace_poll_correlation="lftp-poll:0123456789abcdef"))
         finally:
             lftp_mod._PREPARSE_STDERR_REMAINING = original_remaining
@@ -641,11 +650,11 @@ class TestLftp(unittest.TestCase):
         lftp._Lftp__run_command = MagicMock(return_value="private-output")
         lftp.set_breadcrumb_trace(BreadcrumbTraceCollector(lambda: True, max_entries=8, policy={"default": "off"}))
         stderr = MagicMock()
+        write = MagicMock()
         original_remaining = lftp_mod._PREPARSE_STDERR_REMAINING
         try:
-            with patch.dict(os.environ, {"SEEDSYNC_LFTP_PREPARSE_STDERR": "1"}, clear=True), \
-                    patch("lftp.lftp.sys.stderr", stderr), \
-                    patch("lftp.lftp.os.write") as write:
+            with patch_lftp_os(environ={"SEEDSYNC_LFTP_PREPARSE_STDERR": "1"}, write=write), \
+                    patch.object(lftp_mod, "sys", SimpleNamespace(stderr=stderr)):
                 self.assertEqual([], lftp.status(trace_poll_correlation="lftp-poll:0123456789abcdef"))
                 write.assert_not_called()
         finally:
@@ -912,10 +921,10 @@ for command in sys.stdin:
             calls += 1
             if calls % 2 == 0: raise OSError("synthetic partial write failure")
             return original_write(fd, data[:16])
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,
-                {"SEEDSYNC_LFTP_PRIVATE_STATUS_FRAME_CAPTURE_DIR": directory}, clear=True), \
-                patch.object(lftp_mod, "_PRIVATE_STATUS_FRAME_CAPTURE_REMAINING", 6), \
-                patch("lftp.lftp.os.write", side_effect=partial_failure):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch_lftp_os(environ={"SEEDSYNC_LFTP_PRIVATE_STATUS_FRAME_CAPTURE_DIR": directory},
+                              write=partial_failure), \
+                patch.object(lftp_mod, "_PRIVATE_STATUS_FRAME_CAPTURE_REMAINING", 6):
             for index in range(20):
                 healthy = index in (0, 6)
                 self.assertFalse(lftp_mod._lftp_private_status_frame_capture(
@@ -980,7 +989,6 @@ for command in sys.stdin:
         for grace in (False, True):
             for mode in ("disabled", "enabled", "fault"):
                 with self.subTest(grace=grace, mode=mode), tempfile.TemporaryDirectory() as capture_dir, \
-                        patch.dict(os.environ, {"SEEDSYNC_LFTP_PRIVATE_STATUS_FRAME_CAPTURE_DIR": capture_dir} if mode != "disabled" else {}, clear=True), \
                         patch.object(lftp_mod, "_PRIVATE_STATUS_FRAME_CAPTURE_ROLES", set()), \
                         patch.object(lftp_mod, "_PRIVATE_STATUS_FRAME_ANOMALY_ATTEMPTS", set()), \
                         patch.object(lftp_mod, "_PRIVATE_STATUS_FRAME_ANOMALY_PATHS", {}), \
@@ -991,7 +999,9 @@ for command in sys.stdin:
                     backend._Lftp__run_command = MagicMock(side_effect=["jobs -v\n", partial] if grace else [partial])
                     backend.set_breadcrumb_trace(BreadcrumbTraceCollector(lambda: True, max_entries=64,
                         policy={"default": "off", "rules": {"transfer.lftp.status": "debug"}}))
-                    with patch("lftp.lftp.os.mkdir", side_effect=OSError("synthetic capture failure")) if mode == "fault" else patch("lftp.lftp.os.mkdir", wraps=os.mkdir):
+                    env = {"SEEDSYNC_LFTP_PRIVATE_STATUS_FRAME_CAPTURE_DIR": capture_dir} if mode != "disabled" else {}
+                    mkdir = MagicMock(side_effect=OSError("synthetic capture failure")) if mode == "fault" else os.mkdir
+                    with patch_lftp_os(environ=env, mkdir=mkdir):
                         self.assertEqual([], backend.status(trace_poll_correlation="lftp-poll:0123456789abcdef"))
                     self.assertFalse(backend.last_status_poll_healthy)
                     self.assertEqual("partial_queue", backend.last_status_parse_outcome)
@@ -1008,7 +1018,8 @@ for command in sys.stdin:
             lambda: True, max_entries=8,
             policy={"default": "off", "rules": {"transfer.lftp.status": "debug"}},
         )
-        with patch.dict(os.environ, {}, clear=True), patch("lftp.lftp.os.open") as open_file:
+        open_file = MagicMock()
+        with patch_lftp_os(environ={}, open=open_file):
             lftp_mod._lftp_private_status_frame_capture(
                 "lftp-poll:0123456789abcdef", "private status output", True, trace, {},
             )
@@ -1297,10 +1308,8 @@ for command in sys.stdin:
         original_remaining = lftp_mod._PRIVATE_STATUS_FRAME_CAPTURE_REMAINING
         try:
             with tempfile.TemporaryDirectory() as capture_dir, \
-                    patch.dict(os.environ, {
-                        "SEEDSYNC_LFTP_PRIVATE_STATUS_FRAME_CAPTURE_DIR": capture_dir,
-                    }, clear=True), \
-                    patch("lftp.lftp.os.mkdir", side_effect=OSError("private capture unavailable")):
+                    patch_lftp_os(environ={"SEEDSYNC_LFTP_PRIVATE_STATUS_FRAME_CAPTURE_DIR": capture_dir},
+                                  mkdir=MagicMock(side_effect=OSError("private capture unavailable"))):
                 lftp_mod._PRIVATE_STATUS_FRAME_CAPTURE_REMAINING = 3
                 statuses = lftp.status(trace_poll_correlation="lftp-poll:0123456789abcdef")
                 self.assertTrue(statuses)
