@@ -14644,6 +14644,50 @@ class ModelUpdater(_ControllerCoreAccess):
                 unrelated_candidate_lifecycle_work_deferred = True
                 unrelated_candidate_lifecycle_deferred_reasons.add(reason)
 
+            def pending_folder_path_evidence(file: ModelFile) -> tuple[bool, bool]:
+                """Return whether staging is a directory and whether both paths are absent."""
+                resolve = getattr(controller, "_Controller__resolve_safe_final_move_paths", None)
+                if not callable(resolve):
+                    return False, False
+                paths = resolve(file.full_path, file.path_pair_id)
+                if not isinstance(paths, tuple) or len(paths) != 4:
+                    return False, False
+                try:
+                    staged = os.lstat(paths[2])
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    return False, False
+                else:
+                    return stat.S_ISDIR(staged.st_mode), False
+                try:
+                    os.lstat(paths[3])
+                except FileNotFoundError:
+                    return False, True
+                except OSError:
+                    pass
+                return False, False
+
+            # A pre-existing Final child can hide the gap between mirror exit and
+            # the scan that first sees Stage. Check only a private candidate here,
+            # before taking the model lock. This grants no placement authority.
+            partial_staged_folders = set()
+            for pending_id in pending_completion_file_ids() if new_model is not model else ():
+                if not candidate_lifecycle_allows(pending_id) or pending_id in retirement_recovery_ids:
+                    continue
+                try:
+                    candidate = new_model.get_file(pending_id)
+                except ModelError:
+                    continue
+                if (
+                    candidate.is_dir and candidate.state == ModelFile.State.DEFAULT
+                    and not candidate.explicitly_stopped and not candidate.complete_local_coverage
+                    and candidate.local_size is not None and candidate.remote_size is not None
+                    and 0 < candidate.local_size < candidate.remote_size
+                    and pending_folder_path_evidence(candidate)[0]
+                ):
+                    partial_staged_folders.add(pending_id)
+
             timed_model_lock = _ModelUpdateTimedModelLock(
                 controller._Controller__model_lock, diagnostics,
                 controller, lftp_status_poll_correlation,
@@ -14705,30 +14749,6 @@ class ModelUpdater(_ControllerCoreAccess):
                         controller, "_Controller__pending_completion_authority_rebuild_ids", set(),
                     ).discard(file_id)
                     self._clear_pending_completion_progress_floor(controller, file_id)
-
-                def pending_folder_path_evidence(file: ModelFile) -> tuple[bool, bool]:
-                    """Return whether staging is a directory and whether both paths are absent."""
-                    resolve = getattr(controller, "_Controller__resolve_safe_final_move_paths", None)
-                    if not callable(resolve):
-                        return False, False
-                    paths = resolve(file.full_path, file.path_pair_id)
-                    if not isinstance(paths, tuple) or len(paths) != 4:
-                        return False, False
-                    try:
-                        staged = os.lstat(paths[2])
-                    except FileNotFoundError:
-                        pass
-                    except OSError:
-                        return False, False
-                    else:
-                        return stat.S_ISDIR(staged.st_mode), False
-                    try:
-                        os.lstat(paths[3])
-                    except FileNotFoundError:
-                        return False, True
-                    except OSError:
-                        pass
-                    return False, False
 
                 def accepted_active_progress_overlay(file: ModelFile) -> Optional[ActiveProgressOverlay]:
                     """Return an identity-paired live projection, if one was accepted.
@@ -15574,8 +15594,16 @@ class ModelUpdater(_ControllerCoreAccess):
                         pending_folder_path_evidence(new_file) if folder_missing_from_scan else (False, False)
                     )
                     if (
-                        staging_directory and old_file is not None
+                        old_file is not None and new_file is not None
                         and old_file.state == ModelFile.State.DOWNLOADING
+                        and (staging_directory or (
+                            new_file.file_id in partial_staged_folders
+                            and new_file.state == ModelFile.State.DEFAULT
+                            and (new_file.name, new_file.path_pair_id) in pending_scopes
+                            and old_file.transferred_size == old_file.remote_size
+                            and new_file.remote_modified_timestamp == old_file.remote_modified_timestamp
+                            and new_file.file_id not in terminalized_collision_file_ids
+                        ))
                         and new_file.remote_size is not None and new_file.remote_size == old_file.remote_size
                         and not new_file.explicitly_stopped
                         and not controller._Controller__is_explicitly_stopped(

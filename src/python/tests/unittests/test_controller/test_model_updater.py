@@ -16608,6 +16608,65 @@ class TestModelUpdater(unittest.TestCase):
             ]["count"],
         )
 
+    def test_pending_mirror_with_existing_final_leaf_keeps_running_until_stage_scan(self):
+        for change in (None, "no_stage", "partial", "stop", "changed_remote"):
+            with self.subTest(change=change):
+                self._check_mirror_handoff(change)
+
+    def _check_mirror_handoff(self, change):
+        controller = self._make_v092_pending_completion_controller(directory_root=True)
+        file_id = ModelFile.build_file_id("pending.bin", None)
+        builder = ModelBuilder()
+        remote = SystemFile("pending.bin", 10, True)
+        remote.add_child(SystemFile("ready.bin", 2))
+        remote.add_child(SystemFile("payload.bin", 8))
+        local = SystemFile("pending.bin", 2, True)
+        local.add_child(SystemFile("ready.bin", 2))
+        builder.set_remote_files([remote])
+        builder.set_local_files([local])
+        status = LftpJobStatus(1, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "pending.bin", "")
+        status.total_transfer_state = LftpJobStatus.TransferState(10, 10, 100, 100, 0)
+        builder.set_lftp_statuses([status])
+        controller._Controller__model = builder.build_model()
+        previous = controller._Controller__model.get_file(file_id)
+        self.assertEqual(ModelFile.State.DOWNLOADING, previous.state)
+        self.assertEqual(2, previous.local_size)
+        self.assertEqual(10, previous.transferred_size)
+        if change == "partial":
+            previous.transferred_size = 8
+        if change == "stop":
+            controller._Controller__persist.stopped_file_names.add(file_id)
+            builder.set_stopped_files({file_id})
+            controller._Controller__is_explicitly_stopped.return_value = True
+        if change == "changed_remote":
+            previous.remote_modified_timestamp = datetime(2020, 1, 1)
+        controller._Controller__model_builder = builder
+        controller._Controller__local_scan_process.pop_latest_result.return_value = ScannerResult(
+            datetime.now(), [local], scanned_path_pair_ids={None}, is_scan_final=True,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            staging, final = (Path(directory) / name for name in ("staging", "final"))
+            (final / "pending.bin").mkdir(parents=True)
+            if change != "no_stage":
+                (staging / "pending.bin").mkdir(parents=True)
+                (staging / "pending.bin" / "payload.bin").write_bytes(b"12345678")
+            (final / "pending.bin" / "ready.bin").write_bytes(b"12")
+            controller._Controller__resolve_safe_final_move_paths = MagicMock(return_value=tuple(map(str, (
+                staging, final, staging / "pending.bin", final / "pending.bin",
+            ))))
+            ModelUpdater(controller).update()
+            current = controller._Controller__model.get_file(file_id)
+            controller._Controller__move_from_staging.assert_not_called()
+            self.assertEqual(2, current.local_size)
+            self.assertFalse(current.complete_local_coverage)
+            if change is None:
+                self.assertIn(("pending.bin", None, None), controller._Controller__pending_completion_file_names)
+                self.assertEqual(10, current.transferred_size)
+                self.assertEqual(ModelFile.State.DOWNLOADING, current.state)
+                self.assertIsNone(current.downloading_speed)
+            else:
+                self.assertEqual(ModelFile.State.DEFAULT, current.state)
+
     def test_pending_folder_completion_does_not_discard_an_unscanned_staged_folder(self):
         controller = self._make_v092_pending_completion_controller(directory_root=True)
         file_id = ModelFile.build_file_id("pending.bin", None)
