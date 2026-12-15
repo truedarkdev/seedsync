@@ -74,11 +74,16 @@ are retired. The count measures accepted outcomes, without predicting hours.
   rechecks each leaf without pruning retries on discovery failure. The controller,
   updater and placement run passed 1,655 tests and 625 subtests with one permission
   skip, including partial Stage, failed copy, Stop, stale proof and Final recovery.
-- [ ] R06 **Reduce the update loop to orchestration.** After R01–R05, one
+- [x] R06 **Reduce the update loop to orchestration.** After R01–R05, one
   update selects the phases, passes typed results and publishes once. No
   nested business-policy functions or direct filesystem work. The update
   entry point is at most 150 lines and its module at most 2,500. Exercise
   both the incremental and full-rebuild routes through the normal entry.
+  Accepted in 45f88ec81. Scan, transfer and source evidence now select
+  one route. Candidate owners settle moves, apply the diff and retain only
+  exact invalidations. The module has 2,244 lines and the entry has 54.
+  Controller and updater checks passed 1,523 tests and 691 subtests with
+  one permission skip. Final cleanup passed 60 tests and 9 subtests.
 
 ## Phase 2 — Leave coordination at the application boundary
 
