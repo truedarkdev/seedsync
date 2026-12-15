@@ -54,11 +54,16 @@ are retired. The count measures accepted outcomes, without predicting hours.
   session-bound observations into pair changes and unknown scopes. The updater
   consumes one plan, including deferred rendering. Controller, scan and updater
   checks passed 1,469 tests and 625 subtests with one permission skip.
-- [ ] R04 **Publish transfer progress.** One owner chooses between fresh
+- [x] R04 **Publish transfer progress.** One owner chooses between fresh
   transport rows, cached evidence, active deltas and full rebuilds. Remove
   competing overlay and progress-floor decisions from the update method.
   Verify monotonic progress within an attempt, replacement jobs, Stop and
   rejection of late counters.
+  Accepted in `75b591b47`. ProgressPublication owns each poll's job identities,
+  cached lease, counters and replacement choice. Direct, delta and structural
+  updates share the same progress rules. The controller and model run passed
+  1,509 tests and 646 subtests with one permission skip. All 41 final folder
+  and owner checks passed, including late counters, replacement and Stop.
 - [ ] R05 **Settle completion and placement.** Route folder and leaf outcomes
   through the existing completion and placement owners. Remove duplicate
   move, retry and marker decisions from the update method. Exercise a stale
