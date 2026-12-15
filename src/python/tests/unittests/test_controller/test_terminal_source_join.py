@@ -17,7 +17,7 @@ import pytest
 import controller.model_updater as updater
 from tests.private_capture_fixture import private_capture_paths, reset_private_capture
 from controller import private_observation
-from controller.model_updater import _pop_scan_updates
+from controller.model_updater import ModelUpdater, _pop_scan_updates
 from controller.scan import LocalScanner, MultiPathLocalScanner, MultiPathRemoteScanner, RemoteScanner, ScannerProcess
 from controller.scan.scanner_process import _create_scanner_worker
 from model import Model, ModelFile
@@ -483,6 +483,7 @@ def test_real_scoped_stream_yield_matches_finalized_sink(tmp_path, mode):
     fixture.setUp()
     controller = fixture.controller
     controller._Controller__path_pairs_by_id = {pair: object()}
+    controller._Controller__updater = ModelUpdater(controller)
     with patch.dict(os.environ, env):
         scanner = MultiPathLocalScanner([LocalScanner(str(final), True, path_pair_id=pair)])
         process = ScannerProcess(scanner, 0, False)
