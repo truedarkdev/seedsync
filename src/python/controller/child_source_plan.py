@@ -1,0 +1,139 @@
+"""Select child scan inputs in breadth-first order for one rendered root."""
+
+import os
+from collections import deque
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from typing import NamedTuple
+
+from model import ModelError, ModelFile
+from system import SystemFile
+
+
+class ChildSourceInput(NamedTuple):
+    parent_index: int
+    descendant_index: int | None
+    plain_sibling_names: bool
+    name: str
+    full_path: str
+    file_id: str
+    is_dir: bool
+    remote: SystemFile | None
+    local: SystemFile | None
+    ancestor_collision: bool
+
+
+class _Directory(NamedTuple):
+    index: int
+    path: str
+    remote: SystemFile | None
+    local: SystemFile | None
+    colliding: bool
+
+
+@dataclass(slots=True)
+class _Children:
+    scan_order: tuple[SystemFile, ...]
+    _by_name: dict[str, SystemFile] | None = None
+
+    def named(self) -> dict[str, SystemFile]:
+        if self._by_name is None:
+            self._by_name = {child.name: child for child in self.scan_order}
+        return self._by_name
+
+
+class ChildSourcePlan:
+    """Share directory reads between presentation proofs and the child walk.
+
+    Source facts belong only to this render. Ancestor coverage observes its
+    selected scan tree. An exact standalone active row can supply a missing
+    child locally without becoming coverage for the ancestor.
+    """
+
+    def __init__(self, remote: SystemFile | None, local: SystemFile | None, *, root_path: str,
+                 pair_id: str | None, active: Mapping[str, SystemFile]) -> None:
+        self.remote = remote
+        self.local = local
+        self._root_path = root_path
+        self._pair_id = pair_id
+        self._active = active
+        self._children: dict[int, _Children] = {}
+        self._coverage: dict[tuple[int, int], bool] = {}
+        self._content: dict[int, bool] = {}
+
+    def _view(self, source: SystemFile) -> _Children:
+        key = id(source)
+        view = self._children.get(key)
+        if view is None:
+            view = _Children(tuple(source.iter_children()))
+            self._children[key] = view
+        return view
+
+    def _take_named(self, source: SystemFile | None) -> Mapping[str, SystemFile]:
+        if source is None:
+            return {}
+        cached = self._children.pop(id(source), None)
+        if cached is not None:
+            return cached.named()
+        return {child.name: child for child in source.iter_children()}
+
+    def covers_remote(self, remote: SystemFile | None, local: SystemFile | None) -> bool:
+        """Check presentation coverage, independently of lifecycle completion."""
+        if remote is None or local is None or remote.is_dir != local.is_dir or local.has_staging_collision:
+            return False
+        if not remote.is_dir:
+            return local.size >= remote.size
+        key = (id(remote), id(local))
+        if key not in self._coverage:
+            local_children = self._view(local).named()
+            self._coverage[key] = all(
+                self.covers_remote(child, local_children.get(child.name))
+                for child in self._view(remote).scan_order
+            )
+        return self._coverage[key]
+
+    def has_remote_content(self, remote: SystemFile | None) -> bool:
+        if remote is None:
+            return False
+        if not remote.is_dir:
+            return True
+        key = id(remote)
+        if key not in self._content:
+            self._content[key] = any(self.has_remote_content(child) for child in self._view(remote).scan_order)
+        return self._content[key]
+
+    def __iter__(self) -> Iterator[ChildSourceInput]:
+        if self.remote is None and self.local is None:
+            return
+        frontier = deque([_Directory(
+            0, self._root_path, self.remote, self.local, self.local is not None and self.local.has_staging_collision,
+        )])
+        next_index = 1
+        while frontier:
+            parent = frontier.popleft()
+            remote_children = self._take_named(parent.remote)
+            local_children = remote_children if parent.local is parent.remote else self._take_named(parent.local)
+            names = set(remote_children).union(local_children)
+            plain_names = all(type(name) is str for name in names)
+            for name in names:
+                remote = remote_children.get(name)
+                local = local_children.get(name)
+                source = remote if remote is not None else local
+                assert source is not None
+                is_dir = source.is_dir
+                if local is not None and is_dir != local.is_dir:
+                    raise ModelError("Mismatch in is_dir between child sources")
+                path = os.path.join(parent.path, name)
+                file_id = ModelFile.build_file_id(path, self._pair_id)
+                if local is None:
+                    local = self._active.get(file_id)
+                index = None
+                if (remote is not None and remote.has_children) or (local is not None and local.has_children):
+                    index = next_index
+                    next_index += 1
+                    frontier.append(_Directory(
+                        index, path, remote, local,
+                        parent.colliding or (local is not None and local.has_staging_collision),
+                    ))
+                yield ChildSourceInput(parent.index, index, plain_names, name, path, file_id,
+                                       is_dir, remote, local, parent.colliding)

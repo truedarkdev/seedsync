@@ -2892,33 +2892,16 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_local_files([local_root])
         model = self.model_builder.build_model()
         built_root = model.get_file("sample-directory")
-        effective_local_root = self.model_builder._ModelBuilder__build_effective_local_files()[
-            "sample-directory"
-        ]
 
-        def assert_facts(remote_file, local_file, model_file):
-            self.assertEqual(
-                ModelBuilder._ModelBuilder__directory_leaves_cover_remote_for_presentation(
-                    remote_file, local_file
-                ),
-                model_file.complete_local_coverage,
-            )
-            self.assertEqual(
-                ModelBuilder._ModelBuilder__has_remote_transferable_content(remote_file),
-                model_file.remote_has_transferable_content,
-            )
-            local_children = {
-                child.name: child for child in local_file.iter_children()
-            } if local_file is not None and local_file.is_dir else {}
-            model_children = {child.name: child for child in model_file.iter_children()}
-            for remote_child in remote_file.iter_children():
-                assert_facts(
-                    remote_child,
-                    local_children.get(remote_child.name),
-                    model_children[remote_child.name],
-                )
+        def assert_facts(remote_file, model_file):
+            self.assertTrue(model_file.complete_local_coverage)
+            self.assertTrue(model_file.remote_has_transferable_content)
+            children = {child.name: child for child in model_file.iter_children()}
+            self.assertEqual({child.name for child in remote_file.iter_children()}, set(children))
+            for child in remote_file.iter_children():
+                assert_facts(child, children[child.name])
 
-        assert_facts(remote_root, effective_local_root, built_root)
+        assert_facts(remote_root, built_root)
 
     def test_build_local_subtree_memo_caches_directories_and_refreshes_replaced_coverage(self):
         remote_root = SystemFile("sample-directory", 30, True)
@@ -2936,38 +2919,25 @@ class TestModelBuilder(unittest.TestCase):
         self.model_builder.set_remote_files([remote_root])
         self.model_builder.set_local_files([local_root])
 
-        with patch.object(
-                ModelBuilder,
-                "_ModelBuilder__build_local_predicate_key",
-                wraps=ModelBuilder._ModelBuilder__build_local_predicate_key,
-        ) as memo_key:
-            initial = self.model_builder.build_model().get_file("sample-directory")
-            self.assertTrue(initial.complete_local_coverage)
+        initial = self.model_builder.build_model()
+        self.assertTrue(initial.get_file("sample-directory").complete_local_coverage)
+        self.assertIs(initial, self.model_builder.build_model())
 
-            replacement = SystemFile("sample-directory", 29, True)
-            replacement.add_child(SystemFile("root.bin", 10, False))
-            incomplete_nested = SystemFile("nested", 19, True)
-            incomplete_nested.add_child(SystemFile("first.bin", 9, False))
-            colliding_leaf = SystemFile("second.bin", 10, False)
-            colliding_leaf.has_staging_collision = True
-            incomplete_nested.add_child(colliding_leaf)
-            replacement.add_child(incomplete_nested)
-            self.model_builder.set_local_files([replacement])
-            rebuilt = self.model_builder.build_model().get_file("sample-directory")
-            self.assertFalse(rebuilt.complete_local_coverage)
-            self.assertTrue(rebuilt.remote_has_transferable_content)
-            nested = next(child for child in rebuilt.iter_children() if child.name == "nested")
-            self.assertFalse(nested.complete_local_coverage)
-            self.assertTrue(all(not leaf.complete_local_coverage for leaf in nested.iter_children()))
-
-        # A directory walk can be reused by its child render. Leaf and missing
-        # source checks are constant-time and do not need memo keys.
-        self.assertTrue(memo_key.call_args_list)
-        for key_call in memo_key.call_args_list:
-            predicate, remote, local = key_call.args
-            self.assertTrue(remote.is_dir, predicate)
-            if predicate == "presentation_coverage":
-                self.assertTrue(local.is_dir)
+        replacement = SystemFile("sample-directory", 29, True)
+        replacement.add_child(SystemFile("root.bin", 10, False))
+        incomplete_nested = SystemFile("nested", 19, True)
+        incomplete_nested.add_child(SystemFile("first.bin", 9, False))
+        colliding_leaf = SystemFile("second.bin", 10, False)
+        colliding_leaf.has_staging_collision = True
+        incomplete_nested.add_child(colliding_leaf)
+        replacement.add_child(incomplete_nested)
+        self.model_builder.set_local_files([replacement])
+        rebuilt = self.model_builder.build_model().get_file("sample-directory")
+        self.assertFalse(rebuilt.complete_local_coverage)
+        self.assertTrue(rebuilt.remote_has_transferable_content)
+        nested = next(child for child in rebuilt.iter_children() if child.name == "nested")
+        self.assertFalse(nested.complete_local_coverage)
+        self.assertTrue(all(not leaf.complete_local_coverage for leaf in nested.iter_children()))
 
     def test_active_transfer_delta_nested_lifecycle_overlay_matches_full_build(self):
         remote_root = SystemFile("selected", 400, True)
@@ -4310,7 +4280,7 @@ class TestModelBuilder(unittest.TestCase):
         # Establish the real builder's transferable/staging admission prerequisites.
         self.assertTrue(remote.is_dir)
         self.assertEqual(2, len(list(remote.iter_children())))
-        self.assertTrue(ModelBuilder._ModelBuilder__has_remote_transferable_content(remote))
+        self.assertTrue(any(not child.is_dir for child in remote.iter_children()))
         self.assertTrue(local.is_dir and local.is_staging and local.has_staging_origin)
         self.assertTrue(local_child.is_staging and local_child.has_staging_origin)
         self.assertFalse(local_child.status_sidecar_ready)
