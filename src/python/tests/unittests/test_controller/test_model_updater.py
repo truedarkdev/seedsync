@@ -2392,16 +2392,12 @@ class TestModelUpdater(unittest.TestCase):
             display_progress_floors={file.file_id: (90, 90, 100, 1, 100)},
             downloaded_timestamps={},
         )
-        controller = SimpleNamespace(
-            _Controller__persist=persist,
-            _Controller__model_builder=SimpleNamespace(set_downloaded_timestamps=MagicMock()),
-            _download_timestamp_clock=MagicMock(return_value=completed_at),
-        )
-        controller._Controller__backfill_download_completion_timestamp = (
-            Controller._Controller__backfill_download_completion_timestamp.__get__(controller)
-        )
-        Controller._record_download_completion(controller, file)
-        Controller._record_download_completion(controller, file)
+        controller = Controller.__new__(Controller)
+        controller._Controller__persist = persist
+        controller._Controller__model_builder = SimpleNamespace(set_downloaded_timestamps=MagicMock())
+        controller._download_timestamp_clock = MagicMock(return_value=completed_at)
+        controller._record_download_completion(file)
+        controller._record_download_completion(file)
         self.assertEqual({}, persist.display_progress_floors)
         self.assertEqual({file.file_id: completed_at.timestamp()}, persist.downloaded_timestamps)
         controller._download_timestamp_clock.assert_called_once_with()
