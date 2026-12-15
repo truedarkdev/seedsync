@@ -17,7 +17,7 @@ import json
 import os
 import stat
 import time
-from collections import Counter, OrderedDict
+from collections import Counter
 from functools import cache, partial
 from itertools import islice
 from types import SimpleNamespace
@@ -97,6 +97,7 @@ from .retirement_trace import Outcome as RetirementOutcome
 from .root_move_retries import RootMoveRetries
 from .archive_trace import ArchiveTrace
 from .child_reconciliation import ChildReconciliation
+from .completion_trace import CompletionTrace
 from .child_trace import ChildTrace, ChildTraceHistory
 from .stage_publication import request_final_move_scan
 from .active_progress_trace import ActiveProgressTrace
@@ -2617,7 +2618,7 @@ class _AutomaticMoveBoundary:
         if type(duration_ms) is int and duration_ms >= 0:
             details["duration_ms"] = min(duration_ms, 600_000)
         try:
-            updater._record_completion_gate_breadcrumb(
+            updater.completion_trace.record(
                 file_id, "automatic_move_copy_boundary", details, poll_correlation=poll_correlation,
             )
         except Exception:
@@ -2926,8 +2927,8 @@ def _ensure_progressive_scan_state(
             payload = dict(details)
             message = payload.pop("message", "confirmed_delete_fence_disposition")
             file_id = ModelFile.build_file_id(root_name, pair_id)
-            if updater._completion_gate_trace_enabled():
-                updater._record_completion_gate_breadcrumb(file_id, message, payload)
+            if updater.completion_trace.enabled():
+                updater.completion_trace.record(file_id, message, payload)
             selected = private_observation.terminal_target()
             if selected is not None and selected[0] == file_id:
                 safe = dict(payload)
@@ -2936,7 +2937,7 @@ def _ensure_progressive_scan_state(
                 private_observation.emit_terminal(file_id, "fence", {"kind": message, **safe})
 
         accumulator.set_fence_diagnostic_callbacks(
-            lambda: updater._completion_gate_trace_enabled() or private_observation.terminal_target() is not None,
+            lambda: updater.completion_trace.enabled() or private_observation.terminal_target() is not None,
             record_fence_diagnostic,
         )
     if bind_current_session:
@@ -3167,7 +3168,6 @@ def _merge_targeted_legacy_scan_files(
 class ModelUpdater:
     """Runs the per-tick model update loop for a controller instance."""
 
-    _COMPLETION_GATE_TRACE_SIGNATURE_LIMIT = 64
     # Allow a few ordinary controller health ticks without scheduling scans.
     _REMOTE_OVERLAY_RECHECK_SECONDS = 30.0
     def __init__(self, controller: object, *, archive_trace: ArchiveTrace | None = None) -> None:
@@ -3181,9 +3181,9 @@ class ModelUpdater:
         if not hasattr(controller, "_final_moves"):
             self._controller._final_moves = FinalMoveVisibility()
         _ensure_progressive_scan_state(self._controller, "local")
-        # Diagnostic-only dedupe. Correlations are opaque and this cache never
-        # participates in completion, scan, or model authority.
-        self.__completion_gate_trace_signatures: OrderedDict[str, str] = OrderedDict()
+        self.completion_trace = CompletionTrace(
+            lambda: getattr(getattr(controller, "_Controller__context", None), "breadcrumb_trace", None)
+        )
         self.__child_history = ChildTraceHistory()
         self.__publication_retry_pending = False
         self.__final_folder_presentations = FinalFolderPresentationHolds()
@@ -3828,82 +3828,6 @@ class ModelUpdater:
                 "join": "".join(cast(str, row["join"]) for row in rows),
             }, correlation)
 
-    def _completion_gate_trace_enabled(self, level: str = "info") -> bool:
-        """Check the global trace gate before diagnostic-only marker reads."""
-        breadcrumb_trace = getattr(
-            getattr(self._controller, "_Controller__context", None), "breadcrumb_trace", None,
-        )
-        return _breadcrumb_effectively_enabled(breadcrumb_trace, "completion.gate", level)
-
-    def _record_completion_gate_breadcrumb(
-            self, file_id: str, message: str, details: dict[str, object],
-            poll_correlation: Optional[str] = None,
-            level: str = "info",
-    ) -> None:
-        """Emit bounded, identity-free completion-gate transitions when enabled."""
-        breadcrumb_trace = getattr(
-            getattr(self._controller, "_Controller__context", None), "breadcrumb_trace", None,
-        )
-        if breadcrumb_trace is None:
-            return
-        try:
-            # This must precede correlation/signature work and every model
-            # lookup performed by callers solely for diagnostics.
-            if not _breadcrumb_effectively_enabled(breadcrumb_trace, "completion.gate", level):
-                return
-            safe_poll_correlation = _safe_lftp_status_poll_correlation(poll_correlation)
-            if safe_poll_correlation is not None:
-                details = dict(details)
-                details["poll_correlation"] = safe_poll_correlation
-            corr_id = "completion:{}".format(opaque_trace_correlation(file_id))
-            signature_details = details
-            # These semantic families can be interleaved with other gate
-            # events. Keep their bounded signatures independent of unrelated
-            # messages and poll join metadata; public details remain intact.
-            signature_key = corr_id
-            if message == "completion_retirement_not_detected":
-                signature_key = "{}:{}".format(corr_id, message)
-                signature_details = {
-                    key: details.get(key) for key in (
-                        "decision", "reason", "previous_active", "current_active",
-                        "poll_source", "poll_fresh", "poll_healthy", "poll_eligible",
-                        "status_membership",
-                    )
-                }
-            elif message == "pending_completion_move_decision":
-                signature_key = "{}:{}".format(corr_id, message)
-                signature_details = {
-                    key: details.get(key) for key in (
-                        "schema", "stage", "decision", "reason",
-                        "proof_source", "move_result",
-                    )
-                }
-            elif message == "pending_completion_authority_wake":
-                signature_key = "{}:{}".format(corr_id, message)
-            elif message == "staging_collision_admission":
-                signature_key = "{}:{}:{}".format(corr_id, message, details.get("site"))
-            signature = json.dumps(
-                {"message": message, "details": signature_details}, sort_keys=True,
-            )
-            previous_signature = self.__completion_gate_trace_signatures.get(signature_key)
-            if previous_signature == signature:
-                return
-            self.__completion_gate_trace_signatures[signature_key] = signature
-            self.__completion_gate_trace_signatures.move_to_end(signature_key)
-            while len(self.__completion_gate_trace_signatures) > self._COMPLETION_GATE_TRACE_SIGNATURE_LIMIT:
-                self.__completion_gate_trace_signatures.popitem(last=False)
-            breadcrumb_trace.record(
-                "model_updater", message, details,
-                stage="completion_gate", event_type="diagnostic",
-                category="completion.gate", level=level, corr_id=corr_id,
-                flow_id=safe_poll_correlation,
-                trace_scope="flow",
-            )
-        except Exception:
-            logger = getattr(self._controller, "logger", None)
-            if logger is not None:
-                logger.debug("Ignoring completion-gate breadcrumb failure", exc_info=True)
-
     def _evict_recent_completion_snapshots(
             self, evict_snapshots: Callable[..., object], completed_file_ids: set[str], *,
             reason: str, poll_correlation: Optional[str] = None,
@@ -3915,7 +3839,7 @@ class ModelUpdater:
         """Run the existing completion eviction and report its bounded evidence."""
         trace_enabled = False
         try:
-            trace_enabled = self._completion_gate_trace_enabled()
+            trace_enabled = self.completion_trace.enabled()
         except Exception:
             pass
 
@@ -4006,7 +3930,7 @@ class ModelUpdater:
                         else:
                             outcome = "state_observed"
 
-                        self._record_completion_gate_breadcrumb(
+                        self.completion_trace.record(
                             file_id,
                             "completion_live_snapshot_eviction",
                             {
@@ -4090,76 +4014,6 @@ class ModelUpdater:
             return "unknown", freshness
         return ("sidecar_ready" if sidecar else "no_sidecar"), freshness
 
-    @staticmethod
-    def _completion_gate_state_name(file: object) -> str:
-        """Return only the finite state vocabulary used by completion diagnostics."""
-        state = getattr(file, "state", None)
-        if not isinstance(state, ModelFile.State):
-            return "unknown"
-        name = state.name.lower()
-        return name if name in {
-            "default", "queued", "downloading", "downloaded", "extracting",
-            "extracted", "deleted",
-        } else "unknown"
-
-    def _record_completion_gate_presentation_transition(
-            self, old_file: ModelFile, new_file: ModelFile,
-            published_before: Optional[ModelFile], published_after: Optional[ModelFile],
-            publication_decision: dict[str, object], details: dict[str, object],
-            poll_correlation: Optional[str] = None,
-    ) -> None:
-        """Record an incomplete root returning to DEFAULT in the published Model."""
-        if self._completion_gate_state_name(published_before) != "downloading" or \
-                self._completion_gate_state_name(published_after) != "default" or \
-                not isinstance(published_after, ModelFile) or published_after.parent is not None:
-            return
-        transferred = published_after.transferred_size
-        transferred_positive = type(transferred) is int and transferred > 0
-        if published_after.complete_local_coverage is not False:
-            return
-        if published_after.explicitly_stopped is False:
-            level = "warning"
-        elif published_after.explicitly_stopped is True and transferred_positive:
-            level = "info"
-        else:
-            return
-        event_details = dict(details)
-        event_details["publication_decision"] = publication_decision
-        self._record_completion_gate_breadcrumb(
-            published_after.file_id,
-            "completion_gate_presentation_transition",
-            {
-                "schema": "completion_gate_presentation_transition.v1",
-                "old_state": "downloading",
-                "new_state": "default",
-                **event_details,
-            },
-            poll_correlation=poll_correlation,
-            level=level,
-        )
-
-    def _record_completion_floor_decision(
-            self, file_id: str, decision: str, reason: str, floor_present: Optional[bool],
-            poll_correlation: Optional[str] = None,
-    ) -> None:
-        """Record one direct floor lifecycle decision without retaining its cause."""
-        if decision not in {"invalidated", "reset", "refused"} or reason not in {
-                "replacement_identity", "lifecycle_release", "explicit_stop", "zero_local",
-                "missing_local",
-        }:
-            return
-        self._record_completion_gate_breadcrumb(
-            file_id,
-            "completion_floor_decision",
-            {
-                "schema": "completion_floor_decision.v1",
-                "decision": decision,
-                "reason": reason,
-                "floor_present": floor_present,
-            },
-            poll_correlation=poll_correlation,
-        )
-
     def _record_root_progress_decision(
             self, identity: object, *, outcome: str, reason: str,
             decision: str, target_count: int = 0,
@@ -4211,7 +4065,7 @@ class ModelUpdater:
 
         def observed(result: bool) -> bool:
             try:
-                if not self._completion_gate_trace_enabled():
+                if not self.completion_trace.enabled():
                     return result
                 identity = json.loads(file_id)
                 if not isinstance(identity, list) or len(identity) != 2 or \
@@ -4222,7 +4076,7 @@ class ModelUpdater:
                 if any(segment in ("", ".", "..") for segment in segments):
                     return result
                 known_generation = type(generation) is int and generation >= 0
-                self._record_completion_gate_breadcrumb(
+                self.completion_trace.record(
                     ModelFile.build_file_id(segments[0], path_pair_id),
                     "confirmed_local_delete_source",
                     {
@@ -4357,12 +4211,12 @@ class ModelUpdater:
         published_coverage = "unknown"
         capture_source = "none"
         try:
-            capture_diagnostic_metadata_enabled = self._completion_gate_trace_enabled()
+            capture_diagnostic_metadata_enabled = self.completion_trace.enabled()
         except Exception:
             capture_diagnostic_metadata_enabled = False
 
         def record_capture(outcome: str) -> None:
-            if not self._completion_gate_trace_enabled():
+            if not self.completion_trace.enabled():
                 return
             identity_source = retired_identity_source
             if identity_source not in {
@@ -4375,7 +4229,7 @@ class ModelUpdater:
             checkpoint_state, checkpoint_freshness = self._completion_root_checkpoint(
                 file_id, latest_active_scan, retired_at,
             )
-            self._record_completion_gate_breadcrumb(
+            self.completion_trace.record(
                 file_id,
                 "completion_progress_floor_capture",
                 {
@@ -4582,7 +4436,7 @@ class ModelUpdater:
                 # Synthetic queued rows use negative IDs and are not proof of
                 # a replacement; wait for the acknowledged job identity.
                 continue
-            self._record_completion_floor_decision(
+            self.completion_trace.floor(
                 file_id, "invalidated", "replacement_identity", record.counters is not None,
                 poll_correlation=poll_correlation,
             )
@@ -4777,7 +4631,7 @@ class ModelUpdater:
         )
         completion_trace_enabled = False
         with suppress(Exception):
-            completion_trace_enabled = self._completion_gate_trace_enabled()
+            completion_trace_enabled = self.completion_trace.enabled()
         poll_authoritative = bool(
             should_process_completion_detection
             if lftp_status_poll_authoritative is None
@@ -4825,7 +4679,7 @@ class ModelUpdater:
                 with suppress(Exception):
                     stopped = bool(controller._Controller__is_explicitly_stopped(name, pair_id))
                 membership = (completion_status_membership_by_file_id or {}).get(file_id)
-                self._record_completion_gate_breadcrumb(
+                self.completion_trace.record(
                     file_id, outcome.value[0], poll.breadcrumb(outcome, activity, stopped, pair_id, membership),
                     poll_correlation=poll_correlation,
                 )
@@ -5808,7 +5662,7 @@ class ModelUpdater:
                 floor_disposition: str = "not_called",
         ) -> Optional[dict[str, object]]:
             # Keep diagnostic-only dictionary reads behind the existing gate.
-            if not self._completion_gate_trace_enabled("info"):
+            if not self.completion_trace.enabled("info"):
                 return None
             try:
                 if route not in {"progressive_root", "active_delta", "full_diff"}:
@@ -5900,13 +5754,13 @@ class ModelUpdater:
                 floor, pending, stored=stored, presentation=presentation, committed=committed,
             ))
             if decision.action == "revoke":
-                self._record_completion_floor_decision(
+                self.completion_trace.floor(
                     file_id, "reset", decision.reason, True, poll_correlation=lftp_status_poll_correlation,
                 )
                 self._clear_pending_completion_progress_floor(controller, file_id)
                 return ("reset_stop" if decision.reason == "explicit_stop" else "reset_zero"), True
             if stored and decision.reason == "missing_local":
-                self._record_completion_floor_decision(
+                self.completion_trace.floor(
                     file_id, "refused", "missing_local", True, poll_correlation=lftp_status_poll_correlation,
                 )
                 return "missing_local", False
@@ -6019,7 +5873,7 @@ class ModelUpdater:
             type(model_builder), "recent_live_transfer_snapshot_identities", None,
         )
         try:
-            trace_retirement = self._completion_gate_trace_enabled()
+            trace_retirement = self.completion_trace.enabled()
         except Exception:
             trace_retirement = False
         retired_job_identities, retired_identity_resolution, retired_identity_sources = resolve_retired_jobs(
@@ -6654,7 +6508,7 @@ class ModelUpdater:
             self._evict_completed_snapshot_batch(
                 model_builder, completion_snapshot_evictions, reason="retirement_deferred",
                 poll_correlation=lftp_status_poll_correlation, retired_identity_sources=retired_identity_sources,
-                checkpoint_scan=latest_active_scan if self._completion_gate_trace_enabled() else None,
+                checkpoint_scan=latest_active_scan if self.completion_trace.enabled() else None,
             )
         if lftp_status_snapshot_fresh and not lftp_status_poll_healthy and not lftp_statuses:
             model_builder.evict_recent_live_transfer_snapshots_missing_roots(
@@ -6824,7 +6678,7 @@ class ModelUpdater:
                 file_id: str, decision: str, reason: str, pending_file: Optional[ModelFile] = None,
         ) -> None:
             try:
-                if not self._completion_gate_trace_enabled():
+                if not self.completion_trace.enabled():
                     return
             except Exception:
                 return
@@ -6843,7 +6697,7 @@ class ModelUpdater:
                 except Exception:
                     # Optional proof observations cannot alter wake authority.
                     pass
-            self._record_completion_gate_breadcrumb(
+            self.completion_trace.record(
                 file_id,
                 "pending_completion_authority_wake",
                 details,
@@ -6935,7 +6789,7 @@ class ModelUpdater:
 
         def collision_trace_enabled():
             try:
-                return self._completion_gate_trace_enabled()
+                return self.completion_trace.enabled()
             except Exception:
                 return False
 
@@ -6949,7 +6803,7 @@ class ModelUpdater:
                 collision_trace_remaining -= 1
                 def known_bool(value):
                     return value if type(value) is bool else None
-                self._record_completion_gate_breadcrumb(file_id, "staging_collision_admission", {
+                self.completion_trace.record(file_id, "staging_collision_admission", {
                     "schema": "staging_collision_admission.v1",
                     "site": site,
                     "status_source": intake.source if intake.source in
@@ -7733,7 +7587,7 @@ class ModelUpdater:
                 _record_active_delta_rejection_summary(
                     controller, model, "active_delta_selector_rejected", selector_rejection_diagnostics,
                 )
-                if self._completion_gate_trace_enabled():
+                if self.completion_trace.enabled():
                     delta_diagnostics = getattr(model_builder, "active_transfer_delta_diagnostics", None)
                     details = delta_diagnostics() if callable(delta_diagnostics) else {}
                     controller._Controller__record_breadcrumb(
@@ -7944,12 +7798,12 @@ class ModelUpdater:
                     else:
                         selected_pending_join["events_truncated"] = True
 
-        completion_trace_enabled = self._completion_gate_trace_enabled()
-        completion_transition_warning_enabled = self._completion_gate_trace_enabled("warning")
+        completion_trace_enabled = self.completion_trace.enabled()
+        completion_transition_warning_enabled = self.completion_trace.enabled("warning")
         if not full_build_triggered and completion_trace_enabled:
             pending_view = pending_completions.snapshot()
             for entry in pending_view.entries:
-                self._record_completion_gate_breadcrumb(
+                self.completion_trace.record(
                     pending_view.targets[entry],
                     "completion_gate_build_deferred",
                     {"build_ran": False, "reason": "no_model_build"},
@@ -8291,9 +8145,9 @@ class ModelUpdater:
             ) -> None:
                 selected_pending_event(file_id, stage, decision, reason, proof_source, move_result)
                 try:
-                    if not self._completion_gate_trace_enabled():
+                    if not self.completion_trace.enabled():
                         return
-                    self._record_completion_gate_breadcrumb(
+                    self.completion_trace.record(
                         file_id,
                         "pending_completion_move_decision",
                         {
@@ -8314,7 +8168,7 @@ class ModelUpdater:
             def record_pending_completion_move_result(file_id: str, move_result: object) -> None:
                 try:
                     selected = selected_pending_join is not None and file_id == selected_pending_id
-                    if not selected and not self._completion_gate_trace_enabled():
+                    if not selected and not self.completion_trace.enabled():
                         return
                     move_result_name = getattr(move_result, "name", "unknown").lower()
                     move_result_values = {
@@ -8612,7 +8466,7 @@ class ModelUpdater:
                     selected_pending_event(file.file_id, "candidate", "deferred", reason, "prepublication")
                     if completion_trace_enabled:
                         try:
-                            self._record_completion_gate_breadcrumb(
+                            self.completion_trace.record(
                                 file.file_id,
                                 "completion_gate_decision",
                                 {
@@ -8637,7 +8491,7 @@ class ModelUpdater:
                     assert callable(move_from_staging)
                     if trace_completion_gate:
                         with suppress(Exception):
-                            self._record_completion_gate_breadcrumb(
+                            self.completion_trace.record(
                                 file.file_id, "completion_gate_move_attempted", {"attempted": True},
                                 poll_correlation=lftp_status_poll_correlation,
                             )
@@ -8688,7 +8542,7 @@ class ModelUpdater:
                         record_pending_completion_move_result(file.file_id, move_result)
                     if trace_completion_gate:
                         try:
-                            self._record_completion_gate_breadcrumb(
+                            self.completion_trace.record(
                                 file.file_id, "completion_gate_move_result",
                                 {
                                     "attempted": True,
@@ -8719,7 +8573,7 @@ class ModelUpdater:
                         if isinstance(outcome, MoveReservationDenial):
                             reason = outcome.value
                             if trace_completion_gate:
-                                self._record_completion_gate_breadcrumb(
+                                self.completion_trace.record(
                                     file.file_id, "completion_gate_move_deferred", {"reason": reason},
                                     poll_correlation=lftp_status_poll_correlation,
                                 )
@@ -8838,7 +8692,7 @@ class ModelUpdater:
                     had_floor = completion_progress.record(key).counters is not None if completion_trace_enabled else None
                     self._invalidate_pending_completion_progress_floor(controller, key)
                     if completion_trace_enabled:
-                        self._record_completion_floor_decision(
+                        self.completion_trace.floor(
                             key, "invalidated", "lifecycle_release", had_floor,
                             poll_correlation=lftp_status_poll_correlation,
                         )
@@ -8894,7 +8748,7 @@ class ModelUpdater:
                         except ModelError:
                             live_file = None
                         coverage = completion_sources.complete_coverage(pending_file_id)
-                        self._record_completion_gate_breadcrumb(
+                        self.completion_trace.record(
                             pending_file_id,
                             "completion_gate_candidate",
                             {
@@ -8930,7 +8784,7 @@ class ModelUpdater:
                             poll_correlation=lftp_status_poll_correlation,
                         )
                         if not lifecycle_allowed:
-                            self._record_completion_gate_breadcrumb(
+                            self.completion_trace.record(
                                 pending_file_id,
                                 "completion_gate_decision",
                                 {
@@ -8941,7 +8795,7 @@ class ModelUpdater:
                                 poll_correlation=lftp_status_poll_correlation,
                             )
                         elif pending_file_id not in diff_file_ids:
-                            self._record_completion_gate_breadcrumb(
+                            self.completion_trace.record(
                                 pending_file_id,
                                 "completion_gate_decision",
                                 {
@@ -9019,8 +8873,8 @@ class ModelUpdater:
                         )
                     )
                     if publication_probe_candidate:
-                        raw_old_state = self._completion_gate_state_name(old_file)
-                        raw_candidate_state = self._completion_gate_state_name(new_file)
+                        raw_old_state = self.completion_trace.state_name(old_file)
+                        raw_candidate_state = self.completion_trace.state_name(new_file)
                         try:
                             published_reader = getattr(model, "published_file", None)
                             model_lock = getattr(controller, "_Controller__model_lock", None)
@@ -9172,8 +9026,8 @@ class ModelUpdater:
                                 "schema": "completion_gate_publication_decision.v1",
                                 "raw_old_state": raw_old_state,
                                 "raw_candidate_state": raw_candidate_state,
-                                "published_before_state": self._completion_gate_state_name(published_before),
-                                "published_after_state": self._completion_gate_state_name(published_after),
+                                "published_before_state": self.completion_trace.state_name(published_before),
+                                "published_after_state": self.completion_trace.state_name(published_after),
                                 "published_before_version": published_before_version
                                 if type(published_before_version) is int and published_before_version >= 0 else None,
                                 "published_after_version": published_after_version
@@ -9183,9 +9037,7 @@ class ModelUpdater:
                                 "floor_reset": floor_reset,
                                 "local_size_known": type(new_file.local_size) is int and new_file.local_size >= 0,
                             }
-                            self._record_completion_gate_presentation_transition(
-                                old_file,
-                                new_file,
+                            self.completion_trace.transition(
                                 published_before if isinstance(published_before, ModelFile) else None,
                                 published_after,
                                 publication_decision,
@@ -9261,7 +9113,7 @@ class ModelUpdater:
 
                     if completion_trace_enabled and new_file is not None and \
                             new_file.file_id in pending_candidate_file_ids:
-                        self._record_completion_gate_breadcrumb(
+                        self.completion_trace.record(
                             new_file.file_id,
                             "completion_gate_decision",
                             {
@@ -9293,7 +9145,7 @@ class ModelUpdater:
                         if retry_blockers is not None:
                             moves.cancel_pre_admission(new_file)
                             if completion_trace_enabled:
-                                self._record_completion_gate_breadcrumb(
+                                self.completion_trace.record(
                                     new_file.file_id, "completion_gate_move_deferred",
                                     {
                                         "reason": "retry_or_failure_limit",

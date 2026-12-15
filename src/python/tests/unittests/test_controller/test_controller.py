@@ -15785,7 +15785,7 @@ class TestController(unittest.TestCase):
             seed_completion_progress(self.controller, publications={
                 ModelFile.build_file_id("sample", None): SimpleNamespace(job_identity=(1, "job")),
             })
-            self.controller._Controller__updater._record_completion_gate_breadcrumb.reset_mock()
+            self.controller._Controller__updater.completion_trace.record.reset_mock()
             file = SimpleNamespace(
                 file_id=ModelFile.build_file_id("sample", None), name="sample", full_path="sample",
                 path_pair_id=None, state=ModelFile.State.DOWNLOADED, local_size=7, remote_size=7, modified=None,
@@ -15978,7 +15978,7 @@ class TestController(unittest.TestCase):
                     _Controller__work_state_lock=work_state_lock,
                 )
                 _bind_automatic_placement_controls(controller)
-                updater = SimpleNamespace(_record_completion_gate_breadcrumb=MagicMock())
+                updater = SimpleNamespace(completion_trace=MagicMock())
                 file = SimpleNamespace(
                     file_id=file_id, name="sample", full_path="sample", path_pair_id=None,
                     state=ModelFile.State.DOWNLOADED, local_size=7, remote_size=7, modified=None,
@@ -16152,7 +16152,7 @@ class TestController(unittest.TestCase):
                 seed_completion_progress(self.controller, publications={
                     ModelFile.build_file_id("sample", None): SimpleNamespace(job_identity=(1, "job")),
                 })
-                self.controller._Controller__updater._record_completion_gate_breadcrumb.reset_mock()
+                self.controller._Controller__updater.completion_trace.record.reset_mock()
                 file_id = ModelFile.build_file_id("sample", None)
                 file = SimpleNamespace(
                     file_id=file_id, name="sample", full_path="sample", path_pair_id=None,
@@ -16222,7 +16222,7 @@ class TestController(unittest.TestCase):
                 ))
                 phases = [
                     call_args.args[2]["phase"]
-                    for call_args in self.controller._Controller__updater._record_completion_gate_breadcrumb.call_args_list
+                    for call_args in self.controller._Controller__updater.completion_trace.record.call_args_list
                 ]
                 self.assertIn("copy_yield", phases)
                 self.assertIn("copy_reacquired", phases)
@@ -16230,7 +16230,7 @@ class TestController(unittest.TestCase):
                 gate_details = next(
                     call_args.args[2]
                     for call_args in reversed(
-                        self.controller._Controller__updater._record_completion_gate_breadcrumb.call_args_list
+                        self.controller._Controller__updater.completion_trace.record.call_args_list
                     )
                     if call_args.args[2].get("phase") == "prepublish_gate"
                 )
@@ -16265,7 +16265,7 @@ class TestController(unittest.TestCase):
             _Controller__command_queue=command_queue,
         )
         _bind_automatic_placement_controls(controller)
-        updater = SimpleNamespace(_record_completion_gate_breadcrumb=MagicMock())
+        updater = SimpleNamespace(completion_trace=MagicMock())
         file = SimpleNamespace(
             file_id=ModelFile.build_file_id("sample", None), name="sample",
             full_path="sample", path_pair_id=None, state=ModelFile.State.DOWNLOADED,
@@ -16370,7 +16370,7 @@ class TestController(unittest.TestCase):
                     _Controller__command_queue=queue,
                 )
                 _bind_automatic_placement_controls(controller)
-                updater = SimpleNamespace(_record_completion_gate_breadcrumb=MagicMock())
+                updater = SimpleNamespace(completion_trace=MagicMock())
                 file = SimpleNamespace(
                     file_id=ModelFile.build_file_id("sample", None), name="sample",
                     full_path="sample", path_pair_id=None, state=ModelFile.State.DOWNLOADED,

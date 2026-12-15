@@ -954,7 +954,7 @@ class TestModelUpdater(unittest.TestCase):
                 )
                 updater = ModelUpdater(controller)
                 file_id = ModelFile.build_file_id("root/payload.bin", "pair")
-                with patch("controller.model_updater.opaque_trace_correlation") as correlation:
+                with patch("controller.completion_trace.opaque_trace_correlation") as correlation:
                     self.assertTrue(updater.confirm_local_delete(file_id, "pair"))
                     controller._Controller__local_scan_process.session_token = None
                     self.assertFalse(updater.confirm_local_delete(file_id, "pair"))
@@ -17822,7 +17822,7 @@ class TestModelUpdater(unittest.TestCase):
 
             # A quiet unchanged tick is deduplicated even with other gate
             # events sharing this opaque file correlation in between.
-            updater._record_completion_gate_breadcrumb(
+            updater.completion_trace.record(
                 file_id,
                 "completion_gate_candidate",
                 {"schema": "completion_gate_candidate.v1", "decision": "observed"},
@@ -17914,7 +17914,7 @@ class TestModelUpdater(unittest.TestCase):
             controller._Controller__persist.downloaded_file_names,
         )
         self.assertEqual([], trace.snapshot()["entries"])
-        self.assertEqual({}, updater._ModelUpdater__completion_gate_trace_signatures)
+        self.assertEqual(0, updater.completion_trace.retained_count)
 
     def test_actual_quiet_move_result_classification_failure_preserves_successful_move(self):
         controller = self._make_v092_pending_completion_controller()
@@ -17990,7 +17990,7 @@ class TestModelUpdater(unittest.TestCase):
             # Force the real no-diff lifecycle pass again. Poll join metadata
             # changes, and an unrelated family interleaves, but the semantic
             # quiet move decision remains the same.
-            updater._record_completion_gate_breadcrumb(
+            updater.completion_trace.record(
                 file_id,
                 "completion_gate_candidate",
                 {"schema": "completion_gate_candidate.v1", "decision": "observed"},
@@ -18234,13 +18234,13 @@ class TestModelUpdater(unittest.TestCase):
                           wraps=builder.has_current_local_root_scan_proof) as proof_check, \
                 patch.object(builder, "local_root_scan_proof_comparison_details",
                              wraps=builder.local_root_scan_proof_comparison_details) as proof_details, \
-                patch.object(updater, "_record_completion_gate_breadcrumb") as record, \
+                patch.object(updater.completion_trace, "record") as record, \
                 patch("controller.model_updater.ModelDiffUtil.diff_models", return_value=[]):
             updater.update()
         record.assert_not_called()
         proof_check.assert_not_called()
         proof_details.assert_not_called()
-        self.assertEqual({}, updater._ModelUpdater__completion_gate_trace_signatures)
+        self.assertEqual(0, updater.completion_trace.retained_count)
         self.assertIn(
             ("pending.bin", None, None), controller._pending_completions.snapshot().entries,
         )
@@ -21664,7 +21664,7 @@ class TestModelUpdater(unittest.TestCase):
             def items(self):
                 raise AssertionError("disabled trace must not enumerate details")
 
-        updater._record_completion_gate_breadcrumb(
+        updater.completion_trace.record(
             "private-file-id", "completion_gate_candidate", DetailSentinel(),
         )
         self.assertEqual([], trace.snapshot()["entries"])
@@ -21672,10 +21672,10 @@ class TestModelUpdater(unittest.TestCase):
         enabled[0] = True
         trace.sync_enabled_state()
         details = {"candidate_present": True, "complete_local_coverage": False}
-        updater._record_completion_gate_breadcrumb(
+        updater.completion_trace.record(
             "private-file-id", "completion_gate_candidate", details,
         )
-        updater._record_completion_gate_breadcrumb(
+        updater.completion_trace.record(
             "private-file-id", "completion_gate_candidate", details,
         )
 
@@ -21692,17 +21692,17 @@ class TestModelUpdater(unittest.TestCase):
             "decision": "blocked",
             "reason": "local_scope_unreconciled",
         }
-        updater._record_completion_gate_breadcrumb(
+        updater.completion_trace.record(
             "private-file-id", "pending_completion_authority_wake", wake,
         )
-        updater._record_completion_gate_breadcrumb(
+        updater.completion_trace.record(
             "private-file-id", "completion_gate_candidate", details,
         )
-        updater._record_completion_gate_breadcrumb(
+        updater.completion_trace.record(
             "private-file-id", "pending_completion_authority_wake", wake,
         )
         changed_wake = dict(wake, reason="remote_scope_unreconciled")
-        updater._record_completion_gate_breadcrumb(
+        updater.completion_trace.record(
             "private-file-id", "pending_completion_authority_wake", changed_wake,
         )
         entries = trace.snapshot()["entries"]
@@ -21712,13 +21712,13 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual(
             1, sum(entry["message"] == "completion_gate_candidate" for entry in entries),
         )
-        for index in range(updater._COMPLETION_GATE_TRACE_SIGNATURE_LIMIT + 1):
-            updater._record_completion_gate_breadcrumb(
+        for index in range(updater.completion_trace.LIMIT + 1):
+            updater.completion_trace.record(
                 "private-file-{}".format(index), "completion_gate_candidate", details,
             )
         self.assertLessEqual(
-            len(updater._ModelUpdater__completion_gate_trace_signatures),
-            updater._COMPLETION_GATE_TRACE_SIGNATURE_LIMIT,
+            updater.completion_trace.retained_count,
+            updater.completion_trace.LIMIT,
         )
 
     def test_automatic_move_stale_authority_event_reaches_breadcrumb_consumer(self):
@@ -21812,8 +21812,8 @@ class TestModelUpdater(unittest.TestCase):
                     "explicit_stop": stopped,
                 }
 
-                updater._record_completion_gate_presentation_transition(
-                    old_file, new_file, old_file, new_file,
+                updater.completion_trace.transition(
+                    old_file, new_file,
                     {
                         "schema": "completion_gate_publication_decision.v1",
                         "raw_old_state": "downloading",
@@ -21890,9 +21890,7 @@ class TestModelUpdater(unittest.TestCase):
                     parent = ModelFile("private-root", True)
                     parent.add_child(new_file)
 
-                ModelUpdater(controller)._record_completion_gate_presentation_transition(
-                    old_file,
-                    new_file,
+                ModelUpdater(controller).completion_trace.transition(
                     old_file,
                     new_file,
                     {
@@ -22028,8 +22026,8 @@ class TestModelUpdater(unittest.TestCase):
         disabled_trace = BreadcrumbTraceCollector(lambda: False, max_entries=8)
         disabled_controller = self._make_lftp_completion_controller()
         disabled_controller._Controller__context = SimpleNamespace(breadcrumb_trace=disabled_trace)
-        ModelUpdater(disabled_controller)._record_completion_gate_presentation_transition(
-            old_file, new_file, old_file, new_file,
+        ModelUpdater(disabled_controller).completion_trace.transition(
+            old_file, new_file,
             {"schema": "completion_gate_publication_decision.v1"},
             {"transferred_positive": True},
         )
@@ -22045,8 +22043,8 @@ class TestModelUpdater(unittest.TestCase):
 
         failing_controller = self._make_lftp_completion_controller()
         failing_controller._Controller__context = SimpleNamespace(breadcrumb_trace=FailingTrace())
-        ModelUpdater(failing_controller)._record_completion_gate_presentation_transition(
-            old_file, new_file, old_file, new_file,
+        ModelUpdater(failing_controller).completion_trace.transition(
+            old_file, new_file,
             {"schema": "completion_gate_publication_decision.v1"},
             {"transferred_positive": True},
         )
@@ -22441,7 +22439,7 @@ class TestModelUpdater(unittest.TestCase):
 
             # An unrelated completion event for the same opaque file must not
             # replace the retirement family's last semantic signature.
-            updater._record_completion_gate_breadcrumb(
+            updater.completion_trace.record(
                 file_id,
                 "completion_gate_candidate",
                 {"schema": "completion_gate_candidate.v1", "decision": "observed"},
