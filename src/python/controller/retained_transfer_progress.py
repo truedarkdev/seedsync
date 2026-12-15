@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import AbstractSet, Mapping, NamedTuple, Sequence, TYPE_CHECKING
+from typing import AbstractSet, Callable, Iterable, Mapping, MutableMapping, NamedTuple, TYPE_CHECKING
 
 from .pending_completion_floor import completion_job_identity
 
@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from lftp.job_status import LftpJobStatus
 
 
-@dataclass
+@dataclass(frozen=True)
 class _RecentLiveTransferSnapshot:
     root_file_id: str
     size_local: int | None
@@ -28,7 +28,7 @@ class _RecentLiveTransferSnapshot:
 
 
 def evict_scoped_transfer_snapshots(
-        file_ids: AbstractSet[str], *stores: dict[str, _RecentLiveTransferSnapshot],
+        file_ids: AbstractSet[str], *stores: MutableMapping[str, _RecentLiveTransferSnapshot],
 ) -> bool:
     removed = False
     for snapshots in stores:
@@ -87,37 +87,39 @@ def completed_snapshot_handoffs(
 
 
 def select_recent_snapshot_key(
-        eligible: Sequence[tuple[str, _RecentLiveTransferSnapshot]], exact_key: str,
+        eligible: Iterable[tuple[str, _RecentLiveTransferSnapshot]], exact_key: str,
+        *, insertion_order: Callable[[str], int] | None = None,
 ) -> str | None:
     """Choose among already scoped, nonrevoked snapshots for the same job."""
-    # An explicit zero wins only if it is at least as recent as all progress.
-    reset = max(
-        ((snapshot.updated_at_ns, key == exact_key, key)
-         for key, snapshot in eligible if snapshot.size_local == 0),
-        key=lambda reset: reset[:2],
-        default=None,
-    )
-    if reset is not None and all(snapshot.size_local == 0 or snapshot.updated_at_ns <= reset[0]
-                                 for _, snapshot in eligible):
-        return reset[2]
-
+    reset_key = None
+    reset_rank = None
+    newest_progress = None
     best_key = None
     best_rank = None
     tied = False
     for key, snapshot in eligible:
+        timestamp = snapshot.updated_at_ns
         if snapshot.size_local == 0:
+            rank = (timestamp, key == exact_key, -insertion_order(key) if insertion_order is not None else 0)
+            if reset_rank is None or rank > reset_rank:
+                reset_key, reset_rank = key, rank
             continue
+        if newest_progress is None or timestamp > newest_progress:
+            newest_progress = timestamp
         percent = normalize_download_progress(snapshot.percent_local)
         rank = (
             snapshot.size_local if type(snapshot.size_local) is int else -1,
             percent if percent is not None else -1,
-            snapshot.updated_at_ns,
+            timestamp,
             key == exact_key,
         )
         if best_rank is None or rank > best_rank:
             best_rank, best_key, tied = rank, key, False
         elif rank == best_rank:
             tied = True
+    # An explicit zero wins only if it is at least as recent as all progress.
+    if reset_rank is not None and (newest_progress is None or reset_rank[0] >= newest_progress):
+        return reset_key
     # An exact key wins equal progress and time. Equally ranked aliases alone
     # cannot identify the retained counter.
     return None if tied else best_key

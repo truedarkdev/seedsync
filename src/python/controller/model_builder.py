@@ -4,10 +4,10 @@ import os
 import logging
 from datetime import datetime, timezone
 from collections import Counter, OrderedDict, defaultdict, deque
-from copy import copy, deepcopy
+from copy import copy
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, cast
+from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, MutableMapping, NamedTuple, Optional, Set, Tuple, cast
 import math
 import json
 import re
@@ -75,11 +75,14 @@ from .final_leaf_inventory import (
 from .local_library_inventory import LocalInventory, LocalLibraryInventory
 from .mirror_final_credit import MirrorFinalCredit
 from .pending_completion_floor import completion_job_identity
+from .recent_transfer_evidence import (
+    RecentTransferEvidence, RecentTransferReuse, bind_snapshot, find_snapshot, snapshot_root_aliases,
+)
 from .retained_transfer_progress import (
     _RecentLiveTransferSnapshot, _TransferState, RetainedProgressEviction,
     LiveTransferObservation, build_retained_transfer_state, coalesce_resumed_progress, completed_snapshot_handoffs,
     evict_scoped_transfer_snapshots, normalize_download_progress,
-    retained_progress_without_counters, select_recent_snapshot_key, snapshot_matches_job,
+    retained_progress_without_counters, snapshot_matches_job,
 )
 from .scan.scanner_process import _record_root_shape_breadcrumb
 from .split_root_progress import (
@@ -249,7 +252,7 @@ class ModelBuilder:
         # canonical status map deliberately excludes them, and any live
         # snapshot for that root is retired at the same boundary.
         self.__ambiguous_lftp_status_file_ids: set[str] = set()
-        self.__recent_live_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot] = {}
+        self.__recent_live_transfer_snapshots = RecentTransferEvidence()
         # Restart handoff only: these are display floors persisted by the
         # controller, never lifecycle/completion evidence.
         self.__startup_folder_progress: dict[str, _StartupFolderProgress] = {}
@@ -3468,44 +3471,13 @@ class ModelBuilder:
                                               lftp_job_type: Optional[str] = None,
                                               merge_matching_subset_floor: bool = True,
                                               resolve_root_alias: bool = True) -> None:
-        subset_size_local = raw_transfer_state.size_local \
-            if raw_transfer_state is not None else None
-        subset_size_remote = raw_transfer_state.size_remote \
-            if raw_transfer_state is not None else None
-        if merge_matching_subset_floor and subset_size_local not in (None, 0):
-            if resolve_root_alias:
-                _, previous = self.__resolve_recent_live_transfer_snapshot(file_id, root_file_id)
-            else:
-                # A nested leaf has its own counters, not its root's subset.
-                previous = self.__recent_live_transfer_snapshots.get(file_id)
-            if previous is not None and snapshot_matches_job(previous, lftp_job_id, lftp_job_type) and \
-                    previous.subset_size_local is not None:
-                # MIRROR's normalized root value includes verified final
-                # leaves, while the raw status carries only its discovered
-                # subset. Preserve that subset floor too; otherwise a later
-                # lower raw subset would make the next root normalization
-                # subtract progress that was already published.
-                subset_size_local = max(subset_size_local, previous.subset_size_local)
-        if self.__is_lifecycle_revoked_status_identity(root_file_id, lftp_job_id, lftp_job_type):
-            return
-        snapshot = _RecentLiveTransferSnapshot(
-            root_file_id=root_file_id,
-            size_local=transfer_state.size_local,
-            percent_local=normalize_download_progress(transfer_state.percent_local),
-            speed=transfer_state.speed,
-            eta=transfer_state.eta,
-            lftp_job_id=lftp_job_id,
-            lftp_job_type=lftp_job_type,
-            subset_size_local=subset_size_local,
-            subset_size_remote=subset_size_remote,
+        snapshot = self.__recent_live_transfer_snapshots.record(
+            file_id, root_file_id, transfer_state, raw_transfer_state, lftp_job_id, lftp_job_type,
+            self.__lifecycle_revoked_status_identities, merge_matching_subset_floor=merge_matching_subset_floor,
+            resolve_root_alias=resolve_root_alias,
         )
-        if snapshot.size_local is None:
-            return
-        snapshot.updated_at_ns = time.monotonic_ns()
-        self.__recent_live_transfer_snapshots[file_id] = snapshot
-        self.__promote_recent_live_pget_snapshot_to_display_floor(
-            file_id, root_file_id, snapshot, raw_transfer_state,
-        )
+        if snapshot is not None:
+            self.__promote_recent_live_pget_snapshot_to_display_floor(file_id, root_file_id, snapshot, raw_transfer_state)
 
     def __promote_recent_live_pget_snapshot_to_display_floor(
             self,
@@ -3554,7 +3526,9 @@ class ModelBuilder:
                                                    lftp_job_type: Optional[str] = None) -> None:
         if self.__is_lifecycle_revoked_status_identity(root_file_id, lftp_job_id, lftp_job_type):
             return
-        snapshot = _RecentLiveTransferSnapshot(
+        if transfer_state.size_local is None:
+            return
+        self.__retained_stopped_transfer_snapshots[file_id] = _RecentLiveTransferSnapshot(
             root_file_id=root_file_id,
             size_local=transfer_state.size_local,
             percent_local=normalize_download_progress(transfer_state.percent_local),
@@ -3564,125 +3538,24 @@ class ModelBuilder:
             lftp_job_type=lftp_job_type,
             subset_size_local=raw_transfer_state.size_local if raw_transfer_state is not None else None,
             subset_size_remote=raw_transfer_state.size_remote if raw_transfer_state is not None else None,
+            updated_at_ns=time.monotonic_ns(),
         )
-        if snapshot.size_local is None:
-            return
-        snapshot.updated_at_ns = time.monotonic_ns()
-        self.__retained_stopped_transfer_snapshots[file_id] = snapshot
 
-    @staticmethod
-    def __candidate_snapshot_root_aliases(root_file_id: Optional[str]) -> List[str]:
-        if root_file_id is None:
-            return []
-        alias_candidates: list[str] = [root_file_id]
-        try:
-            parsed_root = json.loads(root_file_id)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            parsed_root = None
-        if isinstance(parsed_root, list):
-            parsed_items = cast(list[object], parsed_root)
-            if len(parsed_items) == 2 and isinstance(parsed_items[1], str):
-                alias_candidates.append(parsed_items[1])
-        return list(dict.fromkeys(alias_candidates))
-
-    @staticmethod
-    def __get_transfer_snapshot_alias_keys(snapshot_store: dict[str, _RecentLiveTransferSnapshot],
-                                           root_file_id: Optional[str],
-                                           excluded_keys: Optional[Set[str]] = None, *,
-                                           root_aliases: Sequence[str] | None = None) -> List[str]:
-        if root_aliases is None:
-            root_aliases = ModelBuilder.__candidate_snapshot_root_aliases(root_file_id)
-        if not root_aliases:
-            return []
-        excluded_keys = excluded_keys if excluded_keys is not None else set()
-        alias_keys: list[str] = []
-        for root_alias in root_aliases:
-            if root_alias not in excluded_keys and root_alias in snapshot_store:
-                alias_keys.append(root_alias)
-        for stored_file_id, snapshot in snapshot_store.items():
-            if stored_file_id in excluded_keys or stored_file_id in root_aliases:
-                continue
-            if snapshot.root_file_id in root_aliases:
-                alias_keys.append(stored_file_id)
-        return list(dict.fromkeys(alias_keys))
-
-    def __resolve_transfer_snapshot(self,
-                                    snapshot_store: dict[str, _RecentLiveTransferSnapshot],
-                                    file_id: str,
-                                    root_file_id: Optional[str] = None, *,
-                                    root_aliases: tuple[str, ...] | None = None,
-                                    ) -> Tuple[Optional[str], Optional[_RecentLiveTransferSnapshot]]:
-        snapshot = snapshot_store.get(file_id)
-        if snapshot is not None:
-            return file_id, snapshot
-        if root_file_id is None:
-            return None, None
-        alias_keys = self.__get_transfer_snapshot_alias_keys(
-            snapshot_store, root_file_id, {file_id}, root_aliases=root_aliases,
-        )
-        if len(alias_keys) == 1:
-            alias_key = alias_keys[0]
-            return alias_key, snapshot_store.get(alias_key)
-        return None, None
-
-    @staticmethod
-    def __promote_transfer_snapshot(snapshot_store: dict[str, _RecentLiveTransferSnapshot],
-                                    resolved_file_id: Optional[str],
-                                    canonical_file_id: str,
-                                    canonical_root_file_id: Optional[str]
-                                    ) -> Optional[_RecentLiveTransferSnapshot]:
-        if resolved_file_id is None:
-            return None
-        snapshot = snapshot_store.get(resolved_file_id)
-        if snapshot is None:
-            return None
-        if canonical_root_file_id is not None:
-            snapshot.root_file_id = canonical_root_file_id
-        if resolved_file_id != canonical_file_id:
-            snapshot_store.pop(resolved_file_id, None)
-            snapshot_store[canonical_file_id] = snapshot
-        return snapshot
+    __candidate_snapshot_root_aliases = staticmethod(snapshot_root_aliases)
+    __resolve_transfer_snapshot = staticmethod(find_snapshot)
 
     def __resolve_retained_stopped_transfer_snapshot(
             self,
             file_id: str,
             root_file_id: Optional[str] = None) -> Tuple[Optional[str], Optional[_RecentLiveTransferSnapshot]]:
-        resolved_file_id, snapshot = self.__resolve_transfer_snapshot(
-            self.__retained_stopped_transfer_snapshots,
-            file_id,
-            root_file_id
-        )
-        promoted_snapshot = self.__promote_transfer_snapshot(
-            self.__retained_stopped_transfer_snapshots,
-            resolved_file_id,
-            file_id,
-            root_file_id
-        )
-        if promoted_snapshot is not None:
-            return file_id, promoted_snapshot
-        return resolved_file_id, snapshot
+        snapshots = self.__retained_stopped_transfer_snapshots
+        key, _ = find_snapshot(snapshots, file_id, root_file_id)
+        return bind_snapshot(snapshots, key, file_id, root_file_id)
 
     def __resolve_recent_live_transfer_snapshot(
-            self,
-            file_id: str,
-            root_file_id: Optional[str] = None, *,
-            root_aliases: tuple[str, ...] | None = None,
+            self, file_id: str, root_file_id: Optional[str] = None,
     ) -> Tuple[Optional[str], Optional[_RecentLiveTransferSnapshot]]:
-        resolved_file_id, snapshot = self.__resolve_transfer_snapshot(
-            self.__recent_live_transfer_snapshots,
-            file_id,
-            root_file_id,
-            root_aliases=root_aliases,
-        )
-        promoted_snapshot = self.__promote_transfer_snapshot(
-            self.__recent_live_transfer_snapshots,
-            resolved_file_id,
-            file_id,
-            root_file_id
-        )
-        if promoted_snapshot is not None:
-            return file_id, promoted_snapshot
-        return resolved_file_id, snapshot
+        return self.__recent_live_transfer_snapshots.resolve(file_id, root_file_id)
 
     def __resolve_transfer_checkpoint_snapshot(
             self, file_id: str, root_file_id: str,
@@ -3705,92 +3578,9 @@ class ModelBuilder:
             lftp_job_id: Optional[int],
             lftp_job_type: Optional[LftpJobStatus.Type | str],
     ) -> Tuple[Optional[str], Optional[_RecentLiveTransferSnapshot]]:
-        """Prefer an aliased recent snapshot for the current LFTP identity.
-
-        Scoped and legacy roots can coexist briefly while a status/scan
-        handoff is being reconciled.  The ordinary resolver intentionally
-        prefers an exact key, but that key may belong to an older job while a
-        same-job accepted projection remains under the other root alias.
-        Select the matching identity before falling back to the ordinary
-        resolver; a reset or replacement job therefore still fails closed.
-        """
-        snapshots = self.__recent_live_transfer_snapshots
-        if not snapshots:
-            return None, None
-        if type(lftp_job_id) is not int:
-            return self.__resolve_recent_live_transfer_snapshot(file_id, root_file_id)
-        normalized_type = lftp_job_type.value if isinstance(
-            lftp_job_type, LftpJobStatus.Type,
-        ) else lftp_job_type
-        if not isinstance(normalized_type, str) or not normalized_type:
-            return self.__resolve_recent_live_transfer_snapshot(file_id, root_file_id)
-
-        aliases = set(self.__candidate_snapshot_root_aliases(root_file_id))
-        aliases.update(self.__candidate_snapshot_root_aliases(file_id))
-        requested_pair_id = self.__file_id_path_pair_id(file_id)
-        if requested_pair_id is None:
-            requested_pair_id = self.__file_id_path_pair_id(root_file_id or "")
-
-        requested_path, _ = self.__completion_file_path(file_id)
-        root_path, _ = self.__completion_file_path(root_file_id or file_id)
-
-        def is_nested_root_candidate(snapshot_key: str) -> bool:
-            candidate_path, _ = self.__completion_file_path(snapshot_key)
-            return requested_path == root_path and isinstance(root_path, str) and \
-                isinstance(candidate_path, str) and \
-                candidate_path.replace("\\", "/").startswith(root_path.replace("\\", "/").rstrip("/") + "/")
-
-        def is_scoped_candidate(snapshot_key: str, snapshot: _RecentLiveTransferSnapshot) -> bool:
-            if snapshot_key != file_id and snapshot.root_file_id not in aliases:
-                return False
-            if is_nested_root_candidate(snapshot_key):
-                return False
-            snapshot_root_pair_id = self.__file_id_path_pair_id(snapshot.root_file_id)
-            snapshot_key_pair_id = self.__file_id_path_pair_id(snapshot_key)
-            if snapshot_key == file_id:
-                # An exact scoped key is authoritative, but reject an
-                # impossible cross-pair root identity rather than letting an
-                # exact key bypass pair isolation.
-                return requested_pair_id is None or snapshot_root_pair_id in (None, requested_pair_id)
-            if requested_pair_id is None:
-                # An unscoped legacy root cannot safely borrow a scoped
-                # snapshot from an arbitrary Path Pair.
-                return snapshot_root_pair_id is None and snapshot_key_pair_id is None
-            return snapshot_root_pair_id == requested_pair_id or snapshot_key_pair_id == requested_pair_id
-
-        identity = (lftp_job_id, normalized_type)
-        revoked = self.__lifecycle_revoked_status_identities
-        request_revoked = revoked.get(file_id) == identity or (
-            root_file_id is not None and revoked.get(root_file_id) == identity
+        return self.__recent_live_transfer_snapshots.resolve_for_job(
+            file_id, root_file_id, lftp_job_id, lftp_job_type, self.__lifecycle_revoked_status_identities,
         )
-        selected_key = None if request_revoked else select_recent_snapshot_key([
-            (key, snapshot) for key, snapshot in snapshots.items()
-            if snapshot_matches_job(snapshot, *identity) and is_scoped_candidate(key, snapshot) and
-            revoked.get(snapshot.root_file_id) != identity
-        ], file_id)
-        legacy_fallback = selected_key is None
-        if legacy_fallback:
-            if requested_pair_id is not None:
-                # The ordinary resolver can promote a singleton alias without
-                # proving it belongs to the requested Path Pair.
-                return None, None
-            selected_key, _ = self.__resolve_transfer_snapshot(snapshots, file_id, root_file_id)
-            if selected_key is None or is_nested_root_candidate(selected_key):
-                return None, None
-
-        snapshot = self.__promote_transfer_snapshot(
-            snapshots, selected_key, file_id, file_id if requested_pair_id is not None else root_file_id,
-        )
-        if snapshot is None or (
-                legacy_fallback and snapshot_matches_job(snapshot, *identity) and (
-                    request_revoked or revoked.get(snapshot.root_file_id) == identity or
-                    not is_scoped_candidate(file_id, snapshot)
-                )
-        ):
-            # Do not fall through to an exact/unique alias that has the
-            # revoked identity or cannot be tied to this Path Pair.
-            return None, None
-        return file_id, snapshot
 
     def __evict_retained_stopped_transfer_snapshots(self,
                                                     resolved_file_id: str,
@@ -3831,9 +3621,7 @@ class ModelBuilder:
                 self.__recent_live_transfer_snapshots.pop(file_id, None)
 
     def __evict_recent_live_transfer_snapshots(self, root_file_id: str) -> None:
-        for file_id, snapshot in list(self.__recent_live_transfer_snapshots.items()):
-            if snapshot.root_file_id == root_file_id:
-                self.__recent_live_transfer_snapshots.pop(file_id, None)
+        self.__recent_live_transfer_snapshots.evict_root(root_file_id)
 
     def __has_pending_recent_live_transfer_snapshots(self) -> bool:
         for file_id, snapshot in self.__recent_live_transfer_snapshots.items():
@@ -3844,103 +3632,26 @@ class ModelBuilder:
                 return True
         return False
 
-    def __get_recent_live_transfer_state(self,
-                                         file_id: str,
-                                         remote: Optional[SystemFile],
-                                         local: Optional[SystemFile],
-                                         root_remote: Optional[SystemFile] = None,
-                                         root_local: Optional[SystemFile] = None,
-                                         observation: LiveTransferObservation | None = None, *,
-                                         child_root_scope: tuple[str, tuple[str, ...]] | None = None,
-                                         ) -> Optional[_TransferState]:
-        # A cold build can ask for this at every node before any transfer exists.
+    def __get_recent_live_transfer_state(
+            self, file_id: str, remote: Optional[SystemFile], local: Optional[SystemFile],
+            root_remote: Optional[SystemFile] = None, root_local: Optional[SystemFile] = None,
+            observation: LiveTransferObservation | None = None, *,
+            child_root_scope: tuple[str, tuple[str, ...]] | None = None,
+    ) -> RecentTransferReuse | None:
         if not self.__recent_live_transfer_snapshots:
             return None
-        matching_lftp_job_id = observation.status.id if observation is not None else None
-        if child_root_scope is None or observation is not None:
-            root_file_id = self.__resolve_root_file_id(file_id, root_remote, root_local)
-            resolved_file_id, snapshot = self.__resolve_recent_live_transfer_snapshot_for_job(
-                file_id, root_file_id, matching_lftp_job_id,
-                observation.status.type if observation is not None and matching_lftp_job_id is not None else None,
-            )
-        else:
-            root_file_id, root_aliases = child_root_scope
-            resolved_file_id, snapshot = self.__resolve_recent_live_transfer_snapshot(
-                file_id, root_file_id, root_aliases=root_aliases,
-            )
-        if snapshot is None:
-            return None
-        current_status = self.__lftp_statuses.get(snapshot.root_file_id)
-        stop_remote = root_remote if root_remote is not None else remote
-        stop_local = root_local if root_local is not None else local
-        if self.__is_stopped_file(snapshot.root_file_id, stop_remote, stop_local, current_status):
-            self.__recent_live_transfer_snapshots.pop(
-                resolved_file_id if resolved_file_id is not None else file_id,
-                None
-            )
-            return None
-        if current_status is not None and matching_lftp_job_id is None:
-            return None
-        if current_status is not None and snapshot.lftp_job_id != matching_lftp_job_id:
-            # A counterless status from an older job can arrive after a
-            # newer direct projection. Retain that newer snapshot through an
-            # unrelated authoritative reconciliation; a usable counter or a
-            # newer identity still supersedes it and fails closed.
-            try:
-                current_state = observation.raw if observation is not None and current_status is observation.status \
-                    else self.__transfer_state(current_status.total_transfer_state)
-            except (ModelError, TypeError, ValueError, AttributeError):
-                current_state = None
-            older_counterless_status = current_status.state == LftpJobStatus.State.RUNNING and \
-                type(current_status.id) is int and type(snapshot.lftp_job_id) is int and \
-                snapshot.lftp_job_id > current_status.id and current_state is not None and \
-                current_state.size_local is None and current_state.percent_local is None and \
-                snapshot.lftp_job_type == getattr(getattr(current_status, "type", None), "value", None)
-            if not older_counterless_status:
-                self.__recent_live_transfer_snapshots.pop(
-                    resolved_file_id if resolved_file_id is not None else file_id,
-                    None
-                )
-                return None
-        if current_status is not None and snapshot.lftp_job_type != \
-                getattr(getattr(current_status, "type", None), "value", None):
-            self.__recent_live_transfer_snapshots.pop(
-                resolved_file_id if resolved_file_id is not None else file_id,
-                None
-            )
-            return None
-        if remote is None or local is None or snapshot.size_local is None:
-            self.__recent_live_transfer_snapshots.pop(
-                resolved_file_id if resolved_file_id is not None else file_id,
-                None
-            )
-            return None
-        local_snapshot_caught_up = self.__local_transfer_snapshot_is_caught_up(
-            local, remote, snapshot.size_local
+        root_file_id, aliases = child_root_scope if child_root_scope is not None else (
+            self.__resolve_root_file_id(file_id, root_remote, root_local), None,
         )
-        if local_snapshot_caught_up and matching_lftp_job_id is None:
-            self.__recent_live_transfer_snapshots.pop(
-                resolved_file_id if resolved_file_id is not None else file_id,
-                None
-            )
-            return None
-
-        observed_size_local = snapshot.size_local
-        if matching_lftp_job_id is not None and remote is not None and local is not None:
-            if remote.is_dir:
-                observed_size_local = max(
-                    observed_size_local,
-                    ModelBuilder.__authoritative_remote_leaf_progress_bytes(remote, local),
-                )
-            elif self.__is_authoritative_local_file(local):
-                observed_size_local = max(observed_size_local, min(local.size, remote.size))
-
-        return _TransferState(
-            observed_size_local,
-            remote.size,
-            snapshot.percent_local,
-            snapshot.speed,
-            snapshot.eta
+        return self.__recent_live_transfer_snapshots.reuse(
+            file_id, root_file_id, remote.size if remote is not None and local is not None else None,
+            observation, self.__lifecycle_revoked_status_identities,
+            status_for=self.__lftp_statuses.get,
+            is_stopped=lambda root, status: self.__is_stopped_file(root, root_remote or remote, root_local or local, status),
+            parse_transfer=self.__transfer_state,
+            scan_caught_up=lambda size: self.__local_transfer_snapshot_is_caught_up(local, remote, size),
+            local_progress_bytes=lambda: self.__authoritative_remote_leaf_progress_bytes(remote, local),
+            root_aliases=aliases,
         )
 
     def __coalesce_retained_stopped_transfer_state(
@@ -4999,23 +4710,15 @@ class ModelBuilder:
 
     def __copy_partial_projection_inputs(
             self, partial: "ModelBuilder", root_ids: Set[str], unknown_local_path_pair_ids: Set[Optional[str]],
-            *, status_pair_ids: Optional[Set[Optional[str]]] = None, detach_snapshots: bool = False,
+            *, status_pair_ids: Optional[Set[Optional[str]]] = None,
     ) -> None:
         """Bind retained counters and lifecycle inputs after selecting source roots."""
         partial.__mirror_final_credit = self.__mirror_final_credit.copy_for_roots(root_ids)
-        partial.__recent_live_transfer_snapshots = {
-            file_id: snapshot for file_id, snapshot in self.__recent_live_transfer_snapshots.items()
-            if file_id in root_ids or snapshot.root_file_id in root_ids
-        }
+        partial.__recent_live_transfer_snapshots = self.__recent_live_transfer_snapshots.copy_for_roots(root_ids)
         partial.__retained_stopped_transfer_snapshots = {
             file_id: snapshot for file_id, snapshot in self.__retained_stopped_transfer_snapshots.items()
             if file_id in root_ids or snapshot.root_file_id in root_ids
         }
-        if detach_snapshots:
-            # Keep shared snapshot aliases inside the detached render only.
-            partial.__recent_live_transfer_snapshots, partial.__retained_stopped_transfer_snapshots = deepcopy((
-                partial.__recent_live_transfer_snapshots, partial.__retained_stopped_transfer_snapshots,
-            ))
         partial.__persisted_display_progress_floors = {
             file_id: floor for file_id, floor in self.__persisted_display_progress_floors.items()
             if file_id in root_ids
@@ -5243,7 +4946,7 @@ class ModelBuilder:
             if self.__file_id_path_pair_id(file_id) == path_pair_id
         }
         self.__copy_partial_projection_inputs(
-            partial, selected_root_ids, current_unknown_ids, detach_snapshots=defer_render,
+            partial, selected_root_ids, current_unknown_ids,
         )
         self.__stage_checkpoint_invalidations(partial)
         pair_build = self.__capture_pair_replacement(
@@ -5323,7 +5026,7 @@ class ModelBuilder:
         selected_root_ids.update(pair_build.local_files)
         selected_root_ids.update(pair_build.remote_files)
         def replace_snapshots(
-                target: dict[str, _RecentLiveTransferSnapshot],
+                target: MutableMapping[str, _RecentLiveTransferSnapshot],
                 staged: dict[str, _RecentLiveTransferSnapshot],
         ) -> None:
             relevant = lambda key, snapshot: key in selected_root_ids or snapshot.root_file_id in selected_root_ids
@@ -7816,27 +7519,20 @@ class ModelBuilder:
             # Reuse the Builder-owned snapshot only for the same LFTP job;
             # replacement identities must fail closed rather than inherit an
             # older lifecycle's progress.
-            recent_transfer_state = self.__get_recent_live_transfer_state(
-                file_id, remote, local, observation=observation,
-            )
-            if recent_transfer_state is not None:
-                _, recent_snapshot = self.__resolve_recent_live_transfer_snapshot(
-                    file_id, observation.file_id,
-                )
-                if recent_snapshot is not None and type(recent_snapshot.lftp_job_id) is int and \
-                        recent_snapshot.lftp_job_id > observation.status.id:
-                    # Keep a newer direct projection authoritative while an
-                    # older counterless row is reconciled with another root.
-                    # Treat its retained state as current for stoppability so
-                    # the protected overlay can survive that reconciliation.
+            recent = self.__get_recent_live_transfer_state(file_id, remote, local, observation=observation)
+            if recent is not None:
+                recent_transfer_state = recent.transfer
+                if recent.newer_job:
+                    # A trailing counterless poll leaves the newer projection stoppable.
                     current_transfer_state = recent_transfer_state
                 arbitration_source = "recent_live_snapshot_with_live_status"
             elif counterless_current_transfer_state is not None:
                 current_transfer_state = counterless_current_transfer_state
                 arbitration_source = "live_status_without_transfer_counters"
         if current_transfer_state is None and status is None and not is_stopped:
-            recent_transfer_state = self.__get_recent_live_transfer_state(file_id, remote, local)
-            if recent_transfer_state is not None:
+            recent = self.__get_recent_live_transfer_state(file_id, remote, local)
+            if recent is not None:
+                recent_transfer_state = recent.transfer
                 arbitration_source = "recent_live_snapshot"
         if retained_transfer_state is None and status is None and is_stopped:
             retained_transfer_state = self.__get_retained_stopped_transfer_state_without_live_progress(
@@ -8006,9 +7702,11 @@ class ModelBuilder:
                     if recent_child_scope is None:
                         snapshot_root_id = self.__resolve_root_file_id(_child_file_id, remote, local)
                         recent_child_scope = (snapshot_root_id, tuple(self.__candidate_snapshot_root_aliases(snapshot_root_id)))
-                    _child_recent_transfer_state = self.__get_recent_live_transfer_state(
+                    recent_child = self.__get_recent_live_transfer_state(
                         _child_file_id, _remote_child, _local_child, remote, local, child_root_scope=recent_child_scope,
                     )
+                    if recent_child is not None:
+                        _child_recent_transfer_state = recent_child.transfer
                 rendering = select_child_rendering(
                     live, recent=_child_recent_transfer_state is not None, is_dir=_is_dir,
                     local_complete=(

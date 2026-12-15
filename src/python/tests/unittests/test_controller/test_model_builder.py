@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 from unittest.mock import MagicMock, patch
@@ -8347,8 +8348,9 @@ class TestModelBuilder(unittest.TestCase):
         recent_snapshot = self.model_builder._ModelBuilder__recent_live_transfer_snapshots.pop(
             qualified_file_id
         )
-        recent_snapshot.root_file_id = file_name
-        self.model_builder._ModelBuilder__recent_live_transfer_snapshots[file_name] = recent_snapshot
+        self.model_builder._ModelBuilder__recent_live_transfer_snapshots[file_name] = replace(
+            recent_snapshot, root_file_id=file_name,
+        )
 
         # The real stop path clears LFTP status after setting the stop marker.
         self.model_builder.set_stopped_files({qualified_file_id})
@@ -8674,7 +8676,8 @@ class TestModelBuilder(unittest.TestCase):
         self.assertEqual(1044601281, file_bin.transferred_size)
         self.assertEqual(97, file_bin.download_progress)
         self.assertIn(qualified_file_id, self.model_builder._ModelBuilder__retained_stopped_transfer_snapshots)
-        self.model_builder._ModelBuilder__retained_stopped_transfer_snapshots[qualified_file_id].root_file_id = file_name
+        retained = self.model_builder._ModelBuilder__retained_stopped_transfer_snapshots
+        retained[qualified_file_id] = replace(retained[qualified_file_id], root_file_id=file_name)
 
         self.model_builder.set_stopped_files(set())
         self.model_builder.set_remote_files([])
