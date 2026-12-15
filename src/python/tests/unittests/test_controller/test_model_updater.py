@@ -19899,9 +19899,10 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__move_from_staging = MagicMock(
             return_value=Controller.MoveFromStagingResult.COMPLETED,
         )
-        # Model roots own publication, while the update decision is made from
-        # the exact nested ModelFile reported by the recursive diff.
-        controller._Controller__model.update_file = MagicMock()
+        # The injected nested diff must identify a current subject just like
+        # a root emitted by diff_models. Exercise the real replacement path.
+        controller._Controller__model.add_file(old_child)
+        self.assertIs(controller._Controller__model.get_file(child_id), old_child)
 
         with patch(
                 "controller.model_updater.ModelDiffUtil.diff_models",
@@ -19909,6 +19910,7 @@ class TestModelUpdater(unittest.TestCase):
         ):
             ModelUpdater(controller).update()
 
+        self.assertIs(controller._Controller__model.get_file(child_id), new_child)
         controller._Controller__is_explicitly_stopped.assert_any_call(full_path, path_pair_id)
         controller._Controller__move_from_staging.assert_not_called()
         self.assertEqual(set(), controller._pending_completions.snapshot().entries)

@@ -91,6 +91,9 @@ from .archive_trace import ArchiveTrace
 from .child_reconciliation import ChildReconciliation
 from .delete.auto_purge import AutoPurgeCandidates
 from .completion_trace import CompletionTrace
+from .model_diff_publication import (
+    CompletionDiffProbe, ModelDiffCompletion, ModelDiffPublisher, PreparedDiff, prepare_diff_floor,
+)
 from .child_trace import ChildTrace, ChildTraceHistory
 from .stage_publication import request_final_move_scan
 from .active_progress_trace import ActiveProgressTrace, direct_counter_details, retiring_counter
@@ -137,7 +140,7 @@ from .pending_folder import FolderEvidence, retains_activity, staged_partial_fol
 from .completion_floor_selection import select_floor
 from .completion_gate import CompletionGate, CompletionPoll
 from .pending_completion_proof import (
-    CompletionCandidateSources, CompletionDiff, CompletionPlacement,
+    CompletionCandidateSources, CompletionPlacement,
     CompletionRoute, TERMINAL_COMPLETION_STATES,
     pending_completion_subject,
 )
@@ -6993,50 +6996,11 @@ class ModelUpdater:
                     ):
                         yield from model_diff
 
-                # Apply changes to the new model.
-                for diff in timed_model_diff_application():
-                    old_file = getattr(diff, "old_file", None)
-                    new_file = getattr(diff, "new_file", None)
-                    if (diff.change == ModelDiff.Change.UPDATED
-                            and isinstance(old_file, ModelFile) and isinstance(new_file, ModelFile)
-                            and new_file.file_id in self.__final_folder_presentations
-                            and keep_completed_folder(old_file, new_file, *candidate_source_roots(new_file))):
-                        # The scan still owns the candidate facts. Keep the
-                        # already committed terminal row until Local catches up.
-                        continue
-                    raw_old_state = "unknown"
-                    raw_candidate_state = "unknown"
-                    floor_disposition = "none"
-                    floor_reset = False
-                    published_before = None
-                    published_before_version = None
-                    publication_read_ready = False
-                    publication_probe_candidate = (
-                        (completion_trace_enabled or completion_transition_warning_enabled)
-                        and diff.change == ModelDiff.Change.UPDATED
-                        and isinstance(new_file, ModelFile)
-                        and new_file.parent is None
-                        and new_file.state == ModelFile.State.DEFAULT
-                        and (
-                            new_file.complete_local_coverage is False
-                            or pending_completions.contains_entry((new_file.name, new_file.path_pair_id, new_file.path_pair_name))
-                        )
-                    )
-                    if publication_probe_candidate:
-                        raw_old_state = self.completion_trace.state_name(old_file)
-                        raw_candidate_state = self.completion_trace.state_name(new_file)
-                        try:
-                            published_reader = getattr(model, "published_file", None)
-                            model_lock = getattr(controller, "_Controller__model_lock", None)
-                            if callable(published_reader) and model_lock is not None:
-                                with model_lock:
-                                    published_before = published_reader(new_file.file_id)
-                                    published_before_version = getattr(model, "version", None)
-                                publication_read_ready = True
-                        except Exception:
-                            published_before = None
-                            published_before_version = None
+                clear_diff_floor = partial(self._clear_pending_completion_progress_floor, controller)
 
+                def prepare_model_diff(
+                        change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile],
+                ) -> Optional[PreparedDiff]:
                     folder_missing_from_scan = (
                         isinstance(new_file, ModelFile) and new_file.parent is None and new_file.is_dir
                         and new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None
@@ -7056,21 +7020,11 @@ class ModelUpdater:
                     ):
                         new_file.state = ModelFile.State.DOWNLOADING
 
-                    if (
-                        diff.change == ModelDiff.Change.UPDATED
-                        and old_file is not None
-                        and new_file is not None
-                    ):
-                        if new_file.file_id in terminalized_collision_file_ids:
-                            floor_disposition = "invalidated"
-                            self._clear_pending_completion_progress_floor(controller, new_file.file_id)
-                        else:
-                            remember_pending_completion_floor(old_file)
-                            floor_disposition, floor_reset = apply_candidate_completion_floor(new_file, old_file)
-                    elif diff.change == ModelDiff.Change.REMOVED and old_file is not None:
-                        remember_pending_completion_floor(old_file)
-                    elif diff.change == ModelDiff.Change.ADDED and new_file is not None:
-                        floor_disposition, floor_reset = apply_candidate_completion_floor(new_file, adding=True)
+                    floor_disposition, floor_reset = prepare_diff_floor(
+                        change, old_file, new_file, terminalized=terminalized_collision_file_ids,
+                        remember=remember_pending_completion_floor, clear=clear_diff_floor,
+                        apply=apply_candidate_completion_floor,
+                    )
 
                     if selected_pending_join is not None and isinstance(new_file, ModelFile) and \
                             new_file.file_id == selected_pending_id:
@@ -7081,7 +7035,7 @@ class ModelUpdater:
                     # reserve that exact root before listeners can observe it;
                     # otherwise its complete candidate would briefly publish as
                     # Downloaded while the staging move is still pending.
-                    if diff.change in (ModelDiff.Change.ADDED, ModelDiff.Change.UPDATED) and \
+                    if change in (ModelDiff.Change.ADDED, ModelDiff.Change.UPDATED) and \
                             isinstance(new_file, ModelFile) and new_file.parent is None and \
                             candidate_lifecycle_allows(new_file.file_id) and \
                             pending_completions.contains_scope(new_file.full_path, new_file.path_pair_id) and \
@@ -7098,244 +7052,121 @@ class ModelUpdater:
                             route = pending_completion_route(new_file.file_id, trace_pending_decision=completion_trace_enabled)
                             if route is None:
                                 record_prepublication_completion_deferred(new_file, "completion_authority_missing")
-                                continue
+                                return None
                             if controller._root_retries.blockers(
                                     new_file.file_id, persist.move_failure_counts, controller._Controller__MAX_MOVE_FAILURES,
                             ) is not None:
                                 record_prepublication_completion_deferred(new_file, "retry_or_failure_limit")
-                                continue
+                                return None
                             denial = moves.pre_admit(new_file, route)
                             if denial is not None:
                                 record_prepublication_completion_deferred(new_file, denial.value)
-                                continue
+                                return None
                             if selected_pending_join is not None and new_file.file_id == selected_pending_id:
                                 selected_pending_join["pre_admitted"] = True
 
                     if isinstance(new_file, ModelFile):
                         annotate_folder_move(new_file, old_file if isinstance(old_file, ModelFile) else None)
-                    if diff.change == ModelDiff.Change.ADDED:
-                        assert new_file is not None
-                        apply_model_replacement(lambda: model.add_file(
-                            new_file, structural_job_identity=structural_identity_for(new_file),
-                        ), reservation_file=new_file)
-                    elif diff.change == ModelDiff.Change.REMOVED:
-                        assert old_file is not None
-                        apply_model_replacement(lambda: model.remove_file(old_file.file_id))
-                    elif diff.change == ModelDiff.Change.UPDATED:
-                        assert new_file is not None
-                        try:
-                            structural_identity = replacement_structural_identity(new_file)
-                            publication_context = publication_route_floor_context(
-                                new_file, "full_diff", structural_identity, floor_disposition,
-                            )
-                        except Exception:
-                            moves.cancel_pre_admission(new_file)
-                            raise
-                        apply_model_replacement(lambda: model.update_file(
-                            new_file,
-                            structural_job_identity=structural_identity,
-                            publication_context=publication_context,
-                        ), reservation_file=new_file)
+                    return PreparedDiff(
+                        floor_disposition, floor_reset,
+                        folder_missing_from_scan and folder_evidence is not FolderEvidence.ABSENT,
+                    )
 
-                    if publication_probe_candidate and publication_read_ready and \
-                            isinstance(new_file, ModelFile):
-                        try:
-                            published_reader = getattr(model, "published_file", None)
-                            model_lock = getattr(controller, "_Controller__model_lock", None)
-                            published_after = None
-                            published_after_version = None
-                            if callable(published_reader) and model_lock is not None:
-                                with model_lock:
-                                    published_after = published_reader(new_file.file_id)
-                                    published_after_version = getattr(model, "version", None)
-                            file_id = new_file.file_id
-                            if not isinstance(published_after, ModelFile):
-                                raise ModelError("Published root is unavailable")
-                            pending = pending_completions.contains_entry((new_file.name, new_file.path_pair_id, new_file.path_pair_name))
-                            record = completion_progress.record(file_id)
-                            floor = record.counters
-                            provenance = record.provenance()
-                            publication = record.publication
-                            publication_identity = getattr(publication, "job_identity", None)
-                            presentation_eligible = pending and (record.overlay_sourced or provenance.committed)
+                def diff_publication_metadata(change: ModelDiff.Change, file: ModelFile, floor: str):
+                    if change == ModelDiff.Change.ADDED:
+                        return structural_identity_for(file), None
+                    try:
+                        identity = replacement_structural_identity(file)
+                        return identity, publication_route_floor_context(file, "full_diff", identity, floor)
+                    except Exception:
+                        moves.cancel_pre_admission(file)
+                        raise
 
-                            overlay = direct.published.get(file_id) or \
-                                direct.prior.get(file_id) or getattr(publication, "overlay", None)
-                            overlay_identity = direct.published_jobs.get(file_id) or \
-                                direct.prior_jobs.get(file_id) or publication_identity
-                            overlay_identity_valid = completion_job_identity(overlay_identity) is not None
-                            local_scan_failed = getattr(latest_local_scan, "failed", None) \
-                                if latest_local_scan is not None else None
-                            remote_scan_failed = getattr(latest_remote_scan, "failed", None) \
-                                if latest_remote_scan is not None else None
-                            publication_decision = {
-                                "schema": "completion_gate_publication_decision.v1",
-                                "raw_old_state": raw_old_state,
-                                "raw_candidate_state": raw_candidate_state,
-                                "published_before_state": self.completion_trace.state_name(published_before),
-                                "published_after_state": self.completion_trace.state_name(published_after),
-                                "published_before_version": published_before_version
-                                if type(published_before_version) is int and published_before_version >= 0 else None,
-                                "published_after_version": published_after_version
-                                if type(published_after_version) is int and published_after_version >= 0 else None,
-                                "floor_disposition": floor_disposition,
-                                "invalidated": provenance.invalidated,
-                                "floor_reset": floor_reset,
-                                "local_size_known": type(new_file.local_size) is int and new_file.local_size >= 0,
-                            }
-                            self.completion_trace.transition(
-                                published_before if isinstance(published_before, ModelFile) else None,
-                                published_after,
-                                publication_decision,
+                def read_diff_publication(file_id: str):
+                    read = getattr(model, "published_file", None)
+                    # Publication already holds timed_model_lock at both read points.
+                    if not callable(read):
+                        raise ModelError("Published root is unavailable")
+                    return read(file_id), getattr(model, "version", None)
+
+                def diff_trace_details() -> dict[str, object]:
+                    local_failed = getattr(latest_local_scan, "failed", None)
+                    remote_failed = getattr(latest_remote_scan, "failed", None)
+                    return {
+                        "status_snapshot_fresh": lftp_status_snapshot_fresh,
+                        "status_healthy": lftp_status_poll_healthy,
+                        "local_scan_present": latest_local_scan is not None,
+                        "remote_scan_present": latest_remote_scan is not None,
+                        "local_scan_healthy": not local_failed if type(local_failed) is bool else None,
+                        "remote_scan_healthy": not remote_failed if type(remote_failed) is bool else None,
+                        "local_scan_final_relevant": local_scan_input.final,
+                        "remote_scan_final_relevant": remote_scan_input.final,
+                        "joint_reconciliation_final": scan_plan.final,
+                    }
+
+                publication_probe = CompletionDiffProbe(
+                    read_diff_publication, self.completion_trace, pending_completions, completion_progress,
+                    direct, diff_trace_details, lftp_status_poll_correlation,
+                ) if completion_trace_enabled or completion_transition_warning_enabled else None
+                publisher = ModelDiffPublisher(model, apply_model_replacement, diff_publication_metadata, publication_probe)
+                def retain_diff(change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile]) -> bool:
+                    # Preserve the committed terminal row until Local catches up.
+                    return (change == ModelDiff.Change.UPDATED and isinstance(old_file, ModelFile)
+                            and isinstance(new_file, ModelFile) and new_file.file_id in self.__final_folder_presentations
+                            and keep_completed_folder(old_file, new_file, *candidate_source_roots(new_file)))
+
+                def move_after_diff(new_file: ModelFile, route: CompletionRoute, pending: bool) -> None:
+                    if not pending:
+                        run_reserved_automatic_move(new_file, route)
+                        return
+                    try:
+                        retry_blockers = None if new_file.file_id in retirement_recovery_ids else controller._root_retries.blockers(
+                            new_file.file_id, persist.move_failure_counts, controller._Controller__MAX_MOVE_FAILURES,
+                        )
+                    except Exception:
+                        moves.cancel_pre_admission(new_file)
+                        raise
+                    if retry_blockers is not None:
+                        moves.cancel_pre_admission(new_file)
+                        if completion_trace_enabled:
+                            self.completion_trace.record(
+                                new_file.file_id, "completion_gate_move_deferred",
                                 {
-                                    "pending_member": pending,
-                                    "floor_present": floor is not None,
-                                    "floor_identity_present": provenance.floor_identity is not None,
-                                    "publication_valid": provenance.committed,
-                                    "presentation_eligible": presentation_eligible,
-                                    "overlay_present": isinstance(overlay, ActiveProgressOverlay),
-                                    "overlay_job_identity_present": overlay_identity_valid,
-                                    "status_snapshot_fresh": lftp_status_snapshot_fresh,
-                                    "status_healthy": lftp_status_poll_healthy,
-                                    "local_scan_present": latest_local_scan is not None,
-                                    "remote_scan_present": latest_remote_scan is not None,
-                                    "local_scan_healthy": not local_scan_failed
-                                    if type(local_scan_failed) is bool else None,
-                                    "remote_scan_healthy": not remote_scan_failed
-                                    if type(remote_scan_failed) is bool else None,
-                                    "local_scan_final_relevant": local_scan_input.final,
-                                    "remote_scan_final_relevant": remote_scan_input.final,
-                                    "joint_reconciliation_final": scan_plan.final,
-                                    "complete_local_coverage": new_file.complete_local_coverage,
-                                    "transferred_positive": type(new_file.transferred_size) is int and
-                                    new_file.transferred_size > 0,
-                                    "explicit_stop": new_file.explicitly_stopped,
+                                    "reason": "retry_or_failure_limit",
+                                    "failure_limit_reached": retry_blockers.failure_limit_reached,
+                                    "retry_waiting": retry_blockers.retry_waiting,
                                 },
                                 poll_correlation=lftp_status_poll_correlation,
                             )
-                        except Exception:
-                            # Diagnostic extraction must never affect model publication.
-                            pass
+                        return
+                    run_reserved_automatic_move(new_file, route, trace_completion_gate=completion_trace_enabled)
 
-                    if (
-                        diff.change == ModelDiff.Change.REMOVED
-                        and old_file is not None
-                        and latest_local_scan is not None
-                        and old_file.file_id in pending_completions
-                    ):
-                        discard_pending_completion_file(old_file.file_id)
+                stale_diff_rebuild_requested = False
 
-                    completion = CompletionDiff.INACTIVE
-                    route = None
-                    explicitly_stopped = False
-                    if new_file is not None and new_file.file_id in pending_completions:
-                        file_id = new_file.file_id
-                        pre_admitted = moves.pre_admitted_route(new_file)
-                        if old_file is not None or pre_admitted is not None:
-                            try:
-                                explicitly_stopped = controller._Controller__is_explicitly_stopped(
-                                    new_file.full_path, new_file.path_pair_id,
-                                )
-                            except Exception:
-                                moves.cancel_pre_admission(new_file)
-                                raise
-                            completion = CompletionDiff.classify(
-                                new_file, old_file, reserved=pre_admitted is not None, stopped=explicitly_stopped,
-                                folder_waiting=folder_missing_from_scan and folder_evidence is not FolderEvidence.ABSENT,
-                                recovering=file_id in retirement_recovery_ids,
-                            )
-                            if completion in (CompletionDiff.STOPPED, CompletionDiff.LOCAL_MISSING):
-                                moves.cancel_pre_admission(new_file)
-                                discard_pending_completion_file(file_id)
-                            elif completion in (CompletionDiff.TERMINAL, CompletionDiff.LOCAL_BYTES):
-                                route = pre_admitted or pending_completion_route(file_id)
-                    completion_reason = completion.value
-                    if route is None:
-                        if completion is CompletionDiff.TERMINAL:
-                            completion_reason = "completion_authority_missing"
-                        elif completion is CompletionDiff.LOCAL_BYTES:
-                            completion_reason = CompletionDiff.EVIDENCE_MISSING.value
-                    completion_proved = route is not None
+                def stale_diff(file: ModelFile, prepared: bool) -> None:
+                    nonlocal stale_diff_rebuild_requested
+                    if prepared:
+                        moves.cancel_pre_admission(file)
+                    prepublication_deferred_file_ids.add(file.file_id)
+                    if not stale_diff_rebuild_requested:
+                        with suppress(Exception):
+                            model_builder.request_rebuild()
+                            stale_diff_rebuild_requested = True
 
-                    if completion_trace_enabled and new_file is not None and \
-                            new_file.file_id in pending_candidate_file_ids:
-                        self.completion_trace.record(
-                            new_file.file_id,
-                            "completion_gate_decision",
-                            {
-                                "completion_proved": completion_proved,
-                                "decision": "attempt_eligible" if completion_proved else "deferred",
-                                "reason": completion_reason,
-                                "physical_proof": "proven" if completion_proved else "missing",
-                                "exact_final_file_proof": completion_proved,
-                                "pending_transition": (
-                                    "cleared" if completion_proved or explicitly_stopped else "retained"
-                                ),
-                                "explicit_stop": explicitly_stopped,
-                                "terminal_outcome": (
-                                    "downloaded" if completion_proved else
-                                    "stopped" if explicitly_stopped else "deferred"
-                                ),
-                            },
-                            poll_correlation=lftp_status_poll_correlation,
-                        )
-
-                    if route is not None and new_file is not None:
-                        try:
-                            retry_blockers = None if new_file.file_id in retirement_recovery_ids else controller._root_retries.blockers(
-                                new_file.file_id, persist.move_failure_counts, controller._Controller__MAX_MOVE_FAILURES,
-                            )
-                        except Exception:
-                            moves.cancel_pre_admission(new_file)
-                            raise
-                        if retry_blockers is not None:
-                            moves.cancel_pre_admission(new_file)
-                            if completion_trace_enabled:
-                                self.completion_trace.record(
-                                    new_file.file_id, "completion_gate_move_deferred",
-                                    {
-                                        "reason": "retry_or_failure_limit",
-                                        "failure_limit_reached": retry_blockers.failure_limit_reached,
-                                        "retry_waiting": retry_blockers.retry_waiting,
-                                    },
-                                    poll_correlation=lftp_status_poll_correlation,
-                                )
-                            continue
-                        run_reserved_automatic_move(new_file, route, trace_completion_gate=completion_trace_enabled)
-
-                    # Detect if a file was just downloaded through a direct state transition.
-                    # Pending-completion files are handled above so disappearance does not
-                    # immediately count as a completed download.
-                    downloaded = False
-                    if (
-                        new_file is not None
-                        and not completion_proved
-                        and new_file.file_id not in pending_completions
-                    ):
-                        if (
-                            diff.change == ModelDiff.Change.ADDED
-                            and new_file.state == ModelFile.State.DOWNLOADED
-                            and new_file.file_id not in persist.downloaded_file_names
-                        ):
-                            downloaded = True
-                        elif (
-                            diff.change == ModelDiff.Change.UPDATED
-                            and new_file.state == ModelFile.State.DOWNLOADED
-                            and old_file is not None
-                            and old_file.state != ModelFile.State.DOWNLOADED
-                        ):
-                            downloaded = True
-                    if downloaded:
-                        assert new_file is not None
-                        # Stop is a cancellation boundary for the entire
-                        # update.  A pending identity may already have been
-                        # discarded above, but that must not let the ordinary
-                        # DOWNLOADED diff path resurrect an automatic move.
-                        if controller._Controller__is_explicitly_stopped(
-                                new_file.full_path, new_file.path_pair_id,
-                        ):
-                            continue
-                        run_reserved_automatic_move(new_file, CompletionRoute.ORDINARY)
+                completion = ModelDiffCompletion(
+                    pending_completions, moves, retirement_recovery_ids,
+                    downloaded=lambda file_id: file_id in persist.downloaded_file_names,
+                    discard=discard_pending_completion_file,
+                    stopped=lambda path, pair: controller._Controller__is_explicitly_stopped(path, pair),
+                    route=pending_completion_route, move=move_after_diff,
+                    trace=self.completion_trace if completion_trace_enabled else None,
+                    trace_candidates=pending_candidate_file_ids, poll_correlation=lftp_status_poll_correlation,
+                    local_scan_present=latest_local_scan is not None,
+                )
+                publisher.apply_ordered(
+                    timed_model_diff_application(), model_current=lambda: controller._Controller__model is model,
+                    retain=retain_diff, prepare=prepare_model_diff, finish=completion.finish, stale=stale_diff,
+                )
 
                 # A pending file often has no subsequent model diff. Drive its
                 # initial attempt and retry budget from the durable pending
