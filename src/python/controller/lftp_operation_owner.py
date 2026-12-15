@@ -14,7 +14,7 @@ import pexpect
 from lftp import Lftp, LftpError, LftpJobStatusParserError
 from lftp.job_status_parser import LftpRunningRowProvenance
 
-from .lftp_operation_settlement import LftpCompletion, LftpOperation, LftpSettlementActions, drain_lftp_operations
+from .lftp_operation_settlement import LftpOperation, LftpSettlementActions, SettledQueueOperation, drain_lftp_operations
 from .lftp_status_intake import LftpStatusResult, LftpStatusState
 
 if TYPE_CHECKING:
@@ -326,7 +326,7 @@ class LftpOperationOwner:
 
     def settle(
             self, registry: QueueDispatchRegistry, actions: LftpSettlementActions,
-    ) -> list[tuple[LftpOperation, LftpCompletion]]:
+    ) -> list[SettledQueueOperation]:
         self._operations, retired = drain_lftp_operations(self._operations, registry, actions)
         return retired
 

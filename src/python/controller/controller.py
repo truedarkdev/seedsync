@@ -101,12 +101,11 @@ from .child_resume import (
 from .queue_dispatch_registry import (
     PendingFinalFolderQueue, PendingQueueDispatch, QueueDispatchRegistry, QueueStatusObservation,
 )
-from .active_progress_publication import status_rows_by_file_id
 from .queue_dispatch import (
     FOLDER_WRITE_FAILED as _FOLDER_WRITE_FAILED, FolderQueueAuthority as _FolderQueueAuthority,
     QueueLaunch as _QueueLaunch, QueueReservation, QueueTransfer, bind_queue_worker, source_identity as queue_source_identity,
 )
-from .queue_status_reconciliation import QueueDisposition
+from .queue_status_reconciliation import QueueDisposition, QueueStatusPoll
 from .queue_trace import (
     QUEUE_LIFECYCLE_CATEGORY, QueueTrace, bind_lifecycle_recorder,
     queue_submission_fields,
@@ -944,11 +943,6 @@ class Controller:
                 and (deadline is None or time.monotonic() < deadline)
             )
 
-    def __lftp_operation_is_current(self, operation: _LftpOperation) -> bool:
-        return operation.file_id is None or (
-            self.__pending_queues.sequence(operation.file_id) == operation.operation_sequence
-        )
-
     def __child_census_roots(self) -> CensusRoots:
         pairs = self.__path_pairs_by_id
         roots = {key: (getattr(pair, "remote_path", None), self.__get_staging_path(key))
@@ -1284,7 +1278,7 @@ class Controller:
             stop = getattr(operation, "stop", None)
             if stop is None or not stop.waiting or stop.callbacks is None:
                 continue
-            if not self.__lftp_operation_is_current(operation):
+            if not self.__pending_queues.operation_is_current(operation):
                 self.__settle_stop_callbacks(operation, False, "Stop was superseded", 409)
                 continue
             if stop.expired(time.monotonic()):
@@ -1307,8 +1301,6 @@ class Controller:
 
     def __drain_lftp_operations(self) -> None:
         actions = LftpSettlementActions(
-            is_current=self.__lftp_operation_is_current,
-            read_dispatch=Controller.__lftp_completion_dispatch,
             executor_closing=lambda: self.__lftp_owner.closing,
             invalidate_queue_status=lambda: self.__invalidate_lftp_status_for_queue(),
             report=partial(Controller.__report_lftp_completion, self),
@@ -1324,9 +1316,8 @@ class Controller:
             rollback=partial(Controller.__rollback_lftp_operation, self),
         )
         retired = self.__lftp_owner.settle(self.__pending_queues, actions)
-        for operation, completion in retired:
-            dispatch = Controller.__lftp_completion_dispatch(operation)
-            if operation.action == "queue" and operation.file_id is not None and dispatch is not None:
+        for operation, completion, dispatch in retired:
+            if operation.file_id is not None and dispatch is not None:
                 if completion.definitively_accepted:
                     self.__pending_queues.acknowledge_final_folder(operation.file_id, dispatch)
                     if dispatch.startup_folder_progress is not None:
@@ -1336,11 +1327,6 @@ class Controller:
             recorder = self.__incoming_recovery_flow_recorder(operation.file_id, operation.operation_sequence)
             if recorder is not None:
                 recorder("operation_retired", completion.retirement_trace())
-
-    @staticmethod
-    def __lftp_completion_dispatch(operation: _LftpOperation) -> Optional[PendingQueueDispatch]:
-        dispatch = getattr(operation, "pending_dispatch", None)
-        return dispatch if isinstance(dispatch, PendingQueueDispatch) else None
 
     def __publish_saved_folder_progress(
             self, file_id: str, dispatch: PendingQueueDispatch, *, status_revision: int | None = None,
@@ -1450,11 +1436,11 @@ class Controller:
         self._lftp_status.refresh_at()
 
     def __rollback_lftp_operation(self, operation: _LftpOperation, completion: LftpCompletion,
-                                  predecessor_failed: bool) -> None:
+                                  predecessor_failed: bool, dispatch: PendingQueueDispatch | None) -> None:
         file_id, stop = getattr(operation, "file_id", None), getattr(operation, "stop", None)
         restore_pending = False
         if operation.action == "queue" and file_id is not None:
-            if (dispatch := Controller.__lftp_completion_dispatch(operation)) is not None:
+            if dispatch is not None:
                 stale_folder = dispatch.folder_queue_authority is not None and \
                     completion.queue_result is not None and completion.queue_result.staging_authority is not None
                 if stale_folder and dispatch.joined_folder_write is not None:
@@ -5962,9 +5948,7 @@ class Controller:
         if not pending and not recovery_owners:
             return set()
 
-        operational_rows = dict.fromkeys(statuses, ()) if isinstance(statuses, set) else status_rows_by_file_id(statuses)
-        membership_rows = (operational_rows if diagnostic_statuses is None or diagnostic_statuses is statuses
-                           else status_rows_by_file_id(diagnostic_statuses))
+        poll = QueueStatusPoll.capture(statuses, diagnostic_statuses)
         retired_without_running: set[tuple[str, Optional[str], Optional[str]]] = set()
         native = isinstance(self.__lftp, Lftp)
 
@@ -5995,8 +5979,7 @@ class Controller:
                 self.__model_builder.clear_startup_folder_progress(file_id)
 
         for observation in pending.observe(
-                operational_rows, self.__lftp_owner.operations(), idle_completion_proven_file_ids,
-                membership=membership_rows, recovering=recovery_owners,
+                poll, self.__lftp_owner.operations(), idle_completion_proven_file_ids, recovering=recovery_owners,
                 final_folder_proven=verify_final_folder if retired_final_folder_file_ids is not None else None,
         ):
             file_id, dispatch = observation.file_id, observation.dispatch
@@ -6006,10 +5989,8 @@ class Controller:
                     file_id, dispatch.operation_sequence,
                 )
                 if membership_recorder is not None:
-                    members = membership_rows.get(file_id)
                     membership_recorder("status_membership", status_membership_fields(
-                        members[-1] if members else None,
-                        len(members) if members else int(file_id in operational_rows),
+                        observation.membership_status, observation.membership_count,
                         raw_available=diagnostic_statuses is not None, poll_correlation=poll_correlation,
                         filtered=isinstance(filtered_status_file_ids, set) and file_id in filtered_status_file_ids,
                     ))
@@ -6039,7 +6020,7 @@ class Controller:
             # dispatch to a running job, then to the completion owner. Keep
             # last tick's active names through that retirement handoff.
             recovery_owners.retain(chain(
-                pending, membership_rows, filtered_status_file_ids or (),
+                pending, poll.membership, filtered_status_file_ids or (),
                 self._pending_completions.snapshot().file_ids,
                 (file_id for file_id in self.__lftp_owner.non_status_file_ids() if file_id is not None),
                 (ModelFile.build_file_id(name, pair_id) for name, pair_id, _ in chain(
@@ -6659,7 +6640,7 @@ class Controller:
         existing = next((
             stop for operation in self.__lftp_owner.operations()
             if operation.file_id == file_id and (stop := getattr(operation, "stop", None)) is not None
-            and stop.callbacks is not None and self.__lftp_operation_is_current(operation)
+            and stop.callbacks is not None and self.__pending_queues.operation_is_current(operation)
         ), parked if parked is not None and parked.callbacks is not None else None)
         accepted, rejected = StopSettlement.admit_callbacks(command.callbacks, existing)
         self.__notify_stop_callbacks(rejected, False, "Stop is already pending; retry later", 503)
@@ -7293,7 +7274,7 @@ class Controller:
             folder = operation.stop.admission.folder_resume
             return folder is not None and folder[0] not in self.__persist.folder_resume_intents and \
                 (operation.file_id in self.__persist.stopped_file_names) == operation.stop.admission.marker_before and \
-                self.__lftp_operation_is_current(operation)
+                self.__pending_queues.operation_is_current(operation)
         if isinstance(launch, StopLaunch):
             return self.__folder_resume_for(launch.file) == launch.admission.folder_resume and \
                 (launch.file.file_id in self.__persist.stopped_file_names) == launch.admission.marker_before and \

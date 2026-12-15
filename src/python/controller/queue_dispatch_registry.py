@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import cache
@@ -16,7 +16,7 @@ from model.file import rendered_descendant_matches
 from .lftp_operation_settlement import LftpCompletion
 from .queue_admission import QueueGuard, QueueOwnership, StagingQueueGuard
 from .queue_status_reconciliation import (
-    QueueDisposition, acknowledge_queue_status, queue_operations_by_attempt,
+    QueueDisposition, QueueStatusPoll, acknowledge_queue_status, queue_operations_by_attempt,
 )
 
 if TYPE_CHECKING:
@@ -78,6 +78,8 @@ class QueueStatusObservation:
     revision: int
     disposition: QueueDisposition
     future_outcome: str
+    membership_status: LftpJobStatus | None
+    membership_count: int
     startup_status: LftpJobStatus | None = None
     publish_saved_progress: bool = False
 
@@ -110,6 +112,18 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
     def owns(self, file_id: str, dispatch: PendingQueueDispatch, *, revision: int | None = None) -> bool:
         expected = dispatch.operation_sequence if revision is None else revision
         return self._pending.get(file_id) is dispatch and self.sequence(file_id) == expected
+
+    @staticmethod
+    def bound_dispatch(operation: LftpOperation) -> PendingQueueDispatch | None:
+        dispatch = getattr(operation, "pending_dispatch", None)
+        return dispatch if isinstance(dispatch, PendingQueueDispatch) else None
+
+    def owns_operation(self, operation: LftpOperation, dispatch: PendingQueueDispatch) -> bool:
+        file_id = operation.file_id
+        return file_id is not None and self.owns(file_id, dispatch, revision=operation.operation_sequence)
+
+    def operation_is_current(self, operation: LftpOperation) -> bool:
+        return operation.file_id is None or self.sequence(operation.file_id) == operation.operation_sequence
 
     def ownership(
             self, file: ModelFile, operations: Iterable[LftpOperation], *, recovering: bool,
@@ -253,12 +267,11 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
             dispatch.final_folder.child_placed = True
 
     def observe(
-            self, statuses: Mapping[str, Sequence[LftpJobStatus]], operations: Iterable[LftpOperation],
-            proven: set[str] | None, *, membership: Mapping[str, Sequence[LftpJobStatus]] | None = None,
+            self, poll: QueueStatusPoll, operations: Iterable[LftpOperation], proven: set[str] | None, *,
             recovering: Container[str] = (),
             final_folder_proven: Callable[[str, PendingQueueDispatch, PendingFinalFolderQueue], bool] | None = None,
     ) -> Iterator[QueueStatusObservation]:
-        raw = statuses if membership is None else membership
+        statuses, membership = poll.operational, poll.membership
 
         # A reentrant observer must not make an older poll current for a
         # predecessor restored by Stop, including for later rows in this poll.
@@ -273,14 +286,21 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
                 continue
             rows = statuses.get(file_id)
             status = rows[-1] if rows else None
+            members = rows if membership is statuses else membership.get(file_id)
+            member_count = len(members) if members else 0
+            member_status = status if members is rows else members[-1] if members else None
             key = file_id, dispatch.operation_sequence
-            receipts = native_receipts().get(key) if not statuses else None
+            operation = None
+            if not statuses:
+                # Legacy operations may be unbound. An explicitly bound receipt never belongs to a different attempt.
+                operation = next((entry for entry in reversed(native_receipts().get(key, ()))
+                                  if (bound := getattr(entry, "pending_dispatch", None)) is None or bound is dispatch), None)
             disposition, future = acknowledge_queue_status(
                 status,
                 target_present=rows is not None,
                 any_active_work=bool(statuses),
                 resume_binding_required=dispatch.resume_source_identity is not None,
-                operation=receipts[-1] if receipts else None,
+                operation=operation,
                 completion_proven=proven is None or file_id in proven,
             )
             folder = dispatch.final_folder
@@ -290,8 +310,7 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
                     and final_folder_proven is not None and self.owns(file_id, dispatch, revision=revision)
                     and final_folder_proven(file_id, dispatch, folder)):
                 disposition = QueueDisposition.IDLE_FINAL_FOLDER
-            startup = status if (disposition is QueueDisposition.RUNNING
-                                 and file_id in recovering and len(raw.get(file_id, ())) == 1) else None
+            startup = status if (disposition is QueueDisposition.RUNNING and file_id in recovering and member_count == 1) else None
             publish = False
             if (startup is not None and startup.type is LftpJobStatus.Type.MIRROR
                     and dispatch.startup_folder_progress is not None):
@@ -300,7 +319,8 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
                     matches = [operation for operation in native_receipts().get(key, ())
                                if getattr(operation, "pending_dispatch", None) is dispatch]
                     publish = len(matches) == 1 and matches[0].future.done() and not LftpCompletion.harvest(matches[0]).failed
-            yield QueueStatusObservation(file_id, dispatch, revision, disposition, future, startup, publish)
+            yield QueueStatusObservation(file_id, dispatch, revision, disposition, future, member_status,
+                                         member_count or int(rows is not None), startup, publish)
 
     def settle_status(
             self, observation: QueueStatusObservation, publish: Callable[[QueueStatusObservation], None] | None = None,

@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from enum import Enum
-from typing import Iterable
+from typing import Iterable, NamedTuple
 
 from lftp import LftpJobStatus
 
+from .active_progress_publication import status_rows_by_file_id
 from .lftp_operation_settlement import LftpCompletion, LftpOperation
+
+
+class QueueStatusPoll(NamedTuple):
+    operational: Mapping[str, Sequence[LftpJobStatus]]
+    membership: Mapping[str, Sequence[LftpJobStatus]]
+
+    @classmethod
+    def capture(cls, statuses: Sequence[LftpJobStatus] | set[str], raw: Sequence[LftpJobStatus] | None) -> QueueStatusPoll:
+        operational = dict.fromkeys(statuses, ()) if isinstance(statuses, set) else status_rows_by_file_id(statuses)
+        membership = operational if raw is None or raw is statuses else status_rows_by_file_id(raw)
+        return cls(operational, membership)
 
 
 class QueueDisposition(Enum):

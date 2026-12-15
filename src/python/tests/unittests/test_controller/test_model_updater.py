@@ -7081,9 +7081,6 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__lftp_owner._operations = [
             _LftpOperation("queue", queue_future, file_id, 7, pending_dispatch=dispatch),
         ]
-        controller._Controller__lftp_operation_is_current = (
-            Controller._Controller__lftp_operation_is_current.__get__(controller, Controller)
-        )
         controller._Controller__record_lftp_executor_observation = MagicMock()
         controller._Controller__drain_lftp_operations = (
             Controller._Controller__drain_lftp_operations.__get__(controller, Controller)

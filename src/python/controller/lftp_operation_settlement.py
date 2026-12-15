@@ -5,7 +5,7 @@ from __future__ import annotations
 from concurrent.futures import Future
 from dataclasses import dataclass
 import time
-from typing import TYPE_CHECKING, Callable, Literal
+from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 
 from .queue_admission import LftpQueueResult, QueueGuard, QueueStagingAuthority, StagingQueueGuard
 from .stop_settlement import StopSettlement
@@ -104,12 +104,16 @@ class LftpCompletion:
         return "Transfer backend error", 500
 
 
+class SettledQueueOperation(NamedTuple):
+    operation: LftpOperation
+    completion: LftpCompletion
+    dispatch: PendingQueueDispatch | None
+
+
 @dataclass(frozen=True)
 class LftpSettlementActions:
     """Controller effects that apply settlement to transfer and publication state."""
 
-    is_current: Callable[[LftpOperation], bool]
-    read_dispatch: Callable[[LftpOperation], PendingQueueDispatch | None]
     executor_closing: Callable[[], bool]
     invalidate_queue_status: Callable[[], None]
     report: Callable[[LftpOperation, LftpCompletion, QueueStagingAuthority | None], None]
@@ -120,20 +124,20 @@ class LftpSettlementActions:
     begin_stop_poll: Callable[[StopSettlement], None]
     expire_stop: Callable[[LftpOperation], None]
     settle_stop: Callable[[LftpOperation, bool, str, int], None]
-    rollback: Callable[[LftpOperation, LftpCompletion, bool], None]
+    rollback: Callable[[LftpOperation, LftpCompletion, bool, PendingQueueDispatch | None], None]
 
 
 def drain_lftp_operations(
         operations: list[LftpOperation], registry: QueueDispatchRegistry, actions: LftpSettlementActions,
-) -> tuple[list[LftpOperation], list[tuple[LftpOperation, LftpCompletion]]]:
+) -> tuple[list[LftpOperation], list[SettledQueueOperation]]:
     remaining: list[LftpOperation] = []
-    retired_queues: list[tuple[LftpOperation, LftpCompletion]] = []
+    retired_queues: list[SettledQueueOperation] = []
     for operation in operations:
         stop = getattr(operation, "stop", None)
         if stop is not None and stop.waiting:
             if stop.callbacks is None:
                 continue
-            if not actions.is_current(operation):
+            if not registry.operation_is_current(operation):
                 actions.settle_stop(operation, False, "Stop was superseded", 409)
             elif stop.expired(time.monotonic()):
                 actions.expire_stop(operation)
@@ -146,15 +150,15 @@ def drain_lftp_operations(
             continue
 
         completion = LftpCompletion.harvest(operation)
-        dispatch = actions.read_dispatch(operation)
+        dispatch = registry.bound_dispatch(operation)
         guard = dispatch.queue_guard if dispatch is not None else None
         staged_folder = isinstance(guard, StagingQueueGuard)
         receipt = completion.queue_result
         authority = receipt.staging_authority if receipt is not None else None
         retry = getattr(operation, "retry_staged_queue", None)
         file_id = getattr(operation, "file_id", None)
-        if (staged_folder and retry is not None and authority is QueueStagingAuthority.WORK_LOCK_BUSY and
-                actions.is_current(operation) and registry.get(file_id) is dispatch and
+        if (staged_folder and dispatch is not None and retry is not None and authority is QueueStagingAuthority.WORK_LOCK_BUSY and
+                registry.owns_operation(operation, dispatch) and
                 not actions.executor_closing()):
             deadline = guard.command.queue_deadline_monotonic
             if deadline is not None and time.monotonic() < deadline:
@@ -172,12 +176,12 @@ def drain_lftp_operations(
         actions.report(operation, completion, authority if staged_folder else None)
         if operation.action == "queue":
             if isinstance(file_id, str) and type(operation.operation_sequence) is int and operation.operation_sequence > 0:
-                retired_queues.append((operation, completion))
+                retired_queues.append(SettledQueueOperation(operation, completion, dispatch))
             if completion.failed and file_id is not None:
                 registry.record_failure(file_id, operation.operation_sequence)
             if dispatch is not None and (guard := dispatch.take_guard()) is not None:
                 assert file_id is not None
-                current = (actions.is_current(operation) and registry.get(file_id) is dispatch and
+                current = (registry.owns_operation(operation, dispatch) and
                            (isinstance(guard, StagingQueueGuard) or dispatch.child_source is not None))
                 if current and completion.definitively_accepted:
                     actions.publish_guarded(operation, dispatch, guard)
@@ -194,15 +198,15 @@ def drain_lftp_operations(
         predecessor_failed = file_id is not None and predecessor_sequence is not None and \
             registry.take_failure(file_id, predecessor_sequence)
         if stop is not None and stop.callbacks is not None:
-            if not actions.is_current(operation):
+            if not registry.operation_is_current(operation):
                 actions.settle_stop(operation, False, "Stop was superseded", 409)
             elif not completion.failed:
                 actions.begin_stop_poll(stop)
                 remaining.append(operation)
         if (operation.action == "queue" and completion.definitively_accepted and receipt is not None and
                 receipt.child_pre_census_clear and file_id is not None and dispatch is not None and
-                dispatch.child_source is not None and actions.is_current(operation)):
+                dispatch.child_source is not None and registry.operation_is_current(operation)):
             actions.accept_child(file_id, dispatch)
-        if completion.failed and actions.is_current(operation):
-            actions.rollback(operation, completion, predecessor_failed)
+        if completion.failed and registry.operation_is_current(operation):
+            actions.rollback(operation, completion, predecessor_failed, dispatch)
     return remaining, retired_queues

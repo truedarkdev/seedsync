@@ -1,10 +1,9 @@
 from concurrent.futures import Future
 from unittest.mock import Mock
 
-from controller.active_progress_publication import status_rows_by_file_id
 from controller.lftp_operation_settlement import LftpOperation
 from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
-from controller.queue_status_reconciliation import QueueDisposition
+from controller.queue_status_reconciliation import QueueDisposition, QueueStatusPoll
 from lftp import LftpJobStatus
 from model import Model, ModelFile
 
@@ -26,19 +25,19 @@ def test_queue_status_is_pair_scoped_and_fast_completion_is_consumed_once():
     registry = QueueDispatchRegistry()
     first, first_dispatch = _admit(registry, "pair-a")
     second, second_dispatch = _admit(registry, "pair-b")
-    queued = status_rows_by_file_id([_status(first_dispatch, LftpJobStatus.State.QUEUED)])
+    queued = QueueStatusPoll.capture([_status(first_dispatch, LftpJobStatus.State.QUEUED)], None)
     first_status, other_work = registry.observe(queued, (), {second})
     assert first_status.disposition is QueueDisposition.QUEUED
     assert other_work.disposition is QueueDisposition.OTHER_ACTIVE_WORK
     assert registry.settle_status(first_status) and registry.settle_status(other_work)
 
-    running = status_rows_by_file_id([_status(first_dispatch, LftpJobStatus.State.RUNNING)])
+    running = QueueStatusPoll.capture([_status(first_dispatch, LftpJobStatus.State.RUNNING)], None)
     first_status, _ = registry.observe(running, (), {second})
     assert first_status.disposition is QueueDisposition.RUNNING
     assert registry.settle_status(first_status)
     assert first not in registry and registry.get(second) is second_dispatch
 
-    idle = {}
+    idle = QueueStatusPoll.capture([], None)
     waiting, = registry.observe(idle, (), set())
     assert waiting.disposition is QueueDisposition.COMPLETION_UNPROVEN
     assert registry.settle_status(waiting) and second in registry
@@ -46,6 +45,29 @@ def test_queue_status_is_pair_scoped_and_fast_completion_is_consumed_once():
     assert completed.disposition is QueueDisposition.IDLE_COMPLETION
     assert registry.settle_status(completed) and not registry.settle_status(completed)
     assert not registry
+
+
+def test_filtered_poll_keeps_raw_pair_membership_separate_from_running_authority():
+    registry = QueueDispatchRegistry()
+    file_id, dispatch = _admit(registry, "pair-a")
+    peer_id, peer = _admit(registry, "pair-b")
+    running = _status(dispatch, LftpJobStatus.State.RUNNING)
+    held = _status(dispatch, LftpJobStatus.State.QUEUED)
+    peer_running = _status(peer, LftpJobStatus.State.RUNNING)
+    raw = [running, held, peer_running]
+    poll = QueueStatusPoll.capture([running], raw)
+    observed, other = registry.observe(poll, (), set(), recovering={file_id, peer_id})
+    assert observed.disposition is QueueDisposition.RUNNING
+    assert (observed.membership_status, observed.membership_count, observed.startup_status) == (held, 2, None)
+    assert other.disposition is QueueDisposition.OTHER_ACTIVE_WORK
+    assert (other.membership_status, other.membership_count, other.startup_status) == (peer_running, 1, None)
+
+    unique = [running, peer_running]
+    shared = QueueStatusPoll.capture(unique, unique)
+    observed, other = registry.observe(shared, (), set(), recovering={file_id})
+    assert shared.operational is shared.membership
+    assert (observed.membership_status, observed.membership_count, observed.startup_status) == (running, 1, running)
+    assert other.startup_status is None
 
 
 def test_missing_receipt_retires_only_in_its_selected_model_scope():
@@ -68,7 +90,7 @@ def test_missing_receipt_retires_only_in_its_selected_model_scope():
 def test_late_status_or_failure_cannot_retire_a_replacement_attempt():
     registry = QueueDispatchRegistry()
     file_id, previous = _admit(registry, "pair-a")
-    running = status_rows_by_file_id([_status(previous, LftpJobStatus.State.RUNNING)])
+    running = QueueStatusPoll.capture([_status(previous, LftpJobStatus.State.RUNNING)], None)
     outdated, = registry.observe(running, (), None)
     assert registry.detach(file_id) is previous
     stop_sequence = registry.next_sequence(file_id)
@@ -90,7 +112,7 @@ def test_idle_status_does_not_consume_a_working_or_rejected_receipt_as_completio
     file_id, dispatch = _admit(registry, "pair-a")
     future = Future()
     operation = LftpOperation("queue", future, file_id, dispatch.operation_sequence)
-    idle = {}
+    idle = QueueStatusPoll.capture([], None)
     waiting, = registry.observe(idle, [operation], {file_id})
     assert waiting.disposition is QueueDisposition.FUTURE_PENDING
     assert registry.settle_status(waiting) and file_id in registry
@@ -100,6 +122,28 @@ def test_idle_status_does_not_consume_a_working_or_rejected_receipt_as_completio
     assert rejected.disposition is QueueDisposition.FUTURE_REJECTED
     assert registry.settle_status(rejected) and not registry.settle_status(rejected)
     assert not registry
+
+
+def test_idle_status_cannot_use_an_explicitly_mismatched_native_receipt():
+    registry = QueueDispatchRegistry()
+    file_id, dispatch = _admit(registry, "pair-a")
+    outdated = PendingQueueDispatch(0, dispatch.name, dispatch.path_pair_id, operation_sequence=dispatch.operation_sequence)
+    rejected = Future()
+    rejected.set_result(False)
+    other = LftpOperation("queue", rejected, file_id, dispatch.operation_sequence, outdated)
+    idle = QueueStatusPoll.capture([], None)
+    observed, = registry.observe(idle, [other], set())
+    assert observed.disposition is QueueDisposition.COMPLETION_UNPROVEN
+    assert registry.settle_status(observed) and registry[file_id] is dispatch
+
+    pending = Future()
+    exact = LftpOperation("queue", pending, file_id, dispatch.operation_sequence, dispatch)
+    observed, = registry.observe(idle, [exact, other], {file_id})
+    assert observed.disposition is QueueDisposition.FUTURE_PENDING
+    pending.set_result(False)
+    observed, = registry.observe(idle, [exact, other], {file_id})
+    assert observed.disposition is QueueDisposition.FUTURE_REJECTED
+    assert registry.settle_status(observed) and file_id not in registry
 
 
 def test_failed_stop_can_restore_the_exact_attempt_and_consume_only_its_failed_predecessor():
@@ -124,7 +168,7 @@ def test_restored_queue_requires_status_observed_after_stop_advanced_the_revisio
     registry = QueueDispatchRegistry()
     peer_id, peer = _admit(registry, "pair-b")
     file_id, dispatch = _admit(registry, "pair-a")
-    running = status_rows_by_file_id([_status(owner, LftpJobStatus.State.RUNNING) for owner in (peer, dispatch)])
+    running = QueueStatusPoll.capture([_status(owner, LftpJobStatus.State.RUNNING) for owner in (peer, dispatch)], None)
     observations = registry.observe(running, (), None)
     assert registry.settle_status(next(observations))
     assert peer_id not in registry

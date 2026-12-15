@@ -54,6 +54,7 @@ from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll, 
 from controller.local_library_inventory import count_regular_files
 from controller.private_move_copy import PrivateMoveCopy
 from controller.queue_admission import QueueCollisionObservation, QueueStagingPlan
+from controller.queue_status_reconciliation import QueueStatusPoll
 from controller.queue_dispatch_registry import (
     PendingFinalFolderQueue, QueueDispatchRegistry,
 )
@@ -2292,7 +2293,7 @@ class TestController(unittest.TestCase):
         prior = PendingQueueDispatch(0.0, "movie.mkv", operation_sequence=registry.next_sequence(file_id))
         registry.admit(file_id, prior)
         running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, prior.name, "")
-        old_status, = registry.observe({file_id: [running]}, (), None)
+        old_status, = registry.observe(QueueStatusPoll.capture([running], None), (), None)
 
         self.assertIs(registry.detach(file_id), prior)
         callback = MagicMock()
