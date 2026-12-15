@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+from controller.delete.auto_purge import AutoPurgeCandidates
 from controller.pending_completion import PendingCompletions
 from controller.pair_work import PairWork
 from controller.root_move_retries import RootMoveRetries
@@ -36,7 +37,7 @@ class TestMemoryOwnershipCensus(unittest.TestCase):
         self.controller._pair_work = PairWork()
         self.controller._root_retries = RootMoveRetries()
         self.controller._Controller__malformed_status_only_file_ids = set()
-        self.controller._Controller__pending_auto_purge_file_ids = set()
+        self.controller._auto_purge = AutoPurgeCandidates()
 
     def test_enabled_census_is_numeric_safe_and_dedupes_cached_live_model(self):
         root = ModelFile("sensitive-model-name", True)

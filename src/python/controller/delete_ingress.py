@@ -51,6 +51,7 @@ class LocalDeletePreparation:
 class AutoPurgeRequest:
     modified_at: datetime | None
     rescan: Callable[[], None]
+    pair: str | None = None
 
 
 def decide_delete_admission(

@@ -4,6 +4,7 @@ import builtins
 import importlib.util
 import unittest
 import logging
+from controller.delete.auto_purge import AutoPurgeCandidates
 from controller.pending_completion import PendingCompletions
 from controller.transfer_settings import TransferSettings
 from controller.pair_work import PairWork
@@ -6736,7 +6737,7 @@ class TestModelUpdater(unittest.TestCase):
             _pending_completions=PendingCompletions(),
             _Controller__prev_downloading_file_names=set(),
             _Controller__malformed_status_only_file_ids=set(),
-            _Controller__pending_auto_purge_file_ids=set(),
+            _auto_purge=AutoPurgeCandidates(),
             _lftp_status=LftpStatusState(),
             _Controller__active_downloading_file_names=[],
             _Controller__active_extracting_file_names=[],
@@ -21400,7 +21401,7 @@ class TestModelUpdater(unittest.TestCase):
             _pending_completions=PendingCompletions(),
             _Controller__prev_downloading_file_names=set(),
             _Controller__malformed_status_only_file_ids=set(),
-            _Controller__pending_auto_purge_file_ids=set(),
+            _auto_purge=AutoPurgeCandidates(),
             _lftp_status=LftpStatusState(),
             _Controller__active_downloading_file_names=[],
             _Controller__active_extracting_file_names=[],
@@ -21515,7 +21516,7 @@ class TestModelUpdater(unittest.TestCase):
             _pending_completions=PendingCompletions(),
             _Controller__prev_downloading_file_names=set(),
             _Controller__malformed_status_only_file_ids=set(),
-            _Controller__pending_auto_purge_file_ids=set(),
+            _auto_purge=AutoPurgeCandidates(),
             _lftp_status=LftpStatusState(),
             _Controller__active_downloading_file_names=[],
             _Controller__active_extracting_file_names=[],

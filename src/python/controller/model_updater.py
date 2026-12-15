@@ -97,6 +97,7 @@ from .retirement_trace import Outcome as RetirementOutcome
 from .root_move_retries import RootMoveRetries
 from .archive_trace import ArchiveTrace
 from .child_reconciliation import ChildReconciliation
+from .delete.auto_purge import AutoPurgeCandidates
 from .completion_trace import CompletionTrace
 from .child_trace import ChildTrace, ChildTraceHistory
 from .stage_publication import request_final_move_scan
@@ -5180,8 +5181,8 @@ class ModelUpdater:
 
         if not hasattr(controller, "_Controller__malformed_status_only_file_ids"):
             controller._Controller__malformed_status_only_file_ids = set()
-        if not hasattr(controller, "_Controller__pending_auto_purge_file_ids"):
-            controller._Controller__pending_auto_purge_file_ids = set()
+        if not hasattr(controller, "_auto_purge"):
+            controller._auto_purge = AutoPurgeCandidates()
         if not hasattr(controller, "_Controller__prev_downloading_file_names"):
             controller._Controller__prev_downloading_file_names = set()
         controller._final_moves.awaiting_scan.intersection_update(persist.final_move_succeeded_file_names)
@@ -6888,7 +6889,6 @@ class ModelUpdater:
         # Build the new model, if needed.
         if isinstance(joint_reconciler, JointScanReconciler):
             _retire_failed_local_scan_absences(controller, latest_local_scan, model_builder, joint_reconciler)
-        auto_purge_candidate_ids: set[str] = set()
         # Result-dependent remote lifecycle work must only run on a tick that
         # actually delivered a remote result.  Accumulator state can remain
         # final across no-event ticks, but there is no timestamp/files payload
@@ -9269,17 +9269,9 @@ class ModelUpdater:
                     if route is not None:
                         run_reserved_automatic_move(pending_file, route, quiet=True)
 
-                for diff in model_diff:
-                    new_file = getattr(diff, "new_file", None)
-                    if (
-                        diff.change in (ModelDiff.Change.ADDED, ModelDiff.Change.UPDATED)
-                        and new_file is not None
-                        and controller._Controller__should_auto_purge_local_file(new_file)
-                    ):
-                        if new_file.path_pair_id in remote_auto_purge_path_pair_ids:
-                            auto_purge_candidate_ids.add(new_file.file_id)
-                        else:
-                            controller._Controller__pending_auto_purge_file_ids.add(new_file.file_id)
+                if model_diff:
+                    controller._auto_purge.observe(model_diff, controller._Controller__should_auto_purge_local_file)
+
 
                 # Prune the extracted files list of any files that were deleted locally.
                 # This prevents these files from going to EXTRACTED state if they are re-downloaded.
@@ -9494,33 +9486,18 @@ class ModelUpdater:
                     )
                     model_builder.request_rebuild()
 
-        if remote_auto_purge_reconciliation_healthy and controller._Controller__pending_auto_purge_file_ids:
-            pending_auto_purge_candidates: set[str] = set()
-            for file_id in list(controller._Controller__pending_auto_purge_file_ids):
-                try:
-                    file = model.get_file(file_id)
-                except ModelError:
-                    controller._Controller__pending_auto_purge_file_ids.discard(file_id)
-                    continue
-                if file.path_pair_id not in remote_auto_purge_path_pair_ids:
-                    continue
-                if controller._Controller__should_auto_purge_local_file(file):
-                    pending_auto_purge_candidates.add(file_id)
-                else:
-                    controller._Controller__pending_auto_purge_file_ids.discard(file_id)
-            auto_purge_candidate_ids.update(pending_auto_purge_candidates)
-            controller._Controller__pending_auto_purge_file_ids.difference_update(auto_purge_candidate_ids)
-
-        for file_id in auto_purge_candidate_ids:
-            file = model.get_file(file_id)
-            controller._Controller__queue_delete_local_process(
-                file,
-                lambda path_pair_id=file.path_pair_id: (
-                    force_scan_with_caller(controller._Controller__local_scan_process, caller="auto_purge")
-                    if path_pair_id is None
-                    else force_scan_with_caller(controller._Controller__local_scan_process, path_pair_id, caller="auto_purge")
-                ),
-            )
+        if controller._auto_purge and remote_auto_purge_path_pair_ids:
+            for file in controller._auto_purge.ready(
+                    remote_auto_purge_path_pair_ids, model.get_file, controller._Controller__should_auto_purge_local_file,
+            ):
+                controller._Controller__queue_delete_local_process(
+                    file,
+                    lambda path_pair_id=file.path_pair_id: (
+                        force_scan_with_caller(controller._Controller__local_scan_process, caller="auto_purge")
+                        if path_pair_id is None
+                        else force_scan_with_caller(controller._Controller__local_scan_process, path_pair_id, caller="auto_purge")
+                    ),
+                )
 
         # Update the controller status.
         if latest_remote_scan is not None:

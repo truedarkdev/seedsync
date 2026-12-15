@@ -227,6 +227,7 @@ from .controller_persist import ControllerPersist, FolderIntentWrite
 from .folder_write_lifecycle import FolderWriteKind, FolderWriteResult, FolderWrites
 from .model_summary import ModelProgressPresentation, model_record_visible_state
 from .delete import DeleteRemoteProcess
+from .delete.auto_purge import AutoPurgeCandidates, eligible_for_purge
 from .delete.delete_plan import LocalDeleteMode, LocalDeleteProof, LocalDeleteScope
 from system import SystemFile
 from scan_fs import stream_root_fingerprint
@@ -357,7 +358,7 @@ class Controller:
     _root_retries: RootMoveRetries
     __move_attempt_reservations: dict[str, object]
     __malformed_status_only_file_ids: set[str]
-    __pending_auto_purge_file_ids: set[str]
+    _auto_purge: AutoPurgeCandidates
     _lftp_status: LftpStatusState
     __command_processes: CommandProcesses
     _download_starts: DownloadStartLifecycle
@@ -387,7 +388,6 @@ class Controller:
     __copy_ownership: Optional[MoveCopyOwnership] = None
     _Controller__move_attempt_reservations: dict[str, object]
     _Controller__malformed_status_only_file_ids: set[str]
-    _Controller__pending_auto_purge_file_ids: set[str]
     _Controller__startup_recovery_done: bool
     _Controller__startup_recovered_path_pair_ids: set[Optional[str]]
     _Controller__model_lock: RLock
@@ -703,7 +703,7 @@ class Controller:
         self.__move_attempt_reservations = {}
         self.__move_attempt_lock = Lock()
         self.__malformed_status_only_file_ids = set()
-        self.__pending_auto_purge_file_ids = set()
+        self._auto_purge = AutoPurgeCandidates()
         # Diagnostic-only lineage for the current PTY status poll.
         self._poll_trace = PollTrace()
         self.__child_resumes = ChildResumeOwner()
@@ -2181,7 +2181,7 @@ class Controller:
                            if ignored_move_attempt is None or owner is not ignored_move_attempt}
             pending_ids.update(file_id for file_id in self._root_retries.deferred
                                if file_id != ignored_deferred_move_file_id)
-            pending_ids.update(self.__pending_auto_purge_file_ids)
+            pending_ids.update(self._auto_purge.pending(pair_id))
         file_ids.update(file_id for file_id in pending_ids if pair_path(file_id, pair_id) is not None)
         for status in self._lftp_status.rows or []:
             if getattr(status, "path_pair_id", None) == pair_id and getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
@@ -3151,7 +3151,7 @@ class Controller:
         if admission is not None and admission.kind is not DeleteAdmissionKind.ENQUEUE:
             if command.auto_purge is not None and admission.kind is DeleteAdmissionKind.BACKLOG_FULL:
                 # The next healthy scan may retry this background candidate.
-                self.__pending_auto_purge_file_ids.add(command.delete_identity)
+                self._auto_purge.defer(command.auto_purge.pair, command.delete_identity)
             self.__publish_delete_ingress_decision(command, admission)
             return
 
@@ -5567,21 +5567,14 @@ class Controller:
         return self.__auto_purge_eligible(file) and not self.__has_pending_delete_local_command(file.file_id)
 
     def __auto_purge_eligible(self, file: ModelFile) -> bool:
-        if file.is_dir or file.remote_size is not None or file.local_size != 0:
-            return False
-        if file.state != ModelFile.State.DEFAULT:
-            return False
-        if self.__is_previously_downloaded(file.full_path, file.path_pair_id) or \
-                self.__is_explicitly_stopped(file.full_path, file.path_pair_id):
-            return False
-        if file.file_id in self.__persist.extracted_file_names:
-            return False
-        return True
+        return eligible_for_purge(
+            file, self.__is_previously_downloaded, self.__is_explicitly_stopped, self.__persist.extracted_file_names,
+        )
 
     def __queue_delete_local_process(self, file: ModelFile, post_callback: Callable[[], None]) -> None:
         # ModelUpdater supplies the authoritative candidate and its rescan.
         command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id, origin="auto_purge")
-        command.auto_purge = AutoPurgeRequest(file.local_modified_timestamp, post_callback)
+        command.auto_purge = AutoPurgeRequest(file.local_modified_timestamp, post_callback, file.path_pair_id)
         command.lifecycle_token = self.remote_delete_lifecycle_token(file)
         self.queue_command(command)
 
@@ -6765,6 +6758,7 @@ class Controller:
         if auto_purge is not None:
             pair = self.__get_path_pair(file.path_pair_id)
             if (not self.__auto_purge_eligible(file) or file.local_modified_timestamp != auto_purge.modified_at
+                    or file.path_pair_id != auto_purge.pair
                     or self.__path_pair_refresh_requested or command.lifecycle_token != self.remote_delete_lifecycle_token(file)
                     or (file.path_pair_id is not None and (pair is None or not getattr(pair, "enabled", True)))):
                 fail(command, "Auto-purge no longer has current local and remote authority", 409, file)
@@ -6774,7 +6768,7 @@ class Controller:
                 else file.path_pair_id in self.__reconciled_remote_path_pair_ids
             )
             if not remote_covered:
-                self.__pending_auto_purge_file_ids.add(file_id)
+                self._auto_purge.defer(file.path_pair_id, file_id)
                 fail(command, "Auto-purge is waiting for remote reconciliation", 409, file)
                 return
         busy = self.__local_delete_overlaps_transfer(file)
@@ -7797,7 +7791,7 @@ class Controller:
         with self.__move_attempt_lock:
             move_reservations = set(self.__move_attempt_reservations)
             deferred_moves = set(self._root_retries.deferred)
-            pending_auto_purge = set(self.__pending_auto_purge_file_ids)
+            pending_auto_purge = self._auto_purge.snapshot()
         pair_busy = self.__path_pair_busy_file_ids_locked(
             pair_id, file_id, pending_completion_scope=file.full_path if pair_id is not None else None,
         )
@@ -7945,7 +7939,7 @@ class Controller:
                     snapshot_container("controller_move_retries", self._root_retries.due),
                     snapshot_container("controller_deferred_moves", self._root_retries.deferred),
                     snapshot_container("controller_malformed_status_only", getattr(self, "_Controller__malformed_status_only_file_ids", None)),
-                    snapshot_container("controller_pending_auto_purge", getattr(self, "_Controller__pending_auto_purge_file_ids", None)),
+                    snapshot_container("controller_pending_auto_purge", self._auto_purge.snapshot()),
                 ]
         return tuple(roots)
 

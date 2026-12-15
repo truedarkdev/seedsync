@@ -4,6 +4,7 @@ import errno
 import os
 import json
 import logging
+from controller.delete.auto_purge import AutoPurgeCandidates
 from controller.pending_completion import PendingCompletions
 from controller.transfer_settings import TransferSettings
 from controller.pair_work import PairWork
@@ -180,7 +181,7 @@ class TestController(unittest.TestCase):
         self.controller._root_retries = RootMoveRetries()
         self.controller._Controller__move_attempt_reservations = {}
         self.controller._Controller__move_attempt_lock = Lock()
-        self.controller._Controller__pending_auto_purge_file_ids = set()
+        self.controller._auto_purge = AutoPurgeCandidates()
         self.controller._Controller__context = MagicMock()
         self.controller._Controller__context.status.controller = MagicMock()
         self.controller._Controller__context.status.server = SimpleNamespace(up=True, error_msg=None)
@@ -8897,12 +8898,12 @@ class TestController(unittest.TestCase):
 
         with patch("controller.command_cleanup.DeleteLocalProcess") as delete_local_process:
             self.controller._Controller__update_model()
-            self.assertEqual({file.file_id}, self.controller._Controller__pending_auto_purge_file_ids)
+            self.assertEqual({file.file_id}, self.controller._auto_purge.snapshot())
 
             self.controller._Controller__model_builder.has_changes.return_value = False
             self.controller._Controller__update_model()
             delete_local_process.assert_not_called()
-            self.assertEqual({file.file_id}, self.controller._Controller__pending_auto_purge_file_ids)
+            self.assertEqual({file.file_id}, self.controller._auto_purge.snapshot())
 
             self.controller._Controller__update_model()
             delete_local_process.assert_not_called()
@@ -8910,7 +8911,7 @@ class TestController(unittest.TestCase):
 
         self._assert_auto_purge_process(delete_local_process, selected)
         delete_local_process.return_value.start.assert_called_once_with()
-        self.assertEqual(set(), self.controller._Controller__pending_auto_purge_file_ids)
+        self.assertEqual(set(), self.controller._auto_purge.snapshot())
 
     def _zero_byte_auto_purge_path(self, file):
         fixture = tempfile.TemporaryDirectory()
@@ -8985,7 +8986,7 @@ class TestController(unittest.TestCase):
                 self.assertEqual(b"", selected.read_bytes())
                 self.assertEqual(set(), controller._Controller__persist.stopped_file_names)
                 if action == "remote_unknown":
-                    self.assertIn(file.file_id, controller._Controller__pending_auto_purge_file_ids)
+                    self.assertIn(file.file_id, controller._auto_purge.snapshot())
 
     def test_update_model_skips_auto_purge_for_tracked_zero_byte_local_only_file(self):
         file = ModelFile("stale", False)
