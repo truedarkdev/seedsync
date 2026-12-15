@@ -1,6 +1,8 @@
 """Child rendering through scoped status and the normal ModelBuilder."""
 
 import os
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -146,3 +148,102 @@ def test_nonempty_scanner_file_still_exposes_invalid_child_shape():
 
     with pytest.raises(TypeError, match="Cannot add child to a non-directory"):
         builder.build_model()
+
+
+@pytest.mark.parametrize("diagnostics", ("off", "on", "failing"))
+def test_nested_counters_roll_up_until_exact_directory_owner_across_rebuilds(diagnostics):
+    def sources(pair, *, local=False):
+        leaf_size = 2 if local else 100
+        scan_size = 11 if local else 100
+        root = SystemFile("bundle", leaf_size * 2 + scan_size + (0 if local else 100), True)
+        root.path_pair_id = pair
+        nested = SystemFile("nested", root.size, True)
+        owned = SystemFile("owned", leaf_size, True)
+        root.add_child(nested)
+        nested.add_child(owned)
+        owned.add_child(SystemFile("inner.bin", leaf_size))
+        nested.add_child(SystemFile("active.bin", leaf_size))
+        nested.add_child(SystemFile("scanned.bin", scan_size))
+        if not local:
+            nested.add_child(SystemFile("remote-only.bin", 100))
+        return root
+
+    def status(pair, job_id, root_bytes, active_bytes, inner_bytes):
+        mirror = CountingMirror(pair, job_id, [
+            ("nested/owned", leaf_status(0)),
+            ("nested/owned/inner.bin", leaf_status(inner_bytes)),
+            ("nested/active.bin", leaf_status(active_bytes)),
+            ("nested/remote-only.bin", leaf_status(72)),
+        ])
+        mirror.total_transfer_state = (
+            LftpJobStatus.TransferState(None, None, None, None, None)
+            if root_bytes is None else leaf_status(root_bytes, 400)
+        )
+        return mirror
+
+    def published_bytes(model, pair):
+        root = model.get_file(file_id(pair, "bundle"))
+        nested, = root.get_children()
+        children = {row.name: row for row in nested.iter_children()}
+        inner, = children["owned"].get_children()
+        assert inner.state == ModelFile.State.DOWNLOADING
+        assert children["active.bin"].state == ModelFile.State.DOWNLOADING
+        return (root.transferred_size, nested.transferred_size, children["owned"].transferred_size,
+                inner.transferred_size, children["remote-only.bin"].transferred_size)
+
+    def assert_trace(tracer, active_bytes, inner_bytes, root_bytes):
+        observations = [call.args[1:] for call in tracer.record_numeric.call_args_list]
+        tracer.record_numeric.reset_mock()
+        if diagnostics == "off":
+            assert not observations
+            return
+        leaves = [data for phase, data in observations if phase == "builder_leaf"]
+        assert {leaf["selected_bytes"] for leaf in leaves} == {active_bytes, inner_bytes, 11, 72}
+        totals = {"live_descendant_bytes": 0, "nonlive_descendant_bytes": 0, "blocked_descendant_bytes": 0}
+        direct = 0
+        for leaf in leaves:
+            amount = leaf["selected_bytes"]
+            if amount in (active_bytes, 11):
+                direct += amount
+                if root_bytes is not None:
+                    totals["blocked_descendant_bytes"] += amount
+                elif amount == active_bytes:
+                    totals["live_descendant_bytes"] += amount
+                else:
+                    totals["nonlive_descendant_bytes"] += amount
+            assert leaf["ancestor_bytes"] == (0 if amount == inner_bytes else direct)
+            assert {key: leaf[key] for key in totals} == totals
+        root, = (data for phase, data in observations if phase == "builder")
+        assert root["live_root_bytes"] == root_bytes
+        assert {key: root[key] for key in totals} == totals
+
+    selected, peer = "pair-selected", "pair-peer"
+    builder = ModelBuilder()
+    observe_error = RuntimeError("diagnostic failure") if diagnostics == "failing" else None
+    tracer = SimpleNamespace(select_numeric_subject=Mock(), record_numeric=Mock(side_effect=observe_error))
+    builder.set_numeric_progress_trace(tracer)
+    if diagnostics != "off":
+        builder.set_stop_resume_trace_breadcrumb(SimpleNamespace(
+            is_effectively_enabled=lambda category, level: category == "scan.authority",
+            record=Mock(side_effect=observe_error),
+        ))
+    target_ids = (file_id(selected, "bundle"),)
+    builder.set_remote_files([sources(selected), sources(peer)])
+    builder.set_local_files([sources(selected, local=True), sources(peer, local=True)])
+    first_selected = status(selected, 7, None, 23, 8)
+    peer_status = status(peer, 7, None, 62, 18)
+    builder.set_lftp_statuses([first_selected, peer_status])
+
+    first = builder.build_model(diagnostic_target_root_ids=target_ids)
+    assert published_bytes(first, selected) == (34, 34, 0, 8, 72)
+    assert published_bytes(first, peer) == (73, 73, 0, 18, 72)
+    assert_trace(tracer, 23, 8, None)
+    assert builder.build_model() is first
+
+    replacement = status(selected, 8, 4, 33, 9)
+    builder.set_lftp_statuses([replacement, peer_status])
+    refreshed = builder.build_model(diagnostic_target_root_ids=target_ids)
+    assert published_bytes(refreshed, selected) == (4, 44, 0, 9, 72)
+    assert published_bytes(refreshed, peer) == (73, 73, 0, 18, 72)
+    assert published_bytes(first, selected) == (34, 34, 0, 8, 72)
+    assert_trace(tracer, 33, 9, 4)

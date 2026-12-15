@@ -338,14 +338,16 @@ class InputArbitrationWitness:
     def omit_leaves(self, count: int) -> None:
         self._leaf_omissions += count
 
-    def record_leaf(self, root: RootInputWitness, remote: SystemFile, row: RenderedInput) -> None:
+    def record_leaf(self, root: RootInputWitness, remote: SystemFile, row: RenderedInput, *,
+                    ancestor_bytes: int | None = None) -> None:
+        """Record the leaf and its parent's byte counter at this observation."""
         if not self.has_leaf_slots:
             self.omit_leaves(1)
             return
         self._leaf_rows += 1
         try:
             file_id = row.file_id
-            self._record_numeric(root, row, file_id, "builder_leaf")
+            self._record_numeric(root, row, file_id, "builder_leaf", ancestor_bytes=ancestor_bytes)
             candidate = self._split_facts.pop((root.file_id, id(remote)), None)
             details = {"schema": _SCHEMA, **(root.context() if candidate is None else {"root_id": root.digest}),
                        "phase": "remote_leaf_fill", "subject_kind": "remote_leaf",
@@ -366,13 +368,15 @@ class InputArbitrationWitness:
         return {"filled_local_present": row.local_present, "filled_remote_present": row.remote_present,
                 "filled_local_size": row.local_size, "filled_remote_size": row.remote_size}
 
-    def _record_numeric(self, root: RootInputWitness, row: RenderedInput, file_id: str, phase: str) -> None:
+    def _record_numeric(self, root: RootInputWitness, row: RenderedInput, file_id: str, phase: str, *,
+                        ancestor_bytes: int | None = None) -> None:
         telemetry = self._telemetry
         if telemetry.numeric is None or root.credit is None:
             return
         try:
             raw = getattr(telemetry.status(file_id), "total_transfer_state", None)
-            parent = row.parent
+            if ancestor_bytes is None and (parent := row.parent) is not None:
+                ancestor_bytes = parent.transferred_size
             cycle = telemetry.cycle
             telemetry.numeric.record_numeric(root.digest, phase, {
                 **cycle.get("input_provenance", {}),
@@ -380,7 +384,7 @@ class InputArbitrationWitness:
                 "builder_cache_present": telemetry.cache_present,
                 "status_bytes": getattr(raw, "size_local", None), "status_total": getattr(raw, "size_remote", None),
                 "selected_bytes": row.transferred_size, "local_bytes": row.local_size, "remote_bytes": row.remote_size,
-                "ancestor_bytes": parent.transferred_size if parent is not None else None,
+                "ancestor_bytes": ancestor_bytes,
                 "poll_correlation": cycle.get("lftp_poll_correlation"),
                 "status_source": cycle.get("lftp_status_source"),
                 "status_fresh": cycle.get("lftp_status_fresh"),

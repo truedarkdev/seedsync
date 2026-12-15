@@ -60,6 +60,7 @@ from .archive_trace import ArchiveTrace
 from .child_transfer_projection import (
     RootChildTransferIndex, canonical_child_status_eligible, select_child_live_status, select_child_rendering,
 )
+from .directory_transfer_credit import DirectoryTransferRollup
 from .effective_local_source import (
     RetainedSourceEvidence, SplitLeafObserver, SplitSourceEvidence,
     effective_local_covers_completion, has_staging_collision_descendant, has_staging_descendant,
@@ -77,7 +78,7 @@ from .file_state_policy import (
     stage_completion_eligible, terminal_state,
 )
 from .input_arbitration_witness import (
-    InputArbitrationWitness, InputWitnessSources, InputWitnessTelemetry, NumericInputCredit, RootInputWitness,
+    InputArbitrationWitness, InputWitnessSources, InputWitnessTelemetry, RootInputWitness,
 )
 from .local_library_inventory import LocalInventory, LocalLibraryInventory
 from .mirror_final_credit import MirrorFinalCredit
@@ -152,6 +153,11 @@ class _BuiltRootFile:
 class _RenderedChildren(NamedTuple):
     completion: LeafCompletion
     inherited_remote_queued_count: Optional[int]
+
+
+class _RenderedTransfer(NamedTuple):
+    owns_counter: bool
+    leaf_bytes: int | None
 
 
 @dataclass(frozen=True)
@@ -6763,7 +6769,6 @@ class ModelBuilder:
         # memo local so source trees and their derived facts never cross a
         # model generation or an active/authoritative partial builder.
         build_local_predicate_cache: dict[tuple[object, ...], bool] = {}
-        live_transferred_file_ids: set[str] = set()
         # Model publication is a high-volume diagnostic. Snapshot its explicit
         # opt-in once so a disabled build does not enter per-node trace code.
         model_publication_trace_enabled = self.__is_model_publication_trace_enabled()
@@ -6898,19 +6903,17 @@ class ModelBuilder:
                 is_stopped,
                 observation,
             )
-            self.__fill_model_file(
+            root_transfer = self.__fill_model_file(
                 model_file,
                 remote,
                 local,
                 current_transfer_state or recent_transfer_state or retained_transfer_state,
-                live_transferred_file_ids,
                 live_observation=observation if current_transfer_state is not None else None,
                 file_id=file_id,
                 build_local_predicate_cache=build_local_predicate_cache,
-                numeric_credit=input_credit,
             )
             if input_credit is not None:
-                input_credit.live = file_id in live_transferred_file_ids
+                input_credit.live = root_transfer.owns_counter
                 input_credit.root_bytes = model_file.transferred_size if input_credit.live else None
             rendered_children = self.__build_children(
                 model_file,
@@ -6918,7 +6921,7 @@ class ModelBuilder:
                 local,
                 status,
                 root_seen_file_ids,
-                live_transferred_file_ids,
+                root_transfer.owns_counter,
                 build_local_predicate_cache,
                 root_file_id=file_id,
                 input_witness=input_witness,
@@ -7340,7 +7343,7 @@ class ModelBuilder:
         local: Optional[SystemFile],
         status: Optional[LftpJobStatus],
         seen_file_ids: Set[str],
-        live_transferred_file_ids: Set[str],
+        root_owns_counter: bool,
         build_local_predicate_cache: Optional[dict[tuple[object, ...], bool]] = None,
         root_file_id: Optional[str] = None,
         input_witness: InputArbitrationWitness | None = None,
@@ -7350,9 +7353,11 @@ class ModelBuilder:
         # Each frontier row has already been rendered. Root status, sources,
         # and Stop admission are fixed for the duration of this traversal.
         frontier: deque[tuple[
-            Optional[SystemFile], Optional[SystemFile], ModelFile, bool, str, str, tuple[str, ...]
+            Optional[SystemFile], Optional[SystemFile], ModelFile, bool, str, int
         ]] = deque()
         input_credit = root_witness.credit if root_witness is not None else None
+        directory_rollup = None
+        directory_rows: list[ModelFile] = []
         omitted_input_leaves = 0
         trace_arbitration = self.__is_stop_resume_trace_enabled()
         inherited_remote_queued_child_count = 0
@@ -7373,17 +7378,21 @@ class ModelBuilder:
                 root_transfers = RootChildTransferIndex(status)
             frontier.append((
                 remote, local, root_model_file, bool(getattr(local, "has_staging_collision", False)),
-                _root_full_path, _root_file_id, (),
+                _root_full_path, 0,
             ))
         while frontier:
             (
                 _remote, _local, _model_file, _ancestor_has_staging_collision,
-                _model_full_path, _model_file_id, _ancestor_file_ids,
+                _model_full_path, _directory_index,
             ) = frontier.popleft()
-            child_ancestors = (_model_file_id,) + _ancestor_file_ids
             _remote_children: dict[str, SystemFile] = {sf.name: sf for sf in _remote.iter_children()} if _remote else {}
             _local_children: dict[str, SystemFile] = {sf.name: sf for sf in _local.iter_children()} if _local else {}
             child_names = set(_remote_children).union(_local_children)
+            if not child_names:
+                continue
+            if directory_rollup is None:
+                directory_rollup = DirectoryTransferRollup(root_owns_counter=root_owns_counter)
+                directory_rows.append(root_model_file)
             # The union establishes ordinary string equality on a fresh parent.
             # Other name types still use ModelFile's existing equality check.
             verified_unique = _model_file.child_count == 0 and all(type(name) is str for name in child_names)
@@ -7473,18 +7482,22 @@ class ModelBuilder:
                         if observation.raw.size_local == 0 else 0,
                     )
                 # fill the rest
-                self.__fill_model_file(
+                transfer = self.__fill_model_file(
                     _child_model_file,
                     _remote_child,
                     _local_child,
                     _child_current_transfer_state or _child_recent_transfer_state,
-                    live_transferred_file_ids,
                     live_observation=observation,
                     file_id=_child_file_id,
-                    ancestor_file_ids=child_ancestors,
+                    is_child=True,
                     build_local_predicate_cache=build_local_predicate_cache,
-                    numeric_credit=input_credit,
                 )
+                if transfer.leaf_bytes is not None:
+                    reaches_root = directory_rollup.credit_leaf(_directory_index, transfer.leaf_bytes)
+                    if input_credit is not None and reaches_root:
+                        input_credit.descendant(
+                            _root_file_id, transfer.leaf_bytes, transfer.owns_counter, root_owns_counter,
+                        )
                 # A successful child finalization persists an exact child
                 # identity before its staging entry is retired.  The raw
                 # child view can subsequently contain only the active
@@ -7518,7 +7531,12 @@ class ModelBuilder:
                 )
                 if input_witness is not None and _remote_child is not None and not _remote_child.is_dir:
                     if root_witness is not None and input_witness.has_leaf_slots:
-                        input_witness.record_leaf(root_witness, _remote_child, _child_model_file)
+                        # This parent is still rendering its direct children. Their credit is already
+                        # known, while contributions from deeper directories have yet to be visited.
+                        input_witness.record_leaf(
+                            root_witness, _remote_child, _child_model_file,
+                            ancestor_bytes=directory_rollup.direct_bytes(_directory_index),
+                        )
                     else:
                         omitted_input_leaves += 1
                 if trace_arbitration:
@@ -7559,12 +7577,18 @@ class ModelBuilder:
                         )
                 if (_remote_child is not None and _remote_child.has_children) or \
                         (_local_child is not None and _local_child.has_children):
+                    child_index = directory_rollup.add_directory(_directory_index, owns_counter=transfer.owns_counter)
+                    directory_rows.append(_child_model_file)
                     frontier.append((
                         _remote_child, _local_child, _child_model_file,
                         _ancestor_has_staging_collision or
                         bool(getattr(_local_child, "has_staging_collision", False)),
-                        _child_full_path, _child_file_id, child_ancestors,
+                        _child_full_path, child_index,
                     ))
+        if directory_rollup is not None:
+            for directory, amount in zip(directory_rows, directory_rollup.totals()):
+                if amount is not None:
+                    directory.transferred_size = amount
         if input_witness is not None:
             input_witness.omit_leaves(omitted_input_leaves)
         return _RenderedChildren(
@@ -7579,13 +7603,11 @@ class ModelBuilder:
         remote: Optional[SystemFile],
         local: Optional[SystemFile],
         transfer_state: Optional[_TransferState],
-        live_transferred_file_ids: Set[str],
         live_observation: LiveTransferObservation | None = None,
         file_id: Optional[str] = None,
-        ancestor_file_ids: Optional[Tuple[str, ...]] = None,
+        is_child: bool = False,
         build_local_predicate_cache: Optional[dict[tuple[object, ...], bool]] = None,
-        numeric_credit: NumericInputCredit | None = None,
-    ) -> None:
+    ) -> _RenderedTransfer:
         effective_file_id = file_id if file_id is not None else model_file.file_id
         # set local and remote sizes
         model_file.remote_present = remote is not None
@@ -7617,14 +7639,13 @@ class ModelBuilder:
                     live_observation.raw,
                     live_observation.status.id,
                     live_observation.status.type.value,
-                    resolve_root_alias=not ancestor_file_ids,
+                    resolve_root_alias=not is_child,
                 )
             download_progress = normalize_download_progress(transfer_state.percent_local)
             if download_progress is not None:
                 model_file.download_progress = download_progress
             if transfer_state.size_local is not None:
                 model_file.transferred_size = transfer_state.size_local
-                live_transferred_file_ids.add(effective_file_id)
             model_file.downloading_speed = transfer_state.speed
             model_file.eta = transfer_state.eta
 
@@ -7634,15 +7655,15 @@ class ModelBuilder:
         # like Stop even though no Stop occurred. Keep explicit Stop behavior,
         # and already-arbitrated QUEUED ownership. Queued credit remains a
         # scanned checkpoint, without live counters or completion authority.
+        owns_counter = transfer_state is not None and transfer_state.size_local is not None
+        leaf_bytes = None
         if local and remote and not (
                 transfer_state is None and getattr(local, "status_sidecar_ready", False) and
                 not model_file.explicitly_stopped and model_file.state != ModelFile.State.QUEUED
         ):
-            self.__update_transferred_size(
-                model_file, remote, local, live_transferred_file_ids,
-                ancestor_file_ids=ancestor_file_ids, numeric_credit=numeric_credit,
-                numeric_live=numeric_credit is not None and effective_file_id in live_transferred_file_ids,
-            )
+            self.__fill_scan_transferred_size(model_file, remote, local)
+            if not model_file.is_dir:
+                leaf_bytes = model_file.transferred_size
 
         # set the is_extractable flag
         self.__update_extractable_flag(model_file)
@@ -7659,6 +7680,8 @@ class ModelBuilder:
                 # Treat an unrepresentable value as unknown rather than
                 # breaking model refresh.
                 model_file.downloaded_timestamp = None
+        return _RenderedTransfer(owns_counter, leaf_bytes)
+
     def __record_remote_publication_breadcrumb(
             self, file_id: str, model_file: ModelFile, result: str, reason: str,
     ) -> None:
@@ -7715,55 +7738,16 @@ class ModelBuilder:
         return json.dumps([model_file.path_pair_id, full_path], separators=(",", ":"))
 
     @staticmethod
-    def __update_transferred_size(
-        model_file: ModelFile,
-        remote: SystemFile,
-        local: SystemFile,
-        live_transferred_file_ids: Set[str],
-        ancestor_file_ids: Optional[Tuple[str, ...]] = None,
-        numeric_credit: NumericInputCredit | None = None, numeric_live: bool = False,
-    ) -> None:
+    def __fill_scan_transferred_size(model_file: ModelFile, remote: SystemFile, local: SystemFile) -> None:
+        if model_file.transferred_size is not None:
+            return
         if model_file.is_dir:
-            if model_file.transferred_size is None:
-                # dir transferred size is updated by child files
-                model_file.transferred_size = 0
-        else:
-            if model_file.transferred_size is None:
-                if is_authoritative_local_file(local):
-                    model_file.transferred_size = min(local.size, remote.size)
-                elif model_file.state == ModelFile.State.QUEUED and local.status_sidecar_ready:
-                    # Parsed staged coverage is display credit for an already
-                    # queued leaf; it does not become final-file or live proof.
-                    model_file.transferred_size = ModelBuilder.__staged_remote_leaf_bytes(remote, local)
-
-            if model_file.transferred_size is not None:
-                # also update all parent directories
-                _parent_file = model_file.parent
-                if ancestor_file_ids is None:
-                    while _parent_file is not None:
-                        if _parent_file.file_id in live_transferred_file_ids:
-                            if numeric_credit is not None:
-                                numeric_credit.descendant(_parent_file.file_id, model_file.transferred_size, numeric_live, True)
-                            break
-                        if _parent_file.transferred_size is None:
-                            _parent_file.transferred_size = 0
-                        _parent_file.transferred_size += model_file.transferred_size
-                        if numeric_credit is not None:
-                            numeric_credit.descendant(_parent_file.file_id, model_file.transferred_size, numeric_live, False)
-                        _parent_file = _parent_file.parent
-                else:
-                    for ancestor_file_id in ancestor_file_ids:
-                        if _parent_file is None or ancestor_file_id in live_transferred_file_ids:
-                            if _parent_file is not None:
-                                if numeric_credit is not None:
-                                    numeric_credit.descendant(ancestor_file_id, model_file.transferred_size, numeric_live, True)
-                            break
-                        if _parent_file.transferred_size is None:
-                            _parent_file.transferred_size = 0
-                        _parent_file.transferred_size += model_file.transferred_size
-                        if numeric_credit is not None:
-                            numeric_credit.descendant(ancestor_file_id, model_file.transferred_size, numeric_live, False)
-                        _parent_file = _parent_file.parent
+            model_file.transferred_size = 0
+        elif is_authoritative_local_file(local):
+            model_file.transferred_size = min(local.size, remote.size)
+        elif model_file.state == ModelFile.State.QUEUED and local.status_sidecar_ready:
+            # Parsed staged coverage is display credit for an already queued leaf.
+            model_file.transferred_size = ModelBuilder.__staged_remote_leaf_bytes(remote, local)
 
     @staticmethod
     def __is_empty_staging_retirement_claim(local: SystemFile) -> bool:
