@@ -124,6 +124,7 @@ from .completion_retirement import (
 )
 from .model_builder import ModelBuilder, _AuthoritativePairBuild
 from .model_summary import model_record_visible_state
+from .pending_regular import RegularAuthority
 from .pending_completion_floor import (
     CapturedCompletionFloor,
     PendingCompletionPublication as _PendingCompletionPublication,
@@ -141,7 +142,7 @@ from .pending_completion_proof import (
 from .checkpoint_release import CheckpointSources
 from .checkpoint_ownership import CheckpointOwnership, CheckpointScope
 from .scan import ScannerProcess, ScannerResult
-from .scan.authority import ScanToken, datetime_strictly_after as _datetime_strictly_after
+from .scan.authority import ScanToken
 from .scan.intake import (
     current_pair_scan_cohort, scan_session_token,
 )
@@ -1012,68 +1013,24 @@ def _completion_job_correlation(value: object) -> Optional[str]:
     return opaque_trace_correlation("{}:{}".format(identity[0], identity[1])) if identity else None
 
 
-def _pending_regular_retirement_current(controller: "Controller", file_id: str, record: object) -> bool:
-    """Validate a transient exact-job binding against current owner/config state."""
-    if not isinstance(record, tuple) or len(record) != 9 or record[0] != file_id:
-        return False
-    _, name, pair_id, identity, retired_at, epoch, final_root, staging_root, refresh_generation = record
-    if not isinstance(name, str) or not isinstance(identity, tuple) or len(identity) != 2 or \
-            type(identity[0]) is not int or identity[0] < 0 or identity[1] != "pget" or \
-            not isinstance(retired_at, datetime) or type(epoch) is not int:
-        return False
-    if not controller._pending_completions.contains_scope(name, pair_id):
-        return False
-    epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
-    if not isinstance(epochs, dict) or epochs.get(file_id, 0) != epoch or \
-            getattr(controller, "_Controller__path_pair_refresh_requested", False) or \
-            getattr(controller, "_Controller__path_pair_refresh_generation", None) != refresh_generation:
-        return False
-    pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
-    staging = getattr(controller, "_Controller__path_pair_staging_paths", {})
-    pair = pairs.get(pair_id) if pair_id is not None and isinstance(pairs, dict) else None
-    current_final = getattr(pair, "local_path", None) if pair_id is not None else \
-        getattr(controller, "_Controller__legacy_local_path", None)
-    current_staging = staging.get(pair_id) if pair_id is not None and isinstance(staging, dict) else \
-        getattr(controller, "_Controller__staging_path", None)
-    return current_final == final_root and current_staging == staging_root
+def _regular_authority(controller, pending) -> RegularAuthority:
+    accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
+    process = getattr(controller, "_Controller__active_scan_process", None)
+    return RegularAuthority(
+        getattr(process, "session_token", None),
+        getattr(controller, "_Controller__path_pair_refresh_requested", False),
+        partial(_move_publication_binding, controller), pending.contains_scope,
+        getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {}),
+    )
 
 
 def _pending_regular_proof_current(
         controller: object, file_id: str, own_fence: Optional[tuple[object, str, int, int]] = None,
 ) -> Optional[dict[str, object]]:
-    records = getattr(controller, "_Controller__pending_regular_retirements", {})
-    proofs = getattr(controller, "_Controller__pending_regular_proofs", {})
-    if not isinstance(records, dict) or not isinstance(proofs, dict):
+    pending = getattr(controller, "_pending_completions", None)
+    if pending is None:
         return None
-    record, proof = records.get(file_id), proofs.get(file_id)
-    if not _pending_regular_retirement_current(controller, file_id, record) or not isinstance(proof, dict):
-        return None
-    process = getattr(controller, "_Controller__active_scan_process", None)
-    root = proof.get("root")
-    accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
-    fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
-    if not isinstance(fences, dict):
-        return None
-    entries = fences.get((record[2], record[1]))
-    if own_fence is not None:
-        pair_id, root_name, generation, token = own_fence
-        if (pair_id, root_name) != (record[2], record[1]) or type(generation) is not int or \
-                type(token) is not int or entries != {token: (generation, "pending", None)}:
-            return None
-    elif entries:
-        return None
-    if proof.get("job") != record[3] or proof.get("retired_at") != record[4] or \
-            proof.get("lifecycle") != record[5] or proof.get("name") != record[1] or \
-            proof.get("pair_id") != record[2] or proof.get("scan_session") != getattr(process, "session_token", None) or \
-            (proof.get("scan_session"), proof.get("scan_generation")) != \
-            getattr(controller, "_Controller__pending_regular_admitted_result", None) or \
-            _datetime_strictly_after(proof.get("started_at"), record[4]) is not True or \
-            not isinstance(root, SystemFile) or root.is_dir or root.name != record[1] or \
-            root.path_pair_id != record[2] or root.status_sidecar_ready or root.has_staging_collision or \
-            not isinstance(proof.get("source_identity"), tuple) or len(proof["source_identity"]) != 6 or \
-            not isinstance(proof.get("root_authority"), dict):
-        return None
-    return proof
+    return pending.regular.current(file_id, _regular_authority(controller, pending), own_fence)
 
 
 def _checkpoint_scope(controller: object) -> CheckpointScope:
@@ -3542,23 +3499,13 @@ class ModelUpdater:
             unscoped_names = {getattr(status, "name", None) for status in owners
                               if getattr(status, "path_pair_id", None) is None}
             final_sources.transfer_takeover(exact_ids, unscoped_names)
-        retirements = getattr(controller, "_Controller__pending_regular_retirements", None)
-        if isinstance(retirements, dict):
-            for status in statuses:
-                if status.state not in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
-                    continue
-                file_id = getattr(status, "file_id", None)
-                record = retirements.get(file_id)
-                if isinstance(record, tuple) and len(record) == 9 and isinstance(record[3], tuple) and \
-                        type(status.id) is int and status.id >= record[3][0]:
-                    retirements.pop(file_id, None)
-                    getattr(controller, "_Controller__pending_regular_proofs", {}).pop(file_id, None)
         progress = controller._Controller__pending_completion_progress
         pending = controller._pending_completions
         for status in statuses:
             if status.state not in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
                 continue
             file_id = getattr(status, "file_id", None)
+            pending.regular.take_over(file_id, status.id)
             if file_id not in pending:
                 continue
             record = progress.record(file_id)
@@ -3848,31 +3795,12 @@ class ModelUpdater:
             controller._pending_completions.register_retirements(pending)
             # Exact retired job authority is independent of whether a UI floor
             # or overlay happened to be available at this transition.
-            retirements = getattr(controller, "_Controller__pending_regular_retirements", None)
-            if not isinstance(retirements, dict):
-                retirements = {}
-                controller._Controller__pending_regular_retirements = retirements
             if poll_authoritative and poll_snapshot_fresh and poll_healthy and poll_source == "fresh_healthy":
-                lifecycle_epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
-                pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
-                staging_paths = getattr(controller, "_Controller__path_pair_staging_paths", {})
                 for (name, pair_id, _), file_id in pending.items():
-                    identity = completion_job_identity(retired_jobs.get(file_id))
-                    if identity is None or identity[1] != "pget" or not isinstance(name, str) or \
-                            not name or name in (".", "..") or os.path.basename(name) != name or \
-                            "/" in name or "\\" in name:
-                        continue
-                    pair = pairs.get(pair_id) if pair_id is not None and isinstance(pairs, dict) else None
-                    final_root = getattr(pair, "local_path", None) if pair_id is not None else \
-                        getattr(controller, "_Controller__legacy_local_path", None)
-                    staging_root = staging_paths.get(pair_id) if pair_id is not None and isinstance(staging_paths, dict) else \
-                        getattr(controller, "_Controller__staging_path", None)
-                    epoch = lifecycle_epochs.get(file_id, 0) if isinstance(lifecycle_epochs, dict) else None
-                    if not isinstance(final_root, str) or not final_root or not isinstance(staging_root, str) or \
-                            not staging_root or type(epoch) is not int or epoch < 0:
-                        continue
-                    retirements[file_id] = (file_id, name, pair_id, identity, datetime.now(), epoch,
-                                            final_root, staging_root, getattr(controller, "_Controller__path_pair_refresh_generation", None))
+                    controller._pending_completions.regular.retire(
+                        file_id, name, pair_id, retired_jobs.get(file_id),
+                        _move_publication_binding(controller, file_id, pair_id),
+                    )
             live_model = getattr(controller, "_Controller__model", None)
             overlay_snapshot_reader = getattr(live_model, "active_progress_overlays_snapshot", None)
             live_overlay_snapshot: dict[str, ActiveProgressOverlay] = {}
@@ -4881,54 +4809,10 @@ class ModelUpdater:
 
         # Pending proof results are separate from active presentation. They
         # are accepted only for this exact current scanner and retirement.
-        retirements = getattr(controller, "_Controller__pending_regular_retirements", {})
-        stored_proofs = getattr(controller, "_Controller__pending_regular_proofs", None)
-        if not isinstance(stored_proofs, dict):
-            stored_proofs = {}
-            controller._Controller__pending_regular_proofs = stored_proofs
-        if isinstance(retirements, dict):
-            active_process = controller._Controller__active_scan_process
-            session = getattr(active_process, "session_token", None)
-            admitted = getattr(controller, "_Controller__pending_regular_admitted_result", None)
-            if not isinstance(admitted, tuple) or len(admitted) != 2 or admitted[0] != session:
-                stored_proofs.clear()
-                admitted = (session, 0)
-                controller._Controller__pending_regular_admitted_result = admitted
-                controller._Controller__pending_regular_request_key = None
-            for stale_id in tuple(stored_proofs):
-                if _pending_regular_proof_current(controller, stale_id) is None:
-                    stored_proofs.pop(stale_id, None)
-                    controller._Controller__pending_regular_request_key = None
-            result_is_new = isinstance(latest_active_scan, ScannerResult) and \
-                isinstance(session, str) and bool(session) and latest_active_scan.session_token == session and \
-                type(latest_active_scan.generation) is int and \
-                admitted[1] < latest_active_scan.generation <= getattr(active_process, "generation", -1)
-            if result_is_new:
-                # Every consumed successor supersedes the old witness, even if
-                # the successor failed or did not observe this root.
-                stored_proofs.clear()
-                controller._Controller__pending_regular_request_key = None
-                controller._Controller__pending_regular_admitted_result = (session, latest_active_scan.generation)
-            if result_is_new and not latest_active_scan.failed:
-                incoming_proofs = getattr(latest_active_scan, "pending_regular_proofs", {})
-                if isinstance(incoming_proofs, dict):
-                    for file_id, proof in incoming_proofs.items():
-                        record = retirements.get(file_id)
-                        if not isinstance(proof, dict) or not _pending_regular_retirement_current(controller, file_id, record):
-                            continue
-                        root = proof.get("root")
-                        accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
-                        fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
-                        if proof.get("job") != record[3] or proof.get("retired_at") != record[4] or \
-                                proof.get("lifecycle") != record[5] or proof.get("name") != record[1] or \
-                                proof.get("pair_id") != record[2] or not isinstance(root, SystemFile) or root.is_dir or \
-                                root.name != record[1] or root.path_pair_id != record[2] or \
-                                _datetime_strictly_after(proof.get("started_at"), record[4]) is not True or \
-                                not isinstance(fences, dict) or fences.get((record[2], record[1])):
-                            continue
-                        proof["scan_session"] = latest_active_scan.session_token
-                        proof["scan_generation"] = latest_active_scan.generation
-                        stored_proofs[file_id] = proof
+        regular_checks = pending_completions.regular
+        authority = _regular_authority(controller, pending_completions)
+        active_process = controller._Controller__active_scan_process
+        regular_checks.observe(latest_active_scan, getattr(active_process, "generation", -1), authority)
 
         # Update the active scanner's state.
         controller._Controller__set_active_scanner_files(
@@ -4942,28 +4826,8 @@ class ModelUpdater:
         )
         scanner = getattr(controller, "_Controller__active_scanner", None)
         request_setter = getattr(scanner, "set_pending_regular_requests", None)
-        if callable(request_setter) and isinstance(retirements, dict):
-            eligible = [record for file_id, record in sorted(retirements.items())
-                        if _pending_regular_retirement_current(controller, file_id, record) and
-                        file_id not in stored_proofs]
-            cursor = getattr(controller, "_Controller__pending_regular_cursor", 0)
-            if type(cursor) is not int or cursor < 0:
-                cursor = 0
-            if len(eligible) > 32 and latest_active_scan is not None:
-                cursor = (cursor + 32) % len(eligible)
-            if eligible:
-                cursor %= len(eligible)
-                requests = (eligible[cursor:] + eligible[:cursor])[:32]
-            else:
-                requests = []
-                cursor = 0
-            controller._Controller__pending_regular_cursor = cursor
-            key = tuple(requests)
-            if key != getattr(controller, "_Controller__pending_regular_request_key", None):
-                request_setter(requests)
-                controller._Controller__pending_regular_request_key = key
-                if requests:
-                    controller._Controller__active_scan_process.force_scan()
+        if callable(request_setter):
+            regular_checks.schedule(authority, request_setter, active_process.force_scan)
 
         stage_timer.switch(DURATION_MODEL_UPDATE_BUILDER_SYNC)
         scan_adoption_trace_enabled = _controller_breadcrumb_effectively_enabled(
@@ -6657,12 +6521,9 @@ class ModelUpdater:
                 if selected_pending_join is None or file_id != selected_pending_id:
                     return
                 with private_observation.observe_phase(file_id, "terminal_completion_proof_path"):
-                    record = retirements.get(file_id) if isinstance(retirements, dict) else None
-                    record = record if isinstance(record, tuple) and len(record) == 9 else None
+                    record = regular_checks.record(file_id)
                     proof = evaluated_proof if isinstance(evaluated_proof, dict) else None
-                    stored = stored_proofs.get(file_id) if isinstance(stored_proofs, dict) else None
-                    requests = getattr(controller, "_Controller__pending_regular_request_key", None)
-                    job = record[3] if record is not None else None
+                    job = record.job if record is not None else None
                     job_ref = None
                     if isinstance(job, tuple) and len(job) == 2 and type(job[0]) is int and \
                             isinstance(job[1], str):
@@ -6672,13 +6533,11 @@ class ModelUpdater:
                     private_observation.emit_terminal(file_id, "completion_proof_path", {
                         "path": path, "poll": lftp_status_poll_correlation,
                         "retirement_present": record is not None,
-                        "retired_at": record[4].isoformat() if record is not None and
-                            isinstance(record[4], datetime) else None,
+                        "retired_at": record.retired_at.isoformat() if record is not None else None,
                         "job": job_ref,
-                        "lifecycle": record[5] if record is not None and type(record[5]) is int else None,
-                        "request_present": (record in requests) if record is not None and
-                            isinstance(requests, tuple) else None,
-                        "stored_proof_present": isinstance(stored, dict),
+                        "lifecycle": record.lifecycle if record is not None else None,
+                        "request_present": regular_checks.requested(record),
+                        "stored_proof_present": regular_checks.has_proof(file_id),
                         "proof_evaluated": path != "journal",
                         "proof_current": proof is not None if path != "journal" else None,
                         "proof_session": trace_session_digest(proof.get("scan_session")) if proof else None,

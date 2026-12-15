@@ -1,0 +1,114 @@
+"""Exercise scanner turnover, supersession and the active probe request contract."""
+
+from datetime import datetime, timedelta
+
+import pytest
+
+from controller.pending_completion import PendingCompletions
+from controller.pending_regular import RegularAuthority
+from controller.placement_completion import MoveBinding, MoveFence
+from controller.scan import ScannerResult
+from model import ModelFile
+from system import SystemFile
+
+
+def _fixture(count=1):
+    entries = [(f"part-{i:03}", "selected", None) for i in range(count)]
+    pending = PendingCompletions(entries)
+    binding = MoveBinding(2, 4, "/final", "/staging")
+    for name, pair, _ in entries:
+        pending.regular.retire(ModelFile.build_file_id(name, pair), name, pair, (17, "pget"), binding)
+    authority = RegularAuthority("s", False, lambda *_: binding, pending.contains_scope, {})
+    return pending, authority, sorted(pending.snapshot().file_ids)
+
+
+def _proof(record):
+    root = SystemFile(record.name, 5)
+    root.path_pair_id = record.pair_id
+    return dict(file_id=record.file_id, name=record.name, pair_id=record.pair_id,
+                job=record.job, lifecycle=record.lifecycle, retired_at=record.retired_at, root=root,
+                started_at=record.retired_at + timedelta(seconds=1), source_identity=(1,) * 6,
+                root_authority={})
+
+
+def _result(generation, proofs, session="s", failed=False):
+    return ScannerResult(datetime.now(), [], generation=generation, session_token=session,
+                         failed=failed, pending_regular_proofs=proofs)
+
+
+def test_batches_cover_the_entire_pending_set_even_when_the_previous_scan_is_excluded():
+    pending, authority, ids = _fixture(96)
+    owner = pending.regular
+    batches, wakes = [], []
+    owner.observe(None, 0, authority)
+    for generation in range(1, 5):
+        owner.schedule(authority, batches.append, lambda: wakes.append(True))
+        batch = batches[-1]
+        assert len(batch) == 32
+        assert all(owner.requested(record) for record in batch)
+        assert all(owner.current(r.file_id, authority) is None for r in batch)
+        result = _result(generation, {r.file_id: _proof(r) for r in batch})
+        owner.observe(result, generation, authority)
+        assert all(owner.current(r.file_id, authority) for r in batch)
+        assert all("scan_session" not in p for p in result.pending_regular_proofs.values())
+        owner.observe(result, generation, authority)
+    assert [r.file_id for batch in batches[:3] for r in batch] == ids
+    assert batches[3] == batches[0]
+    assert len(wakes) == 4
+
+
+@pytest.mark.parametrize("change", ["file_id", "name", "pair_id", "job", "lifecycle", "root",
+                                    "source_identity", "root_authority", "retired_at", "started_at"])
+def test_malformed_proof_never_suppresses_reissue(change):
+    pending, authority, (key,) = _fixture()
+    owner = pending.regular
+    record = owner.record(key)
+    proof = _proof(record)
+    proof[change] = record.retired_at if change == "started_at" else None
+    owner.observe(_result(1, {key: proof}), 1, authority)
+    assert not owner.has_proof(key)
+    sent = []
+    owner.schedule(authority, sent.append, lambda: None)
+    assert sent == [[record]]
+
+
+def test_receipt_requires_current_job_paths_session_and_exact_own_fence():
+    pending, authority, (key,) = _fixture()
+    owner = pending.regular
+    proof = _proof(owner.record(key))
+    owner.observe(_result(3, {key: proof}), 3, authority)
+    receipt = owner.current(key, authority)
+    assert receipt
+    for stale in (_result(2, {}), _result(3, {}), _result(5, {}), _result(4, {}, session="old")):
+        owner.observe(stale, 4, authority)
+        assert owner.current(key, authority) is receipt
+    assert owner.current(key, authority._replace(refreshing=True)) is None
+    for binding in (MoveBinding(3, 4, "/final", "/staging"), MoveBinding(2, 5, "/final", "/staging"),
+                    MoveBinding(2, 4, "/changed", "/staging"), MoveBinding(2, 4, "/final", "/other")):
+        assert owner.current(key, authority._replace(binding=lambda *_, value=binding: value)) is None
+    fence = MoveFence("selected", "part-000", 5, 6)
+    authority.fences[fence[:2]] = {6: (5, "pending", None)}
+    assert owner.current(key, authority) is None
+    assert owner.current(key, authority, fence) is receipt
+    authority.fences[fence[:2]][7] = (5, "pending", None)
+    assert owner.current(key, authority, fence) is None
+    authority.fences.clear()
+    owner.observe(_result(4, {key: proof}, failed=True), 4, authority)
+    assert not owner.has_proof(key)
+    owner.observe(_result(5, {key: proof}), 5, authority)
+    assert owner.current(key, authority)
+    owner.observe(None, 0, authority._replace(session="new"))
+    assert not owner.has_proof(key)
+
+
+def test_takeover_and_discard_remove_only_matching_retirement():
+    pending, authority, (left, right) = _fixture(2)
+    owner = pending.regular
+    owner.observe(_result(1, {key: _proof(owner.record(key)) for key in (left, right)}), 1, authority)
+    owner.take_over(left, 16)
+    assert owner.current(left, authority)
+    owner.take_over(left, 17)
+    assert owner.record(left) is None and not owner.has_proof(left)
+    assert owner.current(right, authority)
+    pending.discard(right)
+    assert owner.record(right) is None and not owner.has_proof(right)

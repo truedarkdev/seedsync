@@ -318,7 +318,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
         if proof is not None: reissue["proofs"].append(proof)
         if reissue_case and proof is not None and not reissue["triggered"]:
             reissue["triggered"] = True
-            record = owner._Controller__pending_regular_retirements[target]
+            record = owner._pending_completions.regular.record(target)
             reissue["old_generation"] = active_process.generation
             reissue["old_job"] = record[3]
             reissue["old_proof"] = dict(proof)
@@ -347,8 +347,8 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 replacement.path_pair_id = pair
                 updater = ModelUpdater(owner)
                 updater._clear_replaced_pending_completion_floors([replacement])
-                assert target not in owner._Controller__pending_regular_retirements
-                assert target not in owner._Controller__pending_regular_proofs
+                assert owner._pending_completions.regular.record(target) is None
+                assert not owner._pending_completions.regular.has_proof(target)
                 authority = dict(lftp_status_poll_authoritative=True, lftp_status_snapshot_fresh=True,
                                  lftp_status_poll_healthy=True, lftp_status_source="fresh_healthy")
                 updater._handle_lftp_completion_detection([(name, pair, None)], True, **authority)
@@ -464,7 +464,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                     ModelUpdater(controller).update()
                     assert pair in controller._Controller__reconciled_local_path_pair_ids
                     assert builder.has_verified_complete_staging_remote_identity(file_id)
-                    assert not getattr(controller, "_Controller__pending_regular_retirements", {}).get(file_id)
+                    assert controller._pending_completions.regular.record(file_id) is None
                 controller._Controller__lftp.status.return_value=[]
                 controller._lftp_status.next_poll_at=None
             retired = {} if case == "source_ordinary" else {file_id:(1,'pget')}
@@ -489,7 +489,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 replacement=LftpJobStatus(2,LftpJobStatus.Type.PGET,LftpJobStatus.State.RUNNING,name,'')
                 replacement.path_pair_id=pair
                 ModelUpdater(controller)._clear_replaced_pending_completion_floors([replacement])
-                assert file_id not in controller._Controller__pending_regular_retirements
+                assert controller._pending_completions.regular.record(file_id) is None
             ModelUpdater(controller).update()
             if case in ("source_recovery", "source_recovery_metadata_failure"):
                 assert claim_failure and (final/name).exists() and not (stage/name).exists()
@@ -547,9 +547,9 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 expected_job = (2, "pget") if case == "replacement_reissue" else (1, "pget")
                 if case == "session_change":
                     assert original_current(controller, file_id) is None
-                    assert file_id not in controller._Controller__pending_regular_proofs
+                    assert not controller._pending_completions.regular.has_proof(file_id)
                     assert any(request[3] == expected_job for batch in reissue["requests"][request_count:] for request in batch)
-                    assert controller._Controller__pending_regular_admitted_result[0] == active_process.session_token
+                    assert controller._pending_completions.regular.session == active_process.session_token
                 assert any(request[3] == expected_job for batch in reissue["requests"] for request in batch)
                 if case == "changed_source": (stage/name).write_bytes(b"changed")
                 active_process._ScannerProcess__run_inline_scan()

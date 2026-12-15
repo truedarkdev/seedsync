@@ -9,6 +9,7 @@ from types import MappingProxyType
 from model import ModelFile
 
 from .completion_retirement import CompletionEntry
+from .pending_regular import PendingRegular
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +29,7 @@ class PendingCompletions:
     """Serialize edits through the controller's existing state transactions."""
 
     def __init__(self, entries: Iterable[CompletionEntry] = ()) -> None:
+        self.regular = PendingRegular()
         self._by_id: dict[str, frozenset[CompletionEntry]] = {}
         self._cache = _SnapshotCache()
         self._authority_rebuilt: set[str] = set()
@@ -93,6 +95,7 @@ class PendingCompletions:
     def discard(self, file_id: str) -> None:
         if self._by_id.pop(file_id, None) is not None:
             self._cache = _SnapshotCache()
+        self.regular.discard(file_id)
         self.invalidate_authority(file_id)
 
     def authority_rebuilt(self, file_id: str) -> bool:

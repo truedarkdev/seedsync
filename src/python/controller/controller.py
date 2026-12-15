@@ -1023,7 +1023,7 @@ class Controller:
         pending = self.__pending_completion_progress.record(file_id).publication
         job: object = pending.job_identity if pending is not None else None
         if regular_proof is not None:
-            job = (job, self.__pending_regular_retirements.get(file_id), id(regular_proof),
+            job = (job, self._pending_completions.regular.record(file_id), id(regular_proof),
                    regular_proof.get("source_identity"), regular_proof.get("scan_session"),
                    regular_proof.get("scan_generation"))
 
@@ -1954,8 +1954,7 @@ class Controller:
         native_children = getattr(self, "_Controller__native_child_recovery", None)
         if native_children is not None:
             native_children.revoke_merge_plans(file_id)
-        getattr(self, "_Controller__pending_regular_retirements", {}).pop(file_id, None)
-        getattr(self, "_Controller__pending_regular_proofs", {}).pop(file_id, None)
+        self._pending_completions.regular.discard(file_id)
         final_sources = getattr(self, "_final_presentation_sources", None)
         if final_sources:
             final_sources.discard(file_id)

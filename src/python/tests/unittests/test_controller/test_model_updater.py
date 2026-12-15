@@ -2463,6 +2463,7 @@ class TestModelUpdater(unittest.TestCase):
         file_id = ModelFile.build_file_id("queued.bin", None)
         persist = SimpleNamespace(display_progress_floors={file_id: (90, 90, 100, 1, 100)})
         controller = SimpleNamespace(
+            _pending_completions=PendingCompletions(),
             _Controller__persist=persist,
             _Controller__model_lock=RLock(),
             _Controller__model=SimpleNamespace(clear_active_progress_overlays=MagicMock()),
@@ -2480,6 +2481,7 @@ class TestModelUpdater(unittest.TestCase):
         builder.build_model()  # establishes the old running snapshot
         persist = SimpleNamespace(display_progress_floors={file_id: (90, 90, 100, 1, 100)})
         controller = SimpleNamespace(
+            _pending_completions=PendingCompletions(),
             _Controller__persist=persist,
             _Controller__model_builder=builder,
             _Controller__model_lock=RLock(),
