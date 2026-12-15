@@ -98,6 +98,22 @@ class TestSshcp(unittest.TestCase):
         self.assertIn("connection closed", error_str)
         self.assertNotIn("incorrect password", error_str)
 
+    def test_copy_reports_absolute_scp_destination_for_the_exact_scanner_path(self):
+        from controller.scan.remote_scanner import RemoteScanner
+
+        client = Sshcp(host=self.host, port=self.port, user=self.user, password=None)
+        spawn = MagicMock()
+        spawn.expect.return_value = 9
+        spawn.before = b'/usr/bin/scp: dest open "/tmp/scan_fs.py": '
+        spawn.after = b"Permission denied"
+        with patch("ssh.sshcp.pexpect.spawn", return_value=spawn, create=True):
+            with self.assertRaises(SshcpError) as error:
+                client.copy(local_path=self.local_file, remote_path="/tmp/scan_fs.py")
+        denied = RemoteScanner._is_scanfs_destination_write_denied
+        self.assertTrue(denied(error.exception, "/tmp/scan_fs.py"))
+        self.assertFalse(denied(error.exception, "/tmp/scan_fs"))
+        self.assertFalse(denied(SshcpError("Permission denied"), "/tmp/scan_fs.py"))
+
     def test_copy_preserves_scp_destination_permission_denied_error(self):
         sshcp = Sshcp(host=self.host, port=self.port, user=self.user, password=None)
         spawn = MagicMock()

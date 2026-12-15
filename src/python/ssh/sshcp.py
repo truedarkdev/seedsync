@@ -144,7 +144,7 @@ class Sshcp:
     __STREAM_ERROR_CAPTURE_BYTES = 64 * 1024
     SHELL_CANDIDATES = ["/bin/bash", "/usr/bin/bash", "/bin/sh", "/usr/bin/sh"]
     __SCP_DESTINATION_PERMISSION_DENIED = re.compile(
-        r"^scp:\s+(?:dest open\s+)?(?P<path>.+):\s+(?:-\s+)?permission denied$",
+        r"^(?:/(?:usr/(?:local/)?)?bin/)?scp:\s+(?:dest open\s+)?(?P<path>.+):\s+(?:-\s+)?permission denied$",
         re.IGNORECASE
     )
     __RM_PERMISSION_DENIED = re.compile(r"^rm: cannot remove .+: Permission denied$")
@@ -434,9 +434,16 @@ class Sshcp:
         ).strip()
 
     @classmethod
-    def __is_scp_destination_permission_denied(cls, error_message: str) -> bool:
+    def destination_write_denied(cls, error_message: str, *, target: str | None = None) -> bool:
+        """Recognize the same destination diagnostic at transport and scanner boundaries."""
         for line in error_message.splitlines():
-            if cls.__SCP_DESTINATION_PERMISSION_DENIED.match(line.strip()):
+            match = cls.__SCP_DESTINATION_PERMISSION_DENIED.fullmatch(line.strip())
+            if match is None:
+                continue
+            path = match.group("path").strip()
+            if len(path) >= 2 and path[0] == path[-1] and path[0] in ("'", '"'):
+                path = path[1:-1]
+            if target is None or path == target:
                 return True
         return False
 
@@ -465,7 +472,7 @@ class Sshcp:
             before_lower = before.lower()
             if command == "scp" and "no such file or directory" not in before_lower:
                 scp_error = self.__format_spawn_error(sp.before, sp.after)
-                if self.__is_scp_destination_permission_denied(scp_error):
+                if self.destination_write_denied(scp_error):
                     raise SshcpError(scp_error)
                 raise SshcpError("connection closed")
             if self.__password is not None and self.__host in {"127.0.0.1", "localhost"} and (
@@ -493,7 +500,7 @@ class Sshcp:
         elif i == 9:
             if command == "scp" and scp_permission_denied_is_destination_error:
                 scp_error = self.__format_spawn_error(sp.before, sp.after)
-                if self.__is_scp_destination_permission_denied(scp_error):
+                if self.destination_write_denied(scp_error):
                     raise SshcpError(scp_error)
                 raise SshcpError("connection closed")
             if command == "ssh" and scp_permission_denied_is_destination_error:

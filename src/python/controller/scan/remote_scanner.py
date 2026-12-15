@@ -162,14 +162,6 @@ class RemoteScanner(IScanner):
     """
 
     _SAFE_TILDE_PREFIX = re.compile(r"^~(?:[A-Za-z0-9_.-]+)?(?:/|$)")
-    _SCP_DEST_OPEN_PERMISSION_DENIED = re.compile(
-        r"^scp:\s+dest open\s+(?P<path>.+):\s+(?:-\s+)?permission denied$",
-        re.IGNORECASE
-    )
-    _SCP_PATH_PERMISSION_DENIED = re.compile(
-        r"^scp:\s+(?P<path>.+):\s+(?:-\s+)?permission denied$",
-        re.IGNORECASE
-    )
     # V2 records are newline-delimited. Keep each encoded record bounded so a
     # malformed unterminated stream cannot retain arbitrary callback data in
     # the incremental decoder buffer.
@@ -215,34 +207,8 @@ class RemoteScanner(IScanner):
         )
 
     @staticmethod
-    def _normalize_scp_error_path(path: str) -> str:
-        path = path.strip()
-        if len(path) >= 2 and path[0] == path[-1] and path[0] in {"'", '"'}:
-            return path[1:-1]
-        return path
-
-    @staticmethod
-    def _extract_permission_denied_scp_path(line: str) -> Optional[str]:
-        for pattern in (
-            RemoteScanner._SCP_DEST_OPEN_PERMISSION_DENIED,
-            RemoteScanner._SCP_PATH_PERMISSION_DENIED,
-        ):
-            match = pattern.match(line.strip())
-            if match:
-                return RemoteScanner._normalize_scp_error_path(match.group("path"))
-        return None
-
-    @staticmethod
     def _is_scanfs_destination_write_denied(error: SshcpError, remote_path: str) -> bool:
-        error_message = str(error).strip()
-        if "permission denied" not in error_message.lower():
-            return False
-
-        for line in error_message.splitlines():
-            denied_path = RemoteScanner._extract_permission_denied_scp_path(line)
-            if denied_path == remote_path:
-                return True
-        return False
+        return _SshcpTransport.destination_write_denied(str(error), target=remote_path)
 
     @staticmethod
     def _normalize_remote_python_path(remote_python_path: object) -> str:
