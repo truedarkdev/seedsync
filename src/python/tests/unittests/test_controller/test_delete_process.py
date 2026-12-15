@@ -6,6 +6,7 @@ import unittest
 import logging
 import multiprocessing
 import pickle
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from controller.delete.delete_process import DeleteLocalProcess, DeleteRemoteProcess
@@ -249,6 +250,75 @@ class TestDeleteRemoteProcess(unittest.TestCase):
 
 
 class TestDeleteLocalProcess(unittest.TestCase):
+    def test_batch_refuses_replaced_targets_and_artifacts(self):
+        for kind in ("file", "directory", "artifact", "primary-artifact", "missing-artifact"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as work:
+                final, stage = Path(work) / "final", Path(work) / "stage"
+                final.mkdir()
+                stage.mkdir()
+                first = final / "selected"
+                first.write_bytes(b"selected")
+                directory = kind == "directory"
+                artifact = "artifact" in kind
+                second = stage / ("sidecar" if artifact else "selected")
+                if directory:
+                    second.mkdir()
+                elif kind != "missing-artifact":
+                    second.write_bytes(b"selected")
+                if kind == "artifact":
+                    (stage / "selected").write_bytes(b"selected")
+                result = MagicMock()
+                process = DeleteLocalProcess(
+                    str(final), first.name,
+                    additional_targets=() if kind in {"primary-artifact", "missing-artifact"} else (
+                        (str(stage), "selected", directory),
+                    ),
+                    artifact_paths=(str(second),) if artifact else (), artifact_root=str(stage),
+                    result_queue=result,
+                )
+                process.logger = MagicMock()
+                unlink = os.unlink
+
+                def finish_first(path):
+                    unlink(path)
+                    if Path(path) != first:
+                        return
+                    if second.exists():
+                        second.rename(stage / "original")
+                    if directory:
+                        second.mkdir()
+                    else:
+                        second.write_bytes(b"new")
+
+                try:
+                    with patch.object(os, "unlink", side_effect=finish_first):
+                        if kind == "missing-artifact":
+                            process.run_once()
+                        else:
+                            with self.assertRaises(OSError):
+                                process.run_once()
+                            self.assertIs(result.put.call_args.args[0]["partial"], True)
+                    self.assertFalse(first.exists())
+                    self.assertTrue(second.is_dir() if directory else second.read_bytes() == b"new")
+                finally:
+                    process.close_queues()
+
+    def test_batch_accepts_selected_hardlinks_and_preserves_unselected_link(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            first, second, other = (root / name for name in ("first", "second", "other"))
+            first.write_bytes(b"shared")
+            os.link(first, second)
+            os.link(first, other)
+            process = DeleteLocalProcess(str(root), first.name, additional_targets=((str(root), second.name, False),))
+            process.logger = MagicMock()
+            try:
+                process.run_once()
+                self.assertFalse(first.exists() or second.exists())
+                self.assertEqual(other.read_bytes(), b"shared")
+            finally:
+                process.close_queues()
+
     def test_dual_root_directory_delete_prevalidates_then_removes_only_selected_trees(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             final_root = os.path.join(temp_dir, "final")

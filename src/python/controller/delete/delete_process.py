@@ -1,5 +1,6 @@
 # Copyright 2017, Inderpreet Singh, All rights reserved.
 
+from collections import Counter
 import os
 import posixpath
 import shutil
@@ -49,9 +50,8 @@ class DeleteLocalProcess(AppOneShotProcess):
             self.logger.error("Invalid local delete target kind: {}".format(self.__allow_recursive))
             raise ValueError("Invalid local delete target kind")
 
-        # Preserve the established one-location path exactly. The stricter
-        # all-target preflight below is needed only when one request spans
-        # both configured local roots.
+        # A standalone target has no prior mutation. Batches must select
+        # sidecars as well as payloads before removing the first entry.
         if not self.__additional_targets:
             file_path = os.path.join(self.__local_path, file_name)
             real_base = os.path.realpath(self.__local_path)
@@ -64,6 +64,7 @@ class DeleteLocalProcess(AppOneShotProcess):
                     os.path.normcase(real_target) == os.path.normcase(real_base):
                 self.logger.error("Path traversal blocked: {} escapes {}".format(real_target, real_base))
                 raise ValueError("Path traversal blocked")
+        if not self.__additional_targets and not self.__artifact_paths:
             self.logger.debug("Deleting local file {}".format(file_name))
             if self.__delete_primary:
                 if not os.path.exists(file_path):
@@ -90,22 +91,6 @@ class DeleteLocalProcess(AppOneShotProcess):
                     except OSError:
                         self.logger.exception("Failed to delete local file {}".format(file_path))
                         raise
-            for artifact_path in self.__artifact_paths:
-                try:
-                    artifact_info = os.lstat(artifact_path)
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISLNK(artifact_info.st_mode) or not stat.S_ISREG(artifact_info.st_mode):
-                    raise OSError("Unsafe Delete Local staging artifact: {}".format(artifact_path))
-                try:
-                    artifact_base = os.path.realpath(self.__artifact_root)
-                    artifact_real = os.path.realpath(artifact_path)
-                    if os.path.normcase(os.path.commonpath([artifact_base, artifact_real])) != os.path.normcase(artifact_base):
-                        raise OSError("Delete Local staging artifact escapes configured root")
-                    os.unlink(artifact_path)
-                except OSError:
-                    self.logger.exception("Failed to delete local staging artifact %s", artifact_path)
-                    raise
             return
 
         targets: list[tuple[str, str, bool]] = []
@@ -117,7 +102,7 @@ class DeleteLocalProcess(AppOneShotProcess):
         removed_artifacts = 0
         mutation_attempted = False
 
-        def validate_target(root: str, name: str, recursive: bool) -> str:
+        def validate_target(root: str, name: str, recursive: bool) -> tuple[str, os.stat_result]:
             if not isinstance(root, str) or not root or not isinstance(name, str) or \
                     name == "" or "\x00" in name or type(recursive) is not bool:
                 raise ValueError("Invalid local delete target")
@@ -160,61 +145,60 @@ class DeleteLocalProcess(AppOneShotProcess):
                 raise OSError("Delete Local target kind changed")
             if not recursive and not stat.S_ISREG(target_info.st_mode):
                 raise OSError("Delete Local target is not a regular file")
-            return path
+            return path, target_info
+
+        def artifact(path: str) -> Optional[os.stat_result]:
+            try:
+                entry = os.lstat(path)
+            except FileNotFoundError:
+                return None
+            if not stat.S_ISREG(entry.st_mode):
+                raise OSError("Unsafe Delete Local staging artifact")
+            root = os.path.realpath(self.__artifact_root)
+            try:
+                common = os.path.commonpath([root, os.path.realpath(path)])
+            except ValueError:
+                common = ""
+            if os.path.normcase(common) != os.path.normcase(root):
+                raise OSError("Delete Local staging artifact escapes configured root")
+            return entry
+
+        # Removing a selected hardlink changes ctime and link count for its
+        # siblings. Only accept that change for links already removed here.
+        unlinked: Counter[tuple[int, int]] = Counter()
+
+        def require_selected(selected: os.stat_result, current: os.stat_result) -> None:
+            links_removed = unlinked[selected.st_dev, selected.st_ino]
+            if (not os.path.samestat(selected, current)
+                    or selected.st_size != current.st_size or selected.st_mtime_ns != current.st_mtime_ns
+                    or current.st_nlink != selected.st_nlink - links_removed
+                    or (not links_removed and selected.st_ctime_ns != current.st_ctime_ns)):
+                raise OSError("Delete Local selection changed during cleanup")
 
         try:
-            # Validate every selected target and artifact before the first unlink.
-            validated_targets = [validate_target(*target) for target in targets]
-            validated_artifacts = []
-            artifact_base = os.path.realpath(self.__artifact_root)
-            for artifact_path in self.__artifact_paths:
-                try:
-                    artifact_info = os.lstat(artifact_path)
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISLNK(artifact_info.st_mode) or not stat.S_ISREG(artifact_info.st_mode):
-                    raise OSError("Unsafe Delete Local staging artifact")
-                artifact_real = os.path.realpath(artifact_path)
-                try:
-                    common_path = os.path.commonpath([artifact_base, artifact_real])
-                except ValueError:
-                    common_path = ""
-                if os.path.normcase(common_path) != os.path.normcase(artifact_base):
-                    raise OSError("Delete Local staging artifact escapes configured root")
-                validated_artifacts.append(artifact_path)
+            selected = dict(validate_target(*target) for target in targets)
+            artifacts = {path: entry for path in self.__artifact_paths
+                         if path not in selected and (entry := artifact(path)) is not None}
 
-            for (_root, _name, recursive) in targets:
-                # Recheck the next exact location immediately before mutation;
-                # the first deletion must not make a changed second target safe.
-                path = validate_target(_root, _name, recursive)
+            for root, name, recursive in targets:
+                path, current = validate_target(root, name, recursive)
+                require_selected(selected[path], current)
                 mutation_attempted = True
                 if recursive:
                     shutil.rmtree(path)
                 else:
                     os.unlink(path)
+                    unlinked[current.st_dev, current.st_ino] += 1
                 removed += 1
-            for artifact_path in validated_artifacts:
-                if artifact_path not in validated_targets:
-                    # Physical target removal can take time. Reuse the
-                    # artifact preflight checks immediately before unlink so
-                    # a changed artifact is not followed after that interval.
-                    try:
-                        artifact_info = os.lstat(artifact_path)
-                    except FileNotFoundError:
-                        continue
-                    if stat.S_ISLNK(artifact_info.st_mode) or not stat.S_ISREG(artifact_info.st_mode):
-                        raise OSError("Unsafe Delete Local staging artifact")
-                    artifact_real = os.path.realpath(artifact_path)
-                    artifact_base = os.path.realpath(self.__artifact_root)
-                    try:
-                        common_path = os.path.commonpath([artifact_base, artifact_real])
-                    except ValueError:
-                        common_path = ""
-                    if os.path.normcase(common_path) != os.path.normcase(artifact_base):
-                        raise OSError("Delete Local staging artifact escapes configured root")
-                    mutation_attempted = True
-                    os.unlink(artifact_path)
-                    removed_artifacts += 1
+            for path, entry in artifacts.items():
+                current = artifact(path)
+                if current is None:
+                    continue
+                require_selected(entry, current)
+                mutation_attempted = True
+                os.unlink(path)
+                unlinked[current.st_dev, current.st_ino] += 1
+                removed_artifacts += 1
         except BaseException:
             partial = True if removed or removed_artifacts else (None if mutation_attempted else False)
             self.__report_result(planned, removed, partial)
