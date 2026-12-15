@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import time
-from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
+from typing import TYPE_CHECKING, Callable, Literal, NamedTuple, Protocol
 
 from .queue_admission import LftpQueueResult, QueueGuard, QueueStagingAuthority, StagingQueueGuard
-from .stop_settlement import StopObserver, StopSettlement
+from .stop_settlement import StopObserver, StopRestore, StopSettlement
 
 if TYPE_CHECKING:
     from .command import Command
+    from .controller_persist import ControllerPersist
+    from .folder_commands import _FolderWriteCommand
+    from .folder_write_lifecycle import FolderWrites
+    from .lftp_status_intake import LftpStatusState
+    from .poll_trace import PollTrace
+    from .startup_resume import StartupRecovery, StartupRecoveryOwners
+    from .stop_command import RollbackStop
+    from .transfer_settings import TransferSettings
     from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 
 
@@ -203,3 +211,69 @@ def drain_lftp_operations(
         if completion.failed and registry.operation_is_current(operation):
             actions.rollback(operation, completion, predecessor_failed, dispatch)
     return remaining, retired_queues
+
+class RollbackQueue(Protocol):
+    def __call__(self, file_id: str, attempt: PendingQueueDispatch, *, revoke_resume: bool,
+                 restore_start: bool = True) -> None: ...
+
+
+@dataclass(frozen=True)
+class LftpCommandRollback:
+    persist: ControllerPersist
+    persist_path: str | None
+    writes: FolderWrites[_FolderWriteCommand, Command]
+    recovery_owners: StartupRecoveryOwners
+    recovery: StartupRecovery
+    settings: TransferSettings
+    status: LftpStatusState
+    poll_trace: PollTrace
+
+    def apply(
+            self, operation: LftpOperation, completion: LftpCompletion, predecessor_failed: bool,
+            dispatch: PendingQueueDispatch | None, *, queue_rollback: RollbackQueue,
+            park_stop_restore: Callable[[StopRestore], bool], stop_rollback: RollbackStop,
+            settle_stop: Callable[[LftpOperation, bool, str, int], None], retire_startup: Callable[[str], None],
+    ) -> None:
+        file_id, stop = getattr(operation, "file_id", None), getattr(operation, "stop", None)
+        restore_pending = False
+        if operation.action == "queue" and file_id is not None:
+            if dispatch is not None:
+                stale_folder = dispatch.folder_queue_authority is not None and \
+                    completion.queue_result is not None and completion.queue_result.staging_authority is not None
+                if stale_folder and dispatch.joined_folder_write is not None:
+                    self.writes.discard_joined(self.persist_path, *dispatch.joined_folder_write)
+                queue_rollback(
+                    file_id, dispatch, revoke_resume=completion.outcome == "rejected" and not stale_folder,
+                )
+            if file_id in self.recovery_owners:
+                retire_startup(file_id)
+                receipt = completion.queue_result
+                if dispatch is not None and receipt is not None and receipt.staging_authority in (
+                        QueueStagingAuthority.WORK_LOCK_BUSY, QueueStagingAuthority.SCAN_PENDING,
+                ):
+                    # The saved Queue did not send a PTY command.
+                    # A new current scan can retry without reusing the old proof.
+                    self.recovery_owners.release(file_id)
+                    self.recovery.retry(dispatch.path_pair_id)
+        elif operation.action == "stop" and file_id is not None and stop is not None:
+            admission = stop.admission.completed_rollback(
+                getattr(self.persist, "folder_resume_intents", {}), backend_outcome=completion.outcome,
+                predecessor_failed=predecessor_failed,
+            )
+            restore = StopRestore.prepare(
+                file_id, operation.operation_sequence, stop, admission, completion.stop_failure(operation.future.cancelled()),
+            )
+            if restore is not None:
+                restore_pending = park_stop_restore(restore)
+                admission = replace(admission, folder_resume=None)
+            stop_rollback(
+                file_id, admission, backend_outcome=completion.outcome,
+                rejection_reason=completion.rejection_reason,
+                sequence=operation.operation_sequence,
+            )
+        elif operation.action == "reconfigure":
+            self.settings.request()
+        if stop is not None and stop.callbacks is not None and not restore_pending:
+            settle_stop(operation, False, *completion.stop_failure(operation.future.cancelled()))
+        self.status.refresh_at()
+        self.poll_trace.correlation = None

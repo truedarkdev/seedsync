@@ -3,7 +3,14 @@
 from datetime import datetime
 import os
 import stat
-from typing import NamedTuple
+from typing import Iterable, NamedTuple, AbstractSet
+
+from .placement_commands import ScopedOwnerOverlap
+from . import retirement_journal
+from .scan import root_proof
+from model import ModelFile
+from typing import Callable
+from .persist_keys import has_persist_marker
 
 from .final_leaf_inventory import final_mtime_category
 from .placement_artifacts import STAGING_SIDECARS
@@ -84,3 +91,52 @@ def has_custody(staging: str, final: str, name: str, leaves: tuple[QueueStagingL
     except (OSError, ValueError, OverflowError):
         return False
     return True
+
+
+def scope_is_clear(
+        name: str, pair_id: str | None, leaves: tuple[QueueStagingLeaf, ...],
+        owners: Iterable[str], native_ids: Iterable[str | None], stopped: AbstractSet[str],
+) -> bool:
+    overlaps = ScopedOwnerOverlap(pair_id, (name,), include_unscoped=True)
+    return (not any(map(overlaps, owners)) and not any(native is None or overlaps(native) for native in native_ids)
+            and not has_persist_marker(stopped, name, pair_id)
+            and not any(has_persist_marker(stopped, name + "/" + leaf.relative_path, pair_id) for leaf in leaves))
+
+def missing_root_token(
+        file: ModelFile, scanner: object, remote_ready: Iterable[str | None], *, probe: bool,
+        pending_completion: Callable[[tuple[str, str, str | None]], bool],
+        resolve: Callable[[str, str], tuple[str, str, str, str] | None],
+        retirement: Callable[[str, str, str, str, tuple[str, str]], tuple[str, object]],
+) -> tuple[str, int] | None:
+    """Bind a fresh remote-only directory to exact local absence for manual Queue."""
+    pair_id = file.path_pair_id
+    if (
+        not pair_id or not file.is_dir or file.full_path != file.name
+        or "/" in file.name or "\\" in file.name
+        or file.state != ModelFile.State.DEFAULT or file.local_size is not None or file.local_present
+        or not file.remote_has_transferable_content or file.explicitly_stopped or file.final_move_pending
+        or pending_completion((file.name, pair_id, file.path_pair_name))
+        or pair_id not in remote_ready
+        or os.stat not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
+    ):
+        return None
+    read_scope = getattr(scanner, "root_scan_authority_snapshot", None)
+    scope = read_scope(pair_id) if callable(read_scope) else None
+    if not root_proof.valid_snapshot(scope):
+        return None
+    # Use the current scanner identity to fence admission. Only the
+    # no-follow filesystem checks below prove absence for the selected root.
+    token = scope[:2]
+    if not probe:
+        return token
+    try:
+        paths = resolve(file.name, pair_id)
+        if paths is None:
+            return None
+        staging_root, final_root, staging, final = paths
+        journal, _ = retirement(file.name, pair_id, staging, final, paths[:2])
+        if retirement_journal.path_exists(journal):
+            return None
+        return token if roots_absent(staging_root, final_root, file.name) else None
+    except OSError:
+        return None

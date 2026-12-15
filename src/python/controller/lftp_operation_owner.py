@@ -6,6 +6,7 @@ from concurrent.futures import CancelledError, Executor, Future, ThreadPoolExecu
 from dataclasses import dataclass
 from datetime import datetime
 from logging import Logger
+from threading import Lock
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Callable, Iterator, Literal
 
@@ -166,6 +167,7 @@ class LftpOperationOwner:
         self._wake = wake
         self._executor: Executor | None = None
         self._closing = False
+        self._start_fence = Lock()
         self._shutdown_started = False
         self._operations: list[LftpOperation] = []
         self._status: LftpStatusPoll | None = None
@@ -176,7 +178,17 @@ class LftpOperationOwner:
         return self._closing
 
     def begin_closing(self) -> None:
-        self._closing = True
+        with self._start_fence:
+            if self._closing:
+                return
+            self._closing = True
+        # A cancelled Future still belongs to the normal receipt settlement.
+        # Neither the executor shutdown nor a callback can start its command.
+        for operation in tuple(self._operations):
+            operation.future.cancel()
+        poll = self._status
+        if poll is not None:
+            poll.future.cancel()
 
     def operations(self) -> Iterator[LftpOperation]:
         return iter(self._operations)
@@ -204,13 +216,21 @@ class LftpOperationOwner:
         executor = self._executor
         if executor is None:
             return False
+        def start_command() -> object:
+            # Future.running() can become true before this invocation enters.
+            # Only the worker that crossed this fence may run while closing.
+            with self._start_fence:
+                if self._closing:
+                    raise CancelledError("LFTP operation closed before execution")
+            return command.run()
+
         observe = trace.observe
-        run = command.run
+        run = start_command
         if observe is not None:
             def observed_run() -> object:
                 _emit(observe, "worker_enter", "running")
                 try:
-                    result = command.run()
+                    result = start_command()
                 except BaseException as error:
                     _emit(observe, "worker_exception", "exception", error=error)
                     raise

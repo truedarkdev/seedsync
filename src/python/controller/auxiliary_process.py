@@ -7,17 +7,31 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import IntEnum
 from functools import partial
+from contextlib import suppress
 from logging import Logger
 from time import monotonic
-from typing import Callable, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Callable, Generic, Protocol, TypeVar
 
 from common import AppProcess, MultiprocessingLogger
 from model import ModelFile
 
+from .command import Command
+from .command_reply import CommandRecorder, CommandReject
 from .placement_commands import PlacementCommandScope, retry_paths_overlap
+
+if TYPE_CHECKING:
+    from extract import ExtractProcess, ExtractRequest
+    from validate import ValidateProcess
+
+    from .archive_trace import ArchiveTrace
+    from .pair_work import PairWork
 
 _Process = TypeVar("_Process", bound=AppProcess)
 _Command = TypeVar("_Command")
+
+
+def auxiliary_unavailable(command: Command) -> str:
+    return f"{command.action.name.capitalize()} worker unavailable"
 
 
 def auxiliary_preflight(file: ModelFile, filename: str, *, extracting: bool) -> tuple[str, int, str] | None:
@@ -393,3 +407,71 @@ class AuxiliaryProcess(Generic[_Process]):
                 self._close_idle_queues(reap.old)
         finally:
             self._teardown(label, reap.replacement)
+
+
+class AuxiliaryCommands:
+    """Own extraction and validation startup, reservations and dispatch."""
+
+    def __init__(self) -> None:
+        self.starts = PendingAuxiliaryStarts[Command]()
+        self.extract: AuxiliaryProcess[ExtractProcess] | None = None
+        self.validate: AuxiliaryProcess[ValidateProcess] | None = None
+
+    def dispatch(
+            self, command: Command, file: ModelFile, work: PairWork, *,
+            request: Callable[[ModelFile], ExtractRequest | None], timeout: float,
+            archive: ArchiveTrace, record: CommandRecorder, temporary: Callable[..., None],
+            reject: CommandReject, logger: Logger,
+    ) -> bool:
+        extracting = command.action is Command.Action.EXTRACT
+
+        def observe(event: str, traced: bool = False, **details: object) -> None:
+            with suppress(Exception):
+                temporary(event, file_id=file.file_id, file_name=file.name,
+                          state=getattr(file.state, "name", file.state), **details)
+            if traced:
+                archive.file_event(event, file, **details)
+
+        if extracting:
+            observe("extract_command_evaluating", local_size=file.local_size, remote_size=file.remote_size)
+        traced = extracting and archive.matches(file.name, file.file_id)
+        if (error := auxiliary_preflight(file, command.filename, extracting=extracting)) is not None:
+            message, status, reason = error
+            if extracting:
+                observe("extract_command_blocked", traced, reason=reason)
+            reject(command, message, status, file)
+            return False
+
+        if extracting:
+            assert self.extract is not None
+            observe("extract_command_queued", traced)
+            try:
+                extraction = request(file)
+            except Exception:
+                logger.warning("Extract worker dispatch failed for %s", file.file_id, exc_info=True)
+                reject(command, auxiliary_unavailable(command), 500, file)
+                return False
+            if extraction is None:
+                reject(command, f"Path pair '{file.path_pair_id}' is unavailable for extraction", 404, file)
+                return False
+            outcome = self.starts.offer(
+                command, file, self.extract, work.extracting,
+                lambda process: process.extract(extraction, flow_id=command.flow_id), timeout=timeout,
+            )
+        else:
+            assert self.validate is not None
+            outcome = self.starts.offer(
+                command, file, self.validate, work.validating, lambda process: process.validate(file), timeout=timeout,
+            )
+
+        if outcome is None:
+            return False
+        if outcome is not AuxiliaryDispatchStatus.DISPATCHED:
+            reject(command, auxiliary_unavailable(command), outcome.value, file)
+            return False
+        if extracting:
+            observe("extract_command_dispatched")
+        with suppress(Exception):
+            record(command, "command_dispatched",
+                   {"command": command.action.name, "mode": f"{command.action.name.lower()}_process_queue"}, file=file)
+        return True

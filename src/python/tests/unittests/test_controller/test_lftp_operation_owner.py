@@ -1,6 +1,9 @@
 import logging
+from concurrent.futures import CancelledError
 from datetime import datetime, timedelta
 from threading import Event, get_ident
+
+import pytest
 
 from controller.lftp_operation_owner import LftpCommand, LftpExecutionTrace, LftpOperationOwner
 from controller.lftp_operation_settlement import LftpCompletion, LftpQueueResult
@@ -172,3 +175,63 @@ def test_shutdown_closes_once_on_the_same_transport_after_interrupting_a_held_co
     finally:
         release.set()
         owner.shutdown(close, None, 3, logging.getLogger(__name__))
+
+def test_shutdown_cancels_waiting_queue_before_settling_while_running_work_finishes():
+    started, release = Event(), Event()
+    observed = []
+    owner = LftpOperationOwner(lambda: None)
+
+    def closed():
+        observed.append("backend closed")
+
+
+    def running():
+        started.set()
+        assert release.wait(3)
+        observed.append("running transfer finished")
+
+    try:
+        assert owner.submit(LftpCommand("queue", running, "running"), LftpExecutionTrace())
+        assert started.wait(3)
+        assert owner.submit(LftpCommand("queue", lambda: observed.append("waiting transfer ran"), "waiting"),
+                            LftpExecutionTrace(cancelled=lambda: observed.append("waiting cancelled")))
+        active, queued = list(owner.operations())
+        owner.begin_closing()
+        observed.append("callers settled")
+        release.set()
+        owner.shutdown(closed, None, 3, logging.getLogger(__name__))
+
+        assert queued.future.cancelled()
+        assert not active.future.cancelled()
+        assert active.future.result(timeout=3) is None
+        assert observed == ["waiting cancelled", "callers settled", "running transfer finished", "backend closed"]
+        assert not owner.submit(LftpCommand("queue", running), LftpExecutionTrace())
+    finally:
+        release.set()
+        owner.shutdown(closed, None, 3, logging.getLogger(__name__))
+
+def test_shutdown_fences_running_future_that_has_not_started_native_work():
+    entered, release = Event(), Event()
+    called = []
+    owner = LftpOperationOwner(lambda: None)
+
+    def watch(stage, outcome, **details):
+        if stage == "worker_enter":
+            entered.set()
+            assert release.wait(3)
+
+    try:
+        assert owner.submit(LftpCommand("queue", lambda: called.append("native"), "target"),
+                            LftpExecutionTrace(observe=watch))
+        assert entered.wait(3)
+        operation, = owner.operations()
+        assert operation.future.running()
+        owner.begin_closing()
+        assert not operation.future.cancelled()
+        release.set()
+        with pytest.raises(CancelledError):
+            operation.future.result(timeout=3)
+        assert not called
+    finally:
+        release.set()
+        owner.shutdown(lambda: None, None, 3, logging.getLogger(__name__))

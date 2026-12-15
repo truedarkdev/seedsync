@@ -1,9 +1,13 @@
+from logging import getLogger
+from unittest.mock import Mock
+
 from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
 
 from controller.command import Command
+from controller.command_cleanup import DeleteCommand
 from controller.delete_ingress import DeleteAdmissionKind, DeleteAdmissions
 
 
@@ -159,3 +163,36 @@ def test_manual_delete_promotes_only_an_automatic_remote_request():
         else:
             assert automatic.origin == "auto_queue"
             assert automatic.lifecycle_token is token
+
+
+def test_refused_delete_joins_remaining_direct_waiter_after_callback_failure(tmp_path):
+    from controller.command_reply import CommandReply
+    from model import ModelFile
+
+    source = tmp_path / "folder"
+    source.mkdir()
+    selected = source / "retained.bin"
+    selected.write_bytes(b"selected")
+    file = ModelFile("folder", True)
+    command = Command(Command.Action.DELETE_LOCAL, file.file_id)
+    first, second = Mock(), Mock()
+    first.on_failure.side_effect = OSError("callback failed")
+    command.add_callback(first)
+    command.add_callback(second)
+    processes, lock = Mock(), Mock()
+    record = Mock(side_effect=OSError("trace failed"))
+    logger = getLogger(__name__)
+
+    def reject(command, message, status, file):
+        CommandReply(message, status).reject_dispatch(command, file, logger, record)
+
+    delete = DeleteCommand(command, file, processes, lock, [], logger, reject)
+    revoke, advance = Mock(), Mock()
+    assert not delete.reserve_worker(None, revoke, advance)
+    assert selected.read_bytes() == b"selected"
+    processes.defer_delete_worker.assert_not_called()
+    revoke.assert_not_called()
+    advance.assert_not_called()
+    for callback in (first, second):
+        callback.on_failure.assert_called_once_with("Delete target could not be verified", 409)
+        callback.on_success.assert_not_called()

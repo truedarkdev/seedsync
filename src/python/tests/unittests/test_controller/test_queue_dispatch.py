@@ -425,3 +425,59 @@ def test_prepared_transfer_selects_exactly_one_submission_route(asynchronous):
         assert submission == (QueueSubmission.INLINE_SUBMITTED, None)
         send.assert_called_once_with()
         enqueue.assert_not_called()
+
+
+@pytest.mark.parametrize("authorized, accepted, expected", [
+    (True, True, ["send", "observe", "publish", "retire", "acknowledge"]),
+    (True, False, ["send", "retire", "rollback", "observe", "reject"]),
+    (False, True, ["reject"]),
+])
+def test_queue_launch_owns_terminal_handoff(authorized, accepted, expected):
+    pending = QueueDispatchRegistry()
+    calls = []
+
+    def sent():
+        calls.append("send")
+        return accepted
+
+    launch = _launch(pending, invoke=sent)
+    if authorized:
+        assert pending.reserve(launch.file.file_id, launch.dispatch)
+
+    def effect(name):
+        return lambda *args, **kwargs: calls.append(name)
+
+    launch.settle(pending, Mock(), rollback=effect("rollback"), retire=effect("retire"), reject=effect("reject"),
+                  observe=effect("observe"), publish=effect("publish"), acknowledge=effect("acknowledge"))
+    assert calls == expected
+
+
+def test_staging_guard_never_probes_scope_for_replaced_dispatch():
+    pending = QueueDispatchRegistry()
+    launch = _launch(pending, invoke=Mock())
+    file_id = launch.file.file_id
+    plan = Mock()
+    guard = StagingQueueGuard(launch.command, launch.file, False, False, plan, 3, None, "/final")
+    newer = _launch(pending, invoke=Mock())
+    assert pending.reserve(file_id, newer.dispatch)
+    no_read = Mock(side_effect=AssertionError("stale dispatch must not inspect source or Stage"))
+    assert not guard.selection_is_current(file_id, launch.dispatch, pending, generation=3, refreshing=False,
+                                          closing=False, reconciled={"pair-a"}, source=no_read, scope_clear=no_read)
+    no_read.assert_not_called()
+
+
+def test_staging_guard_rechecks_expiry_inside_lock_and_releases_it():
+    from controller.queue_admission import QueueStagingAuthority
+
+    pending = QueueDispatchRegistry()
+    launch = _launch(pending, invoke=Mock())
+    plan = Mock()
+    guard = StagingQueueGuard(launch.command, launch.file, False, False, plan, 3, 10.0, "/final")
+    with patch("controller.queue_admission.time.monotonic", side_effect=[8.0, 9.0, 10.0]),             patch("controller.queue_staging.has_custody", return_value=True) as custody:
+        acquire, release, current = Mock(return_value=True), Mock(), Mock()
+        result = guard.authorize("/stage", "folder", acquire, release, 4.0, current)
+    assert result is QueueStagingAuthority.EXPIRED
+    custody.assert_called_once_with("/stage", "/final", "folder", plan.leaves)
+    acquire.assert_called_once_with(1.0)
+    release.assert_called_once_with()
+    current.assert_not_called()

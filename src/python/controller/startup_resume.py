@@ -7,6 +7,7 @@ from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
+from logging import Logger
 import errno
 import hashlib
 import json
@@ -292,6 +293,39 @@ class StartupRecovery:
     def retry(self, pair_id: PairId) -> None:
         self._inspected.discard(pair_id)
         self._awaiting = None
+
+
+    def recover(
+            self, remote_files: Iterable[SystemFile], roots: StartupRecoveryRoots,
+            listings: Mapping[PairId, StartupStageListing | OSError] | None, persist: ControllerPersist,
+            callbacks: StartupRecoveryActions, logger: Logger, *, selected: AbstractSet[PairId] | None = None,
+    ) -> None:
+        scopes = self.inspect(roots.enabled, remote_files, selected=selected)
+        if not scopes:
+            return
+        completed: set[PairId] = set()
+        counts: Counter[StartupCheckpointDecision] = Counter()
+        for pair_id, files in scopes.items():
+            stage = roots.staging.get(pair_id) if files else None
+            scope = StartupRecoveryScope(
+                pair_id, files, frozenset(marker_paths_for_pair(getattr(persist, "folder_resume_intents", {}), pair_id)),
+                stage, roots.enabled.get(pair_id) if pair_id is not None else None, roots.legacy_final,
+            )
+            result = recover_startup_scope(
+                scope, listings, persist, counts, read_owned=callbacks.read_owned, safe_entry=callbacks.safe_entry,
+                saved_folder=callbacks.saved_folder, submit=callbacks.submit,
+            )
+            if isinstance(result, OSError):
+                logger.warning("Failed to inspect staging path '%s': %s", stage, result)
+            elif result:
+                completed.add(pair_id)
+        self.finish(completed)
+        logger.info(
+            "Startup recovery attempted %d scope(s), submitted %d checkpoint(s), "
+            "skipped %d stopped and %d owned candidate(s); %d scope(s) await reconciliation",
+            len(scopes), counts[StartupCheckpointDecision.ADMIT], counts[StartupCheckpointDecision.STOPPED],
+            counts[StartupCheckpointDecision.OWNED], len(self.pending(roots.enabled)),
+        )
 
 
 class StartupRecoveryOwners:
@@ -833,6 +867,21 @@ def plan_startup_checkpoints(
         staging_path, entry, entries=entry_names, remote=remote, nested_roots=nested_roots, safe_entry=safe_entry,
         permits_legacy=permits_legacy, prepared_nested=nested_candidates is not None,
     ) for entry in entries if entry.split("/", 1)[0] not in saved_folders)
+
+
+@dataclass(frozen=True)
+class StartupRecoveryRoots:
+    enabled: Mapping[str, PathPair]
+    staging: Mapping[PairId, str]
+    legacy_final: str
+
+
+@dataclass(frozen=True)
+class StartupRecoveryActions:
+    read_owned: Callable[[PairId], set[str]]
+    safe_entry: SafeStageEntry
+    saved_folder: Callable[[PairId, str, bool], None]
+    submit: Callable[[StartupCheckpoint, PairId, str, str | None], bool]
 
 
 @dataclass(frozen=True)

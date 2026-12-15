@@ -7,15 +7,19 @@ from dataclasses import dataclass, replace
 from enum import Enum
 import os
 import secrets
-from typing import TYPE_CHECKING, Callable, Literal, Protocol
+import time
+from typing import TYPE_CHECKING, Callable, Literal, Mapping, Protocol
 
 from lftp import Lftp, LftpError, LftpJobStatusParserError
 from lftp import lftp as native_lftp
 from model import ModelFile
 from transfer import RcloneTransferError
 
+from . import stop_trace
+from .command_reply import CommandReject, CommandReply
 from .controller_persist import FolderIntentWrite
-from .stop_settlement import StopAdmission, StopSettlement
+from .queue_retry import DeferredQueueRetirement
+from .stop_settlement import StopAdmission, StopRestore, StopSettlement
 
 if TYPE_CHECKING:
     from transfer import RcloneTransferBackend
@@ -23,12 +27,20 @@ if TYPE_CHECKING:
     from .command import Command
     from .command_reply import CommandRecorder
     from .download_start_lifecycle import DownloadStartLifecycle, DownloadStartLifecycleEntry
+    from .lftp_status_intake import LftpStatusState
+    from logging import Logger
     from .queue_dispatch_registry import QueueDispatchRegistry
     from .queue_retry import DeferredQueueIntent
+    from .queue_retry_scheduler import QueueRetryScheduler
 
 
 class SubmitStop(Protocol):
     def __call__(self, send: Callable[[], object], *, stop: StopSettlement, stop_poll_correlation: str | None) -> bool: ...
+
+
+class RollbackStop(Protocol):
+    def __call__(self, file_id: str, admission: StopAdmission, *, backend_outcome: str,
+                 rejection_reason: str, sequence: int, poll_correlation: str | None) -> None: ...
 
 
 class StopRoute(Enum):
@@ -91,6 +103,29 @@ class StopLaunch:
     remote_path: str | None = None
     local_path: str | None = None
 
+    @classmethod
+    def admit(
+            cls, command: Command, file: ModelFile, observed: StopAdmission, deferred: DeferredQueueIntent | None,
+            *, completion: bool, active_scan_ready: bool, deletion_pending: Callable[[], bool],
+            idle_proven: Callable[[], bool], saved_startup: Callable[[], bool],
+            paths: Callable[[], tuple[str | None, str | None, str | None]], pending_dispatch: bool,
+    ) -> StopLaunch | CommandReply:
+        route = plan_stop(
+            file, pending_dispatch=pending_dispatch, deferred_queue=deferred is not None, pending_completion=completion,
+            retry_stopped=observed.marker_before, active_scan_ready=active_scan_ready, deletion_pending=deletion_pending,
+            idle_proven=idle_proven, saved_startup=saved_startup,
+        )
+        if isinstance(route, StopRefusal):
+            return CommandReply(route.value.format(command.filename), 409)
+        stage = remote = local = None
+        if route is StopRoute.TRANSFER:
+            try:
+                stage, remote, local = paths()
+            except LftpError as error:
+                return CommandReply(f"Transfer backend error: {error}", 500)
+        return cls(command, file, route, observed, deferred=deferred, completion=completion,
+                   observed_stage=stage, remote_path=remote, local_path=local)
+
     def saved(self, *, retire_previous: bool) -> StopLaunch:
         admission = self.admission
         return replace(self, admission=replace(
@@ -127,6 +162,37 @@ class StopLaunch:
         stop.lifecycle_epoch = lifecycle_epoch
         self.deferred.stop_settlement = stop
         return self.deferred
+
+    def cancel_deferred(
+            self, stop: StopSettlement, now: float, generation: int | None, lifecycle_epoch: int,
+            retire: Callable[[DeferredQueueIntent, str], DeferredQueueRetirement], record: CommandRecorder,
+            reject: CommandReject,
+    ) -> DeferredQueueIntent | None:
+        deferred = self.wait_for_cleanup(stop, now, generation, lifecycle_epoch)
+        retirement = retire(deferred, "stopped")
+        if retirement is DeferredQueueRetirement.BLOCKED:
+            stop.take_callbacks()
+            reject(self.command, "Queue stop is waiting for collision cleanup", 409, self.file)
+            return None
+        self.record_dispatch(record)
+        return deferred if retirement is DeferredQueueRetirement.RETIRED else None
+
+    def reject_kill(
+            self, stop: StopSettlement, dispatch: StopDispatch, sequence: int,
+            park_restore: Callable[[StopRestore], bool], rollback: RollbackStop, reject: CommandReject,
+    ) -> None:
+        assert dispatch.error is not None
+        file_id = self.file.file_id
+        admission = stop.admission
+        failure = dispatch.error, dispatch.status
+        restore = StopRestore.prepare(file_id, sequence, stop, admission, failure, self)
+        restoring = restore is not None and park_restore(restore)
+        rollback(file_id, replace(admission, folder_resume=None) if restoring else admission,
+                 backend_outcome=dispatch.outcome, rejection_reason=dispatch.reason,
+                 sequence=sequence, poll_correlation=dispatch.poll_correlation)
+        if not restoring:
+            stop.take_callbacks()
+            reject(self.command, *failure, self.file)
 
     def dispatch_kill(
             self, backend: Lftp | RcloneTransferBackend, stop: StopSettlement, submit: SubmitStop | None,
@@ -166,3 +232,91 @@ class StopDispatch:
     error: str | None = None
     status: int = 0
     poll_correlation: str | None = None
+
+@dataclass(frozen=True)
+class StopCommands:
+    pending: QueueDispatchRegistry
+    starts: DownloadStartLifecycle
+    markers: set[str]
+    retries: QueueRetryScheduler
+    status: LftpStatusState
+    generation: int | None
+    epochs: Mapping[str, int]
+    context: object
+    logger: Logger
+
+    def finish(
+            self, launch: StopLaunch, stopped_queue_ids: set[str], fail: CommandReject, *, backend: Lftp | RcloneTransferBackend,
+            submit: Callable[[int], SubmitStop | None], write_revocation: Callable[[FolderIntentWrite, str], bool],
+            preserve_marker: Callable[[str], None], finish_deferred: Callable[[DeferredQueueIntent, tuple[Command, ModelFile]], None],
+            park_restore: Callable[[StopRestore], bool], rollback: RollbackStop, consume_completion: Callable[[str], object],
+            advance: Callable[[str, bool], None], retire_startup: Callable[[str], None], clear_validation: Callable[[str], None],
+            record: CommandRecorder, observe_stop: Callable[..., None],
+    ) -> None:
+        command, file, route = launch.command, launch.file, launch.route
+        file_id = file.file_id
+        lifecycle_before = None
+        if route is StopRoute.TRANSFER:
+            lifecycle_before = self.starts.snapshot(file_id)
+            with suppress(Exception):
+                observe_stop(
+                    "stop", file_id, file.name, file.path_pair_id, file.is_dir, getattr(file.state, "name", file.state),
+                    launch.observed_stage, launch.admission.marker_before,
+                )
+        edit = launch.restart_revocation()
+        if edit is not None and not write_revocation(edit, file_id):
+            fail(command, "Folder restart intent could not be revoked", 503, file)
+            return
+        stop = launch.claim(
+            file_id, self.pending, self.starts, self.markers,
+            stopped_queue_ids, lifecycle_before,
+        )
+        admission = stop.admission
+        if route is StopRoute.DEFERRED_QUEUE:
+            # Deferred cancellation owns the marker without advancing the transfer epoch.
+            preserve_marker(file_id)
+            deferred = launch.cancel_deferred(
+                stop, time.monotonic(), self.generation,
+                self.epochs.get(file_id, 0),
+                self.retries.retire, record, fail,
+            )
+            if deferred is not None:
+                finish_deferred(deferred, (command, file))
+            return
+
+        waiting = False
+        if route is StopRoute.TRANSFER:
+            sequence = self.pending.next_sequence(file_id)
+            dispatch = launch.dispatch_kill(backend, stop, submit(sequence))
+            if dispatch.error is not None:
+                launch.reject_kill(stop, dispatch, sequence, park_restore, rollback, fail)
+                return
+            waiting = dispatch.outcome == "pending"
+            stop_trace.transition(self.context,
+                file_id, source="stop", marker_before=admission.marker_before, marker_after=True,
+                backend_outcome=dispatch.outcome, marker_observed=True, operation_sequence=sequence,
+                message="transfer_stop_marker_transition", stop_poll_correlation=dispatch.poll_correlation,
+            )
+        elif route is StopRoute.PENDING_COMPLETION:
+            consume_completion(file_id)
+        advance(file_id, route is not StopRoute.PENDING_COMPLETION)
+        if route is StopRoute.SAVED_STARTUP:
+            retire_startup(file_id)
+        else:
+            self.status.refresh_at()
+        if route is StopRoute.PENDING_COMPLETION:
+            stop_trace.transition(self.context,
+                file_id, source="stop", marker_before=admission.marker_before, marker_after=True,
+                backend_outcome="success", marker_observed=True, rejection_reason="none",
+                message="transfer_stop_pending_completion",
+            )
+        elif route is StopRoute.TRANSFER:
+            launch.record_dispatch(record)
+        if waiting:
+            clear_validation(file_id)
+        else:
+            clear_validation(file_id)
+            StopSettlement.publish_success(
+                stop.take_callbacks() or [], self.logger, record, (command, file),
+                None if route is StopRoute.TRANSFER else route.value,
+            )

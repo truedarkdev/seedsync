@@ -342,7 +342,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                 closed_executor.shutdown()
 
                 def reject_first_merge_submit(work, *args, **kwargs):
-                    matches = (work.__name__ == "__perform_empty_retry_merge" if empty_submit_rejection else
+                    matches = (work.__name__ == "merge" if empty_submit_rejection else
                                isinstance(getattr(work, "__self__", None),
                                           collision_claim.placement_publication.MergedDirectorySync))
                     if not rejected.is_set() and matches:
@@ -460,7 +460,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         assert destination.stat().st_ino == final_ino
                         assert hashlib.sha256(destination.read_bytes()).hexdigest() == digest
                         assert [cb.on_success.call_count + cb.on_failure.call_count for cb in retry_callbacks] == [1, 1]
-                        assert target not in controller._Controller__move_attempt_reservations
+                        assert target not in controller._move_attempts.entries
                         assert target not in persist.downloaded_file_names
                         return
                     if shutdown_on_rejection:
@@ -472,7 +472,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                         controller.exit()
                         assert retry.result(timeout=2).status_code == 503
                         assert [cb.on_success.call_count + cb.on_failure.call_count for cb in retry_callbacks] == [1, 1]
-                        assert target not in controller._Controller__move_attempt_reservations
+                        assert target not in controller._move_attempts.entries
                         assert (stage / "collision").is_dir() and not source.parent.exists()
                         assert destination.stat().st_ino == final_ino
                         assert hashlib.sha256(destination.read_bytes()).hexdigest() == digest
@@ -483,7 +483,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     if executor_rejection:
                         assert retry.result(timeout=1).status_code == 409
                         settlement = controller._collisions.settlement
-                        assert controller._Controller__move_attempt_reservations[target] is settlement.scope.retired.authority
+                        assert controller._move_attempts.entries[target] is settlement.scope.retired.authority
                         assert controller._collisions._executor is not used_executor
                     else:
                         assert not retry.done()
@@ -787,7 +787,7 @@ def test_held_first_retry_move_claim_keeps_peer_http_queue_and_progress_live(tmp
                     )
                     assert (target in persist.downloaded_file_names) is (response.status_code == 200)
                     assert [cb.on_success.call_count + cb.on_failure.call_count for cb in retry_callbacks] == [1, 1]
-                    assert target not in controller._Controller__move_attempt_reservations
+                    assert target not in controller._move_attempts.entries
                     assert destination.stat().st_ino == final_ino
                     assert hashlib.sha256(destination.read_bytes()).hexdigest() == digest
                     if case in ("final-merge-replaced", "final-merge-late-replaced", "final-merge-nested-replaced",

@@ -3,22 +3,29 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import suppress
+from functools import partial
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Protocol
 
+from lftp import LftpError
 from system import SystemFile
 
 from .queue_admission import (
     QUEUE_ADMISSION_CHANGED, STAGING_PLAN_UNAVAILABLE, QueueCollisionObservation, QueueOwnership, QueuePublication,
-    QueueRoute, QueueRouteRefusal, QueueStageRoute, QueueStagingPlan, QueueTransportAdmission, StagingQueueGuard,
+    QueueRoute, QueueRouteRefusal, QueueStageRoute, QueueStagingAuthority, QueueSubmission, QueueStagingPlan, QueueTransportAdmission, StagingQueueGuard,
     observe_queue_collision, plan_queue_staging,
 )
+from .command_reply import CommandRecorder, CommandReject, CommandReply
 from .queue_dispatch import QueueTransfer, exclude_staging_leaves
 from .queue_dispatch_registry import PendingFinalFolderQueue
 from .queue_retry import DeferredQueueIntent, DeferredQueueRetirement, DeferredQueueWaiter, StagingQueueScanWait
 from .queue_trace import dispatch_fields, readiness_fields
 
 if TYPE_CHECKING:
+    from logging import Logger
+
     from common.exclude_patterns import ExactPathExclusion
     from common.path_pair import PathPair
     from model import ModelFile
@@ -31,8 +38,29 @@ if TYPE_CHECKING:
     from .queue_collision import QueueCollisionCheck
     from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
     from .queue_retry import DeferredQueueOwner, JoinedQueueHandoff
+    from .queue_retry_scheduler import QueueRetryScheduler
     from .queue_trace import QueueTrace
+    from .command_reply import CallbackObservation
     from .startup_resume import FileResumePermission, SavedFolderProof
+
+
+def transfer_relative_path(file: ModelFile) -> str:
+    """Bind the model hierarchy to a safe pair-relative transfer path."""
+    path = file.full_path
+    if not isinstance(path, str) or not path or os.path.isabs(path) or os.path.splitdrive(path)[0]:
+        raise LftpError("Model file path must be relative")
+    parts = path.replace("\\", "/").split("/")
+    if any(not part or part in (".", "..") for part in parts):
+        raise LftpError("Model file path must be a safe relative path")
+    return "/".join(parts)
+
+
+class SubmissionObservation(Protocol):
+    def __call__(self, submission: QueueSubmission) -> None: ...
+
+
+class AcceptedQueueReply(Protocol):
+    def __call__(self, command: Command, file: ModelFile, mode: str | None = None, **details: bool) -> None: ...
 
 
 class RetireQueueIntent(Protocol):
@@ -79,6 +107,14 @@ class QueueStageEvidence:
 class IdempotentQueue(QueuePublication):
     ownership: QueueOwnership
 
+    def acknowledge(self, turn: QueueCommand, publish: Callable[[QueuePublication], None],
+                    reply: AcceptedQueueReply) -> None:
+        publish(self)
+        owned = self.ownership
+        turn.no_transport("accepted", "already_active" if owned.already_active else "pending")
+        reply(self.command, self.file, "idempotent_noop", already_active=owned.already_active,
+              already_dispatched=owned.already_dispatched, stopped_marked=self.stopped_marked)
+
 
 @dataclass(frozen=True)
 class AdmittedQueueLaunch:
@@ -88,6 +124,21 @@ class AdmittedQueueLaunch:
     transport: QueueTransportAdmission
     staging: QueueStagingPlan | None
     operation_sequence: int
+
+    def bind_authority(
+            self, staging_guard: object, dispatch: PendingQueueDispatch, *,
+            saved_folder: Callable[[ModelFile, PendingQueueDispatch, SavedFolderProof], QueueStagingAuthority],
+            staging: Callable[[str, PendingQueueDispatch, StagingQueueGuard, str | None, str], QueueStagingAuthority],
+            folder: Callable[[PendingQueueDispatch], QueueStagingAuthority],
+    ) -> tuple[Callable[[], QueueStagingAuthority] | None, str | None]:
+        saved = self.transport.folder_resume_progress
+        if self.target.asynchronous and saved is not None:
+            return partial(saved_folder, self.file, dispatch, saved), None
+        if isinstance(staging_guard, StagingQueueGuard):
+            return partial(staging, self.file.file_id, dispatch, staging_guard, self.target.stage, self.target.relative_path), None
+        if self.file.is_dir:
+            return partial(folder, dispatch), "Folder Queue authority changed"
+        return None, None
 
     def prepare(
             self, refresh: int,
@@ -159,6 +210,91 @@ class QueueCommand:
         if refusal.transport_reason is not None:
             self.no_transport("rejected", "not_applicable", refusal.transport_reason)
         return refusal
+
+    def receive(
+            self, retries: QueueRetryScheduler, reject: CommandReject, *,
+            startup_proof: Callable[[], SavedFolderProof | None],
+            conflict: Callable[[ModelFile], tuple[str, int] | None],
+    ) -> tuple[DeferredQueueIntent | None, bool, SavedFolderProof | None] | None:
+        if self.joined is not None:
+            intent, allow_local_root_proof = self.joined
+            if retries.scan_handoff(intent, self.file, allow_recoverable_local_root_proof=allow_local_root_proof) is None:
+                return None
+            self.intents.resume_collision(intent)
+        saved = None
+        if self.command.origin == "startup_recovery":
+            saved = startup_proof()
+            if saved is None:
+                return None
+        if failure := conflict(self.file):
+            reject(self.command, *failure, self.file)
+            return None
+        intent = self.intents.get(self.file.file_id)
+        stopped = self.stopped(intent, retries.stopped, retries.retire, reject, logger=retries.logger,
+                               rejected_waiter=retries.notify_failure)
+        return (intent, stopped, saved) if stopped is not None else None
+
+    def target(
+            self, intent: DeferredQueueIntent | None, retries: QueueRetryScheduler, reject: CommandReject,
+            pair: PathPair | None, stage: str | None, *, asynchronous: bool, native: bool,
+            submission: SubmissionObservation, observe_stop: Callable[[bool], None],
+    ) -> QueueTarget | None:
+        try:
+            path = transfer_relative_path(self.file)
+        except LftpError as error:
+            failed = QueueSubmission.error_for(asynchronous)
+            retries.retire(intent, failed.retirement_reason)
+            submission(failed)
+            reject(self.command, *failed.failure_response(str(error)), self.file)
+            return None
+        stopped = self.stopped(intent, retries.stopped, retries.retire, reject, logger=retries.logger,
+                               final=True, rejected_waiter=retries.notify_failure)
+        if stopped is None:
+            return None
+        observe_stop(stopped)
+        return QueueTarget(path, pair, stage, stopped, asynchronous, native)
+
+    def stopped(
+            self, intent: DeferredQueueIntent | None, read: Callable[[str, str | None], bool],
+            retire: RetireQueueIntent, reject: CommandReject, *, logger: Logger, final: bool = False,
+            rejected_waiter: Callable[[Command, str], None],
+    ) -> bool | None:
+        command, file = self.command, self.file
+        try:
+            return read(file.full_path, file.path_pair_id)
+        except Exception:
+            with suppress(Exception):
+                logger.warning(
+                    "Queue final stop-state lookup failed; rejecting admission safely" if final else
+                    "Queue stop-state lookup failed; rejecting admission safely", exc_info=True,
+                )
+        # The exact terminal intent owns restoration of any collision claim.
+        if intent is None:
+            intent = DeferredQueueIntent(command, file.file_id, file.path_pair_id)
+            self.intents.retain(intent)
+        elif intent.join_waiter(command) is DeferredQueueWaiter.ALREADY_REJECTED:
+            rejected_waiter(command, "preflight was already rejected")
+            return None
+        if retire(intent, "stop_state_unknown", reply=True) is not DeferredQueueRetirement.RETIRED:
+            reject(intent.command, "Queue stop state is unavailable; Queue was rejected", 409, file)
+        return None
+
+    def launch_for(
+            self, admitted: AdmittedQueueLaunch | QueueRouteRefusal | IdempotentQueue | DeferredQueueWaiter | None,
+            reject: CommandReject, *,
+            accept_owned: Callable[[QueuePublication], None], reply: AcceptedQueueReply,
+            rejected_waiter: Callable[[Command, str], None],
+    ) -> AdmittedQueueLaunch | None:
+        if isinstance(admitted, AdmittedQueueLaunch):
+            return admitted
+        if isinstance(admitted, IdempotentQueue):
+            admitted.acknowledge(self, accept_owned, reply)
+        elif isinstance(admitted, QueueRouteRefusal):
+            reject(self.command, admitted.message.format(self.command.filename), admitted.status, self.file)
+        elif admitted is DeferredQueueWaiter.ALREADY_REJECTED:
+            rejected_waiter(self.command, "preflight was already rejected")
+            self.decision("deferred", "duplicate_waiter_coalesced")
+        return None
 
     def admit(
             self, builder: ModelBuilder, directory: QueueDirectoryEvidence, stage: QueueStageEvidence,
@@ -292,3 +428,17 @@ class QueueCommand:
             collision_claim_present=claim_present, collision_future_present=comparison_present,
             intent_settlement_succeeded=settled, intent_retired=owner is not None and settled,
         )
+
+
+def reply_to_queue(
+        command: Command, file: ModelFile, mode: str | None, record: CommandRecorder,
+        trace: Callable[[CallbackObservation], None], callback_failed: Callable[[], None],
+        clear_validation: Callable[[str], None], **details: bool,
+) -> None:
+    if mode is not None:
+        with suppress(Exception):
+            record(command, "command_dispatched", {"command": "QUEUE", "mode": mode, **details}, file=file)
+    clear_validation(file.file_id)
+    CommandReply().publish_dispatch(
+        command, file, record, trace, callback_failed=callback_failed, record_before_reply=mode is None,
+    )

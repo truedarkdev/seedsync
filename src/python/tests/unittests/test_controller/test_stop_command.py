@@ -1,5 +1,6 @@
 from concurrent.futures import Future
 from unittest.mock import Mock
+from logging import getLogger
 
 import pytest
 
@@ -225,3 +226,28 @@ def test_stop_completion_owns_one_terminal_result_even_if_callbacks_and_reportin
         callback.on_success.assert_not_called()
     logger.exception.assert_called_once()
     logger.warning.assert_called_once()
+
+
+def test_stop_join_keeps_callbackless_native_owner_until_terminal_delivery():
+    command = Command(Command.Action.STOP, "folder")
+    callback = Mock()
+    command.add_callback(callback)
+    pending = QueueDispatchRegistry()
+    stop = StopSettlement([])
+    sequence = pending.next_sequence(command.filename)
+    operation = Mock(file_id=command.filename, operation_sequence=sequence, stop=stop)
+    logger = getLogger(__name__)
+    assert not StopSettlement.join_pending(command, command.filename, (operation,), pending, None, logger)
+
+    stop.settle(logger, True)
+    stop.settle(logger, False, "stale")
+    callback.on_success.assert_called_once_with()
+    callback.on_failure.assert_not_called()
+
+
+def test_deferred_stop_delivers_one_success_across_repeated_cleanup_receipts():
+    stop = StopSettlement([], refresh_generation=2, lifecycle_epoch=1)
+    clear = Mock()
+    for _ in range(2):
+        stop.finish_deferred("folder", 2, 1, False, object(), getLogger(__name__), Mock(), clear, None)
+    clear.assert_called_once_with("folder")

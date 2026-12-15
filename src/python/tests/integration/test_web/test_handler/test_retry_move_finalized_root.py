@@ -1304,7 +1304,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             controller.refresh_path_pairs()
                             assert not controller._Controller__path_pair_refresh_requested
                             assert controller._Controller__path_pair_refresh_generation == generation
-                            assert controller._Controller__deferred_path_pair_refresh is not None
+                            assert controller._path_pair_refresh.deferred is not None
                         if (held_artifact or held_manifest or final_published) and peer_progress:
                             peer_url = "/server/command/queue/Peer%20transfer?" + urlencode({
                                 "file_id": ModelFile.build_file_id(peer.name, progress_pair),
@@ -1565,7 +1565,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert controller._Controller__has_current_lftp_ownership_census()
                             assert [status.file_id for status in controller._lftp_status.rows] == [peer_id]
                             inspections = controller._Controller__retry_moves._proofs._work
-                            reservations = controller._Controller__move_attempt_reservations
+                            reservations = controller._move_attempts.entries
                             proof_work = inspections[file_id]
                             poll_started, poll_release = Event(), Event()
                             peer_status, _, _ = backend._status_with_private_census.return_value
@@ -1610,7 +1610,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 backend._status_with_private_census.side_effect = None
                                 backend._status_with_private_census.return_value = resumed_poll
                         if held_copy_retirement:
-                            attempt, = controller._Controller__manual_retry_moves()
+                            attempt, = controller._move_attempts.manual()
                             assert attempt.retirement_admitted is retirement_granted
                             assert not release.is_set()
                             if retirement_granted:
@@ -1620,7 +1620,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 if not retirement_stop:
                                     assert not controller._Controller__path_pair_refresh_requested
                                     assert controller._Controller__path_pair_refresh_generation == generation
-                                    assert controller._Controller__deferred_path_pair_refresh is not None
+                                    assert controller._path_pair_refresh.deferred is not None
                                     runtime_refresh.assert_not_called()
                                     if cross_peer:
                                         # An unavailable later poll must not keep an admitted,
@@ -1638,7 +1638,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                     with patch.object(controller, "_Controller__replace_path_pair_runtime", return_value=None):
                                         controller.process()
                                 if retirement_granted:
-                                    assert controller._Controller__manual_retry_moves() == (attempt,)
+                                    assert controller._move_attempts.manual() == (attempt,)
                                     assert not retry.done()
                                 else:
                                     assert _settle_request(retry, controller.process).status_code == 409
@@ -1800,7 +1800,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                         same_mount_refresh or intent_refresh or resume_refresh or resume_endpoint)
                             else controller.process)
                     if resume_native_commit and resume_refresh:
-                        with patch.object(controller, "_Controller__consume_path_pair_refresh_request", return_value=None):
+                        with patch.object(controller._path_pair_refresh, "take", return_value=None):
                             response = _settle_request(retry, controller.process)
                     else:
                         response = _settle_request(retry, turn)
@@ -1970,7 +1970,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             controller._Controller__started = True
                             controller._Controller__mp_logger = Mock()
                             assert _settle_request(stop, controller.process).status_code == 200
-                    assert not controller._Controller__move_attempt_reservations
+                    assert not controller._move_attempts.entries
                 finally:
                     release.set()
             else:
@@ -2059,7 +2059,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             while list(final_root.glob(".seedsync-publish-*")) and time.monotonic() < cleanup_deadline:
                 time.sleep(0.005)
             assert not list(final_root.glob(".seedsync-publish-*"))
-            reservations = controller._Controller__move_attempt_reservations
+            reservations = controller._move_attempts.entries
             assert set(reservations) <= ({file_id} if unresolved_fallback or resume_unconfirmed or changed_handoff else set())
         if final_published and not success and not (retirement_granted and retirement_stop):
             assert (stage / "volume/one.bin").read_bytes() == b"one.bin"

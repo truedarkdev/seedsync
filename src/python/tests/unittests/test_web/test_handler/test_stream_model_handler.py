@@ -222,6 +222,8 @@ class TestWebResponseModelListener(unittest.TestCase):
 class TestModelStreamHandler(unittest.TestCase):
     def setUp(self):
         self.controller = MagicMock(spec=Controller)
+        self.controller.get_model_files_and_add_listener = MagicMock()
+        self.controller.remove_model_listener = MagicMock()
         self.handler = ModelStreamHandler(self.controller)
 
     def test_setup_registers_listener_and_stores_initial_files(self):

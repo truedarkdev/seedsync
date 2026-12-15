@@ -4,12 +4,29 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from enum import Enum
-from typing import Iterable, NamedTuple
+from dataclasses import dataclass
+from functools import cache, partial
+from itertools import chain
+from typing import TYPE_CHECKING, Callable, Iterable, NamedTuple, Optional, Set
 
 from lftp import LftpJobStatus
+from model import ModelFile
+
+from .queue_trace import QueueTrace, status_membership_fields
 
 from .active_progress_publication import status_rows_by_file_id
 from .lftp_operation_settlement import LftpCompletion, LftpOperation
+
+
+if TYPE_CHECKING:
+    from common import PathPair
+
+    from .controller_persist import ControllerPersist
+    from .lftp_operation_owner import LftpOperationOwner
+    from .model_builder import ModelBuilder
+    from .pending_completion import PendingCompletions
+    from .queue_dispatch_registry import PendingFinalFolderQueue, PendingQueueDispatch, QueueDispatchRegistry
+    from .startup_resume import FolderResumeProgress, StartupRecoveryOwners
 
 
 class QueueStatusPoll(NamedTuple):
@@ -89,3 +106,111 @@ def acknowledge_queue_status(
         # from a Queue that never started.
         return QueueDisposition.COMPLETION_UNPROVEN, future_outcome
     return QueueDisposition.IDLE_COMPLETION, future_outcome
+
+@dataclass(frozen=True)
+class QueueStatusReconciler:
+    pending: QueueDispatchRegistry
+    operations: LftpOperationOwner
+    recovery: StartupRecoveryOwners
+    persist: ControllerPersist
+    builder: ModelBuilder
+    completions: PendingCompletions
+    path_pairs: Mapping[str, PathPair]
+    downloading: Iterable[tuple[str, str | None, str | None]]
+    native: bool
+    complete_membership: Callable[[list[LftpJobStatus]], bool]
+    final_proof: Callable[[str, PendingQueueDispatch, PendingFinalFolderQueue], bool]
+    publish_progress: Callable[[str, PendingQueueDispatch, FolderResumeProgress], object]
+    stopped: Callable[[str, str | None], bool]
+    trace: QueueTrace
+    flow: Callable[[str, object], str | None]
+    membership_trace: Callable[[str, int], Callable[[str, dict[str, object]], None] | None]
+
+    def reconcile(
+            self, statuses: Sequence[LftpJobStatus] | Set[str],
+            idle_completion_proven_file_ids: Optional[Set[str]] = None,
+            diagnostic_statuses: Optional[Sequence[LftpJobStatus]] = None,
+            filtered_status_file_ids: Optional[Set[str]] = None,
+            poll_correlation: Optional[str] = None,
+            retired_final_folder_file_ids: Optional[Set[str]] = None,
+    ) -> set[tuple[str, Optional[str], Optional[str]]]:
+        """Apply fresh Queue dispositions and hand proved idle completions to ModelUpdater.
+
+        Only operational rows can confirm a launch. Retain the raw poll separately
+        for diagnostic membership, startup ownership and native census proof.
+        """
+        pending = self.pending
+        recovery_owners = self.recovery
+        if not pending and not recovery_owners:
+            return set()
+
+        poll = QueueStatusPoll.capture(statuses, diagnostic_statuses)
+        retired_without_running: set[tuple[str, Optional[str], Optional[str]]] = set()
+        native = self.native
+
+        @cache
+        def complete_membership() -> bool:
+            return isinstance(diagnostic_statuses, list) and (
+                not native or self.complete_membership(diagnostic_statuses)
+            )
+
+        def verify_final_folder(
+                file_id: str, dispatch: PendingQueueDispatch, receipt: PendingFinalFolderQueue,
+        ) -> bool:
+            return (native and not diagnostic_statuses and not filtered_status_file_ids
+                    and self.operations.status_future is None and complete_membership()
+                    and self.final_proof(file_id, dispatch, receipt))
+
+        def record_membership(file_id: str, sequence: int, status: LftpJobStatus | None, count: int) -> None:
+            recorder = self.membership_trace(file_id, sequence)
+            if recorder is not None:
+                recorder("status_membership", status_membership_fields(
+                    status, count, raw_available=diagnostic_statuses is not None, poll_correlation=poll_correlation,
+                    filtered=isinstance(filtered_status_file_ids, set) and file_id in filtered_status_file_ids,
+                ))
+
+        for settled in pending.reconcile_status(
+                poll, self.operations.operations(), idle_completion_proven_file_ids, recovering=recovery_owners,
+                final_folder_proven=verify_final_folder if retired_final_folder_file_ids is not None else None,
+                record_membership=record_membership,
+        ):
+            file_id, dispatch, disposition = settled.file_id, settled.dispatch, settled.disposition
+            if disposition is QueueDisposition.RUNNING:
+                if dispatch.resume_source_identity is not None:
+                    self.persist.resume_source_identities[file_id] = dispatch.resume_source_identity
+                if settled.saved_progress is not None:
+                    self.publish_progress(file_id, dispatch, settled.saved_progress)
+                if settled.startup_status is not None:
+                    self.builder.confirm_startup_folder_progress(file_id, settled.startup_status)
+            elif disposition.retires_dispatch and file_id in recovery_owners:
+                self.builder.clear_startup_folder_progress(file_id)
+
+            self.trace.exclusion(
+                file_id, "queue_status_ack", partial(disposition.trace_details, settled.future_outcome),
+                flow_id=self.flow(file_id, dispatch.operation_sequence),
+            )
+            if disposition is QueueDisposition.IDLE_FINAL_FOLDER:
+                assert retired_final_folder_file_ids is not None
+                retired_final_folder_file_ids.add(file_id)
+            if disposition is QueueDisposition.IDLE_COMPLETION and not self.stopped(
+                    dispatch.name, dispatch.path_pair_id,
+            ):
+                pair = self.path_pairs.get(dispatch.path_pair_id)
+                retired_without_running.add((
+                    dispatch.name, dispatch.path_pair_id, pair.name if pair is not None else None,
+                ))
+        if recovery_owners and complete_membership() and all(
+                row.path_pair_id in (self.path_pairs or {None: None}) for row in diagnostic_statuses or ()
+        ):
+            # A fresh complete poll can transfer a startup claim from the
+            # dispatch to a running job, then to the completion owner. Keep
+            # last tick's active names through that retirement handoff.
+            recovery_owners.retain(chain(
+                pending, poll.membership, filtered_status_file_ids or (),
+                self.completions.snapshot().file_ids,
+                (file_id for file_id in self.operations.non_status_file_ids() if file_id is not None),
+                (ModelFile.build_file_id(name, pair_id) for name, pair_id, _ in chain(
+                    self.downloading, retired_without_running,
+                )),
+            ))
+        return retired_without_running

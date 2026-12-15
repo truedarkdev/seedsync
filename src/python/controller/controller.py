@@ -2,51 +2,48 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from functools import cache, cached_property, partial
+from functools import cached_property, partial
 from itertools import chain
 from types import MappingProxyType
-from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
+from typing import Callable, Dict, Iterator, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, cast
 from weakref import ref
-from threading import Lock, RLock, get_ident
-from concurrent.futures import CancelledError, Future, TimeoutError
+from threading import Lock, RLock
 from queue import Queue
-from datetime import datetime, timedelta, timezone
-import hashlib
+from datetime import datetime
 import json
 import os
 import posixpath
 import time
 import errno
-import secrets
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 # my libs
 from .scan.scanner_process import force_scan_with_caller
 from .scan import dispatch as scan_dispatch, root_proof
-from .scan.authority import external_scan_failure_reason, read_scan_token
+from .scan.authority import read_scan_token
 from .scan.active_demand import ActiveScanDemand
 from .scan.final_visibility import FinalMoveVisibility
 from .scan.queue_intake import admit_scan, handoff_sample
 from .scan.intake import scan_session_token
-from .scan.queue_rescan import QueueScanBlocked, QueueScanEvidence, QueueScanFailed, ScopedQueueScan, reserve_local_queue
+from .scan.queue_rescan import QueueScanEvidence, ScopedQueueScan
 from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.publication import stamp_scan_authority_snapshot
-from . import collision_claim, directory_merge, retirement_journal
+from . import collision_claim, retirement_journal
 from .collision_work import (
-    CollisionWork, CollisionPreparation, PendingSettlement, QueueClaimBinding, QueueCollisionTerminal,
+    CollisionWork, CollisionPreparation, QueueCollisionTerminal,
     RetryCollisionObservation, RetryFirstClaim,
 )
 from .collision_claim import CollisionClaim
-from .retry_claim import observe_retry_claim
 from .scan import (
     ScannerProcess, ScannerResult,
     RemoteScanLease,
 )
-from .auxiliary_process import AuxiliaryDispatchStatus, AuxiliaryProcess, PendingAuxiliaryStarts, auxiliary_preflight
-from .delete_ingress import AutoPurgeRequest, DELETE_ACTIONS, DeleteAdmission, DeleteAdmissionKind
+from .auxiliary_process import (
+    AuxiliaryCommands, AuxiliaryProcess, auxiliary_unavailable,
+)
+from .delete_ingress import AutoPurgeRequest
 from .file_event import FileEvent
 from .download_start_lifecycle import (
     DownloadStartLifecycle, DownloadStartListener, DownloadStartMetadataListener,
@@ -54,13 +51,13 @@ from .download_start_lifecycle import (
 from .extract import ExtractProcess, ExtractRequest
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
 from .native_child_placement import (
-    NativeChildAttempt, NativeChildInventoryChange, NativeChildPlacement, NativeChildRecovery,
-    NativeChildRuntime, NativeChildScope, NativeChildStep, VerifiedChildWork,
+    NativeChildAttempt, NativeChildPlacement, NativeChildRecovery,
+    NativeChildRuntime, NativeChildScope, NativeChildStep,
 )
 from . import placement_publication, stage_publication
 from . import child_placement
 from .child_placement import ChildPlacementAuthority as _NativeChildAuthority
-from .placement_artifacts import StagingArtifactBlocked, staging_artifacts_present
+from .placement_artifacts import staging_artifacts_present
 from .placement_boundary import (
     AutomaticPlacementAuthority, PublishedPlacementSnapshot, placement_file_snapshot,
     ChildPublicationBoundary as _ChildPublicationBoundary, ManualRetryMove as _ManualRetryMove,
@@ -74,23 +71,21 @@ from .settled_copy_recovery import (
     CopyRecoveryAdmission, CopyRecoveryPaths, CopyRecoverySavedIntent, CopyRecoverySource, CopyRecoveryState, SettledCopyRecovery,
 )
 from .placement_commands import (
-    PlacementCommand, PlacementCommandScope, ScopedOwnerOverlap, command_affects_transfer_paths, retry_paths_overlap,
+    PlacementCommandScope, ScopedOwnerOverlap, command_affects_transfer_paths, retry_paths_overlap,
 )
 from .placement_observation import LocalMovePublication, _MoveMutationTracker
 from .queue_admission import (
-    QUEUE_ADMISSION_CHANGED, ChildQueueGuard, QueueCollisionObservation, QueueGuard, QueueOwnership, QueuePublication,
-    QueueRouteRefusal,
-    QueueStageRoute, QueueStagingAuthority as _QueueStagingAuthority, QueueStagingPlan, QueueSubmission, StagingPlan,
-    StagingQueueGuard, invoke_queue, staging_wait_floor,
+    ChildQueueGuard, QueueGuard, QueueOwnership, QueuePublication,
+    QueueStageRoute, QueueStagingAuthority as _QueueStagingAuthority, freeze_staging_queue, QueueSubmission, StagingPlan,
+    StagingQueueGuard, invoke_queue,
 )
 from .queue_command import (
-    AdmittedQueueLaunch, IdempotentQueue, QueueCommand, QueueDirectoryEvidence, QueueStageEvidence, QueueTarget,
+    QueueCommand, QueueDirectoryEvidence, QueueStageEvidence, QueueTarget, reply_to_queue, transfer_relative_path,
 )
 from . import queue_scan_trace
 from .queue_retry import (
-    DeferredQueueIntent, DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueRetries, DeferredQueueWaiter,
-    InitialScanHandoff, InitialScanWait, JoinedQueueHandoff,
-    StagingQueueScanWait as _StagingQueueScanWait, is_recoverable_initial_local_failure,
+    DeferredQueueIntent, DeferredQueueOwner, DeferredQueueRetries,
+    InitialScanWait, JoinedQueueHandoff,
 )
 from .root_move_retries import RootMoveRetries
 from .child_placement_retries import ChildPlacementRetries
@@ -103,43 +98,40 @@ from .queue_dispatch_registry import (
 )
 from .queue_dispatch import (
     FOLDER_WRITE_FAILED as _FOLDER_WRITE_FAILED, FolderQueueAuthority as _FolderQueueAuthority,
-    QueueLaunch as _QueueLaunch, QueueReservation, QueueTransfer, bind_queue_worker, source_identity as queue_source_identity,
+    QueueLaunch as _QueueLaunch, QueueTransfer, bind_queue_worker, source_identity as queue_source_identity, transfer_exclusions,
 )
-from .queue_status_reconciliation import QueueDisposition, QueueStatusPoll
+from .queue_status_reconciliation import QueueStatusReconciler
+from .queue_retry_scheduler import QueueRetryScheduler
 from .queue_trace import (
     QUEUE_LIFECYCLE_CATEGORY, QueueTrace, bind_lifecycle_recorder,
     queue_submission_fields,
-    readiness_fields, startup_dispatch_trace, status_membership_fields,
+    readiness_fields, startup_dispatch_trace,
 )
+from .queue_collision_admission import COLLISION_CLAIM_SCAN_LIMIT as _COLLISION_CLAIM_SCAN_LIMIT, QueueCollisionAdmission
 from .queue_collision import (
-    CollisionLeafReaders, CollisionLeafTrace, CollisionRefusal, QueueCollisionBatch, QueueCollisionCheck,
-    QueueCollisionOutcome,
-)
-from .retry_collision_admission import (
-    RetryCollisionAdmission, RetryCollisionPaths, collision_sources, collision_sources_match,
+    CollisionLeafReaders, CollisionLeafTrace, QueueCollisionBatch,
 )
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock, defer_lock_observations
 from .pair_activity import PairActivity
-from .pair_work import PairWork, pair_path, scoped_id
+from .pair_work import PairWork, pair_path
 from .path_pair_runtime import (
     ActiveScannerRuntime, LocalScannerRuntime, PathPairProgressHandoff, PathPairRelocation, PathPairRuntime,
-    PathPairRuntimePaths, RemoteScannerRuntime, RetiredPathPairScanners, fallback_runtime_paths,
+    PathPairRuntimePaths, RemoteScannerRuntime, fallback_runtime_paths,
     prepare_path_pair_runtime, set_active_scanner_files, staging_path,
 )
 from .retry_move import (
     MoveFromStagingResult, RetiredRetryCollision, RetryCollisionSettlement,
     RetryMoveCensus, RetryMoveCollision, RetryMoveCollisionEvidence,
-    RetryMoveAdmissionSnapshot, RetryMoveCoordinator, RetryMoveFailure, RetryMoveOperations,
+    RetryMoveAdmissionSnapshot, RetryMoveCoordinator, RetryMoveFailure, RetryMoveOperations, RetryRootAdmission, RetryRootPaths,
 )
 from .retry_root_proof import (
-    RootProof, RootProofAuthority, RootProofKind, RootProofTarget, inspect_completed_root,
+    RetryRootSelection, RootProof, RootProofAuthority, RootProofTarget, inspect_completed_root,
 )
 from .storage_geometry import (
     backing_directory, configured_transfer_paths, configured_transfers_overlap,
-    linux_mountinfo_roots, move_path_parts, path_contains, placement_path_parts,
-    resolve_placement_paths, retry_root_layout_is_disjoint, retry_root_logical_scopes, safe_local_candidate,
+    linux_mountinfo_roots, path_contains, retry_root_layout_is_disjoint, retry_root_logical_scopes, safe_local_candidate,
 )
-from .stop_command import StopLaunch, StopRefusal, StopRoute, idle_stop_confirmed, paired_stop_paths, plan_stop
+from .stop_command import StopCommands, StopLaunch, idle_stop_confirmed, paired_stop_paths
 from .stop_settlement import StopAdmission, StopCallback, StopObserver, StopRestore, StopSettlement
 from .startup_config import (
     missing_startup_fields, require_runtime_int, require_runtime_path,
@@ -148,28 +140,30 @@ from .startup_config import (
 from .persist_keys import has_persist_marker, marker_paths_for_pair
 from .startup_resume import (
     FileResumePermission, FolderResumeProgress, SavedFolderProof, SavedFolderProofWait, SavedFolderRequest,
-    SavedFolderQueueStatus, SavedFolderSource, StartupCheckpoint, StartupCheckpointDecision, StartupRecovery,
-    StartupRecoveryOwners, StartupRecoveryScope,
+    SavedFolderQueueStatus, SavedFolderSource, StartupCheckpoint, StartupRecovery,
+    StartupRecoveryActions, StartupRecoveryOwners, StartupRecoveryRoots,
     StartupStageListing,
     VerifiedSavedFolderProgress,
     eligible_saved_folder, file_resume_permission,
-    read_saved_folder_proof, recover_startup_scope, safe_recovery_staging_entry,
+    read_saved_folder_proof, safe_recovery_staging_entry,
 )
 from . import command_trace, executor_trace
 from .archive_trace import ArchiveTrace, MoveReport
 from .command import Command as ControllerCommand
-from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses
-from .command_drain import AUXILIARY_ACTIONS, CommandDrain
+from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses, DeleteCommand
+from .command_drain import AUXILIARY_ACTIONS, CommandDrain, CommandIngress, CommandTurn, SelectedCommand, ingress_refusal
 from .command_targets import CommandTargets, EMPTY_TARGETS
-from .command_reply import CallbackObservation, CommandReply, command_dequeued_details, terminal_replies
+from .command_reply import CallbackObservation, CommandReject, CommandReply, terminal_replies
 from .lftp_operation_owner import (
     LftpAction, LftpCommand, LftpOperationOwner,
-    poll_lftp_status,
 )
 from .lftp_operation_settlement import (
-    LftpCompletion, LftpOperation as _LftpOperation, LftpSettlementActions,
+    LftpCommandRollback, LftpCompletion, LftpOperation as _LftpOperation, LftpSettlementActions,
 )
-from .lftp_status_intake import LftpStatusState, PositiveStatusRows, StatusReceipt
+from .lftp_status_intake import LftpStatusState, PositiveStatusRows
+from .transfer_status_runtime import (
+    CensusListeners, StatusPollDiagnostics, StatusPollTransport, StatusPublicationFence, TransferStatusRuntime,
+)
 from .transfer_settings import TransferSettings
 from .validate import ValidateProcess
 from .bounded_render import OrdinaryStopPeerProgress
@@ -177,8 +171,11 @@ from . import private_observation
 from .automatic_placement import _AutomaticMoveBoundary, _current_final_presentation_binding
 from .model_updater import ModelUpdater
 from . import stop_trace
+from .auxiliary_runtime import AuxiliaryRuntime, configure_auxiliary_paths, configure_validation_pairs
+from .path_pair_activation import PathPairRuntimeOwner, PathPairRuntimeRestoreError, RuntimePathBindings
+from .path_pair_refresh import PathPairRefreshRequests
 from .process_shutdown import ProcessShutdown
-from .process_wake import ProcessWake, busy, queue_busy
+from .process_wake import ProcessCadence, ProcessWake, busy, queue_busy, scanners_pending, transfer_active
 from .poll_trace import PollTrace
 from .final_leaf_inventory import FinalLeafInventory
 from .model_builder import ModelBuilder
@@ -207,33 +204,39 @@ from common.performance_diagnostics import (
     DURATION_CONTROLLER_PROPAGATE_EXCEPTIONS,
     DURATION_MODEL_UPDATE,
 )
-from common.exclude_patterns import ExactPathExclusion, parse_exclude_patterns, partition_transfer_exclusions
+from common.exclude_patterns import ExactPathExclusion, partition_transfer_exclusions
 from common.breadcrumb_trace import (
     breadcrumb_effectively_enabled as _breadcrumb_effectively_enabled,
 )
 from common.completion_trace import CompletionTrace
-from common.status import TransferIssue
-from model import ModelError, ModelFile, Model, IModelListener
-from .errors import ControllerError, ModelPageBusyError as ModelPageBusyError, ModelPageCursorError
+from model import ModelError, ModelFile, Model
+from .errors import ControllerError, ModelPageBusyError as ModelPageBusyError, ModelPageCursorError as ModelPageCursorError
 from .model_query import (
-    MODEL_LEGACY_SCOPE_ID as MODEL_LEGACY_SCOPE_ID, ModelReadAccess, ModelReads, ModelSummarySources,
-    model_file_progress_presentation, model_page_record, model_scope_id, resolve_scoped_model_file,
+    MODEL_LEGACY_SCOPE_ID as MODEL_LEGACY_SCOPE_ID, ModelReadAccess, ModelReads, ModelReadSources,
+    model_file_progress_presentation, model_page_record,
 )
-from .model_read_trace import record_scoped_stream, scoped_stream_trace_enabled
 from model.model import ModelFileCommandIdentity
 from lftp import Lftp, LftpError, LftpJobStatus
 from transfer import RcloneTransferBackend, create_transfer_backend, RcloneTransferError
 from .controller_persist import ControllerPersist, FolderIntentWrite
-from .folder_write_lifecycle import FolderWriteKind, FolderWriteResult, FolderWrites
+from .folder_commands import (
+    FolderCommandWrites, FolderWriteAuthority,
+    _AcceptedGuardedFolderQueue, _FolderWriteCommand, _NativeFolderRetirement,
+)
+from .folder_write_lifecycle import FolderWrites
 from .model_summary import ModelProgressPresentation, model_record_visible_state
 from .delete import DeleteRemoteProcess
 from .delete.auto_purge import AutoPurgeCandidates, eligible_for_purge
-from .delete.delete_plan import LocalDeleteMode, LocalDeleteProof, LocalDeleteScope, absent_repair_blocker, local_delete_collision
+from .delete.delete_plan import LocalDeleteMode, LocalDeleteProof, LocalDeleteScope, absent_repair_blocker
 from system import SystemFile
 from scan_fs import stream_root_fingerprint
 
-
-_DELETE_READY_STATES = (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED)
+from .move_reservations import MoveReservations
+from .placement_paths import PlacementPaths
+from .child_delivery import ChildDelivery, ChildResults
+from .placement_recovery import NativeSettlement, RecoveryBatch
+from .collision_settlement import RetryMergeGate
+from .collision_preparation import CollisionPreparationGate, RetryMembership
 
 
 def _authority_handoff_trace_enabled(controller: object) -> bool:
@@ -247,47 +250,6 @@ def _authority_handoff_trace_enabled(controller: object) -> bool:
 
 class _PathPairTransferBackend(Protocol):
     def set_path_pairs(self, path_pairs: list[PathPair]) -> None: ...
-
-
-class _PathPairRuntimeRestoreError(ControllerError):
-    """Activation failed and the previous collaborators could not be restored."""
-
-
-@dataclass(frozen=True)
-class _AcceptedGuardedFolderQueue:
-    command: Controller.Command
-    file: ModelFile
-    path_pair_id: str | None
-    source: SavedFolderSource
-    source_digest: str
-
-
-@dataclass(frozen=True)
-class _NativeFolderRetirement:
-    attempt: NativeChildAttempt[_NativeChildAuthority]
-    identity: tuple[str, str]
-    refresh_generation: int
-    endpoint: tuple[object, ...]
-
-
-_FolderWriteCommand = _QueueLaunch | _AcceptedGuardedFolderQueue | StopLaunch | StopRestore | _NativeFolderRetirement
-
-
-def _folder_write_failure(result: FolderWriteResult, launch: _FolderWriteCommand) -> tuple[str, int] | None:
-    if result is FolderWriteResult.FAILED:
-        return _FOLDER_WRITE_FAILED
-    if result is not FolderWriteResult.SUPERSEDED:
-        return None
-    if isinstance(launch, _NativeFolderRetirement):
-        return "Move retry is temporarily unavailable", 409
-    if isinstance(launch, (StopLaunch, StopRestore)):
-        return "Stop was superseded", 409
-    return "Folder Queue was superseded; retry Queue", 409
-
-
-
-
-_COLLISION_CLAIM_SCAN_LIMIT = 128
 
 
 class Controller:
@@ -334,8 +296,6 @@ class Controller:
     __local_scan_process: ScannerProcess
     __remote_scan_process: ScannerProcess
     __remote_scan_lease: Optional[RemoteScanLease]
-    __extract_worker: AuxiliaryProcess[ExtractProcess]
-    __validate_worker: AuxiliaryProcess[ValidateProcess]
     __lftp: Lftp | RcloneTransferBackend
     __mp_logger: MultiprocessingLogger
     __active_downloading_file_names: list[tuple[str, Optional[str], Optional[str]]]
@@ -344,7 +304,7 @@ class Controller:
     _pending_completions: PendingCompletions
     __pending_completion_progress: PendingCompletionProgress
     _root_retries: RootMoveRetries
-    __move_attempt_reservations: dict[str, object]
+    _move_attempts: MoveReservations
     __malformed_status_only_file_ids: set[str]
     _auto_purge: AutoPurgeCandidates
     _lftp_status: LftpStatusState
@@ -372,9 +332,7 @@ class Controller:
     _Controller__active_extracting_file_names: list[tuple[str, Optional[str], Optional[str]]]
     _Controller__prev_downloading_file_names: set[tuple[str, Optional[str], Optional[str]]]
     _Controller__pending_completion_progress: PendingCompletionProgress
-    _Controller__move_attempt_lock: Lock
     __copy_ownership: Optional[MoveCopyOwnership] = None
-    _Controller__move_attempt_reservations: dict[str, object]
     _Controller__malformed_status_only_file_ids: set[str]
     _Controller__model_lock: RLock
     _Controller__MAX_MOVE_FAILURES: int
@@ -398,81 +356,29 @@ class Controller:
             local_root_proof: Optional[tuple[SystemFile, str, int]] = None,
             startup_final: FinalLeafInventory | None = None,
     ) -> str | list[str | ExactPathExclusion]:
-        configured_patterns = self._transfer_settings.exclude_patterns
-        patterns = parse_exclude_patterns(configured_patterns)
-        trace = Controller.__queue_trace(self)
-        if not is_dir:
-            trace.exclusion_serialization(
-                file_id, flow_id, configured=bool(patterns), candidates=False, count=0, skipped=False,
-            )
-            return configured_patterns
-        trusted_patterns: list[ExactPathExclusion] = []
-        remote_reconciled = getattr(self, "_Controller__reconciled_remote_path_pair_ids", set())
-        # A newer scan in another pair does not invalidate this admitted root.
-        # Use the same scoped proof for exclusion that authorizes Queue.
-        _, local_session, local_generation = local_root_proof or (None, None, None)
-        trusted_paths = startup_final.paths if startup_final is not None else self.__model_builder.get_trusted_final_leaf_paths(
-            file_id,
-            local_scan_session=local_session,
-            local_scan_generation=local_generation,
-            remote_path_pair_ready=isinstance(remote_reconciled, set) and path_pair_id in remote_reconciled,
+        remote = getattr(self, "_Controller__reconciled_remote_path_pair_ids", None)
+        return transfer_exclusions(
+            file_id, is_dir, self._transfer_settings.exclude_patterns, builder=self.__model_builder,
+            remote_ready=isinstance(remote, set) and path_pair_id in remote, trace=Controller.__queue_trace(self),
+            flow_id=flow_id, local_root_proof=local_root_proof, startup_final=startup_final,
         )
-        serialization_skipped = False
-        for relative_path in trusted_paths:
-            try:
-                exact_path = ExactPathExclusion(relative_path)
-            except (TypeError, ValueError):
-                # A Linux filename can contain control characters which neither
-                # transport can safely encode in its command grammar.  Keep
-                # user globs and redownload that uncertain leaf instead.
-                serialization_skipped = True
-                continue
-            if exact_path not in trusted_patterns:
-                trusted_patterns.append(exact_path)
-        trace.exclusion_serialization(
-            file_id, flow_id, configured=bool(patterns), candidates=bool(trusted_paths),
-            count=len(trusted_patterns), skipped=serialization_skipped,
-        )
-        return [*patterns, *trusted_patterns] if trusted_patterns else configured_patterns
 
     def __queue_staging_plan(
             self, file: ModelFile, wait_for_local_scan: bool = False,
     ) -> StagingPlan:
-        """Freeze complete leaves of this root before native mirror enumeration."""
-        check = self.__check_local_root(file, allow_reconciled=True)
-        candidates = self.__model_builder.get_queue_staging_leaves(
-            file.file_id, expected_source=check.proof[0] if check.proof else None,
+        return freeze_staging_queue(
+            file, self.__check_local_root(file, allow_reconciled=True), self.__model_builder, wait_for_local_scan,
+            current_census=self.__has_current_lftp_ownership_census,
+            pending_census=lambda: self.__lftp_owner.status_future is not None and not self._lftp_status.retry_active
+            and self.__lftp.last_status_poll_healthy is True and isinstance(self._lftp_status.rows, list),
+            scope_clear=self.__queue_staging_scope_clear, remote_source=self.__selected_remote_source,
+            paths_for=self.__folder_queue_paths, endpoint=self.__folder_queue_endpoint,
         )
-        if candidates is None:
-            return QueueStageRoute.REFUSED
-        if not isinstance(candidates, tuple) or not candidates:
-            return QueueStageRoute.UNGUARDED
-        current = self.__has_current_lftp_ownership_census()
-        # A healthy poll may have retired the previous census while its replacement is still pending.
-        floor = staging_wait_floor(
-            check.proof, check.wait_floor, census_current=current,
-            can_wait=wait_for_local_scan and (current or
-                self.__lftp_owner.status_future is not None and not self._lftp_status.retry_active and
-                self.__lftp.last_status_poll_healthy is True and isinstance(self._lftp_status.rows, list)),
-        )
-        if floor is QueueStageRoute.REFUSED or not self.__queue_staging_scope_clear(
-                file.full_path, file.path_pair_id, file.file_id, candidates):
-            return QueueStageRoute.REFUSED
-        source, digest = self.__selected_remote_source(file)
-        if source is None:
-            return QueueStageRoute.REFUSED
-        plan = QueueStagingPlan(source, candidates, digest)
-        if floor is None:
-            return plan
-        paths = self.__folder_queue_paths(file.path_pair_id)
-        return (_StagingQueueScanWait(plan, paths, self.__folder_queue_endpoint(), floor)
-                if paths is not None else QueueStageRoute.REFUSED)
 
     def __queue_staging_scope_clear(
             self, name: str, pair_id: Optional[str], file_id: str, leaves: tuple[QueueStagingLeaf, ...],
             *, own_dispatch: bool = False, coalescing: bool = False,
     ) -> bool:
-        overlaps = ScopedOwnerOverlap(pair_id, (name,), include_unscoped=True)
         owner_ids = set(self.__deferred_queue_intents) | self._pair_work.dispatching
         owner_ids.discard(file_id)
         owner_ids.update(self.__pending_queues, self.__child_resumes)
@@ -484,47 +390,29 @@ class Controller:
                         not (coalescing and command.action is Controller.Command.Action.QUEUE and command.filename == file_id):
                     owner_ids.add(command.filename)
         owner_ids.update(wrapper.file_id for wrapper in self.__command_processes)
-        native_ids = self.__lftp_owner.non_status_file_ids(except_queue=file_id if own_dispatch else None)
-        if any(map(overlaps, owner_ids)) or any(overlaps(status.file_id) for status in self._lftp_status.rows) or \
-                any(native_id is None or overlaps(native_id) for native_id in native_ids):
-            return False
-        return not self.__is_explicitly_stopped(name, pair_id) and not any(
-            self.__is_explicitly_stopped(name + "/" + leaf.relative_path, pair_id) for leaf in leaves
+        return queue_staging.scope_is_clear(
+            name, pair_id, leaves, chain(owner_ids, (status.file_id for status in self._lftp_status.rows)),
+            self.__lftp_owner.non_status_file_ids(except_queue=file_id if own_dispatch else None),
+            self.__persist.stopped_file_names,
         )
 
     def __queue_staging_dispatch_current(
             self, file_id: str, pending: PendingQueueDispatch, guard: StagingQueueGuard,
             staging_path: str | None, relative_path: str,
     ) -> _QueueStagingAuthority:
-        deadline = guard.deadline
-        if deadline is not None and time.monotonic() >= deadline:
-            return _QueueStagingAuthority.EXPIRED
-        if staging_path is None or guard.final_path is None or not queue_staging.has_custody(
-                staging_path, guard.final_path, relative_path, guard.plan.leaves,
-        ):
-            return _QueueStagingAuthority.CHANGED
-        # Only the small authority snapshot needs the work lock. The storage
-        # checks and backend prompt run outside it.
         lock = self.__work_state_lock
-        wait = HOLD_LIMIT_NS / 1_000_000_000
-        if deadline is not None:
-            wait = min(wait, deadline - time.monotonic())
-        if wait <= 0:
-            return _QueueStagingAuthority.EXPIRED
-        if not lock.acquire(timeout=wait):
-            return _QueueStagingAuthority.WORK_LOCK_BUSY
-        try:
-            if deadline is not None and time.monotonic() >= deadline:
-                return _QueueStagingAuthority.EXPIRED
-            current = self.__pending_queues.owns(file_id, pending) and \
-                self.__path_pair_refresh_generation == guard.refresh_generation and not self.__path_pair_refresh_requested and \
-                not self.__lftp_owner.closing and \
-                pending.path_pair_id in self.__reconciled_remote_path_pair_ids and \
-                guard.plan.covers_source(*self.__selected_remote_source(guard.file)) and \
-                self.__queue_staging_scope_clear(pending.name, pending.path_pair_id, file_id, guard.plan.leaves, own_dispatch=True)
-            return _QueueStagingAuthority.CURRENT if current else _QueueStagingAuthority.CHANGED
-        finally:
-            lock.release()
+        return guard.authorize(
+            staging_path, relative_path, lambda wait: lock.acquire(timeout=wait), lock.release,
+            HOLD_LIMIT_NS / 1_000_000_000,
+            lambda: guard.selection_is_current(
+                file_id, pending, self.__pending_queues, generation=self.__path_pair_refresh_generation,
+                refreshing=self.__path_pair_refresh_requested, closing=self.__lftp_owner.closing,
+                reconciled=self.__reconciled_remote_path_pair_ids,
+                source=partial(self.__selected_remote_source, guard.file),
+                scope_clear=partial(self.__queue_staging_scope_clear, pending.name, pending.path_pair_id,
+                                    file_id, guard.plan.leaves, own_dispatch=True),
+            ),
+        )
 
     @property
     def missing_startup_fields(self) -> tuple[str, ...]:
@@ -547,8 +435,8 @@ class Controller:
         self.__local_scanner = cast(LocalScannerRuntime, None)
         self.__remote_scanner = cast(RemoteScannerRuntime, None)
         self.__active_scan_process = self.__local_scan_process = self.__remote_scan_process = cast(ScannerProcess, None)
-        self.__extract_worker = cast(AuxiliaryProcess[ExtractProcess], None)
-        self.__validate_worker = cast(AuxiliaryProcess[ValidateProcess], None)
+        self._auxiliary.extract = cast(AuxiliaryProcess[ExtractProcess], None)
+        self._auxiliary.validate = cast(AuxiliaryProcess[ValidateProcess], None)
         self.__mp_logger = cast(MultiprocessingLogger, None)
 
     def __init__(self,
@@ -564,11 +452,14 @@ class Controller:
         self.__settled_copy_recovery = SettledCopyRecovery()
         self.logger = context.logger.getChild("Controller")
         self._shutdown = ProcessShutdown(self.logger)
+        self.__bind_runtime_schedule()
         self.__folder_writes = FolderWrites[_FolderWriteCommand, Controller.Command](persist, self.wake_process, self.logger)
-        self._process_wake = ProcessWake()
         self.__command_processes = CommandProcesses(self.wake_process, self._MAX_CONCURRENT_COMMAND_PROCESSES)
         self.__lftp_owner = LftpOperationOwner(lambda: self.wake_process())
         self._lftp_status = self.__lftp_owner.status
+        # Diagnostic-only lineage for the current PTY status poll.
+        self._poll_trace = PollTrace()
+        self.__bind_transfer_status()
         self.__pending_queues = QueueDispatchRegistry()
         self.__transfer_lifecycle_epochs: dict[str, int] = {}
         self.__native_child_recovery = NativeChildRecovery[_NativeChildAuthority](self.wake_process)
@@ -589,9 +480,7 @@ class Controller:
         # is never persisted as transfer intent.
         self.__deferred_queue_intents = DeferredQueueOwner()
         self._pair_work = PairWork()
-        self.__auxiliary_starts = PendingAuxiliaryStarts[Controller.Command]()
         self.__work_state_lock = ObservedLock("work_state", self.logger, reentrant=True)
-        self.__retry_move_incarnation = secrets.token_hex(16)
         self.__retry_moves = self.__make_retry_moves()
 
         # The model
@@ -602,7 +491,7 @@ class Controller:
         # Lock for the model. Listeners may re-enter controller model access
         # while the model updater is mutating the model, so this must be reentrant.
         self.__model_lock = ObservedLock("model", self.logger, reentrant=True)
-        self.__model_reads = ModelReads()
+        self.__bind_model_reads()
         self.__persist_state_lock = persist.state_lock_for_monitor(self.logger)
         self.__lock_monitor = ControllerLockMonitor((self.__work_state_lock, self.__model_lock,
                                                       self.__command_flow_lock, self.__persist_state_lock))
@@ -642,11 +531,10 @@ class Controller:
             "pair_delta_fallback": False,
         }
         self._download_starts = DownloadStartLifecycle()
-        self.__path_pair_refresh_lock = Lock()
-        self.__path_pair_refresh_requested = False
-        self.__path_pair_refresh_generation = 0
-        self.__path_pair_refresh_completed_generation = 0
-        self.__deferred_path_pair_refresh: Future[int] | None = None
+        self._path_pair_refresh = PathPairRefreshRequests()
+        self.__path_pair_runtime = PathPairRuntimeOwner(
+            partial(self._shutdown.stop, "retired scanner", terminate=False), self.wake_process, self.logger,
+        )
         self.__reconciled_local_path_pair_ids: set[str | None] = set()
         self.__reconciled_remote_path_pair_ids: set[str | None] = set()
         self.__scan_authority_tokens: dict[
@@ -686,12 +574,9 @@ class Controller:
         self.__pending_completion_progress = PendingCompletionProgress()
         self._root_retries = RootMoveRetries()
         self.__child_retries = ChildPlacementRetries(self.__MOVE_RETRY_DELAYS)
-        self.__move_attempt_reservations = {}
-        self.__move_attempt_lock = Lock()
+        self._move_attempts = MoveReservations()
         self.__malformed_status_only_file_ids = set()
         self._auto_purge = AutoPurgeCandidates()
-        # Diagnostic-only lineage for the current PTY status poll.
-        self._poll_trace = PollTrace()
         self.__child_resumes = ChildResumeOwner()
         self._startup_recovery = StartupRecovery()
         self.__startup_recovery_owners = StartupRecoveryOwners()
@@ -727,91 +612,76 @@ class Controller:
         )
         self.__staging_path = staging_path(self.__legacy_local_path, lftp_cfg.staging_path)
 
-        # Lftp
-        try:
-            self.__lftp = create_transfer_backend(lftp_cfg, self.__transfer_password, self.__ssh_password)
-            self.__lftp.set_base_logger(self.logger)
-            breadcrumb_setter = getattr(self.__lftp, "set_breadcrumb_trace", None)
-            if callable(breadcrumb_setter):
-                breadcrumb_setter(self.__context.breadcrumb_trace.create_emitter())
-            self.__lftp.set_base_remote_dir_path(self.__legacy_remote_path)
-            self.__lftp.set_base_local_dir_path(self.__staging_path)
-            self._transfer_settings.apply(self.__lftp, config, startup=True)
-        except (LftpError, RcloneTransferError) as exc:
-            self.__record_startup_failure(str(exc))
-            return
+        with ExitStack() as resources:
+            # Lftp
+            try:
+                self.__lftp = create_transfer_backend(lftp_cfg, self.__transfer_password, self.__ssh_password)
+                resources.callback(self._shutdown.attempt, "unstarted transfer backend", self.__lftp.exit)
+                self.__lftp.set_base_logger(self.logger)
+                breadcrumb_setter = getattr(self.__lftp, "set_breadcrumb_trace", None)
+                if callable(breadcrumb_setter):
+                    breadcrumb_setter(self.__context.breadcrumb_trace.create_emitter())
+                self.__lftp.set_base_remote_dir_path(self.__legacy_remote_path)
+                self.__lftp.set_base_local_dir_path(self.__staging_path)
+                self._transfer_settings.apply(self.__lftp, config, startup=True)
+            except (LftpError, RcloneTransferError) as exc:
+                self.__record_startup_failure(str(exc))
+                return
 
-        try:
-            self.__refresh_path_pair_runtime_state(enabled_path_pairs)
-        except Exception as exc:
-            self.__record_path_pair_runtime_error(
-                "Path pair runtime activation failed: {}".format(exc)
+            try:
+                self.__refresh_path_pair_runtime_state(enabled_path_pairs)
+            except Exception as exc:
+                self.__record_path_pair_runtime_error(
+                    "Path pair runtime activation failed: {}".format(exc)
+                )
+                self.logger.exception(
+                    "Path pair runtime activation failed during controller initialization; "
+                    "continuing without enabled path pairs"
+                )
+                self.__refresh_path_pair_runtime_state([])
+
+            # ExitStack captures this candidate only. Register every resource as it is created.
+            runtime = self.__capture_path_pair_runtime()
+            resources.callback(self._shutdown.close_scanners, runtime)
+            self.__mp_logger = MultiprocessingLogger(self.logger)
+            resources.callback(self._shutdown.attempt, "mp logger stop", self.__mp_logger.stop)
+            runtime.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
+            auxiliary = AuxiliaryRuntime.allocate(
+                self.__context, self.__runtime_paths, self.__ssh_password, self.__mp_logger, self._shutdown,
+                self.logger, self.wake_process, extract_process=ExtractProcess, validate_process=ValidateProcess,
             )
-            self.logger.exception(
-                "Path pair runtime activation failed during controller initialization; "
-                "continuing without enabled path pairs"
-            )
-            self.__refresh_path_pair_runtime_state([])
+            self._auxiliary.extract, self._auxiliary.validate = auxiliary.extract, auxiliary.validate
+            resources.callback(self._shutdown.close_auxiliary, auxiliary.extract, auxiliary.validate)
 
-        # Setup multiprocess logging
-        self.__mp_logger = MultiprocessingLogger(self.logger)
-        self.__capture_path_pair_runtime().set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
-        self.__extract_worker = AuxiliaryProcess(
-            "extract", self.__build_extract_process, self.__mp_logger, self._shutdown.stop, self.logger,
-            self.wake_process,
-        )
-        self.__validate_worker = AuxiliaryProcess(
-            "validate", self.__build_validate_process, self.__mp_logger, self._shutdown.stop, self.logger,
-            self.wake_process,
-        )
+            self._collisions.epoch += 1
+            self._lftp_status.configure(require_runtime_int(
+                config.controller.interval_ms_downloading_scan, "Controller.interval_ms_downloading_scan",
+            ))
+            self.__updater = ModelUpdater(self, archive_trace=self.__archive_trace)
+            self.__updater.sync_persist_to_all_builders()
+            self._shutdown.mark_prepared()
+            resources.pop_all()
 
-        self._collisions.epoch += 1
-        self._lftp_status.configure(require_runtime_int(
-            config.controller.interval_ms_downloading_scan, "Controller.interval_ms_downloading_scan",
-        ))
-        self.__updater = ModelUpdater(self, archive_trace=self.__archive_trace)
-        self.__updater.sync_persist_to_all_builders()
+    @cached_property
+    def _auxiliary(self) -> AuxiliaryCommands:
+        return AuxiliaryCommands()
 
-    def __build_extract_process(self) -> ExtractProcess:
-        controller_cfg = self.__context.config.controller
-        out_dir_path = self.__legacy_local_path if controller_cfg.use_local_path_as_extract_path else \
-            require_runtime_path(controller_cfg.extract_path, "Controller.extract_path")
-        return ExtractProcess(
-            out_dir_path=out_dir_path,
-            local_path=self.__legacy_local_path,
-            local_path_fallback=self.__staging_path,
-            managed_extract_folders_enabled=controller_cfg.managed_extract_folders_enabled,
-            breadcrumb_trace=self.__context.breadcrumb_trace.create_emitter(),
-        )
-
-    def __build_validate_process(self) -> ValidateProcess:
-        lftp_cfg = self.__context.config.lftp
-        return ValidateProcess(
-            remote_address=require_runtime_path(lftp_cfg.remote_address, "Lftp.remote_address"),
-            remote_username=require_runtime_path(lftp_cfg.remote_username, "Lftp.remote_username"),
-            remote_password=self.__ssh_password,
-            remote_port=require_runtime_int(lftp_cfg.remote_port, "Lftp.remote_port"),
-            local_path=self.__legacy_local_path,
-            remote_path=self.__legacy_remote_path,
-            path_pairs_by_id=dict(self.__path_pairs_by_id),
-        )
 
     @property
     def extract_process(self) -> ExtractProcess:
-        return self.__extract_worker.process
+        return self._auxiliary.extract.process
 
     @property
     def validate_process(self) -> ValidateProcess:
-        return self.__validate_worker.process
+        return self._auxiliary.validate.process
 
     def __reap_idle_auxiliary_workers(self) -> None:
-        now = time.monotonic()
         with self.__work_state_lock:
             extract_pending = bool(self._pair_work.extracting)
             validate_pending = bool(self._pair_work.validating)
-        grace = self.__AUXILIARY_WORKER_IDLE_GRACE_IN_SECS
-        self.__extract_worker.reap(extract_pending, now, grace)
-        self.__validate_worker.reap(validate_pending, now, grace)
+        AuxiliaryRuntime(self._auxiliary.extract, self._auxiliary.validate).reap_idle(
+            extracting=extract_pending, validating=validate_pending, grace=self.__AUXILIARY_WORKER_IDLE_GRACE_IN_SECS,
+        )
 
     def __uses_async_lftp_owner(self) -> bool:
         """Only the real LFTP backend owns its PTY through this executor."""
@@ -932,7 +802,7 @@ class Controller:
         pairs = getattr(self, "_Controller__path_pairs_by_id", None)
         if not isinstance(pairs, dict):
             return {}
-        return {key: (getattr(pair, "remote_path", None), self.__get_staging_path(key))
+        return {key: (getattr(pair, "remote_path", None), self._placement_paths.stage(key))
                 for key, pair in pairs.items()}
 
     def __child_census_roots(self) -> CensusRoots:
@@ -1067,50 +937,16 @@ class Controller:
     def __publish_accepted_queue(
             self, publication: QueuePublication, operation_sequence: int | None = None,
     ) -> None:
-        file, stopped_marked = publication.file, publication.stopped_marked
-        file_id = file.file_id
-        dispatched = operation_sequence is not None
-        if dispatched:
-            self._lftp_status.refresh_at()
-        if publication.new_lifecycle:
-            self._clear_move_retry_state(file_id)
-            self.__consume_pending_completion_transaction(file_id)
-            self.__model_builder.set_move_failed_files({
-                file_id for file_id, count in self.__persist.move_failure_counts.items()
-                if count >= Controller.__MAX_MOVE_FAILURES
-            })
-            self._download_starts.arm(
-                file_id, file.path_pair_id, is_resume=stopped_marked,
-                previously_downloaded=self.__is_previously_downloaded(file.full_path, file.path_pair_id),
-            )
-        cleared, save_restart = publication.clear_stop_markers(self.__persist, dispatched=dispatched)
-        if save_restart and (writer := getattr(self, "_Controller__persist_controller_state", None)) is not None:
-            try:
-                writer()
-            except (OSError, ValueError, TypeError):
-                self.logger.warning("Could not save folder restart after clearing Stop markers", exc_info=True)
-        marked = file_id in self.__persist.stopped_file_names
-        stop_trace.transition(self.__context,
-            file_id, source="queue", marker_before=stopped_marked, marker_after=marked,
-            backend_outcome="pending" if dispatched and self.__uses_async_lftp_owner() else "success",
-            marker_observed=dispatched and marked, operation_sequence=operation_sequence,
-            descendant_stop_markers_cleared=cleared, message="transfer_stop_queue_marker_clear",
+        publication.publish(
+            operation_sequence, persist=self.__persist, builder=self.__model_builder, epochs=self.__transfer_lifecycle_epochs,
+            starts=self._download_starts, status=self._lftp_status, visibility=self._final_moves,
+            max_failures=self.__MAX_MOVE_FAILURES, asynchronous=self.__uses_async_lftp_owner, context=self.__context,
+            logger=self.logger, trace=Controller.__queue_trace(self), flow=self.__fractional_queue_flow_id,
+            writer=getattr(self, "_Controller__persist_controller_state", None), clear_move_retry=self._clear_move_retry_state,
+            consume_completion=self.__consume_pending_completion_transaction, reset_retirement=self.__reset_settled_retirement,
+            advance=lambda file: self.__advance_transfer_lifecycle(file.file_id, queued_file=file),
+            publish_visibility=self._sync_final_move_succeeded_files_to_model,
         )
-        if not publication.new_lifecycle:
-            return
-        self.__reset_settled_retirement(file.full_path, file.path_pair_id)
-        final_moves = self.__persist.final_move_succeeded_file_names
-        epochs = self.__transfer_lifecycle_epochs
-        marker_before, epoch_before = file_id in final_moves, epochs.get(file_id)
-        final_moves.discard(file_id)
-        self.__advance_transfer_lifecycle(file_id, queued_file=file)
-        Controller.__queue_trace(self).lifecycle_reset(
-            file_id, Controller.__fractional_queue_flow_id(self, file_id, operation_sequence),
-            marker_before=marker_before, marker_after=file_id in final_moves,
-            epoch_before=epoch_before, epoch_after=epochs.get(file_id),
-        )
-        self._final_moves.revoke(file_id)
-        self._sync_final_move_succeeded_files_to_model()
 
     def __rollback_queue_dispatch(
             self, file_id: str, attempt: PendingQueueDispatch, *,
@@ -1124,16 +960,10 @@ class Controller:
             self, file_id: str, admission: StopAdmission, *, backend_outcome: str,
             rejection_reason: str, sequence: int, poll_correlation: Optional[str] = None,
     ) -> None:
-        stopped = self.__persist.stopped_file_names
-        marker_before = file_id in stopped
-        if not admission.marker_before:
-            stopped.discard(file_id)
-        if admission.folder_resume is not None:
-            self.__write_folder_resume_intent(*admission.folder_resume)
-        if admission.dispatch is not None:
-            self.__pending_queues.restore(file_id, admission.dispatch, rejected_stop=sequence)
-        self._download_starts.restore_stop(file_id, admission.download_start)
-        marker_after = file_id in stopped
+        marker_before, marker_after = admission.rollback(
+            file_id, sequence, self.__persist.stopped_file_names, self.__pending_queues,
+            self._download_starts, self.__write_folder_resume_intent,
+        )
         stop_trace.transition(self.__context,
             file_id, source="rollback", marker_before=marker_before, marker_after=marker_after,
             backend_outcome=backend_outcome, marker_observed=marker_after, operation_sequence=sequence,
@@ -1152,37 +982,22 @@ class Controller:
             self, file_id: str, callbacks: Sequence[StopCallback],
             trace: tuple[Command, ModelFile] | None = None, mode: str | None = None,
     ) -> None:
-        self.__validate_worker.control_process.clear(file_id)
-        StopSettlement.notify(callbacks, self.logger, True)
-        if trace is None:
-            return
-        command, file = trace
-        details = {"command": "STOP", "lifecycle_phase": "dispatch", "completion": "accepted"}
-        if mode is not None:
-            details["mode"] = mode
-        self.__record_command_breadcrumb(command, "command_finished", details, file=file)
+        self._auxiliary.validate.control_process.clear(file_id)
+        StopSettlement.publish_success(callbacks, self.logger, self.__record_command_breadcrumb, trace, mode)
 
     def __finish_deferred_stop(
             self, intent: DeferredQueueIntent, trace: tuple[Command, ModelFile] | None = None,
     ) -> None:
-        self.__notify_queue_failure_callbacks(intent, *intent.queue_failure)
+        self._queue_retries().notify_failure(intent, *intent.queue_failure)
         stop = intent.stop_settlement
         if stop is None:
             return
-        callbacks, failure = stop.deferred_result(
-            getattr(self, "_Controller__path_pair_refresh_generation", None),
+        stop.finish_deferred(
+            intent.file_id, getattr(self, "_Controller__path_pair_refresh_generation", None),
             getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(intent.file_id, 0),
-            getattr(self, "_Controller__path_pair_refresh_requested", False),
+            getattr(self, "_Controller__path_pair_refresh_requested", False), self.__context,
+            self.logger, self.__record_command_breadcrumb, self._auxiliary.validate.control_process.clear, trace,
         )
-        if failure is not None:
-            StopSettlement.notify(callbacks, self.logger, False, *failure)
-            return
-        stop_trace.transition(self.__context,
-            intent.file_id, source="stop", marker_before=stop.admission.marker_before,
-            marker_after=True, backend_outcome="success", marker_observed=True,
-            rejection_reason="none", message="transfer_stop_marker_transition",
-        )
-        self.__finish_stop_success(intent.file_id, callbacks, trace)
 
     def __expire_stop_observation(self, operation: _LftpOperation) -> None:
         dispatch = operation.stop.admission.dispatch if operation.stop is not None else None
@@ -1208,7 +1023,7 @@ class Controller:
             invalidate_queue_status=lambda: self.__invalidate_lftp_status_for_queue(),
             report=partial(Controller.__report_lftp_completion, self),
             publish_guarded=partial(Controller.__publish_lftp_guarded_queue, self),
-            notify_queue_failure=partial(Controller.__notify_queue_failure_callbacks, self),
+            notify_queue_failure=lambda *args: Controller._queue_retries(self).notify_failure(*args),
             accept_child=partial(Controller.__retain_lftp_child_resume, self),
             schedule_stop_poll=partial(Controller.__schedule_lftp_stop_poll, self),
             begin_stop_poll=partial(Controller.__begin_lftp_stop_poll, self),
@@ -1327,130 +1142,43 @@ class Controller:
 
     def __rollback_lftp_operation(self, operation: _LftpOperation, completion: LftpCompletion,
                                   predecessor_failed: bool, dispatch: PendingQueueDispatch | None) -> None:
-        file_id, stop = getattr(operation, "file_id", None), getattr(operation, "stop", None)
-        restore_pending = False
-        if operation.action == "queue" and file_id is not None:
-            if dispatch is not None:
-                stale_folder = dispatch.folder_queue_authority is not None and \
-                    completion.queue_result is not None and completion.queue_result.staging_authority is not None
-                if stale_folder and dispatch.joined_folder_write is not None:
-                    self.__folder_writes.discard_joined(self.__persist_controller_path, *dispatch.joined_folder_write)
-                Controller.__rollback_queue_dispatch(
-                    self, file_id, dispatch, revoke_resume=completion.outcome == "rejected" and not stale_folder,
-                )
-            if file_id in getattr(self, "_Controller__startup_recovery_owners", ()):
-                self.__retire_startup_folder_presentation(file_id)
-                receipt = completion.queue_result
-                if dispatch is not None and receipt is not None and receipt.staging_authority in (
-                        _QueueStagingAuthority.WORK_LOCK_BUSY, _QueueStagingAuthority.SCAN_PENDING,
-                ):
-                    # The saved Queue did not send a PTY command.
-                    # A new current scan can retry without reusing the old proof.
-                    self.__startup_recovery_owners.release(file_id)
-                    self._startup_recovery.retry(dispatch.path_pair_id)
-        elif operation.action == "stop" and file_id is not None and stop is not None:
-            admission = stop.admission.completed_rollback(
-                getattr(self.__persist, "folder_resume_intents", {}), backend_outcome=completion.outcome,
-                predecessor_failed=predecessor_failed,
-            )
-            restore = StopRestore.prepare(
-                file_id, operation.operation_sequence, stop, admission, completion.stop_failure(operation.future.cancelled()),
-            )
-            if restore is not None:
-                restore_pending = self.__park_stop_restore(restore)
-                admission = replace(admission, folder_resume=None)
-            self.__rollback_stop_admission(
-                file_id, admission, backend_outcome=completion.outcome,
-                rejection_reason=completion.rejection_reason,
-                sequence=operation.operation_sequence,
-            )
-        elif operation.action == "reconfigure":
-            self._transfer_settings.request()
-        if stop is not None and stop.callbacks is not None and not restore_pending:
-            self.__settle_stop_callbacks(operation, False, *completion.stop_failure(operation.future.cancelled()))
-        self._lftp_status.refresh_at()
-        self._poll_trace.correlation = None
+        LftpCommandRollback(
+            self.__persist, getattr(self, "_Controller__persist_controller_path", None),
+            self.__folder_writes, self.__startup_recovery_owners, self._startup_recovery,
+            self._transfer_settings, self._lftp_status, self._poll_trace,
+        ).apply(
+            operation, completion, predecessor_failed, dispatch, queue_rollback=partial(Controller.__rollback_queue_dispatch, self),
+            park_stop_restore=self.__park_stop_restore, stop_rollback=self.__rollback_stop_admission,
+            settle_stop=self.__settle_stop_callbacks, retire_startup=self.__retire_startup_folder_presentation,
+        )
 
-    def _take_lftp_status_poll_correlation(self) -> Optional[str]:
-        return self._poll_trace.take()
-
-    def __publish_lftp_status_snapshot(
-            self, statuses: list[LftpJobStatus], healthy: bool, correlation: str | None,
-            disposition: str = "accepted",
-    ) -> tuple[list[LftpJobStatus], bool]:
-        if disposition == "accepted":
-            issue = getattr(self.__lftp, "last_transfer_issue", None)
-            if isinstance(issue, TransferIssue):
-                status = self.__context.status.controller
-                if status.latest_transfer_issue != issue:
-                    status.latest_transfer_issue = issue
-        self._poll_trace.snapshot(self.__context, self.__lftp, correlation, statuses, healthy, disposition)
-        return statuses, healthy
-
-    def _get_lftp_status_snapshot(self) -> Optional[tuple[list[LftpJobStatus], bool]]:
-        """Publish one completed poll, or leave the active poll to the transport owner."""
-        asynchronous = self.__uses_async_lftp_owner()
-        if not asynchronous or self.__lftp_owner.status_future is None:
-            self._lftp_status.begin_poll(asynchronous=asynchronous)
-            correlation, command_correlation, observe = self._poll_trace.begin(self.__context, self.__lftp)
-            poll = partial(poll_lftp_status, self.__lftp, private_census=asynchronous,
-                           command_correlation=command_correlation, observe=observe)
-            if asynchronous:
-                with self.__model_lock:
-                    epoch = getattr(self, "_Controller__progress_publication_epoch", 0)
-                if not self.__submit_lftp_operation("status", poll, status_binding=(epoch, correlation)):
-                    self._poll_trace.correlation = None
-                return None
-            try:
-                result = poll()
-            except Exception:
-                self._poll_trace.correlation = None
-                raise
-            self._lftp_status.latest = StatusReceipt(
-                result.statuses, getattr(self, "_Controller__progress_publication_epoch", 0), correlation,
-            )
-            return Controller.__publish_lftp_status_snapshot(self, result.statuses, result.healthy, correlation)
-
-        completed = self.__lftp_owner.completed_status()
-        if completed is None:
-            return None
-        result = completed.read()
-        correlation = completed.correlation
-        with self.__model_lock:
-            epoch = getattr(self, "_Controller__progress_publication_epoch", 0)
-            disposition = self.__lftp_owner.take_status(completed, epoch)
-            if disposition == "retired":
-                return None
-            if disposition == "accepted" and not isinstance(result, Exception):
-                census = self._lftp_status.accept_native(result, epoch, correlation)
-            else:
-                self._lftp_status.retire()
-                self.__child_resumes.clear()
-        if disposition == "epoch_rejected":
-            Controller.__publish_lftp_status_snapshot(self, [], False, correlation, disposition)
-            self._poll_trace.correlation = None
-            return None
-        if correlation != self._poll_trace.correlation:
-            self._poll_trace.correlation = None
-        if isinstance(result, Exception):
-            self.logger.warning("Asynchronous lftp status poll failed: %s", result)
-            return list(self._lftp_status.rows or []), False
-        try:
+    def __bind_transfer_status(self) -> None:
+        def observe_children(statuses: list[LftpJobStatus], census: tuple) -> None:
             self.__child_resumes.observe_census(
-                result.statuses, census, self.__child_census_roots, self.__pending_queues.sequence,
+                statuses, census, self.__child_census_roots, self.__pending_queues.sequence,
             )
-        except Exception:
-            # Receipt bookkeeping is optional and must not suppress Stop settlement.
-            self.__child_resumes.clear()
-            self.logger.warning("Unable to update child receipt from status census", exc_info=True)
-        try:
-            self.__settle_stops_from_snapshot(census[0], result.healthy, epoch, result.complete)
-        except Exception:
-            self.logger.warning("Unable to settle Stop from status census", exc_info=True)
-        return Controller.__publish_lftp_status_snapshot(self, result.statuses, result.healthy, correlation)
 
-    def _lftp_status_authority_context(self, poll_due: bool) -> dict[str, object]:
-        return self.__lftp_owner.status_observation(poll_due, len(self.__pending_queues))
+        status = TransferStatusRuntime(
+            StatusPollTransport(
+                lambda: self.__lftp_owner, lambda: self.__lftp, lambda: self.__uses_async_lftp_owner(),
+                lambda poll, binding: self.__submit_lftp_operation("status", poll, status_binding=binding),
+            ),
+            lambda: self._lftp_status,
+            StatusPublicationFence(
+                lambda: self.__model_lock, lambda: getattr(self, "_Controller__progress_publication_epoch", 0),
+            ),
+            CensusListeners(
+                lambda: self.__child_resumes.clear(), observe_children,
+                lambda *args: self.__settle_stops_from_snapshot(*args),
+            ),
+            StatusPollDiagnostics(lambda: self._poll_trace, lambda: self.__context, lambda: self.logger),
+        )
+        self._take_lftp_status_poll_correlation = status.take_lftp_status_poll_correlation
+        self._lftp_status_authority_context = partial(
+            status.status_authority_context, dispatch_count=lambda: len(self.__pending_queues),
+        )
+        self._get_lftp_status_snapshot = status.poll_snapshot
+        self._has_current_complete_lftp_membership = status.has_current_complete_membership
 
     def _lftp_statuses_with_pending_dispatches(
             self, statuses: list[LftpJobStatus]
@@ -1519,36 +1247,24 @@ class Controller:
             return []
         return self.__context.path_pair_manager.get_enabled_pairs()
 
-    def __apply_runtime_fallback_paths(self,
-                                       local_path: str,
-                                       remote_path: str,
-                                       staging_path: str) -> None:
-        """Apply the no-path-pair fallback consistently across collaborators."""
-        self.__legacy_local_path = local_path
-        self.__legacy_remote_path = remote_path
-        self.__staging_path = staging_path
-        self.__lftp.set_base_remote_dir_path(remote_path)
-        self.__lftp.set_base_local_dir_path(staging_path)
+    def __apply_runtime_fallback_paths(self, local: str, remote: str, stage: str) -> None:
+        self.__legacy_local_path, self.__legacy_remote_path, self.__staging_path = local, remote, stage
+        self.__lftp.set_base_remote_dir_path(remote)
+        self.__lftp.set_base_local_dir_path(stage)
+        configure_auxiliary_paths(
+            self.__context.config.controller, local, remote, stage,
+            getattr(self._auxiliary, "extract", None), getattr(self._auxiliary, "validate", None),
+        )
 
-        extract_worker = getattr(self, "_Controller__extract_worker", None)
-        if extract_worker is not None:
-            controller_cfg = self.__context.config.controller
-            extract_out_dir = local_path if getattr(controller_cfg, "use_local_path_as_extract_path", True) else \
-                require_runtime_path(controller_cfg.extract_path, "Controller.extract_path")
-            extract_worker.configure("paths", lambda worker: worker.set_base_paths(
-                out_dir_path=extract_out_dir, local_path=local_path, local_path_fallback=staging_path,
-            ))
-
-        validate_worker = getattr(self, "_Controller__validate_worker", None)
-        if validate_worker is not None:
-            validate_worker.configure("paths", lambda worker: worker.set_base_paths(local_path, remote_path))
+    def __runtime_paths(self) -> PathPairRuntimePaths:
+        return PathPairRuntimePaths(
+            self.__path_pairs_by_id, self.__path_pair_staging_paths,
+            (self.__legacy_local_path, self.__legacy_remote_path, self.__staging_path),
+        )
 
     def __capture_path_pair_runtime(self) -> PathPairRuntime:
         return PathPairRuntime(
-            PathPairRuntimePaths(
-                self.__path_pairs_by_id, self.__path_pair_staging_paths,
-                (self.__legacy_local_path, self.__legacy_remote_path, self.__staging_path),
-            ),
+            self.__runtime_paths(),
             getattr(self, "_Controller__active_scanner", None),
             getattr(self, "_Controller__local_scanner", None),
             getattr(self, "_Controller__remote_scanner", None),
@@ -1574,70 +1290,49 @@ class Controller:
     ) -> PathPairRuntime:
         if enabled_path_pairs is None:
             enabled_path_pairs = self.__get_enabled_path_pairs()
-        retirement = None
-        if active_files is not None and self.__started:
-            retirement = getattr(self, "_Controller__retired_path_pair_scanners", None)
-            if retirement is None:
-                retirement = self.__retired_path_pair_scanners = RetiredPathPairScanners(
-                    lambda process: self._shutdown.stop("retired scanner", process, terminate=False),
-                    self.wake_process, self.logger,
-                )
-            if not retirement.available():
-                raise ControllerError("Path pair refresh is waiting for retired scanners")
+        if (owner := getattr(self, "_Controller__path_pair_runtime", None)) is None:
+            owner = self.__path_pair_runtime = PathPairRuntimeOwner(
+                partial(self._shutdown.stop, "retired scanner", terminate=False), self.wake_process, self.logger,
+            )
         config = self.__context.config
         paths = PathPairRuntimePaths.resolve(
             enabled_path_pairs, (self.__configured_legacy_local_path, self.__configured_legacy_remote_path),
             config.lftp.staging_path, self.__staging_path if self.__explicit_staging_path_configured else None,
         )
-        if self.__started:
-            # Never create or probe directories through a repointed reserved alias.
-            self._pair_work.verify(paths.path_pairs)
-            paths.preflight(config.controller)
+        bindings = RuntimePathBindings(
+            self.__apply_runtime_fallback_paths, self.__set_transfer_path_pairs,
+            self.__model_builder.set_local_root_paths, partial(configure_validation_pairs, getattr(self._auxiliary, "validate", None)),
+            self.__publish_path_pair_runtime_references, self.__sync_persist_to_model_builder_if_ready,
+            self.__begin_local_inventory_runtime_generation, self.__refresh_runtime_status, self.__record_restored_paths,
+        )
 
-        previous = self.__capture_path_pair_runtime()
-        configuring = activating_scanners = False
+        def prepare(target, retirement):
+            return prepare_path_pair_runtime(
+                target, self.__context, self.__ssh_password, getattr(self, "_Controller__remote_scan_lease", None),
+                self.wake_process, retirement=retirement,
+            )
+
         try:
-            with prepare_path_pair_runtime(
-                    paths, self.__context, self.__ssh_password, getattr(self, "_Controller__remote_scan_lease", None),
-                    self.wake_process, retirement=retirement,
-            ) as replacement:
-                self._pair_work.verify(paths.path_pairs)
-                configuring = True
-                self.__configure_path_pair_runtime_paths(paths)
-                self.__publish_path_pair_runtime_references(replacement)
-                self.__sync_persist_to_model_builder_if_ready()
-                self.__begin_local_inventory_runtime_generation(paths.path_pairs)
-                if active_files is not None:
-                    activating_scanners = True
-                    self.__configure_path_pair_validation(paths)
-                    if self.__started:
-                        replacement.set_mp_log_queue(self.__mp_logger.queue, self.__mp_logger.log_level)
-                        replacement.start()
-                        replacement.prime(active_files)
-                        self._lftp_status.refresh_at()
-                        self._poll_trace.correlation = None
-        except Exception:
-            if configuring:
-                # Marker replay uses Controller pair IDs and must see the previous mapping.
-                self.__publish_path_pair_runtime_references(previous)
-                try:
-                    self.__restore_path_pair_runtime_state(previous, restore_validation=activating_scanners)
-                except Exception as restore_exc:
-                    message = f"Path pair runtime consistency restore failed: {restore_exc}"
-                    self.__record_path_pair_runtime_error(message)
-                    raise _PathPairRuntimeRestoreError(message) from restore_exc
+            return owner.replace(
+                self.__capture_path_pair_runtime(), paths, bindings, prepare, self._pair_work.verify,
+                active_files=active_files, process_logs=self.__mp_logger if active_files is not None and self.__started else None,
+                storage_preflight=partial(paths.preflight, config.controller) if self.__started else None,
+            )
+        except PathPairRuntimeRestoreError as exc:
+            self.__record_path_pair_runtime_error(str(exc))
             raise
-        if retirement is not None:
-            retirement.retire(previous)
-        return previous
 
-    def __configure_path_pair_runtime_paths(self, paths: PathPairRuntimePaths, *, transfer_first: bool = False) -> None:
-        if not transfer_first:
-            self.__apply_runtime_fallback_paths(*paths.fallback_paths)
-        self.__set_transfer_path_pairs(paths.transfer_pairs())
-        if transfer_first:
-            self.__apply_runtime_fallback_paths(*paths.fallback_paths)
-        self.__model_builder.set_local_root_paths(*paths.model_roots())
+    def __refresh_runtime_status(self) -> None:
+        self._lftp_status.refresh_at()
+        self._poll_trace.correlation = None
+
+    def __record_restored_paths(self, paths: PathPairRuntimePaths) -> None:
+        self.__record_breadcrumb(
+            stage="path_pair_runtime", message="path_pair_runtime_refreshed",
+            details={"path_pair_count": len(paths.path_pairs), "staging_path_count": len(paths.staging_paths)},
+            event_type="state_transition", corr_id="path_pair_runtime",
+        )
+
 
     def __begin_local_inventory_runtime_generation(self, path_pairs: Mapping[str, PathPair]) -> None:
         """Delegate inventory freshness to the existing path-pair runtime transition."""
@@ -1673,15 +1368,6 @@ class Controller:
             self.__context.status.server.up = True
             self.__context.status.server.error_msg = None
         self.__path_pair_runtime_error = None
-
-    def __mark_path_pair_refresh_completed(self, generation: Optional[int] = None):
-        if generation is None:
-            generation = self.__path_pair_refresh_generation
-        with self.__path_pair_refresh_lock:
-            self.__path_pair_refresh_completed_generation = max(
-                self.__path_pair_refresh_completed_generation,
-                generation
-            )
 
     def is_path_pair_reconciled(self, path_pair_id: Optional[str]) -> bool:
         """True only after scans covered this root and no local authority is unknown."""
@@ -1728,39 +1414,12 @@ class Controller:
     def __queue_missing_root_token(
             self, file: ModelFile, *, probe: bool,
     ) -> Optional[tuple[str, int]]:
-        """Bind a fresh remote-only directory to exact local absence for manual Queue."""
-        pair_id = file.path_pair_id
-        if (
-            not pair_id or not file.is_dir or file.full_path != file.name
-            or "/" in file.name or "\\" in file.name
-            or file.state != ModelFile.State.DEFAULT or file.local_size is not None or file.local_present
-            or not file.remote_has_transferable_content or file.explicitly_stopped or file.final_move_pending
-            or self._pending_completions.contains_entry((file.name, pair_id, file.path_pair_name))
-            or pair_id not in getattr(self, "_Controller__reconciled_remote_path_pair_ids", ())
-            or os.stat not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
-        ):
-            return None
-        scanner = getattr(self, "_Controller__local_scan_process", None)
-        read_scope = getattr(scanner, "root_scan_authority_snapshot", None)
-        scope = read_scope(pair_id) if callable(read_scope) else None
-        if not root_proof.valid_snapshot(scope):
-            return None
-        # Use the current scanner identity to fence admission. Only the
-        # no-follow filesystem checks below prove absence for the selected root.
-        token = scope[:2]
-        if not probe:
-            return token
-        try:
-            paths = self.__resolve_safe_final_move_paths(file.name, pair_id)
-            if paths is None:
-                return None
-            staging_root, final_root, staging, final = paths
-            journal, _ = self.__retirement_binding(file.name, pair_id, staging, final, paths[:2])
-            if retirement_journal.path_exists(journal):
-                return None
-            return token if queue_staging.roots_absent(staging_root, final_root, file.name) else None
-        except OSError:
-            return None
+        return queue_staging.missing_root_token(
+            file, getattr(self, "_Controller__local_scan_process", None),
+            getattr(self, "_Controller__reconciled_remote_path_pair_ids", ()), probe=probe,
+            pending_completion=self._pending_completions.contains_entry, resolve=self.__resolve_safe_final_move_paths,
+            retirement=self._placement_paths.journal,
+        )
 
     def __has_fresh_local_root_scan_proof(
             self, file: ModelFile, intent: DeferredQueueIntent,
@@ -1778,7 +1437,7 @@ class Controller:
             final_root = self.__legacy_local_path
         else:
             path_pair = self.__get_path_pair(file.path_pair_id)
-            staging_root = self.__get_staging_path(file.path_pair_id)
+            staging_root = self._placement_paths.stage(file.path_pair_id)
             final_root = path_pair.local_path if path_pair is not None else None
         try:
             requires_final_move = (
@@ -1844,12 +1503,12 @@ class Controller:
             if pair is not None and not getattr(pair, "enabled", False):
                 return None
             try:
-                relative = self.__canonical_relative_transfer_path(file)
+                relative = transfer_relative_path(file)
             except LftpError:
                 return None
             return configured_transfer_paths(
                 relative, self.__legacy_remote_path if pair is None else pair.remote_path,
-                self.__get_staging_path(pair_id), self.__legacy_local_path if pair is None else pair.local_path,
+                self._placement_paths.stage(pair_id), self.__legacy_local_path if pair is None else pair.local_path,
             )
 
         target = paths(queued_file)
@@ -2030,8 +1689,8 @@ class Controller:
                             ignored_pending_completion_file_id)
         activity.include(chain(self.__pending_queues, self._pair_work.owners(ignored_dispatch_file_id)))
         # A detached publication has already acquired these locks together.
-        with self.__move_attempt_lock if publication_controls is None else nullcontext():
-            pending_ids = {file_id for file_id, owner in self.__move_attempt_reservations.items()
+        with self._move_attempts.lock if publication_controls is None else nullcontext():
+            pending_ids = {file_id for file_id, owner in self._move_attempts.entries.items()
                            if ignored_move_attempt is None or owner is not ignored_move_attempt}
             pending_ids.update(file_id for file_id in self._root_retries.deferred
                                if file_id != ignored_deferred_move_file_id)
@@ -2059,61 +1718,57 @@ class Controller:
             raise ControllerError(startup_validation_error)
         if getattr(self, "_Controller__startup_failed", False):
             raise ControllerError("Cannot refresh path pairs, controller startup failed")
+        requests = self._path_pair_refresh
         if not self.__started:
-            self.__apply_path_pair_refresh()
-            self.__mark_path_pair_refresh_completed(self.__path_pair_refresh_generation)
-            if self.__path_pair_runtime_error is not None:
-                raise ControllerError(self.__path_pair_runtime_error)
-            return
-        with self.__path_pair_refresh_lock:
-            request: int | Future[int]
-            if self.__path_pair_refresh_requested or self.__path_pair_refresh_has_capacity_locked():
-                request = self.__admit_path_pair_refresh_locked()
-            else:
-                # Waiting for the previous activation or retired scanners
-                # changes no current placement authority until admission.
-                request = getattr(self, "_Controller__deferred_path_pair_refresh", None) or Future()
-                self.__deferred_path_pair_refresh = request
-        self.wake_process()
-
-        if not wait:
-            return
-
-        if timeout_secs is None:
-            timeout_secs = Constants.CONTROLLER_SETUP_TIMEOUT_IN_SECS
-        deadline = time.monotonic() + timeout_secs
-        while time.monotonic() < deadline:
-            with self.__path_pair_refresh_lock:
-                if isinstance(request, Future) and request.done():
-                    request = request.result()
-                if isinstance(request, int) and self.__path_pair_refresh_completed_generation >= request:
-                    break
-            time.sleep(Constants.MAIN_THREAD_SLEEP_INTERVAL_IN_SECS)
+            requests.run_cold(self.__apply_path_pair_refresh)
         else:
-            raise ControllerError("Timed out waiting for path pair refresh")
-
+            request = requests.request(self.__path_pair_refresh_has_capacity_locked)
+            self.wake_process()
+            if not wait:
+                return
+            timeout = Constants.CONTROLLER_SETUP_TIMEOUT_IN_SECS if timeout_secs is None else timeout_secs
+            requests.wait(request, timeout)
         if self.__path_pair_runtime_error is not None:
             raise ControllerError(self.__path_pair_runtime_error)
 
+    @property
+    def __path_pair_refresh_lock(self):
+        return self._path_pair_refresh.lock
+
+    @__path_pair_refresh_lock.setter
+    def __path_pair_refresh_lock(self, lock) -> None:
+        self._path_pair_refresh = PathPairRefreshRequests(lock)
+
+    @property
+    def __path_pair_refresh_requested(self) -> bool:
+        return self._path_pair_refresh.requested
+
+    @__path_pair_refresh_requested.setter
+    def __path_pair_refresh_requested(self, value: bool) -> None:
+        self.__refresh_requests().requested = value
+
+    @property
+    def __path_pair_refresh_generation(self) -> int:
+        return self._path_pair_refresh.generation
+
+    @__path_pair_refresh_generation.setter
+    def __path_pair_refresh_generation(self, value: int) -> None:
+        self.__refresh_requests().generation = value
+
+    def __refresh_requests(self) -> PathPairRefreshRequests:
+        if (owner := getattr(self, "_path_pair_refresh", None)) is None:
+            owner = self._path_pair_refresh = PathPairRefreshRequests()
+        return owner
+
     def __path_pair_refresh_has_capacity_locked(self) -> bool:
-        retirement = getattr(self, "_Controller__retired_path_pair_scanners", None)
+        runtime = getattr(self, "_Controller__path_pair_runtime", None)
         native_children = getattr(self, "_Controller__native_child_recovery", None)
-        return (self.__path_pair_refresh_completed_generation >= self.__path_pair_refresh_generation and
-                (retirement is None or retirement.available()) and
+        return ((runtime is None or runtime.available()) and
                 (native_children is None or not native_children.has_rename_permits()) and
                 not self.__settled_copies.projection_due and
-                not self.__copy_marker_commit_scopes() and
-                not any(move.retirement_admitted for move in self.__manual_retry_moves()))
+                not self._move_attempts.copy_markers() and
+                not any(move.retirement_admitted for move in self._move_attempts.manual()))
 
-    def __admit_path_pair_refresh_locked(self) -> int:
-        self.__path_pair_refresh_requested = True
-        self.__path_pair_refresh_generation += 1
-        generation = self.__path_pair_refresh_generation
-        deferred = getattr(self, "_Controller__deferred_path_pair_refresh", None)
-        if deferred is not None:
-            self.__deferred_path_pair_refresh = None
-            deferred.set_result(generation)
-        return generation
 
     def request_lftp_reconfigure(self):
         with self.__model_lock:
@@ -2125,9 +1780,6 @@ class Controller:
         self._lftp_status.refresh_at()
         self.wake_process()
 
-    def wake_process(self) -> None:
-        self._process_wake.notify()
-
     def __sync_private_move_copies(self) -> None:
         config = getattr(getattr(self, "_Controller__context", None), "config", None)
         config_path = getattr(config, "file_path", None)
@@ -2135,7 +1787,7 @@ class Controller:
             return
         staging = self.__path_pair_staging_paths
         pairs = {
-            pair_id: (pair.local_path, staging[pair_id] if pair_id in staging else self.__get_staging_path(pair_id))
+            pair_id: (pair.local_path, staging[pair_id] if pair_id in staging else self._placement_paths.stage(pair_id))
             for pair_id, pair in self.__path_pairs_by_id.items()
         }
         if not pairs and self.__legacy_local_path:
@@ -2182,109 +1834,51 @@ class Controller:
         owner = self.__copy_ownership
         return owner is not None and owner.take_root_ready_signal(pair_id, file_id)
 
-    def process_wake_generation(self) -> int:
-        return self._process_wake.generation()
-
-    def wait_for_process_wake(self, observed_generation: int, timeout: float) -> bool:
-        return self._process_wake.wait(observed_generation, timeout)
-
-    def has_active_runtime_work(self) -> bool:
-        """Prefer the active cadence when a worker is changing its state."""
-        try:
-            if busy(self.__work_state_lock, lambda: (
-                    self._pending_completions or self.__pending_queues or
-                    self._pair_work.pending() or self.__move_attempt_reservations)):
-                return True
-            if (self.__active_downloading_file_names or self.__active_extracting_file_names
-                    or self.__command_processes or queue_busy(self.__command_queue)):
-                return True
-            for scanner in (self.__active_scan_process, self.__local_scan_process, self.__remote_scan_process):
-                pending = getattr(scanner, "has_pending_results", None)
-                if callable(pending) and pending() is True:
-                    return True
-            if any(status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
-                   for status in self._lftp_status.rows or ()):
-                return True
-            return (self.__lftp_owner.has_pending_work() or self._collisions.has_pending_work()
-                    or busy(self.__path_pair_refresh_lock, lambda: self.__path_pair_refresh_requested)
-                    or self._transfer_settings.pending())
-        except Exception:
-            return True
-
-    def next_process_delay_seconds(self, *, active: bool | None = None) -> float:
-        """Return the nearest real runtime or bounded health deadline."""
-        if active is None:
-            active = self.has_active_runtime_work()
-        now, tick = datetime.now(), time.monotonic()
-        poll = self.__lftp_owner.poll_delay(
-            now, active=active, can_poll=active and not self._transfer_settings.requested and self.__uses_async_lftp_owner(),
+    def __bind_runtime_schedule(self) -> None:
+        wake = ProcessWake()
+        self.wake_process = wake.notify
+        self.process_wake_generation = wake.generation
+        self.wait_for_process_wake = wake.wait
+        cadence = ProcessCadence((
+            lambda: busy(self.__work_state_lock, lambda: (
+                self._pending_completions or self.__pending_queues or
+                self._pair_work.pending() or self._move_attempts.entries
+            )),
+            lambda: self.__active_downloading_file_names or self.__active_extracting_file_names
+                    or self.__command_processes or queue_busy(self.__command_queue),
+            lambda: scanners_pending((self.__active_scan_process, self.__local_scan_process, self.__remote_scan_process)),
+            lambda: transfer_active(self._lftp_status.rows or ()),
+            lambda: self.__lftp_owner.has_pending_work() or self._collisions.has_pending_work()
+                    or busy(self._path_pair_refresh.lock, lambda: self._path_pair_refresh.requested)
+                    or self._transfer_settings.pending(),
+        ), lambda now, active: self.__lftp_owner.poll_delay(
+            now, active=active,
+            can_poll=active and not self._transfer_settings.requested and self.__uses_async_lftp_owner(),
+        ), lambda tick: self.__command_processes.result_delay(tick), self.__idle_runtime_delays,
+            active_interval=self._ACTIVE_PROCESS_INTERVAL_SECONDS, idle_health=self._IDLE_HEALTH_INTERVAL_SECONDS,
         )
-        if active:
-            delays = (self._ACTIVE_PROCESS_INTERVAL_SECONDS, poll, self.__command_processes.result_delay(tick))
-        else:
-            scan = self._active_demand.next_check
-            updater = getattr(self, "_Controller__updater", None)
-            deadlines = (
-                self.__extract_worker.idle_deadline, self.__validate_worker.idle_deadline,
-                updater.next_child_reconcile_deadline() if isinstance(updater, ModelUpdater) else None,
-            )
-            delays = (
-                self._IDLE_HEALTH_INTERVAL_SECONDS, poll,
-                self.__retry_moves.pending_poll_delay(now, tick),
-                self._root_retries.next_delay(self.__persist.move_failure_counts, self.__MAX_MOVE_FAILURES, now),
-                self.__deferred_queue_intents.initial_scan_delay(tick, self._DEFERRED_INITIAL_RESCAN_TIMEOUT_IN_SECS),
-                (scan - now).total_seconds() if scan is not None else None,
-                *(deadline - tick for deadline in deadlines if isinstance(deadline, (int, float))),
-            )
-        return max(0.0, min(delay for delay in delays if delay is not None))
+        self.has_active_runtime_work = cadence.has_active_runtime_work
+        self.next_process_delay_seconds = cadence.next_process_delay_seconds
+
+    def __idle_runtime_delays(self, now: datetime, tick: float):
+        scan = self._active_demand.next_check
+        updater = getattr(self, "_Controller__updater", None)
+        deadlines = (
+            self._auxiliary.extract.idle_deadline, self._auxiliary.validate.idle_deadline,
+            updater.next_child_reconcile_deadline() if isinstance(updater, ModelUpdater) else None,
+        )
+        return (
+            self.__retry_moves.pending_poll_delay(now, tick),
+            self._root_retries.next_delay(self.__persist.move_failure_counts, self.__MAX_MOVE_FAILURES, now),
+            self.__deferred_queue_intents.initial_scan_delay(tick, self._DEFERRED_INITIAL_RESCAN_TIMEOUT_IN_SECS),
+            (scan - now).total_seconds() if scan is not None else None,
+            *(deadline - tick for deadline in deadlines if isinstance(deadline, (int, float))),
+        )
 
     def __has_pending_folder_write_admission(self) -> bool:
         writes = getattr(self, "_Controller__folder_writes", None)
         return writes is not None and writes.has_admission()
 
-    def __consume_path_pair_refresh_request(self):
-        # A reserved Queue must submit against the mapping it proved. Continue
-        # status and disjoint commands while that write is outstanding.
-        if self.__has_pending_folder_write_admission():
-            return None
-        with self.__path_pair_refresh_lock:
-            if not self.__path_pair_refresh_requested:
-                if getattr(self, "_Controller__deferred_path_pair_refresh", None) is None or \
-                        not self.__path_pair_refresh_has_capacity_locked():
-                    return None
-                self.__admit_path_pair_refresh_locked()
-            if (self._collisions.preparation is not None or
-                    self._collisions.claim is not None) and \
-                    not self._collisions.cancel_for_refresh():
-                return None
-            self.__path_pair_refresh_requested = False
-            return self.__path_pair_refresh_generation
-
-    def __configure_path_pair_validation(self, paths: PathPairRuntimePaths) -> None:
-        validation_path_pairs: dict[str, object] = dict(paths.path_pairs)
-        self.__validate_worker.configure("pairs", lambda worker: worker.set_path_pairs_by_id(validation_path_pairs))
-
-    def __restore_path_pair_runtime_state(self, runtime: PathPairRuntime, *, restore_validation: bool) -> None:
-        paths = runtime.paths
-        # A failed mapping install restores transfer ownership before adjusting
-        # the fallback. After activation begins restore every collaborator in
-        # its normal mapping order, then replay markers against the old roots.
-        self.__configure_path_pair_runtime_paths(paths, transfer_first=not restore_validation)
-        if restore_validation:
-            self.__configure_path_pair_validation(paths)
-        self.__sync_persist_to_model_builder_if_ready()
-        if not restore_validation:
-            return
-        self.__record_breadcrumb(
-            stage="path_pair_runtime",
-            message="path_pair_runtime_refreshed",
-            details={
-                "path_pair_count": len(paths.path_pairs),
-                "staging_path_count": len(paths.staging_paths),
-            },
-            event_type="state_transition",
-            corr_id="path_pair_runtime",
-        )
 
     def __sync_persist_to_model_builder_if_ready(self) -> None:
         """Refresh marker/timestamp overlays after runtime pair identity changes."""
@@ -2341,7 +1935,7 @@ class Controller:
     def __replace_path_pair_runtime(self) -> PathPairRuntime | None:
         if not self._collisions.cancel_for_refresh():
             raise ControllerError("Path-pair refresh deferred until collision comparison claim is restored")
-        self.__retire_deferred_queues_for_refresh()
+        self._queue_retries().retire_for_refresh()
         self._collisions.epoch += 1
         # A path-pair refresh starts a new scan generation. Any prior scan
         # health evidence belongs to the old roots and must not authorize
@@ -2361,7 +1955,7 @@ class Controller:
             )
         try:
             previous_runtime = self.__refresh_path_pair_runtime_state(active_files=active_files)
-        except _PathPairRuntimeRestoreError:
+        except PathPairRuntimeRestoreError:
             self.logger.exception("Path pair runtime restoration failed")
             return None
         except Exception as exc:
@@ -2464,15 +2058,17 @@ class Controller:
             stage_timer.switch(DURATION_CONTROLLER_PROCESS_COMMANDS)
             self.__process_commands(terminal_deliveries)
             stage_timer.switch(DURATION_CONTROLLER_CONFIGURATION)
-            refresh_generation = self.__consume_path_pair_refresh_request()
-            if refresh_generation is not None:
-                try:
-                    self.__apply_path_pair_refresh()
-                except Exception:
-                    self.logger.exception("Ignoring path pair refresh failure")
-                finally:
-                    self.__mark_path_pair_refresh_completed(refresh_generation)
-            if not self.__has_pending_folder_write_admission() and self._transfer_settings.take():
+            # Writes reserved during Queue must submit against the mapping they proved.
+            writes = getattr(self, "_Controller__folder_writes", None)
+            if writes is None or not writes.has_admission():
+                collisions = self._collisions
+                self._path_pair_refresh.run_ready(
+                    self.__path_pair_refresh_has_capacity_locked,
+                    lambda: (collisions.preparation is None and collisions.claim is None)
+                    or collisions.cancel_for_refresh(),
+                    self.__apply_path_pair_refresh, self.logger,
+                )
+            if (writes is None or not writes.has_admission()) and self._transfer_settings.take():
                 apply_settings = partial(self._transfer_settings.apply, self.__lftp, self.__context.config)
                 try:
                     if not self.__uses_async_lftp_owner():
@@ -2501,7 +2097,9 @@ class Controller:
         if not self._shutdown.begin_close():
             return
         self.logger.debug("Exiting controller")
-        runtime_allocated = self.__started or getattr(self, "_Controller__startup_failed", False)
+        if (refresh := getattr(self, "_path_pair_refresh", None)) is not None:
+            refresh.close()
+        runtime_allocated = self._shutdown.prepared or self.__started or getattr(self, "_Controller__startup_failed", False)
         try:
             self.__quiesce_before_runtime_exit(runtime_allocated)
         finally:
@@ -2510,20 +2108,17 @@ class Controller:
 
     def __quiesce_before_runtime_exit(self, runtime_allocated: bool) -> None:
         if (sampler := getattr(self, "_stop_samples", None)) is not None:
-            sampler.close()
+            self._shutdown.attempt("boundary sampler", sampler.close)
         if runtime_allocated:
             self.__command_processes.begin_close(self.__command_state_lock(), self.__rollback_delete_stop)
-        with self.__work_state_lock:
-            self.__native_children.stop_admitting()
-            self.__settled_copies.close()
-            updater = getattr(self, "_Controller__updater", None)
-            if isinstance(updater, ModelUpdater):
-                updater.startup_stage_reads.close()
+        updater = getattr(self, "_Controller__updater", None)
+        self._shutdown.seal_runtime_work(
+            self.__work_state_lock, self.__native_children, self.__settled_copies,
+            updater.startup_stage_reads if isinstance(updater, ModelUpdater) else None,
+        )
         self.__close_folder_queue_writes()
-        if self.__copy_ownership is not None:
-            self.__copy_ownership.close()
-        self.__native_children.close()
-        retry_commands = self.__retry_moves.close(self.__manual_retry_moves())
+        self._shutdown.drain_runtime_work(self.__copy_ownership, self.__native_children)
+        retry_commands = self.__retry_moves.close(self._move_attempts.manual())
         with self.__model_lock:
             # The web job can still serve the last published progress while Controller exits.
             self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
@@ -2531,7 +2126,7 @@ class Controller:
         with self.__work_state_lock:
             retry_commands.extend(self.__native_children.take_directory_commands())
             retry_commands.extend(self.__retry_moves.close_collision_requests(self.__command_queue))
-            starting = self.__auxiliary_starts.take_all(self._pair_work.dispatching)
+            starting = self._auxiliary.starts.take_all(self._pair_work.dispatching)
         for command in retry_commands:
             for callback in command.callbacks:
                 self._shutdown.attempt(
@@ -2541,48 +2136,65 @@ class Controller:
         for command in starting:
             for callback in command.callbacks:
                 self._shutdown.attempt(
-                    "auxiliary start callback", lambda: callback.on_failure(self.__auxiliary_unavailable(command), 503),
+                    "auxiliary start callback", lambda: callback.on_failure(auxiliary_unavailable(command), 503),
                 )
         self._collisions.shutdown()
 
+    def __settle_transfer_shutdown_outcomes(self) -> None:
+        for intent in tuple(self.__deferred_queue_intents.values()):
+            if intent.stop_settlement is not None:
+                intent.stop_settlement.settle(self.logger, False, "Stop outcome unavailable during shutdown", 503)
+        for operation in self.__lftp_owner.operations():
+            if getattr(operation, "stop", None) is not None:
+                self.__settle_stop_callbacks(operation, False, "Stop outcome unavailable during shutdown", 503)
+            dispatch = getattr(operation, "pending_dispatch", None)
+            if operation.action == "queue" and isinstance(dispatch, PendingQueueDispatch) and \
+                    (guarded := dispatch.take_guard()) is not None:
+                self._queue_retries().notify_failure(guarded.command, "transfer backend is shutting down", 503)
+
     def __close_runtime(self) -> None:
         try:
-            self.__lftp_owner.begin_closing()
-            for intent in tuple(self.__deferred_queue_intents.values()):
-                if intent.stop_settlement is not None:
-                    intent.stop_settlement.settle(self.logger, False, "Stop outcome unavailable during shutdown", 503)
-            for operation in self.__lftp_owner.operations():
-                if getattr(operation, "stop", None) is not None:
-                    self.__settle_stop_callbacks(operation, False, "Stop outcome unavailable during shutdown", 503)
-                dispatch = getattr(operation, "pending_dispatch", None)
-                if operation.action == "queue" and isinstance(dispatch, PendingQueueDispatch) and \
-                        (guarded := dispatch.take_guard()) is not None:
-                    self.__notify_queue_failure_callbacks(guarded.command, "transfer backend is shutting down", 503)
-            forced = getattr(self.__lftp, "force_close", None)
-            self.__lftp_owner.shutdown(
-                self.__lftp.exit, partial(self._shutdown.attempt, "lftp forced close", forced)
-                if callable(forced) else None, self._shutdown.timeout, self.logger,
-            )
-        except LftpError as exc:
-            self.logger.warning("Ignoring lftp teardown failure: {}".format(exc))
-        except Exception:
-            self.logger.exception("Ignoring lftp teardown failure; continuing shutdown")
+            self._shutdown.drain_transfer(self.__lftp_owner, self.__lftp, self.__settle_transfer_shutdown_outcomes)
         finally:
             self._shutdown.attempt("local delete proofs", self.__cancel_local_delete_proofs)
             self._shutdown.attempt(
                 "command processes", self.__command_processes.close, self._shutdown.stop, self.__command_state_lock(),
             )
             self._shutdown.close_runtime(
-                self.__capture_path_pair_runtime(), self.__extract_worker, self.__validate_worker,
-                getattr(self, "_Controller__retired_path_pair_scanners", None), self.__mp_logger,
+                self.__capture_path_pair_runtime(), self._auxiliary.extract, self._auxiliary.validate,
+                getattr(getattr(self, "_Controller__path_pair_runtime", None), "retirement", None), self.__mp_logger,
                 getattr(self, "_Controller__lock_monitor", None),
             )
             self.__started = self.__startup_failed = False
             self.logger.info("Exited controller")
 
-    def get_model_files(self) -> List[ModelFile]:
-        self.__count_model_read("model_full_snapshot_requests")
-        return self.__model_reads.full(self.__model_read_access())
+    def __bind_model_reads(self) -> None:
+        reads = ModelReads(ModelReadSources(
+            lambda: ModelReadAccess(self.__model_lock, lambda: self.__model),
+            lambda: getattr(self, "_Controller__model_builder", None),
+            lambda: getattr(self, "_Controller__path_pairs_by_id", {}),
+            lambda: (
+                getattr(self, "_Controller__reconciled_local_path_pair_ids", frozenset()),
+                getattr(self, "_Controller__reconciled_remote_path_pair_ids", frozenset()),
+            ),
+            lambda: getattr(self, "_Controller__scan_authority_snapshot", {}),
+            lambda: getattr(getattr(self, "_Controller__context", None), "breadcrumb_trace", None),
+            lambda: getattr(getattr(self, "_Controller__context", None), "performance_diagnostics", None),
+        ))
+        self._get_model_root_references = reads.root_references
+        self.get_model_files = reads.get_model_files
+        self.get_model_files_and_add_listener = reads.get_model_files_and_add_listener
+        self.get_model_page = reads.get_model_page
+        self.get_model_page_and_add_listener = reads.get_model_page_and_add_listener
+        self.get_model_root_updates = reads.get_model_root_updates
+        self.get_model_scope_version_snapshot = reads.get_model_scope_version_snapshot
+        self.get_model_summary = reads.get_model_summary
+        self.get_model_summary_and_add_listener = reads.get_model_summary_and_add_listener
+        self.notify_model_summary_changed = reads.notify_model_summary_changed
+        self.is_scoped_model_stream_breadcrumb_enabled = reads.is_scoped_model_stream_breadcrumb_enabled
+        self.record_scoped_model_stream_breadcrumb = reads.record_scoped_model_stream_breadcrumb
+        self.add_model_listener = reads.add_model_listener
+        self.remove_model_listener = reads.remove_model_listener
 
     def get_model_file_command_identities(self, file_id: str | None = None) -> tuple[ModelFileCommandIdentity, ...]:
         """Read a published identity snapshot, or one unambiguous exact target."""
@@ -2602,24 +2214,6 @@ class Controller:
     def __find_command_model_file(self, file_id: str) -> ModelFile | None:
         return getattr(self, "_Controller__command_targets", EMPTY_TARGETS).resolve(self.__model, file_id)
 
-    def _get_model_root_references(self) -> List[ModelFile]:
-        """Shallow, controller-internal root snapshot for same-process consumers.
-
-        Callers must treat returned files as read-only.  Public model APIs
-        continue to return deep copies for isolation across their boundary.
-        """
-        with self.__model_lock:
-            return list(self.__model.iter_files_by_id())
-
-    def __model_read_access(self) -> ModelReadAccess:
-        return ModelReadAccess(self.__model_lock, lambda: self.__model)
-
-    def __count_model_read(self, metric: str) -> None:
-        diagnostics = getattr(self.__context, "performance_diagnostics", None)
-        if diagnostics is not None:
-            with suppress(Exception):
-                diagnostics.increment(metric)
-
     _model_file_page_record = staticmethod(model_page_record)
     _model_record_visible_state = staticmethod(model_record_visible_state)
 
@@ -2632,40 +2226,6 @@ class Controller:
             self, file: ModelFile, file_id: Optional[str] = None,
     ) -> ModelProgressPresentation:
         return model_file_progress_presentation(self.__model, file, file_id)
-
-    def __read_model_page(
-            self, scope_id: str, limit: int, cursor_file_id: Optional[str], cursor_sort_key: Optional[tuple[object, ...]],
-            parent_file_id: Optional[str], *, lock_timeout: Optional[float] = None, listener: IModelListener | None = None,
-    ) -> dict[str, object]:
-        return self.__model_reads.page(
-            self.__model_read_access(), scope_id, limit, cursor_file_id, cursor_sort_key, parent_file_id,
-            trace=getattr(self.__context, "breadcrumb_trace", None),
-            scan_authority=lambda: getattr(self, "_Controller__scan_authority_snapshot", {}),
-            timeout=lock_timeout, listener=listener,
-        )
-
-    def get_model_page(
-        self, scope_id: str, limit: int, cursor_file_id: Optional[str] = None, cursor_version: Optional[int] = None,
-        cursor_sort_key: Optional[tuple[object, ...]] = None, parent_file_id: Optional[str] = None, sort_mode: int = 1,
-        status_filter: Optional[str] = None, name_filter: Optional[str] = None, *, lock_timeout: Optional[float] = None,
-    ) -> dict[str, object]:
-        return self.__read_model_page(scope_id, limit, cursor_file_id, cursor_sort_key, parent_file_id,
-                                      lock_timeout=lock_timeout)
-
-    def get_model_page_and_add_listener(
-        self, listener: IModelListener, scope_id: str, limit: int, cursor_file_id: Optional[str] = None,
-        cursor_version: Optional[int] = None, cursor_sort_key: Optional[tuple[object, ...]] = None,
-        parent_file_id: Optional[str] = None, sort_mode: int = 1, status_filter: Optional[str] = None,
-        name_filter: Optional[str] = None,
-    ) -> dict[str, object]:
-        self.__count_model_read("model_scoped_snapshot_registrations")
-        return self.__read_model_page(scope_id, limit, cursor_file_id, cursor_sort_key, parent_file_id, listener=listener)
-
-    def get_model_root_updates(self, scope_id: str, file_ids: Iterable[str]) -> dict[str, object]:
-        return self.__model_reads.root_updates(self.__model_read_access(), scope_id, file_ids)
-
-    def get_model_scope_version_snapshot(self, scope_id: str) -> dict[str, int]:
-        return self.__model_reads.versions(self.__model_read_access(), scope_id)
 
     def _publish_scan_authority_snapshot(self, snapshot: dict[str, object]) -> dict[str, object]:
         """Atomically publish the diagnostic scan-authority identity.
@@ -2702,43 +2262,6 @@ class Controller:
                 self._record_authority_handoff_breadcrumb(
                     intent.file_id, event="publication", side="both", outcome="published", covered=True,
                 )
-
-    def __model_summary_sources(self) -> ModelSummarySources:
-        builder = getattr(self, "_Controller__model_builder", None)
-        inventory_snapshot = getattr(builder, "local_library_inventory_snapshot", None)
-        revision, inventory = inventory_snapshot() if callable(inventory_snapshot) else (0, {})
-        unknown_snapshot = getattr(builder, "unknown_local_path_pair_ids_snapshot", None)
-        return ModelSummarySources(
-            revision, inventory, getattr(self, "_Controller__path_pairs_by_id", {}),
-            self.__reconciled_local_path_pair_ids, self.__reconciled_remote_path_pair_ids,
-            unknown_snapshot() if callable(unknown_snapshot) else (), getattr(self, "_Controller__scan_authority_snapshot", {}),
-        )
-
-    def get_model_summary(
-            self, max_age_seconds: float = 0.0, *, lock_timeout: float | None = None,
-    ) -> dict[str, object]:
-        return self.__model_reads.summary(self.__model_read_access(), self.__model_summary_sources,
-                                          max_age_seconds, timeout=lock_timeout)
-
-    def notify_model_summary_changed(self) -> None:
-        with self.__model_lock:
-            self.__model.notify_summary_changed()
-
-    def get_model_summary_and_add_listener(self, listener: IModelListener) -> dict[str, object]:
-        self.__count_model_read("model_summary_snapshot_registrations")
-        return self.__model_reads.summary(self.__model_read_access(), self.__model_summary_sources, 0.0, listener=listener)
-
-    def is_scoped_model_stream_breadcrumb_enabled(self) -> bool:
-        return scoped_stream_trace_enabled(getattr(self.__context, "breadcrumb_trace", None))
-
-    def record_scoped_model_stream_breadcrumb(
-            self, phase: str, scope_id: object, page: object = None,
-            details: Optional[dict[str, object]] = None,
-    ) -> None:
-        record_scoped_stream(
-            getattr(self.__context, "breadcrumb_trace", None), phase, scope_id, page, details,
-            legacy=scope_id == MODEL_LEGACY_SCOPE_ID,
-        )
 
     def is_file_stopped(self, filename: str) -> bool:
         return filename in self.__persist.stopped_file_names
@@ -2783,12 +2306,6 @@ class Controller:
         details: Optional[dict[str, object]] = None,
     ) -> None:
         stop_trace.stream(self.__context, self.get_stop_resume_trace_metadata, stage, file, details)
-
-    def add_model_listener(self, listener: IModelListener) -> None:
-        self.__model_reads.add_listener(self.__model_read_access(), listener)
-
-    def remove_model_listener(self, listener: IModelListener) -> None:
-        self.__model_reads.remove_listener(self.__model_read_access(), listener)
 
     def request_full_scan(self) -> dict[str, object]:
         return scan_dispatch.request_full_scan(
@@ -2932,129 +2449,42 @@ class Controller:
             self.__persist.downloaded_timestamps,
         )
 
-    def get_model_files_and_add_listener(self, listener: IModelListener) -> list[ModelFile]:
-        self.__count_model_read("model_full_snapshot_listener_registrations")
-        self.__count_model_read("model_full_snapshot_requests")
-        return self.__model_reads.full(self.__model_read_access(), listener)
-
     def queue_command(self, command: Command):
         timing = command_trace.begin_admission(command, self.command_timing_enabled)
-        startup_validation_error = getattr(self, "_Controller__startup_validation_error", None)
-        if startup_validation_error is not None:
-            self.logger.warning("Rejecting command because controller startup config is incomplete: %s",
-                                startup_validation_error)
-            CommandReply(startup_validation_error, 400).notify(command, self.__record_queue_callback_trace)
+        refused = ingress_refusal(
+            command, getattr(self, "_Controller__startup_validation_error", None),
+            lambda: self.__path_pair_runtime_error,
+            (getattr(self, "_Controller__work_state_lock", None),
+             getattr(self, "_Controller__command_flow_lock", None),
+             getattr(self, "_Controller__persist_state_lock", None)), self.logger,
+        )
+        if refused is not None:
+            refused.notify(command, self.__record_queue_callback_trace)
             return
-        if (runtime_error := self.__path_pair_runtime_error) is not None:
-            CommandReply(runtime_error, 503).notify(command, self.__record_queue_callback_trace)
-            return
-        work_lock = getattr(self, "_Controller__work_state_lock", None)
-        command_lock = getattr(self, "_Controller__command_flow_lock", None)
-        persist_lock = getattr(self, "_Controller__persist_state_lock", None)
-        if command.callbacks and any(isinstance(lock, ObservedLock) and lock.overdue_for_caller()
-                                     for lock in (work_lock, command_lock, persist_lock)):
-            self.__reject_busy_command(command)
-            return
-        if getattr(command, "flow_id", None) is None:
-            command.flow_id = self.__next_command_flow_id(command)
-            if command.flow_id is None:
-                return
-        identity = self.__canonical_delete_command_identity(command) if command.action in DELETE_ACTIONS else command.filename
-        scoped = scoped_id(identity)
-        if scoped is not None and self._pair_work.reserved(scoped[0]):
-            CommandReply("Path pair relocation is in progress", 409).notify(command, self.__record_queue_callback_trace)
-            return
-        admission = None
-        queue_size = None
-        if command.action in DELETE_ACTIONS:
-            command_trace.stamp(timing, "flow_lock_attempt_ns")
-            with self.__command_admission_lock(command) as admitted:
-                if not admitted:
-                    return
-                command_trace.stamp(timing, "flow_lock_acquired_ns")
-                admission = self.__command_processes.admissions.admit(
-                    command, identity,
-                    waiter_limit=self._MAX_DUPLICATE_DELETE_WAITERS, backlog_limit=self._MAX_PENDING_DELETE_COMMANDS,
-                )
-                if admission.kind is DeleteAdmissionKind.ENQUEUE:
-                    queue_size = self.__put_ingress_command(command, timing)
-        else:
-            queue_size = self.__put_ingress_command(command, timing)
-
-        command_trace.stamp(timing, "admission_complete_ns")
-        if admission is not None and admission.kind is not DeleteAdmissionKind.ENQUEUE:
-            if command.auto_purge is not None and admission.kind is DeleteAdmissionKind.BACKLOG_FULL:
-                # The next healthy scan may retry this background candidate.
-                self._auto_purge.defer(command.auto_purge.pair, command.delete_identity)
-            self.__publish_delete_ingress_decision(command, admission)
-            return
-
-        self.wake_process()
-        self.__record_command_breadcrumb(
-            command=command,
-            message="command_queued",
-            details={
-                "command": getattr(command.action, "name", str(command.action)),
-                "origin": getattr(command, "origin", "manual"),
-                "file_name": command.filename,
-                "queue_size": queue_size,
-            },
-            event_type="state_transition",
+        CommandIngress(
+            self.__command_queue, self._pair_work, self.__command_processes.admissions, self._auto_purge,
+            self.logger, self._MAX_DUPLICATE_DELETE_WAITERS, self._MAX_PENDING_DELETE_COMMANDS,
+        ).admit(
+            command, timing, next_flow=self.__next_command_flow_id, read_target=self.__model.get_file,
+            acquire=self.__command_admission_lock, inserted=self.__observe_command_put, wake=self.wake_process,
+            record=self.__record_command_breadcrumb, trace_reply=self.__record_queue_callback_trace,
         )
 
-    def __put_ingress_command(self, command: Command, timing: dict[str, object] | None) -> int | None:
-        if command.action is Controller.Command.Action.STOP:
-            # Automatic placement checks this immutable command identity under Queue.mutex.
-            _ = command.placement_command
-        command_trace.stamp(timing, "queue_put_start_ns")
-        self.__command_queue.put(command)
-        if command.action == Controller.Command.Action.QUEUE:
-            try:
+    def __observe_command_put(self, command: Command, timing: dict[str, object] | None) -> int | None:
+        is_queue = command.action is Controller.Command.Action.QUEUE
+        if is_queue:
+            with suppress(BaseException):
                 self.record_queue_ingress_phase(getattr(command, "queue_ingress_token", None), "queue_put")
-            except BaseException:
-                pass
         command_trace.stamp(timing, "queue_put_ns")
-        queue_size = self.__safe_command_queue_size()
-        if command.action == Controller.Command.Action.QUEUE:
+        depth = self.__safe_command_queue_size()
+        if is_queue:
             with command_trace.recording(timing, "queue_readiness"):
                 self.__record_queue_readiness_trace(command.filename, "queue_admission", readiness_fields(
-                    "admission", origin="auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual",
-                    accepted=True, queue_depth=queue_size if type(queue_size) is int else 0,
-                    queue_depth_known=type(queue_size) is int,
+                    "admission", origin="auto_queue" if command.origin == "auto_queue" else "manual",
+                    accepted=True, queue_depth=depth if type(depth) is int else 0,
+                    queue_depth_known=type(depth) is int,
                 ))
-        return queue_size
-
-    def __publish_delete_ingress_decision(self, command: Command, admission: DeleteAdmission) -> None:
-        details: dict[str, object] = {
-            "command": getattr(command.action, "name", str(command.action)),
-            "origin": getattr(command, "origin", "manual"),
-            "file_name": command.filename,
-            "reason": admission.kind.value,
-        }
-        if admission.kind is DeleteAdmissionKind.COALESCE:
-            self.logger.info("Coalescing duplicate %s command for '%s'", command.action, command.filename)
-            details["queue_size"] = self.__safe_command_queue_size()
-            self.__record_command_breadcrumb(
-                command=command, message="command_coalesced", details=details, event_type="state_transition",
-            )
-            return
-
-        if admission.kind is DeleteAdmissionKind.WAITERS_FULL:
-            count_field, limit_reason = "duplicate_waiter_count", "duplicate delete waiters"
-        else:
-            count_field, limit_reason = "queued_delete_count", "pending delete commands"
-        self.logger.warning("Rejecting %s for '%s': %d %s at limit %d",
-                            command.action, command.filename, admission.count, limit_reason, admission.limit)
-        details.update({
-            "queue_size": self.__safe_command_queue_size(),
-            "error_code": 429,
-            count_field: admission.count,
-            "limit": admission.limit,
-        })
-        self.__record_command_breadcrumb(
-            command=command, message="command_failed", details=details, event_type="failure",
-        )
-        CommandReply(f"Controller is busy with too many {limit_reason}", 429).notify(command)
+        return depth
 
     def __get_path_pair(self, path_pair_id: Optional[str]) -> Optional[PathPair]:
         if not path_pair_id:
@@ -3067,26 +2497,15 @@ class Controller:
     def __is_explicitly_stopped(self, name: str, path_pair_id: Optional[str] = None) -> bool:
         return has_persist_marker(self.__persist.stopped_file_names, name, path_pair_id)
 
-    def __get_staging_path(self, path_pair_id: Optional[str] = None) -> Optional[str]:
-        return (self.__paired_staging_path(path_pair_id, self.__get_path_pair(path_pair_id))
-                if path_pair_id else self.__staging_path)
-
-    def __paired_staging_path(self, pair_id: str, pair: PathPair | None) -> str | None:
-        if pair_id in self.__path_pair_staging_paths:
-            return self.__path_pair_staging_paths[pair_id]
-        return staging_path(pair.local_path) if pair is not None else None
-
-    @staticmethod
-    def __canonical_relative_transfer_path(file: ModelFile) -> str:
-        """Return the model hierarchy as a safe, portable pair-relative path."""
-        full_path = file.full_path
-        if not isinstance(full_path, str) or not full_path or os.path.isabs(full_path) or \
-                os.path.splitdrive(full_path)[0]:
-            raise LftpError("Model file path must be relative")
-        parts = full_path.replace("\\", "/").split("/")
-        if any(not part or part in (".", "..") for part in parts):
-            raise LftpError("Model file path must be a safe relative path")
-        return "/".join(parts)
+    @property
+    def _placement_paths(self) -> PlacementPaths:
+        return PlacementPaths(
+            getattr(self, "_Controller__path_pairs_by_id", {}), getattr(self, "_Controller__path_pair_staging_paths", {}),
+            getattr(self, "_Controller__staging_path", None), getattr(self, "_Controller__legacy_local_path", None),
+            getattr(self, "_Controller__legacy_remote_path", None),
+            getattr(getattr(getattr(self, "_Controller__context", None), "config", None), "file_path", None),
+            self.logger,
+        )
 
     def __build_extract_request(self, file: ModelFile) -> Optional[ExtractRequest]:
         path_pair = self.__get_path_pair(file.path_pair_id)
@@ -3094,7 +2513,7 @@ class Controller:
             return None
 
         controller_cfg = self.__context.config.controller
-        staging_path = self.__get_staging_path(file.path_pair_id if path_pair is not None else None)
+        staging_path = self._placement_paths.stage(file.path_pair_id if path_pair is not None else None)
         if staging_path is None:
             return None
 
@@ -3371,36 +2790,10 @@ class Controller:
 
     __safe_recovery_staging_entry = staticmethod(safe_recovery_staging_entry)
 
-    def __placement_roots(self, name: str, path_pair_id: str | None, pair: PathPair | None) -> tuple[str, str] | None:
-        if path_pair_id:
-            staging_path = self.__paired_staging_path(path_pair_id, pair)
-            final_path = pair.local_path if pair is not None else None
-        else:
-            staging_path = self.__staging_path
-            final_path = self.__legacy_local_path
-
-        if not staging_path or not final_path:
-            self.logger.warning(
-                "Failed to move '%s' from staging to final path: missing move root "
-                "(path_pair_id=%s, staging_path=%s, final_path=%s)",
-                name,
-                path_pair_id,
-                staging_path,
-                final_path,
-            )
-            return None
-        return staging_path, final_path
-
     def __resolve_safe_final_move_paths(
             self, name: str, path_pair_id: Optional[str] = None, *, exact_placement: bool = False,
     ) -> Optional[Tuple[str, str, str, str]]:
-        roots = self.__placement_roots(name, path_pair_id, self.__get_path_pair(path_pair_id))
-        if roots is None:
-            return None
-        paths = resolve_placement_paths(*roots, name, legacy_lookup=not exact_placement)
-        if paths is None:
-            self.logger.warning("Rejected unsafe final move path")
-        return paths
+        return self._placement_paths.resolve(name, path_pair_id, exact_placement=exact_placement)
 
     def __collision_move_relative_paths(self, file_id: str) -> tuple[str, ...] | None:
         collision_paths = getattr(self.__model_builder, "get_staging_collision_relative_paths", None)
@@ -3480,15 +2873,15 @@ class Controller:
             assert automatic is not None and path_pair_id is not None
             stopped = partial(self.__is_explicitly_stopped, path_pair_id=path_pair_id)
             native = None
-            if (self.__retirement_config_path() and self.__copy_ownership is not None
+            if (self._placement_paths.config and self.__copy_ownership is not None
                     and isinstance(self.__local_scan_process, ScannerProcess)):
                 native = stage_publication.NativeMergeAdmission(self._placement_fence, self._child_placement_source_proof)
             merge = move.plan_merge(
-                native_children, self._collisions.claim, partial(self.__placement_peer_roots, path_pair_id),
+                native_children, self._collisions.claim, lambda: self._placement_paths.peers(path_pair_id),
                 self.__model_builder, automatic, stopped, native,
             )
             if isinstance(merge, child_placement.ChildPlacementOffer):
-                return merge.submit_merge(native_children, self.__child_retries, stopped, self.__place_staging_child)
+                return merge.submit_merge(native_children, self.__child_retries, stopped, self._child_delivery.place)
             return merge
 
         return move.run(
@@ -3497,7 +2890,7 @@ class Controller:
             collision_paths=self.__collision_move_relative_paths if require_collision_proof else None,
             recheck_paths=partial(self.__resolve_safe_final_move_paths, name, path_pair_id, exact_placement=True)
             if anchored_paths is None else None,
-            retirement_context=(lambda: (self.__retirement_config_path(), self.__retirement_remote_path(path_pair_id)))
+            retirement_context=(lambda: (self._placement_paths.config, self._placement_paths.remote(path_pair_id)))
             if retirement_journal_enabled else None,
             read_copy=partial(self.__check_copy_retirement, name, path_pair_id, automatic.directory_recovery_source)
             if automatic is not None and path_pair_id is not None else None,
@@ -3509,25 +2902,6 @@ class Controller:
             submit_terminal=self.__start_collision_terminal, record=self.__record_breadcrumb,
         )
 
-    def __retirement_config_path(self) -> Optional[str]:
-        return getattr(self.__context.config, "file_path", None)
-
-    def __retirement_remote_path(self, path_pair_id: Optional[str]) -> Optional[str]:
-        pair = self.__get_path_pair(path_pair_id)
-        return getattr(pair, "remote_path", None) if pair is not None else getattr(self, "_Controller__legacy_remote_path", None)
-
-    def __retirement_binding(
-            self, name: str, path_pair_id: Optional[str], src: str, dst: str,
-            retirement_roots: tuple[str, str]) -> tuple[str, list]:
-        return retirement_journal.placement_journal(
-            self.__retirement_config_path(), ModelFile.build_file_id(name, path_pair_id),
-            self.__retirement_remote_path(path_pair_id), src, dst, retirement_roots,
-        )
-
-    def __placement_peer_roots(self, pair_id: str) -> tuple[str | None, ...]:
-        return tuple(root for key, pair in self.__path_pairs_by_id.items() if key != pair_id and getattr(pair, "enabled", True)
-                     for root in (self.__get_staging_path(key), pair.local_path))
-
     def __check_copy_retirement(
             self, name: str, pair_id: str, source: Callable[[], CopyRecoverySource | None],
             lane: MoveCopyAttempt, paths: CopyRecoveryPaths,
@@ -3536,7 +2910,7 @@ class Controller:
         scope = PlacementCommandScope.retry(name, pair_id, retry_root_logical_scopes(name, *paths.roots))
         fence = self._placement_fence(scope)
         file_id = fence.child_id
-        peers = self.__placement_peer_roots(pair_id)
+        peers = self._placement_paths.peers(pair_id)
         saved_intent = None
         if publication_source is not None:
             resume_path = getattr(self, "_Controller__persist_controller_path", None)
@@ -3563,7 +2937,7 @@ class Controller:
         def claim(install: Callable[[], None]) -> Callable[[], None]:
             if admission.saved_intent is not None and not self.__copy_recovery_resume_is_current(admission):
                 raise OSError(errno.EAGAIN, "copy recovery authority changed", paths.journal)
-            admission.install_marker(self.__move_attempt_reservations, self.__move_scope_overlaps, install)
+            admission.install_marker(self._move_attempts.entries, self._move_attempts.overlaps, install)
             return partial(self._release_move_attempt, file_id, scope)
 
         return self.__settled_copies.check(
@@ -3589,7 +2963,7 @@ class Controller:
                 or not self.__copy_recovery_resume_is_current(admission)
                 or self.__native_children.unresolved_root(scope.pair_id, scope.root)
                 or self.__native_children.overlaps_bound_paths(paths.source, paths.final)
-                or admission.has_reservation_conflict(self.__move_attempt_reservations, self.__move_scope_overlaps)):
+                or admission.has_reservation_conflict(self._move_attempts.entries, self._move_attempts.overlaps)):
             return False
         if not self.__model_lock.acquire(blocking=False):
             return False
@@ -3661,7 +3035,7 @@ class Controller:
         resolved = self.__resolve_safe_final_move_paths(name, path_pair_id)
         if resolved is None:
             return False
-        path, _context = self.__retirement_binding(name, path_pair_id, resolved[2], resolved[3], resolved[:2])
+        path, _context = self._placement_paths.journal(name, path_pair_id, resolved[2], resolved[3], resolved[:2])
         return retirement_journal.path_exists(path)
 
     def _settled_regular_retirement_final_outcome(
@@ -3672,13 +3046,13 @@ class Controller:
             if resolved is None:
                 return None
             roots, (src, dst) = resolved[:2], resolved[2:]
-            path, context = self.__retirement_binding(name, path_pair_id, src, dst, roots)
+            path, context = self._placement_paths.journal(name, path_pair_id, src, dst, roots)
             return retirement_journal.settled_regular_final(src, dst, path, context, roots, size, scanned_final_mtime_ns)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
 
     def _retirement_journal_names(self, *, max_entries=None):
-        return retirement_journal.names(self.__retirement_config_path(), max_entries=max_entries)
+        return retirement_journal.names(self._placement_paths.config, max_entries=max_entries)
 
     def _retirement_recovery_from_names(self, model, keys):
         """Classify a single inventory against the exact candidate model."""
@@ -3713,11 +3087,11 @@ class Controller:
     def __command_placement_blocked(self, command: Command, file: ModelFile) -> bool:
         file_id, retry = file.file_id, command.retry_move_copy
         own_native = (retry.native_placement if retry is not None
-                      and self.__move_attempt_reservations.get(file_id) is retry else None)
+                      and self._move_attempts.entries.get(file_id) is retry else None)
         return (self.__native_child_io_blocks_file(file, own_native) or
-                any(scope.overlaps_path(file_id) for scope in self.__copy_marker_commit_scopes()) or
-                any(move is not retry and move.retirement_admitted and self.__retry_root_overlaps(move.authority, file_id)
-                    for move in self.__manual_retry_moves()))
+                any(scope.overlaps_path(file_id) for scope in self._move_attempts.copy_markers()) or
+                any(move is not retry and move.retirement_admitted and self._move_attempts.root_overlaps(move.authority, file_id)
+                    for move in self._move_attempts.manual()))
 
     def _guard_native_child_local_scan(self, scanner: ScannerProcess, events: list[ScannerResult]) -> list[ScannerResult]:
         return self.__native_children.guard_local_scan(
@@ -3729,48 +3103,12 @@ class Controller:
             self, publications: list[Callable[[], None]] | None = None,
             terminal_deliveries: list[Callable[[], None]] | None = None,
     ) -> None:
-        owner = self.__native_children
-        pairs = getattr(self, "_Controller__path_pairs_by_id", {})
-        configured_roots = tuple((pair_id, self.__get_staging_path(pair_id), pair.local_path)
-                                 for pair_id, pair in pairs.items())
-        change = owner.refresh_inventory(self.__retirement_config_path(), time.monotonic(), configured_roots)
-        if change is NativeChildInventoryChange.UNAVAILABLE:
-            self.logger.warning("Native child journal inventory is unavailable; local scans will wait")
-        if change is NativeChildInventoryChange.DAMAGED:
-            self.logger.warning("A native child receipt is unreadable or conflicts with its owner; its root scan is withheld")
-        scanner = self.__local_scan_process
-        if not isinstance(scanner, ScannerProcess):
-            return
-        if not owner.poll_rescan(scanner, time.monotonic()):
-            self.logger.warning("Could not request the post-retirement child scan")
-        if not owner.has_attempts():
-            return
-        scan = child_placement.NativeChildScanPublication(scanner, scanner.session_token, self.__updater)
-        with terminal_replies(self.logger, terminal_deliveries) as deliveries, self.__work_state_lock:
-            reply = partial(self.__defer_native_directory_reply, deliveries)
-            for attempt in owner.recoverable_attempts():
-                scope = attempt.scope
-                pair = self.__get_path_pair(scope.pair_id)
-                if not attempt.preparing() and not getattr(pair, "enabled", False):
-                    reply(attempt, child_placement.NATIVE_CHILD_UNAVAILABLE)
-                    continue
-                if not scan.ready(attempt):
-                    continue
-                try:
-                    runtime = NativeChildRuntime(self.__retirement_config_path(), getattr(pair, "remote_path", None),
-                                                 self.__get_staging_path(scope.pair_id), getattr(pair, "local_path", None))
-                    result = self.__advance_native_child_rename(attempt, runtime, scan, publications)
-                except (OSError, ValueError, TypeError, KeyError):
-                    result = NativeChildStep.RETRY
-                completed = child_placement.settle_native_child(
-                    owner, attempt, result, self.__persist, self.logger, reply, self._release_move_attempt,
-                )
-                if completed is not None:
-                    scan.completed(attempt, completed, self.__persist.final_move_succeeded_file_names)
-                    owner.request_rescan(scope.pair_id)
-        if not owner.poll_rescan(scanner, time.monotonic()):
-            self.logger.warning("Could not request the post-retirement child scan")
-
+        batch = RecoveryBatch(
+            self.__native_children, lambda: self._placement_paths, lambda: self.__local_scan_process,
+            self.__updater, self.__persist, self.__work_state_lock, self.__defer_native_directory_reply,
+            self._release_move_attempt, self.__native_settlement, self.logger,
+        )
+        batch.recover(publications, terminal_deliveries)
     def __defer_native_directory_reply(
             self, deliveries: list[Callable[[], None]], attempt: NativeChildAttempt[_NativeChildAuthority], result: CommandReply,
     ) -> None:
@@ -3808,7 +3146,7 @@ class Controller:
                 yield None
                 return
             for lock in (self.__work_state_lock, self.__path_pair_refresh_lock, self.__command_flow_lock,
-                         self.__command_queue.mutex, self.__move_attempt_lock):
+                         self.__command_queue.mutex, self._move_attempts.lock):
                 if not lock.acquire(blocking=False):
                     yield None
                     return
@@ -3825,84 +3163,28 @@ class Controller:
                 return NativeChildStep.WAITING
             scope = attempt.scope
             pair = self.__get_path_pair(scope.pair_id)
-            runtime = NativeChildRuntime(self.__retirement_config_path(), getattr(pair, "remote_path", None),
-                                         self.__get_staging_path(scope.pair_id), getattr(pair, "local_path", None))
+            runtime = NativeChildRuntime(self._placement_paths.config, getattr(pair, "remote_path", None),
+                                         self._placement_paths.stage(scope.pair_id), getattr(pair, "local_path", None))
             current = child_placement.NativePublicationState(
-                runtime, self.__local_scan_process, self.__move_attempt_reservations.get(scope.file_id),
+                runtime, self.__local_scan_process, self._move_attempts.entries.get(scope.file_id),
                 bool(getattr(pair, "enabled", False)), scope.file_id in getattr(self, "_Controller__folder_writes", ()),
             )
             return expected.commit(attempt, self.__native_children, self.__persist, current, controls,
                                    self.__backfill_download_completion_timestamp)
 
-    def __advance_native_child_rename(
-            self, attempt: NativeChildAttempt[_NativeChildAuthority], runtime: NativeChildRuntime,
-            scan: child_placement.NativeChildScanPublication,
-            publications: list[Callable[[], None]] | None,
-    ) -> NativeChildStep:
-        scope = attempt.scope
-        file_id = scope.file_id
-        route = attempt.route_recovery(
-            runtime, self.__copy_ownership, self._reserve_move_attempt, refreshing=self.__path_pair_refresh_requested,
+    def __native_settlement(self, attempt: NativeChildAttempt, runtime: NativeChildRuntime,
+                            scan: child_placement.NativeChildScanPublication,
+                            publications: list[Callable[[], None]] | None) -> NativeChildStep:
+        settlement = NativeSettlement(
+            self.__native_children, self.__copy_ownership, self.__persist, self.__path_pair_refresh_lock,
+            lambda: self.__path_pair_refresh_requested,
+            lambda key: key in getattr(self, "_Controller__folder_writes", ()),
+            self._reserve_move_attempt, self.__publish_anchored_child, self.__record_staging_child_result,
+            self._placement_fence, self.__placement_controls, self.__park_native_folder_retirement,
+            self.__try_native_publication_commit, self.__project_native_directory_completion,
+            lambda: partial(self.__wake_native_active_scan, self.__active_scan_process), self.logger,
         )
-        if route in (NativeChildStep.RENAME_READY, NativeChildStep.PREPARED, NativeChildStep.FALLBACK):
-            progress = child_placement.advance_prepared_child(
-                attempt, route, scan.scanner, self.__path_pair_refresh_lock,
-                partial(self.__publish_anchored_child, scope),
-            )
-            if progress.error is not None:
-                self.logger.warning("Prepared native child rename could not be confirmed: %s", progress.error)
-            if progress.released_fence is not None:
-                scan.release(scope, progress.released_fence)
-            if progress.result is not None:
-                self.__record_staging_child_result(
-                    scope, file_id, progress.result, resume=attempt.authority.child_resume if attempt.authority else None,
-                )
-            return progress.step
-        if not isinstance(route, VerifiedChildWork):
-            return route
-        lane = route.lane
-        if route.handed_off:
-            return self.__finish_native_publication(attempt, lane)
-        permit = child_placement.NativePlacementPublication.capture(
-            attempt, runtime, self._placement_fence(PlacementCommandScope(scope.root, scope.child, scope.pair_id)),
-            self.__persist.folder_resume_intents.get(file_id), refreshing=self.__path_pair_refresh_requested,
-            folder_write_pending=scope.directory and file_id in getattr(self, "_Controller__folder_writes", ()),
-        )
-        if isinstance(permit, NativeChildStep):
-            return permit
-        prior = permit.saved_intent_to_retire(attempt)
-        if prior is not None and self.__park_native_folder_retirement(attempt, prior):
-            return NativeChildStep.WAITING
-        return permit.submit(attempt, lane, self.__try_native_publication_commit, publications)
-
-    def __finish_native_publication(
-            self, attempt: NativeChildAttempt, lane: MoveCopyAttempt,
-    ) -> NativeChildStep:
-        with self.__path_pair_refresh_lock:
-            if not attempt.confirm_projection():
-                return NativeChildStep.HANDOFF_SUPERSEDED
-        effects = attempt.publication_effects
-        if effects is None:
-            if attempt.scope.directory:
-                effects = self.__project_native_directory_completion(attempt)
-            elif attempt.has_projection():
-                merge = attempt.authority.merge if attempt.authority is not None else None
-                wake = partial(self.__wake_native_active_scan, self.__active_scan_process)
-                effects = wake
-                if merge is not None:
-                    with self.__placement_controls() as controls:
-                        effects = merge.settled_cleanup(self.__native_children, attempt, controls, wake)
-                self.__record_staging_child_result(
-                    attempt.scope, attempt.scope.file_id, MoveFromStagingResult.COMPLETED,
-                    resume=attempt.authority.child_resume if attempt.authority else None, request_active_scan=False,
-                )
-                attempt.take_projection()
-            else:
-                return NativeChildStep.COMPLETED
-            attempt.publication_effects = effects
-        attempt.placement.complete_handoff(lane, effects)
-        return NativeChildStep.WAITING
-
+        return settlement.advance(attempt, runtime, scan, publications)
     def __project_native_directory_completion(self, attempt: NativeChildAttempt) -> Callable[[], None]:
         scope = attempt.scope
         file_id = scope.file_id
@@ -3940,7 +3222,7 @@ class Controller:
         if resolved is None:
             return
         src, dst = resolved[2:]
-        path, context = self.__retirement_binding(name, path_pair_id, src, dst, resolved[:2])
+        path, context = self._placement_paths.journal(name, path_pair_id, src, dst, resolved[:2])
         retirement_journal.reset_settled(path, context, placement_publication.sync_directory_if_supported)
 
     def __prepare_collision_claim(
@@ -3953,10 +3235,10 @@ class Controller:
                 return False
             peers = intent.target.peer_roots
         else:
-            peers = self.__placement_peer_roots(intent.path_pair_id)
+            peers = self._placement_paths.peers(intent.path_pair_id)
         return self._collisions.prepare_claim(
             owner, staging, final, peers, merge_depth=self._FINALIZED_RETRY_MAX_DEPTH,
-            remove_merge_prefix=self.__remove_first_collision_prefix,
+            remove_merge_prefix=self._collision_gate().remove_prefix,
         )
 
     def __retry_first_claim_current(self, intent: RetryFirstClaim, *, before_rename: bool) -> bool:
@@ -3974,80 +3256,30 @@ class Controller:
             (not before_rename or snapshot[2] <= selected[1]) and \
             self.__retry_collision_target_is_current(file, intent.target)
 
-    def __remove_first_collision_prefix(
-            self, owner: CollisionPreparation, tree: placement_publication.FirstCollisionTree,
-    ) -> None:
-        intent, preceding = owner.intent, tree.preceding
-        assert isinstance(intent, RetryFirstClaim) and preceding is not None
-        target = intent.target
-        scope = PlacementCommandScope.retry(target.name, target.pair_id, target.logical_scopes)
-        owner.prefix_tracker = tracker = _MoveMutationTracker(intent.file_id)
-
-        def permit() -> bool:
-            if owner.cancelled.is_set() or not tree.preceding_is_current() or \
-                    collision_claim.path_signature(owner.source) != owner.source_signature or \
-                    collision_claim.path_signature(owner.destination) != owner.destination_signature or \
-                    not retry_root_layout_is_disjoint(
-                        target.name, target.staging_root, target.final_root, target.peer_roots, linux_mountinfo_roots(),
-                    ):
-                return False
-            with self.__persist.state_transaction(), self.__work_state_lock:
-                if self._collisions.preparation is not owner or owner.cancelled.is_set() or \
-                        owner.epoch != self._collisions.epoch or \
-                        self.__retry_first_claim_membership(intent) is not True:
-                    return False
-                with intent.scanner.root_scan_admission_lock, self.__placement_controls() as controls:
-                    if controls.overlaps(scope):
-                        owner.cancelled.set()
-                    return (not owner.cancelled.is_set() and
-                            self.__retry_first_claim_current(intent, before_rename=True) and
-                            self.__begin_prepared_collision_invalidation(owner))
-
-        # Only the permit holds Controller state. The descriptor operation and
-        # its durability sync remain on the existing collision worker.
-        result = preceding.remove_and_sync(tracker, lambda remove: remove(permit), descend=False)
-        if not isinstance(result, placement_publication.MergedDirectorySync):
-            raise OSError(errno.EAGAIN, "earlier collision merge directory changed or lost authority", preceding.receipt.source)
+    def _collision_gate(self) -> CollisionPreparationGate:
+        return CollisionPreparationGate(
+            self._collisions, self.__command_queue, self.__persist.state_transaction, self.__work_state_lock,
+            self.__path_pair_refresh_lock, lambda: self.__path_pair_refresh_requested, self.__placement_controls,
+            self.__retry_first_claim_membership, self.__retry_first_claim_current, self.__queue_collision_scope_current,
+            self.__begin_prepared_collision_invalidation, self.__prepared_queue_leaf,
+        )
 
     def __retry_first_claim_membership(self, intent: RetryFirstClaim) -> bool | None:
-        """Renew a stale view without dropping the owned private sidecar."""
-        command = intent.command
-        if command is None:
+        if intent.command is None:
             return False
-        expires = getattr(getattr(self, "_lftp_status", None), "expires_at", None)
-        statuses = getattr(getattr(self, "_lftp_status", None), "rows", None)
-        healthy = getattr(self.__lftp, "last_status_poll_healthy", False) is True and \
-            not self._lftp_status.retry_active
-        requires_idle = command.retry_move_guard is not None or command.retry_move_census is not None
-        native_owner = self.__uses_async_lftp_owner()
-        new_view = (statuses is not intent.admitted_statuses or
-                    self.__progress_publication_epoch != intent.publication_epoch or intent.requested_census)
-        if healthy and isinstance(expires, datetime) and datetime.now() < expires and isinstance(statuses, list):
-            if (requires_idle and statuses) or any(
-                    status.path_pair_id not in self.__path_pairs_by_id or
-                    (status.path_pair_id == intent.path_pair_id and any(
-                        self.__pending_completion_overlaps_scope(status.name, name)
-                        for name in intent.target.logical_scopes
-                    ))
-                    for status in statuses):
-                return False
-            if requires_idle or (native_owner and new_view):
-                if self.__has_current_lftp_ownership_census():
-                    return True
-            else:
-                return True
-        if not native_owner or not healthy:
-            return False
-        if not intent.requested_census:
-            intent.requested_census = True
-            self.__request_retry_move_status_poll(datetime.now())
-        return None
-
+        status = self._lftp_status
+        return RetryMembership(
+            status.rows, status.expires_at,
+            getattr(self.__lftp, "last_status_poll_healthy", False) is True and not status.retry_active,
+            self.__uses_async_lftp_owner(), self.__progress_publication_epoch, self.__path_pairs_by_id,
+            self.__has_current_lftp_ownership_census, self.__request_retry_move_status_poll,
+        ).admit(intent)
     def __settle_collision_preparation(self) -> None:
         if self._collisions.preparation is None:
             return
+        gate = self._collision_gate()
         completed = self._collisions.settle_preparation(
-            current=self.__collision_preparation_current, permit_rename=self.__permit_prepared_collision_rename,
+            current=gate.current, permit_rename=gate.permit,
             begin_invalidation=self.__begin_prepared_collision_invalidation,
             finish_invalidation=self.__updater.finish_final_move_local_root_invalidation,
         )
@@ -4057,159 +3289,28 @@ class Controller:
                 self.__retry_moves.adopt_claim(command, claim)
             self.__command_queue.put(command)
 
-    def __collision_preparation_current(self, owner: CollisionPreparation) -> bool:
-        intent = owner.intent
-        with self.__command_queue.mutex:
-            if self.__path_pair_refresh_requested or any(
-                    command.action is Controller.Command.Action.STOP and command.filename == intent.file_id
-                    for command in self.__command_queue.queue):
-                return False
-        if isinstance(intent, RetryFirstClaim):
-            return self.__retry_first_claim_current(intent, before_rename=not owner.rename_admitted)
-        return self.__queue_collision_scope_current(intent, owner.root, owner.lifecycle, intent.collision_leaf_batch)
-
     def __begin_prepared_collision_invalidation(self, owner: CollisionPreparation) -> bool:
         return owner.begin_invalidation(getattr(self.__local_scan_process, "generation", None),
                                         self.__updater.begin_final_move_local_root_invalidation)
 
-    @contextmanager
-    def __permit_prepared_collision_rename(self, owner: CollisionPreparation) -> Iterator[bool | None]:
-        if isinstance(owner.intent, RetryFirstClaim):
-            membership = self.__retry_first_claim_membership(owner.intent)
-            yield membership
-            return
-        pair_id, file_id = owner.intent.path_pair_id, owner.intent.file_id
-        if owner.queue_mount_roots is not None:
-            assert isinstance(owner.intent, DeferredQueueIntent)
-            batch = owner.intent.collision_leaf_batch
-            leaf = None
-            try:
-                token, fingerprint = self.__queue_collision_remote(owner.root, pair_id)
-                resolved = self.__resolve_safe_final_move_paths(owner.queue_name or owner.root, pair_id)
-                if batch is not None and token is not None and resolved is not None and resolved[2:] == owner.queue_mount_roots:
-                    leaf = batch.select(CollisionLeafReaders.bind(
-                        self.__model_builder, resolved, self.__reconciled_remote_path_pair_ids,
-                        file_id, owner.queue_name or owner.root, pair_id,
-                    ), token, (file_id, pair_id), None, owner.trace, fingerprint=fingerprint)
-            except Exception as error:
-                owner.trace.record_failure(error)
-            if leaf is None or leaf.paths != (owner.source, owner.destination):
-                yield False
-                return
-        with ExitStack() as held:
-            if owner.queue_name is not None:
-                # The filesystem proof above cannot hold the ingress locks.
-                held.enter_context(self.__path_pair_refresh_lock)
-                held.enter_context(self.__command_queue.mutex)
-                stop_scope = PlacementCommandScope.retry(owner.queue_name, pair_id, (owner.queue_name,))
-                if self.__path_pair_refresh_requested or any(
-                        command.action is Controller.Command.Action.STOP and (
-                            command.filename == file_id or stop_scope.overlaps(PlacementCommand.observe(command)))
-                        for command in self.__command_queue.queue):
-                    yield False
-                    return
-            yield True
-
-    def __start_collision_terminal(self, claim: CollisionClaim, scope: collision_claim.CollisionTerminalFence) -> bool:
-        return self._collisions.start_terminal(
-            claim, scope, self.__retry_collision_proof_refusal, self.__perform_empty_retry_merge,
-        )
-
-    def __perform_empty_retry_merge(
-            self, settlement: PendingSettlement, scope: RetryCollisionSettlement,
-    ) -> bool | placement_publication.EmptyMergeDisposition | placement_publication.MergedDirectorySync:
-        if settlement.cancelled.is_set() or scope.empty_merge is None:
-            return False
-
-        def commit(remove: placement_publication.DirectoryRemoval) -> bool:
-            prior_merge = scope.retired.merge_receipt
-            return self.__retry_collision_commit_allowed(
-                settlement, scope,
-                lambda permit: (prior_merge is None or prior_merge.is_current()) and
-                collision_claim.retired_collision_is_current(settlement.claim) and remove(permit),
-            )
-
-        try:
-            return scope.empty_merge.remove_and_sync(scope.tracker, commit)
-        except StagingArtifactBlocked:
-            return placement_publication.EmptyMergeDisposition.STAGING_ARTIFACT
-
-    def __retry_collision_proof_refusal(
-            self, settlement: PendingSettlement, scope: RetryCollisionSettlement,
-    ) -> collision_claim.CollisionSettlement | None:
-        target = scope.retired.authority.target
-        try:
-            disjoint = retry_root_layout_is_disjoint(
-                target.name, target.staging_root, target.final_root, target.peer_roots, self.__linux_mountinfo_roots(),
-            )
-        except (OSError, ValueError):
-            disjoint = False
-        if not disjoint:
-            return collision_claim.CollisionSettlement("fallback")
-        admission = scope.admission
-        if admission is not None:
-            witness = admission.inspect_retry_collision_admission(settlement.claim)
-            if witness is None or not self.__retry_collision_commit_allowed(settlement, scope) or \
-                    not witness.is_current(admission.paths):
-                return collision_claim.CollisionSettlement("proof_refused")
+    def __prepared_queue_leaf(self, owner: CollisionPreparation, batch: QueueCollisionBatch | None,
+                              pair_id: str | None, file_id: str):
+        token, fingerprint = self.__queue_collision_remote(owner.root, pair_id)
+        resolved = self.__resolve_safe_final_move_paths(owner.queue_name or owner.root, pair_id)
+        if batch is not None and token is not None and resolved is not None and resolved[2:] == owner.queue_mount_roots:
+            return batch.select(CollisionLeafReaders.bind(
+                self.__model_builder, resolved, self.__reconciled_remote_path_pair_ids,
+                file_id, owner.queue_name or owner.root, pair_id,
+            ), token, (file_id, pair_id), None, owner.trace, fingerprint=fingerprint)
         return None
-
-    def __retry_collision_commit_allowed(
-            self, settlement: PendingSettlement, scope: RetryCollisionSettlement,
-            commit: Callable[[Callable[[], bool]], bool] | None = None,
-    ) -> bool:
-        authority = scope.retired.authority
-        target = authority.target
-        selected_scan = target.selected_scan
-        if selected_scan is None:
-            return False
-
-        def overlapping_command_queued() -> bool:
-            return any(
-                command.action != Controller.Command.Action.RETRY_MOVE
-                and self.__retry_root_overlaps(authority, command.filename)
-                for command in self.__command_queue.queue
-            )
-
-        def scan_current(floor: int | None) -> bool:
-            snapshot = scope.scanner.root_scan_authority_snapshot(scope.pair_id)
-            return snapshot is not None and snapshot[0] == selected_scan[0] and \
-                floor is not None and snapshot[2] <= floor
-
-        # Match Controller.process ordering. Recursive verification ran on the worker.
-        with self.__persist.state_transaction(), self.__work_state_lock:
-            if commit is None:
-                with self.__command_queue.mutex:
-                    if overlapping_command_queued():
-                        settlement.cancelled.set()
-            # The retired continuation already passed the deadline-bound
-            # claim admission. Keep its ownership through durable merge.
-            if settlement.cancelled.is_set() or (commit is None and time.monotonic() >= authority.deadline) or \
-                    self.__local_scan_process is not scope.scanner:
-                return False
-            try:
-                file = self.__model.get_file(target.file_id)
-            except ModelError:
-                return False
-            if not self._collisions.current(settlement) or \
-                    not self.__retry_collision_target_is_current(file, target):
-                return False
-            if commit is None:
-                return scan_current(selected_scan[1])
-            with self.__move_attempt_lock:
-                if self.__move_attempt_reservations.get(target.file_id) is not authority:
-                    return False
-
-            def permit_removal() -> bool:
-                # Linearize against ingress after the final native checks.
-                # These locks protect only decisions and are released before rmdir.
-                with scope.scanner.root_scan_admission_lock, self.__path_pair_refresh_lock, self.__command_queue.mutex:
-                    if self.__path_pair_refresh_requested or overlapping_command_queued():
-                        settlement.cancelled.set()
-                    return not settlement.cancelled.is_set() and scan_current(scope.empty_merge_floor)
-
-            return commit(permit_removal)
-
+    def __start_collision_terminal(self, claim: CollisionClaim, scope: collision_claim.CollisionTerminalFence) -> bool:
+        gate = RetryMergeGate(
+            self._collisions, self._move_attempts, self.__command_queue, self.__persist.state_transaction,
+            self.__work_state_lock, self.__path_pair_refresh_lock, lambda: self.__path_pair_refresh_requested,
+            lambda: self.__local_scan_process, lambda file_id: self.__model.get_file(file_id),
+            self.__retry_collision_target_is_current, self.__linux_mountinfo_roots,
+        )
+        return self._collisions.start_terminal(claim, scope, gate.refusal, gate.merge)
     def __harvest_collision_settlement(self) -> None:
         if self._collisions.settlement is None:
             return
@@ -4224,8 +3325,8 @@ class Controller:
         if isinstance(handoff, DeferredQueueIntent):
             if self.__deferred_queue_intents.get(handoff.file_id) is handoff:
                 handoff.collision_terminal_reason = "collision_conflict"
-                self.__retire_deferred_queue_intent(handoff, "collision_conflict")
-                self.__notify_queue_failure_callbacks(handoff, "collision_conflict")
+                self._queue_retries().retire(handoff, "collision_conflict")
+                self._queue_retries().notify_failure(handoff, "collision_conflict")
             return
         if handoff.released_claim is not None:
             self.__retry_moves.forget_claim(handoff.released_claim)
@@ -4291,70 +3392,19 @@ class Controller:
     def __linux_mountinfo_roots() -> list[tuple[str, str, str]]:
         return linux_mountinfo_roots()
 
-    @staticmethod
-    def __retry_move_scope(owner: object) -> Optional[RootProofAuthority]:
-        if isinstance(owner, _ManualRetryMove):
-            return owner.authority
-        return owner if isinstance(owner, RootProofAuthority) else None
-
-    def __retry_root_overlaps(self, authority: RootProofAuthority, file_id: str) -> bool:
-        target = authority.target
-        path = pair_path(file_id, target.pair_id)
-        if path is None:
-            return False
-        return any(self.__pending_completion_overlaps_scope(path, name) for name in target.logical_scopes)
-
-    def __move_scope_overlaps(self, owner: object, file_id: str) -> bool:
-        if isinstance(owner, PlacementCommandScope):
-            return owner.overlaps_path(file_id)
-        scope = self.__retry_move_scope(owner)
-        return scope is not None and self.__retry_root_overlaps(scope, file_id)
-
-    def __copy_marker_commit_scopes(self) -> tuple[PlacementCommandScope, ...]:
-        with self.__move_attempt_lock:
-            return tuple(owner for owner in self.__move_attempt_reservations.values()
-                         if isinstance(owner, PlacementCommandScope))
-
     def _reserve_move_attempt(self, file_id: str, *,
                               root_proof: Optional[RootProofAuthority | _ManualRetryMove[Controller.Command]] = None,
                               ) -> Optional[object]:
-        # Lock order is model_lock -> move_attempt_lock.
-        requested_scope = self.__retry_move_scope(root_proof)
-        with self.__move_attempt_lock:
-            if file_id in self.__move_attempt_reservations or any(
-                    self.__move_scope_overlaps(token, file_id)
-                    or requested_scope is not None and self.__retry_root_overlaps(requested_scope, other_id)
-                    for other_id, token in self.__move_attempt_reservations.items()):
-                return None
-            token = root_proof if root_proof is not None else object()
-            self.__move_attempt_reservations[file_id] = token
-            return token
-
-    def __supersede_retry_root_proofs(self, file_id: str) -> None:
-        with self.__move_attempt_lock:
-            for token in self.__move_attempt_reservations.values():
-                scope = self.__retry_move_scope(token)
-                if scope is not None and self.__retry_root_overlaps(scope, file_id):
-                    scope.invalidated.set()
+        return self._move_attempts.reserve(file_id, root_proof=root_proof)
 
     def _release_move_attempt(self, file_id: str, token: object) -> None:
-        with self.__move_attempt_lock:
-            if self.__move_attempt_reservations.get(file_id) is token:
-                del self.__move_attempt_reservations[file_id]
-            elif (scope := self.__retry_move_scope(token)) is not None:
-                # The read completed after the reservation was replaced.
-                scope.invalidated.set()
-
-    def __manual_retry_moves(self) -> tuple[_ManualRetryMove[Controller.Command], ...]:
-        with self.__move_attempt_lock:
-            return tuple(owner for owner in self.__move_attempt_reservations.values()
-                         if isinstance(owner, _ManualRetryMove))
+        self._move_attempts.release(file_id, token)
 
     def _prune_child_finalization_retry_state(self, candidate_file_ids: set[str]) -> None:
         """Forget retry state once scanner proof no longer names the child."""
         if self.__copy_ownership is not None:
             pending_ids = self._pending_completions.snapshot().file_ids
-            manual_ids = {attempt.authority.target.file_id for attempt in self.__manual_retry_moves()}
+            manual_ids = {attempt.authority.target.file_id for attempt in self._move_attempts.manual()}
             self.__copy_ownership.retain(candidate_file_ids | manual_ids | pending_ids)
             self.__native_children.retain_merge_plans(pending_ids)
         self.__child_retries.invalidate(lambda file_id: file_id not in candidate_file_ids)
@@ -4387,6 +3437,17 @@ class Controller:
             lambda: getattr(self.__context, "breadcrumb_trace", None),
         )
 
+    @property
+    def _child_delivery(self) -> ChildDelivery:
+        return ChildDelivery(
+            self.__native_children, self.__copy_ownership, self.__child_retries, self.__model_builder,
+            self.__is_explicitly_stopped, self._child_placement_source_proof, self.__authorize_child_placement_resume,
+            self._reserve_move_attempt, self._release_move_attempt, lambda: self._placement_paths,
+            self._placement_fence,
+            lambda: (self.__local_scan_process, getattr(self, "_Controller__progressive_local_scan_state", None)),
+            self.__publish_anchored_child, self.wake_process, self.__record_staging_child_result,
+        )
+
     def _finalize_staging_child(
             self, root_name: str, relative_path: str, path_pair_id: Optional[str] = None,
             *, expected_stage_source: Optional[child_placement.ChildPlacementSource] = None,
@@ -4394,96 +3455,23 @@ class Controller:
             batch_authority_current: Optional[Callable[[], bool]] = None,
     ) -> "Controller.MoveFromStagingResult":
         """Publish one proven directory leaf without completing its root."""
-        offer = child_placement.ChildPlacementOffer.select(
-            self.__native_children, root_name, relative_path, path_pair_id,
-            scan_batch=batch_authority_current is not None, source=expected_stage_source,
+        return self._child_delivery.deliver(
+            root_name, relative_path, path_pair_id, expected_stage_source=expected_stage_source,
+            defer_completed_scan=defer_completed_scan, batch_authority_current=batch_authority_current,
         )
-        if offer is None:
-            return MoveFromStagingResult.DEFERRED
-        return self.__place_staging_child(
-            offer, defer_completed_scan=defer_completed_scan, batch_authority_current=batch_authority_current,
-        )
-
-    def __place_staging_child(
-            self, offer: child_placement.ChildPlacementOffer, *,
-            defer_completed_scan: Callable[[], bool] | None = None, batch_authority_current: Callable[[], bool] | None = None,
-    ) -> MoveFromStagingResult:
-        scope, child_id = offer.scope, offer.file_id
-        pair_id, recovery, copies = scope.pair_id, self.__native_children, self.__copy_ownership
-        proof = offer.authorize(
-            recovery, self.__child_retries, copies, self.__model_builder, self.__is_explicitly_stopped,
-            partial(self._child_placement_source_proof, scope.root, offer.relative_path, pair_id),
-            partial(self.__authorize_child_placement_resume, offer), batch_current=batch_authority_current,
-        )
-        if proof is None:
-            return MoveFromStagingResult.DEFERRED
-
-        with offer.reserve(recovery, self._reserve_move_attempt, self._release_move_attempt) as token:
-            if token is None:
-                return MoveFromStagingResult.DEFERRED
-            completed_resume = None
-            try:
-                pair = self.__get_path_pair(pair_id)
-                if not getattr(pair, "enabled", True):
-                    return MoveFromStagingResult.DEFERRED
-                fence = self._placement_fence(scope, proof.source)
-                roots = self.__placement_roots(scope.child, pair_id, pair)
-                config = self.__retirement_config_path() if roots is not None and isinstance(pair_id, str) else None
-                native = child_placement.NativeChildEnvironment(
-                    config, getattr(pair, "remote_path", None) if pair is not None else getattr(self, "_Controller__legacy_remote_path", None),
-                    partial(self.__placement_peer_roots, pair_id),
-                ) if config and pair_id is not None else None
-                placement = child_placement.ChildPlacement(
-                    fence, proof.source, native, offer.merge, getattr(self, "_Controller__progressive_local_scan_state", None),
-                    proof.resume,
-                )
-                scanner = self.__local_scan_process
-                result = placement.publish(
-                    roots, token, recovery, copies, scanner if isinstance(scanner, ScannerProcess) else None,
-                    self.__is_explicitly_stopped, partial(self.__publish_anchored_child, scope, owner="_finalize_staging_child"),
-                    defer_completed_scan=defer_completed_scan, batch_current=proof.batch_current,
-                )
-                if recovery.owns_reservation(child_id, token):
-                    self.wake_process()
-                elif proof.resume is not None:
-                    completed_resume = proof.resume.receipt.resume
-            except Exception:
-                result = MoveFromStagingResult.FAILED
-            self.__record_staging_child_result(scope, child_id, result, resume=completed_resume)
-            return result
 
     def __record_staging_child_result(
             self, scope: NativeChildScope | PlacementCommandScope, child_file_id: str, result: MoveFromStagingResult,
             *, resume: ChildResume | None = None, request_active_scan: bool = True,
     ) -> None:
-        if not child_placement.settle_child_result(self.__child_retries, self.__child_resumes, self.__persist,
-                                                  child_file_id, result, resume):
-            return
-        self.__record_download_completion_history(child_file_id)
-        self.__model_builder.set_downloaded_files(self.__persist.downloaded_file_names)
-        completed = result is MoveFromStagingResult.COMPLETED
-        if completed:
-            self._mark_successful_final_move_handoff(child_file_id)
-            if request_active_scan:
-                self._mark_current_process_final_publication(child_file_id)
-            else:
-                self.__record_current_process_final_publication(child_file_id)
-            if self.__pending_queues:
-                root_file_id = ModelFile.build_file_id(scope.child.split("/", 1)[0], scope.pair_id)
-                self.__pending_queues.record_final_folder_child(root_file_id)
-        self._sync_final_move_succeeded_files_to_model()
-        record_completion_arbitration = getattr(self.__model_builder, "record_lifecycle_completion_arbitration", None)
-        hook_callable = callable(record_completion_arbitration)
-        completion_trace = CompletionTrace(getattr(self.__context, "breadcrumb_trace", None))
-        effective_gate = completion_trace.child_hook(child_file_id, "entered", hook_callable)
-        try:
-            if hook_callable:
-                record_completion_arbitration(child_file_id, "completed" if completed else "already_completed",
-                                              child_file_id in self._final_moves.published)
-        except Exception:
-            completion_trace.child_hook(child_file_id, "error", hook_callable, effective_gate)
-        else:
-            completion_trace.child_hook(child_file_id, "returned", hook_callable, effective_gate)
+        results = ChildResults(
+            self.__child_retries, self.__child_resumes, self.__persist, self.__record_download_completion_history,
+            self.__model_builder, self._mark_successful_final_move_handoff, self._mark_current_process_final_publication,
+            self.__record_current_process_final_publication, self.__pending_queues,
+            self._sync_final_move_succeeded_files_to_model, getattr(self.__context, "breadcrumb_trace", None),
+            self._final_moves.published,
+        )
+        results.settle(scope, child_file_id, result, resume=resume, request_active_scan=request_active_scan)
 
     def _clear_move_retry_state(self, file_id: str, *, clear_failure_marker: bool = True) -> None:
         """Retire the retry state for one completed canonical file."""
@@ -4493,12 +3481,12 @@ class Controller:
 
     def __local_delete_scope(self, file: ModelFile) -> LocalDeleteScope:
         path_pair = self.__get_path_pair(file.path_pair_id)
-        stage = self.__get_staging_path(file.path_pair_id)
+        stage = self._placement_paths.stage(file.path_pair_id)
         return LocalDeleteScope(
             path_pair.local_path if path_pair is not None else self.__legacy_local_path,
-            stage if path_pair is not None or file.path_pair_id is None else self.__get_staging_path(),
+            stage if path_pair is not None or file.path_pair_id is None else self._placement_paths.stage(),
             stage,
-            self.__canonical_relative_transfer_path(file), bool(file.is_dir),
+            transfer_relative_path(file), bool(file.is_dir),
             file.local_size is not None, file.state == ModelFile.State.MOVE_FAILED,
         )
 
@@ -4629,66 +3617,30 @@ class Controller:
             return True
         return any(file_id is None or overlaps(file_id) for file_id in self.__lftp_owner.non_status_file_ids())
 
-    def __capture_retry_move_admission(self, command: Command, file: ModelFile) -> RetryMoveAdmissionSnapshot:
-        pair_id = file.path_pair_id
-        named_root = pair_id is not None and file.is_dir and file.full_path == file.name
-        stopped = named_root and self.__is_explicitly_stopped(file.name, pair_id)
-        stopped_root = stopped and command.retry_move_guard is None and self.__is_previously_downloaded(file.name, pair_id)
-        receipt = command.retry_root_result
-        coverage = self.__model_builder.has_complete_local_coverage
-        if not stopped_root and receipt is None and coverage(file.file_id):
-            return RetryMoveAdmissionSnapshot(covered=True)
-
-        rejected = RetryMoveAdmissionSnapshot(stopped_root=stopped_root)
-        if not named_root or stopped != stopped_root or pair_id not in self.__reconciled_remote_path_pair_ids or \
-                self.__path_pair_refresh_requested:
-            return rejected
-        copy = command.retry_move_copy
-        if copy is not None and self.__move_attempt_reservations.get(file.file_id) is not copy:
-            return rejected
-        if receipt is not None and (receipt[1] is None or receipt[0].invalidated.is_set()):
-            return rejected
+    def __retry_root_paths(self, pair_id: str | None) -> RetryRootPaths | None:
         pair = self.__get_path_pair(pair_id)
         if pair is None or not pair.enabled:
-            return rejected
-        staging = self.__get_staging_path(pair_id)
-        if not staging or not pair.local_path:
-            return rejected
-        scopes = retry_root_logical_scopes(file.name, staging, pair.local_path)
-
-        selected_scan = None
-        if not stopped_root:
-            proof = self.__current_local_root_scan_proof(file)
-            if proof is None:
-                return rejected
-            _, session, generation = proof
-            if not coverage(
-                    file.file_id, local_scan_session=session, local_scan_generation=generation,
-                    reconciled_remote_path_pair_ids={pair_id},
-                    local_scan_scope_tokens={pair_id: (session, generation, generation)},
-            ):
-                return rejected
-            selected_scan = session, generation
-        deadline = min(command.retry_move_census_deadline, time.monotonic() + self._FINALIZED_RETRY_INSPECTION_SECONDS)
-        remote = self.__model_builder.get_remote_source_root(file.file_id)
-        token = self.__scan_authority_tokens.get("remote", {}).get(pair_id)
-        if remote is None or not remote.is_dir or remote.name != file.name or token is None:
-            return rejected
-        target = RootProofTarget(
-            file.file_id, file.name, staging, pair.local_path, getattr(self.__context.config, "file_path", None),
-            pair_id, pair.remote_path, tuple(
-                path for key, other in self.__path_pairs_by_id.items() if key != pair_id and other.enabled
-                for path in (self.__get_staging_path(key), other.local_path)
-            ),
-            scopes, remote, token, self.remote_delete_lifecycle_token(file), stopped, selected_scan,
+            return None
+        return RetryRootPaths(
+            self._placement_paths.stage(pair_id), pair.local_path, pair.remote_path, getattr(self.__context.config, "file_path", None),
+            (path for key, peer in self.__path_pairs_by_id.items() if key != pair_id and peer.enabled
+             for path in (self._placement_paths.stage(key), peer.local_path)),
         )
-        staged = stopped_root and receipt is not None and receipt[1] is not None and \
-            receipt[1].kind in (RootProofKind.STAGED, RootProofKind.UNPROVEN_STORAGE_LAYOUT)
-        covered = staged and coverage(file.file_id)
-        # Queue ingress can introduce an overlap while the coverage tree is built.
-        if (copy is None or not copy.retirement_admitted) and self.__finalized_retry_has_live_owner(file, scopes, copy):
-            return rejected
-        return RetryMoveAdmissionSnapshot(covered, stopped_root, target, deadline)
+
+    def __capture_retry_move_admission(self, command: Command, file: ModelFile) -> RetryMoveAdmissionSnapshot:
+        pair_id = file.path_pair_id
+        return RetryRootAdmission(
+            command, file, self.__persist.stopped_file_names, self.__persist.downloaded_file_names,
+            pair_id in self.__reconciled_remote_path_pair_ids, self.__path_pair_refresh_requested,
+            self._move_attempts.entries.get(file.file_id),
+        ).capture(
+            self.__model_builder, paths=partial(self.__retry_root_paths, pair_id),
+            local_proof=partial(self.__current_local_root_scan_proof, file),
+            remote_token=lambda: self.__scan_authority_tokens.get("remote", {}).get(pair_id),
+            lifecycle=partial(self.remote_delete_lifecycle_token, file),
+            overlap=lambda scopes: self.__finalized_retry_has_live_owner(file, scopes, command.retry_move_copy),
+            inspection_seconds=self._FINALIZED_RETRY_INSPECTION_SECONDS,
+        )
 
     def __completed_root_inspection(self, authority: RootProofAuthority) -> Callable[[], Optional[RootProof]]:
         return partial(
@@ -4735,11 +3687,11 @@ class Controller:
             if controls is None or len(self.__command_queue.queue) > 64:
                 return False
             pair = self.__get_path_pair(target.pair_id)
-            if (not getattr(pair, "enabled", False) or self.__get_staging_path(target.pair_id) != target.staging_root
+            if (not getattr(pair, "enabled", False) or self._placement_paths.stage(target.pair_id) != target.staging_root
                     or pair.local_path != target.final_root or pair.remote_path != target.remote_path
-                    or self.__retirement_config_path() != target.config_path
+                    or self._placement_paths.config != target.config_path
                     or target.pair_id not in self.__reconciled_remote_path_pair_ids
-                    or self.__move_attempt_reservations.get(target.file_id) is not move
+                    or self._move_attempts.entries.get(target.file_id) is not move
                     or not (move.prepared_retirement_is_current(controls) if retiring else
                             move.native_completion_is_current(controls))
                     or move.command.retry_root_result is not receipt
@@ -4812,92 +3764,36 @@ class Controller:
         return pair_id in self.__reconciled_remote_path_pair_ids and self.__has_current_lftp_ownership_census()
 
     def __retry_move_collision(self, file: ModelFile, fallback: bool) -> RetryMoveCollision:
-        prior_claim = self._collisions.claim
-        owned_claim = self.__retry_moves.completed_claim(file.file_id)
-        paths = None
-        if owned_claim is not None and file.is_dir:
-            pair = self.__get_path_pair(file.path_pair_id) if not fallback else None
-            if pair is not None and getattr(pair, "enabled", False) and file.path_pair_id is not None and \
-                    file.full_path == file.name and os.name == "posix" and isinstance(self.__local_scan_process, ScannerProcess):
-                # Bind only the configured root here. The terminal worker checks the physical paths.
-                staging = self.__get_staging_path(file.path_pair_id)
-                parts = placement_path_parts(file.name)
-                if staging and pair.local_path and parts is not None and len(parts) == 1:
-                    paths = RetryCollisionPaths.bind(
-                        os.path.join(staging, *parts), os.path.join(pair.local_path, *parts), owned_claim, file.path_pair_id,
-                    )
-            else:
-                resolved = self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id, exact_placement=True)
-                if resolved is not None:
-                    paths = RetryCollisionPaths.bind(resolved[2], resolved[3], owned_claim, file.path_pair_id)
-                    if paths is not None and paths.owned_source_stamp(owned_claim) is None:
-                        paths = None
-        conflicts = file.is_dir and paths is None if owned_claim is not None else \
-            self._has_active_collision_comparison(file.full_path, file.path_pair_id)
-        unresolved = not conflicts and (
-            paths is not None or self.__model_builder.has_unresolved_staging_collision(file.file_id))
-        return RetryMoveCollision(prior_claim, owned_claim, paths, conflicts, unresolved)
+        return RetryMoveCollision.inspect(
+            file, self._collisions.claim, self.__retry_moves.completed_claim(file.file_id),
+            fallback=fallback, native_scanner=isinstance(self.__local_scan_process, ScannerProcess),
+            model=self.__model_builder, read_pair=partial(self.__get_path_pair, file.path_pair_id),
+            read_stage=partial(self._placement_paths.stage, file.path_pair_id),
+            resolve=partial(self.__resolve_safe_final_move_paths, file.full_path, file.path_pair_id, exact_placement=True),
+            comparing=partial(self._has_active_collision_comparison, file.full_path, file.path_pair_id),
+        )
 
     def __retry_move_collision_evidence(
             self, file: ModelFile, collision: RetryMoveCollision, guard: Optional[str],
     ) -> RetryMoveCollisionEvidence:
-        # A terminal collision needs scanner identity. Equally sized and
-        # timestamped local leaves may both be stale relative to remote.
-        terminalizable = self.__model_builder.get_terminalizable_staging_collision_file_ids()
-        identity = getattr(self.__model_builder, "has_verified_staging_collision_remote_identity", None)
-        paths = collision.claimed_paths
-        verified = callable(identity) and (
-            identity(file.file_id, claimed_paths=paths) is True if paths is not None else
-            file.file_id in terminalizable and identity(file.file_id) is True
+        intents = getattr(self, "_Controller__deferred_queue_intents", None)
+        owners = chain(
+            (ModelFile.build_file_id(name, pair) for name, pair, _ in
+             chain(self.__active_downloading_file_names, self.__active_extracting_file_names)),
+            (proc.file_id for proc in self.__command_processes if isinstance(getattr(proc, "file_id", None), str)),
+            self._pair_work.owners(file.file_id), self.__pending_queues, intents if isinstance(intents, Mapping) else (),
         )
-        reconciled = self.is_path_pair_reconciled(file.path_pair_id)
-        held_scan = (not reconciled and file.path_pair_id is not None and paths is not None and
-                     collision.owned_claim is collision.prior_claim and verified and
-                     self.__has_current_local_root_scan_proof(file))
-        if held_scan and guard is None:
-            subject = hashlib.sha256(file.file_id.encode("utf-8")).hexdigest()
-            held_scan = self.get_retry_move_claim_observation(subject)["state"] == "equal"
-
-        statuses = getattr(getattr(self, "_lftp_status", None), "rows", None)
-        active = {
-            ModelFile.build_file_id(name, pair) for name, pair, _ in
-            (*self.__active_downloading_file_names, *self.__active_extracting_file_names)
-        }
-        active.update(status.file_id for status in statuses or [] if getattr(status, "state", None) in (
-            LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING,
-        ))
-        active.update(process.file_id for process in self.__command_processes
-                      if isinstance(getattr(process, "file_id", None), str))
-        active.update(self._pair_work.owners(file.file_id))
-        active.update(self.__pending_queues)
-        pending_intents = getattr(self, "_Controller__deferred_queue_intents", None)
-        if isinstance(pending_intents, Mapping):
-            active.update(pending_intents)
-        refusal = None
-        if not reconciled and not held_scan:
-            refusal = "selected_scan_unreconciled"
-        elif file.path_pair_id is None and (
-                not getattr(self, "_Controller__last_local_reconciliation_healthy", False) or
-                not getattr(self, "_Controller__last_remote_reconciliation_healthy", False)):
-            refusal = "legacy_scan_unhealthy"
-        elif not verified:
-            refusal = "collision_identity_unverified"
-        elif file.file_id in active:
-            refusal = "target_work_active"
-        elif self.__is_explicitly_stopped(file.full_path, file.path_pair_id):
-            refusal = "target_stopped"
-
-        expires_at = getattr(getattr(self, "_lftp_status", None), "expires_at", None)
-        return RetryMoveCollisionEvidence(
-            held_scan, refusal, active, statuses,
-            self.__lftp_owner.status_future is not None,
-            getattr(self.__lftp, "last_status_poll_healthy", False) is True and
-            not bool(getattr(getattr(self, "_lftp_status", None), "retry_active", False)),
-            not isinstance(expires_at, datetime) or datetime.now() > expires_at,
-            getattr(getattr(self, "_lftp_status", None), "idle_authoritative", False) is True,
-            self.__uses_async_lftp_owner(), self.remote_delete_lifecycle_token(file),
-            getattr(self, "_Controller__progress_publication_epoch", 0),
-            self._lftp_status.latest,
+        return RetryMoveCollisionEvidence.capture(
+            file, collision, guard, self.__model_builder, reconciled=self.is_path_pair_reconciled(file.path_pair_id),
+            legacy_healthy=getattr(self, "_Controller__last_local_reconciliation_healthy", False)
+            and getattr(self, "_Controller__last_remote_reconciliation_healthy", False),
+            read_local_proof=partial(self.__has_current_local_root_scan_proof, file),
+            observe_claim=self.get_retry_move_claim_observation, owners=owners, status=self._lftp_status,
+            poll_pending=self.__lftp_owner.status_future is not None,
+            backend_healthy=getattr(self.__lftp, "last_status_poll_healthy", False) is True,
+            async_poll=self.__uses_async_lftp_owner(), lifecycle=self.remote_delete_lifecycle_token(file),
+            publication_epoch=getattr(self, "_Controller__progress_publication_epoch", 0),
+            stopped=partial(self.__is_explicitly_stopped, file.full_path, file.path_pair_id),
         )
 
     def __retry_move_idle_for_collision(self, file: ModelFile) -> bool:
@@ -4912,22 +3808,19 @@ class Controller:
     def __capture_retry_collision_target(
             self, file: ModelFile, scanner: ScannerProcess, pair: PathPair, staging: str,
     ) -> RootProofTarget | None:
-        pair_id, final = file.path_pair_id, pair.local_path
+        pair_id = file.path_pair_id
         remote = self.__model_builder.get_remote_source_root(file.file_id)
         token = read_scan_token(self.__scan_authority_tokens.get("remote", {}).get(pair_id))
         snapshot = scanner.root_scan_authority_snapshot(pair_id)
         if remote is None or token is None or snapshot is None or (
                 not self.is_path_pair_reconciled(pair_id) and not self.__has_current_local_root_scan_proof(file)):
             return None
-        peers = tuple(
-            path for key, other in self.__path_pairs_by_id.items() if key != pair_id and getattr(other, "enabled", False)
-            for path in (self.__get_staging_path(key), other.local_path)
+        paths = RetryRootPaths(
+            staging, pair.local_path, pair.remote_path, getattr(self.__context.config, "file_path", None),
+            (path for key, other in self.__path_pairs_by_id.items() if key != pair_id and getattr(other, "enabled", False)
+             for path in (self._placement_paths.stage(key), other.local_path)),
         )
-        return RootProofTarget(
-            file.file_id, file.name, staging, final, getattr(self.__context.config, "file_path", None),
-            pair_id, pair.remote_path, peers, retry_root_logical_scopes(file.name, staging, final),
-            remote, token, self.remote_delete_lifecycle_token(file), False, snapshot[:2],
-        )
+        return paths.bind(file, self.remote_delete_lifecycle_token(file), remote, token, False, snapshot[:2])
 
     def __capture_retry_first_claim(self, command: Command, file: ModelFile) -> RetryFirstClaim | None:
         pair_id = file.path_pair_id
@@ -4935,7 +3828,7 @@ class Controller:
         if not file.is_dir or file.full_path != file.name or pair_id is None or not isinstance(scanner, ScannerProcess) or \
                 self.__path_pair_refresh_requested:
             return None
-        pair, staging = self.__get_path_pair(pair_id), self.__get_staging_path(pair_id)
+        pair, staging = self.__get_path_pair(pair_id), self._placement_paths.stage(pair_id)
         if not getattr(pair, "enabled", False) or not staging or not pair.local_path:
             return None
         with scanner.root_scan_admission_lock:
@@ -4968,50 +3861,22 @@ class Controller:
                 self.__path_pair_refresh_requested:
             return False
         pair = self.__get_path_pair(pair_id)
-        staging = self.__get_staging_path(pair_id)
+        staging = self._placement_paths.stage(pair_id)
         if not getattr(pair, "enabled", False) or not staging or not pair.local_path:
             return False
-        admission = None
-        if collision.paths is not None:
-            relatives = self.__collision_move_relative_paths(file.file_id)
-            admission = RetryCollisionAdmission.capture(collision.paths, relatives) if relatives is not None else None
-            if admission is None:
-                return RetryMoveFailure.coverage("collision_identity_unverified")
-            remaining = admission.remaining
-        else:
-            resolved = self.__resolve_safe_final_move_paths(file.name, pair_id, exact_placement=True)
-            if resolved is None:
-                return False
-            _, _, src, dst = resolved
-            held = self.__retry_moves.completed_claim(file.file_id)
-            sources = collision_sources(src, self.__collision_move_relative_paths(file.file_id), held)
-            if held is not claim or sources is None or claim.original not in sources or \
-                    not collision_sources_match(src, dst, sources, held):
-                return False
-            remaining = frozenset(sources - {claim.original})
-        with scanner.root_scan_admission_lock:
-            target = self.__capture_retry_collision_target(file, scanner, pair, staging)
-            if target is None or target.selected_scan is None:
-                return RetryMoveFailure.coverage("selected_scan_unreconciled")
-            authority = RootProofAuthority(target, command.retry_move_census_deadline)
-            if self._reserve_move_attempt(file.file_id, root_proof=authority) is None:
-                return False
-            invalidation = self.__updater.begin_final_move_local_root_invalidation(file.name, pair_id, target.selected_scan[1])
-        if invalidation is None:
-            self._release_move_attempt(file.file_id, authority)
-            return False
-        retired = RetiredRetryCollision(
-            claim, authority, remaining, collision.claimed_paths or ("",),
+        sources = collision.prepare_terminal_sources(
+            claim, self.__collision_move_relative_paths(file.file_id),
+            partial(self.__resolve_safe_final_move_paths, file.name, pair_id, exact_placement=True),
+            partial(self.__retry_moves.completed_claim, file.file_id),
         )
-        scope = RetryCollisionSettlement(
-            root=file.name, pair_id=pair_id, scanner=scanner, invalidation=invalidation,
-            tracker=_MoveMutationTracker(file.file_id), command=command, retired=retired, admission=admission,
+        if sources is None or isinstance(sources, RetryMoveFailure):
+            return sources if sources is not None else False
+        return RetryCollisionSettlement.launch(
+            command, scanner, claim, sources, collision.claimed_paths or ("",),
+            partial(self.__capture_retry_collision_target, file, scanner, pair, staging),
+            _MoveMutationTracker(file.file_id), lambda file_id, authority: self._reserve_move_attempt(file_id, root_proof=authority),
+            self._release_move_attempt, self.__updater, self.__start_collision_terminal,
         )
-        if self.__start_collision_terminal(claim, scope):
-            return True
-        self.__updater.finish_final_move_local_root_invalidation(file.name, pair_id, invalidation, False)
-        self._release_move_attempt(file.file_id, authority)
-        return False
 
     def __place_manual_retry_move(
             self, file: ModelFile, collision: bool, manual: Optional[_ManualRetryMove[Controller.Command]],
@@ -5041,8 +3906,8 @@ class Controller:
         authority = retired.authority
         target = authority.target
         scanner = self.__local_scan_process
-        with self.__move_attempt_lock:
-            owns_target = self.__move_attempt_reservations.get(target.file_id) is authority
+        with self._move_attempts.lock:
+            owns_target = self._move_attempts.entries.get(target.file_id) is authority
         if not owns_target or authority.invalidated.is_set() or not isinstance(scanner, ScannerProcess) or \
                 not self.__retry_collision_target_is_current(file, target):
             return False
@@ -5052,21 +3917,19 @@ class Controller:
 
     def __retry_collision_target_is_current(self, file: ModelFile, target: RootProofTarget) -> bool:
         pair = self.__get_path_pair(file.path_pair_id)
-        current_remote = self.__model_builder.get_remote_source_root(file.file_id)
-        remote_token = read_scan_token(self.__scan_authority_tokens.get("remote", {}).get(target.pair_id))
-        return not self.__path_pair_refresh_requested and \
-            file.file_id == target.file_id and file.path_pair_id == target.pair_id and \
-            self.__retry_move_is_failed(file) and self.remote_delete_lifecycle_token(file) == target.lifecycle and \
-            getattr(pair, "enabled", False) and pair.local_path == target.final_root and \
-            pair.remote_path == target.remote_path and self.__get_staging_path(target.pair_id) == target.staging_root and \
-            not self.__is_explicitly_stopped(file.full_path, target.pair_id) and \
-            target.pair_id in self.__reconciled_remote_path_pair_ids and remote_token is not None and \
-            target.remote_is_current(current_remote, remote_token, allow_successor=True)
+        return target.admits_collision(RetryRootSelection(
+            file, (self._placement_paths.stage(target.pair_id), pair.local_path, pair.remote_path) if getattr(pair, "enabled", False) else None,
+            self.__model_builder.get_remote_source_root(file.file_id),
+            read_scan_token(self.__scan_authority_tokens.get("remote", {}).get(target.pair_id)),
+            self.remote_delete_lifecycle_token(file), self.__retry_move_is_failed(file),
+            self.__is_explicitly_stopped(file.full_path, target.pair_id),
+            target.pair_id in self.__reconciled_remote_path_pair_ids, self.__path_pair_refresh_requested,
+        ))
 
     def __notify_held_retry_claim(self, command: Command, claim: CollisionClaim) -> None:
         if command.retry_move_guard is not None:
             self.__retry_moves.arm_guarded_poll(
-                claim, self._collisions.comparison, self.__retry_move_incarnation,
+                claim, self._collisions.comparison, self.__retry_moves.incarnation,
                 self._lftp_status.expires_at, self._lftp_status.retry_seconds,
             )
         if claim.pair_id is not None:
@@ -5202,7 +4065,7 @@ class Controller:
             self, file_id: str, file_name: str, path_pair_id: Optional[str],
     ) -> None:
         """Forget a binding only when its guarded staging artifacts are gone."""
-        staging_path = self.__get_staging_path(path_pair_id)
+        staging_path = self._placement_paths.stage(path_pair_id)
         target = safe_local_candidate(staging_path, file_name) \
             if isinstance(staging_path, str) else None
         if target is None:
@@ -5210,16 +4073,6 @@ class Controller:
         if staging_artifacts_present(target, include_source=True):
             return
         self.__persist.resume_source_identities.pop(file_id, None)
-
-    def __canonical_delete_command_identity(self, command: Command) -> str:
-        if command.delete_guard_name is not None:
-            return command.filename
-        try:
-            file = self.__model.get_file(command.filename)
-        except Exception:
-            file = None
-        file_id = getattr(file, "file_id", None)
-        return file_id if isinstance(file_id, str) and file_id else command.filename
 
     def _has_active_command_for_file(self, file_id: str, action: Command.Action | None = None) -> bool:
         with self.__command_state_lock():
@@ -5244,10 +4097,6 @@ class Controller:
             retry_paths_overlap(path, file.full_path)
             for path in marker_paths_for_pair(owned, file.path_pair_id)
         )
-
-    def __defer_delete_command(self, command: Command, deferred_commands: list[Command]) -> None:
-        with self.__command_state_lock():
-            self.__command_processes.admissions.park(command, deferred_commands)
 
     def __cancel_local_delete_proofs(self) -> None:
         with self.__command_state_lock():
@@ -5452,34 +4301,15 @@ class Controller:
             self, remote_files: list[SystemFile], *, path_pair_ids: Optional[set[Optional[str]]] = None,
             stage_listings: Optional[Mapping[Optional[str], StartupStageListing | OSError]] = None,
     ) -> None:
-        recovery = self._startup_recovery
-        enabled = self.__path_pairs_by_id
-        scopes = recovery.inspect(enabled, remote_files, selected=path_pair_ids)
-        if not scopes:
-            return
-        completed: set[Optional[str]] = set()
-        counts: Counter[StartupCheckpointDecision] = Counter()
-        for path_pair_id, roots in scopes.items():
-            staging_path = self._startup_recovery_stage_path(path_pair_id) if roots else None
-            scope = StartupRecoveryScope(
-                path_pair_id, roots, self._startup_recovery_saved_folders(path_pair_id), staging_path,
-                self.__get_path_pair(path_pair_id), self.__legacy_local_path,
-            )
-            result = recover_startup_scope(
-                scope, stage_listings, self.__persist, counts, read_owned=self.__startup_recovery_owned_paths,
-                safe_entry=self.__safe_recovery_staging_entry, saved_folder=self.__recover_saved_folder,
-                submit=self.__dispatch_startup_checkpoint,
-            )
-            if isinstance(result, OSError):
-                self.logger.warning("Failed to inspect staging path '%s': %s", staging_path, result)
-            elif result:
-                completed.add(path_pair_id)
-        recovery.finish(completed)
-        self.logger.info(
-            "Startup recovery attempted %d scope(s), submitted %d checkpoint(s), "
-            "skipped %d stopped and %d owned candidate(s); %d scope(s) await reconciliation",
-            len(scopes), counts[StartupCheckpointDecision.ADMIT], counts[StartupCheckpointDecision.STOPPED],
-            counts[StartupCheckpointDecision.OWNED], len(recovery.pending(enabled)),
+        roots = StartupRecoveryRoots(
+            self.__path_pairs_by_id, self.__path_pair_staging_paths or {None: self.__staging_path},
+            self.__legacy_local_path,
+        )
+        self._startup_recovery.recover(
+            remote_files, roots, stage_listings, self.__persist,
+            StartupRecoveryActions(self.__startup_recovery_owned_paths, self.__safe_recovery_staging_entry,
+                                   self.__recover_saved_folder, self.__dispatch_startup_checkpoint),
+            self.logger, selected=path_pair_ids,
         )
 
     def _pending_queue_attempts(self) -> Mapping[str, PendingQueueDispatch]:
@@ -5528,320 +4358,70 @@ class Controller:
             poll_correlation: Optional[str] = None,
             retired_final_folder_file_ids: Optional[Set[str]] = None,
     ) -> set[tuple[str, Optional[str], Optional[str]]]:
-        """Apply fresh Queue dispositions and hand proved idle completions to ModelUpdater.
-
-        Only operational rows can confirm a launch. Retain the raw poll separately
-        for diagnostic membership, startup ownership and native census proof.
-        """
-        pending = self.__pending_queues
-        recovery_owners = self.__startup_recovery_owners
-        if not pending and not recovery_owners:
+        if not self.__pending_queues and not self.__startup_recovery_owners:
             return set()
+        return QueueStatusReconciler(
+            self.__pending_queues, self.__lftp_owner, self.__startup_recovery_owners, self.__persist, self.__model_builder,
+            self._pending_completions, self.__path_pairs_by_id, self.__active_downloading_file_names, isinstance(self.__lftp, Lftp),
+            self._has_current_complete_lftp_membership, self.__has_final_folder_queue_proof,
+            self.__publish_saved_folder_progress, self.__is_explicitly_stopped, Controller.__queue_trace(self),
+            self.__fractional_queue_flow_id, self.__incoming_recovery_flow_recorder,
+        ).reconcile(statuses, idle_completion_proven_file_ids, diagnostic_statuses, filtered_status_file_ids,
+                    poll_correlation, retired_final_folder_file_ids)
 
-        poll = QueueStatusPoll.capture(statuses, diagnostic_statuses)
-        retired_without_running: set[tuple[str, Optional[str], Optional[str]]] = set()
-        native = isinstance(self.__lftp, Lftp)
-
-        @cache
-        def complete_membership() -> bool:
-            return isinstance(diagnostic_statuses, list) and (
-                not native or self._has_current_complete_lftp_membership(diagnostic_statuses)
-            )
-
-        def verify_final_folder(
-                file_id: str, dispatch: PendingQueueDispatch, receipt: PendingFinalFolderQueue,
-        ) -> bool:
-            return (native and not diagnostic_statuses and not filtered_status_file_ids
-                    and self.__lftp_owner.status_future is None and complete_membership()
-                    and self.__has_final_folder_queue_proof(file_id, dispatch, receipt))
-
-        def record_membership(file_id: str, sequence: int, status: LftpJobStatus | None, count: int) -> None:
-            recorder = self.__incoming_recovery_flow_recorder(file_id, sequence)
-            if recorder is not None:
-                recorder("status_membership", status_membership_fields(
-                    status, count, raw_available=diagnostic_statuses is not None, poll_correlation=poll_correlation,
-                    filtered=isinstance(filtered_status_file_ids, set) and file_id in filtered_status_file_ids,
-                ))
-
-        for settled in pending.reconcile_status(
-                poll, self.__lftp_owner.operations(), idle_completion_proven_file_ids, recovering=recovery_owners,
-                final_folder_proven=verify_final_folder if retired_final_folder_file_ids is not None else None,
-                record_membership=record_membership,
-        ):
-            file_id, dispatch, disposition = settled.file_id, settled.dispatch, settled.disposition
-            if disposition is QueueDisposition.RUNNING:
-                if dispatch.resume_source_identity is not None:
-                    self.__persist.resume_source_identities[file_id] = dispatch.resume_source_identity
-                if settled.saved_progress is not None:
-                    self.__publish_saved_folder_progress(file_id, dispatch, settled.saved_progress)
-                if settled.startup_status is not None:
-                    self.__model_builder.confirm_startup_folder_progress(file_id, settled.startup_status)
-            elif disposition.retires_dispatch and file_id in recovery_owners:
-                self.__model_builder.clear_startup_folder_progress(file_id)
-
-            Controller.__queue_trace(self).exclusion(
-                file_id, "queue_status_ack", partial(disposition.trace_details, settled.future_outcome),
-                flow_id=Controller.__fractional_queue_flow_id(self, file_id, dispatch.operation_sequence),
-            )
-            if disposition is QueueDisposition.IDLE_FINAL_FOLDER:
-                assert retired_final_folder_file_ids is not None
-                retired_final_folder_file_ids.add(file_id)
-            if disposition is QueueDisposition.IDLE_COMPLETION and not self.__is_explicitly_stopped(
-                    dispatch.name, dispatch.path_pair_id,
-            ):
-                pair = self.__get_path_pair(dispatch.path_pair_id)
-                retired_without_running.add((
-                    dispatch.name, dispatch.path_pair_id, pair.name if pair is not None else None,
-                ))
-        if recovery_owners and complete_membership() and all(
-                row.path_pair_id in (self.__path_pairs_by_id or {None: None}) for row in diagnostic_statuses or ()
-        ):
-            # A fresh complete poll can transfer a startup claim from the
-            # dispatch to a running job, then to the completion owner. Keep
-            # last tick's active names through that retirement handoff.
-            recovery_owners.retain(chain(
-                pending, poll.membership, filtered_status_file_ids or (),
-                self._pending_completions.snapshot().file_ids,
-                (file_id for file_id in self.__lftp_owner.non_status_file_ids() if file_id is not None),
-                (ModelFile.build_file_id(name, pair_id) for name, pair_id, _ in chain(
-                    self.__active_downloading_file_names, retired_without_running,
-                )),
-            ))
-        return retired_without_running
-
-    def __record_queue_rescan_request(
-            self, intent: DeferredQueueIntent, outcome: str, reason: str, joined: Mapping[str, object] | None = None,
-    ) -> None:
-        origin = getattr(intent.command, "origin", "manual")
-        fields = readiness_fields(
-            "rescan_request", origin="auto_queue" if origin == "auto_queue" else "manual",
-            outcome=outcome, reason=reason,
+    def _queue_retries(self) -> QueueRetryScheduler:
+        return QueueRetryScheduler(
+            self.__deferred_queue_intents, self.__command_queue, self.__model, self._collisions,
+            getattr(self, "_Controller__folder_writes", ()), self.logger, Controller.__queue_trace(self),
+            self.__resolve_safe_final_move_paths, self.__queue_scanners, self.__queue_scan_evidence,
+            self.__invalidate_queue_scan, self.__has_fresh_local_root_scan_proof, self.__staging_queue_scan_ready,
+            self.__finish_deferred_stop, self.__is_explicitly_stopped, self._initial_rescan_timeout_seconds,
+            self._ACTIVE_PROCESS_INTERVAL_SECONDS, self.wake_process, self._record_authority_handoff_breadcrumb,
+            self.__record_queue_callback_trace, self.__queue_callback_failed,
         )
-        if joined is not None:
-            fields.update(joined_local_scan="local" in joined, joined_remote_scan="remote" in joined)
-        fields["ready"] = False
-        self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", fields)
+
+    def __queue_scan_evidence(
+            self, intent: DeferredQueueIntent, file: ModelFile | None, prove: bool, initial: bool,
+    ) -> QueueScanEvidence:
+        ready = False
+        with suppress(Exception):
+            ready = self.is_path_pair_reconciled(intent.path_pair_id)
+        remote = getattr(self, "_Controller__reconciled_remote_path_pair_ids", None)
+        return QueueScanEvidence(
+            file if isinstance(file, ModelFile) else None, ready,
+            isinstance(remote, set) and intent.path_pair_id in remote, self.__current_local_root_scan_proof,
+            partial(self.__has_fresh_local_root_scan_proof, file, intent) if prove else None,
+            (lambda: self.__queue_missing_root_token(file, probe=False) is not None) if initial and prove else None,
+        )
+
+    def __invalidate_queue_scan(self, side: str, pair_id: str | None) -> None:
+        if side == "local":
+            self.__reconciled_local_path_pair_ids.discard(pair_id)
+            self.__last_local_reconciliation_healthy = False
+        else:
+            self.__reconciled_remote_path_pair_ids.discard(pair_id)
+            self.__last_remote_reconciliation_healthy = False
 
     def __queue_scanners(self, pair_id: str | None) -> ScopedQueueScan:
         return ScopedQueueScan(pair_id, self.__local_scan_process, self.__remote_scan_process,
                                getattr(self, "_Controller__scan_authority_tokens", None))
 
-    def __queue_scoped_rescan(
-            self, intent: DeferredQueueIntent, phase: str = "rescan", *, join_active: bool = True,
-    ) -> bool:
-        """Request new authority where an initial Queue cannot join current work."""
-        if intent.rescan_requested:
-            return intent.rescan_generations is not None
-        scans = self.__queue_scanners(intent.path_pair_id)
-        plan = scans.plan(join=join_active and phase == "initial_rescan" and getattr(intent.command, "origin", "manual") == "manual")
-        if plan is None:
-            self.__record_queue_rescan_request(intent, "rejected", "scoped_rescan_token_unknown")
-            return False
-        intent.rescan_generations, intent.joined_rescan_tokens = plan.baselines, plan.joined
-        if "local" not in plan.joined:
-            self.__reconciled_local_path_pair_ids.discard(intent.path_pair_id)
-            self.__last_local_reconciliation_healthy = False
-        if "remote" not in plan.joined:
-            self.__reconciled_remote_path_pair_ids.discard(intent.path_pair_id)
-            self.__last_remote_reconciliation_healthy = False
-        try:
-            scans.request(plan)
-        except Exception:
-            self.logger.debug("Queue collision scoped rescan request failed", exc_info=True)
-            intent.abort_scan_request()
-            self.__record_queue_rescan_request(intent, "rejected", "scoped_rescan_request_failed")
-            return False
-        initial_timeout = self._initial_rescan_timeout_seconds() if phase == "initial_rescan" else 0.0
-        intent.accept_scan_request(phase, initial_timeout)
-        if plan.joined:
-            intent.track_joined_waiters()
-        self.__record_queue_rescan_request(intent, "pending", "scoped_rescan_requested", plan.joined)
-        return True
-
-    def __retire_deferred_queue_intent(
-            self, intent: DeferredQueueIntent | None, reason: str, error_code: int = 409, *, reply: bool = False,
-            bound_claim: QueueClaimBinding | None = None,
-    ) -> DeferredQueueRetirement:
-        if intent is None:
-            return DeferredQueueRetirement.RETIRED
-        retirement = self.__deferred_queue_intents.retire(
-            intent, reason, error_code, partial(self._collisions.restore_queue, resolve_paths=self.__resolve_safe_final_move_paths,
-                                               bound=bound_claim),
-        )
-        if retirement is not DeferredQueueRetirement.RETIRED:
-            return retirement
-        if reason != "stopped" and intent.stop_settlement is not None:
-            intent.stop_settlement.settle(self.logger, False, "Stop was superseded", 409)
-        self._record_authority_handoff_breadcrumb(
-            intent.file_id, event="intent_terminal", side="none", outcome="terminal",
-        )
-        self.__record_queue_readiness_trace(intent.file_id, "queue_final_decision", readiness_fields(
-            "final_decision", origin=intent.trace_origin, outcome="rejected", reason=reason, dispatch_attempted=False,
-        ))
-        if reply:
-            self.__notify_queue_failure_callbacks(intent, reason, error_code)
-        return retirement
-
-    def __notify_queue_failure_callbacks(
-            self, target: Command | DeferredQueueIntent, reason: str, error_code: int = 409,
-            *, waiters: tuple[Command, ...] | None = None,
-    ) -> None:
-        commands = self.__deferred_queue_intents.take_replies(self.__command_queue, (target,), waiters=waiters) \
-            if isinstance(target, DeferredQueueIntent) else (target,)
-        reply = CommandReply(f"Queue preflight cancelled: {reason}", error_code)
-        for command in commands:
-            reply.notify(command, self.__record_queue_callback_trace, callback_failed=self.__queue_callback_failed)
-
-    def __retire_deferred_queues_for_refresh(self) -> None:
-        intents = self.__deferred_queue_intents
-        reason = "path_pair_refresh"
-        for group in intents.refresh_groups():
-            retired = []
-            try:
-                for intent in group:
-                    if self.__retire_deferred_queue_intent(intent, reason) is DeferredQueueRetirement.RETIRED:
-                        retired.append(intent)
-            finally:
-                for command in intents.take_replies(self.__command_queue, retired):
-                    self.__notify_queue_failure_callbacks(command, reason)
-
-    def __queue_scoped_rescan_handoff(
-            self, intent: DeferredQueueIntent, file: ModelFile | None = None, *,
-            allow_recoverable_local_root_proof: bool = False, advance: bool = False,
-            dispatch_reservation: Callable[[], bool] | None = None,
-    ) -> InitialScanHandoff | None:
-        initial = advance and intent.phase == "initial_rescan"
-        prove = isinstance(file, ModelFile) and intent.command.origin == "manual" and (initial or allow_recoverable_local_root_proof)
-        try:
-            pair_ready = self.is_path_pair_reconciled(intent.path_pair_id)
-        except Exception:
-            pair_ready = False
-        remote = getattr(self, "_Controller__reconciled_remote_path_pair_ids", None)
-        evidence = QueueScanEvidence(
-            file if isinstance(file, ModelFile) else None, pair_ready,
-            isinstance(remote, set) and intent.path_pair_id in remote, self.__current_local_root_scan_proof,
-            partial(self.__has_fresh_local_root_scan_proof, file, intent) if prove else None,
-            (lambda: self.__queue_missing_root_token(file, probe=False) is not None) if initial and prove else None,
-        )
-        result = self.__queue_scanners(intent.path_pair_id).handoff(
-            intent, evidence, initial_timeout=self._initial_rescan_timeout_seconds() if initial else None,
-            reserve=dispatch_reservation,
-        )
-        now = time.monotonic()
-        live, expired = (True, None) if dispatch_reservation is not None and isinstance(result, InitialScanHandoff) \
-            else intent.expire_joined_waiters(now)
-        if not live:
-            self.__settle_initial_rescan_deadline(intent, InitialScanWait.EXPIRED, expired_waiter_cutoff=now)
-        elif isinstance(result, QueueScanFailed):
-            if result.retry and self.__queue_scoped_rescan(intent, phase="initial_rescan", join_active=False):
-                intent.rescan_failure_reason = None
-            else:
-                reason = self.__external_initial_rescan_failure_reason(result.reason)
-                if self.__retire_deferred_queue_intent(intent, reason) is DeferredQueueRetirement.RETIRED:
-                    if self.__queue_retry_diagnostics_enabled():
-                        proof = {}
-                        if prove and is_recoverable_initial_local_failure(result.reason):
-                            try:
-                                self.__has_fresh_local_root_scan_proof(file, intent, proof)
-                            except Exception:
-                                pass
-                        queue_scan_trace.record_rejection(self.logger, intent, result.reason, proof)
-                    self.__notify_queue_failure_callbacks(intent, reason)
-        elif isinstance(result, QueueScanBlocked) and advance:
-            if result.wait is not InitialScanWait.PENDING:
-                self.__settle_initial_rescan_deadline(intent, result.wait)
-            else:
-                proof_file = file if intent.phase == "rescan" or is_recoverable_initial_local_failure(intent.rescan_failure_reason) else None
-                self.__record_deferred_queue_wait(intent, result, file=proof_file)
-        if expired is not None:
-            self.__notify_queue_failure_callbacks(expired, "initial_scan_authority_deadline")
-            # A callback may enqueue Stop or a fresh Queue before the next admission.
-            self.wake_process()
-            return None
-        if live and isinstance(result, InitialScanHandoff):
-            self.__record_queue_rescan_ready(intent, selected_root=result.selected_root)
-            return result
-        return None
-
-    def __record_queue_rescan_ready(self, intent: DeferredQueueIntent, *, selected_root: bool) -> None:
-        self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", readiness_fields(
-            "rescan_ready", origin=intent.trace_origin, outcome="ready",
-            reason="authoritative_local_root" if selected_root else "authoritative_scoped_scan",
-            local_scope_basis="selected_root" if selected_root else "pair", ready=True,
-        ))
-        self._record_authority_handoff_breadcrumb(
-            intent.file_id,
-            event="readiness",
-            side="both",
-            outcome="ready",
-        )
-
-    def __record_deferred_queue_wait(
-            self, intent: DeferredQueueIntent, observation: QueueScanBlocked | Mapping[str, object], *, file: ModelFile | None = None,
-    ) -> None:
-        if not self.__queue_retry_diagnostics_enabled():
-            return
-        try:
-            if not intent.due_for_wait_trace():
-                return
-            details = queue_scan_trace.wait_fields(intent, observation, self._collisions.claim)
-            if file is not None:
-                proof: dict[str, object] = {}
-                try:
-                    self.__has_fresh_local_root_scan_proof(file, intent, proof)
-                    details["fresh_root_proof"] = proof
-                except Exception:
-                    pass
-            self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", details)
-        except Exception:
-            # Optional observations cannot change admission or retry state.
-            pass
-
-    __external_initial_rescan_failure_reason = staticmethod(external_scan_failure_reason)
-
-    def __queue_retry_diagnostics_enabled(self) -> bool:
-        try:
-            return self.queue_http_wait_trace_enabled()
-        except Exception:
-            return False
-
-    def __settle_initial_rescan_deadline(
-            self, intent: DeferredQueueIntent, wait: InitialScanWait, *, expired_waiter_cutoff: float | None = None,
-    ) -> None:
-        intents = self.__deferred_queue_intents
-        if not intents.start_deadline_settlement(intent, wait, self._ACTIVE_PROCESS_INTERVAL_SECONDS):
-            return
-        grace = wait is InitialScanWait.GRACE
-        reason = "awaiting_scan_publication" if grace else "initial_scan_authority_deadline"
-        self.__record_queue_readiness_trace(intent.file_id, "queue_rescan_readiness", readiness_fields(
-            "rescan_deadline_grace" if grace else "rescan_deadline", origin=intent.trace_origin,
-            outcome="pending" if grace else "timeout", reason=reason, ready=False,
-        ))
-        if grace:
-            return
-        # Snapshot old waiters before callbacks, which can synchronously
-        # enqueue a new attempt. A retained claim still has to be restored.
-        waiters = intents.detach_expired(self.__command_queue, intent, expired_waiter_cutoff)
-        self.__retire_deferred_queue_intent(intent, reason)
-        intent.initial_scan_deadline.clear()
-        self.__notify_queue_failure_callbacks(intent, reason, waiters=waiters)
-
     def __staging_queue_scan_ready(self, intent: DeferredQueueIntent, file: ModelFile) -> bool:
         wait = intent.staging_scan_wait
         assert wait is not None
         if intent.initial_scan_deadline.hard_expired():
-            self.__settle_initial_rescan_deadline(intent, InitialScanWait.EXPIRED)
+            self._queue_retries().settle_deadline(intent, InitialScanWait.EXPIRED)
             return False
         current = self.__local_scan_process.root_scan_authority_snapshot(intent.path_pair_id)
         if current is None or current[0] != wait.scan_floor[0] or current[1] < wait.scan_floor[1] or \
                 file.file_id != intent.file_id or self.__folder_queue_paths(file.path_pair_id) != wait.paths or \
                 self.__folder_queue_endpoint() != wait.endpoint or \
                 not wait.plan.covers_source(*self.__selected_remote_source(file)):
-            self.__retire_deferred_queue_intent(intent, "staging_scope_changed", reply=True)
+            self._queue_retries().retire(intent, "staging_scope_changed", reply=True)
             return False
         if not self.__queue_staging_scope_clear(file.full_path, file.path_pair_id, file.file_id, wait.plan.leaves,
                                                 coalescing=True):
-            self.__retire_deferred_queue_intent(intent, "staging_ownership_changed", reply=True)
+            self._queue_retries().retire(intent, "staging_ownership_changed", reply=True)
             return False
         proof = self.__current_local_root_scan_proof(file, allow_reconciled=True)
         ready = (proof is not None and proof[1] == wait.scan_floor[0] and proof[2] >= wait.scan_floor[1] and
@@ -5850,66 +4430,8 @@ class Controller:
         if deadline is InitialScanWait.READY:
             return True
         if deadline is not InitialScanWait.PENDING:
-            self.__settle_initial_rescan_deadline(intent, deadline)
+            self._queue_retries().settle_deadline(intent, deadline)
         return False
-
-    def __prepare_deferred_queue_retries(self) -> DeferredQueueRetries:
-        """Put only ready intents back into the normal command flow."""
-        retries = DeferredQueueRetries(self.__deferred_queue_intents, self.__command_queue)
-        for intent in retries:
-            if intent.file_id in getattr(self, "_Controller__folder_writes", ()):
-                continue
-            if intent.stop_requested:
-                # Restoration may complete on a later turn, but this intent
-                # is terminal for Queue admission and must never re-enqueue.
-                stop = intent.stop_settlement
-                if stop is not None and stop.expired(time.monotonic()):
-                    stop.settle(self.logger, False, "Queue stop is waiting for collision cleanup", 409)
-                reason, error_code = intent.queue_failure
-                if self.__retire_deferred_queue_intent(
-                        intent, "stopped" if stop is not None else reason, error_code,
-                ) is DeferredQueueRetirement.RETIRED:
-                    self.__finish_deferred_stop(intent)
-                continue
-            try:
-                deferred_file = resolve_scoped_model_file(
-                    self.__model, model_scope_id(intent.path_pair_id), intent.file_id, require_unique=True,
-                )
-            except ModelPageCursorError:
-                self.__retire_deferred_queue_intent(intent, "file_missing", 404, reply=True)
-                continue
-            if retries.stop_queued(intent):
-                continue
-            try:
-                if self.__is_explicitly_stopped(deferred_file.full_path, intent.path_pair_id) and \
-                        not intent.stop_marker_at_defer:
-                    self.__retire_deferred_queue_intent(intent, "stopped", reply=True)
-                    continue
-            except Exception:
-                self.__retire_deferred_queue_intent(intent, "stop_state_unknown", reply=True)
-                continue
-            handoff, phase = None, intent.phase
-            if intent.staging_scan_wait is not None:
-                if not self.__staging_queue_scan_ready(intent, deferred_file):
-                    continue
-            elif phase in ("initial_rescan", "rescan"):
-                handoff = self.__queue_scoped_rescan_handoff(
-                    intent, deferred_file, allow_recoverable_local_root_proof=phase == "rescan", advance=True,
-                )
-                if handoff is None:
-                    continue
-            elif phase == "collision" and self._collisions.waiting_for_queue(intent):
-                self.__record_deferred_queue_wait(intent, {"reason": "comparison_pending", "proof": "unknown"})
-                continue
-
-            if retries.ready(intent, phase, handoff):
-                self._record_authority_handoff_breadcrumb(
-                    intent.file_id,
-                    event="intent_reenqueued",
-                    side="local" if intent.staging_scan_wait is not None else "both",
-                    outcome="reenqueued",
-                )
-        return retries
 
     def __queue_collision_remote(self, root: str, pair_id: str | None) -> tuple[ScanToken | None, str | None]:
         if pair_id not in getattr(self, "_Controller__reconciled_remote_path_pair_ids", ()):
@@ -5925,134 +4447,14 @@ class Controller:
         fingerprint = accepted[1] if accepted is not None and accepted[0] is self.__model_builder.get_remote_source_root(file_id) else None
         return token, fingerprint
 
-    def __queue_collision_leaf_batch(
-            self, file: ModelFile, intent: DeferredQueueIntent,
-    ) -> tuple[QueueCollisionOutcome, str, DeferredQueueIntent | None]:
-        """Advance one native comparison under the Controller's claim and scan fences."""
-        trace = intent.collision_claim_failure or CollisionLeafTrace()
-        outcome = partial(self.__queue_collision_result, file.file_id, intent.command, intent, trace=trace)
-
-        try:
-            if intent.file_id != file.file_id or intent.path_pair_id != file.path_pair_id:
-                return outcome("reject", "collision_claim_identity_unknown")
-            if intent.collision_terminal_reason is not None:
-                return outcome("reject", intent.collision_terminal_reason)
-            if intent.collision_claim_failure is not None:
-                return outcome("reject", "collision_preflight_error")
-            trace.gate = "root_resolution"
-            resolved = self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id)
-            if resolved is None:
-                return outcome("reject", "collision_claim_identity_unknown")
-            staging_root, final_root, source_root, destination_root = resolved
-            if self._collisions.io_overlaps(source_root, destination_root):
-                return outcome("reject", "collision_claim_identity_unknown")
-            trace.gate = "safe_roots"
-            if file.is_dir and (not directory_merge.safe_existing_directory(source_root) or
-                                not directory_merge.safe_existing_directory(destination_root)):
-                return outcome("reject", "collision_not_terminalizable")
-            trace.gate = "authority"
-            authority = getattr(self, "_Controller__reconciled_remote_path_pair_ids", None)
-            root_name = file.full_path.replace("\\", "/").split("/", 1)[0]
-            token, fingerprint = self.__queue_collision_remote(root_name, file.path_pair_id)
-            generation = getattr(self.__local_scan_process, "generation", None)
-            if not isinstance(authority, set) or token is None or type(generation) is not int:
-                return outcome("reject", "collision_authority_unknown")
-            readers = CollisionLeafReaders.bind(
-                self.__model_builder, resolved, authority, file.file_id, file.full_path, file.path_pair_id,
-            )
-            inventory = partial(self.__model_builder.get_staging_collision_relative_paths, file.file_id) if file.is_dir else None
-            batch, leaf, claim = self._collisions.queue_leaf(intent, readers, token, inventory, _COLLISION_CLAIM_SCAN_LIMIT,
-                                                           trace, fingerprint=fingerprint)
-            if leaf is None:
-                trace.gate = "scoped_rescan"
-                batch.request_successor(lambda: self.__queue_scoped_rescan(intent))
-                return outcome("deferred", "collision_equal_scoped_rescan")
-            source, destination = leaf.paths
-            tracker = _MoveMutationTracker(file.file_id, getattr(self.__context, "breadcrumb_trace", None))
-            lifecycle = getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file.file_id, 0)
-            if claim is not None:
-                trace.gate = "settlement"
-                invalidation = self.__updater.begin_final_move_local_root_invalidation(root_name, file.path_pair_id, generation)
-                if type(invalidation) is not int:
-                    return outcome("reject", "collision_authority_unknown")
-                scope = QueueCollisionTerminal(
-                    intent=intent, root=root_name, pair_id=intent.path_pair_id, scanner=self.__local_scan_process,
-                    invalidation=invalidation, lifecycle=lifecycle, batch=batch, index=batch.index, tracker=tracker,
-                )
-                if not self.__start_collision_terminal(claim, scope):
-                    self.__updater.finish_final_move_local_root_invalidation(root_name, file.path_pair_id, invalidation, False)
-            else:
-                trace.gate = "claim"
-                owner = CollisionPreparation(
-                    intent, root_name, source, destination, leaf.source, leaf.destination, self._collisions.epoch,
-                    lifecycle, token, None, tracker, replace(trace, claim=trace.claim.copy()),
-                    queue_mount_roots=batch.mounts_before_first_claim, queue_name=file.full_path,
-                )
-                self.__prepare_collision_claim(owner, staging_root, final_root)
-            return outcome("deferred", "comparison_pending")
-        except CollisionRefusal as refusal:
-            return outcome("reject", str(refusal))
-        except Exception as error:
-            trace.record_failure(error)
-            self.logger.warning("Queue leaf collision preflight failed")
-            return outcome("reject", "collision_preflight_error")
-
-    def __queue_collision_preflight(
-            self, file: ModelFile, command: "Controller.Command",
-            intent: Optional[DeferredQueueIntent],
-            *, collision: QueueCollisionObservation | None = None,
-    ) -> QueueCollisionCheck:
-        """Settle a stopped-root collision before exclusions or LFTP."""
-        def read_scan(current: DeferredQueueIntent) -> InitialScanHandoff | None:
-            if current.phase == "initial_rescan":
-                # Only a joined command handoff can carry an initial scan reservation into launch.
-                return self.__queue_scoped_rescan_handoff(current)
-            return self.__queue_scoped_rescan_handoff(current, file, allow_recoverable_local_root_proof=True)
-
-        route, reason, intent, collision, successor = self._collisions.queue_preflight(
-            file, command, intent, self.__model_builder, collision, intents=self.__deferred_queue_intents,
-            resolve_paths=self.__resolve_safe_final_move_paths,
-            read_stop=self.__is_explicitly_stopped,
-            read_joined_scan=read_scan,
+    def _queue_collision_admission(self) -> QueueCollisionAdmission:
+        return QueueCollisionAdmission(
+            self._collisions, self._queue_retries(), self.__model_builder, self.__local_scan_process, self.__updater,
+            getattr(self, "_Controller__reconciled_remote_path_pair_ids", None), self.__transfer_lifecycle_epochs,
+            Controller.__queue_trace(self), self.logger, self.__resolve_safe_final_move_paths,
+            self.__queue_collision_remote, self.__start_collision_terminal, self.__prepare_collision_claim,
+            getattr(self.__context, "breadcrumb_trace", None),
         )
-        if successor is not None:
-            try:
-                resolved = self.__resolve_safe_final_move_paths(file.full_path, file.path_pair_id)
-                if resolved is None:
-                    return QueueCollisionCheck("reject", "collision_authority_stale", intent, collision)
-                token, fingerprint = self.__queue_collision_remote(file.full_path.replace("\\", "/").split("/", 1)[0],
-                                                                   file.path_pair_id)
-                successor.prove_successor(CollisionLeafReaders.bind(
-                    self.__model_builder, resolved, self.__reconciled_remote_path_pair_ids, file.file_id,
-                    file.full_path, file.path_pair_id,
-                ), token, fingerprint)
-            except Exception:
-                return QueueCollisionCheck("reject", "collision_authority_stale", intent, collision)
-        if route in ("reject", "deferred"):
-            return QueueCollisionCheck(route, reason, intent, collision)
-        if route == "clear":
-            return QueueCollisionCheck(*self.__queue_collision_result(file.file_id, command, intent, route, reason), collision)
-        assert intent is not None
-        if route == "wait":
-            intent.phase = "collision"
-            return QueueCollisionCheck(*self.__queue_collision_result(file.file_id, command, intent, "deferred", reason), collision)
-        if route == "rescan":
-            if self.__queue_scoped_rescan(intent):
-                return QueueCollisionCheck("deferred", reason, intent, collision)
-            return QueueCollisionCheck("reject", "scoped_rescan_request_failed", intent, collision)
-        return QueueCollisionCheck(*self.__queue_collision_leaf_batch(file, intent), collision)
-
-    def __queue_collision_result(self, file_id: str, command: Command, intent: DeferredQueueIntent | None,
-                                 action: QueueCollisionOutcome, reason: str, *, trace: CollisionLeafTrace | None = None,
-                                 ) -> tuple[QueueCollisionOutcome, str, DeferredQueueIntent | None]:
-        with suppress(Exception):
-            origin = "auto_queue" if getattr(command, "origin", "manual") == "auto_queue" else "manual"
-            outcome = "rejected" if action == "reject" else action
-            self.__record_queue_readiness_trace(file_id, "queue_preflight_outcome", lambda: (
-                trace.details(origin, outcome, reason) if trace is not None else
-                readiness_fields("preflight", origin=origin, outcome=outcome, reason=reason)
-            ))
-        return action, reason, intent
 
     def __set_active_scanner_files(
         self, active_files: list[tuple[str, Optional[str], Optional[str]]]
@@ -6160,153 +4562,82 @@ class Controller:
             for status in self._lftp_status.rows or ()
         )
 
+    def __stop_paths(self, file: ModelFile) -> tuple[str | None, str | None, str | None]:
+        pair_id = file.path_pair_id
+        pair = self.__get_path_pair(pair_id)
+        stage = self._placement_paths.stage(pair_id if pair else None)
+        if pair is None:
+            return stage, None, None
+        assert pair_id is not None
+        remote, local = paired_stop_paths(
+            transfer_relative_path(file), pair.remote_path,
+            self.__path_pair_staging_paths.get(pair_id, pair.local_path),
+        )
+        return stage, remote, local
+
     def __process_stop_command(
             self, command: Command, file: ModelFile,
-            stopped_queue_ids: set[str], fail: Callable[[Command, str, int, ModelFile], None],
+            stopped_queue_ids: set[str], fail: CommandReject,
     ) -> None:
         file_id = file.file_id
         deferred = self.__deferred_queue_intents.get(file_id)
-        existing = StopSettlement.pending_for(
-            file_id, self.__lftp_owner.operations(), self.__pending_queues,
-            deferred.stop_settlement if deferred is not None else None,
-        )
-        accepted, rejected = StopSettlement.admit_callbacks(command.callbacks, existing)
-        StopSettlement.notify(rejected, self.logger, False, "Stop is already pending; retry later", 503)
-        if accepted is None:
+        pending = self.__pending_queues
+        if not StopSettlement.join_pending(
+                command, file_id, self.__lftp_owner.operations(), pending,
+                deferred.stop_settlement if deferred is not None else None, self.logger,
+        ):
             return
-        command.callbacks = accepted
-
         completion = self.__has_pending_completion_transaction(file_id)
-        predecessor = self.__pending_queues.get(file_id)
-        folder = self.__folder_resume_for(file)
-        marker_before = file_id in self.__persist.stopped_file_names
-        route = plan_stop(
-            file,
-            pending_dispatch=predecessor is not None,
-            deferred_queue=deferred is not None,
-            pending_completion=completion,
-            retry_stopped=marker_before,
-            active_scan_ready=file_id in self._active_demand.ready,
-            deletion_pending=lambda: self.__has_pending_delete_local_command(file_id),
-            idle_proven=self.__stop_idle_is_proven,
-            saved_startup=partial(self.__has_pending_saved_folder_stop, file_id, folder),
-        )
-        if isinstance(route, StopRefusal):
-            fail(command, route.value.format(command.filename), 409, file)
-            return
-        observed_stage = remote = local = None
-        if route is StopRoute.TRANSFER:
-            pair_id = file.path_pair_id
-            pair = self.__get_path_pair(pair_id)
-            observed_stage = self.__get_staging_path(pair_id if pair else None)
-            if pair is not None:
-                assert pair_id is not None
-                try:
-                    remote, local = paired_stop_paths(
-                        self.__canonical_relative_transfer_path(file), pair.remote_path,
-                        self.__path_pair_staging_paths.get(pair_id, pair.local_path),
-                    )
-                except LftpError as error:
-                    fail(command, f"Transfer backend error: {error}", 500, file)
-                    return
+        predecessor, folder = pending.get(file_id), self.__folder_resume_for(file)
+        markers = self.__persist.stopped_file_names
         target = getattr(self, "_Controller__persist_controller_path", None)
-        launch = StopLaunch(command, file, route, StopAdmission(
-            marker_before, folder,
-            predecessor_sequence=predecessor.operation_sequence if folder and target is not None and predecessor else None,
-        ), deferred=deferred, completion=completion, observed_stage=observed_stage, remote_path=remote, local_path=local)
-        if target is not None and (edit := launch.restart_revocation()) is not None:
-            if not self.__schedule_folder_write(launch, target, edit):
-                fail(command, *_FOLDER_WRITE_FAILED, file)
-            return
-        self.__finish_stop_launch(launch, stopped_queue_ids, fail)
+        launch = StopLaunch.admit(
+            command, file, StopAdmission(
+                file_id in markers, folder,
+                predecessor_sequence=predecessor.operation_sequence if folder and target is not None and predecessor else None,
+            ), deferred, completion=completion, pending_dispatch=predecessor is not None,
+            active_scan_ready=file_id in self._active_demand.ready,
+            deletion_pending=partial(self.__has_pending_delete_local_command, file_id), idle_proven=self.__stop_idle_is_proven,
+            saved_startup=partial(self.__has_pending_saved_folder_stop, file_id, folder), paths=partial(self.__stop_paths, file),
+        )
+        if isinstance(launch, CommandReply):
+            assert launch.error is not None
+            fail(command, launch.error, launch.status, file)
+        else:
+            edit = launch.restart_revocation()
+            if target is not None and edit is not None:
+                if not self.__schedule_folder_write(launch, target, edit):
+                    fail(command, *_FOLDER_WRITE_FAILED, file)
+            else:
+                self.__finish_stop_launch(launch, stopped_queue_ids, fail)
 
     def __finish_stop_launch(
             self, launch: StopLaunch,
             stopped_queue_ids: set[str], fail: Callable[[Command, str, int, ModelFile], None],
     ) -> None:
-        command, file, route = launch.command, launch.file, launch.route
-        file_id = file.file_id
-        lifecycle_before = None
-        if route is StopRoute.TRANSFER:
-            lifecycle_before = self._download_starts.snapshot(file_id)
-            with suppress(Exception):
-                self.__observe_stop_boundary(
-                    "stop", file_id, file.name, file.path_pair_id, file.is_dir, getattr(file.state, "name", file.state),
-                    launch.observed_stage, launch.admission.marker_before,
-                )
-        edit = launch.restart_revocation()
-        if edit is not None and not self.__write_folder_resume_intent(edit.file_id, edit.identity, stopped_id=file_id):
-            fail(command, *_FOLDER_WRITE_FAILED, file)
-            return
-        stop = launch.claim(
-            file_id, self.__pending_queues, self._download_starts, self.__persist.stopped_file_names,
-            stopped_queue_ids, lifecycle_before,
-        )
-        admission = stop.admission
-        if route is StopRoute.DEFERRED_QUEUE:
-            # This Stop owns the marker without advancing the transfer epoch.
+        file_id = launch.file.file_id
+
+        def preserve_marker(selected: str) -> None:
             with self.__command_state_lock():
-                self.__command_processes.preserve_stop_marker(file_id)
-            deferred = launch.wait_for_cleanup(
-                stop, time.monotonic(), getattr(self, "_Controller__path_pair_refresh_generation", None),
-                getattr(self, "_Controller__transfer_lifecycle_epochs", {}).get(file_id, 0),
-            )
-            retirement = self.__retire_deferred_queue_intent(deferred, "stopped")
-            if retirement is DeferredQueueRetirement.BLOCKED:
-                stop.take_callbacks()
-                fail(command, "Queue stop is waiting for collision cleanup", 409, file)
-                return
-            launch.record_dispatch(self.__record_command_breadcrumb)
-            if retirement is DeferredQueueRetirement.RETIRED:
-                self.__finish_deferred_stop(deferred, (command, file))
-            return
+                self.__command_processes.preserve_stop_marker(selected)
 
-        waiting = False
-        if route is StopRoute.TRANSFER:
-            sequence = self.__pending_queues.next_sequence(file_id)
-            submit = (partial(self.__submit_lftp_operation, "stop", file_id=file_id, operation_sequence=sequence)
-                      if self.__uses_async_lftp_owner() else None)
-            dispatch = launch.dispatch_kill(self.__lftp, stop, submit)
-            if dispatch.error is not None:
-                failure = dispatch.error, dispatch.status
-                restore = StopRestore.prepare(file_id, sequence, stop, admission, failure, launch)
-                restoring = restore is not None and self.__park_stop_restore(restore)
-                self.__rollback_stop_admission(
-                    file_id, replace(admission, folder_resume=None) if restoring else admission,
-                    backend_outcome=dispatch.outcome, rejection_reason=dispatch.reason,
-                    sequence=sequence, poll_correlation=dispatch.poll_correlation,
-                )
-                if not restoring:
-                    stop.take_callbacks()
-                    fail(command, *failure, file)
-                return
-            waiting = dispatch.outcome == "pending"
-            stop_trace.transition(self.__context,
-                file_id, source="stop", marker_before=admission.marker_before, marker_after=True,
-                backend_outcome=dispatch.outcome, marker_observed=True, operation_sequence=sequence,
-                message="transfer_stop_marker_transition", stop_poll_correlation=dispatch.poll_correlation,
-            )
-        elif route is StopRoute.PENDING_COMPLETION:
-            self.__consume_pending_completion_transaction(file_id)
-        self.__advance_transfer_lifecycle(file_id, explicit_stop=route is not StopRoute.PENDING_COMPLETION)
-        if route is StopRoute.SAVED_STARTUP:
-            self.__retire_startup_folder_presentation(file_id)
-        else:
-            self._lftp_status.refresh_at()
-        if route is StopRoute.PENDING_COMPLETION:
-            stop_trace.transition(self.__context,
-                file_id, source="stop", marker_before=admission.marker_before, marker_after=True,
-                backend_outcome="success", marker_observed=True, rejection_reason="none",
-                message="transfer_stop_pending_completion",
-            )
-        elif route is StopRoute.TRANSFER:
-            launch.record_dispatch(self.__record_command_breadcrumb)
-        if waiting:
-            self.__validate_worker.control_process.clear(file_id)
-        else:
-            self.__finish_stop_success(file_id, stop.take_callbacks() or [], (command, file),
-                                       None if route is StopRoute.TRANSFER else route.value)
-
+        StopCommands(
+            self.__pending_queues, self._download_starts, self.__persist.stopped_file_names, self._queue_retries(),
+            self._lftp_status, getattr(self, "_Controller__path_pair_refresh_generation", None),
+            getattr(self, "_Controller__transfer_lifecycle_epochs", {}), self.__context, self.logger,
+        ).finish(
+            launch, stopped_queue_ids, fail, backend=self.__lftp,
+            submit=lambda sequence: partial(self.__submit_lftp_operation, "stop", file_id=file_id, operation_sequence=sequence)
+            if self.__uses_async_lftp_owner() else None,
+            write_revocation=lambda edit, selected: self.__write_folder_resume_intent(edit.file_id, edit.identity, stopped_id=selected),
+            preserve_marker=preserve_marker, finish_deferred=self.__finish_deferred_stop,
+            park_restore=self.__park_stop_restore, rollback=self.__rollback_stop_admission,
+            consume_completion=self.__consume_pending_completion_transaction,
+            advance=lambda selected, explicit: self.__advance_transfer_lifecycle(selected, explicit_stop=explicit),
+            retire_startup=self.__retire_startup_folder_presentation,
+            clear_validation=self._auxiliary.validate.control_process.clear,
+            record=self.__record_command_breadcrumb, observe_stop=self.__observe_stop_boundary,
+        )
 
     def __rollback_delete_stop(self, owner: CommandProcess) -> None:
         with self.__persist.state_transaction():
@@ -6320,129 +4651,61 @@ class Controller:
         else:
             force_scan_with_caller(self.__local_scan_process, pair_id, caller="delete_local")
 
-    def __launch_delete_worker(
-            self, command: Command, file: ModelFile, deferred_commands: list[Command],
-            fail: Callable[[Command, str, int, ModelFile], None], proof: LocalDeleteProof | None,
-    ) -> None:
-        local = command.action == Controller.Command.Action.DELETE_LOCAL
-        if command.action not in DELETE_ACTIONS or local != (proof is not None):
-            fail(command, "Delete target could not be verified", 409, file)
+    def __launch_delete_worker(self, delete: DeleteCommand, proof: LocalDeleteProof | None) -> None:
+        file = delete.file
+        if not delete.reserve_worker(proof, partial(self.__cancel_folder_resume_for, file), self.__advance_transfer_lifecycle):
             return
-        file_id, auto_purge = file.file_id, command.auto_purge
-        if self.__command_processes.defer_delete_worker(
-                command, deferred_commands, self.__command_state_lock(), logger=self.logger, physical_file_id=file_id,
-        ):
-            return
-        if auto_purge is None:
-            if not self.__cancel_folder_resume_for(file):
-                fail(command, "Folder restart intent could not be revoked", 503, file)
-                return
-            # Reject later commands using authority from before this Delete.
-            self.__advance_transfer_lifecycle(file_id)
         if proof is not None:
             target = proof
-            mode = proof.plan.mode.value
-            post_callback = (auto_purge.rescan if auto_purge is not None
-                             else partial(self.__rescan_after_delete_local, file.path_pair_id))
+            purge = delete.command.auto_purge
+            rescan = purge.rescan if purge is not None else partial(self.__rescan_after_delete_local, file.path_pair_id)
         else:
             config = self.__context.config.lftp
+            pair = self.__get_path_pair(file.path_pair_id)
             target = partial(
                 DeleteRemoteProcess,
                 remote_address=runtime_str_or_default(config.remote_address, ""),
                 remote_username=runtime_str_or_default(config.remote_username, ""),
                 remote_password=self.__ssh_password,
                 remote_port=runtime_int_or_default(config.remote_port, 22),
-                remote_path=pair.remote_path if (pair := self.__get_path_pair(file.path_pair_id)) else self.__legacy_remote_path,
-                file_name=self.__canonical_relative_transfer_path(file),
+                remote_path=pair.remote_path if pair else self.__legacy_remote_path,
+                file_name=transfer_relative_path(file),
             )
-            mode, post_callback = "delete_remote_process", self.__remote_scan_process.force_scan
-        mark_stopped = local and auto_purge is None
-        stop_epoch = None
-        if mark_stopped and file_id not in self.__persist.stopped_file_names:
-            stop_epoch = self.__transfer_lifecycle_epochs.get(file_id)
-        owner = self.__command_processes.launch(
-            command, file, target, post_callback, self.__mp_logger, self.__command_state_lock(),
-            provisional_stop_epoch=stop_epoch,
+            rescan = self.__remote_scan_process.force_scan
+        delete.start_worker(
+            target, post_callback=rescan, logger=self.__mp_logger, markers=self.__persist.stopped_file_names,
+            lifecycle=self.__transfer_lifecycle_epochs.get, clear_validation=self._auxiliary.validate.control_process.clear,
+            record=self.__record_command_breadcrumb,
         )
-        if owner is None:
-            return
-        if mark_stopped:
-            self.__persist.stopped_file_names.add(file_id)
-        if mark_stopped or not local:
-            self.__validate_worker.control_process.clear(file_id)
-        details: dict[str, object] = {"command": command.action.name, "mode": mode, "await_completion": local}
-        details.update(owner.result_fields())
-        self.__record_command_breadcrumb(command=command, message="command_dispatched", details=details, file=file)
 
-    def __process_delete_local(
-            self, command: Command, file: ModelFile, deferred_commands: list[Command],
-            fail: Callable[[Command, str, int, ModelFile], None],
-    ) -> None:
-        file_id = file.file_id
-        auto_purge = command.auto_purge
+    def __process_delete_local(self, delete: DeleteCommand) -> None:
+        command, file = delete.command, delete.file
+        file_id, auto_purge = file.file_id, command.auto_purge
         if auto_purge is not None:
             pair = self.__get_path_pair(file.path_pair_id)
-            if (not self.__auto_purge_eligible(file) or file.local_modified_timestamp != auto_purge.modified_at
-                    or file.path_pair_id != auto_purge.pair
-                    or self.__path_pair_refresh_requested or command.lifecycle_token != self.remote_delete_lifecycle_token(file)
-                    or (file.path_pair_id is not None and (pair is None or not getattr(pair, "enabled", True)))):
-                fail(command, "Auto-purge no longer has current local and remote authority", 409, file)
-                return
-            remote_covered = (
-                self.__last_remote_reconciliation_healthy if file.path_pair_id is None
-                else file.path_pair_id in self.__reconciled_remote_path_pair_ids
-            )
-            if not remote_covered:
-                self._auto_purge.defer(file.path_pair_id, file_id)
-                fail(command, "Auto-purge is waiting for remote reconciliation", 409, file)
+            if not delete.verify_auto_purge(
+                    eligible=self.__auto_purge_eligible(file), refreshing=self.__path_pair_refresh_requested,
+                    enabled=file.path_pair_id is None or (pair is not None and getattr(pair, "enabled", True)),
+                    lifecycle_current=lambda: command.lifecycle_token == self.remote_delete_lifecycle_token(file),
+                    remote_covered=lambda: (self.__last_remote_reconciliation_healthy if file.path_pair_id is None
+                                            else file.path_pair_id in self.__reconciled_remote_path_pair_ids),
+                    defer=self._auto_purge.defer,
+            ):
                 return
         busy = self.__local_delete_overlaps_transfer(file)
         completion = not busy and self.__has_pending_completion_transaction(file_id)
-        if auto_purge is not None:
-            busy = busy or completion or file_id in self._pair_work.extracting or file_id in self._pair_work.validating
-        if busy:
-            fail(command, "Transfer is still pending or active; Delete Local was rejected", 409, file)
+        if not delete.verify_local(
+                busy=busy, completion=completion,
+                auxiliary=file_id in self._pair_work.extracting or file_id in self._pair_work.validating,
+        ):
             return
-        if not completion and file.state not in (*_DELETE_READY_STATES, ModelFile.State.MOVE_FAILED):
-            fail(command, f"Local file '{command.filename}' cannot be deleted in state {file.state}", 409, file)
-            return
-        if self._has_active_command_for_file(file_id, command.action):
-            self.__defer_delete_command(command, deferred_commands)
-            return
-
-        # A collision claim can own Stage under its private name until cleanup settles.
-        try:
-            collision = local_delete_collision(
-                self._collisions, colliding=self._has_active_collision_comparison(file.full_path, file.path_pair_id),
-                can_cancel=auto_purge is None,
-            )
-        except (LftpError, OSError) as error:
-            fail(command, str(error), 409, file)
-            return
-        if collision != "ready":
-            if collision == "waiting":
-                self.__defer_delete_command(command, deferred_commands)
-            else:
-                fail(command, "Local file is still being compared; Delete Local was rejected", 409, file)
-            return
-
-        try:
-            scope = self.__local_delete_scope(file)
-            proof = self.__command_processes.prepare_local_delete(
-                command, file_id, self.__command_state_lock(), deferred_commands, scope,
-                self.__transfer_lifecycle_epochs.get(file_id, 0), logger=self.logger,
-            )
-        except CancelledError:
-            CommandProcess.notify_unstarted(tuple(command.callbacks))
-            return
-        except (LftpError, OSError) as error:
-            fail(command, str(error), 409, file)
-            return
-
+        proof = delete.prepare_local(
+            self._collisions, partial(self._has_active_command_for_file, file_id, command.action),
+            partial(self._has_active_collision_comparison, file.full_path, file.path_pair_id),
+            partial(self.__local_delete_scope, file), lambda: self.__transfer_lifecycle_epochs.get(file_id, 0),
+            partial(self.__absent_move_failure_repair_blocker, file),
+        )
         if proof is None:
-            return
-        if (failure := proof.refusal(command.filename, partial(self.__absent_move_failure_repair_blocker, file))) is not None:
-            fail(command, *failure, file)
             return
         if proof.plan.mode is LocalDeleteMode.METADATA_REPAIR:
             folder = self.__folder_resume_for(file)
@@ -6452,50 +4715,23 @@ class Controller:
                 authority_current=self._placement_fence(repair_scope).is_current, logger=self.logger,
             )
             if failure is not None:
-                fail(command, *failure, file)
+                delete.refuse(*failure)
                 return
             if folder is not None:
                 self.__retire_startup_folder_presentation(folder[0])
             self.__persist.stopped_file_names.add(file_id)
-            self.__validate_worker.control_process.clear(file_id)
+            self._auxiliary.validate.control_process.clear(file_id)
             self.__complete_delete_local_lifecycle(file_id, file.path_pair_id, file.name)
-            with self.__command_state_lock():
-                self.__command_processes.admissions.release(command)
-            CommandReply().notify(command)
-            self.__record_command_breadcrumb(
-                command=command, message="command_finished",
-                details={"command": "DELETE_LOCAL", "mode": proof.plan.mode.value, "lifecycle_phase": "dispatch",
-                         "completion": "completed", "invalidated_ancestor_count": 0},
-                file=file,
-            )
+            delete.complete_metadata(proof.plan.mode.value, self.__record_command_breadcrumb)
             return
+        self.__launch_delete_worker(delete, proof)
 
-        self.__launch_delete_worker(command, file, deferred_commands, fail, proof)
-
-    def __process_delete_remote(
-            self, command: Command, file: ModelFile, deferred_commands: list[Command],
-            fail: Callable[[Command, str, int, ModelFile], None],
-    ) -> None:
-        with self.__command_state_lock():
-            origin, token = command.origin, command.lifecycle_token
-        if origin == "auto_queue" and (
-                token != self.remote_delete_lifecycle_token(file)
-                or not self.is_remote_delete_eligible(file)
+    def __process_delete_remote(self, delete: DeleteCommand) -> None:
+        file = delete.file
+        if delete.verify_remote(
+                lambda token: token == self.remote_delete_lifecycle_token(file) and self.is_remote_delete_eligible(file),
         ):
-            with self.__command_state_lock():
-                refused = self.__command_processes.admissions.refuse_auto_queue(command)
-            if refused:
-                fail(command, "Auto-queue remote delete no longer has current lifecycle authority", 409, file)
-                return
-        if file.state not in (*_DELETE_READY_STATES, ModelFile.State.DELETED):
-            fail(command, f"Remote file '{command.filename}' cannot be deleted in state {file.state}", 409, file)
-            return
-        if file.remote_size is None:
-            fail(command, f"File '{command.filename}' does not exist remotely", 404, file)
-            return
-
-        self.__launch_delete_worker(command, file, deferred_commands, fail, proof=None)
-
+            self.__launch_delete_worker(delete, proof=None)
 
     def __process_commands(self, terminal_deliveries: list[Callable[[], None]] | None = None):
         """Fence every dequeued command until this drain has finished."""
@@ -6505,111 +4741,46 @@ class Controller:
         with terminal_replies(self.logger, terminal_deliveries) as deliveries, self.__work_state_lock:
             work_lock_acquired_ns = command_trace.now_ns()
             drain = CommandDrain(self.__command_queue, self.__command_state_lock(),
-                                 self.__command_processes.admissions, self.__auxiliary_starts,
+                                 self.__command_processes.admissions, self._auxiliary.starts,
                                  self.__find_command_model_file, lambda: self.__model.structure_generation,
                                  self._pair_work, self._collisions,
                                  self.__command_placement_blocked, self._has_active_collision_comparison,
                                  getattr(self, "_Controller__folder_writes", None))
-            try:
-                self.__settle_collision_preparation()
-                self.__harvest_collision_settlement()
-                updater = getattr(self, "_Controller__updater", None)
-                if isinstance(updater, ModelUpdater):
-                    for command, result in updater.startup_stage_reads.advance_folders(self.wake_process):
-                        command.saved_folder_result = result
-                        self.__command_queue.put(command)
-                self.__process_commands_impl(drain, deliveries, work_lock_attempt_ns, work_lock_acquired_ns)
-            finally:
-                drain.finish()
+            retry = self.__retry_moves
+            CommandTurn(drain, self._queue_retries(), self.__pending_queues, self.__child_resumes,
+                        retry, self.__record_command_breadcrumb).execute(
+                deliveries, (work_lock_attempt_ns, work_lock_acquired_ns),
+                runtime_error=lambda: self.__path_pair_runtime_error, retire_startup=self.__retire_startup_folder_presentation,
+                resume_folders=self.__resume_command_writes, reconcile_pending=self.__reconcile_queue_dispatch_pending,
+                retry_ready=partial(retry.dequeued, census_current=self.__retry_move_census_current),
+                resume_retries=lambda: retry.continuations(
+                    self._move_attempts.manual(), self.__retry_move_census_current, self._take_root_copy_ready_signal,
+                    status_pending=self.__lftp_owner.status_future is not None,
+                ),
+                refresh_pending=lambda: self.__has_pending_folder_write_admission() and (
+                    self.__path_pair_refresh_requested or self._transfer_settings.requested
+                ), supersede_copy=self._move_attempts.supersede, record_ingress=self.record_queue_ingress_phase,
+                dispatch=self.__dispatch_selected_command, join_proofs=self.__join_command_proofs,
+            )
 
-    @staticmethod
-    def __auxiliary_unavailable(command: Command) -> str:
-        return f"{command.action.name.capitalize()} worker unavailable"
+    def __join_command_proofs(self) -> None:
+        self.__settle_collision_preparation()
+        self.__harvest_collision_settlement()
+        updater = getattr(self, "_Controller__updater", None)
+        if isinstance(updater, ModelUpdater):
+            for command, result in updater.startup_stage_reads.advance_folders(self.wake_process):
+                command.saved_folder_result = result
+                self.__command_queue.put(command)
 
-    def __trace_extract_command(self, message: str, file: ModelFile, traced: bool = False, **details: object) -> None:
-        self.__temp_diag(
-            message, file_id=file.file_id, file_name=file.name, state=getattr(file.state, "name", file.state), **details,
+    def __resume_command_writes(
+            self, file_ids: set[str], stopped: set[str], deliveries: list[Callable[[], None]], fail: CommandReject,
+    ) -> None:
+        self._folder_commands().resume(
+            file_ids, stopped, deliveries, fail, current=self.__folder_write_current,
+            retire_presentation=self.__retire_startup_folder_presentation, finish_queue=self.__finish_queue_launch,
+            finish_stop=self.__finish_stop_launch, accepted=self.__reply_to_accepted_queue,
+            native_failure=self.__defer_native_directory_reply,
         )
-        if traced:
-            self.__archive_trace.file_event(message, file, **details)
-
-    def __dispatch_auxiliary_command(
-            self, command: Command, file: ModelFile, fail: Callable[[Command, str, int, ModelFile | None], None],
-    ) -> bool:
-        extracting = command.action == Controller.Command.Action.EXTRACT
-        if extracting:
-            self.__trace_extract_command(
-                "extract_command_evaluating", file, local_size=file.local_size, remote_size=file.remote_size,
-            )
-            traced = self.__archive_trace.matches(file.name, file.file_id)
-        else:
-            traced = False
-
-        if (error := auxiliary_preflight(file, command.filename, extracting=extracting)) is not None:
-            message, status, reason = error
-            if extracting:
-                self.__trace_extract_command("extract_command_blocked", file, traced, reason=reason)
-            fail(command, message, status, file)
-            return False
-
-        timeout = self.__AUXILIARY_START_TIMEOUT_IN_SECS
-        if extracting:
-            self.__trace_extract_command("extract_command_queued", file, traced)
-            try:
-                request = self.__build_extract_request(file)
-            except Exception:
-                self.logger.warning("Extract worker dispatch failed for %s", file.file_id, exc_info=True)
-                fail(command, self.__auxiliary_unavailable(command), 500, file)
-                return False
-            if request is None:
-                fail(command, f"Path pair '{file.path_pair_id}' is unavailable for extraction", 404, file)
-                return False
-            outcome = self.__auxiliary_starts.offer(
-                command, file, self.__extract_worker, self._pair_work.extracting,
-                lambda process: process.extract(request, flow_id=command.flow_id), timeout=timeout,
-            )
-        else:
-            outcome = self.__auxiliary_starts.offer(
-                command, file, self.__validate_worker, self._pair_work.validating,
-                lambda process: process.validate(file), timeout=timeout,
-            )
-
-        if outcome is None:
-            return False
-        if outcome is not AuxiliaryDispatchStatus.DISPATCHED:
-            fail(command, self.__auxiliary_unavailable(command), outcome.value, file)
-            return False
-        if extracting:
-            self.__trace_extract_command("extract_command_dispatched", file)
-        self.__record_command_breadcrumb(
-            command=command, message="command_dispatched",
-            details={"command": command.action.name, "mode": f"{command.action.name.lower()}_process_queue"}, file=file,
-        )
-        return True
-
-    def __queue_stop_state(
-            self, command: Command, file: ModelFile, deferred_queue_intent: DeferredQueueIntent | None,
-            fail: Callable[[Command, str, int, ModelFile | None], None], *, final: bool = False,
-    ) -> bool | None:
-        try:
-            return self.__is_explicitly_stopped(file.full_path, file.path_pair_id)
-        except Exception:
-            self.logger.warning(
-                "Queue final stop-state lookup failed; rejecting admission safely" if final else
-                "Queue stop-state lookup failed; rejecting admission safely",
-                exc_info=True,
-            )
-        # A terminal intent owns restoration of any exact collision claim.
-        if deferred_queue_intent is None:
-            deferred_queue_intent = DeferredQueueIntent(command, file.file_id, file.path_pair_id)
-            self.__deferred_queue_intents.retain(deferred_queue_intent)
-        elif deferred_queue_intent.join_waiter(command) is DeferredQueueWaiter.ALREADY_REJECTED:
-            self.__notify_queue_failure_callbacks(command, "preflight was already rejected")
-            return None
-        if self.__retire_deferred_queue_intent(deferred_queue_intent, "stop_state_unknown",
-                                               reply=True) is not DeferredQueueRetirement.RETIRED:
-            fail(deferred_queue_intent.command, "Queue stop state is unavailable; Queue was rejected", 409, file)
-        return None
 
     def __trace_queue_admission(
             self, file: ModelFile, origin: str, outcome: str, reason: str, *,
@@ -6641,71 +4812,28 @@ class Controller:
             self, launch: _QueueLaunch, joined: JoinedQueueHandoff | None, stopped_queue_ids: set[str],
             fail: Callable[[Command, str, int, ModelFile | None], None],
     ) -> None:
-        command, file, dispatch = launch.command, launch.file, launch.dispatch
-        intents, pending = self.__deferred_queue_intents, self.__pending_queues
-        fence = None
-        if joined is not None:
-            intent, allow_local_root_proof = joined
-
-            def joined_fence(reserve: Callable[[], bool]) -> bool:
-                return intents.claim(intent) and self.__queue_scoped_rescan_handoff(
-                    intent, file, allow_recoverable_local_root_proof=allow_local_root_proof,
-                    dispatch_reservation=partial(intents.reserve_joined, intent, reserve),
-                ) is not None
-
-            fence = joined_fence
-        elif file.is_dir and command.origin != "auto_queue" and not self.is_path_pair_reconciled(file.path_pair_id):
-            fence = partial(
-                reserve_local_queue, getattr(self, "_Controller__local_scan_process", None),
-                partial(self.__has_current_local_root_scan_proof, file), partial(self.__queue_missing_root_token, file),
-            )
-        reservation = launch.reserve(pending, intents, joined, fence)
-        if reservation is not QueueReservation.RESERVED:
-            if reservation is QueueReservation.REFUSED:
-                fail(command, QUEUE_ADMISSION_CHANGED.message, QUEUE_ADMISSION_CHANGED.status, file)
-            elif reservation is not QueueReservation.ALREADY_REPLIED:
-                if reservation is QueueReservation.RETRY_LOCAL:
-                    self.__command_queue.put(command)
-                    self.wake_process()
-                self.__trace_queue_admission(file, "manual", "deferred", reservation.value)
-            return
-
-        if command.origin == "manual" and file.is_dir and getattr(self, "_Controller__persist_controller_state", None) is not None:
-            # A scanner fence can run between payload preparation and reservation.
-            captured = dispatch.final_folder if dispatch.queue_guard is None and fence is None else None
-            try:
-                source, digest = ((captured.source, captured.fingerprint) if captured is not None
-                                  else self.__selected_remote_source(file))
-                binding = self.__saved_folder_source(file, source)
-            except (OSError, ValueError, TypeError):
-                binding = digest = None
-            target = getattr(self, "_Controller__persist_controller_path", None)
-
-            def write(edit: FolderIntentWrite, current: Callable[[], bool] | None) -> bool:
-                if target is None:
-                    return self.__write_folder_resume_intent(edit.file_id, edit.identity)
-                return self.__schedule_folder_write(launch, target, edit, can_publish=current)
-
-            if launch.defer_for_restart(pending, binding, digest, self.__persist.folder_resume_intents.get(file.file_id),
-                                        write, durable=target is not None):
-                return
-        self.__finish_queue_launch(launch, stopped_queue_ids, fail)
+        self._folder_commands().start_queue(
+            launch, joined, stopped_queue_ids, fail, scanner=getattr(self, "_Controller__local_scan_process", None),
+            reconciled=self.is_path_pair_reconciled, local_proof=self.__has_current_local_root_scan_proof,
+            missing_token=self.__queue_missing_root_token, save_enabled=getattr(self, "_Controller__persist_controller_state", None) is not None,
+            selected_source=self.__selected_remote_source, saved_source=self.__saved_folder_source,
+            saved_intents=self.__persist.folder_resume_intents,
+            write_inline=lambda edit: self.__write_folder_resume_intent(edit.file_id, edit.identity),
+            observe_wait=self.__trace_queue_admission, finish=self.__finish_queue_launch,
+        )
 
     def __schedule_folder_write(
             self, launch: _FolderWriteCommand, target: str, edit: FolderIntentWrite, *,
             custody: Callable[[], bool] | None = None,
             can_publish: Callable[[], bool] | None = None,
     ) -> bool:
-        kind = {
-            StopLaunch: FolderWriteKind.STOP, StopRestore: FolderWriteKind.RESTORE,
-            _NativeFolderRetirement: FolderWriteKind.RETIRE,
-        }.get(type(launch), FolderWriteKind.QUEUE)
-        if not self.__folder_writes.schedule(
-                launch, target, edit, kind=kind, command=getattr(launch, "command", None), custody=custody, can_publish=can_publish,
-        ):
-            return False
-        self._pair_work.dispatching.add(edit.file_id)
-        return True
+        return self._folder_commands().schedule(launch, target, edit, custody=custody, can_publish=can_publish)
+
+    def _folder_commands(self) -> FolderCommandWrites:
+        return FolderCommandWrites(
+            self.__folder_writes, self.__command_queue, self._queue_retries(), self.__pending_queues,
+            self._pair_work, self.logger, getattr(self, "_Controller__persist_controller_path", None),
+        )
 
     def __park_native_folder_retirement(
             self, attempt: NativeChildAttempt[_NativeChildAuthority], prior: tuple[str, str],
@@ -6735,8 +4863,8 @@ class Controller:
         pair = self.__get_path_pair(pair_id)
         if pair_id is not None and pair is None:
             return None
-        return (pair.remote_path, pair.local_path, self.__get_staging_path(pair_id)) if pair is not None else (
-            self.__legacy_remote_path, self.__legacy_local_path, self.__get_staging_path(),
+        return (pair.remote_path, pair.local_path, self._placement_paths.stage(pair_id)) if pair is not None else (
+            self.__legacy_remote_path, self.__legacy_local_path, self._placement_paths.stage(),
         )
 
     def __folder_queue_endpoint(self) -> tuple[object, ...]:
@@ -6788,82 +4916,15 @@ class Controller:
             lock.release()
 
     def __folder_write_current(self, launch: _FolderWriteCommand) -> bool:
-        if isinstance(launch, _NativeFolderRetirement):
-            file_id = launch.attempt.scope.file_id
-            return (not self.__path_pair_refresh_requested
-                    and self.__path_pair_refresh_generation == launch.refresh_generation
-                    and self.__folder_queue_endpoint() == launch.endpoint
-                    and self.__native_children.find(file_id) is launch.attempt
-                    and self.__persist.folder_resume_intents.get(file_id) == launch.identity)
-        if isinstance(launch, StopRestore):
-            return launch.is_current(self.__pending_queues, self.__persist.folder_resume_intents,
-                                     self.__persist.stopped_file_names)
-        if isinstance(launch, StopLaunch):
-            return self.__folder_resume_for(launch.file) == launch.admission.folder_resume and \
-                (launch.file.file_id in self.__persist.stopped_file_names) == launch.admission.marker_before and \
-                (launch.route is not StopRoute.DEFERRED_QUEUE or
-                 self.__deferred_queue_intents.get(launch.file.file_id) is launch.deferred)
-        if isinstance(launch, _AcceptedGuardedFolderQueue):
-            file = self.__folder_queue_source_current(launch.source, launch.path_pair_id, launch.source_digest)
-            return file is not None and file.state != ModelFile.State.DOWNLOADED
-        authority = launch.dispatch.folder_queue_authority
-        assert authority is not None
-        return (self.__pending_queues.can_reserve(launch.file.file_id, launch.dispatch)
-                and self.__folder_queue_plan_current(authority))
-
-    def __resume_folder_queue_launches(
-            self, drain_file_ids: set[str], stopped_queue_ids: set[str], deliveries: list[Callable[[], None]],
-            fail: Callable[[Command, str, int, ModelFile | None], None],
-    ) -> None:
-        waiters = []
-        try:
-            for completed in self.__folder_writes.take_completed(
-                    self.__folder_write_current, self.__retire_startup_folder_presentation,
-            ):
-                file_id, launch, result = completed.file_id, completed.launch, completed.result
-                drain_file_ids.add(file_id)
-                waiters.extend(completed.waiters)
-                if isinstance(launch, _QueueLaunch):
-                    failure = launch.settle_restart_write(self.__pending_queues, result, completed.receipt, completed.previous)
-                    if failure is None:
-                        self.__finish_queue_launch(launch, stopped_queue_ids, fail)
-                    else:
-                        receipt = completed.receipt
-                        if receipt is not None and launch.owns_restart_edit(receipt):
-                            self.__folder_writes.discard_joined(self.__persist_controller_path, receipt, completed.previous)
-                        self.__retire_deferred_queue_intent(
-                            self.__deferred_queue_intents.for_command(launch.command, file_id), "folder_queue_superseded",
-                        )
-                        fail(launch.command, *failure, launch.file)
-                    continue
-                failure = _folder_write_failure(result, launch)
-                if isinstance(launch, _NativeFolderRetirement):
-                    launch.attempt.resume_retirement_handled = failure is None
-                    if result is FolderWriteResult.JOINED:
-                        self.__retire_startup_folder_presentation(file_id)
-                    elif failure is not None:
-                        self.__defer_native_directory_reply(deliveries, launch.attempt, CommandReply(*failure))
-                elif isinstance(launch, StopRestore):
-                    failed_launch = launch.failed_launch
-                    if failed_launch is None:
-                        launch.stop.settle(self.logger, False, *launch.failure)
-                    else:
-                        launch.stop.take_callbacks()
-                        fail(failed_launch.command, *launch.failure, failed_launch.file)
-                elif isinstance(launch, StopLaunch):
-                    if result is not FolderWriteResult.JOINED:
-                        fail(launch.command, *(failure or _FOLDER_WRITE_FAILED), launch.file)
-                    else:
-                        self.__retire_startup_folder_presentation(file_id)
-                        joined = launch.saved(retire_previous=completed.retire_previous)
-                        self.__finish_stop_launch(joined, stopped_queue_ids, fail)
-                elif isinstance(launch, _AcceptedGuardedFolderQueue):
-                    self.__reply_to_accepted_queue(launch.command, launch.file)
-        finally:
-            if waiters:
-                with self.__command_queue.not_empty:
-                    self.__command_queue.queue.extendleft(reversed(waiters))
-                    self.__command_queue.not_empty.notify_all()
+        authority = FolderWriteAuthority(
+            self.__persist, self.__pending_queues, self.__deferred_queue_intents, self.__path_pair_refresh_requested,
+            self.__path_pair_refresh_generation,
+        )
+        return authority.current(
+            launch, current_attempt=lambda file_id: self.__native_children.find(file_id),
+            folder_resume=self.__folder_resume_for, current_source=self.__folder_queue_source_current,
+            current_plan=self.__folder_queue_plan_current, endpoint=self.__folder_queue_endpoint,
+        )
 
     def __close_folder_queue_writes(self) -> None:
         writes = self.__folder_writes
@@ -6892,20 +4953,7 @@ class Controller:
         sequence = dispatch.operation_sequence
         intent = self.__deferred_queue_intents.for_command(command, file.file_id)
         self.__record_queue_readiness_trace(file.file_id, "queue_dispatch_boundary", launch.dispatch_trace)
-        outcome = launch.submit(
-            self.__pending_queues, partial(self.__model_builder.get_local_source_root, file.file_id),
-            rollback=partial(self.__rollback_queue_dispatch, file.file_id, dispatch),
-            retire=partial(self.__retire_deferred_queue_intent, intent),
-        )
-        if outcome is None:
-            fail(command, QUEUE_ADMISSION_CHANGED.message, QUEUE_ADMISSION_CHANGED.status, file)
-            return
-        self.__record_queue_submission(file.file_id, sequence, outcome.submission, exclusions=bool(launch.exclude_patterns),
-                                       stopped_marked=launch.stopped_marked)
-        if outcome.failure is not None:
-            fail(command, *outcome.failure, file)
-            return
-        if outcome.publication is not None:
+        def publish(publication: QueuePublication) -> None:
             stopped_queue_ids.discard(file.file_id)
             if launch.admission.folder_resume_progress is not None:
                 self.__startup_recovery_owners.admit(file.file_id, file.full_path, file.path_pair_id)
@@ -6913,24 +4961,26 @@ class Controller:
                     self.__model_builder.set_startup_folder_progress(
                         file.file_id, progress.source, progress.fingerprint, progress.stage_bytes,
                     )
-            self.__publish_accepted_queue(outcome.publication, sequence)
-        self.__retire_deferred_queue_intent(intent, "queue_dispatched")
-        if outcome.publication is None:
-            return
-        self.__trace_queue_admission(file, launch.trace_origin, "dispatched", "preflight_clear", dispatch_attempted=True)
-        self.__reply_to_accepted_queue(command, file, "lftp_queue", stopped_marked=launch.stopped_marked)
+            self.__publish_accepted_queue(publication, sequence)
+
+        def acknowledge() -> None:
+            self.__trace_queue_admission(file, launch.trace_origin, "dispatched", "preflight_clear", dispatch_attempted=True)
+            self.__reply_to_accepted_queue(command, file, "lftp_queue", stopped_marked=launch.stopped_marked)
+
+        launch.settle(
+            self.__pending_queues, partial(self.__model_builder.get_local_source_root, file.file_id),
+            rollback=partial(self.__rollback_queue_dispatch, file.file_id, dispatch),
+            retire=partial(self._queue_retries().retire, intent), reject=fail,
+            observe=partial(self.__record_queue_submission, file.file_id, sequence,
+                            exclusions=bool(launch.exclude_patterns), stopped_marked=launch.stopped_marked),
+            publish=publish, acknowledge=acknowledge,
+        )
 
     def __reply_to_accepted_queue(self, command: Command, file: ModelFile, mode: str | None = None,
                                   **details: bool) -> None:
-        if mode is not None:
-            self.__record_command_breadcrumb(
-                command=command, message="command_dispatched", file=file,
-                details={"command": "QUEUE", "mode": mode, **details},
-            )
-        self.__validate_worker.control_process.clear(file.file_id)
-        CommandReply().publish_dispatch(
-            command, file, self.__record_command_breadcrumb, self.__record_queue_callback_trace,
-            callback_failed=self.__queue_callback_failed, record_before_reply=mode is None,
+        reply_to_queue(
+            command, file, mode, self.__record_command_breadcrumb, self.__record_queue_callback_trace,
+            self.__queue_callback_failed, self._auxiliary.validate.control_process.clear, **details,
         )
 
     def __queue_scan_defer_details(self, file: ModelFile, local_root_proven: bool) -> dict[str, object]:
@@ -6992,8 +5042,8 @@ class Controller:
                     or not self.__queue_staging_scope_clear(name, pair, file_id, (), own_dispatch=True)):
                 return _QueueStagingAuthority.CHANGED
             overlaps = ScopedOwnerOverlap(pair, (name,), include_unscoped=True)
-            with self.__move_attempt_lock:
-                moving = any(map(overlaps, self.__move_attempt_reservations)) or \
+            with self._move_attempts.lock:
+                moving = any(map(overlaps, self._move_attempts.entries)) or \
                     any(map(overlaps, self._root_retries.deferred))
             if moving:
                 return _QueueStagingAuthority.CHANGED
@@ -7016,98 +5066,62 @@ class Controller:
         finally:
             lock.release()
 
-    def __read_queue_ingress(
-            self, turn: QueueCommand, drain: CommandDrain[_FolderWriteCommand],
-            fail: Callable[[Command, str, int, ModelFile | None], None],
-    ) -> tuple[DeferredQueueIntent | None, bool, SavedFolderProof | None] | None:
-        """Read ingress authority before choosing a Queue route."""
+    def __startup_queue_proof(self, turn: QueueCommand) -> SavedFolderProof | None:
         command, file = turn.command, turn.file
-        if turn.joined is not None:
-            joined_intent, allow_local_root_proof = turn.joined
-            # A scanner can admit newer scoped work while this
-            # command waits in the drain. Keep the original intent
-            # and deadline until its selected root still proves ready.
-            if self.__queue_scoped_rescan_handoff(
-                    joined_intent, file, allow_recoverable_local_root_proof=allow_local_root_proof,
-            ) is None:
-                return None
-            self.__deferred_queue_intents.resume_collision(joined_intent)
-        folder_resume_progress = None
-        if command.origin == "startup_recovery":
-            stopped_paths = marker_paths_for_pair(
-                self.__persist.stopped_file_names, file.path_pair_id,
-            )
-            busy_paths = self.__startup_recovery_owned_paths(file.path_pair_id, file.file_id)
-            request = self.__saved_folder_request(file, busy_paths | stopped_paths)
-            proof = read_saved_folder_proof(request, command.saved_folder_result, asynchronous=self.__uses_async_lftp_owner())
-            if proof is SavedFolderProofWait.REFRESH:
-                self._startup_recovery.retry(file.path_pair_id)
-                return None
-            if proof is SavedFolderProofWait.READ:
-                assert request is not None
-                self.__updater.startup_stage_reads.request_folder(command, request)
-                self.wake_process()
-                return None
-            if proof is None or not self.__model_builder.allows_saved_folder_resume(file.file_id):
-                self.__retire_startup_folder_presentation(file.file_id)
-                self.logger.info("Saved folder resume is waiting for verified source and staging")
-                return None
-            folder_resume_progress = proof
-
-        if failure := drain.queue_conflict(file, self.__startup_recovery_owners):
-            fail(command, *failure, file)
-            return None
-
-        deferred_queue_intent = self.__deferred_queue_intents.get(file.file_id)
-        stopped_marked = self.__queue_stop_state(command, file, deferred_queue_intent, fail)
-        if stopped_marked is None:
-            return None
-        return deferred_queue_intent, stopped_marked, folder_resume_progress
+        stopped = marker_paths_for_pair(self.__persist.stopped_file_names, file.path_pair_id)
+        busy = self.__startup_recovery_owned_paths(file.path_pair_id, file.file_id)
+        request = self.__saved_folder_request(file, busy | stopped)
+        proof = read_saved_folder_proof(request, command.saved_folder_result, asynchronous=self.__uses_async_lftp_owner())
+        if proof is SavedFolderProofWait.REFRESH:
+            self._startup_recovery.retry(file.path_pair_id)
+        elif proof is SavedFolderProofWait.READ:
+            assert request is not None
+            self.__updater.startup_stage_reads.request_folder(command, request)
+            self.wake_process()
+        elif proof is None or not self.__model_builder.allows_saved_folder_resume(file.file_id):
+            self.__retire_startup_folder_presentation(file.file_id)
+            self.logger.info("Saved folder resume is waiting for verified source and staging")
+        else:
+            return proof
+        return None
 
     def __read_queue_launch_target(
-            self, command: Command, file: ModelFile, intent: DeferredQueueIntent | None,
-            fail: Callable[[Command, str, int, ModelFile | None], None],
+            self, turn: QueueCommand, intent: DeferredQueueIntent | None, fail: CommandReject,
     ) -> QueueTarget | None:
+        file = turn.file
         asynchronous = self.__uses_async_lftp_owner()
-        path_pair = self.__get_path_pair(file.path_pair_id)
-        local_base_dir_path = self.__get_staging_path(file.path_pair_id if path_pair else None)
-        try:
-            relative_path = self.__canonical_relative_transfer_path(file)
-        except LftpError as error:
-            submission = QueueSubmission.error_for(asynchronous)
-            self.__retire_deferred_queue_intent(intent, submission.retirement_reason)
-            self.__record_queue_submission(file.file_id, None, submission, exclusions=False, stopped_marked=False)
-            fail(command, *submission.failure_response(str(error)), file)
-            return None
-
-        # Recheck Stop immediately before exclusion and LFTP admission.
-        stopped_marked = self.__queue_stop_state(command, file, intent, fail, final=True)
-        if stopped_marked is None:
-            return None
-        self.__observe_stop_boundary(
-            "queue_after_stop" if stopped_marked else "queue_fresh",
-            file.file_id,
-            file.name,
-            file.path_pair_id,
-            file.is_dir,
-            getattr(file.state, "name", file.state),
-            local_base_dir_path,
-            stopped_marked
-        )
-        return QueueTarget(
-            relative_path, path_pair, local_base_dir_path, stopped_marked,
-            asynchronous, asynchronous and isinstance(self.__lftp, Lftp),
+        pair = self.__get_path_pair(file.path_pair_id)
+        stage = self._placement_paths.stage(file.path_pair_id if pair else None)
+        return turn.target(
+            intent, self._queue_retries(), fail, pair, stage, asynchronous=asynchronous,
+            native=asynchronous and isinstance(self.__lftp, Lftp),
+            submission=partial(self.__record_queue_submission, file.file_id, None, exclusions=False, stopped_marked=False),
+            observe_stop=lambda stopped: self.__observe_stop_boundary(
+                "queue_after_stop" if stopped else "queue_fresh", file.file_id, file.name, file.path_pair_id,
+                file.is_dir, getattr(file.state, "name", file.state), stage, stopped,
+            ),
         )
 
     def __dispatch_queue_command(
-            self, command: Command, file: ModelFile, joined_handoff: JoinedQueueHandoff | None,
-            drain: CommandDrain[_FolderWriteCommand], fail: Callable[[Command, str, int, ModelFile | None], None],
+            self, selected: SelectedCommand, drain: CommandDrain[_FolderWriteCommand], retries: DeferredQueueRetries,
+            fail: Callable[[Command, str, int, ModelFile | None], None],
     ) -> None:
         """Gather Queue authority and hand one prepared launch to the dispatch owner."""
+        command, joined_handoff = selected.command, selected.joined
+        file, failure = drain.queue_target(selected, self.__pending_queues, retries)
+        if failure is not None:
+            fail(command, *failure, file)
+            return
+        if file is None:
+            return
         turn = QueueCommand(command, file, self.__deferred_queue_intents, self.__pending_queues,
                             Controller.__queue_trace(self), joined_handoff,
                             lifecycle_epochs=self.__transfer_lifecycle_epochs)
-        ingress = self.__read_queue_ingress(turn, drain, fail)
+        waits = self._queue_retries()
+        ingress = turn.receive(
+            waits, fail, startup_proof=partial(self.__startup_queue_proof, turn),
+            conflict=lambda selected_file: drain.queue_conflict(selected_file, self.__startup_recovery_owners),
+        )
         if ingress is None:
             return
         intent, stopped, saved = ingress
@@ -7123,31 +5137,22 @@ class Controller:
             self.__model_builder, QueueDirectoryEvidence(
                 partial(self.__has_current_local_root_scan_proof, file), partial(self.is_path_pair_reconciled, file.path_pair_id),
                 lambda: self.__queue_missing_root_token(file, probe=True) is not None,
-                partial(self.__queue_scoped_rescan, phase="initial_rescan"),
+                partial(waits.request_scan, phase="initial_rescan"),
                 partial(self.__queue_scan_defer_details, file, False),
             ), QueueStageEvidence(
-                lambda current: self.__read_queue_launch_target(command, file, current, fail),
+                lambda current: self.__read_queue_launch_target(turn, current, fail),
                 partial(self.__queue_staging_plan, file), self._initial_rescan_timeout_seconds,
             ), intent, stopped=stopped, stopped_before=file.file_id in drain.stopped, saved=saved,
             ownership=ownership,
             collisions=self._collisions,
-            preflight=lambda current, collision: self.__queue_collision_preflight(file, command, current, collision=collision),
-            resolve_paths=self.__resolve_safe_final_move_paths, retire=self.__retire_deferred_queue_intent,
+            preflight=lambda current, collision: self._queue_collision_admission().preflight(file, command, current, collision=collision),
+            resolve_paths=self.__resolve_safe_final_move_paths, retire=waits.retire,
         )
-        if isinstance(admitted, IdempotentQueue):
-            self.__publish_accepted_queue(admitted)
-            owned = admitted.ownership
-            turn.no_transport("accepted", "already_active" if owned.already_active else "pending")
-            self.__reply_to_accepted_queue(command, file, "idempotent_noop", already_active=owned.already_active,
-                                           already_dispatched=owned.already_dispatched, stopped_marked=stopped)
-            return
-        if isinstance(admitted, QueueRouteRefusal):
-            fail(command, admitted.message.format(command.filename), admitted.status, file)
-            return
-        if admitted is DeferredQueueWaiter.ALREADY_REJECTED:
-            self.__notify_queue_failure_callbacks(command, "preflight was already rejected")
-            turn.decision("deferred", "duplicate_waiter_coalesced")
-        if not isinstance(admitted, AdmittedQueueLaunch):
+        admitted = turn.launch_for(
+            admitted, fail, accept_owned=self.__publish_accepted_queue, reply=self.__reply_to_accepted_queue,
+            rejected_waiter=waits.notify_failure,
+        )
+        if admitted is None:
             return
         target, transport = admitted.target, admitted.transport
         saved_proof, stopped_marked = transport.folder_resume_progress, target.stopped
@@ -7190,15 +5195,10 @@ class Controller:
                 _ChildPublicationBoundary(self._placement_fence(dispatch.child_source.scope),
                                           lambda: True, expected_child_stop=stopped_marked),
             )
-        check_authority = authority_refusal = None
-        if target.asynchronous and saved_proof is not None:
-            check_authority = partial(self.__native_saved_folder_authority, file, dispatch, saved_proof)
-        elif isinstance(staging_guard, StagingQueueGuard):
-            check_authority = partial(self.__queue_staging_dispatch_current, file.file_id, dispatch, staging_guard,
-                                      target.stage, target.relative_path)
-        elif file.is_dir:
-            check_authority = partial(self.__native_folder_queue_authority, dispatch)
-            authority_refusal = "Folder Queue authority changed"
+        check_authority, authority_refusal = admitted.bind_authority(
+            staging_guard, dispatch, saved_folder=self.__native_saved_folder_authority,
+            staging=self.__queue_staging_dispatch_current, folder=self.__native_folder_queue_authority,
+        )
 
         queue_lftp = transfer.bind(
             self.__lftp, exclude_patterns, transport_flow_id, queue_diagnostic_recorder,
@@ -7210,142 +5210,38 @@ class Controller:
                               transport, exclude_patterns, startup_final)
         self.__start_queue_launch(launch, joined_handoff, drain.stopped, fail)
 
-    def __process_commands_impl(
-            self, drain: CommandDrain[_FolderWriteCommand], deliveries: list[Callable[[], None]],
-            work_lock_attempt_ns: Optional[int] = None,
-            work_lock_acquired_ns: Optional[int] = None,
-    ):
-        retry_moves = self.__retry_moves
-
-        def _notify_failure(_command: Controller.Command,
-                            _msg: str,
-                            _error_code: int = 400,
-                            _file: Optional[ModelFile] = None,
-                            *, retry_move_reason: Optional[str] = None,
-                            retry_move_authority: Optional[dict[str, object]] = None):
-            drain.release(_command)
-            retry_moves.reject(_command)
-            if _command.origin == "startup_recovery":
-                self.__retire_startup_folder_presentation(_command.filename)
-            with suppress(Exception):
-                if retry_move_reason is None:
-                    self.logger.warning("Command failed. {}".format(_msg))
-                elif retry_move_authority is not None:
-                    self.logger.warning("Command failed. %s [retry_move_admission=%s retry_move_authority=%s]",
-                                        _msg, retry_move_reason,
-                                        json.dumps(retry_move_authority, sort_keys=True, separators=(",", ":")))
+    def __dispatch_selected_command(
+            self, selected: SelectedCommand, drain: CommandDrain[_FolderWriteCommand],
+            retries: DeferredQueueRetries, reject: CommandReject,
+    ) -> None:
+        command, file = selected.command, selected.file
+        action = command.action
+        with suppress(Exception):
+            self.__temp_diag(
+                "command_received", file_id=selected.file_id, file_name=file.name, command=action.name,
+                state=getattr(file.state, "name", file.state), local_size=file.local_size,
+                remote_size=file.remote_size, is_dir=file.is_dir,
+            )
+        match action:
+            case ControllerCommand.Action.QUEUE:
+                self.__dispatch_queue_command(selected, drain, retries, reject)
+            case ControllerCommand.Action.STOP:
+                self.__process_stop_command(command, file, drain.stopped, reject)
+            case ControllerCommand.Action.DELETE_LOCAL | ControllerCommand.Action.DELETE_REMOTE:
+                delete = DeleteCommand(command, file, self.__command_processes, drain.lock, drain.deferred, self.logger, reject)
+                if action is ControllerCommand.Action.DELETE_LOCAL:
+                    self.__process_delete_local(delete)
                 else:
-                    self.logger.warning("Command failed. %s [retry_move_admission=%s]", _msg, retry_move_reason)
-            is_queue = _command.action is Controller.Command.Action.QUEUE
-            if is_queue and (intent := retries.direct_failure(_command, _file.file_id if _file else None)) is not None:
-                reason = "staging_wait_rejected" if intent.staging_scan_wait is not None else "queue_command_rejected"
-                self.__retire_deferred_queue_intent(intent, reason, _error_code)
-            CommandReply(_msg, _error_code).publish_dispatch(
-                _command, _file, self.__record_command_breadcrumb,
-                self.__record_queue_callback_trace if is_queue else None,
-                retry_move_reason=retry_move_reason,
-                callback_failed=self.__queue_callback_failed if is_queue else None,
-            )
-
-        def _reject_auxiliary_start(command: Controller.Command) -> None:
-            _notify_failure(command, self.__auxiliary_unavailable(command), 503)
-
-        # Queue commands are drained before the next model refresh. Retain
-        # accepted identities until their authoritative lifecycle is observed
-        # (or bounded reconciliation expires an unobserved acknowledgement).
-        self.__reconcile_queue_dispatch_pending()
-        retries = self.__prepare_deferred_queue_retries()
-        drain.resume_delete_proofs()
-        pending_queue_dispatches = self.__pending_queues
-        finish_old_writes = self.__has_pending_folder_write_admission() and (
-            getattr(self, "_Controller__path_pair_refresh_requested", False) or
-            self._transfer_settings.requested
-        )
-        self.__resume_folder_queue_launches(drain.file_ids, drain.stopped, deliveries, _notify_failure)
-        # Commands already queued keep precedence over proof and copy settlement.
-        for continuation in retry_moves.continuations(
-                self.__manual_retry_moves(), self.__retry_move_census_current, self._take_root_copy_ready_signal,
-                status_pending=self.__lftp_owner.status_future is not None,
-        ):
-            self.__command_queue.put(continuation)
-        for command, resumed_id in drain.commands(_reject_auxiliary_start):
-            action = command.action
-            if action is ControllerCommand.Action.RETRY_MOVE and \
-                    not retry_moves.dequeued(command, self.__retry_move_census_current):
-                continue
-            joined_handoff = None
-            if action is ControllerCommand.Action.QUEUE:
-                joined_handoff = retries.handoff(command)
-                if not retries.can_resume(joined_handoff):
-                    continue
-                if (failure := drain.guarded_queue(command.filename, pending_queue_dispatches)) is not None:
-                    _notify_failure(command, *failure)
-                    continue
-                try:
-                    self.record_queue_ingress_phase(getattr(command, "queue_ingress_token", None), "dequeued")
-                except BaseException:
-                    pass
-            file, failure = drain.bind_target(
-                command, self.__child_resumes, pending_queue_dispatches,
-                logger=self.logger, work_lock=(work_lock_attempt_ns, work_lock_acquired_ns),
-            )
-            if failure is not None:
-                _notify_failure(command, *failure, file)
-                continue
-            with suppress(Exception):
-                self.__record_command_breadcrumb(
-                    command, "command_dequeued",
-                    command_dequeued_details(command, file, self.__safe_command_queue_size()), file=file,
-                )
-            if joined_handoff is not None and not retries.can_resume(joined_handoff):
-                continue
-            admission = drain.admit_selected(
-                command, file, resumed_id, _reject_auxiliary_start, refreshing=finish_old_writes,
-                runtime_error=self.__path_pair_runtime_error,
-            )
-            if admission.deferred:
-                continue
-            if admission.failure is not None:
-                _notify_failure(command, *admission.failure, file)
-                continue
-            file_id = admission.file_id
-            assert file is not None and file_id is not None
-            if action is not ControllerCommand.Action.RETRY_MOVE:
-                self.__supersede_retry_root_proofs(file_id)
-            if admission.cancel_retry_claim is not None:
-                admission.cancel_retry_claim.set()
-            with suppress(Exception):
-                self.__temp_diag(
-                    "command_received", file_id=file_id, file_name=file.name, command=action.name,
-                    state=getattr(file.state, "name", file.state), local_size=file.local_size,
-                    remote_size=file.remote_size, is_dir=file.is_dir,
-                )
-            if action is ControllerCommand.Action.QUEUE:
-                file, failure = drain.queue_target(command, file_id, pending_queue_dispatches, retries, joined_handoff)
-                if failure is not None:
-                    _notify_failure(command, *failure, file)
-                elif file is not None:
-                    self.__dispatch_queue_command(command, file, joined_handoff, drain, _notify_failure)
-                continue
-            elif action is ControllerCommand.Action.STOP:
-                self.__process_stop_command(command, file, drain.stopped, _notify_failure)
-                continue
-            elif action in DELETE_ACTIONS:
-                delete = self.__process_delete_local if action is ControllerCommand.Action.DELETE_LOCAL \
-                    else self.__process_delete_remote
-                delete(command, file, drain.deferred, _notify_failure)
-                continue
-            elif action in AUXILIARY_ACTIONS:
-                if not self.__dispatch_auxiliary_command(command, file, _notify_failure):
-                    continue
-            elif action is ControllerCommand.Action.RETRY_MOVE:
-                def fail_retry(failure: RetryMoveFailure) -> None:
-                    _notify_failure(command, failure.message, failure.status, file,
-                                    retry_move_reason=failure.reason, retry_move_authority=failure.authority)
-
-                if not retry_moves.run(command, file, drain.deferred, fail_retry):
-                    continue
-            CommandReply().publish_dispatch(command, file, self.__record_command_breadcrumb)
+                    self.__process_delete_remote(delete)
+            case ControllerCommand.Action.RETRY_MOVE:
+                self.__retry_moves.dispatch(command, file, drain.deferred, self.__record_command_breadcrumb)
+            case _:
+                if action not in AUXILIARY_ACTIONS or self._auxiliary.dispatch(
+                        command, file, self._pair_work, request=self.__build_extract_request,
+                        timeout=self.__AUXILIARY_START_TIMEOUT_IN_SECS, archive=self.__archive_trace,
+                        record=self.__record_command_breadcrumb, temporary=self.__temp_diag, reject=reject, logger=self.logger,
+                ):
+                    CommandReply().publish_dispatch(command, file, self.__record_command_breadcrumb)
 
     def __log_memory_usage(self) -> None:
         sample_memory_and_performance(
@@ -7373,8 +5269,8 @@ class Controller:
             return {"total": len(ids), "same_pair": same_pair, "below_target": subtree, "exact": file_id in ids}
 
         pending_completion = self._pending_completions.snapshot().file_ids
-        with self.__move_attempt_lock:
-            move_reservations = set(self.__move_attempt_reservations)
+        with self._move_attempts.lock:
+            move_reservations = set(self._move_attempts.entries)
             deferred_moves = set(self._root_retries.deferred)
             pending_auto_purge = self._auto_purge.snapshot()
         pair_busy = self.__path_pair_busy_file_ids_locked(
@@ -7416,19 +5312,12 @@ class Controller:
         if retry_moves is None or not retry_moves.has_guarded_poll():
             return False
         return retry_moves.take_guarded_poll(
-            now, self.__retry_move_incarnation, self._ACTIVE_PROCESS_INTERVAL_SECONDS,
+            now, self.__retry_moves.incarnation, self._ACTIVE_PROCESS_INTERVAL_SECONDS,
         )
 
     def get_retry_move_claim_observation(self, subject_sha256: str) -> dict[str, object]:
         """Observe an exact manual comparison without settling or waking it."""
-        return observe_retry_claim(
-            subject_sha256, self.__retry_move_incarnation, self._collisions,
-            getattr(self, "_Controller__work_state_lock", None), self.__held_retry_move_claim,
-        )
-
-    def _has_current_complete_lftp_membership(self, statuses: Optional[list[LftpJobStatus]]) -> bool:
-        states = self._lftp_status.membership_states(statuses, getattr(self, "_Controller__progress_publication_epoch", 0))
-        return states is not None and all(state is not None for state in states)
+        return self.__retry_moves.observe_claim(subject_sha256, getattr(self, "_Controller__work_state_lock", None))
 
     def get_performance_diagnostic_runtime_counts(self) -> dict[str, object]:
         def dispatch() -> tuple[int, ...] | str:
@@ -7528,25 +5417,14 @@ class Controller:
                 ]
         return tuple(roots)
 
-    def __propagate_exceptions(self):
-        """
-        Propagate any exceptions from child processes/threads to this thread
-        :return:
-        """
-        try:
-            self.__lftp.raise_pending_error()
-        except (LftpError, RcloneTransferError) as e:
-            self.logger.warning("Caught transfer backend error: {}".format(str(e)))
-        self.__active_scan_process.propagate_exception()
-        self.__local_scan_process.propagate_exception()
-        try:
-            self.__remote_scan_process.propagate_exception()
-        except Exception as error:
-            self.__record_first_remote_scan_failure(str(error))
-            raise
+    def __propagate_exceptions(self) -> None:
+        self._shutdown.observe_workers(
+            self.__lftp, self.__active_scan_process, self.__local_scan_process,
+            self.__remote_scan_process, remote_failed=self.__record_first_remote_scan_failure,
+        )
         self.__mp_logger.propagate_exception()
-        self.__extract_worker.observe()
-        self.__validate_worker.observe()
+        self._auxiliary.extract.observe()
+        self._auxiliary.validate.observe()
 
     def __record_first_remote_scan_failure(self, error_message: str):
         self.logger.warning("Fatal remote scan failure recorded: {}".format(error_message))

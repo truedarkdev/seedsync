@@ -269,7 +269,7 @@ class OrdinaryLocalAdditionRender:
         pair = pairs.get(source.path_pair_id)
         if pair is None or not pair.enabled or not 1 < len(pairs) <= 16:
             return None
-        staging = controller._Controller__get_staging_path
+        staging = controller._placement_paths.stage
         peers = tuple(path for key, peer in pairs.items() if peer.enabled and key != pair.id
                       for path in (staging(key), peer.local_path))
         return source.name, staging(pair.id), pair.local_path, peers

@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from logging import Logger
+import json
 from typing import TYPE_CHECKING, Callable, Iterator, Protocol
 
 from .command import Command
@@ -31,6 +32,10 @@ def terminal_replies(
             except Exception:
                 with suppress(Exception):
                     logger.warning("Terminal callback failed", exc_info=True)
+
+
+class CommandReject(Protocol):
+    def __call__(self, command: Command, message: str, status: int, file: ModelFile | None) -> None: ...
 
 
 class CommandRecorder(Protocol):
@@ -80,6 +85,33 @@ class CommandReply:
                     callback_failed()
                 except Exception:
                     pass
+
+    def log_failure(self, logger: Logger, *, reason: str | None = None,
+                    authority: dict[str, object] | None = None) -> None:
+        with suppress(Exception):
+            if reason is None:
+                logger.warning("Command failed. %s", self.error)
+            elif authority is None:
+                logger.warning("Command failed. %s [retry_move_admission=%s]", self.error, reason)
+            else:
+                logger.warning("Command failed. %s [retry_move_admission=%s retry_move_authority=%s]",
+                               self.error, reason, json.dumps(authority, sort_keys=True, separators=(",", ":")))
+
+    def reject_dispatch(
+            self, command: Command, file: ModelFile | None, logger: Logger, record: CommandRecorder,
+            *, trace: Callable[[CallbackObservation], None] | None = None,
+            callback_failed: Callable[[], None] | None = None,
+            reason: str | None = None, authority: dict[str, object] | None = None,
+    ) -> None:
+        self.log_failure(logger, reason=reason, authority=authority)
+        queue = command.action is Command.Action.QUEUE
+        if not queue:
+            callback_failed = None
+            if command.action in (Command.Action.DELETE_LOCAL, Command.Action.DELETE_REMOTE):
+                def callback_failed() -> None:
+                    logger.warning("Delete callback failed", exc_info=True)
+        self.publish_dispatch(command, file, record, trace if queue else None, retry_move_reason=reason,
+                              callback_failed=callback_failed)
 
     def publish_dispatch(
             self, command: Command, file: ModelFile | None,

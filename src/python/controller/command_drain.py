@@ -7,15 +7,21 @@ from dataclasses import dataclass, field
 from queue import Empty, Queue
 from threading import Event
 from time import monotonic
-from typing import TYPE_CHECKING, Callable, ContextManager, Generic, Iterator, TypeVar
+from typing import TYPE_CHECKING, Callable, ContextManager, Generic, Iterable, Iterator, Protocol, TypeVar
 
 from model import ModelFile
 
+from .observed_lock import ObservedLock
+
 from . import command_trace
+from .auxiliary_process import auxiliary_unavailable
 from .collision_work import RetryFirstClaim
 from .command import Command
-from .delete_ingress import DELETE_ACTIONS
+from .command_reply import (CallbackObservation, CommandRecorder, CommandReject, CommandReply,
+                            command_dequeued_details)
+from .delete_ingress import DELETE_ACTIONS, DeleteAdmissionKind, canonical_delete_identity, publish_delete_ingress_decision
 from .placement_commands import command_affects_transfer_paths
+from .pair_work import scoped_id
 from .queue_admission import QUEUE_ADMISSION_CHANGED
 
 if TYPE_CHECKING:
@@ -25,10 +31,13 @@ if TYPE_CHECKING:
     from .child_resume import ChildResumeOwner
     from .collision_work import CollisionWork
     from .delete_ingress import DeleteAdmissions
+    from .delete.auto_purge import AutoPurgeCandidates
     from .folder_write_lifecycle import FolderWrites
     from .pair_work import PairWork
     from .queue_dispatch_registry import QueueDispatchRegistry
     from .queue_retry import DeferredQueueRetries, JoinedQueueHandoff
+    from .queue_retry_scheduler import QueueRetryScheduler
+    from .retry_move import RetryMoveCoordinator
     from .startup_resume import StartupRecoveryOwners
 
 
@@ -39,12 +48,13 @@ _Failure = tuple[str, int]
 _BUSY = ("Controller is busy", 503)
 
 
-@dataclass(frozen=True)
-class CommandAdmission:
-    failure: _Failure | None = None
-    deferred: bool = False
-    cancel_retry_claim: Event | None = None
-    file_id: str | None = None
+@dataclass(frozen=True, slots=True)
+class SelectedCommand:
+    command: Command
+    file: ModelFile
+    file_id: str
+    joined: JoinedQueueHandoff | None
+    cancel_retry_claim: Event | None
 
 
 @dataclass
@@ -135,15 +145,14 @@ class CommandDrain(Generic[_FolderLaunch]):
                 children.revoke(pending, ingress, resolved)
 
     def queue_target(
-        self, command: Command, expected: str, pending: QueueDispatchRegistry,
-        retries: DeferredQueueRetries, joined: JoinedQueueHandoff | None,
+        self, selected: SelectedCommand, pending: QueueDispatchRegistry, retries: DeferredQueueRetries,
     ) -> tuple[ModelFile | None, _Failure | None]:
-        if not retries.can_resume(joined):
+        if selected.joined is not None and not retries.can_resume(selected.joined):
             return None, None
-        file = self.resolve_target(exact=expected)
+        file = self.resolve_target(exact=selected.file_id)
         if file is None:
-            return None, (f"File '{command.filename}' not found", 404)
-        return file, self.guarded_queue(expected, pending)
+            return None, (f"File '{selected.command.filename}' not found", 404)
+        return file, self.guarded_queue(selected.file_id, pending)
 
     def queue_conflict(self, file: ModelFile, recovering: StartupRecoveryOwners) -> _Failure | None:
         if recovering.conflicts(file.file_id, file.full_path, file.path_pair_id):
@@ -157,36 +166,92 @@ class CommandDrain(Generic[_FolderLaunch]):
                 return "Local deletion is still pending; Queue was rejected", 409
         return None
 
-    def admit_selected(
-            self, command: Command, file: ModelFile | None, resumed_id: str | None,
-            reject_start: Callable[[Command], None], *, refreshing: bool, runtime_error: str | None = None,
-    ) -> CommandAdmission:
-        """Apply turn-owned gates in order, reading physical authority only when needed."""
-        if file is None:
-            return CommandAdmission((f"File '{command.filename}' not found", 404))
-        if runtime_error is not None:
-            return CommandAdmission((runtime_error, 503))
-        action, file_id, pair_id = command.action, file.file_id, file.path_pair_id
-        stop = action is Command.Action.STOP
-        if refreshing and action is Command.Action.QUEUE and command.origin == "manual" and file.is_dir:
-            self.deferred.append(command)
-            return CommandAdmission(deferred=True)
-        if not stop and self.placement_busy(command, file):
-            return CommandAdmission(("A child move is awaiting durable settlement", 409))
-        if not self.work.begin_dispatch(file_id, pair_id, self.file_ids):
-            return CommandAdmission(("Path pair relocation is in progress", 409))
-        preparation, settlement = self.collisions.preparation, self.collisions.settlement
-        owner = preparation.intent.file_id if preparation is not None else settlement.claim.file_id if settlement is not None else None
-        if (owner is not None and action not in (Command.Action.QUEUE, Command.Action.RETRY_MOVE)
-                and (not stop or owner != file_id) and (action is not Command.Action.DELETE_LOCAL or preparation is not None)
-                and self.collision_overlaps(file.full_path, pair_id)):
-            return CommandAdmission(("Collision custody is still pending", 409))
-        if ((resumed_id is not None and file_id != resumed_id) or
-                (action not in AUXILIARY_ACTIONS and self.starts.control_scope(file, self.file_ids, reject_start, stop=stop))):
-            return CommandAdmission(_BUSY)
-        if stop and preparation is not None and isinstance(preparation.intent, RetryFirstClaim) and owner == file_id:
-            return CommandAdmission(cancel_retry_claim=preparation.cancelled, file_id=file_id)
-        return CommandAdmission(file_id=file_id)
+    def selections(
+            self, children: ChildResumeOwner, pending: QueueDispatchRegistry, retries: DeferredQueueRetries, *,
+            reject: Callable[[Command, str, int, ModelFile | None], None], retry_ready: Callable[[Command], bool],
+            refreshing: bool, read_runtime_error: Callable[[], str | None],
+            record: CommandRecorder, record_ingress: Callable[[object, str], None], logger: Logger | None = None,
+            work_lock: tuple[int | None, int | None] = (None, None),
+    ) -> Iterator[SelectedCommand]:
+        """Claim and reserve each current selection before yielding its action to dispatch."""
+        def reject_start(command: Command) -> None:
+            reject(command, auxiliary_unavailable(command), 503, None)
+
+        for command, resumed_id in self.commands(reject_start):
+            action = command.action
+            if action is Command.Action.RETRY_MOVE and not retry_ready(command):
+                continue
+            joined = None
+            if action is Command.Action.QUEUE:
+                joined = retries.handoff(command)
+                if joined is not None and not retries.can_resume(joined):
+                    continue
+                if (failure := self.guarded_queue(command.filename, pending)) is not None:
+                    reject(command, *failure, None)
+                    continue
+                # Optional ingress tracing must not interfere with target binding.
+                with suppress(BaseException):
+                    record_ingress(getattr(command, "queue_ingress_token", None), "dequeued")
+            file, failure = self.bind_target(command, children, pending, logger=logger, work_lock=work_lock)
+            if failure is not None:
+                reject(command, *failure, file)
+                continue
+            with suppress(Exception):
+                size = None
+                with suppress(AttributeError, NotImplementedError):
+                    size = self.queue.qsize()
+                record(command, "command_dequeued", command_dequeued_details(command, file, size), file=file)
+            if joined is not None and not retries.can_resume(joined):
+                continue
+            runtime_error = read_runtime_error()
+            if file is None:
+                reject(command, f"File '{command.filename}' not found", 404, None)
+                continue
+            if runtime_error is not None:
+                reject(command, runtime_error, 503, file)
+                continue
+            if refreshing and action is Command.Action.QUEUE and command.origin == "manual" and file.is_dir:
+                self.deferred.append(command)
+                continue
+            file_id, pair_id = file.file_id, file.path_pair_id
+            stop = action is Command.Action.STOP
+            if not stop and self.placement_busy(command, file):
+                reject(command, "A child move is awaiting durable settlement", 409, file)
+                continue
+            if not self.work.begin_dispatch(file_id, pair_id, self.file_ids):
+                reject(command, "Path pair relocation is in progress", 409, file)
+                continue
+            preparation, settlement = self.collisions.preparation, self.collisions.settlement
+            owner = preparation.intent.file_id if preparation is not None else settlement.claim.file_id if settlement is not None else None
+            if (owner is not None and action not in (Command.Action.QUEUE, Command.Action.RETRY_MOVE)
+                    and (not stop or owner != file_id) and (action is not Command.Action.DELETE_LOCAL or preparation is not None)
+                    and self.collision_overlaps(file.full_path, pair_id)):
+                reject(command, "Collision custody is still pending", 409, file)
+                continue
+            if ((resumed_id is not None and file_id != resumed_id) or
+                    (action not in AUXILIARY_ACTIONS and self.starts.control_scope(file, self.file_ids, reject_start, stop=stop))):
+                reject(command, *_BUSY, file)
+                continue
+            cancel_retry = None
+            if stop and preparation is not None and isinstance(preparation.intent, RetryFirstClaim) and owner == file_id:
+                cancel_retry = preparation.cancelled
+            yield SelectedCommand(command, file, file_id, joined, cancel_retry)
+
+    @staticmethod
+    def cancel_selected_retry(selected: SelectedCommand, supersede: Callable[[str], None]) -> None:
+        if selected.command.action is not Command.Action.RETRY_MOVE:
+            supersede(selected.file_id)
+        if selected.cancel_retry_claim is not None:
+            selected.cancel_retry_claim.set()
+
+    def reject(self, command: Command, *, queue_failed: Callable[[], None], retry_cancel: Callable[[Command], None]) -> None:
+        action = command.action
+        if action in DELETE_ACTIONS:
+            self.release(command)
+        elif action is Command.Action.RETRY_MOVE:
+            retry_cancel(command)
+        elif action is Command.Action.QUEUE:
+            queue_failed()
 
     def release(self, command: Command) -> None:
         if command.action in DELETE_ACTIONS:
@@ -231,3 +296,153 @@ class CommandDrain(Generic[_FolderLaunch]):
             for command in self._deletes:
                 self.admissions.release(command, dispatch_only=True)
         self.work.dispatching.difference_update(self.file_ids - parked)
+
+
+def ingress_refusal(command: Command, startup_error: str | None, runtime_error: Callable[[], str | None],
+                    observed_locks: Iterable[object], logger: Logger) -> CommandReply | None:
+    if startup_error is not None:
+        with suppress(Exception):
+            logger.warning("Rejecting command because controller startup config is incomplete: %s", startup_error)
+        return CommandReply(startup_error, 400)
+    if (error := runtime_error()) is not None:
+        return CommandReply(error, 503)
+    if command.callbacks and any(isinstance(lock, ObservedLock) and lock.overdue_for_caller()
+                                 for lock in observed_locks):
+        return CommandReply(*_BUSY)
+    return None
+
+
+
+@dataclass(frozen=True)
+class CommandIngress:
+    queue: Queue[Command]
+    work: PairWork
+    deletes: DeleteAdmissions
+    purge: AutoPurgeCandidates
+    logger: Logger
+    waiter_limit: int
+    backlog_limit: int
+
+    def admit(
+            self, command: Command, timing: dict[str, object] | None, *,
+            next_flow: Callable[[Command], str | None], read_target: Callable[[str], ModelFile],
+            acquire: Callable[[Command], ContextManager[bool]], inserted: Callable[[Command, dict[str, object] | None], int | None],
+            wake: Callable[[], None], record: CommandRecorder,
+            trace_reply: Callable[[CallbackObservation], None],
+    ) -> None:
+        if getattr(command, "flow_id", None) is None:
+            command.flow_id = next_flow(command)
+            if command.flow_id is None:
+                return
+        deletion = command.action in DELETE_ACTIONS
+        identity = canonical_delete_identity(command, read_target) if deletion else command.filename
+        scope = scoped_id(identity)
+        if scope is not None and self.work.reserved(scope[0]):
+            CommandReply("Path pair relocation is in progress", 409).notify(command, trace_reply)
+            return
+        if deletion:
+            command_trace.stamp(timing, "flow_lock_attempt_ns")
+            with acquire(command) as admitted:
+                if not admitted:
+                    return
+                command_trace.stamp(timing, "flow_lock_acquired_ns")
+                decision = self.deletes.admit(
+                    command, identity, waiter_limit=self.waiter_limit, backlog_limit=self.backlog_limit,
+                )
+                if decision.kind is DeleteAdmissionKind.ENQUEUE:
+                    depth = self._put(command, timing, inserted)
+            if decision.kind is not DeleteAdmissionKind.ENQUEUE:
+                command_trace.stamp(timing, "admission_complete_ns")
+                if command.auto_purge is not None and decision.kind is DeleteAdmissionKind.BACKLOG_FULL:
+                    self.purge.defer(command.auto_purge.pair, command.delete_identity)
+                publish_delete_ingress_decision(command, decision, self._size, self.logger, record)
+                return
+        else:
+            depth = self._put(command, timing, inserted)
+        command_trace.stamp(timing, "admission_complete_ns")
+        wake()
+        with suppress(Exception):
+            record(command, "command_queued", {
+                "command": command.action.name, "origin": command.origin, "file_name": command.filename,
+                "queue_size": depth,
+            })
+
+    def _size(self) -> int | None:
+        with suppress(NotImplementedError, AttributeError):
+            return self.queue.qsize()
+        return None
+
+    def _put(self, command: Command, timing: dict[str, object] | None,
+             inserted: Callable[[Command, dict[str, object] | None], int | None]) -> None:
+        if command.action is Command.Action.STOP:
+            # Placement checks the captured identity while holding queue.mutex.
+            _ = command.placement_command
+        command_trace.stamp(timing, "queue_put_start_ns")
+        self.queue.put(command)
+        try:
+            return inserted(command, timing)
+        except Exception:
+            return self._size()
+
+
+class ResumeFolderWrites(Protocol):
+    def __call__(self, file_ids: set[str], stopped: set[str], deliveries: list[Callable[[], None]],
+                 reject: CommandReject) -> None: ...
+
+
+class CommandDispatch(Protocol):
+    def __call__(self, selected: SelectedCommand, drain: CommandDrain, retries: DeferredQueueRetries,
+                 reject: CommandReject) -> None: ...
+
+
+@dataclass(frozen=True)
+class CommandTurn(Generic[_FolderLaunch]):
+    """Give admitted commands precedence over resumed copies and parked starts."""
+
+    drain: CommandDrain[_FolderLaunch]
+    queues: QueueRetryScheduler
+    pending: QueueDispatchRegistry
+    children: ChildResumeOwner
+    retry_moves: RetryMoveCoordinator
+    record: CommandRecorder
+
+    def execute(
+            self, deliveries: list[Callable[[], None]], work_lock: tuple[int | None, int | None], *,
+            runtime_error: Callable[[], str | None], retire_startup: Callable[[str], None],
+            resume_folders: ResumeFolderWrites, reconcile_pending: Callable[[], None],
+            retry_ready: Callable[[Command], bool], resume_retries: Callable[[], Iterable[Command]],
+            refresh_pending: Callable[[], bool], supersede_copy: Callable[[str], None],
+            record_ingress: Callable[..., None], dispatch: CommandDispatch, join_proofs: Callable[[], None],
+    ) -> None:
+        drain, queues = self.drain, self.queues
+
+        def reject(command: Command, message: str, status: int = 400, file: ModelFile | None = None) -> None:
+            def retire_queue() -> None:
+                if command.origin == "startup_recovery":
+                    retire_startup(command.filename)
+                retries.reject(command, file.file_id if file else None, status, queues.retire)
+
+            drain.reject(command, queue_failed=retire_queue, retry_cancel=self.retry_moves.reject)
+            CommandReply(message, status).reject_dispatch(
+                command, file, queues.logger, self.record, trace=queues.reply_trace,
+                callback_failed=queues.callback_failed,
+            )
+
+        try:
+            join_proofs()
+            reconcile_pending()
+            retries = queues.prepare()
+            drain.resume_delete_proofs()
+            refreshing = refresh_pending()
+            resume_folders(drain.file_ids, drain.stopped, deliveries, reject)
+            for continuation in resume_retries():
+                drain.queue.put(continuation)
+            for selected in drain.selections(
+                    self.children, self.pending, retries, reject=reject, retry_ready=retry_ready,
+                    refreshing=refreshing, read_runtime_error=runtime_error, record=self.record,
+                    record_ingress=record_ingress, logger=queues.logger, work_lock=work_lock,
+            ):
+                drain.cancel_selected_retry(selected, supersede_copy)
+                dispatch(selected, drain, retries, reject)
+        finally:
+            drain.finish()

@@ -18,7 +18,9 @@ from model import IModelListener, Model, ModelError, ModelFile
 from model.file_record import capture_model_file_record, render_model_file_record
 from . import private_observation
 from .errors import ModelPageBusyError, ModelPageCursorError
-from .model_read_trace import PageTiming, SCAN_AUTHORITY_PROJECTION, scan_authority_projection, scoped_stream_trace_enabled
+from .model_read_trace import (
+    PageTiming, SCAN_AUTHORITY_PROJECTION, record_scoped_stream, scan_authority_projection, scoped_stream_trace_enabled,
+)
 from .model_summary import (
     ModelProgressPresentation, ModelSummary, ModelSummaryInputs, ModelSummaryRoot, ModelSummarySnapshot, SummaryInventory,
 )
@@ -341,10 +343,40 @@ def _full_snapshot(model: Model) -> list[ModelFile]:
     return snapshots
 
 
+def _count_model_read(diagnostics: object, metric: str) -> None:
+    with suppress(Exception):
+        increment = getattr(diagnostics, "increment", None)
+        if callable(increment):
+            increment(metric)
+
+
+@dataclass(frozen=True)
+class ModelReadSources:
+    access: Callable[[], ModelReadAccess]
+    inventory_owner: Callable[[], object]
+    path_pairs: Callable[[], Mapping[str, PathPair]]
+    reconciliation: Callable[[], tuple[Set[str | None], Set[str | None]]]
+    scan_authority: Callable[[], object]
+    trace: Callable[[], object]
+    diagnostics: Callable[[], object]
+
+    def summary_sources(self) -> ModelSummarySources:
+        inventory = self.inventory_owner()
+        inventory_snapshot = getattr(inventory, "local_library_inventory_snapshot", None)
+        revision, rows = inventory_snapshot() if callable(inventory_snapshot) else (0, {})
+        unknown_snapshot = getattr(inventory, "unknown_local_path_pair_ids_snapshot", None)
+        local, remote = self.reconciliation()
+        return ModelSummarySources(
+            revision, rows, self.path_pairs(), local, remote,
+            unknown_snapshot() if callable(unknown_snapshot) else (), self.scan_authority(),
+        )
+
+
 class ModelReads:
     """Own consistent read snapshots and listener receipts across model replacement."""
 
-    def __init__(self) -> None:
+    def __init__(self, sources: ModelReadSources) -> None:
+        self._sources = sources
         self._subscriptions: dict[int, _Subscription] = {}
         self._summary = ModelSummary(MODEL_LEGACY_SCOPE_ID)
         self._summary_binding: tuple[ReferenceType[Model], int] | None = None
@@ -358,11 +390,13 @@ class ModelReads:
         self._subscriptions[id(listener)] = receipt
         return receipt
 
-    def add_listener(self, access: ModelReadAccess, listener: IModelListener) -> None:
+    def add_model_listener(self, listener: IModelListener) -> None:
+        access = self._sources.access()
         with _admit(access.lock):
             self._register(access.current(), listener)
 
-    def remove_listener(self, access: ModelReadAccess, listener: IModelListener) -> None:
+    def remove_model_listener(self, listener: IModelListener) -> None:
+        access = self._sources.access()
         with _admit(access.lock):
             receipt = self._subscriptions.pop(id(listener), None)
             model = receipt.model if receipt is not None else access.current()
@@ -393,11 +427,11 @@ class ModelReads:
                         receipt.model.discard_listener(receipt.listener)
             raise
 
-    def page(
-            self, access: ModelReadAccess, scope: str, limit: int, cursor: str | None,
-            sort_key: tuple[object, ...] | None, parent: str | None, *, trace: object,
-            scan_authority: Callable[[], object], timeout: float | None = None, listener: IModelListener | None = None,
+    def _page(
+            self, scope: str, limit: int, cursor: str | None, sort_key: tuple[object, ...] | None,
+            parent: str | None, *, timeout: float | None = None, listener: IModelListener | None = None,
     ) -> dict[str, object]:
+        access, trace = self._sources.access(), self._sources.trace()
         timing = PageTiming.begin(trace) if listener is None else None
         capture_authority = scoped_stream_trace_enabled(trace)
         page = None
@@ -405,7 +439,7 @@ class ModelReads:
 
         def take(model: Model) -> tuple[dict[str, object], object]:
             page = capture_model_page(model, scope, limit, cursor, sort_key, parent)
-            return page, scan_authority() if capture_authority else None
+            return page, self._sources.scan_authority() if capture_authority else None
 
         try:
             with self._snapshot(access, take, timeout=timeout, timing=timing, listener=listener) as (_, captured):
@@ -420,13 +454,14 @@ class ModelReads:
             if timing is not None:
                 timing.emit(trace, scope, page, error)
 
-    def root_updates(self, access: ModelReadAccess, scope: str, file_ids: Iterable[str]) -> dict[str, object]:
+    def get_model_root_updates(self, scope_id: str, file_ids: Iterable[str]) -> dict[str, object]:
+        access = self._sources.access()
         selected = None
         with suppress(Exception):
             selected = private_observation.terminal_target()
-        roots = prepare_model_root_updates(scope, file_ids)
+        roots = prepare_model_root_updates(scope_id, file_ids)
         with _admit(access.lock):
-            result, source = capture_model_root_updates(access.current(), scope, roots, selected[0] if selected else None)
+            result, source = capture_model_root_updates(access.current(), scope_id, roots, selected[0] if selected else None)
         render_model_records(result)
         if source is not None and selected is not None:
             with suppress(Exception):
@@ -438,28 +473,33 @@ class ModelReads:
                 })
         return result
 
-    @staticmethod
-    def versions(access: ModelReadAccess, scope: str) -> dict[str, int]:
+    def get_model_scope_version_snapshot(self, scope_id: str) -> dict[str, int]:
+        access = self._sources.access()
         with _admit(access.lock):
             model = access.current()
-            return {"model_version": model.scope_version(model_scope_pair_id(scope)),
+            return {"model_version": model.scope_version(model_scope_pair_id(scope_id)),
                     "_global_model_version": model.version}
 
-    def full(self, access: ModelReadAccess, listener: IModelListener | None = None) -> list[ModelFile]:
-        with self._snapshot(access, _full_snapshot, listener=listener) as (_, files):
+    def _full(self, listener: IModelListener | None = None) -> list[ModelFile]:
+        diagnostics = self._sources.diagnostics()
+        if listener is not None:
+            _count_model_read(diagnostics, "model_full_snapshot_listener_registrations")
+        _count_model_read(diagnostics, "model_full_snapshot_requests")
+        with self._snapshot(self._sources.access(), _full_snapshot, listener=listener) as (_, files):
             return files
 
-    def summary(
-            self, access: ModelReadAccess, context: Callable[[], ModelSummarySources], max_age_seconds: float,
-            *, timeout: float | None = None, listener: IModelListener | None = None,
+    def _summary_read(
+            self, max_age_seconds: float, *, timeout: float | None = None, listener: IModelListener | None = None,
     ) -> dict[str, object]:
+        access = self._sources.access()
+
         def take(model: Model) -> tuple[int, ModelSummary, ModelSummaryInputs | ModelSummarySnapshot]:
             generation = model.structure_generation
             binding = self._summary_binding
             if binding is None or binding[0]() is not model or binding[1] != generation:
                 self._summary_binding = ref(model), generation
                 self._summary = ModelSummary(MODEL_LEGACY_SCOPE_ID)
-            sources = context()
+            sources = self._sources.summary_sources()
             inputs = self._summary.capture(
                 model_version=model.version, now=time.monotonic(), max_age_seconds=max_age_seconds,
                 inventory_revision=sources.inventory_revision, inventory=sources.inventory,
@@ -483,3 +523,54 @@ class ModelReads:
                 finally:
                     access.lock.release()
             return snapshot.payload()
+
+
+    def get_model_files(self) -> list[ModelFile]:
+        return self._full()
+
+    def get_model_files_and_add_listener(self, listener: IModelListener) -> list[ModelFile]:
+        return self._full(listener)
+
+    def root_references(self) -> list[ModelFile]:
+        """Borrow a shallow root snapshot for the same-process queue reader."""
+        access = self._sources.access()
+        with _admit(access.lock):
+            return list(access.current().iter_files_by_id())
+
+    def get_model_page(
+            self, scope_id: str, limit: int, cursor_file_id: str | None = None, cursor_version: int | None = None,
+            cursor_sort_key: tuple[object, ...] | None = None, parent_file_id: str | None = None, sort_mode: int = 1,
+            status_filter: str | None = None, name_filter: str | None = None, *, lock_timeout: float | None = None,
+    ) -> dict[str, object]:
+        return self._page(scope_id, limit, cursor_file_id, cursor_sort_key, parent_file_id, timeout=lock_timeout)
+
+    def get_model_page_and_add_listener(
+            self, listener: IModelListener, scope_id: str, limit: int, cursor_file_id: str | None = None,
+            cursor_version: int | None = None, cursor_sort_key: tuple[object, ...] | None = None,
+            parent_file_id: str | None = None, sort_mode: int = 1, status_filter: str | None = None,
+            name_filter: str | None = None,
+    ) -> dict[str, object]:
+        _count_model_read(self._sources.diagnostics(), "model_scoped_snapshot_registrations")
+        return self._page(scope_id, limit, cursor_file_id, cursor_sort_key, parent_file_id, listener=listener)
+
+    def get_model_summary(
+            self, max_age_seconds: float = 0.0, *, lock_timeout: float | None = None,
+    ) -> dict[str, object]:
+        return self._summary_read(max_age_seconds, timeout=lock_timeout)
+
+    def get_model_summary_and_add_listener(self, listener: IModelListener) -> dict[str, object]:
+        _count_model_read(self._sources.diagnostics(), "model_summary_snapshot_registrations")
+        return self._summary_read(0.0, listener=listener)
+
+    def notify_model_summary_changed(self) -> None:
+        access = self._sources.access()
+        with _admit(access.lock):
+            access.current().notify_summary_changed()
+
+    def is_scoped_model_stream_breadcrumb_enabled(self) -> bool:
+        return scoped_stream_trace_enabled(self._sources.trace())
+
+    def record_scoped_model_stream_breadcrumb(
+            self, phase: str, scope_id: object, page: object = None, details: dict[str, object] | None = None,
+    ) -> None:
+        record_scoped_stream(self._sources.trace(), phase, scope_id, page, details, legacy=scope_id == MODEL_LEGACY_SCOPE_ID)

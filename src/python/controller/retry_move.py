@@ -10,27 +10,38 @@ from datetime import datetime, timedelta
 from enum import Enum
 import hashlib
 import os
+import secrets
 from queue import Queue
 import time
-from typing import TYPE_CHECKING
+from typing import AbstractSet, TYPE_CHECKING, Protocol
 
 from lftp import LftpJobStatus
 from model import ModelFile
 
 from . import collision_claim
 from .collision_claim import CollisionTerminalFence
+from .command import Command
+from .persist_keys import has_persist_marker
+from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths, collision_sources, collision_sources_match
 from .retry_root_proof import CompletedRootRetries, RootProof, RootProofAuthority, RootProofKind, RootProofTarget
-from .storage_geometry import MountRoots, retry_root_layout_is_disjoint
+from .storage_geometry import MountRoots, placement_path_parts, retry_root_layout_is_disjoint, retry_root_logical_scopes
+
+from .command_reply import CommandRecorder, CommandReply
+from .retry_claim import observe_retry_claim
 
 if TYPE_CHECKING:
     from logging import Logger
+
+    from common import PathPair
     from .collision_claim import CollisionClaim, CollisionSettlement
-    from .collision_work import CollisionWork
-    from .command import Command
+    from .observed_lock import ObservedLock
+    from .collision_work import CollisionWork, PendingSettlement
     from .model_builder import ModelBuilder
     from .placement_boundary import ManualRetryMove
+    from .placement_observation import _MoveMutationTracker
     from .placement_publication import EmptyDirectoryMerge, MergedDirectorySync
-    from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths
+    from .lftp_status_intake import LftpStatusState
+    from system import SystemFile
     from .scan import ScannerProcess
 
 
@@ -83,6 +94,51 @@ class RetryMoveCollision:
     conflicts: bool
     unresolved: bool
 
+    @classmethod
+    def inspect(
+            cls, file: ModelFile, prior: CollisionClaim | None, owned: CollisionClaim | None, *,
+            fallback: bool, native_scanner: bool, model: ModelBuilder, read_pair: Callable[[], PathPair | None],
+            read_stage: Callable[[], str | None], resolve: Callable[[], tuple[str, str, str, str] | None],
+            comparing: Callable[[], bool],
+    ) -> RetryMoveCollision:
+        paths = None
+        if owned is not None and file.is_dir:
+            pair_id = file.path_pair_id
+            pair = read_pair() if not fallback else None
+            if (pair is not None and getattr(pair, "enabled", False) and pair_id is not None
+                    and file.full_path == file.name and os.name == "posix" and native_scanner):
+                # The terminal worker still verifies the selected physical roots.
+                stage, parts = read_stage(), placement_path_parts(file.name)
+                if stage and pair.local_path and parts is not None and len(parts) == 1:
+                    paths = RetryCollisionPaths.bind(os.path.join(stage, *parts), os.path.join(pair.local_path, *parts), owned, pair_id)
+            elif (resolved := resolve()) is not None:
+                paths = RetryCollisionPaths.bind(resolved[2], resolved[3], owned, pair_id)
+                if paths is not None and paths.owned_source_stamp(owned) is None:
+                    paths = None
+        conflict = file.is_dir and paths is None if owned is not None else comparing()
+        unresolved = not conflict and (paths is not None or model.has_unresolved_staging_collision(file.file_id))
+        return cls(prior, owned, paths, conflict, unresolved)
+
+    def prepare_terminal_sources(
+            self, claim: CollisionClaim, relatives: tuple[str, ...] | None,
+            resolve: Callable[[], tuple[str, str, str, str] | None], read_held: Callable[[], CollisionClaim | None],
+    ) -> tuple[frozenset[str], RetryCollisionAdmission | None] | RetryMoveFailure | None:
+        if self.paths is not None:
+            admission = RetryCollisionAdmission.capture(self.paths, relatives) if relatives is not None else None
+            if admission is None:
+                return RetryMoveFailure.coverage("collision_identity_unverified")
+            return admission.remaining, admission
+        resolved = resolve()
+        if resolved is None:
+            return None
+        _, _, source, final = resolved
+        held = read_held()
+        sources = collision_sources(source, relatives, held)
+        if (held is not claim or sources is None or claim.original not in sources
+                or not collision_sources_match(source, final, sources, held)):
+            return None
+        return frozenset(sources - {claim.original}), None
+
     @property
     def claimed_paths(self) -> tuple[str, ...] | None:
         return self.paths.claimed if self.paths is not None else None
@@ -129,6 +185,12 @@ class RetainCollisionClaim(Enum):
 RetryCollisionDecision = RetiredRetryCollision | RetryMoveFailure | RetainCollisionClaim
 
 
+class RetryRootInvalidations(Protocol):
+    def begin_final_move_local_root_invalidation(self, root: str, pair_id: str, generation: int) -> int | None: ...
+
+    def finish_final_move_local_root_invalidation(self, root: str, pair_id: str, token: int, mutated: bool) -> None: ...
+
+
 @dataclass(slots=True, kw_only=True)
 class RetryCollisionSettlement(CollisionTerminalFence):
     """Translate native facts and transfer the one pending Retry Move command."""
@@ -145,6 +207,94 @@ class RetryCollisionSettlement(CollisionTerminalFence):
     SCAN_UNAVAILABLE = RetryMoveFailure.coverage("selected_scan_unreconciled")
     SUPERSEDED = RetryMoveFailure.coverage("claim_changed")
     RETRY_LATER = RetryMoveFailure(_TEMPORARILY_UNAVAILABLE)
+
+    @classmethod
+    def launch(
+            cls, command: Command, scanner: ScannerProcess, claim: CollisionClaim,
+            sources: tuple[frozenset[str], RetryCollisionAdmission | None], claimed: tuple[str, ...],
+            current_target: Callable[[], RootProofTarget | None], tracker: _MoveMutationTracker,
+            reserve: Callable[[str, RootProofAuthority], object | None],
+            release: Callable[[str, object], None], invalidations: RetryRootInvalidations,
+            start: Callable[[CollisionClaim, RetryCollisionSettlement], bool],
+    ) -> bool | RetryMoveFailure:
+        with scanner.root_scan_admission_lock:
+            target = current_target()
+            if target is None or target.selected_scan is None:
+                return cls.SCAN_UNAVAILABLE
+            authority = RootProofAuthority(target, command.retry_move_census_deadline)
+            if reserve(target.file_id, authority) is None:
+                return False
+            try:
+                invalidation = invalidations.begin_final_move_local_root_invalidation(
+                    target.name, target.pair_id, target.selected_scan[1],
+                )
+            except Exception:
+                release(target.file_id, authority)
+                raise
+        if invalidation is None:
+            release(target.file_id, authority)
+            return False
+        remaining, admission = sources
+        scope = cls(root=target.name, pair_id=target.pair_id, scanner=scanner, invalidation=invalidation,
+                    tracker=tracker, command=command, retired=RetiredRetryCollision(claim, authority, remaining, claimed),
+                    admission=admission)
+        accepted = False
+        try:
+            accepted = start(claim, scope)
+            return accepted
+        finally:
+            if not accepted:
+                try:
+                    invalidations.finish_final_move_local_root_invalidation(target.name, target.pair_id, invalidation, False)
+                finally:
+                    release(target.file_id, authority)
+
+    def cancel_for_ingress(self, commands: Iterable[Command], refreshing: bool = False) -> None:
+        authority = self.retired.authority
+        if authority.target.selected_scan is not None and (refreshing or any(
+                cmd.action is not Command.Action.RETRY_MOVE and authority.target.overlaps(cmd.filename)
+                for cmd in commands)):
+            authority.invalidated.set()
+
+    def scan_is_current(self, floor: int | None) -> bool:
+        selected = self.retired.authority.target.selected_scan
+        if selected is None or floor is None:
+            return False
+        snapshot = self.scanner.root_scan_authority_snapshot(self.pair_id)
+        return snapshot is not None and snapshot[0] == selected[0] and snapshot[2] <= floor
+
+    def authorize(
+            self, settlement: PendingSettlement, current_scanner: ScannerProcess, collisions: CollisionWork,
+            target_current: Callable[[], bool], *, removing: bool,
+    ) -> bool:
+        authority = self.retired.authority
+        return (authority.target.selected_scan is not None and not settlement.cancelled.is_set()
+                and (removing or time.monotonic() < authority.deadline) and current_scanner is self.scanner
+                and target_current() and collisions.current(settlement))
+
+    def permit_removal(self, settlement: PendingSettlement, commands: Iterable[Command], refreshing: bool) -> bool:
+        self.cancel_for_ingress(commands, refreshing)
+        return not settlement.cancelled.is_set() and self.scan_is_current(self.empty_merge_floor)
+
+    def proof_refusal(
+            self, settlement: PendingSettlement, mounts: Callable[[], MountRoots],
+            current: Callable[[], bool],
+    ) -> CollisionSettlement | None:
+        target = self.retired.authority.target
+        try:
+            disjoint = retry_root_layout_is_disjoint(
+                target.name, target.staging_root, target.final_root, target.peer_roots, mounts(),
+            )
+        except (OSError, ValueError):
+            disjoint = False
+        if not disjoint:
+            return collision_claim.CollisionSettlement("fallback")
+        admission = self.admission
+        if admission is not None:
+            witness = admission.inspect_retry_collision_admission(settlement.claim)
+            if witness is None or not current() or not witness.is_current(admission.paths):
+                return collision_claim.CollisionSettlement("proof_refused")
+        return None
 
     def after_comparison(self, result: CollisionSettlement, superseded: bool) -> RetryCollisionDecision | None:
         if superseded:
@@ -196,12 +346,137 @@ class RetryMoveCollisionEvidence:
     status_witness: object
 
 
+    @classmethod
+    def capture(
+            cls, file: ModelFile, collision: RetryMoveCollision, guard: str | None, builder: ModelBuilder,
+            *, reconciled: bool, legacy_healthy: bool, read_local_proof: Callable[[], bool],
+            observe_claim: Callable[[str], Mapping[str, object]], owners: Iterable[str],
+            status: LftpStatusState, poll_pending: bool, backend_healthy: bool, async_poll: bool,
+            lifecycle: tuple[int, int], publication_epoch: int, stopped: Callable[[], bool],
+    ) -> RetryMoveCollisionEvidence:
+        terminalizable = builder.get_terminalizable_staging_collision_file_ids()
+        verify = getattr(builder, "has_verified_staging_collision_remote_identity", None)
+        paths = collision.claimed_paths
+        verified = callable(verify) and (
+            verify(file.file_id, claimed_paths=paths) is True if paths is not None else
+            file.file_id in terminalizable and verify(file.file_id) is True
+        )
+        held = (not reconciled and file.path_pair_id is not None and paths is not None
+                and collision.owned_claim is collision.prior_claim and verified and read_local_proof())
+        if held and guard is None:
+            subject = hashlib.sha256(file.file_id.encode("utf-8")).hexdigest()
+            held = observe_claim(subject)["state"] == "equal"
+        statuses = status.rows
+        active = set(owners)
+        active.update(row.file_id for row in statuses or () if getattr(row, "state", None) in (
+            LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING,
+        ))
+        refusal = None
+        if not reconciled and not held:
+            refusal = "selected_scan_unreconciled"
+        elif file.path_pair_id is None and not legacy_healthy:
+            refusal = "legacy_scan_unhealthy"
+        elif not verified:
+            refusal = "collision_identity_unverified"
+        elif file.file_id in active:
+            refusal = "target_work_active"
+        elif stopped():
+            refusal = "target_stopped"
+        expires = status.expires_at
+        return cls(held, refusal, active, statuses, poll_pending, backend_healthy and not status.retry_active,
+                   not isinstance(expires, datetime) or datetime.now() > expires, status.idle_authoritative is True,
+                   async_poll, lifecycle, publication_epoch, status.latest)
+
+
 @dataclass(frozen=True)
 class RetryMoveAdmissionSnapshot:
     covered: bool = False
     stopped_root: bool = False
     target: RootProofTarget | None = None
     inspection_deadline: float = 0.0
+
+
+@dataclass(frozen=True)
+class RetryRootPaths:
+    stage: str | None
+    final: str
+    remote: str
+    config: str | None
+    peers: Iterable[str | None]
+
+    def bind(
+            self, file: ModelFile, lifecycle: tuple[int, int], remote: SystemFile,
+            token: object, stopped: bool, scan: tuple[str, int] | None,
+    ) -> RootProofTarget:
+        assert self.stage and file.path_pair_id is not None
+        return RootProofTarget(
+            file.file_id, file.name, self.stage, self.final, self.config, file.path_pair_id, self.remote,
+            tuple(self.peers), retry_root_logical_scopes(file.name, self.stage, self.final), remote, token,
+            lifecycle, stopped, scan,
+        )
+
+
+@dataclass(frozen=True)
+class RetryRootAdmission:
+    command: Command
+    file: ModelFile
+    stopped_markers: AbstractSet[str]
+    downloaded_markers: AbstractSet[str]
+    remote_reconciled: bool
+    refreshing: bool
+    reserved_copy: object | None
+
+    def capture(
+            self, builder: ModelBuilder, *, paths: Callable[[], RetryRootPaths | None],
+            local_proof: Callable[[], tuple[SystemFile, str, int] | None], remote_token: Callable[[], object],
+            lifecycle: Callable[[], tuple[int, int]], overlap: Callable[[tuple[str, ...]], bool],
+            inspection_seconds: float,
+    ) -> RetryMoveAdmissionSnapshot:
+        command, file = self.command, self.file
+        pair_id = file.path_pair_id
+        root = pair_id is not None and file.is_dir and file.full_path == file.name
+        stopped = root and has_persist_marker(self.stopped_markers, file.name, pair_id)
+        stopped_root = (stopped and command.retry_move_guard is None
+                        and has_persist_marker(self.downloaded_markers, file.name, pair_id))
+        receipt, copy = command.retry_root_result, command.retry_move_copy
+        coverage = builder.has_complete_local_coverage
+        if not stopped_root and receipt is None and coverage(file.file_id):
+            return RetryMoveAdmissionSnapshot(covered=True)
+
+        refused = RetryMoveAdmissionSnapshot(stopped_root=stopped_root)
+        if (pair_id is None or not root or stopped != stopped_root or not self.remote_reconciled or self.refreshing
+                or (copy is not None and self.reserved_copy is not copy)
+                or (receipt is not None and (receipt[1] is None or receipt[0].invalidated.is_set()))):
+            return refused
+        geometry = paths()
+        if geometry is None or not geometry.stage or not geometry.final:
+            return refused
+        selected = None
+        if not stopped_root:
+            proof = local_proof()
+            if proof is None:
+                return refused
+            _, session, generation = proof
+            if not coverage(
+                    file.file_id, local_scan_session=session, local_scan_generation=generation,
+                    reconciled_remote_path_pair_ids={pair_id},
+                    local_scan_scope_tokens={pair_id: (session, generation, generation)},
+            ):
+                return refused
+            selected = session, generation
+        deadline = min(command.retry_move_census_deadline, time.monotonic() + inspection_seconds)
+        remote = builder.get_remote_source_root(file.file_id)
+        token = remote_token()
+        if remote is None or not remote.is_dir or remote.name != file.name or token is None:
+            return refused
+        target = geometry.bind(file, lifecycle(), remote, token, stopped, selected)
+        staged = (stopped_root and receipt is not None and receipt[1] is not None
+                  and receipt[1].kind in (RootProofKind.STAGED, RootProofKind.UNPROVEN_STORAGE_LAYOUT))
+        covered = staged and coverage(file.file_id)
+        # Re-read competing ownership after coverage has finished.
+        if (copy is None or not copy.retirement_admitted) and overlap(target.logical_scopes):
+            return refused
+        return RetryMoveAdmissionSnapshot(covered, stopped_root, target, deadline)
 
 
 @dataclass(frozen=True)
@@ -248,6 +523,7 @@ class RetryMoveCoordinator:
                  collisions: CollisionWork) -> None:
         self._operations = operations
         self._collisions = collisions
+        self.incarnation = secrets.token_hex(16)
         self._logger = logger
         self._proofs: CompletedRootRetries[Command] = CompletedRootRetries(wake, logger)
         self.census_owner: Command | None = None
@@ -257,6 +533,9 @@ class RetryMoveCoordinator:
     def held_claim(self) -> CollisionClaim | None:
         claim = self._held_claim
         return claim if self._collisions.claim is claim else None
+
+    def observe_claim(self, subject: str, work_lock: ObservedLock | None) -> dict[str, object]:
+        return observe_retry_claim(subject, self.incarnation, self._collisions, work_lock, self.held_claim)
 
     def completed_claim(self, file_id: str) -> CollisionClaim | None:
         claim = self._collisions.completed_claim(file_id)
@@ -595,6 +874,16 @@ class RetryMoveCoordinator:
                 self._operations.root_scope_current(file, original.lifecycle):
             return proof.kind
         return None
+
+    def dispatch(self, command: Command, file: ModelFile, deferred: list[Command], record: CommandRecorder) -> None:
+        def fail(failure: RetryMoveFailure) -> None:
+            self.reject(command)
+            CommandReply(failure.message, failure.status).reject_dispatch(
+                command, file, self._logger, record, reason=failure.reason, authority=failure.authority,
+            )
+
+        if self.run(command, file, deferred, fail):
+            CommandReply().publish_dispatch(command, file, record)
 
     def run(
             self, command: Command, file: ModelFile, deferred: list[Command],

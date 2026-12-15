@@ -1,6 +1,8 @@
 from queue import Queue
 from unittest.mock import Mock
 
+import pytest
+
 from controller import queue_retry
 from controller.command import Command
 from controller.queue_retry import (
@@ -344,13 +346,13 @@ def test_retry_turn_keeps_multiple_joined_carriers_and_restoration_independent()
     replacement = DeferredQueueIntent(Command(Command.Action.QUEUE, selected), selected, "one")
     owner.retain(replacement)
     assert not owner.can_resume(first)
-    assert turn.direct_failure(first.command, None) is None
+    turn.reject(first.command, None, 409, lambda *_: pytest.fail("stopped attempt retired twice"))
     assert first.failure_notified and owner[selected] is replacement and not replacement.failure_notified
     assert owner.can_resume(second)
 
     blocked = Mock(return_value=DeferredQueueRetirement.RESTORING)
     assert owner.retire(second, "stop_state_unknown", 409, blocked) is DeferredQueueRetirement.RESTORING
-    assert turn.direct_failure(second.command, peer) is None
+    turn.reject(second.command, peer, 409, lambda *_: pytest.fail("retired owner accepted"))
     assert second.failure_notified and owner[peer] is second
     assert not owner.can_resume(second)
     assert owner.take_replies(ingress, (second,)) == ()
@@ -372,14 +374,17 @@ def test_joined_reservation_transfers_only_the_current_unstopped_attempt():
     assert replacement.file_id not in owner
 
 
-def test_direct_failure_returns_the_exact_stage_wait_for_restoration():
+def test_direct_failure_retires_only_the_exact_stage_wait_with_original_status():
     staged = _intent()
     staged.staging_scan_wait = Mock()
     owner = DeferredQueueOwner((staged,))
     turn = DeferredQueueRetries(owner, Queue())
-    assert turn.direct_failure(Command(Command.Action.QUEUE, staged.file_id), staged.file_id) is None
+    retire = Mock()
+    turn.reject(Command(Command.Action.QUEUE, staged.file_id), staged.file_id, 409, retire)
+    retire.assert_not_called()
     assert not staged.failure_notified
-    assert turn.direct_failure(staged.command, None) is staged
+    turn.reject(staged.command, None, 404, retire)
+    retire.assert_called_once_with(staged, "staging_wait_rejected", 404)
     assert staged.failure_notified and owner[staged.file_id] is staged
 
 

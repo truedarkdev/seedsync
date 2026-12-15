@@ -542,7 +542,7 @@ def _exercise_expired_idle_retry(
                 if scenario == 'renew-guard-held-late-overlap-scan':
                     controller._pending_completions.add((name + '/season', pair, None))
             if comparison_before is not None and scenario == 'renew-guard-held-rotated':
-                controller._Controller__retry_move_incarnation = 'f' * 32
+                controller._Controller__retry_moves.incarnation = 'f' * 32
             if comparison_before is not None and scenario == 'renew-guard-held-late-stale-scan':
                 original_check = controller._Controller__has_current_local_root_scan_proof
                 checks = []

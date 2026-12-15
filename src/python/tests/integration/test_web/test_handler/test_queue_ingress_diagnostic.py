@@ -123,7 +123,7 @@ def test_coalesced_callbacks_keep_their_own_request_tokens():
             callback = WebResponseActionCallback()
             callback.queue_ingress_token = token
             command.add_callback(callback)
-        controller._Controller__notify_queue_failure_callbacks(command, "test", 409)
+        controller._queue_retries().notify_failure(command, "test", 409)
         events = [row for row in collector.snapshot()["entries"]
                   if row["message"] == "queue_ingress" and row["details"]["phase"] == "callback"]
         assert {row["corr_id"] for row in events} == {"queue-ingress:" + first, "queue-ingress:" + second}
@@ -156,7 +156,7 @@ def test_coalesced_trace_observes_the_captured_waiter_after_callback_reentry():
             raise RuntimeError("waiter disconnected")
 
         first.on_failure = reenter
-        controller._Controller__notify_queue_failure_callbacks(command, "test", 409)
+        controller._queue_retries().notify_failure(command, "test", 409)
         assert second.success is False
         assert second.queue_trace_flow_id == flow_id
         entries = collector.snapshot()["entries"]
@@ -293,8 +293,8 @@ def test_disabled_ingress_does_not_generate_token_or_clock():
         lambda: True, policy={"default": "info"},
     )
     try:
-        with patch("controller.controller.secrets.token_hex", side_effect=AssertionError("token")), \
-                patch("controller.controller.time.monotonic_ns", side_effect=AssertionError("clock")):
+        with patch("controller.command_trace.secrets.token_hex", side_effect=AssertionError("token")), \
+                patch("controller.command_trace.time.monotonic_ns", side_effect=AssertionError("clock")):
             assert controller.begin_queue_ingress_trace() is None
     finally:
         owner.doCleanups()
@@ -310,8 +310,8 @@ def test_ingress_failures_do_not_prevent_queue_insertion(failure):
     })
     controller._Controller__context.breadcrumb_trace = collector
     target = {
-        "token": "controller.controller.secrets.token_hex",
-        "clock": "controller.controller.time.monotonic_ns",
+        "token": "controller.command_trace.secrets.token_hex",
+        "clock": "controller.command_trace.time.monotonic_ns",
         "sink": "common.breadcrumb_trace.BreadcrumbTraceCollector.record",
         "gate": "common.breadcrumb_trace.BreadcrumbTraceCollector.is_explicitly_configured",
     }[failure]

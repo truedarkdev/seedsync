@@ -133,7 +133,7 @@ class RenderObservation:
                 state = getattr(published, "state", None)
                 serialized_state = MODEL_FILE_STATE_NAMES.get(state)
                 pending = controller._pending_completions.snapshot().entries
-                reservations = getattr(controller, "_Controller__move_attempt_reservations", set())
+                reservations = getattr(getattr(controller, "_move_attempts", None), "entries", {})
                 private_observation.emit_terminal(terminal_target, "publication", {
                     "build_kind": lifecycle_publication_build_kind,
                     "full": choice.route.required, "pair_adopted": choice.pair.published,

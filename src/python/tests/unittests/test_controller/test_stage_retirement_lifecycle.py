@@ -334,7 +334,7 @@ def test_late_link_retirement_does_not_bypass_the_ordinary_stop_gate(tmp_path, m
     inode = src.stat().st_ino
     candidate = ModelFile(name, False)
     roots = (str(stage), str(final))
-    journal, context = controller._Controller__retirement_binding(name, None, str(src), str(dst), roots)
+    journal, context = controller._placement_paths.journal(name, None, str(src), str(dst), roots)
     original_path_exists = retirement_journal.path_exists
     injecting = False
     before = []

@@ -87,10 +87,10 @@ def test_held_native_extract_start_allows_validate_process_to_exit(paths):
     with (patch.object(ExtractProcess, "start", new=held_start),
           patch.object(ExtractProcess, "close_queues", new=finish_extract),
           patch.object(ValidateProcess, "close_queues", new=finish_validate)):
-        ready = controller._Controller__validate_worker.ready(False)
+        ready = controller._auxiliary.validate.ready(False)
         assert ready.finished.result(timeout=3)
         assert validate.pid is not None
-        pending = controller._Controller__extract_worker.ready(False)
+        pending = controller._auxiliary.extract.ready(False)
         try:
             assert extract_entered.wait(3)
             with ThreadPoolExecutor(max_workers=1) as executor:

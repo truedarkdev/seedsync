@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from _thread import LockType
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from logging import Logger
 from threading import Lock
 from typing import TYPE_CHECKING, Callable, Protocol
+
+from lftp import LftpError
+from transfer import RcloneTransferError
 
 if TYPE_CHECKING:
     from common import AppProcess, Config, MultiprocessingLogger
@@ -22,11 +26,26 @@ class _AuxiliaryShutdown(Protocol):
     def close(self) -> None: ...
 
 
+class _Closeable(Protocol):
+    def close(self) -> None: ...
+
+
+class _NativeOwner(_Closeable, Protocol):
+    def stop_admitting(self) -> None: ...
+
+
+class _TransferBackend(Protocol):
+    def raise_pending_error(self) -> None: ...
+
+    def exit(self) -> None: ...
+
+
 @dataclass
 class ProcessShutdown:
     logger: Logger
     timeout: float = 2
     _closing: bool = field(default=False, init=False)
+    prepared: bool = field(default=False, init=False)
     _close_lock: LockType = field(default_factory=Lock, init=False, repr=False)
 
     @staticmethod
@@ -42,6 +61,25 @@ class ProcessShutdown:
         if lftp is not None:
             lftp.start()
 
+    def observe_workers(
+            self, transfer: _TransferBackend, active: ScannerProcess, local: ScannerProcess,
+            remote: ScannerProcess, *, remote_failed: Callable[[str], None],
+    ) -> None:
+        try:
+            transfer.raise_pending_error()
+        except (LftpError, RcloneTransferError) as error:
+            self.logger.warning("Caught transfer backend error: %s", error)
+        active.propagate_exception()
+        local.propagate_exception()
+        try:
+            remote.propagate_exception()
+        except Exception as error:
+            remote_failed(str(error))
+            raise
+
+    def mark_prepared(self) -> None:
+        self.prepared = True
+
     def begin_close(self) -> bool:
         with self._close_lock:
             if self._closing:
@@ -49,23 +87,80 @@ class ProcessShutdown:
             self._closing = True
             return True
 
+    def seal_runtime_work(
+            self, lock: AbstractContextManager[object], native_children: _NativeOwner, settled_copies: _Closeable,
+            stage_reads: _Closeable | None,
+    ) -> None:
+        # Seal intake under the work lock before any native joins or callbacks.
+        steps = [("native child admission", native_children.stop_admitting),
+                 ("settled copy admission", settled_copies.close)]
+        if stage_reads is not None:
+            steps.append(("startup staging reads", stage_reads.close))
+        failures = []
+        with lock:
+            for label, action in steps:
+                try:
+                    action()
+                except Exception as exc:
+                    failures.append((label, exc))
+        for label, error in failures:
+            self.logger.error("Ignoring controller teardown failure during %s; continuing shutdown", label,
+                              exc_info=error)
+
+    def drain_runtime_work(self, copies: _Closeable | None, native_children: _NativeOwner) -> None:
+        if copies is not None:
+            self.attempt("copy ownership", copies.close)
+        self.attempt("native child ownership", native_children.close)
+
+    def drain_transfer(
+            self, owner: LftpOperationOwner, backend: _TransferBackend, settle_pending: Callable[[], None],
+    ) -> None:
+        self.attempt("transfer admission", owner.begin_closing)
+        self.attempt("transfer outcomes", settle_pending)
+        try:
+            forced = getattr(backend, "force_close", None)
+            owner.shutdown(
+                backend.exit, (lambda: self.attempt("lftp forced close", forced)) if callable(forced) else None,
+                self.timeout, self.logger,
+            )
+        except LftpError as exc:
+            self.logger.warning("Ignoring lftp teardown failure: %s", exc)
+        except Exception:
+            self.logger.exception("Ignoring lftp teardown failure; continuing shutdown")
+
     def close_runtime(
-            self, runtime: PathPairRuntime, extract: _AuxiliaryShutdown, validate: _AuxiliaryShutdown,
-            retirement: RetiredPathPairScanners | None, logs: MultiprocessingLogger, monitor: ControllerLockMonitor | None,
+            self, runtime: PathPairRuntime, extract: _AuxiliaryShutdown | None, validate: _AuxiliaryShutdown | None,
+            retirement: RetiredPathPairScanners | None, logs: MultiprocessingLogger | None,
+            monitor: ControllerLockMonitor | None,
     ) -> None:
         if monitor is not None:
             self.attempt("lock monitor stop", monitor.stop)
         active_stopped = self.scanners(runtime.active_process, runtime.local_process, runtime.remote_process)
-        auxiliary = (("extract", extract), ("validate", validate))
-        for label, worker in auxiliary:
-            self.attempt(f"{label} worker begin close", worker.begin_close)
-        for label, worker in auxiliary:
-            self.attempt(f"{label} worker close", worker.close)
-        if active_stopped and runtime.active_scanner is not None:
-            self.attempt("active scanner close", runtime.active_scanner.close)
+        self.close_auxiliary(extract, validate)
+        self._close_active_scanner(runtime, active_stopped)
         if retirement is not None:
             self.attempt("retired scan close", retirement.close, self.timeout * 3)
-        self.attempt("mp logger stop", logs.stop)
+        if logs is not None:
+            self.attempt("mp logger stop", logs.stop)
+
+    def close_scanners(self, runtime: PathPairRuntime) -> None:
+        active_stopped = self.scanners(runtime.active_process, runtime.local_process, runtime.remote_process)
+        self._close_active_scanner(runtime, active_stopped)
+
+    def _close_active_scanner(self, runtime: PathPairRuntime, stopped: bool) -> None:
+        if stopped and runtime.active_scanner is not None:
+            self.attempt("active scanner close", runtime.active_scanner.close)
+
+    def close_auxiliary(
+            self, extract: _AuxiliaryShutdown | None, validate: _AuxiliaryShutdown | None,
+    ) -> None:
+        auxiliary = (("extract", extract), ("validate", validate))
+        for label, worker in auxiliary:
+            if worker is not None:
+                self.attempt(f"{label} worker begin close", worker.begin_close)
+        for label, worker in auxiliary:
+            if worker is not None:
+                self.attempt(f"{label} worker close", worker.close)
 
     def attempt(self, label: str, action: Callable, *args: object) -> None:
         try:

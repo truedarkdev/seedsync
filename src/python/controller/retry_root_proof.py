@@ -13,9 +13,13 @@ import stat
 import time
 from typing import Generic, TypeVar
 
+from model import ModelFile
+
 from common import Constants
 from system import SystemFile
 
+from .pair_work import pair_path
+from .placement_commands import retry_paths_overlap
 from .placement_artifacts import StagingArtifactScope, StagingArtifactWitness, is_lftp_artifact
 from .placement_manifest import TreeManifest, manifest_entry
 from .placement_namespace import file_stamp
@@ -104,6 +108,19 @@ def _mount_id(descriptor: int) -> int | None:
 
 
 @dataclass(frozen=True)
+class RetryRootSelection:
+    file: ModelFile
+    roots: tuple[str | None, str, str] | None
+    remote: SystemFile | None
+    remote_token: object
+    lifecycle: tuple[int, int]
+    failed: bool
+    stopped: bool
+    reconciled: bool
+    refreshing: bool
+
+
+@dataclass(frozen=True)
 class RootProofTarget:
     file_id: str
     name: str
@@ -120,6 +137,18 @@ class RootProofTarget:
     lifecycle: tuple[int, int]
     explicitly_stopped: bool
     selected_scan: tuple[str, int] | None
+
+    def overlaps(self, file_id: str) -> bool:
+        path = pair_path(file_id, self.pair_id)
+        return path is not None and any(retry_paths_overlap(path, scope) for scope in self.logical_scopes)
+
+    def admits_collision(self, selected: RetryRootSelection) -> bool:
+        file = selected.file
+        return (not selected.refreshing and file.file_id == self.file_id and file.path_pair_id == self.pair_id
+                and selected.failed and selected.lifecycle == self.lifecycle
+                and selected.roots == (self.staging_root, self.final_root, self.remote_path)
+                and not selected.stopped and selected.reconciled and selected.remote_token is not None
+                and self.remote_is_current(selected.remote, selected.remote_token, allow_successor=True))
 
     def remote_is_current(self, source: SystemFile | None, token: object, *, allow_successor: bool) -> bool:
         if source is self.remote and token == self.remote_token:

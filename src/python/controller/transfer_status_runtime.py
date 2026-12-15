@@ -1,0 +1,151 @@
+"""Observe and publish one backend status poll within its publication generation."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from functools import partial
+from typing import TYPE_CHECKING
+
+from common.status import TransferIssue
+from lftp import LftpJobStatus
+
+from .lftp_operation_owner import LftpOperationOwner, poll_lftp_status
+from .lftp_status_intake import LftpStatusState, StatusReceipt
+from .poll_trace import PollTrace
+
+if TYPE_CHECKING:
+    from common import Context
+    from lftp import Lftp
+    from logging import Logger
+    from transfer import RcloneTransferBackend
+
+
+@dataclass(frozen=True)
+class StatusPollTransport:
+    owner: Callable[[], LftpOperationOwner]
+    backend: Callable[[], Lftp | RcloneTransferBackend]
+    uses_executor: Callable[[], bool]
+    submit: Callable[[Callable, tuple[int, str | None]], bool]
+
+
+@dataclass(frozen=True)
+class StatusPollDiagnostics:
+    trace: Callable[[], PollTrace]
+    context: Callable[[], Context]
+    logger: Callable[[], Logger]
+
+
+@dataclass(frozen=True)
+class StatusPublicationFence:
+    lock: Callable[[], AbstractContextManager]
+    epoch: Callable[[], int]
+
+
+@dataclass(frozen=True)
+class CensusListeners:
+    discard_child_receipts: Callable[[], None]
+    observe_children: Callable[[list[LftpJobStatus], tuple], None]
+    resolve_stops: Callable[[tuple, bool, int, bool], None]
+
+
+class TransferStatusRuntime:
+    """Own in-flight poll admission, acceptance, and census delivery order."""
+
+    def __init__(
+            self, transport: StatusPollTransport, status: Callable[[], LftpStatusState],
+            publication: StatusPublicationFence, listeners: CensusListeners, diagnostics: StatusPollDiagnostics,
+    ) -> None:
+        self._transport, self._state, self._diagnostics = transport, status, diagnostics
+        self._publication, self._listeners = publication, listeners
+
+    def take_lftp_status_poll_correlation(self) -> str | None:
+        return self._diagnostics.trace().take()
+
+    def status_authority_context(self, poll_due: bool, *, dispatch_count: Callable[[], int]) -> dict[str, object]:
+        return self._transport.owner().status_observation(poll_due, dispatch_count())
+
+    def has_current_complete_membership(self, statuses: list[LftpJobStatus] | None) -> bool:
+        states = self._state().membership_states(statuses, self._publication.epoch())
+        return states is not None and all(state is not None for state in states)
+
+    def _publish(
+            self, statuses: list[LftpJobStatus], healthy: bool, correlation: str | None,
+            disposition: str = "accepted",
+    ) -> tuple[list[LftpJobStatus], bool]:
+        backend, context = self._transport.backend(), self._diagnostics.context()
+        if disposition == "accepted":
+            issue = getattr(backend, "last_transfer_issue", None)
+            if isinstance(issue, TransferIssue):
+                status = context.status.controller
+                if status.latest_transfer_issue != issue:
+                    status.latest_transfer_issue = issue
+        self._diagnostics.trace().snapshot(context, backend, correlation, statuses, healthy, disposition)
+        return statuses, healthy
+
+    def poll_snapshot(self) -> tuple[list[LftpJobStatus], bool] | None:
+        state, trace = self._state(), self._diagnostics.trace()
+        asynchronous = self._transport.uses_executor()
+        if asynchronous:
+            owner = self._transport.owner()
+            if owner.status_future is not None:
+                return self._harvest(owner, state, trace)
+
+        state.begin_poll(asynchronous=asynchronous)
+        backend = self._transport.backend()
+        correlation, command_correlation, observe = trace.begin(self._diagnostics.context(), backend)
+        poll = partial(poll_lftp_status, backend, private_census=asynchronous,
+                       command_correlation=command_correlation, observe=observe)
+        if asynchronous:
+            with self._publication.lock():
+                epoch = self._publication.epoch()
+            if not self._transport.submit(poll, (epoch, correlation)):
+                trace.correlation = None
+            return None
+
+        try:
+            result = poll()
+        except Exception:
+            trace.correlation = None
+            raise
+        state.latest = StatusReceipt(result.statuses, self._publication.epoch(), correlation)
+        return self._publish(result.statuses, result.healthy, correlation)
+
+    def _harvest(
+            self, owner: LftpOperationOwner, state: LftpStatusState, trace: PollTrace,
+    ) -> tuple[list[LftpJobStatus], bool] | None:
+        completed = owner.completed_status()
+        if completed is None:
+            return None
+        result = completed.read()
+        correlation = completed.correlation
+        with self._publication.lock():
+            epoch = self._publication.epoch()
+            disposition = owner.take_status(completed, epoch)
+            if disposition == "retired":
+                return None
+            if disposition == "accepted" and not isinstance(result, Exception):
+                census = state.accept_native(result, epoch, correlation)
+            else:
+                state.retire()
+                self._listeners.discard_child_receipts()
+        if disposition == "epoch_rejected":
+            self._publish([], False, correlation, disposition)
+            trace.correlation = None
+            return None
+        if correlation != trace.correlation:
+            trace.correlation = None
+        if isinstance(result, Exception):
+            self._diagnostics.logger().warning("Asynchronous lftp status poll failed: %s", result)
+            return list(state.rows or []), False
+        try:
+            self._listeners.observe_children(result.statuses, census)
+        except Exception:
+            self._listeners.discard_child_receipts()
+            self._diagnostics.logger().warning("Unable to update child receipt from status census", exc_info=True)
+        try:
+            self._listeners.resolve_stops(census[0], result.healthy, epoch, result.complete)
+        except Exception:
+            self._diagnostics.logger().warning("Unable to settle Stop from status census", exc_info=True)
+        return self._publish(result.statuses, result.healthy, correlation)

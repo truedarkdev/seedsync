@@ -386,7 +386,7 @@ def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer
                         controller.process()
                         assert controller._Controller__path_pair_refresh_generation == generation
                         assert not controller._Controller__path_pair_refresh_requested
-                        assert not controller._Controller__deferred_path_pair_refresh.done()
+                        assert not controller._path_pair_refresh.deferred.done()
                     assert not release.is_set()
                     assert _inode_hash(staged_child) == expected and not final_child.exists()
                     print(f"held rename green {peer_pair} {control}: queue_ms={queue_elapsed*1000:.1f} "
@@ -432,7 +432,7 @@ def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer
                 assert _inode_hash(linked_source) == expected
                 assert final_child.stat().st_nlink == linked_source.stat().st_nlink == 2
             if control == "refresh":
-                assert controller._Controller__path_pair_refresh_completed_generation == generation + 1
+                assert controller._path_pair_refresh.completed == generation + 1
     finally:
         release.set()
         if not controller_closed:
@@ -1445,7 +1445,7 @@ def _exit_at_automatic_copy_recovery_commit(sandbox, boundary, starting_phase, l
                 sibling.write_bytes(b"fixture sibling payload")
                 os.utime(sibling, ns=(1_700_000_000_000_000_000,) * 2)
     binding = str(stage_root), str(final_root)
-    marker, context = controller._Controller__retirement_binding(name, PAIR, str(source), str(destination), binding)
+    marker, context = controller._placement_paths.journal(name, PAIR, str(source), str(destination), binding)
     witness = retirement_journal.source_tree_witness(str(source))
     placement_publication.remove_published_source(
         str(source), witness.root_stat, witness.claim_snapshot, verified_destination=str(destination),
@@ -1608,7 +1608,7 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
     assert (file_id not in persist.move_failure_counts) is committed
     stage_root, final_root = (tmp_path / side for side in ("stage", "final"))
     source, final = str(stage_root / "recovered"), str(final_root / "recovered")
-    marker, _ = controller._Controller__retirement_binding("recovered", PAIR, source, final,
+    marker, _ = controller._placement_paths.journal("recovered", PAIR, source, final,
                                                           (str(stage_root), str(final_root)))
     assert retirement_journal.read(marker) == receipt["marker"]
     try:
@@ -1739,7 +1739,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
         entries = sum(1 + len(files) for _, _, files in os.walk(final))
         assert entries == (2148 if wide_frontier else 2131) + (2 if large_proof else 0)
     placement_roots = str(stage_root), str(final_root)
-    marker, context = controller._Controller__retirement_binding(
+    marker, context = controller._placement_paths.journal(
         recovery_name, PAIR, source, destination, placement_roots,
     )
     expected = _inode_hash(final / "nested" / "payload")
@@ -2110,7 +2110,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                     assert not observed["committed"] and _inode_hash(final / "nested" / "payload") == expected
                     with patch.object(controller, "_Controller__replace_path_pair_runtime", return_value=None):
                         controller.process()
-                    assert controller._Controller__path_pair_refresh_completed_generation == prior_generation + 1
+                    assert controller._path_pair_refresh.completed == prior_generation + 1
                 elif case.endswith("rewrite"):
                     assert (final / "nested" / "payload").read_bytes() == b"fixture updated content"
                 elif case.endswith("parked"):
@@ -2178,7 +2178,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                 controller.refresh_path_pairs()
                 assert not controller._Controller__path_pair_refresh_requested
                 assert controller._Controller__path_pair_refresh_generation == generation
-                assert controller._Controller__deferred_path_pair_refresh is not None
+                assert controller._path_pair_refresh.deferred is not None
                 if projecting_refresh:
                     publish_file = controller._Controller__project_completed_placement
 
@@ -2259,7 +2259,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                     controller.refresh_path_pairs()
                     assert not controller._Controller__path_pair_refresh_requested
                     assert controller._Controller__path_pair_refresh_generation == prior
-                    assert controller._Controller__deferred_path_pair_refresh is not None
+                    assert controller._path_pair_refresh.deferred is not None
                 if case in ("stage-arrives", "marker-temp-late"):
                     stage.mkdir()
                     (stage / "late").write_bytes(b"later Stage payload")
@@ -2291,11 +2291,11 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
             controller._lftp_status.next_poll_at = None
             if parent_sync:
                 deadline = time.monotonic() + 2
-                while (controller._Controller__path_pair_refresh_completed_generation != prior + 1
+                while (controller._path_pair_refresh.completed != prior + 1
                        and time.monotonic() < deadline):
                     controller.process()
                     time.sleep(0.005)
-                assert controller._Controller__path_pair_refresh_completed_generation == prior + 1
+                assert controller._path_pair_refresh.completed == prior + 1
                 for scan in scans[1:]:
                     scan.run_loop()
                 builder.request_rebuild()
@@ -2341,11 +2341,11 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
             generation, = projected
             if over_budget:
                 deadline = time.monotonic() + 8
-            while (controller._Controller__path_pair_refresh_completed_generation != generation + 1
+            while (controller._path_pair_refresh.completed != generation + 1
                    and time.monotonic() < deadline):
                 controller.process()
                 time.sleep(0.005)
-            assert controller._Controller__path_pair_refresh_completed_generation == generation + 1
+            assert controller._path_pair_refresh.completed == generation + 1
         assert recovery_id in persist.final_move_succeeded_file_names
         assert retirement_journal.read(marker)["phase"] == "settled"
         assert not stage.exists() and _inode_hash(final / "nested" / "payload") == expected
@@ -2616,9 +2616,9 @@ def test_fresh_controller_recovers_only_the_exact_native_child(tmp_path, phase, 
         staged_sibling.write_bytes(remote_sibling.read_bytes())
         os.utime(staged_sibling, ns=(remote_sibling.stat().st_atime_ns, remote_sibling.stat().st_mtime_ns))
         paths = controller._Controller__resolve_safe_final_move_paths(sibling, PAIR)
-        config_path = controller._Controller__retirement_config_path()
+        config_path = controller._placement_paths.config
         assert config_path is not None and paths is not None
-        binding = NativeChildScope(PAIR, sibling).bind(config_path, controller._Controller__retirement_remote_path(PAIR), paths)
+        binding = NativeChildScope(PAIR, sibling).bind(config_path, controller._placement_paths.remote(PAIR), paths)
         prepared = binding.prepare(staged_sibling.stat())
         assert prepared.record is not None
         placement_publication.rename_no_replace(str(staged_sibling), str(final_sibling))
@@ -2879,7 +2879,7 @@ def test_native_child_retirement_keeps_the_existing_publication_permit(tmp_path,
         assert _native_marker(tmp_path).exists() is (control in ("foreign", "source-replaced"))
         assert cleanup_error.is_set() is (control == "stop-clear-eio")
         if control in ("stop", "stop-clear-eio", "refresh"):
-            assert CHILD_ID not in controller._Controller__move_attempt_reservations
+            assert CHILD_ID not in controller._move_attempts.entries
         if control == "refresh":
             assert not (replacement / ROOT / CHILD).exists()
     finally:

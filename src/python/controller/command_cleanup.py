@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from logging import Logger
@@ -25,15 +25,17 @@ from lftp import LftpError
 from model import ModelFile
 from ssh import RemoteRemovePermissionError
 
+from .command import Command
+from .command_reply import CommandRecorder, CommandReject, CommandReply
 from .file_event import FileEvent
 from .command_trace import timing_correlation
-from .delete.delete_plan import LocalDeleteProof
+from .delete.delete_plan import LocalDeleteProof, local_delete_collision
 from .delete.delete_process import DeleteLocalProcess, DeleteProcess
-from .delete_ingress import DeleteAdmissions, LocalDeletePreparation
+from .delete_ingress import DELETE_ACTIONS, DeleteAdmissions, LocalDeletePreparation
 
 if TYPE_CHECKING:
     from common import MultiprocessingLogger
-    from .command import Command
+    from .collision_work import CollisionWork
     from .delete.delete_plan import LocalDeleteScope
 
 
@@ -653,3 +655,157 @@ class CommandProcessCleanup:
         except Exception:
             # Timing evidence must never change cleanup or callback behavior.
             pass
+
+
+_DELETE_READY_STATES = (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED, ModelFile.State.EXTRACTED)
+
+
+@dataclass(frozen=True)
+class DeleteCommand:
+    command: Command
+    file: ModelFile
+    processes: CommandProcesses
+    lock: ContextManager[object]
+    deferred: list[Command]
+    logger: Logger
+    reject: CommandReject
+
+    def refuse(self, message: str, status: int = 409) -> None:
+        self.reject(self.command, message, status, self.file)
+
+    def verify_auto_purge(self, *, eligible: bool, enabled: bool, refreshing: bool,
+                          lifecycle_current: Callable[[], bool], remote_covered: Callable[[], bool],
+                          defer: Callable[[str | None, str], None]) -> bool:
+        purge = self.command.auto_purge
+        assert purge is not None
+        if (not eligible or self.file.local_modified_timestamp != purge.modified_at or self.file.path_pair_id != purge.pair
+                or refreshing or not lifecycle_current() or not enabled):
+            self.refuse("Auto-purge no longer has current local and remote authority")
+        elif not remote_covered():
+            defer(self.file.path_pair_id, self.file.file_id)
+            self.refuse("Auto-purge is waiting for remote reconciliation")
+        else:
+            return True
+        return False
+
+    def verify_local(self, *, busy: bool, completion: bool, auxiliary: bool) -> bool:
+        if busy or (self.command.auto_purge is not None and (completion or auxiliary)):
+            self.refuse("Transfer is still pending or active; Delete Local was rejected")
+            return False
+        state = self.file.state
+        if not completion and state not in (*_DELETE_READY_STATES, ModelFile.State.MOVE_FAILED):
+            self.refuse(f"Local file '{self.command.filename}' cannot be deleted in state {state}")
+            return False
+        return True
+
+    def verify_remote(self, authorized: Callable[[object], bool]) -> bool:
+        with self.lock:
+            origin, token = self.command.origin, self.command.lifecycle_token
+        if origin == "auto_queue" and not authorized(token):
+            with self.lock:
+                refused = self.processes.admissions.refuse_auto_queue(self.command)
+            if refused:
+                self.refuse("Auto-queue remote delete no longer has current lifecycle authority")
+                return False
+        state = self.file.state
+        if state not in (*_DELETE_READY_STATES, ModelFile.State.DELETED):
+            self.refuse(f"Remote file '{self.command.filename}' cannot be deleted in state {state}")
+            return False
+        if self.file.remote_size is None:
+            self.refuse(f"File '{self.command.filename}' does not exist remotely", 404)
+            return False
+        return True
+
+    def _park(self) -> None:
+        with self.lock:
+            self.processes.admissions.park(self.command, self.deferred)
+
+    def prepare_local(
+            self, collisions: CollisionWork, active: Callable[[], bool], colliding: Callable[[], bool],
+            read_scope: Callable[[], LocalDeleteScope],
+            lifecycle: Callable[[], int], absent_blocker: Callable[[], str | None],
+    ) -> LocalDeleteProof | None:
+        file_id = self.file.file_id
+        if active():
+            self._park()
+            return None
+        try:
+            collision = local_delete_collision(collisions, colliding=colliding(), can_cancel=self.command.auto_purge is None)
+            if collision == "waiting":
+                self._park()
+                return None
+            if collision != "ready":
+                self.refuse("Local file is still being compared; Delete Local was rejected")
+                return None
+            scope = read_scope()
+            proof = self.processes.prepare_local_delete(
+                self.command, file_id, self.lock, self.deferred, scope, lifecycle(), logger=self.logger,
+            )
+        except CancelledError:
+            CommandProcess.notify_unstarted(tuple(self.command.callbacks))
+            return None
+        except (LftpError, OSError) as error:
+            self.refuse(str(error))
+            return None
+        if proof is not None and (failure := proof.refusal(self.command.filename, absent_blocker)) is not None:
+            self.refuse(*failure)
+            return None
+        return proof
+
+    def reserve_worker(
+            self, local_proof: LocalDeleteProof | None, revoke_folder: Callable[[], bool],
+            advance_lifecycle: Callable[[str], None],
+    ) -> bool:
+        action = self.command.action
+        if action not in DELETE_ACTIONS or (action is Command.Action.DELETE_LOCAL) != (local_proof is not None):
+            self.refuse("Delete target could not be verified")
+            return False
+        file_id = self.file.file_id
+        if self.processes.defer_delete_worker(
+                self.command, self.deferred, self.lock, logger=self.logger, physical_file_id=file_id,
+        ):
+            return False
+        if self.command.auto_purge is None:
+            if not revoke_folder():
+                self.refuse("Folder restart intent could not be revoked", 503)
+                return False
+            # Later commands cannot use authority from before this Delete.
+            advance_lifecycle(file_id)
+        return True
+
+    def start_worker(
+            self, target: LocalDeleteProof | Callable[[], AppOneShotProcess], *, post_callback: Callable[[], None],
+            logger: MultiprocessingLogger, markers: set[str], lifecycle: Callable[[str], int | None],
+            clear_validation: Callable[[str], None], record: CommandRecorder,
+    ) -> None:
+        local = isinstance(target, LocalDeleteProof)
+        file_id = self.file.file_id
+        mark_stopped = local and self.command.auto_purge is None
+        owner = self.processes.launch(
+            self.command, self.file, target, post_callback, logger, self.lock,
+            provisional_stop_epoch=lifecycle(file_id) if mark_stopped and file_id not in markers else None,
+        )
+        if owner is None:
+            return
+        if mark_stopped:
+            markers.add(file_id)
+        if mark_stopped or not local:
+            clear_validation(file_id)
+        details: dict[str, object] = {
+            "command": self.command.action.name, "await_completion": local,
+            "mode": target.plan.mode.value if local else "delete_remote_process",
+        }
+        details.update(owner.result_fields())
+        with suppress(Exception):
+            record(self.command, "command_dispatched", details, file=self.file)
+
+    def complete_metadata(self, mode: str, record: CommandRecorder) -> None:
+        with self.lock:
+            self.processes.admissions.release(self.command)
+        CommandReply().notify(self.command, callback_failed=partial(self.logger.warning, "Delete callback failed",
+                                                                    exc_info=True))
+        with suppress(Exception):
+            record(self.command, "command_finished", {
+                "command": "DELETE_LOCAL", "mode": mode, "lifecycle_phase": "dispatch",
+                "completion": "completed", "invalidated_ancestor_count": 0,
+            }, file=self.file)

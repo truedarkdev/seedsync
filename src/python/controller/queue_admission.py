@@ -2,27 +2,38 @@
 
 from __future__ import annotations
 
+import time
+
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
+from typing import Container, Mapping, TYPE_CHECKING, Callable, Literal, NamedTuple
 
 from lftp import LftpError
 from transfer import RcloneTransferError
 
-from .persist_keys import discard_stopped_subtree
+from . import queue_staging, stop_trace
+from .persist_keys import discard_stopped_subtree, has_persist_marker
 from .queue_retry import StagingQueueScanWait
 
 if TYPE_CHECKING:
+    from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
     from model import ModelFile
     from system import SystemFile
 
     from .command import Command
+    from logging import Logger
+
     from .controller_persist import ControllerPersist
+    from .download_start_lifecycle import DownloadStartLifecycle
+    from .lftp_status_intake import LftpStatusState
+    from .scan.final_visibility import FinalMoveVisibility
+    from .queue_trace import QueueTrace
     from .model_builder import ModelBuilder
     from .placement_boundary import ChildPublicationBoundary
     from .queue_retry import DeferredQueueIntent
     from .queue_staging import QueueStagingLeaf
     from .startup_resume import SavedFolderProof
+    from .scan.root_proof import RootCheck
 
 
 @dataclass(frozen=True)
@@ -43,6 +54,60 @@ class QueuePublication:
         save_restart = (self.stopped_marked or cleared > 0) and file.file_id in persist.folder_resume_intents
         return cleared, save_restart
 
+    def publish(
+            self, operation_sequence: int | None, *, persist: ControllerPersist, builder: ModelBuilder,
+            epochs: Mapping[str, int], starts: DownloadStartLifecycle, status: LftpStatusState,
+            visibility: FinalMoveVisibility, max_failures: int, asynchronous: Callable[[], bool],
+            context: object, logger: Logger, trace: QueueTrace, flow: Callable[[str, object], str | None],
+            writer: Callable[[], None] | None, clear_move_retry: Callable[[str], None],
+            consume_completion: Callable[[str], object], reset_retirement: Callable[[str, str | None], None],
+            advance: Callable[[ModelFile], None], publish_visibility: Callable[[], None],
+    ) -> None:
+        file, stopped_marked = self.file, self.stopped_marked
+        file_id = file.file_id
+        dispatched = operation_sequence is not None
+        if dispatched:
+            status.refresh_at()
+        if self.new_lifecycle:
+            clear_move_retry(file_id)
+            consume_completion(file_id)
+            builder.set_move_failed_files({
+                file_id for file_id, count in persist.move_failure_counts.items()
+                if count >= max_failures
+            })
+            starts.arm(
+                file_id, file.path_pair_id, is_resume=stopped_marked,
+                previously_downloaded=has_persist_marker(persist.downloaded_file_names, file.full_path, file.path_pair_id),
+            )
+        cleared, save_restart = self.clear_stop_markers(persist, dispatched=dispatched)
+        if save_restart and writer is not None:
+            try:
+                writer()
+            except (OSError, ValueError, TypeError):
+                logger.warning("Could not save folder restart after clearing Stop markers", exc_info=True)
+        marked = file_id in persist.stopped_file_names
+        stop_trace.transition(context,
+            file_id, source="queue", marker_before=stopped_marked, marker_after=marked,
+            backend_outcome="pending" if dispatched and asynchronous() else "success",
+            marker_observed=dispatched and marked, operation_sequence=operation_sequence,
+            descendant_stop_markers_cleared=cleared, message="transfer_stop_queue_marker_clear",
+        )
+        if not self.new_lifecycle:
+            return
+        reset_retirement(file.full_path, file.path_pair_id)
+        final_moves = persist.final_move_succeeded_file_names
+        epochs = epochs
+        marker_before, epoch_before = file_id in final_moves, epochs.get(file_id)
+        final_moves.discard(file_id)
+        advance(file)
+        trace.lifecycle_reset(
+            file_id, flow(file_id, operation_sequence),
+            marker_before=marker_before, marker_after=file_id in final_moves,
+            epoch_before=epoch_before, epoch_after=epochs.get(file_id),
+        )
+        visibility.revoke(file_id)
+        publish_visibility()
+
 
 @dataclass(frozen=True)
 class ChildQueueGuard(QueuePublication):
@@ -57,6 +122,39 @@ class StagingQueueGuard(QueuePublication):
     deadline: float | None
     final_path: str | None
     target = "folder"
+
+    def authorize(
+            self, staging_root: str | None, relative_path: str, acquire: Callable[[float], bool],
+            release: Callable[[], None], wait_limit: float, current: Callable[[], bool],
+    ) -> QueueStagingAuthority:
+        deadline = self.deadline
+        if deadline is not None and time.monotonic() >= deadline:
+            return QueueStagingAuthority.EXPIRED
+        if staging_root is None or self.final_path is None or not queue_staging.has_custody(
+                staging_root, self.final_path, relative_path, self.plan.leaves,
+        ):
+            return QueueStagingAuthority.CHANGED
+        wait = wait_limit if deadline is None else min(wait_limit, deadline - time.monotonic())
+        if wait <= 0:
+            return QueueStagingAuthority.EXPIRED
+        if not acquire(wait):
+            return QueueStagingAuthority.WORK_LOCK_BUSY
+        try:
+            if deadline is not None and time.monotonic() >= deadline:
+                return QueueStagingAuthority.EXPIRED
+            return QueueStagingAuthority.CURRENT if current() else QueueStagingAuthority.CHANGED
+        finally:
+            release()
+
+    def selection_is_current(
+            self, file_id: str, pending: PendingQueueDispatch, registry: QueueDispatchRegistry, *, generation: int,
+            refreshing: bool, closing: bool, reconciled: Container[str], source: Callable[[], tuple[SystemFile | None, str | None]],
+            scope_clear: Callable[[], bool],
+    ) -> bool:
+        return (registry.owns(file_id, pending) and self.file.file_id == file_id
+                and generation == self.refresh_generation and not refreshing
+                and not closing and pending.path_pair_id in reconciled and self.plan.covers_source(*source())
+                and scope_clear())
 
 
 QueueGuard = ChildQueueGuard | StagingQueueGuard
@@ -281,3 +379,38 @@ def invoke_queue(
         return (QueueSubmission.INLINE_REJECTED if invoke() is False else QueueSubmission.INLINE_SUBMITTED), None
     except (LftpError, RcloneTransferError) as error:
         return QueueSubmission.error_for(asynchronous), str(error)
+
+def freeze_staging_queue(
+        file: ModelFile, check: RootCheck, builder: ModelBuilder, wait_for_local_scan: bool,
+        *, current_census: Callable[[], bool], pending_census: Callable[[], bool],
+        scope_clear: Callable[[str, str | None, str, tuple[QueueStagingLeaf, ...]], bool],
+        remote_source: Callable[[ModelFile], tuple[SystemFile | None, str | None]],
+        paths_for: Callable[[str | None], tuple[str, str, str | None] | None],
+        endpoint: Callable[[], tuple[object, ...]],
+) -> StagingPlan:
+    """Freeze complete leaves of this root before native mirror enumeration."""
+    candidates = builder.get_queue_staging_leaves(
+        file.file_id, expected_source=check.proof[0] if check.proof else None,
+    )
+    if candidates is None:
+        return QueueStageRoute.REFUSED
+    if not isinstance(candidates, tuple) or not candidates:
+        return QueueStageRoute.UNGUARDED
+    current = current_census()
+    # A healthy poll may have retired the previous census while its replacement is still pending.
+    floor = staging_wait_floor(
+        check.proof, check.wait_floor, census_current=current,
+        can_wait=wait_for_local_scan and (current or pending_census()),
+    )
+    if floor is QueueStageRoute.REFUSED or not scope_clear(
+            file.full_path, file.path_pair_id, file.file_id, candidates):
+        return QueueStageRoute.REFUSED
+    source, digest = remote_source(file)
+    if source is None:
+        return QueueStageRoute.REFUSED
+    plan = QueueStagingPlan(source, candidates, digest)
+    if floor is None:
+        return plan
+    paths = paths_for(file.path_pair_id)
+    return (StagingQueueScanWait(plan, paths, endpoint(), floor)
+            if paths is not None else QueueStageRoute.REFUSED)

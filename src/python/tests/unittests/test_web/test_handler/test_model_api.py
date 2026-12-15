@@ -20,7 +20,6 @@ from common import BreadcrumbTraceCollector, Config, Status
 from common.completion_trace import CompletionTrace
 from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_correlation
 from common.performance_diagnostics import PerformanceDiagnosticsCollector
-from controller.model_query import ModelReads
 from controller import Controller
 from controller.controller import MODEL_LEGACY_SCOPE_ID, ModelPageBusyError
 from controller.model_builder import ModelBuilder
@@ -39,7 +38,7 @@ import bottle
 class TestModelApi(unittest.TestCase):
     def setUp(self):
         self.controller = Controller.__new__(Controller)
-        self.controller._Controller__model_reads = ModelReads()
+        Controller._Controller__bind_model_reads(self.controller)
         self.controller.logger = logging.getLogger("test-model-api")
         self.model = Model()
         self.controller._Controller__model = self.model

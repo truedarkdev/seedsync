@@ -1,0 +1,82 @@
+# Copyright 2017, Inderpreet Singh, All rights reserved.
+
+"""Bind placement decisions to the selected pair, including legacy roots."""
+
+from __future__ import annotations
+
+from typing import Mapping
+from dataclasses import dataclass
+
+# my libs
+from . import retirement_journal
+from .path_pair_runtime import (
+    staging_path,
+)
+from .storage_geometry import (
+    resolve_placement_paths,
+)
+from common import (
+    PathPair,
+)
+from model import ModelFile
+from .errors import ModelPageBusyError as ModelPageBusyError
+from .model_query import (
+    MODEL_LEGACY_SCOPE_ID as MODEL_LEGACY_SCOPE_ID,
+)
+
+
+@dataclass(frozen=True)
+class PlacementPaths:
+    """Resolve Stage, Final and journal identities from one runtime mapping."""
+
+    pairs: Mapping[str, PathPair]
+    overrides: Mapping[str, str]
+    legacy_stage: str | None
+    legacy_final: str | None
+    legacy_remote: str | None
+    config: str | None
+    logger: object
+
+    def stage(self, pair_id: str | None = None) -> str | None:
+        if not pair_id:
+            return self.legacy_stage
+        if pair_id in self.overrides:
+            return self.overrides[pair_id]
+        pair = self.pairs.get(pair_id)
+        return staging_path(pair.local_path) if pair is not None else None
+
+    def remote(self, pair_id: str | None) -> str | None:
+        pair = self.pairs.get(pair_id) if pair_id else None
+        return getattr(pair, "remote_path", None) if pair is not None else self.legacy_remote
+
+    def roots(self, name: str, pair_id: str | None) -> tuple[str, str] | None:
+        pair = self.pairs.get(pair_id) if pair_id else None
+        final = getattr(pair, "local_path", None) if pair_id else self.legacy_final
+        stage = self.stage(pair_id)
+        if not stage or not final:
+            self.logger.warning(
+                "Failed to move '%s' from staging to final path: missing move root "
+                "(path_pair_id=%s, staging_path=%s, final_path=%s)", name, pair_id, stage, final,
+            )
+            return None
+        return stage, final
+
+    def resolve(self, name: str, path_pair_id: str | None = None, *, exact_placement: bool = False
+                ) -> tuple[str, str, str, str] | None:
+        roots = self.roots(name, path_pair_id)
+        if roots is None:
+            return None
+        paths = resolve_placement_paths(*roots, name, legacy_lookup=not exact_placement)
+        if paths is None:
+            self.logger.warning("Rejected unsafe final move path")
+        return paths
+
+    def journal(self, name: str, pair_id: str | None, src: str, dst: str,
+                retirement_roots: tuple[str, str]) -> tuple[str, list]:
+        return retirement_journal.placement_journal(
+            self.config, ModelFile.build_file_id(name, pair_id), self.remote(pair_id), src, dst, retirement_roots,
+        )
+
+    def peers(self, pair_id: str) -> tuple[str | None, ...]:
+        return tuple(root for key, pair in self.pairs.items() if key != pair_id and getattr(pair, "enabled", True)
+                     for root in (self.stage(key), pair.local_path))

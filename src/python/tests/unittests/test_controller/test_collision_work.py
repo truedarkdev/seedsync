@@ -209,7 +209,7 @@ def test_retry_observation_rechecks_owner_after_unlocked_disk_read(tmp_path, cha
     from tests.unittests.test_controller.test_private_copy_controller_isolation import _fixture_controller
 
     controller = _fixture_controller(tmp_path)
-    controller._Controller__retry_move_incarnation = "a" * 32
+    controller._Controller__retry_moves.incarnation = "a" * 32
     owner = controller._collisions
     retries = controller._Controller__retry_moves
     source, target = tmp_path / "source", tmp_path / "target"
@@ -287,7 +287,7 @@ def test_guarded_refresh_is_a_one_shot_poll_without_a_disk_read(tmp_path, outcom
     from tests.unittests.test_controller.test_private_copy_controller_isolation import _fixture_controller
 
     controller = _fixture_controller(tmp_path)
-    controller._Controller__retry_move_incarnation = "a" * 32
+    controller._Controller__retry_moves.incarnation = "a" * 32
     owner = controller._collisions
     retries = controller._Controller__retry_moves
     owner.claim = collision_claim.CollisionClaim(

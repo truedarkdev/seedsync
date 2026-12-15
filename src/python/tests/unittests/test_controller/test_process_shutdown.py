@@ -18,3 +18,19 @@ def test_unconfirmed_worker_retains_queues_without_blocking_its_peers(error):
         process.join.assert_called_once_with(0.1)
     for process in (local, remote):
         process.close_queues.assert_called_once_with()
+
+
+def test_transfer_drain_reaches_native_exit_even_when_pending_settlement_raises():
+    logger, owner, backend = Mock(), Mock(), Mock()
+    event_order = []
+    owner.begin_closing.side_effect = lambda: event_order.append("closed admission")
+    owner.shutdown.side_effect = lambda close, *args: close()
+    backend.exit.side_effect = lambda: event_order.append("native exit")
+
+    def settle_pending():
+        event_order.append("settled pending")
+        raise RuntimeError("pending outcome failed")
+
+    ProcessShutdown(logger, timeout=0.1).drain_transfer(owner, backend, settle_pending)
+    assert event_order == ["closed admission", "settled pending", "native exit"]
+    logger.exception.assert_called_once()

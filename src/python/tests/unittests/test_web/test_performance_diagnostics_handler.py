@@ -19,7 +19,6 @@ from controller import Controller
 from controller.controller_persist import ControllerPersist
 from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll
 from controller.poll_trace import PollTrace
-from controller.process_wake import ProcessWake
 from controller.queue_dispatch_registry import QueueDispatchRegistry
 from lftp import LftpJobStatus
 from web.auth_store import ApiKeyStore
@@ -29,13 +28,18 @@ from webtest import TestApp
 
 
 def _controller() -> Controller:
+    from controller.delete.auto_purge import AutoPurgeCandidates
+    from model import Model
     controller = Controller.__new__(Controller)
+    controller._auto_purge = AutoPurgeCandidates()
+    controller._Controller__model = Model()
     controller.logger = MagicMock()
     controller._Controller__command_queue = Queue()
     controller._Controller__context = SimpleNamespace(breadcrumb_trace=None)
     controller._Controller__path_pair_runtime_error = None
     controller._pair_work = PairWork()
-    controller._process_wake = ProcessWake()
+    Controller._Controller__bind_runtime_schedule(controller)
+    Controller._Controller__bind_transfer_status(controller)
     controller._Controller__work_state_lock = RLock()
     controller._Controller__pending_queues = QueueDispatchRegistry()
     controller._Controller__deferred_queue_intents = {}

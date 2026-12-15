@@ -467,12 +467,13 @@ class DeferredQueueRetries:
     def can_resume(self, handoff: JoinedQueueHandoff | None) -> bool:
         return handoff is None or self._owner.can_resume(handoff.intent)
 
-    def direct_failure(self, command: Command, file_id: str | None) -> DeferredQueueIntent | None:
+    def reject(self, command: Command, file_id: str | None, status: int,
+               retire: Callable[[DeferredQueueIntent, str, int], object]) -> None:
         """Reserve the reply and identify the standing carrier to settle or restore."""
         joined = self._joined.get(command)
         intent = joined.intent if joined is not None else self._owner.for_command(command, file_id)
         if intent is not None:
             intent.reserve_failure_delivery()
             if not intent.stop_requested and self._owner.owns(intent):
-                return intent
-        return None
+                reason = "staging_wait_rejected" if intent.staging_scan_wait is not None else "queue_command_rejected"
+                retire(intent, reason, status)

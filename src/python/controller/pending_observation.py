@@ -205,6 +205,5 @@ class PendingObservation:
                 selected_pending_join["pending_after"] = private_observation.contains_pending(
                     selected_pending, pending_completions.snapshot().entries,
                 )
-                selected_pending_join["move_reserved"] = selected_pending_id in getattr(
-                    controller, "_Controller__move_attempt_reservations", set())
+                selected_pending_join["move_reserved"] = selected_pending_id in getattr(getattr(controller, "_move_attempts", None), "entries", {})
                 private_observation.emit_terminal(selected_pending_id, "pending_outcome", selected_pending_join, deduplicate=True)

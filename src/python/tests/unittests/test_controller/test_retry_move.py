@@ -2,6 +2,7 @@ import logging
 from queue import Queue
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -11,6 +12,7 @@ from controller.command import Command
 from controller.placement_completion import DownloadCompletion, PlacementCompletion, PlacementHistory
 from controller.retry_move import RetiredRetryCollision, RetryCollisionSettlement, RetryMoveCoordinator
 from controller.retry_root_proof import RootProofTarget
+from model import ModelFile
 from system import SystemFile
 
 
@@ -158,3 +160,49 @@ def test_retry_completion_distinguishes_existing_final_new_publication_and_recov
     recovered = PlacementCompletion.durable_publication(project_history=False)
     assert recovered.published and recovered.history is PlacementHistory.RETAIN and not recovered.request_scans
     assert PlacementCompletion.durable_publication(project_history=True).history is PlacementHistory.PROJECT
+
+
+def test_retry_move_owner_refuses_nonterminal_command_with_one_reply():
+    logger = logging.getLogger(__name__)
+    operations = SimpleNamespace(has_failed_move=Mock(return_value=False), inspect_collision=Mock())
+    moves = RetryMoveCoordinator(lambda: None, logger, operations, CollisionWork(lambda: None, logger))
+    file = ModelFile("folder", True)
+    command = Command(Command.Action.RETRY_MOVE, file.file_id)
+    callback, record = Mock(), Mock()
+    command.add_callback(callback)
+    moves.dispatch(command, file, [], record)
+
+    callback.on_failure.assert_called_once_with("Final move is not failed for this file", 409)
+    callback.on_success.assert_not_called()
+    operations.inspect_collision.assert_not_called()
+    assert record.call_args.kwargs["details"]["retry_move_admission_reason"] == "terminal_state_unavailable"
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_retry_terminal_launch_releases_exact_invalidation_and_reservation_after_rejection(raises):
+    from controller.retry_move import RetryCollisionSettlement
+    from threading import Lock
+
+    file = ModelFile("folder", True)
+    file.path_pair_id = "selected"
+    command = Command(Command.Action.RETRY_MOVE, file.file_id)
+    target = RootProofTarget(
+        file.file_id, file.name, "/stage", "/final", None, "selected", "/remote", (), ("folder",),
+        SystemFile("folder", 4, True), ("remote-scan", 1), (0, 0), False, ("local-scan", 3),
+    )
+    scanner = SimpleNamespace(root_scan_admission_lock=Lock())
+    invalidations = Mock()
+    invalidations.begin_final_move_local_root_invalidation.return_value = 7
+    claim, tracker, reserve, release = Mock(), Mock(), Mock(), Mock()
+    start = Mock(side_effect=OSError("terminal worker failed") if raises else None, return_value=False)
+    if raises:
+        with pytest.raises(OSError, match="terminal worker failed"):
+            RetryCollisionSettlement.launch(command, scanner, claim, (frozenset(), None), ("source",), lambda: target,
+                                            tracker, reserve, release, invalidations, start)
+    else:
+        assert not RetryCollisionSettlement.launch(command, scanner, claim, (frozenset(), None), ("source",), lambda: target,
+                                                  tracker, reserve, release, invalidations, start)
+    _, authority = reserve.call_args.args
+    assert start.call_args.args[1].retired.authority is authority
+    invalidations.finish_final_move_local_root_invalidation.assert_called_once_with("folder", "selected", 7, False)
+    release.assert_called_once_with(file.file_id, authority)

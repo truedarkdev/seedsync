@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
+from queue import Queue
 import time
 from typing import TYPE_CHECKING, Callable, Iterable, NamedTuple, Protocol, TypedDict
 
@@ -16,7 +17,7 @@ from .child_resume import CensusRoots, child_census_matches
 from .controller_persist import FolderIntentWrite
 from .folder_write_lifecycle import FolderWriteResult
 from .queue_admission import (
-    ChildQueueGuard, LftpQueueResult, QueuePublication, QueueStagingAuthority, QueueSubmission, StagingQueueGuard,
+    QUEUE_ADMISSION_CHANGED, ChildQueueGuard, LftpQueueResult, QueuePublication, QueueStagingAuthority, QueueSubmission, StagingQueueGuard,
 )
 from .queue_dispatch_registry import PendingQueueDispatch
 from .queue_trace import readiness_fields
@@ -28,9 +29,12 @@ if TYPE_CHECKING:
     from transfer import RcloneTransferBackend
 
     from .command import Command
+    from .command_reply import CommandReject
     from .lftp_operation_owner import LftpQueueEvents
     from .download_start_lifecycle import DownloadStartLifecycleEntry
     from .final_leaf_inventory import FinalLeafInventory
+    from .model_builder import ModelBuilder
+    from .queue_trace import QueueTrace
     from .queue_admission import QueueTransportAdmission
     from .queue_dispatch_registry import QueueDispatchRegistry
     from .queue_retry import DeferredQueueOwner, JoinedQueueHandoff
@@ -233,6 +237,24 @@ class QueueLaunch:
         return (QueueReservation.ALREADY_REPLIED if joined is not None and joined.intent.failure_notified
                 else QueueReservation.REFUSED)
 
+    def reserve_for_dispatch(
+            self, dispatches: QueueDispatchRegistry, intents: DeferredQueueOwner, joined: JoinedQueueHandoff | None,
+            fence: Callable[[Callable[[], bool]], bool] | None, *,
+            ingress: Queue[Command], wake: Callable[[], None], reject: CommandReject,
+            trace_wait: Callable[[str], None],
+    ) -> bool:
+        reservation = self.reserve(dispatches, intents, joined, fence)
+        if reservation is QueueReservation.RESERVED:
+            return True
+        if reservation is QueueReservation.REFUSED:
+            reject(self.command, QUEUE_ADMISSION_CHANGED.message, QUEUE_ADMISSION_CHANGED.status, self.file)
+        elif reservation is not QueueReservation.ALREADY_REPLIED:
+            if reservation is QueueReservation.RETRY_LOCAL:
+                ingress.put(self.command)
+                wake()
+            trace_wait(reservation.value)
+        return False
+
     def defer_for_restart(
             self, dispatches: QueueDispatchRegistry, binding: SavedFolderSource | None, digest: str | None,
             previous: tuple[str, str] | None, write: Callable[[FolderIntentWrite, Callable[[], bool] | None], bool],
@@ -293,6 +315,26 @@ class QueueLaunch:
             dispatch.folder_resume_intent = receipt.identity
         return None
 
+    def settle(
+            self, dispatches: QueueDispatchRegistry, local_source: Callable[[], SystemFile | None], *,
+            rollback: QueueRollback, retire: Callable[[str], object], reject: CommandReject,
+            observe: Callable[[QueueSubmission], None], publish: Callable[[QueuePublication], None],
+            acknowledge: Callable[[], None],
+    ) -> None:
+        outcome = self.submit(dispatches, local_source, rollback=rollback, retire=retire)
+        if outcome is None:
+            reject(self.command, QUEUE_ADMISSION_CHANGED.message, QUEUE_ADMISSION_CHANGED.status, self.file)
+            return
+        observe(outcome.submission)
+        if outcome.failure is not None:
+            reject(self.command, *outcome.failure, self.file)
+            return
+        if outcome.publication is not None:
+            publish(outcome.publication)
+        retire("queue_dispatched")
+        if outcome.publication is not None:
+            acknowledge()
+
     def submit(
             self, dispatches: QueueDispatchRegistry, local_source: Callable[[], SystemFile | None], *,
             rollback: QueueRollback, retire: Callable[[str], object],
@@ -326,3 +368,42 @@ class QueueLaunch:
         if executor_closed:
             retire(submission.retirement_reason)
         return QueueLaunchOutcome(submission, failure=submission.failure_response(error))
+
+def transfer_exclusions(
+        file_id: str, is_dir: bool, configured_patterns: str, *, builder: ModelBuilder, remote_ready: bool,
+        trace: QueueTrace, flow_id: str | None = None, local_root_proof: tuple[SystemFile, str, int] | None = None,
+        startup_final: FinalLeafInventory | None = None,
+) -> str | list[str | ExactPathExclusion]:
+    patterns = parse_exclude_patterns(configured_patterns)
+    if not is_dir:
+        trace.exclusion_serialization(
+            file_id, flow_id, configured=bool(patterns), candidates=False, count=0, skipped=False,
+        )
+        return configured_patterns
+    trusted_patterns: list[ExactPathExclusion] = []
+    # A newer scan in another pair does not invalidate this admitted root.
+    # Use the same scoped proof for exclusion that authorizes Queue.
+    _, local_session, local_generation = local_root_proof or (None, None, None)
+    trusted_paths = startup_final.paths if startup_final is not None else builder.get_trusted_final_leaf_paths(
+        file_id,
+        local_scan_session=local_session,
+        local_scan_generation=local_generation,
+        remote_path_pair_ready=remote_ready,
+    )
+    serialization_skipped = False
+    for relative_path in trusted_paths:
+        try:
+            exact_path = ExactPathExclusion(relative_path)
+        except (TypeError, ValueError):
+            # A Linux filename can contain control characters which neither
+            # transport can safely encode in its command grammar.  Keep
+            # user globs and redownload that uncertain leaf instead.
+            serialization_skipped = True
+            continue
+        if exact_path not in trusted_patterns:
+            trusted_patterns.append(exact_path)
+    trace.exclusion_serialization(
+        file_id, flow_id, configured=bool(patterns), candidates=bool(trusted_paths),
+        count=len(trusted_patterns), skipped=serialization_skipped,
+    )
+    return [*patterns, *trusted_patterns] if trusted_patterns else configured_patterns

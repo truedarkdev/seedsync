@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from controller.model_query import ModelReads
 from controller import Controller
 from model import Model, ModelFile
 
@@ -14,7 +13,7 @@ class TestControllerCommandIdentities(unittest.TestCase):
     @staticmethod
     def _controller_for_model(model: Model) -> Controller:
         controller = Controller.__new__(Controller)
-        controller._Controller__model_reads = ModelReads()
+        Controller._Controller__bind_model_reads(controller)
         controller._Controller__model = model
         controller._Controller__model_lock = threading.RLock()
         controller._Controller__context = SimpleNamespace()

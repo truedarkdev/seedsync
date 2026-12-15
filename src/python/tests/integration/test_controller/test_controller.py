@@ -1780,7 +1780,7 @@ class TestController(unittest.TestCase):
                     finally:
                         release_stop.set()
                     self.__process_until(
-                        lambda: self.controller._Controller__validate_worker._idle_reap is None,
+                        lambda: self.controller._auxiliary.validate._idle_reap is None,
                         "Idle Validate retirement did not settle",
                         timeout_seconds=4, sleep_seconds=0.02,
                     )

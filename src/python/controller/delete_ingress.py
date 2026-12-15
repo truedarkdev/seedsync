@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Callable
 
 from .command import Command
+from .command_reply import CommandReply
 
 if TYPE_CHECKING:
+    from logging import Logger
+    from model import ModelFile
+
+    from .command_reply import CommandRecorder
     from .command_cleanup import CommandProcess
     from .delete.delete_plan import LocalDeletePlan, LocalDeleteScope
 
@@ -246,3 +252,44 @@ class DeleteAdmissions:
     def clear(self) -> None:
         self._waiting.clear()
         self._native.clear()
+
+
+def publish_delete_ingress_decision(
+        command: Command, admission: DeleteAdmission, queue_size: Callable[[], int | None],
+        logger: Logger, record: CommandRecorder,
+) -> None:
+    details: dict[str, object] = {
+        "command": getattr(command.action, "name", str(command.action)),
+        "origin": getattr(command, "origin", "manual"),
+        "file_name": command.filename,
+        "reason": admission.kind.value,
+    }
+    if admission.kind is DeleteAdmissionKind.COALESCE:
+        with suppress(Exception):
+            logger.info("Coalescing duplicate %s command for '%s'", command.action, command.filename)
+            details["queue_size"] = queue_size()
+            record(command, "command_coalesced", details)
+        return
+
+    if admission.kind is DeleteAdmissionKind.WAITERS_FULL:
+        count_field, limit_reason = "duplicate_waiter_count", "duplicate delete waiters"
+    else:
+        count_field, limit_reason = "queued_delete_count", "pending delete commands"
+    with suppress(Exception):
+        logger.warning("Rejecting %s for '%s': %d %s at limit %d",
+                       command.action, command.filename, admission.count, limit_reason, admission.limit)
+        details.update(queue_size=queue_size(), error_code=429, limit=admission.limit)
+        details[count_field] = admission.count
+        record(command, "command_failed", details, event_type="failure")
+    CommandReply(f"Controller is busy with too many {limit_reason}", 429).notify(command)
+
+
+def canonical_delete_identity(command: Command, read_target: Callable[[str], ModelFile]) -> str:
+    if command.delete_guard_name is not None:
+        return command.filename
+    try:
+        file = read_target(command.filename)
+    except Exception:
+        file = None
+    file_id = getattr(file, "file_id", None)
+    return file_id if isinstance(file_id, str) and file_id else command.filename

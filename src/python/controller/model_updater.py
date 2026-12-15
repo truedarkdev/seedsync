@@ -11,7 +11,6 @@ import time
 from collections import Counter
 from functools import partial
 from types import SimpleNamespace
-from threading import Lock
 from datetime import datetime, timedelta
 from typing import Callable, Iterable, Mapping, Optional, TYPE_CHECKING, cast
 
@@ -2031,10 +2030,6 @@ class ModelUpdater:
         completion_progress.prune(pending_completion_ids)
         if not hasattr(controller, "_root_retries"):
             controller._root_retries = RootMoveRetries()
-        if not hasattr(controller, "_Controller__move_attempt_reservations"):
-            controller._Controller__move_attempt_reservations = {}
-        if not hasattr(controller, "_Controller__move_attempt_lock"):
-            controller._Controller__move_attempt_lock = Lock()
         if not hasattr(controller, "_Controller__last_remote_reconciliation_healthy"):
             controller._Controller__last_remote_reconciliation_healthy = False
         if not hasattr(controller, "_Controller__last_local_reconciliation_healthy"):

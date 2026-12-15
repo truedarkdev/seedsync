@@ -48,7 +48,6 @@ from controller.local_library_inventory import count_regular_files
 from controller.queue_dispatch_registry import QueueDispatchRegistry
 from controller.startup_resume import StartupRecovery, StartupRecoveryOwners
 from controller.model_builder import _RecentLiveTransferSnapshot
-from controller.model_query import ModelReads
 from controller.persist_keys import KEY_SEP, stale_marker_ids
 from controller.private_move_copy import PrivateMoveCopy
 from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
@@ -162,13 +161,28 @@ def _load_breadcrumb_spool_capture_modules():
 
 
 class _SynchronousStatusController(SimpleNamespace):
+    _Controller__has_final_folder_queue_proof = Controller._Controller__has_final_folder_queue_proof
+    _Controller__publish_saved_folder_progress = Controller._Controller__publish_saved_folder_progress
+    _Controller__fractional_queue_flow_id = Controller._Controller__fractional_queue_flow_id
+    _Controller__incoming_recovery_flow_recorder = Controller._Controller__incoming_recovery_flow_recorder
+    _Controller__park_stop_restore = Controller._Controller__park_stop_restore
+    _Controller__rollback_stop_admission = Controller._Controller__rollback_stop_admission
+    _Controller__settle_stop_callbacks = Controller._Controller__settle_stop_callbacks
+    _Controller__retire_startup_folder_presentation = Controller._Controller__retire_startup_folder_presentation
     _Controller__MAX_MOVE_FAILURES = Controller._Controller__MAX_MOVE_FAILURES
     _Controller__MOVE_RETRY_DELAYS = Controller._Controller__MOVE_RETRY_DELAYS
     _clear_move_retry_state = Controller._clear_move_retry_state
 
     def __init__(self, **attributes):
+        from controller.folder_write_lifecycle import FolderWrites
         attributes.setdefault("_pending_completions", PendingCompletions())
+        attributes.setdefault("_Controller__startup_recovery_owners", StartupRecoveryOwners())
+        attributes.setdefault("_Controller__is_explicitly_stopped", MagicMock(return_value=False))
+        attributes.setdefault("_transfer_settings", TransferSettings())
+        attributes.setdefault("_poll_trace", PollTrace())
         super().__init__(**attributes)
+        if hasattr(self, "_Controller__persist"):
+            self._Controller__folder_writes = FolderWrites(self._Controller__persist, lambda: None, self.logger)
         self._download_starts = DownloadStartLifecycle()
         self._Controller__child_resumes = ChildResumeOwner()
         self._Controller__child_retries = ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS)
@@ -191,10 +205,7 @@ def _finished_startup_recovery(enabled=()):
 
 
 def _bind_model_summary(controller):
-    controller._Controller__model_reads = ModelReads()
-    controller._Controller__model_read_access = Controller._Controller__model_read_access.__get__(controller, Controller)
-    controller._Controller__model_summary_sources = Controller._Controller__model_summary_sources.__get__(controller, Controller)
-    controller.get_model_summary = Controller.get_model_summary.__get__(controller, Controller)
+    Controller._Controller__bind_model_reads(controller)
 
 
 class TestModelUpdater(unittest.TestCase):
@@ -7175,9 +7186,7 @@ class TestModelUpdater(unittest.TestCase):
         )
         controller.wake_process = MagicMock()
         controller._poll_trace = PollTrace()
-        controller._get_lftp_status_snapshot = (
-            Controller._get_lftp_status_snapshot.__get__(controller, Controller)
-        )
+        Controller._Controller__bind_transfer_status(controller)
         queue_future = Future()
         dispatch = PendingQueueDispatch(0.0, "fast-get.bin", None, False, 7, (100, 1700000000))
         controller._Controller__pending_queues._revisions = {file_id: 7}
@@ -7393,9 +7402,7 @@ class TestModelUpdater(unittest.TestCase):
         controller, model, file_id = self._make_v092_fast_get_controller(defer_scans=True)
         controller._Controller__lftp = MagicMock(spec=Lftp)
         controller._Controller__lftp.last_status_poll_healthy = True
-        controller._has_current_complete_lftp_membership = (
-            Controller._has_current_complete_lftp_membership.__get__(controller, Controller)
-        )
+        Controller._Controller__bind_transfer_status(controller)
         controller._Controller__progress_publication_epoch = 0
         complete = False
         polls = []
@@ -12704,6 +12711,7 @@ class TestModelUpdater(unittest.TestCase):
 
     def test_lftp_status_authority_context_distinguishes_pending_done_and_idle(self):
         controller = Controller.__new__(Controller)
+        Controller._Controller__bind_transfer_status(controller)
         controller._Controller__work_state_lock = RLock()
         controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
         controller._Controller__pending_queues = QueueDispatchRegistry()
@@ -12754,6 +12762,7 @@ class TestModelUpdater(unittest.TestCase):
 
     def test_lftp_status_authority_context_bounds_counts_and_omits_identity(self):
         controller = Controller.__new__(Controller)
+        Controller._Controller__bind_transfer_status(controller)
         controller._Controller__work_state_lock = RLock()
         controller._Controller__lftp_owner = LftpOperationOwner(lambda: controller.wake_process())
         controller._Controller__pending_queues = QueueDispatchRegistry()
@@ -13224,12 +13233,7 @@ class TestModelUpdater(unittest.TestCase):
         # synchronous backend shape; only the PTY executor is bypassed.
         controller._Controller__uses_async_lftp_owner = MagicMock(return_value=False)
         controller._poll_trace = PollTrace()
-        controller._get_lftp_status_snapshot = (
-            Controller._get_lftp_status_snapshot.__get__(controller, Controller)
-        )
-        controller._take_lftp_status_poll_correlation = (
-            Controller._take_lftp_status_poll_correlation.__get__(controller, Controller)
-        )
+        Controller._Controller__bind_transfer_status(controller)
 
         trace = BreadcrumbTraceCollector(
             lambda: True,
@@ -17203,12 +17207,7 @@ class TestModelUpdater(unittest.TestCase):
                 controller._Controller__child_resumes = ChildResumeOwner()
                 controller._Controller__child_retries = ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS)
                 controller._poll_trace = PollTrace()
-                controller._get_lftp_status_snapshot = Controller._get_lftp_status_snapshot.__get__(
-                    controller, Controller,
-                )
-                controller._has_current_complete_lftp_membership = (
-                    Controller._has_current_complete_lftp_membership.__get__(controller, Controller)
-                )
+                Controller._Controller__bind_transfer_status(controller)
 
                 def submit_status(operation_type, operation, *, status_binding):
                     self.assertEqual("status", operation_type)
@@ -19046,7 +19045,7 @@ class TestModelUpdater(unittest.TestCase):
                 durable._Controller__path_pair_staging_paths = {pair_id: str(staging)}
                 durable._Controller__persist = controller._Controller__persist
                 roots = (str(staging), str(final))
-                journal_file, context = durable._Controller__retirement_binding(
+                journal_file, context = durable._placement_paths.journal(
                     name, pair_id, str(source_path), str(payload), roots,
                 )
                 if journal_state == "settled_legacy":
@@ -25619,9 +25618,7 @@ class TestModelUpdater(unittest.TestCase):
             controller._Controller__progress_publication_epoch = 0
             controller._Controller__uses_async_lftp_owner = MagicMock(return_value=False)
             controller._poll_trace = PollTrace()
-            controller._get_lftp_status_snapshot = (
-                Controller._get_lftp_status_snapshot.__get__(controller, Controller)
-            )
+            Controller._Controller__bind_transfer_status(controller)
             controller._take_lftp_status_poll_correlation = MagicMock(
                 side_effect=["lftp-poll:0123456789abcdef"] * 5,
             )

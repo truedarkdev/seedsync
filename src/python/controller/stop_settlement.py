@@ -8,13 +8,19 @@ from datetime import datetime, timedelta
 import time
 from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Optional, Protocol, Sequence
 
+from . import stop_trace
 from .controller_persist import FolderIntentWrite
 from .transfer_inventory import StopCensus
 
 if TYPE_CHECKING:
     from logging import Logger
 
-    from .download_start_lifecycle import DownloadStartLifecycleEntry
+    from model import ModelFile
+
+    from .command_reply import CommandRecorder
+    from .command import Command
+
+    from .download_start_lifecycle import DownloadStartLifecycle, DownloadStartLifecycleEntry
     from .lftp_operation_settlement import LftpOperation
     from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
     from .stop_command import StopLaunch
@@ -36,6 +42,20 @@ class StopAdmission:
     download_start: Optional[DownloadStartLifecycleEntry] = None
     predecessor_sequence: int | None = None
     durable_folder_stop: bool = False
+
+    def rollback(
+            self, file_id: str, sequence: int, markers: set[str], pending: QueueDispatchRegistry,
+            starts: DownloadStartLifecycle, write_resume: Callable[[str, tuple[str, str]], bool],
+    ) -> tuple[bool, bool]:
+        before = file_id in markers
+        if not self.marker_before:
+            markers.discard(file_id)
+        if self.folder_resume is not None:
+            write_resume(*self.folder_resume)
+        if self.dispatch is not None:
+            pending.restore(file_id, self.dispatch, rejected_stop=sequence)
+        starts.restore_stop(file_id, self.download_start)
+        return before, file_id in markers
 
     def completed_rollback(
             self, intents: Mapping[str, tuple[str, str]], *, backend_outcome: str,
@@ -88,6 +108,16 @@ class StopSettlement:
             existing.callbacks.extend(accepted)
         return None, rejected
 
+    @classmethod
+    def join_pending(cls, command: Command, file_id: str, operations: Iterable[LftpOperation],
+                     pending: QueueDispatchRegistry, parked: StopSettlement | None, logger: Logger) -> bool:
+        accepted, rejected = cls.admit_callbacks(command.callbacks, cls.pending_for(file_id, operations, pending, parked))
+        cls.notify(rejected, logger, False, "Stop is already pending; retry later", 503)
+        if accepted is None:
+            return False
+        command.callbacks = accepted
+        return True
+
     def take_callbacks(self) -> Optional[list[StopCallback]]:
         callbacks, self.callbacks = self.callbacks, None
         return callbacks
@@ -122,11 +152,42 @@ class StopSettlement:
 
     def deferred_result(
             self, refresh_generation: int | None, lifecycle_epoch: int, refreshing: bool,
-    ) -> tuple[list[StopCallback], tuple[str, int] | None]:
-        callbacks = self.take_callbacks() or []
+    ) -> tuple[list[StopCallback] | None, tuple[str, int] | None]:
+        callbacks = self.take_callbacks()
         if refreshing or self.refresh_generation != refresh_generation or self.lifecycle_epoch != lifecycle_epoch:
             return callbacks, ("Stop was superseded", 409)
         return callbacks, None
+
+    def finish_deferred(
+            self, file_id: str, refresh_generation: int | None, lifecycle_epoch: int, refreshing: bool,
+            context: object, logger: Logger, record: CommandRecorder, clear_validation: Callable[[str], None],
+            trace: tuple[Command, ModelFile] | None,
+    ) -> None:
+        callbacks, failure = self.deferred_result(refresh_generation, lifecycle_epoch, refreshing)
+        if callbacks is None:
+            return
+        if failure is not None:
+            self.notify(callbacks, logger, False, *failure)
+            return
+        stop_trace.transition(
+            context, file_id, source="stop", marker_before=self.admission.marker_before, marker_after=True,
+            backend_outcome="success", marker_observed=True, rejection_reason="none",
+            message="transfer_stop_marker_transition",
+        )
+        clear_validation(file_id)
+        self.publish_success(callbacks, logger, record, trace)
+
+    @classmethod
+    def publish_success(cls, callbacks: Sequence[StopCallback], logger: Logger, record: CommandRecorder,
+                        trace: tuple[Command, ModelFile] | None = None, mode: str | None = None) -> None:
+        cls.notify(callbacks, logger, True)
+        if trace is not None:
+            command, file = trace
+            details = {"command": "STOP", "lifecycle_phase": "dispatch", "completion": "accepted"}
+            if mode is not None:
+                details["mode"] = mode
+            with suppress(Exception):
+                record(command, "command_finished", details, file=file)
 
     def begin_observing(self, epoch: int, now: float) -> None:
         self.waiting = True
