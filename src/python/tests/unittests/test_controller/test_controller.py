@@ -46,10 +46,10 @@ from controller import AutoQueue, AutoQueuePersist, Controller, ControllerJob, C
 from controller.bounded_render import OrdinaryStopPeerProgress
 from controller.lftp_status_intake import PositiveStatusRows, StatusReceipt
 from controller.pending_completion_floor import PendingFloorEvidence
-from controller.model_updater import (
-    ModelUpdater, _AutomaticMoveBoundary, _ModelUpdateTimedModelLock,
-    _PendingCompletionPublication, _ProgressiveScanAccumulator, _pop_scan_updates,
-)
+from controller.automatic_placement import _AutomaticMoveBoundary
+from controller.model_updater import ModelUpdater, _PendingCompletionPublication, _ProgressiveScanAccumulator
+from controller.scan_drain import _pop_scan_updates
+from controller.update_timing import _ModelUpdateTimedModelLock
 from controller.native_child_placement import NativeChildAttempt, NativeChildPlacement, NativeChildRuntime, NativeChildScope
 from controller.extract import ExtractRequest, ExtractStatus
 from controller.lftp_operation_owner import LftpOperationOwner, LftpStatusPoll, lftp_executor_exception_family
@@ -16086,7 +16086,7 @@ class TestController(unittest.TestCase):
             )
             timed_lock = _ModelUpdateTimedModelLock(model_lock, None)
             boundary = _AutomaticMoveBoundary(
-                self.controller._Controller__updater, self.controller, timed_lock, file, None,
+                self.controller._Controller__updater.completion_trace, self.controller, timed_lock, file, None,
             )
 
             copy_started = (threading.Event(), threading.Event())
@@ -16278,7 +16278,7 @@ class TestController(unittest.TestCase):
                     state=ModelFile.State.DOWNLOADED, local_size=7, remote_size=7, modified=None,
                 )
                 timed_lock = _ModelUpdateTimedModelLock(model_lock, None)
-                boundary = _AutomaticMoveBoundary(updater, controller, timed_lock, file, None)
+                boundary = _AutomaticMoveBoundary(updater.completion_trace, controller, timed_lock, file, None)
                 cleanup_started = threading.Event()
                 resume_cleanup = threading.Event()
                 claimed_paths = []
@@ -16456,7 +16456,7 @@ class TestController(unittest.TestCase):
                     self.controller._Controller__model_lock, None,
                 )
                 boundary = _AutomaticMoveBoundary(
-                    self.controller._Controller__updater, self.controller, timed_lock, file, None,
+                    self.controller._Controller__updater.completion_trace, self.controller, timed_lock, file, None,
                 )
                 original_copy = placement_publication.copy_to_publish_temporary
 
@@ -16577,7 +16577,7 @@ class TestController(unittest.TestCase):
 
         def run_publication():
             with timed_lock:
-                boundary = _AutomaticMoveBoundary(updater, controller, timed_lock, file, None)
+                boundary = _AutomaticMoveBoundary(updater.completion_trace, controller, timed_lock, file, None)
                 result.append(boundary.publish_no_replace(publish))
 
         def enqueue_stop():
@@ -16674,7 +16674,7 @@ class TestController(unittest.TestCase):
                 mutation_calls = []
 
                 with timed_lock:
-                    boundary = _AutomaticMoveBoundary(updater, controller, timed_lock, file, None)
+                    boundary = _AutomaticMoveBoundary(updater.completion_trace, controller, timed_lock, file, None)
 
                     def publish():
                         mutation_calls.append(True)

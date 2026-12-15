@@ -11,7 +11,8 @@ from unittest.mock import patch
 import pytest
 
 from controller import directory_merge, retirement_journal
-from controller.model_updater import _AutomaticMoveBoundary, _ModelUpdateTimedModelLock
+from controller.automatic_placement import _AutomaticMoveBoundary
+from controller.update_timing import _ModelUpdateTimedModelLock
 from model import ModelFile
 from tests.integration.test_web.test_handler.test_native_child_retirement import PAIR, _inode_hash
 from tests.unittests.test_controller.test_private_copy_controller_isolation import _collision_controller
@@ -49,7 +50,7 @@ def test_planned_merge_keeps_ownership_across_repeated_scanner_batches(tmp_path,
             row = current(name)
             with controller._Controller__persist.state_transaction(), controller._Controller__work_state_lock, timed:
                 controller._pending_completions.add((name, PAIR, row.path_pair_name))
-                boundary = _AutomaticMoveBoundary(controller._Controller__updater, controller, timed, row, None)
+                boundary = _AutomaticMoveBoundary(controller._Controller__updater.completion_trace, controller, timed, row, None)
                 controller._Controller__move_from_staging(name, PAIR, automatic_move_boundary=boundary)
             controller.process()
             time.sleep(.005)

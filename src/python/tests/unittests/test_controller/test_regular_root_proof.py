@@ -545,7 +545,7 @@ def test_regular_admission_distinguishes_incomplete_witness_from_absent(tmp_path
 
 def test_selected_failure_lineage_does_not_survive_new_requests(tmp_path):
     import json
-    from controller.model_updater import _pop_scan_updates
+    from controller.scan_drain import _pop_scan_updates
     from controller.scan import MultiPathLocalScanner
     from controller.scan.scanner_process import ScannerError
     modes = []
@@ -615,7 +615,7 @@ def test_selected_failure_lineage_does_not_survive_new_requests(tmp_path):
 def test_admission_does_not_attribute_unjoined_failure_lineage(tmp_path):
     import json
     from common.breadcrumb_trace import trace_session_digest
-    from controller.model_updater import _pop_scan_updates
+    from controller.scan_drain import _pop_scan_updates
     from controller.scan.scanner_process import ScannerResult
     pair = 'pair-a'
     controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id=pair)

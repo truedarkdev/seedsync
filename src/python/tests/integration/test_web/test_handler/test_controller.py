@@ -10,7 +10,7 @@ from webtest import TestApp
 
 from tests.integration.test_web.test_web_app import BaseTestWebApp
 from controller import Controller, ControllerPersist, ModelBuilder
-from controller.model_updater import _pop_scan_updates
+from controller.scan_drain import _pop_scan_updates
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess, ScannerResult
 from web.handler.controller import ControllerHandler
 from model import ModelFile

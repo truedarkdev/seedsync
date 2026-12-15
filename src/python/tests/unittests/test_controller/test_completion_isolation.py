@@ -14,7 +14,8 @@ from controller.pending_completion import PendingCompletions
 from controller import placement_completion, placement_publication, stage_publication
 from controller.controller import Controller, _MoveMutationTracker
 import controller.model_updater as updater_module
-from controller.model_updater import ModelUpdater, _AutomaticMoveBoundary
+from controller.automatic_placement import _AutomaticMoveBoundary
+from controller.model_updater import ModelUpdater
 from controller.placement_completion import MoveBinding
 from controller.move_copy_ownership import AutomaticCopyPlacement
 import controller.scan.multi_path_active_scanner as active_module

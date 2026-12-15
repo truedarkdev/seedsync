@@ -8,7 +8,7 @@ from common.breadcrumb_trace import BreadcrumbTraceCollector
 from controller import Controller
 from controller.lftp_operation_owner import LftpOperationOwner
 from controller.lftp_operation_settlement import LftpOperation
-from controller.model_updater import _record_lftp_status_breadcrumb
+from controller.progress_observation import _record_lftp_status_breadcrumb
 from controller.queue_dispatch_registry import QueueDispatchRegistry
 
 

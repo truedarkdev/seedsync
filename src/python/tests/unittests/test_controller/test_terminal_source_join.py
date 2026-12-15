@@ -17,7 +17,8 @@ import pytest
 import controller.model_updater as updater
 from tests.private_capture_fixture import private_capture_paths, reset_private_capture
 from controller import private_observation
-from controller.model_updater import ModelUpdater, _pop_scan_updates
+from controller.model_updater import ModelUpdater
+from controller.scan_drain import _pop_scan_updates
 from controller.scan import LocalScanner, MultiPathLocalScanner, MultiPathRemoteScanner, RemoteScanner, ScannerProcess
 from controller.scan.scanner_process import _create_scanner_worker
 from model import Model, ModelFile

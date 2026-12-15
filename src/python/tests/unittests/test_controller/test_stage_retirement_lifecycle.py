@@ -15,7 +15,8 @@ from controller.child_placement_retries import ChildPlacementRetries
 from controller.collision_work import CollisionWork
 from controller.native_child_placement import NativeChildRecovery
 from controller.placement_boundary import ChildPublicationBoundary
-from controller.model_updater import _AutomaticMoveBoundary, _ModelUpdateTimedModelLock
+from controller.automatic_placement import _AutomaticMoveBoundary
+from controller.update_timing import _ModelUpdateTimedModelLock
 from controller.placement_artifacts import StagingArtifactScope
 from controller.placement_observation import LocalMovePublication, _MoveMutationOutcome, _MoveMutationTracker
 from controller.scan.progressive import _ProgressiveScanAccumulator
@@ -372,7 +373,7 @@ def test_late_link_retirement_does_not_bypass_the_ordinary_stop_gate(tmp_path, m
     lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None)
     try:
         with lock:
-            boundary = _AutomaticMoveBoundary(updater, controller, lock, candidate, None)
+            boundary = _AutomaticMoveBoundary(updater.completion_trace, controller, lock, candidate, None)
             result = controller._Controller__move_from_staging(name, automatic_move_boundary=boundary)
         assert before and not controller._Controller__command_queue.empty()
         assert result is Controller.MoveFromStagingResult.DEFERRED

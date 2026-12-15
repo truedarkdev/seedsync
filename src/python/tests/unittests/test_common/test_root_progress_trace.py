@@ -389,7 +389,7 @@ class TestRootProgressTrace(unittest.TestCase):
         self.assertIsNone(trace_ref())
 
     def test_large_status_iterable_is_bounded_before_field_traversal(self):
-        from controller.model_updater import _record_root_progress_status
+        from controller.progress_observation import _record_root_progress_status
 
         trace = self._trace()
         controller = SimpleNamespace(

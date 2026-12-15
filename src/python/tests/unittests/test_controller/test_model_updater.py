@@ -55,37 +55,28 @@ from controller.move_copy_ownership import MoveCopyAdmission, MoveCopyOwnership
 from controller.pending_completion_floor import PendingFloorEvidence, published_completion_floor_reason
 from controller.archive_trace import ArchiveTrace
 from controller.child_trace import _epoch as _bounded_child_finalization_epoch
+from controller.automatic_placement import _AutomaticMoveBoundary
+from common.breadcrumb_trace import model_trace_enabled as _breadcrumb_effectively_enabled
 from controller.model_updater import (
-    ModelUpdater,
-    _PendingCompletionPublication,
-    _breadcrumb_effectively_enabled,
-    _active_delta_rejection_correlation_identity,
-    _active_delta_poll_decision_diagnostics,
-    _active_delta_status_match_evidence,
-    _active_delta_status_missing_provenance,
-    _local_scan_tick_details,
-    _record_active_delta_rejection_summary,
-    _record_scan_adoption_breadcrumb,
-    _record_selected_root_scan_join,
-    _record_active_scan_adoption_join,
-    _record_lftp_status_breadcrumb,
-    _record_lftp_status_membership_transition,
-    _lftp_status_lineage_trace_enabled,
-    _record_pending_queue_overlay_publications,
-    _run_local_root_proof_writer,
-    _ProgressiveScanAccumulator,
-    _lifecycle_scanned_path_pair_ids,
-    _merge_targeted_legacy_scan_files,
-    _remote_reconciliation_established,
-    _pop_scan_updates,
-    _ModelFinalizationBreadcrumbSpan,
-    _ModelUpdateDurationSpan,
-    _ModelUpdateTimedModelLock,
-    _AutomaticMoveBoundary,
-    _filter_actionable_move_retry_ids,
-    _request_model_rebuild,
-    _ensure_progressive_scan_state,
+    ModelUpdater, _PendingCompletionPublication, _ProgressiveScanAccumulator,
+    _lifecycle_scanned_path_pair_ids, _remote_reconciliation_established, _ModelUpdateDurationSpan,
+    _filter_actionable_move_retry_ids, _request_model_rebuild,
 )
+from controller.progress_observation import (
+    _active_delta_rejection_correlation_identity, _active_delta_poll_decision_diagnostics,
+    _active_delta_status_match_evidence, _active_delta_status_missing_provenance,
+    _record_active_delta_rejection_summary, _record_lftp_status_breadcrumb,
+    _record_lftp_status_membership_transition, _lftp_status_lineage_trace_enabled,
+    _record_pending_queue_overlay_publications,
+)
+from controller.scan_drain import (
+    _merge_targeted_legacy_scan_files, _pop_scan_updates, _ensure_progressive_scan_state,
+)
+from controller.scan_observation import (
+    _local_scan_tick_details, _record_scan_adoption_breadcrumb, _record_selected_root_scan_join,
+    _record_active_scan_adoption_join, _run_local_root_proof_writer,
+)
+from controller.update_timing import _ModelFinalizationBreadcrumbSpan, _ModelUpdateTimedModelLock
 from web.serialize.serialize_model import SerializeModel
 from controller.scan.active_demand import ActiveScanDemand
 from controller.scan.local_scanner import LocalScanner
@@ -230,7 +221,7 @@ class TestModelUpdater(unittest.TestCase):
         controller._Controller__persist.final_move_succeeded_file_names = {file_id}
         lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None)
         bind_automatic_placement_observation(controller)
-        boundary = _AutomaticMoveBoundary(updater, controller, lock, candidate, None)
+        boundary = _AutomaticMoveBoundary(updater.completion_trace, controller, lock, candidate, None)
         fence = accumulator.begin_root_invalidation(pair_id, name, 1)
         boundary.bind_move_invalidation(pair_id, name, 1, fence)
         completed_at = datetime.now()
@@ -1070,7 +1061,7 @@ class TestModelUpdater(unittest.TestCase):
         )
         result._scan_authority_tokens_by_pair = {"pair": ("session", 4)}
         target = ("pending-root", "pair", "opaque")
-        with patch("controller.model_updater._controller_breadcrumb_effectively_enabled", return_value=True):
+        with patch("controller.update_timing._controller_breadcrumb_effectively_enabled", return_value=True):
             _record_selected_root_scan_join(
                 controller, result, side="remote", pending_targets={target},
             )
@@ -1078,7 +1069,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertFalse(controller._record_completion_scan_join_breadcrumb.call_args.args[2]["root_present"])
 
         controller._record_completion_scan_join_breadcrumb.side_effect = RuntimeError("recorder")
-        with patch("controller.model_updater._controller_breadcrumb_effectively_enabled", return_value=True):
+        with patch("controller.update_timing._controller_breadcrumb_effectively_enabled", return_value=True):
             _record_selected_root_scan_join(
                 controller, result, side="remote", pending_targets={target},
             )
@@ -1102,7 +1093,7 @@ class TestModelUpdater(unittest.TestCase):
         )
         scan._scan_authority_tokens_by_pair = {pair_id: ("private-session", 4)}
         accepted = {file_id: (source, "private-session", 4)}
-        with patch("controller.model_updater._controller_breadcrumb_effectively_enabled", return_value=True):
+        with patch("controller.update_timing._controller_breadcrumb_effectively_enabled", return_value=True):
             _record_selected_root_scan_join(
                 controller, scan, side="local", pending_targets={(target.name, pair_id, "opaque")},
                 local_scan_mode="progressive", accepted_local_roots=accepted,
@@ -1133,7 +1124,7 @@ class TestModelUpdater(unittest.TestCase):
             datetime.now(), [target], generation=5, session_token="legacy-session",
             scanned_path_pair_ids={pair_id}, completed_path_pair_ids={pair_id},
         )
-        with patch("controller.model_updater._controller_breadcrumb_effectively_enabled", return_value=True):
+        with patch("controller.update_timing._controller_breadcrumb_effectively_enabled", return_value=True):
             _record_selected_root_scan_join(
                 controller, legacy_scan, side="local", pending_targets={(target.name, pair_id, "opaque")},
                 local_scan_mode="legacy", accepted_local_roots=[legacy_source],
@@ -1145,7 +1136,7 @@ class TestModelUpdater(unittest.TestCase):
                          legacy_facts["ao"])
 
         controller._record_completion_scan_join_breadcrumb.reset_mock()
-        with patch("controller.model_updater._controller_breadcrumb_effectively_enabled", return_value=True):
+        with patch("controller.update_timing._controller_breadcrumb_effectively_enabled", return_value=True):
             _record_selected_root_scan_join(
                 controller, legacy_scan, side="local", pending_targets=set(),
                 local_scan_mode="legacy", accepted_local_roots=[legacy_source],
@@ -1177,7 +1168,7 @@ class TestModelUpdater(unittest.TestCase):
         )
         bounded_scan._scan_authority_tokens_by_pair = {pair_id: ("scan-session", 1)}
         controller._record_completion_scan_join_breadcrumb.reset_mock()
-        with patch("controller.model_updater._controller_breadcrumb_effectively_enabled", return_value=True):
+        with patch("controller.update_timing._controller_breadcrumb_effectively_enabled", return_value=True):
             _record_selected_root_scan_join(
                 controller, bounded_scan, side="local", pending_targets=set(),
                 local_scan_mode="progressive", accepted_local_roots=accepted_roots,
@@ -1188,7 +1179,7 @@ class TestModelUpdater(unittest.TestCase):
         self.assertTrue(all(call.args[2]["selected_root_omissions"] for call in bounded_calls))
 
         controller._record_completion_scan_join_breadcrumb.reset_mock()
-        with patch("controller.model_updater._controller_breadcrumb_effectively_enabled", return_value=False):
+        with patch("controller.update_timing._controller_breadcrumb_effectively_enabled", return_value=False):
             _record_selected_root_scan_join(
                 controller, bounded_scan, side="local", pending_targets=set(),
                 local_scan_mode="progressive", accepted_local_roots=accepted_roots,
@@ -1225,7 +1216,7 @@ class TestModelUpdater(unittest.TestCase):
             "private-pair-0": ("private-pair-session", 11),
         }
 
-        with patch("controller.model_updater._controller_breadcrumb_effectively_enabled", return_value=True):
+        with patch("controller.update_timing._controller_breadcrumb_effectively_enabled", return_value=True):
             _record_active_scan_adoption_join(
                 controller, scan,
                 pre_poll_targets=selected,
@@ -1269,7 +1260,7 @@ class TestModelUpdater(unittest.TestCase):
         pending_scan = ScannerResult(
             timestamp, [pending_root], generation=3, session_token="pending-session",
         )
-        with patch("controller.model_updater._controller_breadcrumb_effectively_enabled", return_value=True):
+        with patch("controller.update_timing._controller_breadcrumb_effectively_enabled", return_value=True):
             _record_active_scan_adoption_join(
                 controller, pending_scan,
                 pre_poll_targets=[],
@@ -1289,7 +1280,7 @@ class TestModelUpdater(unittest.TestCase):
                 raise AssertionError("disabled trace read diagnostic input")
 
         controller = SimpleNamespace(logger=MagicMock())
-        with patch("controller.model_updater._controller_breadcrumb_effectively_enabled", return_value=False):
+        with patch("controller.update_timing._controller_breadcrumb_effectively_enabled", return_value=False):
             _record_active_scan_adoption_join(
                 controller, Poison(),
                 pre_poll_targets=Poison(),
@@ -1307,7 +1298,7 @@ class TestModelUpdater(unittest.TestCase):
             datetime.now(), [root], failed=False, generation=2, session_token="session",
         )
         selected = [(ModelFile.build_file_id("active.bin", None), "active.bin", None)]
-        with patch("controller.model_updater._controller_breadcrumb_effectively_enabled", return_value=True):
+        with patch("controller.update_timing._controller_breadcrumb_effectively_enabled", return_value=True):
             _record_active_scan_adoption_join(
                 failing, scan, pre_poll_targets=selected,
                 pre_poll_targets_incomplete=False,
@@ -12390,7 +12381,7 @@ class TestModelUpdater(unittest.TestCase):
         )
 
         with patch.object(ScannerProcess, "pop_results", return_value=[result]), \
-                patch("controller.model_updater._lifecycle_scan_details",
+                patch("controller.scan_drain._lifecycle_scan_details",
                       side_effect=AssertionError("disabled trace must not build details")), \
                 patch.object(_ProgressiveScanAccumulator, "lifecycle_trace_transition_token",
                              side_effect=AssertionError("disabled trace must not create token")):
@@ -18349,7 +18340,7 @@ class TestModelUpdater(unittest.TestCase):
         sentinel = object()
         writer = MagicMock(return_value=sentinel)
         controller = SimpleNamespace()
-        with patch("controller.model_updater._pending_root_proof_trace_targets", side_effect=RuntimeError("probe")):
+        with patch("controller.scan_observation._pending_root_proof_trace_targets", side_effect=RuntimeError("probe")):
             self.assertIs(sentinel, _run_local_root_proof_writer(
                 controller, object(), "set_local_files", "legacy_scan_final", writer,
             ))
@@ -19415,7 +19406,7 @@ class TestModelUpdater(unittest.TestCase):
             )
             lock = _ModelUpdateTimedModelLock(controller._Controller__model_lock, None)
             bind_automatic_placement_observation(controller)
-            boundary = _AutomaticMoveBoundary(updater, controller, lock, model.get_file(file_id), None)
+            boundary = _AutomaticMoveBoundary(updater.completion_trace, controller, lock, model.get_file(file_id), None)
             try:
                 admission = MoveCopyAdmission(str(payload), str(target / payload.name), str(target),
                                              retirement_journal.source_tree_witness(str(payload)), target.stat())
@@ -20291,7 +20282,7 @@ class TestModelUpdater(unittest.TestCase):
     def test_numeric_cache_origin_and_real_active_intake_preserve_authority(self):
         from common.root_progress_trace import root_progress_tracer
         from common.breadcrumb_trace import opaque_trace_correlation
-        from controller.model_updater import _status_input_provenance
+        from controller.progress_observation import _status_input_provenance
         shapes = []
         for mode in ("disabled", "enabled", "fault"):
             builder = ModelBuilder()
@@ -22026,7 +22017,7 @@ class TestModelUpdater(unittest.TestCase):
 
         bind_automatic_placement_observation(controller)
         with timed_lock:
-            boundary = _AutomaticMoveBoundary(updater, controller, timed_lock, file, None)
+            boundary = _AutomaticMoveBoundary(updater.completion_trace, controller, timed_lock, file, None)
             controller._Controller__local_scan_process.session_token = "replacement-session"
             self.assertFalse(boundary.publish_no_replace(lambda: self.fail("stale gate published")))
 

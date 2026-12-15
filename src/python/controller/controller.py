@@ -174,9 +174,8 @@ from .transfer_settings import TransferSettings
 from .validate import ValidateProcess
 from .bounded_render import OrdinaryStopPeerProgress
 from . import private_observation
-from .model_updater import (
-    ModelUpdater, _AutomaticMoveBoundary, _current_final_presentation_binding,
-)
+from .automatic_placement import _AutomaticMoveBoundary, _current_final_presentation_binding
+from .model_updater import ModelUpdater
 from . import stop_trace
 from .process_shutdown import ProcessShutdown
 from .process_wake import ProcessWake, busy, queue_busy

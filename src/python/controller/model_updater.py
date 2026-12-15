@@ -1,11 +1,6 @@
 # Copyright 2017, Inderpreet Singh, All rights reserved.
 
-"""Model update orchestration extracted from controller.py.
-
-The controller still owns the underlying state, but the per-tick refresh loop
-now lives here so `Controller.process()` only coordinates the pipeline and
-delegates the model refresh boundary.
-"""
+"""Coordinate scanner, transfer and publication work for one model update."""
 
 from __future__ import annotations
 
@@ -19,22 +14,15 @@ from collections import Counter
 from functools import cache, partial
 from itertools import chain, islice
 from types import SimpleNamespace
-from enum import Enum
 from threading import Lock
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Callable, Iterable, Mapping, Optional, Sequence, TYPE_CHECKING, cast
 
-from common.breadcrumb_trace import model_trace_enabled as _breadcrumb_effectively_enabled
 from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
 from common.breadcrumb_trace import safe_lftp_poll_correlation as _safe_lftp_status_poll_correlation
 from common.root_progress_trace import (
-    count_bucket,
     duration_bucket,
-    eta_bucket,
-    percent_bucket,
     root_progress_tracer,
-    scalar_percent,
-    speed_bucket,
 )
 from common.performance_diagnostics import (
     StageTimer,
@@ -91,7 +79,6 @@ from .model_diff_publication import (
 from .child_trace import ChildTrace, ChildTraceHistory
 from .stage_publication import request_final_move_scan
 from .active_progress_trace import ActiveProgressTrace, direct_counter_details, retiring_counter
-from . import poll_trace
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan, MeasuredLock
 from .transfer_progress_publication import (
     ProgressAuthority, ProgressPoll, ProgressPublication, healthy_mirror_sources,
@@ -115,11 +102,8 @@ from .completion_retirement import (
 from .local_scan_sources import LocalScanToken
 from .model_builder import ModelBuilder, _AuthoritativePairBuild
 from .model_summary import model_record_visible_state
-from .pending_regular import RegularAuthority
 from .status_observation import (
-    COUNT_LIMIT as _LFTP_STATUS_TRACE_COUNT_LIMIT,
-    WARNING_OUTCOMES as _LFTP_STATUS_TRACE_WARNING_OUTCOMES,
-    StatusObservation, failure_reason as _lftp_status_poll_failure_reason, record_sample, trace_level,
+    failure_reason as _lftp_status_poll_failure_reason,
 )
 from .pending_completion_floor import (
     CapturedCompletionFloor,
@@ -139,8 +123,7 @@ from .checkpoint_ownership import CheckpointOwnership, CheckpointScope
 from .scan import ScannerProcess, ScannerResult
 from .scan.authority import ScanToken
 from .scan.intake import (
-    ActiveScanAdmission, ProgressiveScanIntake, ScannerDrain, ScanSessionBinding, adopt_active_scan,
-    confirmed_failed_local_absences,
+    ActiveScanAdmission, ScannerDrain, adopt_active_scan,
     current_pair_scan_cohort, scan_session_token,
 )
 from .scan.progressive import _ProgressiveScanAccumulator
@@ -155,9 +138,9 @@ from .scan.authority_trace import record_settled_scan_authority
 from .scan.publication_trace import ScanPublicationTrace
 from .scan.status_publication_trace import StatusPublication
 from .scan.publication import (
-    scan_generation, scan_pair_count, scan_result_final,
+    scan_generation, scan_pair_count,
 )
-from .scan.scanner_process import _record_root_shape_breadcrumb, force_scan_with_caller
+from .scan.scanner_process import force_scan_with_caller
 from .scan.settled_publication import ScanModelCommit, ScanPublicationBaseline, SettledScanWave, publish_settled_scan
 from .scan.source_settlement import (
     OverlayScans, PairSourceAdoption, RemoteRefreshOverlay, SourceSettlementWave,
@@ -169,766 +152,36 @@ from .completion_history import CompletionHistory, completed_scopes
 from .placement_cycle import PlacementCycle
 from .startup_resume import StartupStageBinding, StartupStageReads
 from .automatic_move import AutomaticMoveAttempts, AutomaticMoveMarkers, AutomaticMoveOutcome, MoveExecution, MoveReservationDenial
-from .move_copy_ownership import AutomaticCopyPlacement, MoveCopyAttempt
-from .placement_boundary import AutomaticPlacementAuthority, AutomaticPublicationGate
-from .placement_commands import AutomaticPlacementScope
-from .placement_completion import FinalPublicationReceipt, MoveBinding, MoveFence, MovePublicationScope
-from .placement_manifest import TreeManifest
+from .placement_completion import MoveBinding
 from .retry_move import MoveFromStagingResult
-from .settled_copy_recovery import CopyRecoverySource
 
+from . import update_timing
+from .automatic_placement import (
+    _AutomaticMoveBoundary, _copy_publication_source, _current_final_presentation_binding,
+    _move_publication_binding, _pending_regular_proof_current, _regular_authority,
+)
+from .progress_observation import (
+    _active_delta_diagnostics_snapshot, _active_delta_poll_decision_diagnostics,
+    _active_delta_rejection_trace_enabled, _active_delta_status_count_bucket,
+    _active_delta_status_match_evidence, _active_delta_status_missing_provenance,
+    _lftp_status_lineage_trace_enabled, _pending_queue_attempts, _queue_flow_ids_for_files,
+    _record_active_delta_rejection_summary, _record_lftp_poll_join_breadcrumb, _record_lftp_status_breadcrumb,
+    _record_lftp_status_membership_transition, _record_pending_queue_overlay_publications,
+    _record_progress_lineage, _record_progress_lineage_summary, _status_input_provenance,
+)
+from .scan_drain import (
+    _current_scan_session_token, _ensure_progressive_scan_state, _merge_targeted_legacy_scan_files,
+    _pop_scan_updates, _retire_failed_local_scan_absences,
+)
+from .scan_observation import (
+    _SCAN_ADOPTION_TRACE_CATEGORY, _local_scan_tick_details, _record_active_scan_adoption_join,
+    _record_scan_adoption_breadcrumb, _record_selected_root_scan_join, _run_local_root_proof_writer,
+    _sample_pre_poll_active_scan_targets,
+)
+from .update_timing import _ModelFinalizationBreadcrumbSpan, _ModelUpdateTimedModelLock
 
-# This private, opt-in stream is separate from the lossy breadcrumb queue.
-# A full file-id selector is required; no paths or raw selector are persisted.
 if TYPE_CHECKING:
     from .controller import Controller
-
-
-_ACTIVE_DELTA_REJECTION_CORRELATION_TARGET_LIMIT = 16
-_ACTIVE_DELTA_REJECTION_CORRELATION_COUNT_LIMIT = 128
-_SCAN_ADOPTION_TRACE_CATEGORY = "scan.adoption"
-
-
-def _record_selected_root_scan_join(
-        controller: "Controller", scan: object, *, side: str,
-        pending_targets: object,
-        local_scan_mode: object = None, accepted_local_roots: object = None,
-        selected_root_targets: object = (),
-        local_source: Callable[[str], Optional[SystemFile]] | None = None,
-) -> None:
-    """Join an accepted scan's opaque session identity to selected roots, boundedly."""
-    if side == "local" and accepted_local_roots is not None:
-        private_observation.record_local_adoption(scan, accepted_local_roots, local_scan_mode, local_source)
-    if scan is None:
-        return
-    try:
-        if not _controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info"):
-            return
-        if side == "local" and accepted_local_roots is not None:
-            targets = []
-            seen = set()
-            omitted = False
-            if isinstance(pending_targets, (set, frozenset, list, tuple)):
-                for entry in pending_targets:
-                    if not isinstance(entry, tuple) or len(entry) < 2 or \
-                            not isinstance(entry[0], str) or not entry[0] or \
-                            (entry[1] is not None and not isinstance(entry[1], str)):
-                        continue
-                    file_id = ModelFile.build_file_id(entry[0], entry[1])
-                    if file_id in seen:
-                        continue
-                    if len(targets) >= _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT:
-                        omitted = True
-                        break
-                    seen.add(file_id)
-                    targets.append((file_id, entry[1]))
-            if isinstance(selected_root_targets, (list, tuple, set, frozenset)):
-                for entry in selected_root_targets:
-                    if not isinstance(entry, tuple) or len(entry) != 2 or \
-                            not isinstance(entry[0], str) or not entry[0] or \
-                            (entry[1] is not None and not isinstance(entry[1], str)):
-                        continue
-                    file_id, pair_id = entry
-                    if file_id in seen:
-                        continue
-                    if len(targets) >= _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT:
-                        omitted = True
-                        break
-                    seen.add(file_id)
-                    targets.append((file_id, pair_id))
-            if not targets:
-                return
-
-            accepted_by_id = {}
-            accepted_known = isinstance(accepted_local_roots, (dict, list, tuple, set, frozenset))
-            target_ids = {file_id for file_id, _pair_id in targets}
-            if isinstance(accepted_local_roots, dict):
-                for file_id in target_ids:
-                    entry = accepted_local_roots.get(file_id)
-                    root = entry[0] if isinstance(entry, tuple) and len(entry) == 3 else None
-                    if isinstance(file_id, str) and isinstance(root, SystemFile):
-                        accepted_by_id[file_id] = (root, entry[1], entry[2])
-            elif isinstance(accepted_local_roots, (list, tuple, set, frozenset)):
-                for root in accepted_local_roots:
-                    if isinstance(root, SystemFile):
-                        file_id = ModelFile.build_file_id(root.name, root.path_pair_id)
-                        if file_id in target_ids:
-                            accepted_by_id[file_id] = (root, None, None)
-                            target_ids.discard(file_id)
-                            if not target_ids:
-                                break
-
-            scan_roots = {}
-            raw_roots = getattr(scan, "files", None)
-            if isinstance(raw_roots, (list, tuple)):
-                scan_targets = {file_id for file_id, _pair_id in targets}
-                for root in raw_roots:
-                    if isinstance(root, SystemFile):
-                        file_id = ModelFile.build_file_id(root.name, root.path_pair_id)
-                        if file_id in scan_targets:
-                            scan_roots[file_id] = root
-                            scan_targets.discard(file_id)
-                            if not scan_targets:
-                                break
-            scan_pair_tokens = getattr(scan, "_scan_authority_tokens_by_pair", None)
-            if not isinstance(scan_pair_tokens, dict):
-                scan_pair_tokens = {}
-            failure_pair_tokens = getattr(scan, "_scan_failure_tokens_by_pair", None)
-            if isinstance(failure_pair_tokens, dict):
-                scan_pair_tokens = {**failure_pair_tokens, **scan_pair_tokens}
-            scan_session = getattr(scan, "session_token", None)
-            scan_generation = getattr(scan, "generation", None)
-            scan_final = getattr(scan, "is_scan_final", None)
-            targeted_scan = getattr(scan, "is_targeted_scan", None)
-            scanned_pairs = getattr(scan, "scanned_path_pair_ids", None)
-            completed_pairs = getattr(scan, "completed_path_pair_ids", None)
-            unknown_pairs = getattr(scan, "unknown_path_pair_ids", None)
-            diagnostic_outcomes = getattr(scan, "diagnostic_root_scan_outcomes_by_pair", None)
-            diagnostic_outcomes_omitted = getattr(
-                scan, "diagnostic_root_scan_outcomes_omitted_by_pair", set(),
-            )
-
-            def pair_member(values: object, pair_id: Optional[str]) -> Optional[bool]:
-                if isinstance(values, (set, frozenset)):
-                    return pair_id in values
-                return None
-
-            mode = local_scan_mode if local_scan_mode in {"legacy", "progressive"} else "unknown"
-            for file_id, pair_id in targets:
-                accepted = accepted_by_id.get(file_id)
-                accepted_root = accepted[0] if accepted is not None else None
-                accepted_session = accepted[1] if accepted is not None else None
-                accepted_generation = accepted[2] if accepted is not None else None
-                token = scan_pair_tokens.get(pair_id) if isinstance(scan_pair_tokens, dict) else None
-                if isinstance(token, tuple) and len(token) == 2:
-                    scan_pair_session, scan_pair_generation = token
-                else:
-                    scan_pair_session, scan_pair_generation = scan_session, scan_generation
-                pair_session, pair_generation = scan_pair_session, scan_pair_generation
-                coverage_comparable = True
-                if isinstance(accepted_session, str) and accepted_session and \
-                        type(accepted_generation) is int and accepted_generation >= 0:
-                    coverage_comparable = (accepted_session, accepted_generation) == (
-                        scan_pair_session, scan_pair_generation,
-                    )
-                    pair_session, pair_generation = accepted_session, accepted_generation
-                session_known = isinstance(pair_session, str) and bool(pair_session)
-                generation_known = type(pair_generation) is int and pair_generation >= 0
-                source_scanned = pair_member(scanned_pairs, pair_id) if coverage_comparable else None
-                source_completed = pair_member(completed_pairs, pair_id) if coverage_comparable else None
-                source_unknown = pair_member(unknown_pairs, pair_id) if coverage_comparable else None
-                root_outcome = None
-                root_final_complete = None
-                root_staging_complete = None
-                outcome_map = diagnostic_outcomes.get(pair_id) if isinstance(diagnostic_outcomes, dict) else None
-                # The diagnostic map is keyed by opaque selected file id so
-                # no path or leaf name crosses the breadcrumb boundary.
-                outcome = outcome_map.get(file_id) if isinstance(outcome_map, dict) else None
-                outcome_omitted = pair_id in diagnostic_outcomes_omitted
-                if outcome_omitted:
-                    root_outcome = "unknown"
-                elif isinstance(outcome, tuple) and len(outcome) == 2 and \
-                        all(type(value) is bool for value in outcome):
-                    root_final_complete, root_staging_complete = outcome
-                    root_outcome = "complete" if outcome == (True, True) else "incomplete"
-                elif isinstance(outcome_map, dict) and file_id not in outcome_map:
-                    root_outcome = "missing"
-                else:
-                    root_outcome = "unknown"
-                final_known = type(scan_final) is bool and coverage_comparable
-                if source_completed is True:
-                    target_covered = True
-                elif source_completed is False and final_known and source_scanned is not None and \
-                        source_unknown is not None:
-                    target_covered = bool(scan_final and source_scanned and not source_unknown)
-                else:
-                    target_covered = None
-                details = {
-                    "scan_side": "local",
-                    "local_scan_digest": trace_session_digest(pair_session) if session_known else None,
-                    "scan_generation": pair_generation if generation_known else None,
-                    "scan_final": scan_final if final_known else None,
-                    "scan_final_known": final_known,
-                    "adopted": accepted_root is not None if accepted_known else None,
-                    "root_present": accepted_root is not None if accepted_known else None,
-                    "selected_root_omissions": omitted,
-                    "captured_monotonic_ns": time.monotonic_ns(),
-                    "p": {
-                        "m": mode,
-                        "so": opaque_trace_correlation(
-                            "system-root-object|{}".format(id(scan_roots[file_id]))
-                        ) if file_id in scan_roots else None,
-                        "ao": opaque_trace_correlation(
-                            "system-root-object|{}".format(id(accepted_root))
-                        ) if isinstance(accepted_root, SystemFile) else None,
-                        "sp": source_scanned,
-                        "cp": source_completed,
-                        "up": source_unknown,
-                        "tp": targeted_scan if type(targeted_scan) is bool else None,
-                        "tc": target_covered,
-                        "ro": root_outcome,
-                        "rf": root_final_complete,
-                        "rs": root_staging_complete,
-                        "rc": "omitted" if outcome_omitted
-                        else "complete" if isinstance(outcome_map, dict) else "unknown",
-                    },
-                }
-                controller._record_completion_scan_join_breadcrumb(
-                    file_id, "scan_root_adopted", details,
-                )
-            return
-        session_token = getattr(scan, "session_token", None)
-        generation = getattr(scan, "generation", None)
-        roots = getattr(scan, "files", None)
-        if type(session_token) is not str or not session_token or type(generation) is not int or \
-                generation < 0 or not isinstance(roots, (list, tuple)) or \
-                not isinstance(pending_targets, (set, frozenset, list, tuple)):
-            return
-        completed = getattr(scan, "completed_path_pair_ids", set())
-        scanned = getattr(scan, "scanned_path_pair_ids", set())
-        unknown = getattr(scan, "unknown_path_pair_ids", set())
-        completed = completed if isinstance(completed, set) else set()
-        scanned = scanned if isinstance(scanned, set) else set()
-        unknown = unknown if isinstance(unknown, set) else set()
-        final = getattr(scan, "is_scan_final", None)
-        covered = sorted(
-            {
-                (entry[0], entry[1]) for entry in pending_targets
-                if isinstance(entry, tuple) and len(entry) >= 2
-                and isinstance(entry[0], str) and (entry[1] is None or isinstance(entry[1], str))
-                and (entry[1] in completed or (
-                    final is True and entry[1] in scanned and entry[1] not in unknown
-                ))
-            },
-            key=lambda item: (item[0], item[1] or ""),
-        )
-        omitted = len(covered) > _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT
-        covered_targets = set(covered[:_SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT])
-        if not covered_targets:
-            return
-        present_targets = {
-            (root.name, root.path_pair_id) for root in roots
-            if isinstance(root, SystemFile) and (root.name, root.path_pair_id) in covered_targets
-        }
-        for name, pair_id in sorted(covered_targets, key=lambda item: (item[0], item[1] or "")):
-            pair_tokens = getattr(scan, "_scan_authority_tokens_by_pair", None)
-            if isinstance(pair_tokens, dict):
-                token = pair_tokens.get(pair_id)
-                if not isinstance(token, tuple) or len(token) != 2:
-                    continue
-                pair_session, pair_generation = token
-            else:
-                pair_session, pair_generation = session_token, generation
-            if type(pair_session) is not str or not pair_session or type(pair_generation) is not int or \
-                    pair_generation < 0:
-                continue
-            root_id = ModelFile.build_file_id(name, pair_id)
-            scan_identity = {
-                "local_scan_digest" if side == "local" else "remote_scan_digest":
-                    trace_session_digest(pair_session),
-            }
-            controller._record_completion_scan_join_breadcrumb(
-                root_id,
-                "scan_root_adopted",
-                {
-                    "scan_side": side,
-                    **scan_identity,
-                    "scan_generation": pair_generation,
-                    "scan_final": final if type(final) is bool else None,
-                    "scan_final_known": type(final) is bool,
-                    "adopted": True,
-                    "root_present": (name, pair_id) in present_targets,
-                    "selected_root_omissions": omitted,
-                    "captured_monotonic_ns": time.monotonic_ns(),
-                },
-            )
-    except Exception:
-        return
-
-
-def _sample_pre_poll_active_scan_targets(
-        controller: "Controller", pre_poll_file_ids: set[str],
-) -> tuple[list[tuple[str, str, Optional[str]]], bool]:
-    """Keep a small identity map for the active roots already selected for scanning."""
-    targets: list[tuple[str, str, Optional[str]]] = []
-    seen: set[str] = set()
-    incomplete = False
-
-    def add_target(name: object, path_pair_id: object) -> None:
-        nonlocal incomplete
-        if not isinstance(name, str) or not name or not (
-                path_pair_id is None or isinstance(path_pair_id, str)):
-            incomplete = True
-            return
-        file_id = ModelFile.build_file_id(name, path_pair_id)
-        if file_id not in pre_poll_file_ids or file_id in seen:
-            return
-        if len(targets) >= _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT:
-            incomplete = True
-            return
-        seen.add(file_id)
-        targets.append((file_id, name, path_pair_id))
-
-    for source in (
-            getattr(controller, "_Controller__active_downloading_file_names", ()) or (),
-            getattr(controller, "_Controller__prev_downloading_file_names", ()) or (),
-    ):
-        for entry in source:
-            if isinstance(entry, tuple) and len(entry) >= 2:
-                add_target(entry[0], entry[1])
-            else:
-                incomplete = True
-    for status in getattr(getattr(controller, "_lftp_status", None), "rows", ()) or ():
-        if getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
-            add_target(getattr(status, "name", None), getattr(status, "path_pair_id", None))
-    return targets, incomplete
-
-
-def _record_active_scan_adoption_join(
-        controller: "Controller", scan: object, *, pre_poll_targets: object,
-        pre_poll_targets_incomplete: bool,
-        pending_targets: object, active_files: object,
-        setter_succeeded: bool, poll_correlation: object,
-        raw_active_files: object = None, handoff_file_ids: object = None,
-        current_process_final_file_ids: object = None,
-) -> None:
-    """Record selected inputs and the Builder setter outcome, not model publication."""
-    try:
-        if not _controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info"):
-            return
-
-        selected: dict[str, tuple[str, Optional[str]]] = {}
-        omitted = bool(pre_poll_targets_incomplete)
-
-        def add_target(file_id: str, name: object, path_pair_id: object) -> None:
-            nonlocal omitted
-            if file_id in selected:
-                return
-            if len(selected) >= _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT:
-                omitted = True
-                return
-            selected[file_id] = (name, path_pair_id)
-
-        for file_id, name, path_pair_id in pre_poll_targets:
-            add_target(file_id, name, path_pair_id)
-        for name, path_pair_id, _ in pending_targets:
-            add_target(ModelFile.build_file_id(name, path_pair_id), name, path_pair_id)
-        if not selected:
-            return
-
-        roots = active_files if isinstance(active_files, (list, tuple)) else None
-        raw_roots = raw_active_files if isinstance(raw_active_files, (list, tuple)) else roots
-        root_staging_by_id: dict[str, Optional[bool]] = {}
-        raw_root_ids: set[str] = set()
-        if roots is not None:
-            for root in roots:
-                if not isinstance(root, SystemFile):
-                    continue
-                root_id = ModelFile.build_file_id(root.name, getattr(root, "path_pair_id", None))
-                if root_id in selected:
-                    is_staging = getattr(root, "is_staging", None)
-                    root_staging_by_id[root_id] = is_staging if type(is_staging) is bool else None
-        if raw_roots is not None:
-            for root in raw_roots:
-                if not isinstance(root, SystemFile):
-                    continue
-                root_id = ModelFile.build_file_id(root.name, getattr(root, "path_pair_id", None))
-                if root_id in selected:
-                    raw_root_ids.add(root_id)
-
-        pair_tokens = getattr(scan, "_scan_authority_tokens_by_pair", None)
-        session_token = getattr(scan, "session_token", None)
-        generation = getattr(scan, "generation", None)
-        timestamp = getattr(scan, "timestamp", None)
-        started_at = getattr(scan, "scan_started_at", None)
-        scan_final = getattr(scan, "is_scan_final", None)
-        scan_failed = getattr(scan, "failed", None)
-        scanned_pairs = getattr(scan, "scanned_path_pair_ids", None)
-        completed_pairs = getattr(scan, "completed_path_pair_ids", None)
-        unknown_pairs = getattr(scan, "unknown_path_pair_ids", None)
-        safe_poll = _safe_lftp_status_poll_correlation(poll_correlation)
-        captured_utc = datetime.now(timezone.utc).isoformat()
-        captured_monotonic_ns = time.monotonic_ns()
-        timestamp_value = timestamp.isoformat() if isinstance(timestamp, datetime) else None
-        started_ms = int(started_at.timestamp() * 1000) if isinstance(started_at, datetime) else None
-
-        def pair_member(pair_ids: object, path_pair_id: Optional[str]) -> Optional[bool]:
-            if isinstance(pair_ids, (set, frozenset)):
-                return path_pair_id in pair_ids
-            return None
-
-        for file_id, (_, path_pair_id) in selected.items():
-            token = pair_tokens.get(path_pair_id) if isinstance(pair_tokens, dict) else None
-            if isinstance(token, tuple) and len(token) == 2:
-                pair_session, pair_generation = token
-            elif not isinstance(pair_tokens, dict):
-                pair_session, pair_generation = session_token, generation
-            else:
-                pair_session, pair_generation = None, None
-            root_present = file_id in root_staging_by_id if roots is not None else None
-            details = {
-                "scan_side": "active",
-                "active_scan_digest": (
-                    trace_session_digest(pair_session)
-                    if isinstance(pair_session, str) and pair_session else None
-                ),
-                "scan_generation": (
-                    pair_generation if type(pair_generation) is int and pair_generation >= 0 else None
-                ),
-                "scan_final": scan_final if type(scan_final) is bool else None,
-                "scan_failed": scan_failed if type(scan_failed) is bool else None,
-                "scan_result_timestamp": timestamp_value,
-                "scan_started_at_ms": started_ms if type(started_ms) is int and started_ms >= 0 else None,
-                "scan_started_at_known": type(started_ms) is int and started_ms >= 0,
-                "captured_utc": captured_utc,
-                "captured_monotonic_ns": captured_monotonic_ns,
-                "poll_correlation": safe_poll,
-                "setter_succeeded": setter_succeeded,
-                "root_in_setter_input": root_present,
-                "root_in_scan_result": file_id in raw_root_ids if raw_roots is not None else None,
-                "handoff_suppressed": (
-                    file_id in handoff_file_ids if isinstance(handoff_file_ids, (set, frozenset)) else None
-                ),
-                "current_process_final_publication": (
-                    file_id in current_process_final_file_ids
-                    if isinstance(current_process_final_file_ids, (set, frozenset)) else None
-                ),
-                "root_is_staging": root_staging_by_id.get(file_id) if root_present else None,
-                "scanned_pair": pair_member(scanned_pairs, path_pair_id),
-                "completed_pair": pair_member(completed_pairs, path_pair_id),
-                "unknown_pair": pair_member(unknown_pairs, path_pair_id),
-                "selected_root_omissions": omitted,
-            }
-            controller._record_completion_scan_join_breadcrumb(
-                file_id, "active_scan_root_adopted", details,
-            )
-    except Exception:
-        return
-
-
-def _scan_adoption_root_sample(
-        roots: Iterable[object], *, system: bool, population: str, scope: str,
-) -> tuple[dict[str, object], tuple[str, ...]]:
-    """Return a fixed-size opaque root sample without walking scan trees."""
-    values: list[str] = []
-    truncated = False
-    for root in islice(roots, _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT + 1):
-        if len(values) == _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT:
-            truncated = True
-            break
-        try:
-            if system and isinstance(root, SystemFile):
-                values.append(opaque_trace_correlation(
-                    ModelFile.build_file_id(root.name, root.path_pair_id),
-                ))
-            elif not system and isinstance(root, ModelFile):
-                values.append(opaque_trace_correlation(root.file_id))
-        except Exception:
-            values.append("invalid")
-    values.sort()
-    return ({
-        "population": population,
-        "scope": scope,
-        "root_present": bool(values),
-        "root_sample_count": count_bucket(len(values)),
-        "root_sample_truncated": truncated,
-        "root_sample_digest": opaque_trace_correlation("|".join(values)),
-    }, tuple(values))
-
-
-def _local_scan_tick_details(
-        scan: Optional[ScannerResult], *, progressive_mode: bool, new_authority: bool,
-) -> dict[str, object]:
-    """Build finite current-result evidence without changing scan decisions."""
-    details: dict[str, object] = {
-        "p": scan is not None,
-        "m": "progressive" if progressive_mode else "legacy",
-        "s": None, "g": None, "pr": None, "f": None, "fa": None, "fu": None,
-        "na": bool(new_authority),
-    }
-    if scan is None:
-        return details
-    try:
-        session = getattr(scan, "session_token", None)
-        if isinstance(session, str):
-            details["s"] = trace_session_digest(session)
-        generation = getattr(scan, "generation", None)
-        if type(generation) is int and 0 <= generation <= 2 ** 63 - 1:
-            details["g"] = generation
-        for key, attribute in (("pr", "is_progress"), ("f", "is_scan_final"),
-                               ("fa", "failed"), ("fu", "is_full_snapshot")):
-            value = getattr(scan, attribute, None)
-            details[key] = value if type(value) is bool else None
-    except Exception:
-        # A diagnostic property failure leaves remaining fields unknown only.
-        pass
-    return details
-
-
-def _record_scan_adoption_breadcrumb(
-        controller: "Controller", *, local_scan_generation: object, local_scan_final: object,
-        local_scan_healthy: object, phase: str, source_roots: Optional[Iterable[object]] = None,
-        builder_roots: Optional[Iterable[object]] = None, model_roots: Optional[Iterable[object]] = None,
-        model_version: object = 0, source_adoption: str = "unknown",
-        publication_outcome: str = "pending", fast_path_rejection_reason: Optional[str] = None,
-        local_scan_tick: Optional[dict[str, object]] = None,
-) -> None:
-    """Record bounded, opaque scan-adoption evidence after an existing decision."""
-    if not _controller_breadcrumb_effectively_enabled(controller, _SCAN_ADOPTION_TRACE_CATEGORY, "info"):
-        return
-    generation = local_scan_generation if type(local_scan_generation) is int and local_scan_generation >= 0 else 0
-    summaries: dict[str, object] = {}
-    samples: dict[str, tuple[str, ...]] = {}
-    for name, roots, system, population, scope in (
-            ("source", source_roots, True, "accepted_source_scan", "local_scan"),
-            ("builder", builder_roots, True, "retained_local_builder", "local"),
-            ("published", model_roots, False, "published_model", "local+remote"),
-    ):
-        if roots is not None:
-            summaries[name], samples[name] = _scan_adoption_root_sample(
-                roots, system=system, population=population, scope=scope,
-            )
-
-    def sample_relation(left: str, right: str) -> Optional[str]:
-        if left not in samples or right not in samples:
-            return None
-        left_summary = summaries[left]
-        right_summary = summaries[right]
-        if not isinstance(left_summary, dict) or not isinstance(right_summary, dict):
-            return "unknown"
-        if left_summary["root_sample_truncated"] or right_summary["root_sample_truncated"]:
-            return "unknown_truncated"
-        left_values = set(samples[left])
-        right_values = set(samples[right])
-        if left_summary["population"] == right_summary["population"] and \
-                left_summary["scope"] == right_summary["scope"]:
-            return "equal" if left_values == right_values else "unknown"
-        if left_values.issubset(right_values):
-            return "subset"
-        if left_values.isdisjoint(right_values):
-            return "absent"
-        return "unknown"
-
-    correlation = opaque_trace_correlation(
-        "scan.adoption|{}".format(generation)
-    )
-    controller._Controller__record_breadcrumb(
-        stage="scan_adoption", message="scan_adoption", event_type="state_transition",
-        category=_SCAN_ADOPTION_TRACE_CATEGORY, level="info", trace_scope="aggregate",
-        corr_id="scan-adoption:{}".format(correlation), flow_id="scan-adoption:{}".format(correlation),
-        details={
-            "local_scan_generation": generation,
-            "local_scan_final": bool(local_scan_final),
-            "local_scan_healthy": local_scan_healthy if type(local_scan_healthy) is bool else None,
-            "local_scan_source": "local_scanner",
-            "phase": phase,
-            "source": summaries.get("source"),
-            "builder": summaries.get("builder"),
-            "published": summaries.get("published"),
-            "builder_to_published_sample_relation": sample_relation("builder", "published"),
-            "root_sample_correlation": next(iter(samples.get("source", ()) or samples.get("builder", ()) or samples.get("published", ())), None),
-            "published_model_version": model_version if type(model_version) is int else 0,
-            "source_adoption": source_adoption,
-            "publication_outcome": publication_outcome,
-            "fast_path_rejection_reason": fast_path_rejection_reason,
-            "local_scan_tick": dict(local_scan_tick) if isinstance(local_scan_tick, dict) else None,
-        },
-    )
-
-
-def _active_delta_rejection_correlation_identity(file_ids: set[str]) -> str:
-    """Bound target-set evidence before deriving the process-local correlation."""
-    # A stable ordering would require walking/sorting the entire selected set
-    # while holding the model lock. The diagnostic only needs an opaque,
-    # bounded correlation sample, so inspect the first bounded set members.
-    target_digests = [
-        opaque_trace_correlation(file_id)
-        for file_id in islice(file_ids, _ACTIVE_DELTA_REJECTION_CORRELATION_TARGET_LIMIT)
-    ]
-    return "active-delta-targets:{}:{}".format(
-        min(len(file_ids), _ACTIVE_DELTA_REJECTION_CORRELATION_COUNT_LIMIT),
-        ",".join(target_digests),
-    )
-
-
-def _record_active_delta_rejection_summary(
-        controller: object, model: object, reason: str, diagnostics: object,
-        file_ids: Optional[set[str]] = None,
-) -> None:
-    """Write opt-in rejection evidence without influencing model fallback."""
-    try:
-        breadcrumb_trace = getattr(
-            getattr(controller, "_Controller__context", None), "breadcrumb_trace", None,
-        )
-        recorder = getattr(breadcrumb_trace, "record_active_delta_rejection", None)
-        legacy_recorder = getattr(breadcrumb_trace, "record_active_delta_authorization_rejection", None)
-        if not _breadcrumb_effectively_enabled(
-                breadcrumb_trace, "model.progress", "debug",
-        ):
-            return
-        identity = _active_delta_rejection_correlation_identity(file_ids) if file_ids else reason
-        corr_id = "root-progress:{}".format(opaque_trace_correlation(identity))
-        if callable(recorder):
-            recorder(corr_id, getattr(model, "version", None), reason, diagnostics)
-        elif reason == "active_delta_authorization_rejected" and callable(legacy_recorder):
-            legacy_recorder(corr_id, getattr(model, "version", None), diagnostics)
-    except Exception:
-        pass
-
-
-def _active_delta_diagnostics_snapshot(
-        reader: object, root_file_ids: Optional[set[str]] = None,
-        status_missing_provenance: Optional[dict[str, object]] = None,
-) -> object:
-    """Read optional diagnostics without changing the rejection fallback."""
-    if not callable(reader):
-        return {}
-    try:
-        if root_file_ids is not None:
-            return reader(root_file_ids, status_missing_provenance)
-        return reader(None, status_missing_provenance)
-    except TypeError:
-        try:
-            return reader()
-        except Exception:
-            return {}
-    except Exception:
-        return {}
-
-
-def _active_delta_status_count_bucket(count: object) -> str:
-    if type(count) is not int or count < 1:
-        return "0"
-    if count == 1:
-        return "1"
-    return "2-4" if count <= 4 else "5+"
-
-
-def _active_delta_status_match_evidence(
-        raw_statuses: Sequence[object], filtered_statuses: Sequence[object],
-) -> Callable[[str, Optional[str]], Mapping[str, bool]]:
-    """Return a transient, identity-free status relation projector.
-
-    The status objects stay in this updater tick.  The builder invokes the
-    projector only for the first root whose post-filter status is absent, and
-    keeps the resulting five booleans rather than any identity.
-    """
-    def relations(statuses: Sequence[object], root_file_id: str, path_pair_id: Optional[str]) -> tuple[bool, bool, bool]:
-        canonical_match = False
-        file_id_match = False
-        pair_match = False
-        for status in statuses:
-            try:
-                status_name = status.name
-                status_pair_id = status.path_pair_id
-                status_file_id = status.file_id
-            except Exception:
-                continue
-            if status_pair_id == path_pair_id:
-                pair_match = True
-            if status_file_id == root_file_id:
-                file_id_match = True
-            if type(status_name) is str and (
-                    ModelFile.build_file_id(status_name, status_pair_id) == root_file_id):
-                canonical_match = True
-        return canonical_match, file_id_match, pair_match
-
-    def evidence(root_file_id: str, path_pair_id: Optional[str]) -> Mapping[str, bool]:
-        raw_canonical, raw_file_id, raw_pair = relations(raw_statuses, root_file_id, path_pair_id)
-        filtered_canonical, filtered_file_id, _ = relations(
-            filtered_statuses, root_file_id, path_pair_id,
-        )
-        return {
-            "raw_status_match": raw_canonical or raw_file_id,
-            "filtered_status_match": filtered_canonical or filtered_file_id,
-            "canonical_match": raw_canonical,
-            "file_id_match": raw_file_id,
-            "pair_match": raw_pair,
-        }
-
-    return evidence
-
-
-def _active_delta_status_missing_provenance(
-        controller: object, *, source: object, fresh: object, healthy: object,
-        poll_error: Optional[BaseException], raw_count: int, filtered_count: int,
-        active_scan_root_present: bool, poll_decision: Optional[Mapping[str, object]] = None,
-) -> dict[str, object]:
-    """Project this tick's status intake to fixed scalar rejection evidence."""
-    result: dict[str, object] = {
-        "poll_source": source if isinstance(source, str) else "error_empty",
-        "fresh": bool(fresh), "healthy": bool(healthy),
-        "raw_count_bucket": _active_delta_status_count_bucket(raw_count),
-        "filtered_count_bucket": _active_delta_status_count_bucket(filtered_count),
-        "active_scan_root_present": active_scan_root_present,
-        "retry_active": bool(getattr(getattr(controller, "_lftp_status", None), "retry_active", False)),
-        "future_state": "none",
-    }
-    if source in {"cached_inflight", "inflight_empty"}:
-        result["failure_reason"] = "inflight"
-    elif source in {"cached_retry", "retry_empty"}:
-        result["failure_reason"] = "retry_pending"
-    elif not bool(healthy):
-        backend = getattr(controller, "_Controller__lftp", None)
-        failure_reason = _lftp_status_poll_failure_reason(backend, poll_error)
-        if failure_reason is not None:
-            result["failure_reason"] = failure_reason
-    status_future_state = getattr(controller, "_lftp_status_future_state", None)
-    if callable(status_future_state):
-        result["future_state"] = status_future_state()
-    if isinstance(poll_decision, Mapping):
-        result["poll_decision"] = dict(poll_decision)
-    return result
-
-
-def _active_delta_poll_decision_diagnostics(
-        controller: object, model_builder: object, latest_active_scan: object,
-        *, poll_due: bool, poll_due_reason: Optional[str] = None,
-) -> dict[str, object]:
-    """Capture fixed pre-scan poll inputs only after the model.progress gate."""
-    last_statuses = getattr(getattr(controller, "_lftp_status", None), "rows", ()) or ()
-    try:
-        active_scan_count = len(getattr(latest_active_scan, "files", ()) or ())
-    except TypeError:
-        active_scan_count = 0
-    idle_authoritative = bool(getattr(getattr(controller, "_lftp_status", None), "idle_authoritative", False))
-    next_poll_present = getattr(getattr(controller, "_lftp_status", None), "next_poll_at", None) is not None
-    if poll_due:
-        reason = poll_due_reason if poll_due_reason in {
-            "no_idle_authority", "cadence_due", "unhealthy_cached_status", "active_scan_lftp_transition",
-            "manual_retry_claim",
-        } else "unhealthy_cached_status"
-        decision = {"poll_due_reason": reason}
-    else:
-        reason = "cached_status" if last_statuses else "idle_authoritative" if idle_authoritative else "retry_backoff"
-        decision = {"poll_suppressed_reason": reason}
-    result: dict[str, object] = {
-        "idle_authoritative": idle_authoritative,
-        "next_poll_present": next_poll_present,
-        "last_status_count_bucket": _active_delta_status_count_bucket(len(last_statuses)),
-        "active_scan_result_root_count_bucket": _active_delta_status_count_bucket(active_scan_count),
-    }
-    result.update(decision)
-    reader = getattr(model_builder, "active_transfer_delta_poll_decision_diagnostics", None)
-    if callable(reader):
-        try:
-            candidate = reader()
-            if isinstance(candidate, Mapping):
-                result.update(candidate)
-        except Exception:
-            pass
-    return result
-
-
-def _active_delta_rejection_trace_enabled(controller: object) -> bool:
-    """Gate rejection snapshots before invoking builder diagnostics."""
-    try:
-        context = getattr(controller, "_Controller__context", None)
-        return _breadcrumb_effectively_enabled(
-            getattr(context, "breadcrumb_trace", None), "model.progress", "debug",
-        )
-    except Exception:
-        return False
 
 
 def _completion_optional_sort_key(value: Optional[str]) -> tuple[int, str]:
@@ -948,26 +201,6 @@ def _completion_job_correlation(value: object) -> Optional[str]:
     return opaque_trace_correlation("{}:{}".format(identity[0], identity[1])) if identity else None
 
 
-def _regular_authority(controller, pending) -> RegularAuthority:
-    accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
-    process = getattr(controller, "_Controller__active_scan_process", None)
-    return RegularAuthority(
-        getattr(process, "session_token", None),
-        getattr(controller, "_Controller__path_pair_refresh_requested", False),
-        partial(_move_publication_binding, controller), pending.contains_scope,
-        getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {}),
-    )
-
-
-def _pending_regular_proof_current(
-        controller: object, file_id: str, own_fence: Optional[tuple[object, str, int, int]] = None,
-) -> Optional[dict[str, object]]:
-    pending = getattr(controller, "_pending_completions", None)
-    if pending is None:
-        return None
-    return pending.regular.current(file_id, _regular_authority(controller, pending), own_fence)
-
-
 def _checkpoint_scope(controller: object) -> CheckpointScope:
     scanner = controller._Controller__active_scan_process
     status = controller._lftp_status
@@ -978,665 +211,6 @@ def _checkpoint_scope(controller: object) -> CheckpointScope:
         datetime.now(), controller._Controller__prev_downloading_file_names,
         controller._Controller__malformed_status_only_file_ids, getattr(controller, "_Controller__is_explicitly_stopped", None),
     )
-
-
-def _controller_breadcrumb_effectively_enabled(
-        controller: object, category: str, level: str = "info",
-) -> bool:
-    context = getattr(controller, "_Controller__context", None)
-    return _breadcrumb_effectively_enabled(
-        getattr(context, "breadcrumb_trace", None), category, level,
-    )
-
-
-_LOCAL_ROOT_PROOF_TRANSITION_SCHEMA = "local_root_proof_transition.v1"
-_LOCAL_ROOT_PROOF_TRANSITION_MAX_TARGETS = 8
-_LOCAL_ROOT_PROOF_TRANSITION_VALUES = frozenset({"match", "mismatch", "unknown", "not_checked"})
-_LOCAL_ROOT_PROOF_TRANSITION_ENTRIES = frozenset({"absent", "malformed", "present", "unknown"})
-_LOCAL_ROOT_PROOF_TRANSITION_ROUTES = frozenset({
-    "legacy_scan_final", "progressive_pair_fallback", "progressive_joint_no_delta",
-    "progressive_root_sources", "progressive_root_sources_empty", "nonprogressive_empty",
-    "accumulator_missing", "source_collection_failed", "unknown",
-})
-
-
-def _pending_root_proof_trace_targets(controller: object, target_ids: object):
-    """Bound proof facts to this update's already-selected diagnostic roots."""
-    if not _controller_breadcrumb_effectively_enabled(controller, "scan.root_shape", "info"):
-        return None
-    targets = tuple(dict.fromkeys(
-        file_id for file_id in target_ids if isinstance(file_id, str)
-    )) if isinstance(target_ids, (set, frozenset, list, tuple)) else ()
-    if len(targets) > _LOCAL_ROOT_PROOF_TRANSITION_MAX_TARGETS:
-        targets = targets[:_LOCAL_ROOT_PROOF_TRANSITION_MAX_TARGETS]
-    coverage = "unknown" if len(targets) == _LOCAL_ROOT_PROOF_TRANSITION_MAX_TARGETS else "complete"
-    return {
-        "targets": targets, "selected_count": len(targets),
-        "omitted_count": None if coverage == "unknown" else 0,
-        "coverage": coverage,
-    }
-
-
-def _local_root_proof_transition_snapshot(builder: object, file_id: str, expected_source=None):
-    details = None
-    try:
-        reader = getattr(builder, "local_root_scan_proof_comparison_details", None)
-        if callable(reader):
-            details = reader(file_id, None, None, expected_source=expected_source)
-    except Exception:
-        details = None
-    if not isinstance(details, dict):
-        return {"proof": "unknown", "source": "unknown", "expected": "unknown"}
-    entry = details.get("entry")
-    source = details.get("builder")
-    expected = details.get("expected")
-    return {
-        "proof": entry if isinstance(entry, str) and entry in _LOCAL_ROOT_PROOF_TRANSITION_ENTRIES else "unknown",
-        "source": source if isinstance(source, str) and source in _LOCAL_ROOT_PROOF_TRANSITION_VALUES else "unknown",
-        "expected": expected if isinstance(expected, str) and expected in _LOCAL_ROOT_PROOF_TRANSITION_VALUES else "unknown",
-    }
-
-
-def _local_root_proof_transition_outcome(writer, before, after, result, before_expected, after_expected):
-    if result == "failed":
-        return "failed"
-    before_present = before.get("proof") == "present"
-    after_present = after.get("proof") == "present"
-    if writer == "set_local_files" and before_present and not after_present:
-        return "pruned"
-    if writer == "adopt_local_root_scan_sources" and before_present and not after_present:
-        return "cleared"
-    if not before_present and after_present:
-        return "bound"
-    if writer == "adopt_local_root_scan_sources" and before_present and after_present and \
-            before_expected == "mismatch" and after_expected == "match":
-        return "rebound"
-    if before_present and after_present and before.get("source") == "match" and after.get("source") == "match":
-        return "retained"
-    if not before_present and not after_present:
-        return "absent"
-    return "unknown"
-
-
-def _record_local_root_proof_transition(
-        controller: object, file_id: Optional[str], *, writer: str, route: str,
-        input_presence: str, before: Mapping[str, str], after: Mapping[str, str],
-        outcome: str, selection: Mapping[str, object], target_index: Optional[int] = None,
-) -> None:
-    """Record one flat, opaque selected-root transition; diagnostic failures are isolated."""
-    try:
-        context = getattr(controller, "_Controller__context", None)
-        trace = getattr(context, "breadcrumb_trace", None)
-        if not _breadcrumb_effectively_enabled(trace, "scan.root_shape", "info"):
-            return
-        root_corr = "completion:" + opaque_trace_correlation(file_id) if isinstance(file_id, str) else None
-        before_expected = before.get("expected", "unknown")
-        after_expected = after.get("expected", "unknown")
-        transition = _local_root_proof_transition_outcome(
-            writer, before, after, outcome, before_expected, after_expected,
-        )
-        details = {
-            "schema": _LOCAL_ROOT_PROOF_TRANSITION_SCHEMA,
-            "root_corr": root_corr,
-            "writer": writer if writer in {"set_local_files", "adopt_local_root_scan_sources"} else "unknown",
-            "route": route if route in _LOCAL_ROOT_PROOF_TRANSITION_ROUTES else "unknown",
-            "input_presence": input_presence if input_presence in {"present", "absent", "invalid", "not_applicable", "unknown"} else "unknown",
-            "outcome": outcome if outcome in {"completed", "failed"} else "unknown",
-            "transition": transition,
-            "before_proof": before.get("proof", "unknown"),
-            "before_source": before.get("source", "unknown"),
-            "before_expected": before_expected,
-            "after_proof": after.get("proof", "unknown"),
-            "after_source": after.get("source", "unknown"),
-            "after_expected": after_expected,
-            "coverage": selection.get("coverage", "unknown"),
-            "selected_count": selection.get("selected_count"),
-            "omitted_count": selection.get("omitted_count", 0),
-            "target_index": target_index,
-        }
-        recorder = getattr(trace, "record", None)
-        if not callable(recorder):
-            return
-        signature = json.dumps(details, sort_keys=True, separators=(",", ":"))
-        recorder(
-            "model_updater", "local_root_proof_transition", details,
-            stage="model_builder_local_root_proof_transition",
-            event_type="diagnostic", category="scan.root_shape", level="info",
-            corr_id=root_corr or opaque_trace_correlation(_LOCAL_ROOT_PROOF_TRANSITION_SCHEMA),
-            trace_scope="completion",
-            _coalesce_key=opaque_trace_correlation(signature),
-        )
-    except Exception:
-        return
-
-
-def _run_local_root_proof_writer(
-        controller: object, builder: object, writer: str, route: str, call: Callable[[], object],
-        *, target_ids: object = (), input_sources: Optional[Mapping[str, object]] = None,
-        input_presence: str = "not_applicable",
-) -> object:
-    """Wrap a real builder proof writer with opt-in scalar before/after evidence."""
-    try:
-        selected_ids = target_ids() if callable(target_ids) else target_ids
-        selection = _pending_root_proof_trace_targets(controller, selected_ids)
-    except BaseException:
-        return call()
-    if selection is None:
-        return call()
-    try:
-        targets = selection["targets"]
-        expected_sources: dict[str, Optional[SystemFile]] = {}
-        before: dict[str, dict[str, str]] = {}
-        per_target_input: dict[str, str] = {}
-        for file_id in targets:
-            raw = input_sources.get(file_id) if isinstance(input_sources, Mapping) else None
-            expected = raw[0] if isinstance(raw, tuple) and len(raw) == 3 and isinstance(raw[0], SystemFile) else None
-            expected_sources[file_id] = expected
-            before[file_id] = _local_root_proof_transition_snapshot(builder, file_id, expected)
-            if input_sources is None:
-                per_target_input[file_id] = input_presence
-            elif file_id not in input_sources:
-                per_target_input[file_id] = "absent"
-            elif expected is not None:
-                per_target_input[file_id] = "present"
-            else:
-                per_target_input[file_id] = "invalid"
-    except BaseException:
-        # Diagnostic preparation must never prevent or alter the authoritative write.
-        return call()
-
-    def record(outcome: str) -> None:
-        try:
-            if not targets:
-                if selection.get("selected_count") or selection.get("coverage") == "unknown":
-                    _record_local_root_proof_transition(
-                        controller, None, writer=writer, route=route, input_presence="unknown",
-                        before={"proof": "unknown", "source": "unknown", "expected": "unknown"},
-                        after={"proof": "unknown", "source": "unknown", "expected": "unknown"},
-                        outcome=outcome, selection=selection,
-                    )
-            for index, file_id in enumerate(targets):
-                after = _local_root_proof_transition_snapshot(builder, file_id, expected_sources.get(file_id))
-                _record_local_root_proof_transition(
-                    controller, file_id, writer=writer, route=route,
-                    input_presence=per_target_input.get(file_id, "unknown"),
-                    before=before[file_id], after=after, outcome=outcome,
-                    selection=selection, target_index=index,
-                )
-        except BaseException:
-            pass
-
-    try:
-        value = call()
-    except BaseException:
-        record("failed")
-        raise
-    record("completed")
-    return value
-
-
-def _pending_queue_attempts(controller: object) -> Mapping:
-    read = getattr(controller, "_pending_queue_attempts", None)
-    pending = read() if callable(read) else None
-    return pending if isinstance(pending, Mapping) else {}
-
-
-def _queue_flow_ids_for_files(
-        controller: object, file_ids: Iterable[object],
-) -> list[str]:
-    """Resolve opaque Queue flows from currently pending Queue dispatches."""
-    pending = _pending_queue_attempts(controller)
-    flow_factory = getattr(controller, "_Controller__fractional_queue_flow_id", None)
-    if not pending or not callable(flow_factory):
-        return []
-    result: list[str] = []
-    for file_id in sorted(
-            {value for value in file_ids if isinstance(value, str)},
-            key=opaque_trace_correlation,
-    ):
-        dispatch = pending.get(file_id)
-        sequence = getattr(dispatch, "operation_sequence", None)
-        if dispatch is None or type(sequence) is not int:
-            continue
-        try:
-            flow_id = flow_factory(file_id, sequence)
-        except Exception:
-            flow_id = None
-        if (
-                isinstance(flow_id, str) and
-                flow_id.startswith("fractional-queue:") and
-                len(flow_id) == len("fractional-queue:") + 16 and
-                all(
-                    character in "0123456789abcdef"
-                    for character in flow_id[len("fractional-queue:"):]
-                ) and
-                flow_id not in result
-        ):
-            result.append(flow_id)
-        if len(result) >= 16:
-            break
-    return result
-
-
-def _record_pending_queue_overlay_publications(
-        controller: object,
-        authoritative_statuses: Sequence[object],
-        displayed_statuses: Sequence[object],
-) -> None:
-    """Link display-only Queue rows to their pending operation flow."""
-    category = "queue.exclusion"
-    if not _controller_breadcrumb_effectively_enabled(controller, category, "info"):
-        return
-    pending = _pending_queue_attempts(controller)
-    recorder = getattr(controller, "_Controller__record_breadcrumb", None)
-    if not pending or not callable(recorder):
-        return
-    authoritative_ids = {
-        status.file_id for status in authoritative_statuses
-        if isinstance(getattr(status, "file_id", None), str)
-    }
-    synthetic_ids = {
-        status.file_id for status in displayed_statuses
-        if isinstance(getattr(status, "file_id", None), str)
-        and status.file_id not in authoritative_ids
-    }
-    if not synthetic_ids:
-        return
-    flow_factory = getattr(controller, "_Controller__fractional_queue_flow_id", None)
-    for file_id in islice(synthetic_ids, 128):
-        dispatch = pending.get(file_id)
-        if dispatch is None:
-            continue
-        operation_sequence = getattr(dispatch, "operation_sequence", None)
-        flow_id = None
-        if callable(flow_factory):
-            try:
-                flow_id = flow_factory(file_id, operation_sequence)
-            except Exception:
-                flow_id = None
-        try:
-            recorder(
-                stage="queue_fractional_mtime",
-                message="queue_overlay_published",
-                details={
-                    "schema": "fractional_mtime_redownload.queue_overlay.v1",
-                    "phase": "synthetic_pending_queue_published",
-                    "overlay": "pending_queue",
-                    "representation": "synthetic_queued_status",
-                    "operation_sequence_present": type(operation_sequence) is int and
-                    operation_sequence > 0,
-                },
-                event_type="diagnostic",
-                category=category,
-                level="info",
-                corr_id="fractional-mtime:{}".format(
-                    opaque_trace_correlation(file_id),
-                ),
-                flow_id=flow_id,
-                trace_scope="flow",
-            )
-        except Exception:
-            logger = getattr(controller, "logger", None)
-            if logger is not None:
-                try:
-                    logger.debug("Ignoring pending Queue overlay breadcrumb failure", exc_info=True)
-                except Exception:
-                    pass
-
-
-def _lftp_status_lineage_trace_enabled(controller: object) -> bool:
-    context = getattr(controller, "_Controller__context", None)
-    return poll_trace.enabled(getattr(context, "breadcrumb_trace", None), _breadcrumb_effectively_enabled)
-
-
-def _record_progress_lineage(
-        controller: object, correlation: object, phase: str, details: Optional[Mapping[str, object]] = None,
-) -> None:
-    try:
-        trace = getattr(getattr(controller, "_Controller__context", None), "breadcrumb_trace", None)
-        poll_trace.record(trace, correlation, phase, details)
-    except Exception:
-        pass
-
-
-def _record_progress_lineage_summary(
-        controller: object, correlation: object,
-        final_details: Optional[Mapping[str, object]] = None,
-) -> bool:
-    """Project one current updater span into the ordinary durable lane."""
-    safe_correlation = _safe_lftp_status_poll_correlation(correlation)
-    if safe_correlation is None:
-        return False
-    try:
-        trace = getattr(getattr(controller, "_Controller__context", None), "breadcrumb_trace", None)
-        recorder = getattr(trace, "record_progress_lineage_summary", None)
-        if callable(recorder):
-            return bool(recorder(safe_correlation, final_details))
-    except Exception:
-        pass
-    return False
-
-
-def _record_lftp_poll_join_breadcrumb(
-        controller: object, correlation: object, message: str,
-        details: Mapping[str, object],
-) -> None:
-    """Record a bounded INFO join for one completed LFTP poll, best-effort."""
-    safe_correlation = _safe_lftp_status_poll_correlation(correlation)
-    category = "completion.gate"
-    if safe_correlation is None or not _controller_breadcrumb_effectively_enabled(controller, category, "info"):
-        return
-    try:
-        controller._Controller__record_breadcrumb(
-            stage="lftp_status",
-            message=message,
-            details=dict(details),
-            event_type="diagnostic",
-            category=category,
-            level="info",
-            corr_id=safe_correlation,
-            flow_id=safe_correlation,
-            trace_scope="flow",
-        )
-    except Exception:
-        pass
-
-
-_LFTP_STATUS_TRACE_CATEGORY = "transfer.lftp"
-_LFTP_STATUS_MEMBERSHIP_TRACE_CATEGORY = "transfer.lftp.membership"
-_LFTP_STATUS_TRACE_STAGE = "lftp_status"
-_LFTP_STATUS_TRACE_CORRELATION = "lftp-status-aggregate"
-
-
-def _lftp_status_trace_category(controller: object, level: str) -> Optional[str]:
-    """Select the enabled legacy or status-specific model inlet category."""
-    if _controller_breadcrumb_effectively_enabled(controller, _LFTP_STATUS_TRACE_CATEGORY, level):
-        return _LFTP_STATUS_TRACE_CATEGORY
-    if _controller_breadcrumb_effectively_enabled(controller, "transfer.lftp.status", level):
-        return "transfer.lftp.status"
-    return None
-
-
-def _record_lftp_status_sample_lineage(
-        controller: object, statuses: Sequence[object], poll_correlation: object,
-) -> None:
-    """Link one unambiguous LFTP record to model-progress lineage.
-
-    This consumer is deliberately gated by ``model.progress`` rather than
-    ``transfer.lftp``. Aggregate transfer breadcrumbs may be disabled while
-    the model lineage still needs its one-record provenance sample.
-    """
-    if not _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
-        return
-    safe_poll_correlation = _safe_lftp_status_poll_correlation(poll_correlation)
-    if safe_poll_correlation is None or len(statuses) != 1:
-        return
-    try:
-        epoch = getattr(controller, "_Controller__progress_publication_epoch", None)
-        _record_progress_lineage(
-            controller, safe_poll_correlation, "status_sample", {
-                **record_sample(statuses[0]),
-                "lifecycle_epoch": epoch if type(epoch) is int and epoch >= 0 else None,
-            },
-        )
-    except Exception:
-        logger = getattr(controller, "logger", None)
-        if logger is not None:
-            try:
-                logger.debug("Ignoring LFTP status sample breadcrumb failure", exc_info=True)
-            except Exception:
-                pass
-
-
-def _record_lftp_status_breadcrumb(
-        controller: object,
-        statuses: Sequence[object],
-        *,
-        source: str,
-        fresh: bool,
-        healthy: bool,
-        poll_due: Optional[bool] = None,
-        failure_reason: Optional[str] = None,
-        poll_error: Optional[BaseException] = None,
-        poll_correlation: Optional[str] = None,
-        raw_status_count: Optional[int] = None,
-) -> None:
-    """Record normalized progress, then the legacy LFTP authority breadcrumb."""
-    model = getattr(controller, "_Controller__model", None)
-    model_version = getattr(model, "version", None)
-    _record_root_progress_status(
-        controller, statuses, source=source,
-        model_version=model_version if type(model_version) is int else None,
-        fresh=fresh, healthy=healthy, poll_correlation=poll_correlation,
-    )
-    backend = getattr(controller, "_Controller__lftp", None)
-    if getattr(backend, "backend_name", "lftp") == "rclone":
-        return
-    _record_lftp_status_sample_lineage(controller, statuses, poll_correlation)
-    level = trace_level(source, healthy)
-    trace_category = _lftp_status_trace_category(controller, level)
-    if trace_category is None:
-        return
-    recorder = getattr(controller, "_Controller__record_breadcrumb", None)
-    if not callable(recorder):
-        return
-    try:
-        safe_poll_correlation = _safe_lftp_status_poll_correlation(poll_correlation)
-        observation = StatusObservation(
-            source, fresh, healthy, safe_poll_correlation,
-            getattr(controller, "_Controller__progress_publication_epoch", None), raw_status_count,
-        )
-        details = observation.details(
-            statuses, backend, getattr(controller, "_lftp_status", None), failure_reason, poll_error,
-        )
-        if poll_due is not None:
-            authority_context = {
-                "poll_due": bool(poll_due),
-                "status_future_state": "none",
-                "queue_dispatch_pending_count": 0,
-                "lftp_queue_operation_pending_count": 0,
-                "lftp_queue_operation_done_count": 0,
-            }
-            authority_context_builder = getattr(
-                controller, "_lftp_status_authority_context", None,
-            )
-            if callable(authority_context_builder):
-                candidate_context = authority_context_builder(bool(poll_due))
-                if isinstance(candidate_context, dict):
-                    authority_context.update(candidate_context)
-            details.update(authority_context)
-        corr_id = "lftp:{}".format(opaque_trace_correlation(_LFTP_STATUS_TRACE_CORRELATION))
-        recorder(
-            stage=_LFTP_STATUS_TRACE_STAGE,
-            message="lftp_status_poll",
-            details=details,
-            event_type="state_transition",
-            category=trace_category,
-            level=level,
-            corr_id=corr_id,
-            flow_id=safe_poll_correlation,
-            trace_scope="flow",
-        )
-    except Exception:
-        logger = getattr(controller, "logger", None)
-        if logger is not None:
-            try:
-                logger.debug("Ignoring LFTP status breadcrumb failure", exc_info=True)
-            except Exception:
-                pass
-
-def _record_lftp_status_membership_transition(
-        controller: object, previous_statuses: Sequence[object], raw_statuses: Sequence[object],
-        filtered_statuses: Sequence[object], *, previous_malformed_ids: set[str],
-        current_malformed_ids: set[str], source: str, fresh: bool, healthy: bool,
-        poll_correlation: Optional[str] = None,
-) -> None:
-    if getattr(getattr(controller, "_Controller__lftp", None), "backend_name", "lftp") == "rclone":
-        return
-    source = source if isinstance(source, str) and source in _COMPLETION_GATE_LFTP_SOURCES else "unknown"
-    level = "warning" if not healthy or source in _LFTP_STATUS_TRACE_WARNING_OUTCOMES else "info"
-    if not _controller_breadcrumb_effectively_enabled(
-            controller, _LFTP_STATUS_MEMBERSHIP_TRACE_CATEGORY, level,
-    ):
-        return
-    try:
-        recorder = getattr(controller, "_Controller__record_breadcrumb", None)
-        def view(statuses: Sequence[object], malformed_ids: set[str]) -> dict[object, list[object]]:
-            rows: dict[object, list[object]] = {}
-            for status in statuses:
-                try:
-                    file_id, candidate_job, state = (getattr(status, key, None) for key in ("file_id", "job_correlation", "state"))
-                    valid_job = type(candidate_job) is str and candidate_job.startswith("lftp-job:") and len(candidate_job) == 25 and all(c in "0123456789abcdef" for c in candidate_job[9:])
-                    state_name = "queued" if state is LftpJobStatus.State.QUEUED else "running" if state is LftpJobStatus.State.RUNNING else "invalid"
-                    key = file_id if type(file_id) is str and file_id and valid_job and state_name != "invalid" else None
-                except Exception:
-                    candidate_job, valid_job, state_name, key = None, False, "invalid", None
-                row = rows.setdefault(key, [0, False, set(), set(), key is None, key in malformed_ids])
-                row[0] += 1
-                row[1] |= key is not None and key not in malformed_ids and state_name == "running"
-                cast(set[str], row[2]).add(state_name); cast(set[str], row[3]).add(candidate_job if valid_job else "unknown")
-            return rows
-
-        prior, raw, filtered = (view(statuses, malformed) for statuses, malformed in ((previous_statuses, previous_malformed_ids), (raw_statuses, current_malformed_ids), (filtered_statuses, current_malformed_ids)))
-        tokens: list[str] = []
-        def mask(classes: tuple[str, ...]) -> str:
-            return "".join(code for code, name in (("d", "duplicate"), ("m", "malformed"), ("i", "invalid")) if name in classes) or ("a" if classes == ("absent",) else "v")
-        for file_id in sorted(set(prior) | set(raw) | set(filtered), key=opaque_trace_correlation):
-            before, current, post = prior.get(file_id), raw.get(file_id), filtered.get(file_id)
-            bc = ("absent",) if before is None else tuple(name for name, present in (("duplicate", before[0] > 1), ("malformed", before[5]), ("invalid", before[4])) if present) or ("valid",)
-            cc = ("absent",) if current is None else tuple(name for name, present in (("duplicate", current[0] > 1), ("malformed", current[5]), ("invalid", current[4])) if present) or ("valid",)
-            bj, cj = sorted(cast(set[str], before[3])) if before else [], sorted(cast(set[str], current[3])) if current else []
-            bs, cs = sorted(cast(set[str], before[2])) if before else [], sorted(cast(set[str], current[2])) if current else []
-            ba, ca, rm, fm = bool(before and before[1]), bool(post and post[1]), current is not None, post is not None
-            if (bool(before) != rm or ba != ca or bc != cc or bj != cj or bs != cs or bool(before and not before[5]) != fm):
-                if before is None and current is not None: transition = "added"
-                elif before is not None and current is None: transition = "removed"
-                elif "invalid" in bc or "invalid" in cc: transition = "invalid"
-                elif bj != cj: transition = "replaced"
-                elif rm and not fm: transition = "malformed" if "malformed" in cc else "filtered"
-                elif bs == ["queued"] and cs == ["running"]: transition = "queued_to_running"
-                elif bs == ["running"] and cs == ["queued"]: transition = "running_to_queued"
-                elif bc != cc: transition = next((x for x in ("duplicate", "malformed") if x in bc or x in cc), "classified")
-                else: transition = "active_changed"
-                target = "u" if file_id is None else opaque_trace_correlation(file_id)
-                prefix = f"t={target}|r={int(rm)}|f={int(fm)}|p={int(ba)}|c={int(ca)}|b={mask(bc)}|n={mask(cc)}"
-                tokens.append(f"{prefix}|j={(cj or bj or ['unknown'])[0]}|x={transition}")
-                tokens.extend(f"{prefix}|j={job}|x=job_added" for job in (sorted(set(cj) - set(bj) - {"unknown"}) if file_id is not None and current and (before or current[0] > 1) else ()))
-                tokens.extend(f"{prefix}|j={job}|x=job_removed" for job in (sorted(set(bj) - set(cj) - {"unknown"}) if file_id is not None and before and (current or before[0] > 1) else ()))
-        tokens.sort()
-        if tokens:
-            safe_poll = _safe_lftp_status_poll_correlation(poll_correlation)
-            chunk_count = (len(tokens) + 15) // 16
-            for chunk_index in range(chunk_count):
-                details: dict[str, object] = {"schema": "lftp_status_membership.v2", "phase": "status_membership", "chunk_index": chunk_index, "chunk_count": chunk_count, "transition_count": len(tokens), "transition_set_digest": opaque_trace_correlation("|".join(tokens)), "source": source, "fresh": bool(fresh), "healthy": bool(healthy), "idle_authoritative": bool(getattr(getattr(controller, "_lftp_status", None), "idle_authoritative", False)), "raw_status_count": min(len(raw_statuses), _LFTP_STATUS_TRACE_COUNT_LIMIT), "raw_status_count_overflow": len(raw_statuses) > _LFTP_STATUS_TRACE_COUNT_LIMIT, "filtered_status_count": min(len(filtered_statuses), _LFTP_STATUS_TRACE_COUNT_LIMIT), "filtered_status_count_overflow": len(filtered_statuses) > _LFTP_STATUS_TRACE_COUNT_LIMIT, "poll_correlation": safe_poll, "transitions": tokens[chunk_index * 16:(chunk_index + 1) * 16]}
-                # This aggregate transition view is not file-exact. Queue
-                # identity is attached only by Controller's fresh healthy
-                # reconciliation, where the pending dispatch and membership
-                # row are joined directly.
-                recorder(stage="lftp_status_membership", message="lftp_status_membership_transition", details=details, event_type="state_transition", category=_LFTP_STATUS_MEMBERSHIP_TRACE_CATEGORY, level=level, corr_id="lftp:" + opaque_trace_correlation(_LFTP_STATUS_TRACE_CORRELATION), flow_id=safe_poll, trace_scope="flow")
-    except Exception:
-        pass
-
-def _status_input_provenance(controller: object) -> dict[str, object]:
-    """Diagnostic cache identity; evaluation polls never acquire old credit."""
-    try:
-        epoch = getattr(controller, "_Controller__progress_publication_epoch", None)
-        origin = controller._lftp_status.origin(epoch)
-        if origin is not None:
-            return {"input_correlation": _safe_lftp_status_poll_correlation(origin.poll),
-                    "status_age_ms": max(0, (time.monotonic_ns() - origin.accepted_ns) // 1_000_000),
-                    "input_epoch": epoch}
-    except Exception:
-        pass
-    return {"input_correlation": None, "status_age_ms": None, "input_epoch": None}
-
-
-def _record_root_progress_status(
-        controller: object,
-        statuses: Sequence[object],
-        *,
-        source: str,
-        model_version: Optional[int],
-        fresh: Optional[bool] = None, healthy: Optional[bool] = None,
-        poll_correlation: Optional[str] = None,
-) -> None:
-    """Trace normalized scalar transfer progress after the complete policy gate."""
-    context = getattr(controller, "_Controller__context", None)
-    tracer = root_progress_tracer(getattr(context, "breadcrumb_trace", None))
-    if tracer is None or not (tracer.enabled("debug") or tracer.enabled("info")):
-        return
-    # Status objects can carry names, paths, and raw transfer sizes.  Only
-    # inspect the bounded active subset after the model.progress gate passes;
-    # every exported field is an enum, digest, bucket, or scalar percentage.
-    sampled_count = 0
-    active_count = 0
-    for status in islice(statuses, 128):
-        sampled_count += 1
-        active = details_state_is_active(status)
-        if active:
-            active_count += 1
-        state = getattr(getattr(status, "state", None), "name", None)
-        status_type = getattr(getattr(status, "type", None), "name", None)
-        transfer = getattr(status, "total_transfer_state", None)
-        try:
-            tracer.record_numeric(opaque_trace_correlation(getattr(status, "file_id", None)), "status", {
-                "status_bytes": getattr(transfer, "size_local", None),
-                "status_total": getattr(transfer, "size_remote", None),
-                "record_shape": getattr(status, "record_shape", None),
-                "status_source": source, "status_fresh": fresh, "status_healthy": healthy,
-                "poll_correlation": poll_correlation,
-                "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
-                "model_version": model_version,
-                **_status_input_provenance(controller),
-            })
-        except Exception:
-            pass
-        percent = scalar_percent(getattr(transfer, "percent_local", None))
-        details: dict[str, object] = {
-            "status_source": source,
-            "status_state": state.lower() if isinstance(state, str) else "unknown",
-            "status_type": status_type.lower() if isinstance(status_type, str) else "unknown",
-            "progress_percent": percent,
-            "percent_bucket": percent_bucket(getattr(transfer, "percent_local", None)),
-            "speed_bucket": speed_bucket(getattr(transfer, "speed", None)),
-            "eta_bucket": eta_bucket(getattr(transfer, "eta", None)),
-            "model_version": model_version,
-            "scope_digest": opaque_trace_correlation(getattr(status, "path_pair_id", None)),
-            "outcome": "active" if active else "queued",
-            "reason": "normalized_status",
-            "representation": "root_target",
-        }
-        tracer.record(getattr(status, "file_id", None), "status", details)
-
-    # Keep the list/target shape available even when the per-target event is
-    # deduplicated or later evicted.  This uses only the same bounded sample;
-    # it never performs a second status traversal.
-    total_count: Optional[int] = None
-    try:
-        candidate_count = len(statuses)  # type: ignore[arg-type]
-        if type(candidate_count) is int and candidate_count >= 0:
-            total_count = candidate_count
-    except (TypeError, AttributeError):
-        pass
-    summary: dict[str, object] = {
-        "representation": "status_list",
-        "status_source": source,
-        "status_count_bucket": count_bucket(total_count if total_count is not None else sampled_count),
-        "active_count_bucket": count_bucket(active_count),
-        "sampled_count_bucket": count_bucket(sampled_count),
-        "sampled_truncated": total_count is not None and total_count > sampled_count,
-        "model_version": model_version,
-        "outcome": "observed",
-        "reason": "bounded_status_list",
-    }
-    tracer.record_summary("status-list:{}".format(source), "status_list", summary)
-
-
-def details_state_is_active(status: object) -> bool:
-    state = getattr(status, "state", None)
-    return state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
-
-
 _MODEL_REBUILD_REASON_COUNTERS = {
     MODEL_REBUILD_REASON_TERMINALIZABLE_COLLISION: "model_rebuild_terminalizable_collision",
     MODEL_REBUILD_REASON_MOVE_RETRY_DUE: "model_rebuild_move_retry_due",
@@ -1714,459 +288,6 @@ def _filter_actionable_move_retry_ids(
     return actionable_ids, collision_ids
 
 
-_MODEL_FINALIZATION_TRACE_CATEGORY = "model.finalization"
-_MODEL_FINALIZATION_TRACE_STAGE = "model_finalization"
-_MODEL_FINALIZATION_TRACE_SCHEMA = "model_finalization.v2"
-_MODEL_FINALIZATION_TRACE_STAGES = frozenset({
-    "update_lock_wait", "update_lock_hold", "update_lock_release",
-    "model_lock_wait", "model_lock_hold", "model_lock_release",
-    "model_build", "candidate_composition", "diff_construction",
-    "diff_application", "completion_gate", "marker_reconciliation",
-    "pair_adoption", "full_adoption", "final_publication",
-    "summary_publication",
-})
-_MODEL_FINALIZATION_TRACE_MAX_DURATION_MS = 86_400_000
-
-
-def _bounded_model_finalization_duration_ms(value: object) -> int:
-    """Return a finite duration for the fixed breadcrumb schema."""
-    if type(value) is not int:
-        return 0
-    return max(0, min(value, _MODEL_FINALIZATION_TRACE_MAX_DURATION_MS))
-
-
-class _ModelFinalizationBreadcrumbSpan:
-    """Record a bounded entry/terminal pair for one model stage.
-
-    Entries normally precede their operation. Lock-sensitive stages instead
-    retain fixed entry and terminal records until the raw lock is released;
-    the wait entry remains eager to identify a blocked acquire. CPU time uses
-    ``thread_time_ns`` when available. Breadcrumb failures do not affect the
-    wrapped operation.
-    """
-
-    def __init__(
-        self, controller: object, stage: str,
-            correlation: Optional[str] = None,
-            *, defer_recording: bool = False, eager_entry: bool = False,
-    ) -> None:
-        self.__controller = controller
-        self.__stage = stage if (
-            isinstance(stage, str) and stage in _MODEL_FINALIZATION_TRACE_STAGES
-        ) else "unknown"
-        self.__correlation = _safe_lftp_status_poll_correlation(correlation)
-        self.__effective_correlation: Optional[str] = None
-        self.__enabled = False
-        self.__started_wall_ns: Optional[int] = None
-        self.__started_cpu_ns: Optional[int] = None
-        self.__cpu_clock: Optional[Callable[[], int]] = None
-        self.__cpu_clock_name = "unavailable"
-        self.__boundary_ns: Optional[int] = None
-        self.__prepared = False
-        self.__defer_recording = defer_recording is True
-        self.__eager_entry = eager_entry is True
-        self.__pending_entry: Optional[tuple[object, ...]] = None
-        self.__pending_terminal: Optional[tuple[object, ...]] = None
-
-    def prepare(self) -> None:
-        """Resolve the gate and correlation before entering a sensitive lock."""
-        if self.__prepared:
-            return
-        self.__prepared = True
-        controller = self.__controller
-        try:
-            self.__enabled = _controller_breadcrumb_effectively_enabled(
-                controller, _MODEL_FINALIZATION_TRACE_CATEGORY, "info",
-            )
-        except BaseException:
-            self.__enabled = False
-        if self.__enabled:
-            self.__effective_correlation = self.__resolve_correlation()
-
-    def __enter__(
-            self, *, boundary_ns: Optional[int] = None,
-            boundary_cpu_ns: Optional[int] = None,
-    ) -> "_ModelFinalizationBreadcrumbSpan":
-        self.prepare()
-        if not self.__enabled:
-            return self
-        try:
-            self.__started_wall_ns = (
-                boundary_ns if type(boundary_ns) is int else time.monotonic_ns()
-            )
-            self.__boundary_ns = self.__started_wall_ns
-        except BaseException:
-            self.__enabled = False
-            return self
-        try:
-            cpu_clock = getattr(time, "thread_time_ns", None)
-            if callable(cpu_clock):
-                started_cpu_ns = (
-                    boundary_cpu_ns if type(boundary_cpu_ns) is int else cpu_clock()
-                )
-                if type(started_cpu_ns) is int:
-                    self.__cpu_clock = cpu_clock
-                    self.__started_cpu_ns = started_cpu_ns
-                    self.__cpu_clock_name = "thread_time_ns"
-        except BaseException:
-            self.__cpu_clock = None
-            self.__started_cpu_ns = None
-        self.__record(
-            "entry", "started", 0,
-            0 if self.__cpu_clock is not None else None,
-            lock_wait_ms=None, lock_hold_ms=None,
-        )
-        return self
-
-    def __exit__(
-            self, exc_type: object, exc_value: object, traceback: object,
-            *, boundary_ns: Optional[int] = None,
-            boundary_cpu_ns: Optional[int] = None,
-    ) -> bool:
-        if not self.__enabled:
-            return False
-        if type(boundary_ns) is not int:
-            try:
-                boundary_ns = time.monotonic_ns()
-            except BaseException:
-                boundary_ns = None
-        if boundary_cpu_ns is None and self.__cpu_clock is not None:
-            try:
-                boundary_cpu_ns = self.__cpu_clock()
-            except BaseException:
-                boundary_cpu_ns = None
-        wall_ms, thread_cpu_ms = self.__elapsed_ms(boundary_ns, boundary_cpu_ns)
-        failed = exc_type is not None
-        lock_wait_ms = wall_ms if self.__stage.endswith("_lock_wait") else None
-        lock_hold_ms = wall_ms if self.__stage.endswith("_lock_hold") else None
-        self.__record(
-            "error" if failed else "complete",
-            "failed" if failed else "completed",
-            wall_ms,
-            thread_cpu_ms,
-            lock_wait_ms=lock_wait_ms,
-            lock_hold_ms=lock_hold_ms,
-            boundary_ns=boundary_ns,
-        )
-        return False
-
-    def __elapsed_ms(
-            self, boundary_ns: Optional[int] = None,
-            boundary_cpu_ns: Optional[int] = None,
-    ) -> tuple[int, Optional[int]]:
-        try:
-            started_wall_ns = self.__started_wall_ns
-            if type(started_wall_ns) is not int:
-                return 0, None
-            ended_wall_ns = boundary_ns if type(boundary_ns) is int else time.monotonic_ns()
-            wall_ns = ended_wall_ns - started_wall_ns
-        except BaseException:
-            return 0, None
-        thread_cpu_ms: Optional[int] = None
-        cpu_clock = self.__cpu_clock
-        started_cpu_ns = self.__started_cpu_ns
-        if cpu_clock is not None and type(started_cpu_ns) is int:
-            try:
-                ended_cpu_ns = boundary_cpu_ns if type(boundary_cpu_ns) is int else cpu_clock()
-                cpu_ns = ended_cpu_ns - started_cpu_ns
-                thread_cpu_ms = _bounded_model_finalization_duration_ms(
-                    max(0, cpu_ns // 1_000_000),
-                )
-            except BaseException:
-                self.__cpu_clock = None
-                self.__cpu_clock_name = "unavailable"
-        return (
-            _bounded_model_finalization_duration_ms(max(0, wall_ns // 1_000_000)),
-            thread_cpu_ms,
-        )
-
-    def __record(
-            self, phase: str, outcome: str, wall_ms: int, thread_cpu_ms: Optional[int],
-            *, lock_wait_ms: Optional[int], lock_hold_ms: Optional[int],
-            boundary_ns: Optional[int] = None,
-    ) -> None:
-        if self.__defer_recording and not (self.__eager_entry and phase == "entry"):
-            event = (
-                phase, outcome, wall_ms, thread_cpu_ms, lock_wait_ms, lock_hold_ms,
-                boundary_ns if type(boundary_ns) is int else self.__boundary_ns,
-            )
-            if phase == "entry":
-                self.__pending_entry = event
-            else:
-                self.__pending_terminal = event
-            return
-        self.__emit(phase, outcome, wall_ms, thread_cpu_ms, lock_wait_ms, lock_hold_ms,
-                    boundary_ns if type(boundary_ns) is int else self.__boundary_ns)
-
-    def flush(self) -> None:
-        """Emit this span's bounded captured events after the raw lock releases."""
-        pending_entry = self.__pending_entry
-        self.__pending_entry = None
-        if pending_entry is not None:
-            self.__emit(*pending_entry)
-        pending_terminal = self.__pending_terminal
-        self.__pending_terminal = None
-        if pending_terminal is not None:
-            self.__emit(*pending_terminal)
-
-    def continuation(self, stage: str) -> "_ModelFinalizationBreadcrumbSpan":
-        """Reuse the gate resolved before the original acquire for a later lock segment."""
-        span = _ModelFinalizationBreadcrumbSpan(self.__controller, stage, self.__correlation, defer_recording=True)
-        span.__prepared = True
-        span.__enabled = self.__enabled
-        span.__effective_correlation = self.__effective_correlation
-        return span
-
-    def set_correlation_snapshot(self, value: object) -> None:
-        """Sanitize a raw boundary snapshot after leaving the sensitive lock."""
-        self.__effective_correlation = _safe_lftp_status_poll_correlation(value)
-
-    def __emit(
-            self, phase: str, outcome: str, wall_ms: int, thread_cpu_ms: Optional[int],
-            lock_wait_ms: Optional[int], lock_hold_ms: Optional[int],
-            boundary_ns: Optional[int],
-    ) -> None:
-        controller = self.__controller
-        try:
-            recorder = getattr(controller, "_Controller__record_breadcrumb", None)
-        except BaseException:
-            return
-        if not callable(recorder):
-            return
-        correlation = self.__effective_correlation
-        if correlation is None:
-            # Directly invoking __record is not part of the public seam, but
-            # retain the fixed fallback if a future caller bypasses __enter__.
-            correlation = self.__correlation
-        if correlation is None:
-            correlation = "model-update:aggregate"
-        details = {
-            "schema": _MODEL_FINALIZATION_TRACE_SCHEMA,
-            "phase": phase,
-            "stage": self.__stage,
-            "outcome": outcome,
-            "wall_ms": wall_ms,
-            "thread_cpu_ms": thread_cpu_ms,
-            "cpu_clock": self.__cpu_clock_name,
-            "lock_wait_ms": lock_wait_ms,
-            "lock_hold_ms": lock_hold_ms,
-            "boundary_monotonic_ns": boundary_ns,
-        }
-        try:
-            recorder(
-                stage=_MODEL_FINALIZATION_TRACE_STAGE,
-                message="model_finalization_{}".format(phase),
-                details=details,
-                event_type="failure" if phase == "error" else "state_transition",
-                category=_MODEL_FINALIZATION_TRACE_CATEGORY,
-                level="info",
-                corr_id=correlation,
-                flow_id=correlation,
-                trace_scope="aggregate",
-            )
-        except BaseException:
-            try:
-                logger = getattr(controller, "logger", None)
-            except BaseException:
-                logger = None
-            if logger is not None:
-                try:
-                    logger.debug("Ignoring model finalization breadcrumb failure", exc_info=True)
-                except BaseException:
-                    pass
-
-    def __resolve_correlation(self) -> str:
-        if self.__correlation is not None:
-            return self.__correlation
-        try:
-            correlation = _safe_lftp_status_poll_correlation(
-                getattr(getattr(self.__controller, "_poll_trace", None), "correlation", None),
-            )
-        except BaseException:
-            correlation = None
-        return correlation if correlation is not None else "model-update:aggregate"
-
-
-def _ModelUpdateTimedModelLock(model_lock, diagnostics, controller=None, correlation=None) -> MeasuredLock:
-    return MeasuredLock(
-        model_lock, diagnostics, partial(_ModelFinalizationBreadcrumbSpan, controller, correlation=correlation),
-    )
-
-
-def _move_publication_binding(controller: object, file_id: str, pair_id: Optional[str]) -> MoveBinding:
-    epochs = getattr(controller, "_Controller__transfer_lifecycle_epochs", {})
-    pairs = getattr(controller, "_Controller__path_pairs_by_id", {})
-    paths = getattr(controller, "_Controller__path_pair_staging_paths", {})
-    pair = pairs.get(pair_id) if pair_id is not None and isinstance(pairs, dict) else None
-    return MoveBinding(
-        epochs.get(file_id, 0) if isinstance(epochs, dict) else None,
-        getattr(controller, "_Controller__path_pair_refresh_generation", None),
-        getattr(pair, "local_path", None) if pair_id is not None else
-            getattr(controller, "_Controller__legacy_local_path", None),
-        paths.get(pair_id) if pair_id is not None and isinstance(paths, dict) else
-            getattr(controller, "_Controller__staging_path", None),
-    )
-
-
-def _current_final_presentation_binding(
-    controller: object, file_id: str, pair_id: Optional[str], require_published: bool = True,
-) -> Optional[MoveBinding]:
-    if getattr(controller, "_Controller__path_pair_refresh_requested", False):
-        return None
-    if require_published:
-        current = getattr(getattr(controller, "_final_moves", None), "published", None)
-        persisted = getattr(getattr(controller, "_Controller__persist", None), "final_move_succeeded_file_names", set())
-        if not isinstance(current, set) or not isinstance(persisted, set) or file_id not in current or file_id not in persisted:
-            return None
-    return _move_publication_binding(controller, file_id, pair_id)
-
-
-def _copy_publication_source(file: object) -> tuple[object, ...]:
-    return getattr(file, "remote_size", None), getattr(file, "remote_modified_timestamp", None)
-
-
-class _AutomaticMoveBoundary:
-    """Yield only private copy work, then gate the existing publisher."""
-
-    def __init__(
-            self, updater: "ModelUpdater", controller: object,
-            timed_model_lock: MeasuredLock, file: ModelFile,
-            poll_correlation: Optional[str], *, require_pending_regular: bool = False,
-            native_only: bool = False,
-    ) -> None:
-        self.__controller = controller
-        self.__file = file
-        self.__trace = partial(self.__record, updater, file.file_id, poll_correlation)
-        self.__requires_pending_regular = require_pending_regular
-        self.__merge_namespace: Callable[[], bool] | None = None
-        self.native_only = native_only
-        self.publication_scope: Optional[MovePublicationScope] = None
-        self.final_publication: Optional[FinalPublicationReceipt] = None
-        pair_id = file.path_pair_id
-        self.__publication_binding = _move_publication_binding(controller, file.file_id, pair_id)
-        provider = getattr(controller, "_automatic_root_copy_attempt", None)
-        attempt = provider(pair_id, file.file_id) if callable(provider) and pair_id is not None and not native_only else None
-        if not isinstance(attempt, MoveCopyAttempt):
-            attempt = None
-        self.copy_placement = AutomaticCopyPlacement(
-            file.name, getattr(file, "is_dir", False), self.__publication_binding, attempt,
-            _copy_publication_source(file) if attempt is not None else (), timed_model_lock.run_unlocked, self.__trace,
-        )
-        refresh_lock = getattr(controller, "_Controller__path_pair_refresh_lock", None)
-        if refresh_lock is None:
-            self.__snapshot = self.__capture_authority()
-        else:
-            with refresh_lock:
-                self.__snapshot = self.__capture_authority()
-        self.__pending_regular = self.__snapshot.regular_proof
-        paths = tuple(dict.fromkeys(path for path in (file.name, file.full_path) if isinstance(path, str) and path))
-        identities = frozenset((file.file_id, *paths, *(ModelFile.build_file_id(path, pair_id) for path in paths)))
-        scope = AutomaticPlacementScope(pair_id, paths, identities)
-        self.__publication_gate = AutomaticPublicationGate(
-            scope, file.name, self.__snapshot, refresh_lock, getattr(controller, "_placement_command_controls", None),
-        )
-
-    def __capture_authority(self) -> AutomaticPlacementAuthority:
-        scope = self.publication_scope
-        proof = _pending_regular_proof_current(self.__controller, self.__file.file_id, scope.fence if scope else None)
-        return self.__controller._observe_automatic_placement(self.__file, proof)
-
-    @staticmethod
-    def __record(updater: "ModelUpdater", file_id: str, poll_correlation: Optional[str],
-                 phase: str, decision: str, reason: Optional[str] = None,
-                 duration_ms: Optional[int] = None,
-                 changed_dimensions: Optional[tuple[str, ...]] = None) -> None:
-        details: dict[str, object] = {
-            "schema": "automatic_move_copy_boundary.v1",
-            "phase": phase,
-            "decision": decision,
-        }
-        if reason in {
-                "stale_authority", "stop_or_delete_pending", "copy_failed",
-                "published", "publication_failed",
-        }:
-            details["reason"] = reason
-        if reason == "stale_authority":
-            allowed_dimensions = {
-                "progress_epoch", "refresh", "active_paths", "scan_publication",
-                "scanner_authority", "pending_job", "published_snapshot", "candidate_file",
-            }
-            details["changed_dimensions"] = [
-                name for name in (changed_dimensions or ()) if name in allowed_dimensions
-            ][:8]
-        if type(duration_ms) is int and duration_ms >= 0:
-            details["duration_ms"] = min(duration_ms, 600_000)
-        try:
-            updater.completion_trace.record(
-                file_id, "automatic_move_copy_boundary", details, poll_correlation=poll_correlation,
-            )
-        except Exception:
-            pass
-
-    def pending_regular_proof(self) -> Optional[dict[str, object]]:
-        return self.__pending_regular
-
-    def lifecycle_current(self) -> bool:
-        current = _move_publication_binding(self.__controller, self.__file.file_id, self.__file.path_pair_id)
-        return current.lifecycle_epoch == self.__publication_binding.lifecycle_epoch
-
-    def bind_move_invalidation(self, pair_id: object, root_name: str, generation: int, token: int) -> None:
-        """Bind only this move's pre-mutation fence to its captured witness."""
-        if self.publication_scope is None and pair_id == self.__file.path_pair_id and \
-                root_name == self.__file.name and type(generation) is int and type(token) is int:
-            self.publication_scope = MovePublicationScope(
-                MoveFence(self.__file.path_pair_id, root_name, generation, token), self.__publication_binding,
-            )
-
-    def record_final_publication(
-        self, published: object, completed_at: datetime, *, recovered: bool = False,
-        directory_manifest: Optional[TreeManifest] = None,
-    ) -> None:
-        """Capture a verified destination only after its fence commits."""
-        scope = self.publication_scope
-        accumulator = getattr(self.__controller, "_Controller__progressive_local_scan_state", None)
-        if scope is None or not isinstance(accumulator, _ProgressiveScanAccumulator) or \
-                not accumulator.awaits_post_move_scan(*scope.fence, completed_at):
-            return
-        receipt = FinalPublicationReceipt.capture(
-            scope, published, completed_at, _current_scan_session_token(self.__controller, "local"),
-            directory=self.__file.is_dir, pair_name=self.__file.path_pair_name, manifest=directory_manifest,
-            require_pending_regular=self.__requires_pending_regular and not recovered,
-            pending_regular=self.__pending_regular.get("root") if isinstance(self.__pending_regular, dict) else None,
-        )
-        if receipt is not None:
-            self.final_publication = receipt
-
-    def directory_recovery_source(self) -> CopyRecoverySource | None:
-        published = self.__snapshot.published_snapshot
-        if not self.__file.is_dir or not published.known or published.file is None or self.__requires_pending_regular:
-            return None
-        return CopyRecoverySource(published.job_identity, self.__file.remote_size, self.__file.remote_modified_timestamp)
-
-    def bind_merge_namespace(self, current: Callable[[], bool]) -> None:
-        self.__merge_namespace = current
-
-    def publish_no_replace(self, operation: Callable[[], object]) -> bool:
-        try:
-            denial = self.__publication_gate.publish(
-                operation, capture_authority=self.__capture_authority, require_regular_proof=self.__requires_pending_regular,
-                fence_bound=self.publication_scope is not None,
-                prepared_source_current=self.copy_placement.prepared_source_current,
-                namespace_current=self.__merge_namespace,
-            )
-        except BaseException:
-            self.__trace("prepublish_gate", "failed", "publication_failed")
-            raise
-        if denial is not None:
-            if denial.reason != "stale_regular_proof":
-                self.__trace(
-                    "prepublish_gate", "deferred", denial.reason, changed_dimensions=denial.changed_dimensions,
-                )
-            return False
-        self.__trace("prepublish_gate", "published", "published")
-        return True
-
-
 def _remote_reconciliation_established(
     latest_remote_scan: Optional[ScannerResult],
     scan_final_relevant: bool,
@@ -2185,429 +306,6 @@ def _lifecycle_scanned_path_pair_ids(
         raw_ids = getattr(remote_scan, "scanned_path_pair_ids", set())
         return set(raw_ids) if isinstance(raw_ids, set) else set()
     return set(enabled_path_pair_ids) if enabled_path_pair_ids else {None}
-
-
-def _lifecycle_scan_details(
-        events: Sequence[ScannerResult], accumulator: _ProgressiveScanAccumulator,
-        handoff_file_ids: set[str],
-) -> dict[str, object]:
-    """Build the fixed, non-identifying lifecycle breadcrumb payload."""
-    files = [file for event in events for file in getattr(event, "files", ())]
-    event_generations = [
-        int(getattr(event, "generation", 0)) for event in events
-        if isinstance(getattr(event, "generation", None), int)
-    ]
-    file_keys = [
-        (getattr(file, "path_pair_id", None), getattr(file, "name", None))
-        for file in files
-    ]
-    distinct_file_keys = set(file_keys)
-    event_pair_ids = set().union(*(
-        set(getattr(event, "scanned_path_pair_ids", set()) or set()) for event in events
-    ))
-    handoff_root_present = any(
-        ModelFile.build_file_id(file.name, getattr(file, "path_pair_id", None)) in handoff_file_ids
-        for file in files
-    )
-    pair_ids = lambda attribute: set().union(*(
-        set(getattr(event, attribute, set()) or set()) for event in events
-    ))
-    details: dict[str, object] = {
-        "event_count": len(events),
-        "full_event_count": sum(bool(getattr(event, "is_full_snapshot", False)) for event in events),
-        "distinct_generation_count": len(set(event_generations)),
-        "min_generation": min(event_generations, default=0),
-        "max_generation": max(event_generations, default=0),
-        "input_top_level_file_count": len(files),
-        "distinct_pair_name_count": len(distinct_file_keys),
-        "duplicate_pair_name_count": len(file_keys) - len(distinct_file_keys),
-        "pair_id_mismatch_count": sum(
-            pair_id not in event_pair_ids for pair_id, _ in file_keys
-        ),
-        "targeted": any(bool(getattr(event, "is_targeted_scan", False)) for event in events),
-        "generation": max(event_generations, default=0),
-        "final": any(bool(getattr(event, "is_scan_final", True)) for event in events),
-        "full": any(bool(getattr(event, "is_full_snapshot", False)) for event in events),
-        "progress": any(bool(getattr(event, "is_progress", False)) for event in events),
-        "failed": any(bool(getattr(event, "failed", False)) for event in events),
-        "scanned_pair_count": len(pair_ids("scanned_path_pair_ids")),
-        "completed_pair_count": len(pair_ids("completed_path_pair_ids")),
-        "unknown_pair_count": len(pair_ids("unknown_path_pair_ids")),
-        "root_count": sum(len(getattr(event, "root_names", ()) or ()) for event in events),
-        "file_count": len(files),
-        "handoff_root_present": handoff_root_present,
-        "fence": "none",
-        "monotonic_ms": int(time.monotonic_ns() / 1_000_000),
-    }
-    details.update(accumulator.lifecycle_trace_counts())
-    return details
-
-
-def _lifecycle_scan_transition_is_meaningful(
-        events: Sequence[ScannerResult], before: dict[str, object], after: dict[str, object],
-        session_changed: bool, authority_state_changed: bool,
-) -> bool:
-    """Keep the bounded trace focused on authority-changing scan transitions."""
-    if session_changed or authority_state_changed:
-        return True
-    if bool(after.get("handoff_root_present", False)) and not bool(before.get("handoff_root_present", False)):
-        return True
-    return any(
-        before.get(key) != after.get(key)
-        for key in (
-            "accumulator_working_root_count", "accumulator_committed_root_count",
-            "accumulator_authoritative_root_count", "accumulator_touched_root_count",
-        )
-    )
-
-
-def _record_lifecycle_scan_breadcrumb(
-        controller: "Controller", side: str, session_token: object,
-        message: str, details: dict[str, object],
-) -> None:
-    """Record a gated aggregate only; diagnostics cannot affect scan intake."""
-    breadcrumb_trace = getattr(getattr(controller, "_Controller__context", None), "breadcrumb_trace", None)
-    if breadcrumb_trace is None:
-        return
-    try:
-        if not _breadcrumb_effectively_enabled(breadcrumb_trace, "scan.lifecycle", "info"):
-            return
-        breadcrumb_trace.record(
-            "model_updater",
-            message,
-            {"scanner_side": side, "session_digest": trace_session_digest(session_token), **details},
-            stage="scan_accumulator",
-            event_type="diagnostic",
-            category="scan.lifecycle",
-            level="info",
-            corr_id="{}:{}".format(side, trace_session_digest(session_token)),
-            trace_scope="flow",
-        )
-    except Exception:
-        logger = getattr(controller, "logger", None)
-        if logger is not None:
-            logger.debug("Ignoring lifecycle scan breadcrumb failure", exc_info=True)
-
-
-def _retire_failed_local_scan_absences(
-        controller: "Controller", scan: Optional[ScannerResult],
-        builder: ModelBuilder, reconciler: JointScanReconciler,
-) -> None:
-    namespaces = getattr(scan, "_failed_local_namespaces", None)
-    if scan is None or not namespaces or not isinstance(builder, ModelBuilder):
-        return
-    process = controller._Controller__local_scan_process
-    accumulator = controller._Controller__progressive_local_scan_state
-    if not isinstance(process, ScannerProcess) or not isinstance(accumulator, _ProgressiveScanAccumulator):
-        return
-
-    roots = builder.local_source_roots_snapshot()
-    with confirmed_failed_local_absences(
-            process, accumulator, scan, roots, controller._partial_local_scan_protected_roots,
-    ) as retired:
-        if retired:
-            builder.set_local_files([root for root in roots if (root.path_pair_id, root.name) not in retired])
-            for pair_id, root_name in retired:
-                accumulator.prune_confirmed_local_deletion(pair_id, root_name, ())
-                reconciler.prune_confirmed_local_deletion(pair_id, root_name, ())
-    _record_lifecycle_scan_breadcrumb(controller, "local", scan.session_token, "failed_local_namespace_reconciled", {
-        "pair_count": len(namespaces), "retired_root_count": len(retired),
-    })
-
-
-_SCAN_MARKER_TRACE_CATEGORY = "scan.result"
-
-
-def _record_scan_marker_breadcrumb(
-        controller: "Controller", side: str, details: dict[str, object],
-) -> None:
-    """Record aggregate unchanged-root marker provenance after the hot gate."""
-    if not _controller_breadcrumb_effectively_enabled(
-            controller, _SCAN_MARKER_TRACE_CATEGORY, "info",
-    ):
-        return
-    recorder = getattr(controller, "_Controller__record_breadcrumb", None)
-    if not callable(recorder):
-        return
-    try:
-        accumulator_digest = details.get("accumulator_session_digest", "unknown")
-        incoming_digest = details.get("incoming_session_digest", "unknown")
-        correlation = opaque_trace_correlation(
-            "scan_marker|{}|{}|{}".format(side, accumulator_digest, incoming_digest),
-        )
-        recorder(
-            stage="scan",
-            message="scan_unchanged_root_marker",
-            details={"scanner_side": side, **details},
-            event_type="diagnostic",
-            category=_SCAN_MARKER_TRACE_CATEGORY,
-            level="info",
-            corr_id=correlation,
-            flow_id=correlation,
-            trace_scope="flow",
-        )
-    except Exception:
-        logger = getattr(controller, "logger", None)
-        if logger is not None:
-            try:
-                logger.debug("Ignoring unchanged-root marker breadcrumb failure", exc_info=True)
-            except Exception:
-                pass
-
-
-def _current_scan_session_token(controller: "Controller", side: str) -> Optional[str]:
-    """Read the current process identity without creating scan work."""
-    process = getattr(controller, "_Controller__{}_scan_process".format(side), None)
-    return scan_session_token(process)
-
-
-def _ensure_progressive_scan_state(
-        controller: "Controller", side: str, *, bind_current_session: bool = True,
-) -> _ProgressiveScanAccumulator:
-    """Own one progressive accumulator before either scan intake or a move fence."""
-    state_name = "_Controller__progressive_{}_scan_state".format(side)
-    accumulator = getattr(controller, state_name, None)
-    if not isinstance(accumulator, _ProgressiveScanAccumulator):
-        accumulator = _ProgressiveScanAccumulator(retain_remote_fingerprints=side == "remote")
-        setattr(controller, state_name, accumulator)
-    updater = getattr(controller, "_Controller__updater", None)
-    if side == "local" and isinstance(updater, ModelUpdater):
-        def record_fence_diagnostic(pair_id, root_name, details):
-            payload = dict(details)
-            message = payload.pop("message", "confirmed_delete_fence_disposition")
-            file_id = ModelFile.build_file_id(root_name, pair_id)
-            if updater.completion_trace.enabled():
-                updater.completion_trace.record(file_id, message, payload)
-            selected = private_observation.terminal_target()
-            if selected is not None and selected[0] == file_id:
-                safe = dict(payload)
-                if type(safe.get("root_size")) is int:
-                    safe["root_size"] = str(safe["root_size"])
-                private_observation.emit_terminal(file_id, "fence", {"kind": message, **safe})
-
-        accumulator.set_fence_diagnostic_callbacks(
-            lambda: updater.completion_trace.enabled() or private_observation.terminal_target() is not None,
-            record_fence_diagnostic,
-        )
-    if bind_current_session:
-        process = getattr(controller, "_Controller__{}_scan_process".format(side), None)
-        # A move can begin before this process emits its first result. Bind its
-        # identity now so a replacement cannot later inherit a fence captured
-        # for the old scanner session.
-        if isinstance(process, ScannerProcess):
-            accumulator.set_session_token(scan_session_token(process))
-    return accumulator
-
-
-def _pop_scan_updates(controller: "Controller", side: str, process: object) -> Optional[ScannerResult]:
-    """Drain progressive events when available; preserve legacy mock behavior."""
-    if not isinstance(process, ScannerProcess):
-        # A placeholder with no bound session or fence has no progressive
-        # evidence to contribute to the legacy result.
-        state_name = "_Controller__progressive_{}_scan_state".format(side)
-        accumulator = getattr(controller, state_name, None)
-        if isinstance(accumulator, _ProgressiveScanAccumulator) and \
-                not accumulator.has_move_invalidations() and accumulator.session_token is None:
-            delattr(controller, state_name)
-        pop_latest = getattr(process, "pop_latest_result", None)
-        return pop_latest() if callable(pop_latest) else None
-    return _drain_progressive_scan_updates(controller, side, process)
-
-
-def _drain_progressive_scan_updates(
-        controller: "Controller", side: str, process: ScannerProcess,
-) -> Optional[ScannerResult]:
-    intake = ProgressiveScanIntake(process, side)
-    events = intake.events
-    breadcrumb_trace = getattr(
-        getattr(controller, "_Controller__context", None), "breadcrumb_trace", None,
-    )
-    trace_enabled = _breadcrumb_effectively_enabled(
-        breadcrumb_trace, "scan.lifecycle", "info",
-    )
-    root_shape_trace_enabled = _breadcrumb_effectively_enabled(
-        breadcrumb_trace, "scan.root_shape", "info",
-    )
-    scan_marker_trace_enabled = _breadcrumb_effectively_enabled(
-        breadcrumb_trace, _SCAN_MARKER_TRACE_CATEGORY, "info",
-    )
-    # Detect the replacement before binding it; this keeps the lifecycle
-    # transition observable while eager/begin callers still synchronize
-    # immediately with the current process.
-    accumulator = _ensure_progressive_scan_state(controller, side, bind_current_session=False)
-    session_token = scan_session_token(process)
-    binding = ScanSessionBinding(session_token, accumulator.session_token)
-    session_changed = binding.replaced
-    before_details: Optional[dict[str, object]] = None
-    before_authority_state: Optional[object] = None
-    if trace_enabled:
-        handoff_file_ids = getattr(getattr(controller, "_final_moves", None), "awaiting_scan", set())
-        before_details = _lifecycle_scan_details(events, accumulator, handoff_file_ids)
-        before_authority_state = accumulator.lifecycle_trace_transition_token()
-    if session_changed:
-        setattr(controller, "_Controller__progressive_scan_session_changed", True)
-        setattr(controller, "_Controller__progressive_{}_scan_session_changed".format(side), True)
-    def read_configured_pairs() -> Optional[set[str]]:
-        bindings = getattr(controller, "_Controller__path_pairs_by_id", {})
-        return set(bindings) if isinstance(bindings, dict) else None
-
-    def record_ingress(events: list[ScannerResult]) -> None:
-        event_generations = [
-            int(getattr(event, "generation", 0)) for event in events
-            if isinstance(getattr(event, "generation", None), int)
-        ]
-        incoming_files = [
-            file for event in events for file in getattr(event, "files", ())
-        ]
-        _record_root_shape_breadcrumb(
-            breadcrumb_trace,
-            incoming_files,
-            any(bool(getattr(event, "is_scan_final", False)) for event in events),
-            "progressive",
-            "model_updater",
-            scanner_side=side,
-            generation=max(event_generations, default=0),
-            session_token=session_token,
-            progressive=True,
-            phase="accumulator_ingress",
-            flow_id="scan-accumulator:{}".format(side),
-        )
-
-    terminal_selected = None
-
-    def read_terminal_observer():
-        nonlocal terminal_selected
-        terminal_selected = private_observation.terminal_target()
-        return private_observation.scan_observer(side, terminal_selected)
-
-    guard = getattr(controller, "_guard_native_child_local_scan", None)
-    final_sources = getattr(controller, "_final_presentation_sources", None)
-    result = intake.apply(
-        accumulator, binding, read_configured_pairs,
-        local_guard=guard if callable(guard) else None,
-        record_ingress=record_ingress if root_shape_trace_enabled else None,
-        marker_trace=scan_marker_trace_enabled, root_trace=root_shape_trace_enabled,
-        terminal_observer=read_terminal_observer,
-        local_pair_observer=final_sources.retire_after_local_scan if side == "local" and final_sources else None,
-    )
-    events = intake.events
-    if terminal_selected is not None:
-        with private_observation.observe_phase(terminal_selected[0], "terminal_regular_admission"):
-            target, selected_pair, selected_name = terminal_selected
-            relevant = [event for event in events if selected_pair in (
-                getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())) or
-                (isinstance(getattr(event, "diagnostic_terminal_source", None), dict) and
-                 event.diagnostic_terminal_source.get("outcome") == "failure_lineage" and
-                 isinstance(event.diagnostic_terminal_source.get("regular_lineage"), dict) and
-                 event.diagnostic_terminal_source["regular_lineage"].get("state") == "failed" and
-                 (not (getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())) or
-                  (getattr(event, "scanned_path_pair_ids", set()) | getattr(event, "unknown_path_pair_ids", set())) == {None}) and
-                 isinstance(event.diagnostic_terminal_source.get("producer_lineage"), dict) and
-                 event.diagnostic_terminal_source["producer_lineage"].get("request_scope") in ("full", "selected_pair") and
-                 event.diagnostic_terminal_source["producer_lineage"].get("generation") == event.generation and
-                 event.diagnostic_terminal_source["producer_lineage"].get("session") ==
-                     trace_session_digest(event.session_token))]
-            if relevant:
-                proof_map = getattr(accumulator, "_ProgressiveScanAccumulator__regular_root_observations", {})
-                authority = getattr(accumulator, "_ProgressiveScanAccumulator__authoritative_by_pair", {})
-                fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
-                proof = proof_map.get((selected_pair, selected_name)) if isinstance(proof_map, dict) else None
-                root = proof[0] if isinstance(proof, tuple) and len(proof) == 4 else None
-                event_root_present = any(isinstance(item, SystemFile) and item.path_pair_id == selected_pair
-                                         and item.name == selected_name for event in relevant for item in event.files)
-                current = authority.get(selected_pair, {}).get(selected_name) if isinstance(authority, dict) else None
-                proof_time = proof[3] if isinstance(proof, tuple) and len(proof) == 4 else None
-                witness_states = [event.diagnostic_terminal_source["regular_lineage"].get("state")
-                    for event in relevant
-                    if isinstance(getattr(event, "diagnostic_terminal_source", None), dict) and
-                    isinstance(event.diagnostic_terminal_source.get("regular_lineage"), dict)]
-                witness_source_present = bool(witness_states)
-                witness_source_state = witness_states[-1] if witness_states else "absent"
-                if witness_source_state not in ("finished", "failed", "observing", "not_visited"):
-                    witness_source_state = "unknown" if witness_states else "absent"
-                private_observation.emit_terminal(target, "regular_admission", {
-                    "scan_session": trace_session_digest(getattr(relevant[-1], "session_token", None)),
-                    "generation": getattr(relevant[-1], "generation", None),
-                    "event_root_present": event_root_present, "proof_present": root is not None,
-                    "witness_source_present": witness_source_present,
-                    "witness_source_omitted": not witness_source_present,
-                    "witness_source_state": witness_source_state,
-                    "witness_source_incomplete": witness_source_state in ("observing", "unknown"),
-                    "proof_session": trace_session_digest(proof[1]) if root is not None else None,
-                    "proof_generation": proof[2] if root is not None else None,
-                    "proof_matches_offered_object": any(root is item for event in relevant for item in event.files)
-                        if root is not None else None,
-                    "proof_matches_authoritative_object": root is current if root else None,
-                    "proof_start_wall_us": str(int(proof_time.timestamp() * 1_000_000))
-                        if isinstance(proof_time, datetime) else None,
-                    "fence_present": bool(fences.get((selected_pair, selected_name))) if isinstance(fences, dict) else None,
-                    "event_failed": bool(getattr(relevant[-1], "failed", False)),
-                    "order_basis": "accumulator_intake",
-                }, deduplicate=True)
-    if root_shape_trace_enabled and events:
-        result_files = list(getattr(result, "files", ())) if result is not None else []
-        raw_result_generation = getattr(result, "generation", 0) if result is not None else 0
-        result_generation = raw_result_generation if type(raw_result_generation) is int else 0
-        _record_root_shape_breadcrumb(
-            breadcrumb_trace,
-            result_files,
-            bool(getattr(result, "is_scan_final", False)) if result is not None else False,
-            "progressive",
-            "model_updater",
-            scanner_side=side,
-            generation=result_generation,
-            session_token=session_token,
-            progressive=True,
-            phase="accumulator_commit",
-            flow_id="scan-accumulator:{}".format(side),
-            extra_details=accumulator.root_shape_trace(),
-        )
-    if scan_marker_trace_enabled:
-        # The accumulator may reject every queued row as stale.  Emit the
-        # gated provenance here so that rejection remains observable even
-        # when there is no result for the later model-update boundary.
-        for details in accumulator.scan_marker_trace():
-            _record_scan_marker_breadcrumb(controller, side, details)
-    if trace_enabled:
-        after_details = _lifecycle_scan_details(events, accumulator, handoff_file_ids)
-        authority_state_changed = before_authority_state != accumulator.lifecycle_trace_transition_token()
-        if events and _lifecycle_scan_transition_is_meaningful(
-                events, before_details, after_details, session_changed, authority_state_changed,
-        ):
-            _record_lifecycle_scan_breadcrumb(
-                controller, side, session_token, "scan_accumulator_before_apply", before_details,
-            )
-            _record_lifecycle_scan_breadcrumb(
-                controller, side, session_token, "scan_accumulator_after_apply",
-                after_details,
-            )
-    return result
-
-
-def _merge_targeted_legacy_scan_files(
-    controller: "Controller", side: str, result: ScannerResult, files: Sequence[SystemFile],
-) -> list[SystemFile]:
-    """Retain unselected roots when a legacy scanner returns one target pair."""
-    state_name = "_Controller__legacy_{}_scan_files".format(side)
-    cached = getattr(controller, state_name, None)
-    if not isinstance(cached, dict):
-        cached = {}
-    targeted = bool(getattr(result, "is_targeted_scan", False))
-    raw_ids = getattr(result, "scanned_path_pair_ids", set())
-    selected_ids = set(raw_ids) if isinstance(raw_ids, set) else set()
-    if not targeted:
-        cached = {
-            (getattr(file, "path_pair_id", None), file.name): file
-            for file in files
-        }
-    elif selected_ids:
-        for key in [key for key in cached if key[0] in selected_ids]:
-            cached.pop(key, None)
-        for file in files:
-            if getattr(file, "path_pair_id", None) in selected_ids:
-                cached[(file.path_pair_id, file.name)] = file
-    setattr(controller, state_name, cached)
-    return list(cached.values())
 
 
 class ModelUpdater:
@@ -2811,7 +509,7 @@ class ModelUpdater:
             return
         controller = self._controller
         try:
-            if not _controller_breadcrumb_effectively_enabled(
+            if not update_timing._controller_breadcrumb_effectively_enabled(
                     controller, "model.candidate", "info",
             ):
                 return
@@ -3585,7 +1283,7 @@ class ModelUpdater:
             controller._Controller__stop_resume_trace_cycle_id = cycle_id
             model_builder.begin_stop_resume_trace_cycle(cycle_id)
         build_triggered = False
-        lineage_cycle_enabled = _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug")
+        lineage_cycle_enabled = update_timing._controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug")
         lineage_cycle_started_ns = time.monotonic_ns() if lineage_cycle_enabled else None
         lineage_cycle_correlation = _safe_lftp_status_poll_correlation(
             getattr(getattr(controller, "_poll_trace", None), "correlation", None)
@@ -3843,7 +1541,7 @@ class ModelUpdater:
         @cache
         def current_local_scan_root_targets() -> tuple[tuple[str, Optional[str]], ...]:
             try:
-                if _controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info"):
+                if update_timing._controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info"):
                     return sample_local_roots(
                         local_scan_input, progressive_mode, getattr(controller, "_Controller__deferred_queue_intents", None),
                     )
@@ -3991,7 +1689,7 @@ class ModelUpdater:
             if status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
         })
         active_scan_trace_enabled = latest_active_scan is not None and \
-            _controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info")
+            update_timing._controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info")
         pre_poll_active_scan_targets: list[tuple[str, str, Optional[str]]] = []
         pre_poll_active_scan_targets_incomplete = False
         if active_scan_trace_enabled:
@@ -4201,7 +1899,7 @@ class ModelUpdater:
             """Prioritize roots already selected by this update's bounded work."""
             try:
                 category = "scan.root_shape" if root_proof else "scan.authority"
-                if not _controller_breadcrumb_effectively_enabled(controller, category, "info"):
+                if not update_timing._controller_breadcrumb_effectively_enabled(controller, category, "info"):
                     return ()
                 if current_active_ids is None:
                     current_active_ids = (
@@ -4411,7 +2109,7 @@ class ModelUpdater:
             regular_checks.schedule(authority, request_setter, active_process.force_scan)
 
         stage_timer.switch(DURATION_MODEL_UPDATE_BUILDER_SYNC)
-        scan_adoption_trace_enabled = _controller_breadcrumb_effectively_enabled(
+        scan_adoption_trace_enabled = update_timing._controller_breadcrumb_effectively_enabled(
             controller, _SCAN_ADOPTION_TRACE_CATEGORY, "info",
         )
         previous_local_scan_generation = previous_scan_authority_snapshot.get(
@@ -4424,7 +2122,7 @@ class ModelUpdater:
             or scan_generation(latest_local_scan) != previous_local_scan_generation
         )
         current_local_scan_tick = None
-        if scan_adoption_trace_enabled or _controller_breadcrumb_effectively_enabled(
+        if scan_adoption_trace_enabled or update_timing._controller_breadcrumb_effectively_enabled(
                 controller, "scan.authority", "info",
         ):
             current_local_scan_tick = _local_scan_tick_details(
@@ -4528,7 +2226,7 @@ class ModelUpdater:
                     controller, latest_remote_scan, side="remote",
                     pending_targets=pending_completions.snapshot().entries,
                 )
-            if _controller_breadcrumb_effectively_enabled(controller, "scan.result", "info"):
+            if update_timing._controller_breadcrumb_effectively_enabled(controller, "scan.result", "info"):
                 controller._Controller__record_breadcrumb(
                     stage="scan",
                     message="remote_scan_result",
@@ -4628,7 +2326,7 @@ class ModelUpdater:
                         if isinstance(file_id, str) and model_marker_parts(file_id, recovery_pair_ids) is not None
                     ]
                 persist.extracted_file_names.update(recovered_extracted_file_ids)
-            if _controller_breadcrumb_effectively_enabled(controller, "scan.result", "info"):
+            if update_timing._controller_breadcrumb_effectively_enabled(controller, "scan.result", "info"):
                 controller._Controller__record_breadcrumb(
                     stage="scan",
                     message="local_scan_result",
@@ -4770,7 +2468,7 @@ class ModelUpdater:
             accept_display_scan = getattr(controller, "_accept_ordinary_stop_display_scan", None)
             if callable(accept_display_scan):
                 accept_display_scan(latest_active_scan)
-            if _controller_breadcrumb_effectively_enabled(controller, "scan.result", "info"):
+            if update_timing._controller_breadcrumb_effectively_enabled(controller, "scan.result", "info"):
                 controller._Controller__record_breadcrumb(
                     stage="scan",
                     message="active_scan_result",
@@ -4795,7 +2493,7 @@ class ModelUpdater:
             )
         if extraction.statuses is not None:
             model_builder.set_extract_statuses(extraction.statuses)
-            if _controller_breadcrumb_effectively_enabled(controller, "extract.result", "info"):
+            if update_timing._controller_breadcrumb_effectively_enabled(controller, "extract.result", "info"):
                 controller._Controller__record_breadcrumb(
                     stage="extract", message="extract_status_result",
                     details={"status_count": len(extraction.statuses),
@@ -4830,7 +2528,7 @@ class ModelUpdater:
             recorder = getattr(controller, "_record_worker_terminal_ids", None)
             if callable(recorder):
                 recorder(extraction.terminal_ids(), set())
-            if (completed or failed) and _controller_breadcrumb_effectively_enabled(controller, "extract.result", "info"):
+            if (completed or failed) and update_timing._controller_breadcrumb_effectively_enabled(controller, "extract.result", "info"):
                 trace_results(completed, failed, controller._Controller__record_breadcrumb,
                               controller._Controller__trace_corr_id_from_files)
         model_builder.set_stopped_files(
@@ -5191,7 +2889,7 @@ class ModelUpdater:
                 diagnostics.increment(counter)
             except Exception:
                 pass
-            if not _controller_breadcrumb_effectively_enabled(
+            if not update_timing._controller_breadcrumb_effectively_enabled(
                     controller, "model.candidate", "info",
             ):
                 return
@@ -5310,7 +3008,7 @@ class ModelUpdater:
         )
         retired_counter = None
         if not lftp_statuses and fresh_healthy_status and \
-                _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
+                update_timing._controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
             with suppress(Exception):
                 retired_counter = retiring_counter(model, controller._Controller__model_lock)
         progress.publish_direct(
@@ -5326,7 +3024,7 @@ class ModelUpdater:
                     "progress": getattr(selected_overlay, "download_progress", None),
                     "transferred_size": getattr(selected_overlay, "transferred_size", None),
                 }, deduplicate=True)
-        if _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
+        if update_timing._controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
             _record_progress_lineage(
                 controller, lftp_status_poll_correlation, "active_progress_overlay_admission",
                 {"overlay_admission": direct.outcome},
@@ -6028,7 +3726,7 @@ class ModelUpdater:
                             except Exception:
                                 pass
                         boundary = _AutomaticMoveBoundary(
-                            self, controller, timed_model_lock, file,
+                            self.completion_trace, controller, timed_model_lock, file,
                             lftp_status_poll_correlation,
                             require_pending_regular=require_pending_regular,
                             native_only=route is CompletionRoute.PEER,
@@ -6457,7 +4155,7 @@ class ModelUpdater:
             # Markers can be added while resolving completion, so sample this
             # candidate at the publication boundary rather than at build
             # start; otherwise a final-move subject has no trace identity.
-            lifecycle_join_enabled = _controller_breadcrumb_effectively_enabled(
+            lifecycle_join_enabled = update_timing._controller_breadcrumb_effectively_enabled(
                 controller, "lifecycle.persist", "info",
             )
             lifecycle_join_kwargs: dict[str, object] = {}
@@ -6552,7 +4250,7 @@ class ModelUpdater:
                 if peer_keys:
                     publish_progressive_roots(peer_keys, after_full_build=True)
         # Observe only the settled model, since adoption may replace the direct publication.
-        if _controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
+        if update_timing._controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
             with suppress(Exception):
                 _record_progress_lineage(
                     controller, lftp_status_poll_correlation, "direct_root_counter_publish",
@@ -6630,7 +4328,7 @@ class ModelUpdater:
                     )
                 except Exception:
                     controller.logger.debug("Ignoring lifecycle live-publication breadcrumb failure", exc_info=True)
-        if build_route.required and _controller_breadcrumb_effectively_enabled(
+        if build_route.required and update_timing._controller_breadcrumb_effectively_enabled(
                 controller, "model.update", "info",
         ):
             try:
@@ -6872,7 +4570,7 @@ class ModelUpdater:
             )
             if standing_snapshot.get("final") is True and \
                     callable(authority_publication_recorder) and \
-                    _controller_breadcrumb_effectively_enabled(
+                    update_timing._controller_breadcrumb_effectively_enabled(
                         controller, "queue.authority", "info",
                     ):
                 local_coverage = local_reconciled_ids
@@ -6933,7 +4631,7 @@ class ModelUpdater:
                 except Exception:
                     with suppress(Exception):
                         controller.logger.debug("Ignoring scan adoption breadcrumb failure", exc_info=True)
-            if _controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info"):
+            if update_timing._controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info"):
                 record_settled_scan_authority(
                     settled, standing_snapshot, local_result=latest_local_scan, remote_result=latest_remote_scan,
                     local_process=getattr(controller, "_Controller__local_scan_process", None),

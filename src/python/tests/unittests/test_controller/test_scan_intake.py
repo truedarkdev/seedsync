@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from controller.model_updater import _pop_scan_updates
+from controller.scan_drain import _pop_scan_updates
 from controller.scan.intake import (
     completed_source_tokens, current_pair_scan_cohort, fallback_side_scan_token, scan_session_token,
 )

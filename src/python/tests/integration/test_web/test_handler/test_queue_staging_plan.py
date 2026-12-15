@@ -16,7 +16,7 @@ import pytest
 from controller import Controller, queue_staging
 from controller.controller import PendingQueueDispatch, _ChildPublicationBoundary
 from controller.lftp_operation_owner import LftpStatusPoll
-from controller.model_updater import _pop_scan_updates
+from controller.scan_drain import _pop_scan_updates
 from controller.placement_commands import PlacementCommandScope
 from controller.queue_admission import StagingQueueGuard
 from controller.queue_admission import QueueStageRoute
