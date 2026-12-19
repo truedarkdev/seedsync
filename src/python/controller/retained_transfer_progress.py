@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import AbstractSet, Callable, Iterable, Mapping, NamedTuple, TYPE_CHECKING
+
+from model.transfer import TransferCounters as _TransferState
 
 from .pending_completion_floor import completion_job_identity
 
@@ -20,6 +22,7 @@ class SourceVersion(NamedTuple):
     directory: bool
     size: int
     modified: int | datetime | None
+    members: str | None = None
 
     @classmethod
     def of(cls, source: SystemFile) -> SourceVersion:
@@ -41,14 +44,8 @@ class _RecentLiveTransferSnapshot:
     # Dict insertion order does not identify which alias was updated last.
     updated_at_ns: int = 0
     source: SourceVersion | None = None
-
-
-class _TransferState(NamedTuple):
-    size_local: int | None
-    size_remote: int | None
-    percent_local: int | float | None
-    speed: int | None
-    eta: int | None
+    # Keep only the immutable counter sample, never the job or its child tree.
+    measurement: _TransferState | None = field(default=None, compare=False, repr=False)
 
 
 class LiveTransferObservation(NamedTuple):

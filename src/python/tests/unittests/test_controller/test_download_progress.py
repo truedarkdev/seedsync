@@ -194,3 +194,127 @@ def test_duplicate_jobs_cannot_lend_counters_to_a_peer_or_pick_a_winner():
         assert row["transferred_size"] in (None, 0)
     for row, _ in records(builder, "two"):
         assert row["transferred_size"] == 700
+
+
+@pytest.mark.parametrize("route", ["full", "pair", "progressive"])
+def test_cached_engine_measurement_cannot_repopulate_a_replaced_source(route):
+    builder = ModelBuilder()
+    builder.set_remote_files([source()])
+    sample = report(800)
+    builder.set_lftp_statuses([sample])
+    assert builder.build_model().get_file(sample.file_id).transferred_size == 800
+    incoming = source(stamp=2)
+    if route == "progressive":
+        preview = builder.build_progressive_roots([], [incoming], set())
+        assert preview.get_file(sample.file_id).transferred_size is None
+        assert builder.build_model().get_file(sample.file_id).transferred_size == 800
+        return
+    if route == "pair":
+        builder.replace_completed_pair_sources_for_full_rebuild("one", None, [incoming], None)
+    else:
+        builder.set_remote_files([incoming])
+    for _ in range(2):
+        for row, visible in records(builder):
+            assert visible == "downloading"
+            assert row["transferred_size"] is None
+            assert row["downloading_speed"] is None
+        builder.set_lftp_statuses([sample])
+    builder.set_lftp_statuses([report(10)])
+    for row, _ in records(builder):
+        assert row["transferred_size"] == 10
+    assert sample.total_transfer_state.size_local == 800
+
+
+def test_replacing_active_peer_keeps_independent_render_and_pending_peer_change():
+    builder = ModelBuilder()
+    builder.set_remote_files([source(), source("two")])
+    peer = report(500, pair="two")
+    builder.set_lftp_statuses([peer])
+    live = builder.build_model()
+    current = report(200)
+    builder.set_lftp_statuses([current, peer])
+    roots = {current.file_id}
+    prepared = builder.build_active_transfer_roots(roots)
+    assert builder.authorize_active_transfer_delta(live.get_file_ids(), roots, prepared, live)
+    builder.evict_transfer_progress_for_lifecycle({peer.file_id})
+    assert builder.authorize_active_transfer_delta(live.get_file_ids(), roots, prepared, live)
+    live.update_file(prepared.model.get_file(current.file_id))
+    builder.adopt_active_transfer_delta(live, roots, prepared)
+    assert builder.has_changes()
+    assert live.get_file(current.file_id).transferred_size == 200
+
+
+def item_folder(stamp=1):
+    root = source(folder=True)
+    root.add_child(SystemFile("leaf", 1000, False, mtime_ns=stamp))
+    return root
+
+
+def child_report(done):
+    row = LftpJobStatus(7, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "item/leaf", "")
+    row.path_pair_id = "one"
+    row.total_transfer_state = LftpJobStatus.TransferState(done, 1000, done // 10, 10, 4)
+    return row
+
+
+def test_independent_child_keeps_its_own_floor_only_until_its_source_changes():
+    builder = ModelBuilder()
+    builder.set_remote_files([item_folder()])
+    child = child_report(800)
+    builder.set_lftp_statuses([child])
+    builder.set_current_child_ownership({child.file_id})
+    key = ModelFile.build_file_id("item", "one")
+
+    def count(model):
+        return next(model.get_file(key).iter_children()).transferred_size
+
+    assert count(builder.build_model()) == 800
+    builder.set_lftp_statuses([child_report(100)])
+    assert count(builder.build_active_transfer_roots({key}).model) == 800
+    assert count(builder.build_model()) == 800
+    builder.set_remote_files([item_folder(stamp=2)])
+    assert count(builder.build_model()) is None
+    builder.set_lftp_statuses([child_report(10)])
+    assert count(builder.build_model()) == 10
+
+
+@pytest.mark.parametrize("stamp, expected", [(1, 800), (2, 10)])
+def test_folder_revision_survives_missing_scan_without_confusing_equal_totals(stamp, expected):
+    builder = ModelBuilder()
+    builder.set_remote_files([item_folder()])
+    sample = report(800, folder=True)
+    builder.set_lftp_statuses([sample])
+    builder.set_stopped_files({sample.file_id})
+    assert builder.build_model().get_file(sample.file_id).transferred_size == 800
+    builder.set_remote_files([])
+    builder.set_lftp_statuses([report(None, folder=True, queued=True)])
+    builder.build_model()
+    builder.set_remote_files([item_folder(stamp)])
+    builder.set_stopped_files(set())
+    builder.set_lftp_statuses([report(10, folder=True)])
+    for row, _ in records(builder):
+        assert row["transferred_size"] == expected
+
+
+@pytest.mark.parametrize("job", [7, 8])
+def test_verified_resume_rebinds_measurement_after_previous_attempt(job):
+    builder = ModelBuilder()
+    folder = item_folder()
+    builder.set_remote_files([folder])
+    old = report(800, folder=True)
+    key = old.file_id
+    builder.set_lftp_statuses([old])
+    assert builder.build_model().get_file(key).transferred_size == 800
+    builder.evict_transfer_progress_for_lifecycle({key})
+    builder.set_lftp_statuses([old])
+    for row, _ in records(builder):
+        assert row["transferred_size"] is None
+
+    # Only the recovered checkpoint belongs to this attempt.
+    builder.set_startup_folder_progress(key, folder, "verified", 300)
+    resumed = report(50, job=job, folder=True)
+    builder.confirm_startup_folder_progress(key, resumed)
+    builder.set_lftp_statuses([resumed])
+    for row, _ in records(builder):
+        assert row["transferred_size"] == 350
+    assert builder.recent_live_transfer_snapshot_identities({key}) == {key: (job, "mirror")}

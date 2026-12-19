@@ -1,15 +1,17 @@
 """Own live transfer snapshots, stopped progress and exact job revocation."""
 
+from dataclasses import dataclass, field, replace
 from typing import AbstractSet, Callable, Mapping, Optional, Set, Tuple, cast
 
 from lftp import LftpJobStatus
 from model import ModelError, ModelFile
 from system import SystemFile
+from scan_fs import stream_root_fingerprint
 
 from .effective_local_source import effective_local_covers_completion, has_staging_descendant
 from .file_state_policy import has_authoritative_root_bytes, is_authoritative_local_file
-from .final_leaf_inventory import portable_final_inventory
-from .model_row_projection import staged_remote_leaf_bytes
+from .final_leaf_inventory import portable_final_inventory, resolve_scan_path
+from .model_row_projection import completion_file_path, staged_remote_leaf_bytes
 from .recent_transfer_evidence import RecentTransferEvidence, RecentTransferReuse, bind_snapshot, find_snapshot
 from .retained_transfer_progress import (
     LiveTransferObservation, RetainedProgressEviction, _RecentLiveTransferSnapshot, _TransferState,
@@ -39,6 +41,9 @@ def read_transfer_state(value: object) -> _TransferState:
         raise ModelError("Invalid transfer speed")
     if eta is not None and not isinstance(eta, int):
         raise ModelError("Invalid transfer ETA")
+    # Preserve the sample identity across cached polls and per-child projections.
+    if isinstance(value, _TransferState):
+        return value
     return _TransferState(size_local, size_remote, percent_local, speed, eta)
 
 def authoritative_remote_leaf_progress_bytes(
@@ -140,6 +145,23 @@ def stopped_stage_transfer(
     )
 
 
+@dataclass
+class SourceChanges:
+    replaced: set[str] = field(default_factory=set)
+    missing: dict[str, str] = field(default_factory=dict)
+
+
+def _source(files: Mapping[str, SystemFile], key: str) -> SystemFile | None:
+    root = files.get(key)
+    if root is not None or "/" not in key:
+        return root
+    path, pair = completion_file_path(key)
+    if not path or "/" not in path:
+        return None
+    name, *parts = path.split("/")
+    return resolve_scan_path(files.get(ModelFile.build_file_id(name, pair)), tuple(parts))[0]
+
+
 class TransferRetention:
     def __init__(self) -> None:
         self.recent = RecentTransferEvidence()
@@ -155,19 +177,23 @@ class TransferRetention:
         selected.revoked = {key: job for key, job in self.revoked.items() if key in roots}
         return selected
 
-    def replaced_sources(
+    def source_changes(
             self, previous: Mapping[str, SystemFile], current: Mapping[str, SystemFile],
-            display_ids: AbstractSet[str],
-    ) -> set[str]:
+            display_ids: AbstractSet[str], *, complete: bool,
+    ) -> SourceChanges:
         """Missing metadata is a scan gap. Only positive replacement evidence revokes credit."""
         roots = self.recent.root_ids() | display_ids | self.stopped.keys()
-        changed = set()
+        changed = SourceChanges()
         for key in roots:
-            after = current.get(key)
-            if after is None:
-                continue
-            before = previous.get(key)
+            before, after = _source(previous, key), _source(current, key)
             if before is after:
+                continue
+            if after is None:
+                # Take a digest only when a credited folder leaves the scan.
+                # Neither normal counter updates nor admission under the model
+                # lock should need to traverse a folder to keep its progress.
+                if complete and before.is_dir:
+                    changed.missing[key] = stream_root_fingerprint(before)
                 continue
             if before is None:
                 # The last known version travels with retained bytes across a scan gap.
@@ -175,10 +201,20 @@ class TransferRetention:
                 version = snapshot.source if snapshot is not None else None
             else:
                 version = SourceVersion.of(before)
-            if (version is not None and version != SourceVersion.of(after)) or (
+            if version is not None and version.members is not None:
+                if not after.is_dir or version.members != stream_root_fingerprint(after):
+                    changed.replaced.add(key)
+            elif (version is not None and version != SourceVersion.of(after)) or (
                     before is not None and after.is_dir and before != after):
-                changed.add(key)
+                changed.replaced.add(key)
         return changed
+
+    def remember_missing(self, missing: Mapping[str, str]) -> None:
+        for key, digest in missing.items():
+            for store in (self.recent, self.stopped):
+                row = store.get(key)
+                if row is not None and row.source is not None:
+                    store[key] = replace(row, source=row.source._replace(members=digest))
 
     def discard_roots(self, roots: AbstractSet[str]) -> bool:
         if not roots:

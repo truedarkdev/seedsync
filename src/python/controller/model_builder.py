@@ -66,6 +66,7 @@ from .input_arbitration_witness import (
     InputArbitrationWitness, InputWitnessSources, InputWitnessTelemetry,
 )
 from .lifecycle_publication_trace import LifecyclePublicationTrace
+from .lftp_status_intake import PendingMeasurement
 from .live_progress_projection import LiveProgressSources, known_roots
 from .local_library_inventory import LocalInventory, LocalLibraryInventory
 from .local_render_sources import LocalRenderSources, StagePlacementProof, _LocalScanAuthority, _LocalScanScope, normalize_scan_authority
@@ -104,7 +105,7 @@ from .split_root_progress import (
 from .startup_folder_progress import StartupFolderProgresses
 from .startup_resume import SavedFolderQueueStatus
 from .transfer_retention import (
-    TransferRetention, local_transfer_snapshot_is_caught_up, read_transfer_state, stopped_stage_transfer, trusted_final_leaf_bytes,
+    SourceChanges, TransferRetention, local_transfer_snapshot_is_caught_up, read_transfer_state, stopped_stage_transfer, trusted_final_leaf_bytes,
 )
 from .validate import ValidateStatus
 
@@ -135,7 +136,7 @@ class _AuthoritativePairBuild:
     unknown_local_path_pair_ids: set[Optional[str]]
     downloaded_timestamp_overlay_generation: int
     invalidation_tokens: frozenset[int] = frozenset()
-    replaced_sources: set[str] = field(default_factory=set)
+    source_changes: SourceChanges = field(default_factory=SourceChanges)
     model: Optional[Model] = None
     staging_collision_coverage: dict[str, bool] = field(default_factory=dict)
     recent_live_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot] = field(default_factory=dict)
@@ -1619,8 +1620,8 @@ class ModelBuilder:
             next_remote_files = self.__bucket_files(remote_files)
             # Invalidate the cache
             if next_remote_files != self.__remote_files_by_pair:
-                for pair, current in next_remote_files.items():
-                    self.__discard_progress(self.__replaced_sources(pair, current))
+                for pair in self.__remote_files_by_pair.keys() | next_remote_files.keys():
+                    self.__replace_progress_sources(self.__source_changes(pair, next_remote_files.get(pair, {})))
                 self.__remote_files_by_pair = next_remote_files
                 self.__mirror_final_credit.forget_missing(self.__local_file, self.__remote_file)
                 # Unchanged scanner roots retain their admitted object. A
@@ -1660,13 +1661,24 @@ class ModelBuilder:
         partial.__render_trace = self.__render_trace.fork(partial.logger)
         return partial
 
+    def __progress_scope(self, roots: set[str]) -> set[str]:
+        """Include only separately owned jobs nested beneath the selected roots."""
+        if not self.__current_child_ownership:
+            return roots
+        scope = roots.copy()
+        for key in self.__current_child_ownership:
+            path, pair = completion_file_path(key)
+            if path and ModelFile.build_file_id(path.split("/")[0], pair) in roots:
+                scope.add(key)
+        return scope
+
     def __copy_partial_projection_inputs(
             self, partial: "ModelBuilder", root_ids: Set[str], unknown_local_path_pair_ids: Set[Optional[str]],
             *, status_pair_ids: Optional[Set[Optional[str]]] = None,
     ) -> None:
         """Bind retained counters and lifecycle inputs after selecting source roots."""
         partial.__mirror_final_credit = self.__mirror_final_credit.copy_for_roots(root_ids)
-        partial.__transfer_retention = self.__transfer_retention.copy_for_roots(root_ids)
+        partial.__transfer_retention = self.__transfer_retention.copy_for_roots(self.__progress_scope(root_ids))
         partial.__pget_display.floors = {
             file_id: floor for file_id, floor in self.__pget_display.floors.items()
             if file_id in root_ids
@@ -1744,7 +1756,7 @@ class ModelBuilder:
             partial, selected_file_ids, unknown_local_path_pair_ids, status_pair_ids=selected_pair_ids,
         )
         for pair, current in partial.__remote_files_by_pair.items():
-            partial.__discard_progress(self.__replaced_sources(pair, current))
+            partial.__replace_progress_sources(self.__source_changes(pair, current, complete=False))
         self.__stage_checkpoint_invalidations(partial)
         return partial.build_model(diagnostic_target_root_ids=diagnostic_target_root_ids)
 
@@ -1757,10 +1769,23 @@ class ModelBuilder:
             return dict(standing.get(pair_id, {}))
         return ModelBuilder.__bucket_files(file for file in files if file.path_pair_id == pair_id).get(pair_id, {})
 
-    def __replaced_sources(self, pair: str | None, incoming: Mapping[str, SystemFile]) -> set[str]:
-        return self.__transfer_retention.replaced_sources(
-            self.__remote_files_by_pair.get(pair, {}), incoming, self.__pget_display.floors.keys(),
+    def __source_changes(
+            self, pair: str | None, incoming: Mapping[str, SystemFile], *, complete: bool = True,
+    ) -> SourceChanges:
+        return self.__transfer_retention.source_changes(
+            self.__remote_files_by_pair.get(pair, {}), incoming, self.__pget_display.floors.keys(), complete=complete,
         )
+
+    def __replace_progress_sources(self, changes: SourceChanges) -> None:
+        self.__transfer_retention.remember_missing(changes.missing)
+        for key in changes.replaced:
+            status = self.__lftp_statuses.get(key)
+            prior = self.__transfer_retention.recent.get(key) or self.__transfer_retention.stopped.get(key)
+            if (prior is not None and status is not None and status.state == LftpJobStatus.State.RUNNING
+                    and snapshot_matches_job(prior, status.id, status.type.value)
+                    and prior.measurement is status.total_transfer_state):
+                self.__lftp_statuses[key] = PendingMeasurement(status)
+        self.__discard_progress(changes.replaced)
 
     def __discard_progress(self, roots: set[str]) -> bool:
         removed = self.__transfer_retention.discard_roots(roots)
@@ -1777,7 +1802,7 @@ class ModelBuilder:
             pair_id, dict(self.__local_files_by_pair.get(pair_id, {})),
             dict(self.__remote_files_by_pair.get(pair_id, {})), local_files, remote_files,
             unknown_local_ids, self.__downloaded_timestamp_overlay_generation, invalidation_tokens,
-            replaced_sources=self.__replaced_sources(pair_id, remote_files),
+            source_changes=self.__source_changes(pair_id, remote_files),
         )
 
     def build_authoritative_pair_roots(
@@ -1825,7 +1850,7 @@ class ModelBuilder:
             invalidation_tokens=frozenset(self.__invalidations.tokens),
         )
 
-        partial.__discard_progress(pair_build.replaced_sources)
+        partial.__replace_progress_sources(pair_build.source_changes)
 
         def render(staged: _AuthoritativePairBuild) -> None:
             staged.model = partial.build_model(
@@ -1900,7 +1925,8 @@ class ModelBuilder:
         selected_root_ids.update(pair_build.local_files)
         selected_root_ids.update(pair_build.remote_files)
         self.__transfer_retention.adopt(
-            selected_root_ids, pair_build.recent_live_transfer_snapshots, pair_build.retained_stopped_transfer_snapshots,
+            self.__progress_scope(selected_root_ids), pair_build.recent_live_transfer_snapshots,
+            pair_build.retained_stopped_transfer_snapshots,
         )
         self.__cached_staging_collision_coverage = {
             file_id: complete for file_id, complete in self.__cached_staging_collision_coverage.items()
@@ -1909,22 +1935,7 @@ class ModelBuilder:
         self.__lifecycle.unknown_pairs = set(pair_build.unknown_local_path_pair_ids)
         consumed_tokens = set(pair_build.invalidation_tokens)
         consumed_tokens.update(applied_invalidation_tokens or set())
-        for token in consumed_tokens:
-            self.__invalidations.tokens.pop(token, None)
-        self.__invalidations.reasons = {
-            reason for reason, _ in self.__invalidations.tokens.values()
-        }
-        self.__invalidations.status_touched = set().union(*(
-            file_ids or set()
-            for reason, file_ids in self.__invalidations.tokens.values()
-            if reason == MODEL_BUILDER_INVALIDATION_LFTP_STATUSES
-        )) if self.__invalidations.tokens else set()
-        self.__invalidations.active_touched = set().union(*(
-            file_ids or set()
-            for reason, file_ids in self.__invalidations.tokens.values()
-            if reason == MODEL_BUILDER_INVALIDATION_ACTIVE_FILES
-        )) if self.__invalidations.tokens else set()
-        self.__invalidations.status_regressed.intersection_update(self.__invalidations.status_touched)
+        self.__invalidations.consume(consumed_tokens)
         self.__cached_model = applied_model if not self.__invalidations.tokens else None
         self.__invalidations.blocked_active.difference_update(
             selected_root_ids.difference(self.__invalidations.active_touched),
@@ -1932,9 +1943,6 @@ class ModelBuilder:
         self.__invalidations.structural_blocked_active.difference_update(
             selected_root_ids.difference(self.__invalidations.active_touched),
         )
-        self.__invalidations.selector_failure = None
-        self.__invalidations.missing_status_match = None
-
 
     def commit_authoritative_pair_sources_for_full_rebuild(
             self, pair_build: _AuthoritativePairBuild,
@@ -2030,7 +2038,7 @@ class ModelBuilder:
         for local_file in pair_build.local_files.values():
             self.__visibility.adjust_local(local_file, pair_id, 1)
         self.__local_sources.replace_pair(pair_id, pair_build.local_files)
-        self.__discard_progress(pair_build.replaced_sources)
+        self.__replace_progress_sources(pair_build.source_changes)
         if pair_build.remote_files:
             self.__remote_files_by_pair[pair_id] = dict(pair_build.remote_files)
         else:
@@ -2351,7 +2359,8 @@ class ModelBuilder:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES, {file_id})
 
     def confirm_startup_folder_progress(self, file_id: str, status: LftpJobStatus) -> None:
-        self.__startup_progress.confirm_job(file_id, status)
+        if self.__startup_progress.confirm_job(file_id, status):
+            self.__transfer_retention.revoked.pop(file_id, None)
 
     def clear_startup_folder_progress(self, file_id: str) -> None:
         if self.__startup_progress.discard(file_id):
@@ -2383,7 +2392,7 @@ class ModelBuilder:
                 file_id for file_id, count in status_counts.items() if count > 1
             }
             self.__lftp_statuses = {
-                file.file_id: file for file in lftp_statuses
+                file.file_id: PendingMeasurement.accept(file, prev_lftp_statuses.get(file.file_id)) for file in lftp_statuses
                 if status_counts[file.file_id] == 1
             }
             self.__observe_startup_folder_jobs()
@@ -2615,6 +2624,8 @@ class ModelBuilder:
             status = self.__lftp_statuses.get(file_id)
             if status is not None and status.state == LftpJobStatus.State.RUNNING:
                 self.__transfer_retention.revoked[file_id] = (status.id, status.type.value)
+                if not isinstance(status, PendingMeasurement):
+                    self.__lftp_statuses[file_id] = PendingMeasurement(status)
         removed = self.__discard_progress(file_ids)
         for file_id in file_ids:
             self.clear_startup_folder_progress(file_id)
@@ -3027,7 +3038,7 @@ class ModelBuilder:
     ) -> bool:
         """Validate a staged delta before it can mutate the live Model."""
         # Reusing a path or job number cannot authorize an older render.
-        if partial_build.input_revision != self.__invalidations.next_token:
+        if not self.__invalidations.current_for(partial_build.input_revision, root_file_ids):
             return False
         return self.active_transfer_delta_file_ids(known_root_file_ids) == set(root_file_ids) and \
             partial_build.model.get_file_ids() == set(root_file_ids) and \
@@ -3041,20 +3052,16 @@ class ModelBuilder:
     ) -> None:
         """Commit staged transfer floors after an authorized live publication."""
         self.__transfer_retention.adopt(
-            root_file_ids, partial_build.recent_live_transfer_snapshots, partial_build.retained_stopped_transfer_snapshots,
+            self.__progress_scope(root_file_ids), partial_build.recent_live_transfer_snapshots,
+            partial_build.retained_stopped_transfer_snapshots,
         )
-        self.__cached_model = applied_model
-        self.__invalidations.reasons.clear()
-        self.__invalidations.tokens.clear()
-        self.__invalidations.status_touched.clear()
-        self.__invalidations.active_touched.clear()
-        self.__invalidations.strict_progress.clear()
-        self.__invalidations.deferred_active.clear()
-        self.__invalidations.blocked_active.difference_update(root_file_ids)
-        self.__invalidations.structural_blocked_active.difference_update(root_file_ids)
-        self.__invalidations.status_regressed.clear()
-        self.__invalidations.selector_failure = None
-        self.__invalidations.missing_status_match = None
+        changes = self.__invalidations
+        changes.consume({token for token in changes.tokens if token <= partial_build.input_revision})
+        self.__cached_model = applied_model if not changes.tokens else None
+        changes.strict_progress.difference_update(root_file_ids)
+        changes.deferred_active.difference_update(root_file_ids)
+        changes.blocked_active.difference_update(root_file_ids)
+        changes.structural_blocked_active.difference_update(root_file_ids)
 
     def __begin_input_witness(self, target_ids: object = None) -> InputArbitrationWitness | None:
         if not self.__render_trace.lifecycle_enabled("scan.authority", "info"):

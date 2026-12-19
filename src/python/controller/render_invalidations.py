@@ -112,6 +112,36 @@ class RenderInvalidations:
         )
         return token
 
+    def current_for(self, revision: int, roots: Set[str]) -> bool:
+        """Only a provably disjoint progress update may cross a prepared render."""
+        if revision == self.next_token:
+            return True
+        for token in range(revision + 1, self.next_token + 1):
+            event = self.tokens.get(token)
+            if event is None or event[0] != MODEL_BUILDER_INVALIDATION_LFTP_STATUSES or not event[1]:
+                return False
+            for key in event[1]:
+                path, pair = completion_file_path(key)
+                if (not path or key in roots or ModelFile.build_file_id(path.split("/")[0], pair) in roots):
+                    return False
+        return True
+
+    def consume(self, consumed: Set[int]) -> None:
+        for token in consumed:
+            self.tokens.pop(token, None)
+        self.reasons.clear()
+        self.status_touched.clear()
+        self.active_touched.clear()
+        for reason, ids in self.tokens.values():
+            self.reasons.add(reason)
+            if ids and reason == MODEL_BUILDER_INVALIDATION_LFTP_STATUSES:
+                self.status_touched.update(ids)
+            if ids and reason == MODEL_BUILDER_INVALIDATION_ACTIVE_FILES:
+                self.active_touched.update(ids)
+        self.status_regressed.intersection_update(self.status_touched)
+        self.selector_failure = None
+        self.missing_status_match = None
+
     def diagnostics(
             self, root_file_ids: Optional[Set[str]] = None,
             status_missing_provenance: Optional[dict[str, object]] = None, *,

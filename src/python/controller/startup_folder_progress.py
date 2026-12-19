@@ -72,11 +72,13 @@ class StartupFolderProgresses:
                 )
         return gone
 
-    def confirm_job(self, file_id: str, status: LftpJobStatus) -> None:
+    def confirm_job(self, file_id: str, status: LftpJobStatus) -> bool:
         progress = self.entries.get(file_id)
         if progress is not None and progress.job_id is None and status.file_id == file_id and \
                 status.type == LftpJobStatus.Type.MIRROR and status.state == LftpJobStatus.State.RUNNING:
             self.entries[file_id] = replace(progress, job_id=status.id)
+            return True
+        return False
 
     def discard(self, file_id: str) -> bool:
         return self.entries.pop(file_id, None) is not None

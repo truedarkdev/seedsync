@@ -27,6 +27,24 @@ _FIRST_ACTIVE_RETRY = timedelta(seconds=5)
 _REPEATED_ACTIVE_RETRY = timedelta(seconds=10)
 
 
+class PendingMeasurement(LftpJobStatus):
+    """Keep the job visible while waiting for a sample for its new source."""
+
+    __slots__ = ("_previous",)
+
+    def __init__(self, row: LftpJobStatus):
+        super().__init__(row.id, row.type, row.state, row.name, "", row.remote_path, row.local_path)
+        self.path_pair_id, self.path_pair_name = row.path_pair_id, row.path_pair_name
+        self._previous = row.total_transfer_state
+
+    @staticmethod
+    def accept(row: LftpJobStatus, prior: LftpJobStatus | None) -> LftpJobStatus:
+        if (isinstance(prior, PendingMeasurement) and row.id == prior.id and row.type == prior.type
+                and row.state == prior.state and row.total_transfer_state is prior._previous):
+            return prior
+        return row
+
+
 class LftpStatusPollRequest(NamedTuple):
     due: bool
     reason: _PollReason

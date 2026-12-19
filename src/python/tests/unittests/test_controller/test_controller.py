@@ -8174,7 +8174,7 @@ class TestController(unittest.TestCase):
 
     @patch("controller.candidate_diff.ModelDiffUtil.diff_models")
     def test_pending_completion_listener_never_publishes_incomplete_candidate_after_local_only(self, diff_models):
-        """Local Only 100% reaches its terminal handoff without a lower listener row."""
+        """An active 100% row with pending metadata reaches handoff without a lower listener row."""
         completion_entry = ("movie.mkv", "movies", "Movies")
         completion_file_id = ModelFile.build_file_id("movie.mkv", "movies")
 
@@ -8190,7 +8190,7 @@ class TestController(unittest.TestCase):
         current_model = Model()
         current_model.set_base_logger(self.controller.logger)
         current_model.add_file(local_only)
-        self.assertEqual("local_only", Controller._model_record_visible_state(local_only))
+        self.assertEqual("downloading", Controller._model_record_visible_state(local_only))
 
         incomplete = ModelFile("movie.mkv", False)
         incomplete.path_pair_id = "movies"

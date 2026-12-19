@@ -1,9 +1,10 @@
 # Copyright 2017, Inderpreet Singh, All rights reserved.
 
 from enum import Enum
-from typing import List, NamedTuple, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from model import ModelFile
+from model.transfer import TransferCounters
 
 
 class LftpJobStatus:
@@ -19,20 +20,7 @@ class LftpJobStatus:
         QUEUED = 0
         RUNNING = 1
 
-    class TransferState(NamedTuple):
-        """
-        State of transfer for a file or entire download
-          size_local: size in bytes that have been downloaded
-          size_remote: size in bytes on the remote server (may not be available)
-          percent_local: percent of bytes that have been downloaded (0-100)
-          speed: transfer speed in bytes per second
-          eta: est. remaining transfer time in seconds
-        """
-        size_local: int | None
-        size_remote: int | None
-        percent_local: int | None
-        speed: int | None
-        eta: int | None
+    TransferState = TransferCounters
 
     def __init__(self,
                  job_id: int,

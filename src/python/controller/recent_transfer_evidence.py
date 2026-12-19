@@ -256,7 +256,7 @@ class RecentTransferEvidence(MutableMapping[str, _Snapshot]):
                 source = prior.source
         snapshot = _Snapshot(
             root_file_id, state.size_local, normalize_download_progress(state.percent_local), state.speed, state.eta,
-            job_id, job_type, subset_local, raw.size_remote if raw is not None else None, time.monotonic_ns(), source,
+            job_id, job_type, subset_local, raw.size_remote if raw is not None else None, time.monotonic_ns(), source, raw,
         )
         self[file_id] = snapshot
         return snapshot

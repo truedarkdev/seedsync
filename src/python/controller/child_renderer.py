@@ -16,7 +16,7 @@ from .file_state_policy import LeafCompletion, has_authoritative_root_bytes, is_
 from .input_arbitration_witness import InputArbitrationWitness, RootInputWitness
 from .model_row_projection import _RenderedTransfer, apply_path_pair_metadata, fill_model_file, is_stoppable_model_file
 from .recent_transfer_evidence import RecentTransferReuse, snapshot_root_aliases
-from .retained_transfer_progress import LiveTransferObservation, _RecentLiveTransferSnapshot, _TransferState
+from .retained_transfer_progress import LiveTransferObservation, SourceVersion, _RecentLiveTransferSnapshot, _TransferState
 from .transfer_retention import StopSource, TransferRetention, read_transfer_state, resolve_transfer_root_id
 
 
@@ -88,6 +88,7 @@ class ChildTransfers:
                 file_id, live_observation.file_id, transfer, live_observation.raw,
                 live_observation.status.id, live_observation.status.type.value,
                 self.retention.revoked, merge_matching_subset_floor=True, resolve_root_alias=False,
+                source=SourceVersion.of(remote) if remote is not None else None,
             )
             if snapshot is not None:
                 self.promote_live(file_id, live_observation.file_id, snapshot, live_observation.raw)
