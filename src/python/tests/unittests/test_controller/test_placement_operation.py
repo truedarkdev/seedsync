@@ -6,7 +6,8 @@ from unittest.mock import Mock
 import pytest
 
 from controller import Controller, ControllerPersist, private_observation
-from controller.placement_completion import PlacementOperation, PlacementOutcome
+from controller.placement_completion import PlacementCompletion, PlacementOperation, PlacementOutcome
+from model import ModelFile
 from tests.unittests.test_controller.test_private_copy_controller_isolation import _fixture_controller
 
 
@@ -72,3 +73,36 @@ def test_stage_observers_cannot_decide_custody(tmp_path, monkeypatch, failure, c
     if failure == "enabled":
         observer.observe_paths.assert_called_once_with(str(src), str(dst))
         observer.finish.assert_called_once_with(result)
+
+
+@pytest.mark.parametrize("observer", ["disabled", "enabled", "marker", "arbitration"])
+@pytest.mark.parametrize("published", [True, False])
+def test_command_publication_keeps_one_scoped_retry_budget(tmp_path, observer, published):
+    controller = _fixture_controller(tmp_path)
+    commands = controller._command_completions()
+    file = ModelFile("leaf", False)
+    file.path_pair_id = "pair"
+    selected, peer = file.file_id, ModelFile.build_file_id("leaf", "other")
+    commands.persist.move_failure_counts.update({selected: commands.failure_limit, peer: commands.failure_limit})
+    commands.retries.deferred.update((selected, peer))
+    marker, arbitration = Mock(), Mock()
+    effects = replace(commands.effects, observe_completion=marker)
+    commands = replace(commands, effects=effects)
+    if observer == "marker":
+        marker.side_effect = RuntimeError()
+    if observer == "arbitration":
+        arbitration.side_effect = RuntimeError()
+    commands.builder.record_lifecycle_completion_arbitration = None if observer == "disabled" else arbitration
+    failed = commands.builder.set_move_failed_files = Mock()
+    completion = PlacementCompletion.retry(published=published, already_final=not published)
+    commands.clear_retry(selected)
+    PlacementOperation(commands.persist, selected).commit(completion.marker)
+    commands.publish_placement(file, completion)
+    assert commands.retries.deferred == {peer}
+    assert commands.persist.move_failure_counts == {peer: commands.failure_limit}
+    assert commands.persist.downloaded_file_names == {selected}
+    assert (selected in commands.persist.final_move_succeeded_file_names) is published
+    failed.assert_called_with({peer})
+    if observer == "enabled":
+        marker.assert_called_once()
+        arbitration.assert_called_once()

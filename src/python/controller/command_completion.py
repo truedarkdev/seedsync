@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
@@ -109,9 +110,7 @@ class CommandCompletions:
 
     def clear_retry(self, file_id: str, *, clear_failure_marker: bool = True) -> None:
         """Retire the retry state for one completed canonical file."""
-        if clear_failure_marker:
-            self.persist.move_failure_counts.pop(file_id, None)
-        self.retries.reset(file_id)
+        self.retries.reset(file_id, self.persist.move_failure_counts if clear_failure_marker else None)
 
     def publish_placement(
             self, file: ModelFile, completion: PlacementCompletion,
@@ -119,10 +118,11 @@ class CommandCompletions:
         if completion.history is PlacementHistory.PROJECT:
             self.builder.set_downloaded_timestamps(self.persist.downloaded_timestamps)
         if file.parent is None:
-            self.effects.observe_completion(
-                file.file_id, "downloaded_marker_added",
-                {"marker_mutation": "inserted", "captured_monotonic_ns": time.monotonic_ns()},
-            )
+            with suppress(Exception):
+                self.effects.observe_completion(
+                    file.file_id, "downloaded_marker_added",
+                    {"marker_mutation": "inserted", "captured_monotonic_ns": time.monotonic_ns()},
+                )
         if completion.published:
             self.visibility.awaiting_scan.add(file.file_id)
             if completion.request_scans:
@@ -138,19 +138,12 @@ class CommandCompletions:
         self.progress.clear_completed_presentation(file.file_id)
         self.builder.set_downloaded_files(self.persist.downloaded_file_names)
         self.effects.publish_visibility()
-        record_completion_arbitration = getattr(
-            self.builder, "record_lifecycle_completion_arbitration", None,
-        )
-        if callable(record_completion_arbitration):
-            record_completion_arbitration(
-                file.file_id,
-                "completed" if completion.published else "already_completed",
+        with suppress(Exception):
+            self.builder.record_lifecycle_completion_arbitration(
+                file.file_id, "completed" if completion.published else "already_completed",
                 file.file_id in self.visibility.published,
             )
-        self.builder.set_move_failed_files({
-            file_id for file_id, count in self.persist.move_failure_counts.items()
-            if count >= self.failure_limit
-        })
+        self.builder.set_move_failed_files(self.retries.exhausted(self.persist.move_failure_counts, self.failure_limit))
         if completion.rescan_local:
             stage_publication.request_final_move_scan(
                 self.scanner, file.path_pair_id, self.logger, caller="manual_move_retry",
@@ -183,10 +176,7 @@ class CommandCompletions:
         self.persist.final_move_succeeded_file_names.discard(file_id)
         self.visibility.revoke(file_id)
         self.effects.publish_visibility()
-        self.builder.set_move_failed_files({
-            failed_file_id for failed_file_id, count in self.persist.move_failure_counts.items()
-            if count >= self.failure_limit
-        })
+        self.builder.set_move_failed_files(self.retries.exhausted(self.persist.move_failure_counts, self.failure_limit))
         self.starts.reset_after_local_delete(file_id, path_pair_id)
         if isinstance(file_name, str):
             self.clear_absent_resume_binding(file_id, file_name, path_pair_id)

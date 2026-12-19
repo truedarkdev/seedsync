@@ -263,7 +263,9 @@ def test_settled_merge_cleanup_distinguishes_retry_from_an_obsolete_parent(monke
             raise OSError(errors.pop(), "test cleanup error")
 
     monkeypatch.setattr(MergedDirectorySync, "sync_stage_parent", sync)
-    wake = lambda: seen.append("scan")
+    def wake():
+        seen.append("scan")
+
     if code == errno.EIO:
         with pytest.raises(OSError, match="test cleanup error"):
             _sync_stage_after_settlement(receipt, wake)

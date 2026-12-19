@@ -7,7 +7,7 @@ from datetime import datetime
 from enum import Enum, auto
 import os
 import stat
-from typing import NamedTuple, TYPE_CHECKING
+from typing import Callable, NamedTuple, TYPE_CHECKING
 
 from common import Constants
 from system import SystemFile
@@ -211,15 +211,32 @@ class PlacementOperation:
             self.persist.resume_source_identities.pop(self.file_id, None)
         return self.commit(DownloadCompletion.PLACED if outcome.placed else DownloadCompletion.LOCAL)
 
-    def commit(self, marker: DownloadCompletion, *, child: bool = False) -> bool:
+    def commit(self, marker: DownloadCompletion) -> bool:
+        if marker is not DownloadCompletion.LOCAL:
+            self.persist.resume_source_identities.pop(self.file_id, None)
+        return self._record(marker)
+
+    def offer_publication(
+            self, is_current: Callable[[], bool], *, directory: bool, record: bool,
+    ) -> ProvisionalPlacement:
+        """Keep the original resume grant until this exact handoff confirms."""
+        persist, key = self.persist, self.file_id
+        provisional = ProvisionalPlacement(
+            self, is_current, record and key not in persist.final_move_succeeded_file_names,
+            record and not directory and key not in persist.downloaded_file_names,
+            persist.resume_source_identities.get(key) if directory and record else None,
+        )
+        if record:
+            self._record(DownloadCompletion.PLACED)
+        return provisional
+
+    def _record(self, marker: DownloadCompletion) -> bool:
         """Return whether this transaction inserted the downloaded marker."""
         persist, key = self.persist, self.file_id
         if marker is DownloadCompletion.PLACED:
             persist.final_move_succeeded_file_names.add(key)
         elif marker is DownloadCompletion.LOCAL:
             persist.final_move_succeeded_file_names.discard(key)
-        if not child and marker is not DownloadCompletion.LOCAL:
-            persist.resume_source_identities.pop(key, None)
         inserted = key not in persist.downloaded_file_names
         persist.downloaded_file_names.add(key)
         return inserted
@@ -234,7 +251,33 @@ class PlacementOperation:
             return False
         retries.discard(self.file_id)
         marker = DownloadCompletion.PLACED if outcome.published else DownloadCompletion.ALREADY_PLACED
-        self.commit(marker, child=True)
+        self._record(marker)
         if outcome.published and resume is not None:
             resumes.consume(self.file_id, resume)
         return True
+
+
+@dataclass(frozen=True, slots=True)
+class ProvisionalPlacement:
+    operation: PlacementOperation
+    is_current: Callable[[], bool]
+    added_final: bool
+    added_download: bool
+    resume: tuple[int, int] | None
+
+    def confirm(self) -> bool:
+        if not self.is_current():
+            return False
+        identities = self.operation.persist.resume_source_identities
+        key = self.operation.file_id
+        if self.resume is not None and identities.get(key) is self.resume:
+            identities.pop(key)
+        return True
+
+    def revoke(self, persist: ControllerPersist) -> None:
+        if persist is not self.operation.persist:
+            return
+        if self.added_final:
+            persist.final_move_succeeded_file_names.discard(self.operation.file_id)
+        if self.added_download:
+            persist.downloaded_file_names.discard(self.operation.file_id)

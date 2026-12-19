@@ -703,6 +703,35 @@ def test_native_settlement_rolls_back_only_the_exact_unconfirmed_handoff(tmp_pat
     assert persist.downloaded_file_names == ({untouched} if provisional and not confirmed else {untouched, selected})
 
 
+@pytest.mark.parametrize("case", ["revoked", "confirmed", "superseded", "already-recorded", "consumed"])
+def test_provisional_directory_retires_only_the_confirmed_resume_identity(tmp_path, case):
+    scope = NativeChildScope("pair", "folder")
+    runtime = NativeChildRuntime(str(tmp_path / "settings.cfg"), "/remote", str(tmp_path / "stage"), str(tmp_path / "final"))
+    attempt = NativeChildAttempt(scope, NativeChildPlacement(runtime.binding(scope)))
+    persist, key = ControllerPersist(), scope.file_id
+    original = (100, 1)
+    persist.resume_source_identities[key] = original
+    if case == "already-recorded":
+        persist.final_move_succeeded_file_names.add(key)
+    attempt.offer_projection(persist, lambda: case != "revoked", record_markers=case != "already-recorded")
+    assert persist.resume_source_identities[key] == original
+    if case == "superseded":
+        persist.resume_source_identities[key] = (200, 2)
+    if case == "consumed":
+        persist.resume_source_identities.pop(key)
+    if case == "revoked":
+        assert not attempt.confirm_projection()
+        attempt.revoke_unconfirmed_projection(persist)
+        assert key not in persist.final_move_succeeded_file_names
+    else:
+        assert attempt.confirm_projection()
+        assert key in persist.final_move_succeeded_file_names
+    if case in ("confirmed", "consumed"):
+        assert key not in persist.resume_source_identities
+    else:
+        assert persist.resume_source_identities[key] == ((200, 2) if case == "superseded" else original)
+
+
 def test_retry_retains_ownership_and_reports_the_first_custody_failure(tmp_path, caplog):
     attempt = _recovery_attempt(tmp_path)
     recovery = NativeChildRecovery[ChildPlacementAuthority]()

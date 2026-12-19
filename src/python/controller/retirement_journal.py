@@ -26,7 +26,7 @@ from .storage_geometry import linux_mountinfo_roots, path_is_within
 class RegularRetirementTracker(Protocol):
     def mutated(self) -> None: ...
 
-    def capture_regular_destination(self, path: str, identity: list[int]) -> None: ...
+    def capture_regular_destination(self, path: str, identity: list[int], /) -> None: ...
 
 
 class RetirementRoot(TypedDict):
@@ -76,13 +76,13 @@ def marker_path(config_path: Optional[str], file_id: str, src: str) -> str:
 
 def placement_context(
         file_id: str, remote: str | None, source: str, final: str, roots: tuple[str, str],
-) -> list:
+) -> list[object]:
     return [file_id, remote, os.path.realpath(source), os.path.realpath(final),
             [os.path.abspath(root) for root in roots]]
 
 
 def placement_journal(config: str | None, file_id: str, remote: str | None,
-                      source: str, final: str, roots: tuple[str, str]) -> tuple[str, list]:
+                      source: str, final: str, roots: tuple[str, str]) -> tuple[str, list[object]]:
     return marker_path(config, file_id, source), placement_context(file_id, remote, source, final, roots)
 
 

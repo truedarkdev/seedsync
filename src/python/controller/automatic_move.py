@@ -11,7 +11,7 @@ from typing import AbstractSet, Callable, Iterator, NamedTuple, TYPE_CHECKING
 from model import ModelError, ModelFile
 
 from .pending_completion_proof import CompletionRoute
-from .placement_completion import MoveFromStagingResult, PlacementOperation, PlacementOutcome as AutomaticMoveOutcome
+from .placement_completion import PlacementOperation, PlacementOutcome as AutomaticMoveOutcome
 
 if TYPE_CHECKING:
     from .completion_retirement import CompletionEntry
@@ -27,7 +27,8 @@ class MoveReservationDenial(Enum):
 
 
 class MoveExecution(NamedTuple):
-    result: MoveFromStagingResult | None
+    # Compatibility publishers may return an unknown value. Only resolve() interprets it.
+    result: object | None
     lifecycle_current: bool = True
 
 
@@ -62,11 +63,10 @@ class AutomaticMoveMarkers:
         self.retries.reset(file_id)
 
     def failed_files(self) -> set[str]:
-        return {file_id for file_id, count in self.persist.move_failure_counts.items() if count >= self.failure_limit}
+        return self.retries.exhausted(self.persist.move_failure_counts, self.failure_limit)
 
     def clear_retry(self, file_id: str) -> set[str]:
-        self.persist.move_failure_counts.pop(file_id, None)
-        self.retries.reset(file_id)
+        self.retries.reset(file_id, self.persist.move_failure_counts)
         return self.failed_files()
 
     def complete(self, file_id: str, outcome: AutomaticMoveOutcome) -> bool:
