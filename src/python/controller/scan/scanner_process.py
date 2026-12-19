@@ -27,7 +27,7 @@ from ..process_wake import queue_busy
 
 from .contract import IScanner, ScannerError as ScannerError, ScannerResult, ScanProgressCallback as ScanProgressCallback
 from .execution import execute_scan
-from .schedule import ScanSchedule
+from .schedule import ScanSchedule, StartupOrder
 from .producer_trace import (
     BreadcrumbEmitter as _BreadcrumbEmitter, build_root_shape_details, record_root_shape_breadcrumb,
     record_scan_breadcrumb as _record_scan_breadcrumb, scanner_side as _scanner_side,
@@ -373,6 +373,7 @@ class ScannerProcess:
         bind_schedule = getattr(type(scanner), "bind_schedule", None)
         if not recycle_scan_worker and callable(bind_schedule):
             bind_schedule(scanner, self.__scan_target_queue)
+        self.__startup_order: StartupOrder | None = None
         self.__parallel_startup: frozenset[str] = frozenset()
         if recycle_scan_worker:
             startup = getattr(type(scanner), "startup_parallel_pairs", None)
@@ -570,6 +571,28 @@ class ScannerProcess:
             self.__record_scan_started(scope, flow_id)
         return started, flow_id, scope
 
+    def __bind_startup_order(self, generation: int, targets: set[str] | None) -> None:
+        if generation != 1 or targets is not None or len(self.__parallel_startup) <= 4:
+            return
+        setter = getattr(self.__scanner, "set_startup_order", None)
+        if not callable(setter):
+            self.__parallel_startup = frozenset()
+            return
+        try:
+            order = StartupOrder(self.__parallel_startup)
+        except (OSError, ValueError):
+            # Shared storage is an optimization. Fall back to the existing
+            # targeted-interrupt route if the worker cannot receive hints.
+            self.__parallel_startup = frozenset()
+            return
+        setter(order)
+        self.__startup_order = order
+
+    def __release_startup_order(self) -> None:
+        if self.__startup_order is not None:
+            self.__startup_order = None
+            getattr(self.__scanner, "set_startup_order")(None)
+
     def __run_recycled_scan(self) -> None:
         if self.__scan_worker is not None:
             self.__poll_scan_worker()
@@ -590,6 +613,7 @@ class ScannerProcess:
         with self.__scan_admission_lock:
             generation = self.__admit_scan_generation_locked(scan_target_path_pair_ids)
             try:
+                self.__bind_startup_order(generation, scan_target_path_pair_ids)
                 self.__apply_pending_accepted_root_fingerprints()
                 worker = _create_scanner_worker(
                     self.__scanner, None, scan_target_path_pair_ids, send_connection,
@@ -604,6 +628,7 @@ class ScannerProcess:
                 # partial-start failure, and release both local pipe ends.
                 send_connection.close()
                 receive_connection.close()
+                self.__release_startup_order()
                 raise
             self.__scan_worker = worker
             self.__scan_worker_target_path_pair_ids = scan_target_path_pair_ids
@@ -853,6 +878,7 @@ class ScannerProcess:
         worker = self.__scan_worker
         connection = self.__scan_worker_control_connection
         self.__scan_worker = None
+        self.__release_startup_order()
         self.__scan_worker_control_connection = None
         self.__scan_worker_pending_status = None
         self.__scan_worker_started_at = None
@@ -1070,9 +1096,13 @@ class ScannerProcess:
         active = self.__scan_worker_target_path_pair_ids if self.__recycle_scan_worker else (
             self.__inline_scan_target_path_pair_ids if self.__inline_scan_active.is_set() else None
         )
-        if current_generation == 1 and self.__scan_worker is not None and active is None and self.__parallel_startup:
-            # Browser selection already has an independent slot. Keep initial peer
-            # observations alive. A Queue request still requires its own successor.
+        if (current_generation == 1 and active is None and self.__parallel_startup
+                and (self.__scan_worker is not None or self.__startup_order is not None)):
+            # Keep admitted peers alive. If all readers are busy, a waiting
+            # selection takes the next slot. Queue still gets a fresh successor.
+            order = self.__startup_order
+            if order is not None and not require_successor and path_pair_id in self.__parallel_startup:
+                order.prefer(path_pair_id)
             active = set(self.__parallel_startup)
         decision = schedule.prioritize(path_pair_id, active, successor=require_successor)
         if decision != "coalesced_active":

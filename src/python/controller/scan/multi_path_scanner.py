@@ -3,7 +3,7 @@
 import logging
 from typing import Callable, List, Optional
 
-from .schedule import ScanSchedule, run_bounded
+from .schedule import ScanSchedule, StartupOrder, run_bounded
 from .contract import IScanner, ScannerError, ScanProgressCallback
 from .local_scanner import LocalScanner
 from .remote_scanner import GenerationInstall, RemoteScanLease, RemoteScanner
@@ -124,7 +124,7 @@ class MultiPathLocalScanner(IScanner):
             scan_results = run_bounded(
                 scanners, scan_one, "local-scan",
                 priority=lambda remaining: self.__schedule.select_waiting(ids, remaining),
-                on_priority=record_priority,
+                on_priority=record_priority, reserve_local_slot=True,
             )
         finally:
             if self.__standalone:
@@ -195,6 +195,7 @@ class MultiPathRemoteScanner(IScanner):
         performance_diagnostics: Optional[PerformanceDiagnosticsCollector] = None,
     ):
         self.logger = logging.getLogger("MultiPathRemoteScanner")
+        self.__startup_order: StartupOrder | None = None
         self.__scanners = scanners
         self.__performance_diagnostics = performance_diagnostics
         self.__scan_target_path_pair_ids: Optional[set[str]] = None
@@ -310,6 +311,7 @@ class MultiPathRemoteScanner(IScanner):
                             shared = GenerationInstall()
                             scan_results = run_bounded(
                                 scanners, lambda scanner: scan_one(scanner, True, shared), "remote-startup",
+                                priority=lambda remaining: self.__preferred_index(scanners, remaining),
                             )
                         else:
                             scan_results = self.__run_scan_tasks(
@@ -353,15 +355,24 @@ class MultiPathRemoteScanner(IScanner):
             )
         return all_files
 
+    def set_startup_order(self, order: StartupOrder | None) -> None:
+        self.__startup_order = order
+
+    def __preferred_index(self, scanners: List[RemoteScanner], remaining: list[int]) -> int | None:
+        order = self.__startup_order
+        if order is None:
+            return None
+        return next((index for index in remaining if order.selected(scanners[index].path_pair_id)), None)
+
     @staticmethod
     def __compatible_startup(scanners: List[RemoteScanner]) -> bool:
-        if not 2 <= len(scanners) <= 4 or any(type(scanner) is not RemoteScanner for scanner in scanners):
+        if len(scanners) < 2 or any(type(scanner) is not RemoteScanner for scanner in scanners):
             return False
         key = scanners[0].startup_script_key()
         return key is not None and all(scanner.startup_script_key() == key for scanner in scanners)
 
     def startup_parallel_pairs(self) -> frozenset[str]:
-        """Only groups that fit in the startup pool can absorb browser priority."""
+        """Only a compatible startup may reorder reads without requesting another scan."""
         scanners = self.__scanners
         if not self.__compatible_startup(scanners) or self.__shared_generation_lease(scanners) is None:
             return frozenset()

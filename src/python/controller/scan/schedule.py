@@ -1,13 +1,31 @@
 """One coordinator's pending scan requests. No engine or controller calls under the lock."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, MutableSequence, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import suppress
+from multiprocessing import get_context
 from threading import Lock
-from typing import TypeVar
+from typing import TypeVar, cast
 
 _Engine = TypeVar("_Engine")
 _Result = TypeVar("_Result")
+
+
+class StartupOrder:
+    """One generation's hints. A late preference changes order only, never scan coverage."""
+
+    def __init__(self, pairs: frozenset[str]) -> None:
+        self._indices = {pair: index for index, pair in enumerate(sorted(pairs))}
+        # Each byte changes only from zero to one. No shared lock can be left
+        # behind by an interrupted worker. A reader racing a hint can simply
+        # choose the next ordinary pair, with the same authority and scope.
+        self._flags = cast(MutableSequence[int], get_context("spawn").RawArray("B", len(pairs)))
+
+    def prefer(self, pair: str) -> None:
+        self._flags[self._indices[pair]] = 1
+
+    def selected(self, pair: str | None) -> bool:
+        return pair is not None and pair in self._indices and bool(self._flags[self._indices[pair]])
 
 
 class ScanSchedule:
@@ -72,13 +90,13 @@ class ScanSchedule:
 def run_bounded(
         scanners: Sequence[_Engine], scan: Callable[[_Engine], _Result], name: str, *,
         priority: Callable[[list[int]], int | None] | None = None,
-        on_priority: Callable[[], None] | None = None,
+        on_priority: Callable[[], None] | None = None, reserve_local_slot: bool = False,
 ) -> list[_Result]:
     """Maintain four ordinary slots and optionally reserve a fifth for selected local work."""
     if not scanners:
         return []
     ordinary = min(4, len(scanners))
-    capacity = min(ordinary + int(priority is not None), len(scanners))
+    capacity = min(ordinary + int(reserve_local_slot), len(scanners))
     pending: dict[Future[_Result], int] = {}
     completed: dict[int, _Result] = {}
     remaining = list(range(len(scanners)))

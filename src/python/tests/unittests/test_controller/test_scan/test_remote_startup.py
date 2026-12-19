@@ -2,6 +2,9 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import partial
+from multiprocessing import get_context
+from time import monotonic
 import hashlib
 from threading import Event
 from unittest.mock import Mock
@@ -30,10 +33,10 @@ def members(tmp_path, monkeypatch, count=2, *, different=None):
     return scanners
 
 
-@pytest.mark.parametrize("count", [1, 2, 4, 5])
-def test_startup_pool_only_absorbs_priority_when_all_pairs_fit(tmp_path, monkeypatch, count):
+@pytest.mark.parametrize("count", [1, 2, 4, 5, 6])
+def test_startup_groups_above_the_worker_count_still_accept_priority(tmp_path, monkeypatch, count):
     scanner = MultiPathRemoteScanner(members(tmp_path, monkeypatch, count))
-    expected = frozenset(str(i) for i in range(count)) if 2 <= count <= 4 else frozenset()
+    expected = frozenset(str(i) for i in range(count)) if 2 <= count else frozenset()
     assert scanner.startup_parallel_pairs() == expected
 
 
@@ -48,8 +51,9 @@ def test_incompatible_scanners_cannot_absorb_an_initial_priority(tmp_path, monke
 
 
 @pytest.mark.parametrize("published", [False, True])
-def test_priority_during_full_startup_keeps_peers_and_explicit_successor(tmp_path, monkeypatch, published):
-    scanner = MultiPathRemoteScanner(members(tmp_path, monkeypatch))
+@pytest.mark.parametrize("count", [2, 6])
+def test_priority_during_full_startup_keeps_peers_and_explicit_successor(tmp_path, monkeypatch, published, count):
+    scanner = MultiPathRemoteScanner(members(tmp_path, monkeypatch, count))
     process = ScannerProcess(scanner, 0, verbose=False, recycle_scan_worker=True)
     worker = Mock()
     worker.is_alive.side_effect = [True, True, True, False, False]
@@ -143,3 +147,148 @@ def test_shared_authentication_failure_never_prompts_a_second_time(tmp_path, mon
     if recoverable:
         assert aggregate.failed_path_pair_ids() == {"0", "1"}
     assert all(scanner.export_recycled_state()[0] is True for scanner in scanners)
+
+
+
+class ControlledTransport:
+    """Picklable SSH boundary, leaving real worker launch, scanner parsing and publication in place."""
+
+    def __init__(self, path):
+        context = get_context("spawn")
+        self.started = [context.Event() for _ in range(6)]
+        self.release = [context.Event() for _ in range(6)]
+        self.authentication = context.Value("i", 0)
+        self.verification = context.Value("i", 0)
+        self.digest = hashlib.md5(path.read_bytes()).hexdigest().encode()
+
+    def authenticate(self):
+        with self.authentication.get_lock():
+            self.authentication.value += 1
+
+    def detect_shell(self):
+        return "/bin/sh"
+
+    def check(self, command):
+        assert "md5sum" in command
+        with self.verification.get_lock():
+            self.verification.value += 1
+        return self.digest
+
+    def read(self, index, command, callback, retain_output=False):
+        assert f"/pair{index}" in command
+        self.started[index].set()
+        assert self.release[index].wait(15)
+        callback(b'[{"name":"root","size":1,"is_dir":false}]')
+        return b""
+
+    def copy(self, **kwargs):
+        raise AssertionError("verified script must not be copied")
+
+
+def six_pair_process(tmp_path, monkeypatch):
+    scanners = members(tmp_path, monkeypatch, 6)
+    transport = ControlledTransport(tmp_path / "scanfs")
+    for index, scanner in enumerate(scanners):
+        ssh = scanner._RemoteScanner__ssh
+        ssh.start_generation_control_master = transport.authenticate
+        ssh.detect_shell = transport.detect_shell
+        ssh.shell = transport.check
+        ssh.copy = transport.copy
+        ssh.shell_stream = partial(transport.read, index)
+    process = ScannerProcess(MultiPathRemoteScanner(scanners), 0, verbose=False, recycle_scan_worker=True)
+    return process, transport
+
+
+def drain_worker(process):
+    deadline = monotonic() + 8
+    while process._ScannerProcess__scan_worker is not None and monotonic() < deadline:
+        process.run_loop()
+    assert process._ScannerProcess__scan_worker is None
+    return process.pop_latest_result()
+
+
+def test_six_pair_spawn_keeps_four_readers_and_serves_selection_in_next_slot(tmp_path, monkeypatch):
+    process, transport = six_pair_process(tmp_path, monkeypatch)
+    try:
+        process.run_init()
+        process.run_loop()
+        assert all(signal.wait(6) for signal in transport.started[:4])
+        process.prioritize_scan("5")
+        assert not transport.started[5].wait(0.1)
+        assert not transport.started[4].is_set()
+        released = monotonic()
+        transport.release[0].set()
+        assert transport.started[5].wait(2)
+        print(f"next free remote slot to selected pair {(monotonic() - released) * 1000:.1f} ms")
+        assert not transport.started[4].is_set()
+        transport.release[5].set()
+        assert transport.started[4].wait(2)
+        process.run_loop()
+        events = process.pop_results()
+        assert any(event.full_snapshot_path_pair_ids == {"5"} for event in events)
+        assert process.generation == 1
+        assert transport.authentication.value == transport.verification.value == 1
+        for signal in transport.release:
+            signal.set()
+        final = drain_worker(process)
+        assert final.generation == 1
+        assert final.completed_path_pair_ids == {str(i) for i in range(6)}
+        assert [root.path_pair_id for root in final.files] == [str(i) for i in range(6)]
+    finally:
+        for signal in transport.release:
+            signal.set()
+        process.run_cleanup()
+        process.close_queues()
+
+
+
+@pytest.mark.parametrize("covered", [False, True])
+def test_six_pair_explicit_successor_after_interrupted_startup(tmp_path, monkeypatch, covered):
+    process, transport = six_pair_process(tmp_path, monkeypatch)
+    try:
+        process.run_init()
+        process.run_loop()
+        assert all(signal.wait(6) for signal in transport.started[:4])
+        if covered:
+            transport.release[0].set()
+            assert transport.started[4].wait(2)
+        process.prioritize_scan("0", require_successor=True)
+        process.run_loop()
+        assert process._ScannerProcess__scan_worker is None
+        events = process.pop_results()
+        assert any(event.full_snapshot_path_pair_ids == {"0"} for event in events) is covered
+        assert process.priority_state("0") == "queued"
+
+        # Never reuse synchronization primitives a terminated child was waiting on.
+        transport.release = [get_context("spawn").Event() for _ in range(6)]
+        for signal in transport.release:
+            signal.set()
+        process.run_loop()
+        successor = drain_worker(process)
+        assert successor.generation == 2 and successor.completed_path_pair_ids == {"0"}
+        assert successor.session_token == process.session_token
+        assert not process._ScannerProcess__scan_target_queue.empty()
+        process.run_loop()
+        recovery = drain_worker(process)
+        assert recovery.generation == 3 and recovery.completed_path_pair_ids == {str(i) for i in range(6)}
+    finally:
+        process.run_cleanup()
+        process.close_queues()
+
+
+
+def test_six_pair_startup_without_shared_hint_storage_uses_normal_priority_fallback(tmp_path, monkeypatch):
+    process, transport = six_pair_process(tmp_path, monkeypatch)
+    monkeypatch.setattr("controller.scan.scanner_process.StartupOrder", Mock(side_effect=OSError()))
+    try:
+        process.run_init()
+        process.run_loop()
+        assert all(signal.wait(6) for signal in transport.started[:4])
+        process.prioritize_scan("5")
+        process.run_loop()
+        assert process._ScannerProcess__scan_worker is None
+        assert process.priority_state("5") == "queued"
+        assert process._ScannerProcess__priority_requires_full_followup
+    finally:
+        process.run_cleanup()
+        process.close_queues()
