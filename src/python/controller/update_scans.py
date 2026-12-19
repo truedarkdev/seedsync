@@ -16,7 +16,8 @@ from . import private_observation
 from .final_folder_presentation import FinalFolderPresentationHolds, final_presentation_sources
 from .model_builder import ModelBuilder
 from .model_summary import model_record_visible_state
-from .scan import ScannerResult
+from .scan.contract import ScannerResult
+from .scan.scanner_process import ScannerProcess
 from .scan.intake import (
     ScannerDrain, scan_session_token,
 )
@@ -170,7 +171,7 @@ def reconcile_scans(
     inventory = file_inventory(controller)
 
     def drain_active() -> ScannerResult | None:
-        process = controller._Controller__active_scan_process
+        process: ScannerProcess = getattr(controller, "_Controller__active_scan_process")
         return inventory.active_result(process.pop_latest_result(), scan_session_token(process))
 
     drained = ScannerDrain.take(

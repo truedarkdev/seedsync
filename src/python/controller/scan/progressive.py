@@ -24,6 +24,10 @@ _SCAN_MARKER_TRACE_COUNT_LIMIT = 4096
 _SELECTED_ROOT_OUTCOME_DIAGNOSTIC_LIMIT = 8
 
 
+def _valid_outcome(value: object) -> bool:
+    return type(value) is tuple and len(value) == 2 and type(value[0]) is bool and type(value[1]) is bool
+
+
 def _bounded_scan_marker_count(value: object) -> int:
     if type(value) is not int:
         return 0
@@ -303,7 +307,7 @@ class _ProgressiveScanAccumulator:
             # also clears any retained anonymous retry classification itself.
             terminal_ids.update(
                 path_pair_id for path_pair_id in self.__incomplete_pairs
-                if path_pair_id is not None and path_pair_id not in self.__completed_pairs
+                if path_pair_id is not None
             )
         self.__recoverable_incomplete_pairs.update(recoverable_path_pair_ids)
         self.__recoverable_incomplete_pairs.difference_update(terminal_ids)
@@ -722,7 +726,7 @@ class _ProgressiveScanAccumulator:
             self.__last_root_shape_trace = root_shape_trace
             return None
         drain = _Drain(
-            {key for key in configured_path_pair_ids or () if isinstance(key, str)},
+            {key for key in configured_path_pair_ids or () if type(key) is str},
             self.__authoritative_completed_pair_ids_after(accepted),
             {key for key in self.__incomplete_pairs if isinstance(key, str)},
         )
@@ -888,16 +892,11 @@ class _ProgressiveScanAccumulator:
                           root_shape_trace_enabled: bool) -> None:
         event, pair_id = observation.event, observation.pair
         generation = event.generation
-        raw_diagnostic_outcomes = getattr(event, "root_scan_outcomes_by_pair", {}) \
-            if root_shape_trace_enabled else {}
-        event_diagnostic_outcomes = raw_diagnostic_outcomes.get(pair_id) \
-            if isinstance(raw_diagnostic_outcomes, dict) else None
-        if isinstance(event_diagnostic_outcomes, dict):
+        event_diagnostic_outcomes = event.root_scan_outcomes_by_pair.get(pair_id) if root_shape_trace_enabled else None
+        if event_diagnostic_outcomes:
             bounded_outcomes = drain.diagnostic_root_outcomes.setdefault(pair_id, {})
             for root_name, outcome in event_diagnostic_outcomes.items():
-                if not isinstance(root_name, str) or not root_name or \
-                        not isinstance(outcome, tuple) or len(outcome) != 2 or \
-                        any(type(value) is not bool for value in outcome):
+                if type(root_name) is not str or not root_name or not _valid_outcome(outcome):
                     continue
                 file_id = ModelFile.build_file_id(root_name, pair_id)
                 retained_outcome_count = sum(
@@ -909,10 +908,9 @@ class _ProgressiveScanAccumulator:
                     continue
                 bounded_outcomes[file_id] = outcome
         if event.failed:
-            origin = getattr(event, "failure_origin", None)
-            raw_failure_ids = set(getattr(event, "recoverable_failure_path_pair_ids", set()) or set())
-            raw_failure_ids.update(getattr(event, "terminal_failure_path_pair_ids", set()) or set())
-            if isinstance(origin, dict) and len(ids) == 1 and pair_id in raw_failure_ids and \
+            origin = event.failure_origin
+            raw_failure_ids = event.recoverable_failure_path_pair_ids | (event.terminal_failure_path_pair_ids or set())
+            if origin is not None and len(ids) == 1 and pair_id in raw_failure_ids and \
                     type(getattr(event, "session_token", None)) is str and \
                     getattr(event, "session_token", None) == self.__session_token:
                 drain.failure_origin_candidates.append((pair_id, generation, dict(origin)))
@@ -920,9 +918,8 @@ class _ProgressiveScanAccumulator:
     def _admit_outcomes(self, observation: _Observation) -> None:
         event, pair_id = observation.event, observation.pair
         generation = event.generation
-        outcome_maps = getattr(event, "root_scan_outcomes_by_pair", {})
-        pair_outcomes = outcome_maps.get(pair_id) if isinstance(outcome_maps, dict) else None
-        if isinstance(pair_outcomes, dict) and pair_outcomes:
+        pair_outcomes = event.root_scan_outcomes_by_pair.get(pair_id)
+        if pair_outcomes:
             current_generation, current_outcomes = self.__root_scan_outcomes_by_pair.get(
                 pair_id, (generation, {}),
             )
@@ -932,9 +929,7 @@ class _ProgressiveScanAccumulator:
                 file.name for file in observation.roots
             }
             for root_name, role_outcomes in pair_outcomes.items():
-                if not isinstance(root_name, str) or root_name not in event_root_names or \
-                        not isinstance(role_outcomes, tuple) or len(role_outcomes) != 2 or \
-                        any(type(value) is not bool for value in role_outcomes):
+                if type(root_name) is not str or root_name not in event_root_names or not _valid_outcome(role_outcomes):
                     continue
                 scan_started_at = getattr(event, "scan_started_at", None)
                 current_outcomes[root_name] = (
@@ -1085,8 +1080,7 @@ class _ProgressiveScanAccumulator:
         generation, full_snapshot = event.generation, observation.full
         previous_committed, previous_fingerprints = source.committed, source.fingerprints
         pair_outcomes = event.root_scan_outcomes_by_pair.get(pair_id)
-        observed_maps = getattr(event, "regular_root_observed_at_by_pair", {})
-        observed_pair = observed_maps.get(pair_id, {}) if isinstance(observed_maps, dict) else {}
+        observed_pair = event.regular_root_observed_at_by_pair.get(pair_id, {})
         for file in pair_files:
             if file.name in protected_root_names:
                 continue
@@ -1098,7 +1092,7 @@ class _ProgressiveScanAccumulator:
             # A different folder can cause a whole pair to be republished.
             # Keep the accepted Remote directory for an identical tree so
             # existing Queue guards stay bound. Local proof is scan-specific.
-            if (not changed and self.__retain_remote_fingerprints and file.is_dir
+            if (not changed and self.__retain_remote_fingerprints and file.is_dir and previous_file is not None
                     and previous_file is previous_committed.get(file.name)
                     and file.name in previous_fingerprints):
                 file = previous_file
@@ -1107,7 +1101,7 @@ class _ProgressiveScanAccumulator:
             # object. Protected or earlier-generation objects never inherit it.
             root_key = (pair_id, file.name)
             source.regular.pop(file.name, None)
-            observed_at = observed_pair.get(file.name) if isinstance(observed_pair, dict) else None
+            observed_at = observed_pair.get(file.name)
             if isinstance(file, SystemFile) and not file.is_dir and not event.failed and \
                     isinstance(pair_outcomes, dict) and pair_outcomes.get(file.name) == (True, True) and \
                     isinstance(observed_at, datetime) and isinstance(self.__session_token, str) and \
@@ -1118,8 +1112,8 @@ class _ProgressiveScanAccumulator:
             root_evidence = self.__root_scan_outcomes_by_pair.get(pair_id)
             root_outcome_and_start = root_evidence[1].get(file.name) if root_evidence is not None and \
                 root_evidence[0] == generation else None
-            if root_outcome_and_start is not None and \
-                    (not isinstance(pair_outcomes, dict) or file.name not in pair_outcomes):
+            if root_evidence is not None and root_outcome_and_start is not None and \
+                    (pair_outcomes is None or file.name not in pair_outcomes):
                 root_evidence[1][file.name] = (root_outcome_and_start[0], None)
                 root_outcome_and_start = root_evidence[1][file.name]
             if root_outcome_and_start is None or root_outcome_and_start[0] == (True, True):
@@ -1185,9 +1179,8 @@ class _ProgressiveScanAccumulator:
             for token, (captured_generation, status, completed_at) in list(entries.items()):
                 if status != "confirmed_delete" or generation <= captured_generation:
                     continue
-                has_current_root = isinstance(pair_outcomes, dict) and \
-                    pair_outcomes.get(root_name) == (True, True) and \
-                    root_name in event_root_names
+                has_current_root = pair_outcomes is not None and \
+                    pair_outcomes.get(root_name) == (True, True) and root_name in event_root_names
                 if has_current_root or healthy_post_move_snapshot:
                     entries.pop(token, None)
                     self.__record_fence_disposition(
@@ -1199,11 +1192,9 @@ class _ProgressiveScanAccumulator:
             # not completed. Keep the established full-snapshot path
             # below unchanged, and fail closed when move/scan timing
             # or source identity is unavailable.
-            if not healthy_post_move_snapshot and not event.failed and \
-                    isinstance(pair_outcomes, dict) and \
-                    isinstance(pair_outcomes.get(root_name), tuple) and \
-                    len(pair_outcomes[root_name]) == 2 and \
-                    pair_outcomes[root_name][0] is True and pair_outcomes[root_name][1] is True:
+            outcome = pair_outcomes.get(root_name) if pair_outcomes is not None else None
+            if (not healthy_post_move_snapshot and not event.failed
+                    and _valid_outcome(outcome) and outcome == (True, True)):
                 root = event_root_objects.get(root_name)
                 if isinstance(root, SystemFile) and root.name == root_name and \
                         self.__pair_for_file(root, event) == pair_id:
@@ -1235,47 +1226,55 @@ class _ProgressiveScanAccumulator:
             if is_protected:
                 protected_root_names.add(root_name)
             if self.__fence_diagnostics_enabled():
-                try:
-                    diagnostic_entry = protected_entry or next(iter(entries.values()), None)
-                    if diagnostic_entry is not None:
-                        captured_generation, status, completed_at = diagnostic_entry
-                        if status == "confirmed_delete":
-                            protection_reason = "confirmed_delete"
-                        elif status == "pending":
-                            protection_reason = "move_pending"
-                        elif generation <= captured_generation:
-                            protection_reason = "pre_move_generation"
-                        elif not healthy_post_move_snapshot:
-                            protection_reason = "scan_incomplete"
-                        elif is_protected:
-                            protection_reason = "scan_start_not_after_completion"
-                        else:
-                            protection_reason = "healthy_full_snapshot"
-                        root = event_root_objects.get(root_name)
-                        outcome = pair_outcomes.get(root_name) if isinstance(pair_outcomes, dict) else None
-                        self.__record_move_root_lifecycle(
-                            (pair_id, root_name), "protected" if is_protected else "evaluated",
-                            captured_generation,
-                            completed_at=completed_at if isinstance(completed_at, datetime) else None,
-                            event=event,
-                            scan_started_after_completion=datetime_strictly_after(started_at, completed_at),
-                            root_present=isinstance(root, SystemFile),
-                            root_final_complete=(
-                                outcome[0] if isinstance(outcome, tuple) and len(outcome) == 2
-                                and type(outcome[0]) is bool else None
-                            ),
-                            root_staging_complete=(
-                                outcome[1] if isinstance(outcome, tuple) and len(outcome) == 2
-                                and type(outcome[1]) is bool else None
-                            ),
-                            protection_reason=protection_reason,
-                            root_protected=is_protected,
-                        )
-                except Exception:
-                    pass
+                self._observe_protection(observation, root_name, event_root_objects.get(root_name),
+                                         protected_entry or next(iter(entries.values()), None), is_protected)
         for protected_name in protected_root_names:
             self._source(pair_id).regular.pop(protected_name, None)
         return protected_root_names
+
+    def _observe_protection(
+            self, observation: _Observation, root_name: str, root: SystemFile | None,
+            entry: tuple[int, str, datetime | None] | None, is_protected: bool,
+    ) -> None:
+        if entry is None:
+            return
+        event, pair_id = observation.event, observation.pair
+        generation, started_at = event.generation, event.scan_started_at
+        pair_outcomes = event.root_scan_outcomes_by_pair.get(pair_id)
+        healthy_post_move_snapshot = observation.authoritative
+        with suppress(Exception):
+            captured_generation, status, completed_at = entry
+            if status == "confirmed_delete":
+                protection_reason = "confirmed_delete"
+            elif status == "pending":
+                protection_reason = "move_pending"
+            elif generation <= captured_generation:
+                protection_reason = "pre_move_generation"
+            elif not healthy_post_move_snapshot:
+                protection_reason = "scan_incomplete"
+            elif is_protected:
+                protection_reason = "scan_start_not_after_completion"
+            else:
+                protection_reason = "healthy_full_snapshot"
+            outcome = pair_outcomes.get(root_name) if isinstance(pair_outcomes, dict) else None
+            self.__record_move_root_lifecycle(
+                (pair_id, root_name), "protected" if is_protected else "evaluated",
+                captured_generation,
+                completed_at=completed_at if isinstance(completed_at, datetime) else None,
+                event=event,
+                scan_started_after_completion=datetime_strictly_after(started_at, completed_at),
+                root_present=isinstance(root, SystemFile),
+                root_final_complete=(
+                    outcome[0] if isinstance(outcome, tuple) and len(outcome) == 2
+                    and type(outcome[0]) is bool else None
+                ),
+                root_staging_complete=(
+                    outcome[1] if isinstance(outcome, tuple) and len(outcome) == 2
+                    and type(outcome[1]) is bool else None
+                ),
+                protection_reason=protection_reason,
+                root_protected=is_protected,
+            )
 
     def _finish_drain(
             self, drain: _Drain, accepted: list[ScannerResult], had_progress_event: bool,

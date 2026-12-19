@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Optional, Sequence, TYPE_CHECKING
+from typing import Callable, Optional, Sequence, TYPE_CHECKING, cast
 
 from common.breadcrumb_trace import model_trace_enabled as _breadcrumb_effectively_enabled
 from common.breadcrumb_trace import trace_session_digest
@@ -17,7 +17,8 @@ from . import private_observation
 from .completion_trace import CompletionTrace
 from .model_builder import ModelBuilder
 from .placement_recovery import NativeRecovery
-from .scan import ScannerProcess, ScannerResult
+from .scan.scanner_process import ScannerProcess
+from .scan.contract import ScannerResult
 from .scan.intake import (
     ProgressiveScanIntake, ScanSessionBinding, confirmed_failed_local_absences,
     scan_session_token,
@@ -127,7 +128,7 @@ def _pop_scan_updates(controller: "Controller", side: str, process: object) -> O
                 not accumulator.has_move_invalidations() and accumulator.session_token is None:
             delattr(controller, state_name)
         pop_latest = getattr(process, "pop_latest_result", None)
-        return pop_latest() if callable(pop_latest) else None
+        return cast(Callable[[], ScannerResult | None], pop_latest)() if callable(pop_latest) else None
     return _drain_progressive_scan_updates(controller, side, process)
 
 
@@ -190,7 +191,7 @@ def _drain_progressive_scan_updates(
             flow_id="scan-accumulator:{}".format(side),
         )
 
-    terminal_selected = None
+    terminal_selected: private_observation.TerminalSelection | None = None
 
     def read_terminal_observer():
         nonlocal terminal_selected
@@ -231,7 +232,7 @@ def _drain_progressive_scan_updates(
             if relevant:
                 proof, current = accumulator.regular_trace_inputs(selected_pair, selected_name)
                 root = proof[0] if isinstance(proof, tuple) and len(proof) == 4 else None
-                event_root_present = any(isinstance(item, SystemFile) and item.path_pair_id == selected_pair
+                event_root_present = any(item.path_pair_id == selected_pair
                                          and item.name == selected_name for event in relevant for item in event.files)
                 proof_time = proof[3] if isinstance(proof, tuple) and len(proof) == 4 else None
                 witness_states = [event.diagnostic_terminal_source["regular_lineage"].get("state")
@@ -250,8 +251,8 @@ def _drain_progressive_scan_updates(
                     "witness_source_omitted": not witness_source_present,
                     "witness_source_state": witness_source_state,
                     "witness_source_incomplete": witness_source_state in ("observing", "unknown"),
-                    "proof_session": trace_session_digest(proof[1]) if root is not None else None,
-                    "proof_generation": proof[2] if root is not None else None,
+                    "proof_session": trace_session_digest(proof[1]) if proof is not None else None,
+                    "proof_generation": proof[2] if proof is not None else None,
                     "proof_matches_offered_object": any(root is item for event in relevant for item in event.files)
                         if root is not None else None,
                     "proof_matches_authoritative_object": root is current if root else None,
@@ -262,7 +263,7 @@ def _drain_progressive_scan_updates(
                     "order_basis": "accumulator_intake",
                 }, deduplicate=True)
     if root_shape_trace_enabled and events:
-        result_files = list(getattr(result, "files", ())) if result is not None else []
+        result_files: list[SystemFile] = result.files if result is not None else []
         raw_result_generation = getattr(result, "generation", 0) if result is not None else 0
         result_generation = raw_result_generation if type(raw_result_generation) is int else 0
         _record_root_shape_breadcrumb(
@@ -277,7 +278,7 @@ def _drain_progressive_scan_updates(
             progressive=True,
             phase="accumulator_commit",
             flow_id="scan-accumulator:{}".format(side),
-            extra_details=accumulator.root_shape_trace(),
+            extra_details=dict(accumulator.root_shape_trace()),
         )
     if scan_marker_trace_enabled:
         # The accumulator may reject every queued row as stale.  Emit the

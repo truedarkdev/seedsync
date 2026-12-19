@@ -69,7 +69,6 @@ class ScanSchedule:
             return not self.queue and not self._priority
 
 
-
 def run_bounded(
         scanners: Sequence[_Engine], scan: Callable[[_Engine], _Result], name: str, *,
         priority: Callable[[list[int]], int | None] | None = None,

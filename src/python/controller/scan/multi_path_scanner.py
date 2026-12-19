@@ -6,7 +6,7 @@ from typing import Callable, List, Optional
 from .schedule import ScanSchedule, run_bounded
 from .contract import IScanner, ScannerError, ScanProgressCallback
 from .local_scanner import LocalScanner
-from .remote_scanner import RemoteScanLease, RemoteScanner
+from .remote_scanner import GenerationInstall, RemoteScanLease, RemoteScanner
 from common import overrides
 from common.performance_diagnostics import (
     begin_optional_duration,
@@ -269,19 +269,18 @@ class MultiPathRemoteScanner(IScanner):
         scanners = [scanner for scanner in self.__scanners if self.__scan_target_path_pair_ids is None or
                     scanner.path_pair_id in self.__scan_target_path_pair_ids]
 
-        # RemoteScanner performs setup (including scanfs check/copy) and the
-        # scan over one SSH transport.  Keep a generation serialized while any
-        # selected scanner is still on its first run: multiple first-run
-        # transports to the same destination can contend for one password
-        # prompt.  Once all selected scanners have completed setup, refreshes
-        # use the bounded worker pool to avoid making every refresh wait for
-        # the slowest path pair.
+        # First-run authentication and installation must never race. Compatible
+        # concrete members share a master and one installation under the lease.
         first_run_states = [self.__scanner_is_first_run(scanner) for scanner in scanners]
 
-        def scan_one(scanner: RemoteScanner, lease_held: bool = False) -> tuple[RemoteScanner, List[SystemFile], Optional[ScannerError]]:
+        def scan_one(scanner: RemoteScanner, lease_held: bool = False,
+                     installation: GenerationInstall | None = None) -> RemoteObservation:
             err: Optional[ScannerError] = None
             try:
-                files = scanner.scan_with_remote_scan_lease_held() if lease_held else scanner.scan()
+                if installation is not None:
+                    files = scanner.scan_with_remote_scan_lease_held(installation=installation)
+                else:
+                    files = scanner.scan_with_remote_scan_lease_held() if lease_held else scanner.scan()
             except ScannerError as scan_error:
                 if not scan_error.recoverable:
                     raise
@@ -307,8 +306,14 @@ class MultiPathRemoteScanner(IScanner):
                     try:
                         for scanner in scanners[1:]:
                             scanner.set_generation_ssh_reuse(control_master)
-                        scan_results = self.__run_scan_tasks(
-                            scanners, lambda scanner: scan_one(scanner, lease_held=True), first_run_states)
+                        if self.__compatible_startup(scanners):
+                            shared = GenerationInstall()
+                            scan_results = run_bounded(
+                                scanners, lambda scanner: scan_one(scanner, True, shared), "remote-startup",
+                            )
+                        else:
+                            scan_results = self.__run_scan_tasks(
+                                scanners, lambda scanner: scan_one(scanner, lease_held=True), first_run_states)
                     finally:
                         try:
                             scanners[0].close_generation_ssh_reuse()
@@ -347,6 +352,21 @@ class MultiPathRemoteScanner(IScanner):
                 files=all_files
             )
         return all_files
+
+    @staticmethod
+    def __compatible_startup(scanners: List[RemoteScanner]) -> bool:
+        if not 2 <= len(scanners) <= 4 or any(type(scanner) is not RemoteScanner for scanner in scanners):
+            return False
+        key = scanners[0].startup_script_key()
+        return key is not None and all(scanner.startup_script_key() == key for scanner in scanners)
+
+    def startup_parallel_pairs(self) -> frozenset[str]:
+        """Only groups that fit in the startup pool can absorb browser priority."""
+        scanners = self.__scanners
+        if not self.__compatible_startup(scanners) or self.__shared_generation_lease(scanners) is None:
+            return frozenset()
+        ids = frozenset(s.path_pair_id for s in scanners if s.path_pair_id)
+        return ids if len(ids) == len(scanners) else frozenset()
 
     @staticmethod
     def __run_scan_tasks(

@@ -7,16 +7,11 @@ import os
 from typing import Dict, List, Optional, Tuple
 
 from .contract import IScanner
-from .active_scanner import _probe_pending_regular
+from .active_scanner import _probe_pending_regular, read_active_root
 from common import overrides, Constants
-from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from model import ModelFile
-from system import SystemFile, SystemScanner, SystemScannerError
-from system.scanner import (
-    _breadcrumb_effectively_enabled,
-    _record_lftp_sidecar_breadcrumb,
-    lftp_sidecar_target_identity,
-)
+from system import SystemFile, SystemScanner
+from system.scanner import _breadcrumb_effectively_enabled
 
 
 MULTIPATH_ACTIVE_TRACE_CATEGORY = "transfer.lftp"
@@ -79,21 +74,9 @@ def _record_active_scanner_selection(
         return
 
 
-class _StatusFileScanner(SystemScanner):
-    @staticmethod
-    def status_file_size(content: str) -> Optional[int]:
-        return SystemScanner._lftp_status_file_size(content)
-
-    @staticmethod
-    def status_file_bytes(content: bytes) -> Optional[int]:
-        parsed = parse_lftp_pget_status_bytes(content)
-        return parsed.covered_size if parsed is not None else None
-
-
 class MultiPathActiveScanner(IScanner):
     """Route an immutable Active scanner input snapshot to its local roots."""
     source = "active"
-
 
     def __init__(self, path_pair_paths: Dict[str, str], use_temp_file: bool = False):
         self.logger = logging.getLogger("MultiPathActiveScanner")
@@ -199,19 +182,16 @@ class MultiPathActiveScanner(IScanner):
                         scanner.begin_private_sidecar_observation(file_name)
                     except Exception:
                         pass
-                system_file = scanner.scan_single(file_name)
-                system_file.path_pair_id = path_pair_id
-                system_file.path_pair_name = path_pair_name
-                results.append(system_file)
-            except SystemScannerError as ex:
-                status_only_partial = self.__is_status_only_partial(scanner, file_name, path_pair_id)
-                if status_only_partial is True:
-                    continue
-                if status_only_partial is None:
-                    self.__malformed_status_only_file_ids.append(
-                        ModelFile.build_file_id(file_name, path_pair_id)
-                    )
-                self.logger.warning(str(ex))
+                system_file, malformed = read_active_root(
+                    scanner, file_name, use_temp_file=self.__use_temp_file, trace=self.__breadcrumb_trace,
+                    role="multipath_active", logger=self.logger,
+                )
+                if system_file is not None:
+                    system_file.path_pair_id = path_pair_id
+                    system_file.path_pair_name = path_pair_name
+                    results.append(system_file)
+                if malformed:
+                    self.__malformed_status_only_file_ids.append(ModelFile.build_file_id(file_name, path_pair_id))
             finally:
                 if selected == (path_pair_id, file_name):
                     try:
@@ -232,50 +212,3 @@ class MultiPathActiveScanner(IScanner):
     def close(self) -> None:
         self.__active_files = ()
         self.__pending_regular_requests = ()
-
-    def __is_status_only_partial(
-            self,
-            scanner: SystemScanner,
-            file_name: str,
-            path_pair_id: Optional[str]
-    ) -> Optional[bool]:
-        if not self.__use_temp_file:
-            _record_lftp_sidecar_breadcrumb(
-                self.__breadcrumb_trace,
-                "unknown",
-                lambda: lftp_sidecar_target_identity(scanner.path_to_scan, file_name),
-                status_only=None, parser_coverage="unknown", scan_role="multipath_active",
-            )
-            return False
-
-        base_path = os.path.join(scanner.path_to_scan, file_name)
-        temp_path = base_path + Constants.LFTP_TEMP_FILE_SUFFIX
-        if os.path.exists(base_path) or os.path.exists(temp_path):
-            _record_lftp_sidecar_breadcrumb(
-                self.__breadcrumb_trace,
-                "unknown",
-                lambda: lftp_sidecar_target_identity(scanner.path_to_scan, file_name),
-                status_only=False, parser_coverage="unknown", scan_role="multipath_active",
-            )
-            return False
-        status_path = temp_path + ".lftp-pget-status"
-        if not os.path.isfile(status_path):
-            _record_lftp_sidecar_breadcrumb(
-                self.__breadcrumb_trace,
-                "absent",
-                lambda: lftp_sidecar_target_identity(scanner.path_to_scan, file_name),
-                status_only=False, parser_coverage="unknown", scan_role="multipath_active",
-            )
-            return False
-        with open(status_path, "rb") as handle:
-            parsed = _StatusFileScanner.status_file_bytes(
-                handle.read(MAX_LFTP_PGET_STATUS_BYTES + 1)
-            )
-        classification = "valid" if parsed is not None else "malformed"
-        _record_lftp_sidecar_breadcrumb(
-            self.__breadcrumb_trace,
-            classification,
-            lambda: lftp_sidecar_target_identity(scanner.path_to_scan, file_name),
-            status_only=True, parser_coverage="known", scan_role="multipath_active",
-        )
-        return True if parsed is not None else None

@@ -7,7 +7,7 @@ from common.exclude_patterns import filter_excluded_files
 from system import SystemFile
 
 from .authority import PairId, ScanSide
-from .contract import ScannerResult
+from .contract import InventoryChange
 from .intake import ScannerDrain
 from .inventory import Inventory, RootKey as RootKey
 from .publication import JointScanPublication, ScanPublicationInput, plan_joint_scan_publication
@@ -124,8 +124,9 @@ class ReconciliationIntake:
         if self.progressive:
             for side in (self.local, self.remote):
                 if side.result is not None and side.accumulator is not None:
-                    if isinstance(side.result, ScannerResult) and side.result.change is not None:
-                        yield set(side.result.change.committed)
+                    change = getattr(side.result, "change", None)
+                    if isinstance(change, InventoryChange):
+                        yield set(change.committed)
                     else:
                         yield side.accumulator.committed_changed_keys()
 

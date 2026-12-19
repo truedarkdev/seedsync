@@ -9,7 +9,7 @@ import threading
 from collections import deque
 from datetime import datetime, timezone
 from functools import partial
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, cast
 import queue
 import uuid
 from multiprocessing.queues import Queue as MPQueue
@@ -373,6 +373,11 @@ class ScannerProcess:
         bind_schedule = getattr(type(scanner), "bind_schedule", None)
         if not recycle_scan_worker and callable(bind_schedule):
             bind_schedule(scanner, self.__scan_target_queue)
+        self.__parallel_startup: frozenset[str] = frozenset()
+        if recycle_scan_worker:
+            startup = getattr(type(scanner), "startup_parallel_pairs", None)
+            if callable(startup):
+                self.__parallel_startup = cast(Callable[[IScanner], frozenset[str]], startup)(scanner)
         self.__configured_path_pair_ids: Optional[frozenset[str | None]] = None
         configured_ids = getattr(scanner, "scanned_path_pair_ids", None)
         if callable(configured_ids):
@@ -1065,6 +1070,10 @@ class ScannerProcess:
         active = self.__scan_worker_target_path_pair_ids if self.__recycle_scan_worker else (
             self.__inline_scan_target_path_pair_ids if self.__inline_scan_active.is_set() else None
         )
+        if current_generation == 1 and self.__scan_worker is not None and active is None and self.__parallel_startup:
+            # Browser selection already has an independent slot. Keep initial peer
+            # observations alive. A Queue request still requires its own successor.
+            active = set(self.__parallel_startup)
         decision = schedule.prioritize(path_pair_id, active, successor=require_successor)
         if decision != "coalesced_active":
             if current_generation == 0:
