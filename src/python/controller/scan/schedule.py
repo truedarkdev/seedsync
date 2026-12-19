@@ -1,6 +1,13 @@
 """One coordinator's pending scan requests. No engine or controller calls under the lock."""
 
+from collections.abc import Callable, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import suppress
 from threading import Lock
+from typing import TypeVar
+
+_Engine = TypeVar("_Engine")
+_Result = TypeVar("_Result")
 
 
 class ScanSchedule:
@@ -52,6 +59,49 @@ class ScanSchedule:
         with self.mutex:
             return pair in self._priority if pair is not None else bool(self._priority)
 
+    def select_waiting(self, pairs: Sequence[str | None], remaining: list[int]) -> int | None:
+        """Prefer a waiting pair in a running batch. Its required successor stays queued."""
+        with self.mutex:
+            return next((index for index in remaining if pairs[index] in self._priority), None)
+
     def empty(self) -> bool:
         with self.mutex:
             return not self.queue and not self._priority
+
+
+
+def run_bounded(
+        scanners: Sequence[_Engine], scan: Callable[[_Engine], _Result], name: str, *,
+        priority: Callable[[list[int]], int | None] | None = None,
+        on_priority: Callable[[], None] | None = None,
+) -> list[_Result]:
+    """Maintain four ordinary slots and optionally reserve a fifth for selected local work."""
+    if not scanners:
+        return []
+    ordinary = min(4, len(scanners))
+    capacity = min(ordinary + int(priority is not None), len(scanners))
+    pending: dict[Future[_Result], int] = {}
+    completed: dict[int, _Result] = {}
+    remaining = list(range(len(scanners)))
+    with ThreadPoolExecutor(max_workers=capacity, thread_name_prefix=name) as pool:
+        while remaining or pending:
+            while remaining and len(pending) < capacity:
+                selected = priority(remaining) if priority is not None else None
+                if selected is None and len(pending) >= ordinary:
+                    break
+                index = selected if selected is not None else remaining[0]
+                remaining.remove(index)
+                pending[pool.submit(scan, scanners[index])] = index
+                if selected is not None and on_priority is not None:
+                    with suppress(Exception):
+                        on_priority()
+            timeout = 0.05 if priority is not None and remaining and len(pending) < capacity else None
+            done, _ = wait(tuple(pending), timeout=timeout, return_when=FIRST_COMPLETED)
+            try:
+                for future in done:
+                    completed[pending.pop(future)] = future.result()
+            except Exception:
+                for future in pending:
+                    future.cancel()
+                raise
+    return [completed[index] for index in range(len(scanners))]

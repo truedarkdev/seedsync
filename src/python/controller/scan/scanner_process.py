@@ -29,10 +29,14 @@ from .contract import IScanner, ScannerError as ScannerError, ScannerResult, Sca
 from .execution import execute_scan
 from .schedule import ScanSchedule
 from .producer_trace import (
-    BreadcrumbEmitter as _BreadcrumbEmitter, build_root_shape_details as _build_root_shape_details,
-    record_root_shape_breadcrumb as _record_root_shape_breadcrumb,
+    BreadcrumbEmitter as _BreadcrumbEmitter, build_root_shape_details, record_root_shape_breadcrumb,
     record_scan_breadcrumb as _record_scan_breadcrumb, scanner_side as _scanner_side,
 )
+
+
+# Compatibility names for existing diagnostic readers.
+_build_root_shape_details = build_root_shape_details
+_record_root_shape_breadcrumb = record_root_shape_breadcrumb
 
 
 def bind_force_scan(process: object, *, caller: str) -> Callable[..., None]:
@@ -346,12 +350,13 @@ class ScannerProcess:
                  breadcrumb_trace: Optional[_BreadcrumbEmitter] = None,
                  recycle_scan_worker: bool = False,
                  performance_diagnostics: Optional[PerformanceDiagnosticsCollector] = None,
-                 result_available_callback: Optional[Callable[[], None]] = None):
+                 result_available_callback: Optional[Callable[[], None]] = None, source: str | None = None):
         """
         Create a scanner process
         :param scanner: IScanner implementation
         :param interval_in_ms: Minimum interval (in ms) between results
         """
+        self.source = source
         self.name = scanner.__class__.__name__
         self.logger = logging.getLogger(self.name)
         # Spawned workers publish over their control pipe.  Keeping the
@@ -365,6 +370,9 @@ class ScannerProcess:
         self.__scan_target_queue: ScanSchedule | None = ScanSchedule()
         self.__wake_event: Optional[threading.Event] = threading.Event()
         self.__scanner = scanner
+        bind_schedule = getattr(type(scanner), "bind_schedule", None)
+        if not recycle_scan_worker and callable(bind_schedule):
+            bind_schedule(scanner, self.__scan_target_queue)
         self.__configured_path_pair_ids: Optional[frozenset[str | None]] = None
         configured_ids = getattr(scanner, "scanned_path_pair_ids", None)
         if callable(configured_ids):
@@ -779,6 +787,8 @@ class ScannerProcess:
 
     def __publish_result(self, result: ScannerResult) -> None:
         assert self.__queue is not None
+        if result.source is None:
+            result.source = self.source
         before_enqueue_monotonic_ms = None
         with suppress(Exception):
             if _breadcrumb_effectively_enabled(self.__breadcrumb_trace, "scanner_process", "info"):

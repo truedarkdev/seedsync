@@ -6,6 +6,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import os
+from typing import cast
 
 from common import Constants
 from system import SystemFile
@@ -31,7 +32,7 @@ class ProgressiveScanIntake:
 
     def __init__(self, process: ScannerProcess, side: ScanSide) -> None:
         self.process, self.side = process, side
-        self.events = process.pop_results()
+        self.events: list[ScannerResult] = [event for event in process.pop_results() if getattr(event, "source", None) in (None, side)]
 
     def apply(
             self, accumulator: _ProgressiveScanAccumulator, binding: ScanSessionBinding,
@@ -39,23 +40,30 @@ class ProgressiveScanIntake:
             local_guard: Callable[[ScannerProcess, list[ScannerResult]], object] | None = None,
             record_ingress: Callable[[list[ScannerResult]], None] | None = None,
             marker_trace: bool = False, root_trace: bool = False,
-            terminal_observer: Callable[[], Callable | None] | None = None,
+            terminal_observer: Callable[[], Callable[..., object] | None] | None = None,
             local_pair_observer: Callable[[PairId, object, set[str]], None] | None = None,
     ) -> ScannerResult | None:
         accumulator.set_session_token(binding.session)
         if self.side == "local" and local_guard is not None:
             guarded = local_guard(self.process, self.events)
             if isinstance(guarded, list):
-                self.events = guarded
+                self.events = cast(list[ScannerResult], guarded)
         configured_pairs = read_configured_pairs()
         if record_ingress is not None and self.events:
-            record_ingress(self.events)
+            with suppress(Exception):
+                record_ingress(self.events)
+        observer = None
+        if terminal_observer is not None:
+            with suppress(Exception):
+                observer = terminal_observer()
         result = accumulator.apply(
-            self.events, configured_pairs, scan_marker_trace_enabled=marker_trace,
+            self.events, configured_pairs, scoped_result=True, scan_marker_trace_enabled=marker_trace,
             scan_marker_session_reset=binding.replaced, root_shape_trace_enabled=root_trace,
-            terminal_observer=terminal_observer() if terminal_observer is not None else None,
+            terminal_observer=observer,
             authoritative_pair_observer=local_pair_observer if self.side == "local" else None,
         )
+        if result is not None:
+            result.source = self.side
         if self.side == "remote" and (self.events or binding.previous != binding.session):
             self.process.set_accepted_root_fingerprints(
                 accumulator.accepted_root_fingerprints() if accumulator.session_token == binding.session else {},
@@ -97,7 +105,12 @@ def adopt_active_scan(
 ) -> None:
     """Apply the current Active result after status has scoped its roots."""
     raw = list(result.files)
-    files, suppressed = visibility.active_roots(raw, failed=bool(getattr(result, "failed", False)))
+    snapshot = getattr(result, "active_snapshot", None)
+    roots = list(cast(tuple[SystemFile, ...], snapshot)) if isinstance(snapshot, tuple) else raw
+    # Scoped or lossy observations cannot retire an unrelated handoff by omission.
+    incomplete = (bool(getattr(result, "failed", False)) or bool(getattr(result, "is_targeted_scan", False))
+                  or not getattr(result, "is_scan_final", True) or bool(getattr(result, "unknown_path_pair_ids", ())))
+    files, suppressed = visibility.active_roots(roots, failed=incomplete)
     if observe is None:
         adopt(files)
         return

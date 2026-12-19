@@ -103,7 +103,7 @@ class _ScanRun:
         hints = dict(stream.hints)
         return ScannerResult(
             datetime.now(), list(stream.roots), scanned_path_pair_ids={pair}, generation=self.generation,
-            source=self.source, is_progress=True, completed_path_pair_ids={pair} if complete else set(),
+            producer=self.source, is_progress=True, completed_path_pair_ids={pair} if complete else set(),
             is_scan_final=snapshot, is_full_snapshot=snapshot,
             full_snapshot_path_pair_ids={pair} if snapshot else set(),
             is_targeted_scan=self.targets is not None, session_token=self.session,
@@ -139,7 +139,7 @@ class _ScanRun:
         return ScannerResult(
             self.started, files, self.scanner.pop_malformed_status_only_file_ids(),
             self.scanner.pop_managed_extract_file_ids(), pairs, generation=self.generation,
-            source=self.source, is_targeted_scan=self.targets is not None, session_token=self.session, scan_started_at=self.started,
+            producer=self.source, is_targeted_scan=self.targets is not None, session_token=self.session, scan_started_at=self.started,
             regular_root_observed_at_by_pair={p: dict(s.observed) for p, s in self.streams.items() if s.observed},
             root_scan_outcomes_by_pair={p: dict(s.outcomes) for p, s in self.streams.items() if s.outcomes},
             **fields,
@@ -212,6 +212,10 @@ def execute_scan(
             with suppress(Exception):
                 result.duration_aggregates = duration_recorder.snapshot()
                 result.duration_aggregate_token = (session_token, generation, performance_diagnostics_generation)
+        # A wake can name a pair even when the engine always enumerates all
+        # demand. Only an engine accepting a scope can return a targeted census.
+        if not callable(setter) and not failure and result.scanned_path_pair_ids == {None}:
+            result.is_targeted_scan = False
         publish(result)
         if failure is None:
             run.shape(result.files, True, "scanner_process_return")

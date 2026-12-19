@@ -3,7 +3,7 @@
 import logging
 from abc import ABC, abstractmethod
 from datetime import datetime
-from typing import Callable, List, Optional
+from typing import Callable, List, NamedTuple, Optional
 
 from common import AppError
 from system import SystemFile
@@ -76,6 +76,14 @@ class IScanner(ABC):
 ScanProgressCallback = Callable[..., None]
 
 
+class InventoryChange(NamedTuple):
+    """Affected source revisions and root keys captured at the drain boundary."""
+
+    revisions: tuple[tuple[str | None, int], ...]
+    touched: frozenset[tuple[str | None, str]]
+    committed: frozenset[tuple[str | None, str]]
+
+
 class ScannerResult:
     """
     Results of a system scan
@@ -115,8 +123,12 @@ class ScannerResult:
                  diagnostic_sidecar: Optional[dict[str, object]] = None,
                  failed_local_namespace_by_pair: Optional[dict[Optional[str], frozenset[str]]] = None,
                  local_access_denied_pairs: Optional[set[str | None]] = None,
-                 source: str | None = None):
+                 source: str | None = None, producer: str | None = None):
+        self.change: InventoryChange | None = None
         self.source = source
+        self.producer = producer
+        # The builder consumes standing membership. Command and recovery checks use only fresh files.
+        self.active_snapshot: tuple[SystemFile, ...] | None = None
         self.timestamp = timestamp
         self.files = files
         self.malformed_status_only_file_ids = [] if malformed_status_only_file_ids is None else malformed_status_only_file_ids

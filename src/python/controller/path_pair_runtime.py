@@ -343,7 +343,7 @@ def prepare_path_pair_runtime(
     def process(role: str, scanner: IScanner, interval: str, *, recycle: bool = False) -> ScannerProcess:
         result = ScannerProcess(
             scanner=scanner, interval_in_ms=require_runtime_int(getattr(config.controller, interval), f"Controller.{interval}"),
-            verbose=role != "active", recycle_scan_worker=recycle,
+            verbose=role != "active", recycle_scan_worker=recycle, source=role,
             breadcrumb_trace=context.breadcrumb_trace.create_emitter(), result_available_callback=wake,
             performance_diagnostics=diagnostics if recycle else None,
         )

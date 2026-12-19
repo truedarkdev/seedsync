@@ -94,9 +94,13 @@ class ScanPublicationInput:
         return not bool(getattr(self.result, "failed", False)) and bool(getattr(self.result, "files", ()))
 
     def touched_keys(self) -> set[tuple[PairId, str]]:
+        if self.result is None:
+            return set()
+        if isinstance(self.result, ScannerResult) and self.result.change is not None:
+            return set(self.result.change.touched)
         if self.accumulator is not None:
             return self.accumulator.touched_keys()
-        return {(file.path_pair_id, file.name) for file in self.result.files} if self.result is not None else set()
+        return {(file.path_pair_id, file.name) for file in self.result.files}
 
     def reconciled_pairs(
             self, previous: Iterable[PairId], *, progressive: bool, session_changed: bool,

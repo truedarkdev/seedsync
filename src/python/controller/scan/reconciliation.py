@@ -7,13 +7,11 @@ from common.exclude_patterns import filter_excluded_files
 from system import SystemFile
 
 from .authority import PairId, ScanSide
+from .contract import ScannerResult
 from .intake import ScannerDrain
+from .inventory import Inventory, RootKey as RootKey
 from .publication import JointScanPublication, ScanPublicationInput, plan_joint_scan_publication
 from .source_settlement import PairSourceAdoption, completed_pair_sources
-
-
-RootKey = tuple[PairId, str]
-PublishedRoot = tuple[SystemFile | None, SystemFile | None]
 
 
 @dataclass(frozen=True)
@@ -24,9 +22,12 @@ class ScanSideState:
     completed: set[PairId]
 
     @classmethod
-    def observe(cls, side: ScanPublicationInput, pairs: set[PairId] | None) -> "ScanSideState":
+    def observe(cls, side: ScanPublicationInput, pairs: set[PairId] | None, keys: set[RootKey] | None = None) -> "ScanSideState":
         accumulator, result = side.accumulator, side.result
         if accumulator is not None:
+            if keys is not None:
+                snapshot, authority = accumulator.select_roots(keys)
+                return cls(snapshot, authority, accumulator.incomplete_pairs(), accumulator.completed_pairs())
             return cls(accumulator.snapshot_for_pairs(pairs), accumulator.authority_for_pairs(pairs),
                        accumulator.incomplete_pairs(), accumulator.completed_pairs())
         if result is None or bool(getattr(result, "failed", False)):
@@ -123,7 +124,10 @@ class ReconciliationIntake:
         if self.progressive:
             for side in (self.local, self.remote):
                 if side.result is not None and side.accumulator is not None:
-                    yield side.accumulator.committed_changed_keys()
+                    if isinstance(side.result, ScannerResult) and side.result.change is not None:
+                        yield set(side.result.change.committed)
+                    else:
+                        yield side.accumulator.committed_changed_keys()
 
     def reconcile(
             self, enabled_pairs: set[PairId], read_excludes: Callable[[], str], *, pair_delta: bool,
@@ -216,8 +220,9 @@ def reconcile_scan_publication(
     # On a partial tick keep the complete event's source and both halves of
     # any peer's presence delta. A whole final must read every enabled pair.
     read_pairs = requested | touched_pairs if requested is not None and not standing_final else selected
-    local_state = ScanSideState.observe(local, read_pairs)
-    remote_state = ScanSideState.observe(remote, read_pairs)
+    read_keys = touched if authoritative and not standing_final and not final_pairs else None
+    local_state = ScanSideState.observe(local, read_pairs, read_keys)
+    remote_state = ScanSideState.observe(remote, read_pairs, read_keys)
     unknown = _unknown_pairs(local_state, remote_state, enabled_pairs)
     plan = plan_joint_scan_publication(
         local, remote, progressive=True, authoritative=authoritative, first_published=first_published,
@@ -238,11 +243,8 @@ def reconcile_scan_publication(
                           selected, local_state, remote_state, remote_before_exclusions)
 
 
-class JointScanReconciler:
-    """Keep the last proved Local and Remote halves of each published root."""
-
-    def __init__(self) -> None:
-        self.__published: dict[PairId, dict[str, PublishedRoot]] = {}
+class JointScanReconciler(Inventory):
+    """Join both sources at the inventory boundary before handing facts to consumers."""
 
     def reconcile(
         self,
@@ -258,8 +260,8 @@ class JointScanReconciler:
         if touched_keys is not None:
             keys = touched_keys
         else:
-            pairs = self.__published if completed_pairs is None else completed_pairs
-            keys = {(pair_id, name) for pair_id in pairs for name in self.__published.get(pair_id, ())}
+            pairs = self.pairs.keys() if completed_pairs is None else completed_pairs
+            keys = {(pair_id, name) for pair_id in pairs if pair_id in self.pairs for name in self.pairs[pair_id].published}
             keys.update(local.snapshot, remote.snapshot, local.authority, remote.authority)
 
         local_files: list[SystemFile] = []
@@ -268,8 +270,9 @@ class JointScanReconciler:
             pair_id, name = key
             if pair_id not in enabled_pairs:
                 continue
-            bucket = self.__published.get(pair_id)
-            published = bucket.get(name) if bucket is not None else None
+            pair = self.pair(pair_id)
+            bucket = pair.published
+            published = bucket.get(name)
             local_known = key in local.authority or pair_id in local.completed
             remote_known = key in remote.authority or pair_id in remote.completed
             local_file = local.authority.get(key)
@@ -285,11 +288,8 @@ class JointScanReconciler:
 
             if new is not None and new is not published:
                 if new[0] is None and new[1] is None:
-                    if bucket is not None:
-                        bucket.pop(name, None)
+                    bucket.pop(name, None)
                     new = None
-                elif bucket is None:
-                    self.__published[pair_id] = {name: new}
                 else:
                     bucket[name] = new
             if new is not None:
@@ -305,17 +305,16 @@ class JointScanReconciler:
         self, pair_id: PairId, root_name: str, relative_path: tuple[str, ...],
     ) -> None:
         """Apply one confirmed deletion to Local while preserving Remote."""
-        bucket = self.__published.get(pair_id)
-        if bucket is None or root_name not in bucket:
+        pair = self.pairs.get(pair_id)
+        if pair is None or root_name not in pair.published:
             return
+        bucket = pair.published
         local, remote = bucket[root_name]
         if local is None:
             return
         updated = local.without_confirmed_path(relative_path)
         if updated is None and remote is None:
             bucket.pop(root_name)
-            if not bucket:
-                self.__published.pop(pair_id)
         else:
             bucket[root_name] = (updated, remote)
 

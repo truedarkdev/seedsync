@@ -18,7 +18,7 @@ from .model_builder import ModelBuilder
 from .model_summary import model_record_visible_state
 from .scan import ScannerResult
 from .scan.intake import (
-    ScannerDrain,
+    ScannerDrain, scan_session_token,
 )
 from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.trace_targets import (
@@ -37,7 +37,7 @@ from .progress_observation import (
     _pending_queue_attempts,
 )
 from .scan_drain import (
-    _pop_scan_updates,
+    _pop_scan_updates, file_inventory,
 )
 
 from dataclasses import dataclass
@@ -167,9 +167,15 @@ def reconcile_scans(
         private_observation.record_scan(remote, "remote")
         private_observation.record_scan(local)
 
+    inventory = file_inventory(controller)
+
+    def drain_active() -> ScannerResult | None:
+        process = controller._Controller__active_scan_process
+        return inventory.active_result(process.pop_latest_result(), scan_session_token(process))
+
     drained = ScannerDrain.take(
         lambda side: _pop_scan_updates(controller, side, getattr(controller, f"_Controller__{side}_scan_process")),
-        lambda: controller._Controller__active_scan_process.pop_latest_result(), sources_drained=sources_drained,
+        drain_active, sources_drained=sources_drained,
     )
     latest_remote_scan, latest_local_scan, latest_active_scan = drained.remote, drained.local, drained.active
     try:

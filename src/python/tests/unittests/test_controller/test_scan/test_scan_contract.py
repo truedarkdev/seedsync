@@ -85,7 +85,7 @@ def test_scanner_contract(transport, mode, fail):
     assert len({event.session_token for event in events}) == 1
     for event in events:
         assert isinstance(event, ScannerResult)
-        assert event.source == "remote"
+        assert event.producer == "remote"
         assert event.generation == 1 and event.is_targeted_scan
         assert event.session_token and event.scanned_path_pair_ids == {"pair"}
         assert event.root_scan_outcomes_by_pair == {"pair": {"file": (True, False)}}
