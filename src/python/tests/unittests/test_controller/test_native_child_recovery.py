@@ -640,6 +640,30 @@ def test_recoverable_attempts_reject_replaced_and_still_admitting_receipts(tmp_p
     assert recovery.find(replaced.scope.file_id) is successor
 
 
+@pytest.mark.parametrize("outcome,active", [
+    (NativeChildStep.WAITING, True), (NativeChildStep.RETRY, False),
+    (NativeChildStep.SUPERSEDED, False), (NativeChildStep.PUBLISHED, True),
+])
+def test_native_settlement_tracks_the_receipt_during_nonblocking_commit(tmp_path, outcome, active):
+    move = _recovery_attempt(tmp_path).placement
+    receipt = Mock(spec=retirement_journal.NativeRenameReceipt)
+    receipt.is_current.return_value = True
+    ready = Future()
+    ready.set_result(receipt)
+    move.verify(SimpleNamespace(run_native_child=lambda _: ready), None, None)
+    assert move.poll() is NativeChildStep.VERIFIED
+    future = Future()
+    operations = []
+    lane = SimpleNamespace(run_native_child=lambda op: operations.append(op) or future)
+    move.publish_verified(lane, lambda: outcome)
+    assert move.settling_live_child()
+    future.set_result(operations[0]())
+    assert move.settling_live_child() is active
+    assert move.poll() is outcome
+    if outcome is NativeChildStep.WAITING:
+        assert move.settling_live_child() and move.poll() is NativeChildStep.VERIFIED
+
+
 def test_native_receipt_recheck_retains_the_unharvested_worker(tmp_path):
     scope = NativeChildScope("pair-a", "root/leaf.bin")
     runtime = NativeChildRuntime(str(tmp_path / "settings.cfg"), "/remote", str(tmp_path / "stage"), str(tmp_path / "final"))

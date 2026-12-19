@@ -231,6 +231,11 @@ class ChildPlacementAuthority:
     boundary: ChildPublicationBoundary
     child_resume: ChildResume | None = None
     merge: MergeLeafOffer | None = None
+    handoff_current: Callable[[], bool] | None = None
+
+    @property
+    def scan_guard(self) -> Callable[[], bool]:
+        return self.handoff_current or self.boundary.child_scan_guard()
 
 
 @dataclass(frozen=True, slots=True)
@@ -528,7 +533,7 @@ def confirmed_child_scan_guard(
     if (completed and not attempt.scope.directory and attempt.publication_confirmed and attempt.authority is not None
             and (fence := attempt.fence) is not None and fence.token is not None and fence.matches(scanner, session)
             and attempt.scope.file_id in persisted_final):
-        return attempt.authority.boundary.child_scan_guard()
+        return attempt.authority.scan_guard
     return None
 
 
@@ -537,6 +542,7 @@ class NativeChildEnvironment:
     config_path: str
     remote_path: str | None
     read_peer_roots: Callable[[], tuple[str | None, ...]]
+    handoff_current: Callable[[], bool]
 
 
 ChildStagePublisher = Callable[[tuple[str, str, str, str], ChildPublicationBoundary], MoveFromStagingResult]
@@ -615,7 +621,7 @@ class ChildPlacement:
                 result = publish(anchor.paths, boundary)
                 continuation = boundary.native_continuation
                 if continuation is not None and continuation.step is NativeChildPublishStep.PREPARE:
-                    assert retirement is not None and native_scope is not None and copies is not None
+                    assert retirement is not None and native_scope is not None and copies is not None and self.native is not None
                     binding, expected = retirement
                     child = NativeChildPlacement(binding)
                     lane = copies.child_attempt(scope.pair_id, scope.root, self.fence.child_id, native=True,
@@ -626,6 +632,7 @@ class ChildPlacement:
                         recovery.register(NativeChildAttempt(
                             native_scope, child, ChildPlacementAuthority(
                                 boundary, self.resume.receipt.resume if self.resume is not None else None, self.merge,
+                                self.native.handoff_current,
                             ), reservation,
                         ))
                     return result

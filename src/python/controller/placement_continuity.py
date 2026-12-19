@@ -14,6 +14,7 @@ from .move_copy_ownership import MoveCopyOwnership
 from .scan.scanner_process import ScannerProcess
 
 if TYPE_CHECKING:
+    from .child_placement import ChildPlacementAuthority
     from .placement_paths import PlacementPaths
     from .native_child_placement import NativeChildRecovery
     from .scan.progressive import _ProgressiveScanAccumulator
@@ -25,7 +26,7 @@ class PlacementContinuity:
 
     def __init__(
             self, paths: Callable[[], PlacementPaths],
-            native_children: Callable[[], NativeChildRecovery | None],
+            native_children: Callable[[], NativeChildRecovery[ChildPlacementAuthority] | None],
             local_scan: Callable[[], tuple[ScannerProcess | None, _ProgressiveScanAccumulator | None]],
             stopped: Callable[[str, str | None], bool], *,
             wake: Callable[[], None], logger: Logger, config_path: Callable[[], str | None],
@@ -68,7 +69,7 @@ class PlacementContinuity:
             fence, authority = attempt.fence, attempt.authority
             if (attempt.retry_at <= now and authority is not None and fence is not None and fence.token is not None
                     and fence.matches(scanner, session) and scans.has_pending_root_move(pair_id, file.name, fence.token)
-                    and authority.boundary._scope_epoch_current()
+                    and authority.scan_guard()
                     and not self._stopped(attempt.scope.child, pair_id)):
                 return True
         return False

@@ -27,6 +27,7 @@ from .native_child_placement import (
 from .placement_commands import (
     PlacementCommandScope,
 )
+from .placement_boundary import PlacementFence
 from .placement_paths import PlacementPaths
 from .placement_completion import MoveFromStagingResult, PlacementOperation, PlacementOutcome
 from .scan import (
@@ -48,7 +49,7 @@ class ChildDelivery:
     reserve: Callable
     release: Callable
     paths: Callable[[], PlacementPaths]
-    fence: Callable
+    fence: Callable[..., PlacementFence]
     local_state: Callable
     publish: Callable
     wake: Callable[[], None]
@@ -96,9 +97,19 @@ class ChildDelivery:
                     return MoveFromStagingResult.DEFERRED
                 fence = self.fence(scope, proof.source)
                 roots = paths.roots(scope.child, pair_id)
-                native = child_placement.NativeChildEnvironment(
-                    paths.config, paths.remote(pair_id), lambda: self.paths().peers(pair_id),
-                ) if roots is not None and paths.config and pair_id is not None else None
+                native = None
+                if roots is not None and paths.config and pair_id is not None:
+                    read_root = partial(self.builder.get_remote_source_root, ModelFile.build_file_id(scope.root, pair_id))
+                    original, current = read_root(), fence.is_current
+
+                    def handoff_current() -> bool:
+                        # Keep only the admitted Remote root and epoch guard across
+                        # the deferred handoff. A same-size replacement revokes it.
+                        return current() and original is not None and read_root() is original
+
+                    native = child_placement.NativeChildEnvironment(
+                        paths.config, paths.remote(pair_id), lambda: self.paths().peers(pair_id), handoff_current,
+                    )
                 scanner, scans = self.local_state()
                 placement = child_placement.ChildPlacement(
                     fence, proof.source, native, offer.merge, scans,

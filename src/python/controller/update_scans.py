@@ -15,7 +15,6 @@ from system import SystemFile
 from . import private_observation
 from .final_folder_presentation import FinalFolderPresentationHolds, final_presentation_sources
 from .model_builder import ModelBuilder
-from .model_summary import model_record_visible_state
 from .scan import ScannerResult
 from .scan.intake import (
     ScannerDrain,
@@ -86,7 +85,6 @@ class FolderPublication:
         if (file.final_move_active or previous is None or previous.file_id != file.file_id
                 or file.state not in (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING)
                 or file.complete_local_coverage or not file.local_size
-                or model_record_visible_state(previous) != "moving"
                 or _copy_publication_source(previous) != _copy_publication_source(file)
                 or not self.controller._pending_completions.contains_entry((file.name, file.path_pair_id, file.path_pair_name))
                 or (scans.drain.remote is not None and not scans.intake.progressive)
@@ -95,8 +93,8 @@ class FolderPublication:
             return
         settling = (getattr(getattr(self.controller, "placement_continuity", None), "native_current", None) or getattr(self.controller, "_has_current_native_child_settlement", None))
         if callable(settling):
-            # The child owns physical publication and its journal. This
-            # only keeps the existing Moving phase across a stale root diff.
+            # A matching journal and scan fence own this handoff. A prior
+            # rendered label cannot grant or revoke placement authority.
             file.final_move_active = settling(file) is True
         if not file.final_move_active:
             file.final_move_active = self.holds.keep_moving(

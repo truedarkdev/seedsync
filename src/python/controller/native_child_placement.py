@@ -71,6 +71,7 @@ class NativeChildPlacement:
     def __init__(self, binding: NativeRenameBinding) -> None:
         self.binding = binding
         self._directory_renamed = False
+        self._awaiting_verification = False
         self.directory_admitting = False
         self._preparation: Future[PreparedNativeRename] | None = None
         self._preparation_lane: MoveCopyAttempt | None = None
@@ -111,6 +112,7 @@ class NativeChildPlacement:
             if not self._receipt_work.done():
                 return NativeChildStep.WAITING
             finished, self._receipt_work = self._receipt_work, None
+            self._awaiting_verification = False
             outcome = finished.result()
             if isinstance(outcome, NativeRenameReceipt):
                 self.close_anchors()
@@ -184,7 +186,7 @@ class NativeChildPlacement:
         rename = self._rename
         work = rename or self._receipt_work
         if work is None:
-            return self._receipt is not None
+            return self._awaiting_verification or self._receipt is not None
         if not work.done():
             return True
         if work.cancelled() or work.exception() is not None:
@@ -192,6 +194,9 @@ class NativeChildPlacement:
         result = work.result()
         if rename is not None:
             return result is None
+        if result is NativeChildStep.WAITING:
+            # A busy nonblocking commit keeps its verified receipt for retry.
+            return self._receipt is not None
         return isinstance(result, NativeRenameReceipt) or (
             result in _PUBLISHED_PHASES and result is not NativeChildStep.HANDOFF_UNCONFIRMED
         )
@@ -239,6 +244,9 @@ class NativeChildPlacement:
         return result is None, failure
 
     def finish_rename(self) -> None:
+        # Harvest and verification occur on different controller turns. The
+        # exact journal still owns this move while neither future is present.
+        self._awaiting_verification = self.prepared is not None and self.prepared.record is not None
         self.prepared = None
         self.fallback = None
         self.close_anchors()

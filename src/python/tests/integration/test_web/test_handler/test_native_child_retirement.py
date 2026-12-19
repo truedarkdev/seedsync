@@ -837,6 +837,70 @@ def test_held_native_child_final_sync_keeps_authenticated_queue_stream_and_place
             scanner.close_queues()
 
 
+@pytest.mark.parametrize("supersede", [False, True])
+def test_native_child_retains_ownership_between_rename_and_verification(tmp_path, supersede):
+    controller, scanners, roots, duplicate, retained, _, _, _ = _collision_controller(tmp_path, "pair-b")
+    stage, remote, final = roots[PAIR]
+    duplicate.unlink()
+    source, destination = stage / ROOT / CHILD, final / ROOT / CHILD
+    remote_child = (remote / ROOT / "remaining.bin").rename(remote / ROOT / CHILD)
+    model = controller._Controller__model
+    builder = controller._Controller__model_builder
+    owner = controller._Controller__native_children
+    harvested = []
+    harvest = NativeChildPlacement.harvest_rename
+
+    def after_rename(placement, lock):
+        result = harvest(placement, lock)
+        assert result == (True, None)
+        assert destination.read_bytes() == remote_child.read_bytes() and not source.exists()
+        harvested.append(placement)
+        if supersede:
+            controller.transfer_lifecycle.advance(ROOT_ID)
+        builder.request_rebuild()
+        return result
+
+    try:
+        for scanner in scanners:
+            scanner.run_init()
+            scanner.run_loop()
+        controller.process()
+        baseline = model.get_file(ROOT_ID)
+        assert baseline.local_size == retained.stat().st_size
+        shutil.copy2(remote_child, source)
+        expected = _inode_hash(source)
+        moving = copy(baseline)
+        moving.local_size = moving.transferred_size = moving.remote_size
+        moving.download_progress = 100
+        moving.state = ModelFile.State.DOWNLOADED
+        moving.final_move_pending = moving.complete_local_coverage = True
+        model.update_file(moving)
+        controller._pending_completions.add((ROOT, PAIR, baseline.path_pair_name))
+        with patch.object(NativeChildPlacement, "harvest_rename", after_rename):
+            assert controller._finalize_staging_child(ROOT, CHILD, PAIR) is Controller.MoveFromStagingResult.DEFERRED
+            deadline = time.monotonic() + 4
+            while not harvested and time.monotonic() < deadline:
+                controller.process()
+                time.sleep(.005)
+        attempt = owner.find(CHILD_ID)
+        assert attempt is not None and harvested == [attempt.placement]
+        assert attempt.fence is not None and attempt.fence.token is not None
+        assert controller._Controller__progressive_local_scan_state.has_pending_root_move(PAIR, ROOT, attempt.fence.token)
+        assert _inode_hash(destination) == expected
+        assert CHILD_ID not in controller._Controller__persist.final_move_succeeded_file_names
+        current = model.get_file(ROOT_ID)
+        assert controller.placement_continuity.native_current(current) is not supersede
+        assert current.final_move_active is not supersede
+        assert not current.complete_local_coverage
+        assert current.local_size == baseline.local_size
+        if not supersede:
+            assert model_record_visible_state(current) == "moving"
+    finally:
+        controller.exit()
+        for scanner in scanners:
+            scanner.close_queues()
+
+
 @pytest.mark.parametrize("remote_reset", [False, True])
 def test_held_child_settlement_cannot_replace_moving_with_stopped(tmp_path, remote_reset):
     controller, scanners, roots, duplicate_stage, retained, _, _, _ = _collision_controller(tmp_path, "pair-b")
@@ -966,6 +1030,9 @@ def test_held_child_settlement_cannot_replace_moving_with_stopped(tmp_path, remo
                 process_until(remote_changed, "the real same-size Remote substitution was not admitted")
                 assert view()["visible"] != "moving" and not view()["active"]
                 assert not view()["complete"] and _inode_hash(destination) == expected
+                builder.request_rebuild()
+                controller.process()
+                assert not view()["active"], "a later build revived the replaced child"
 
             release.set()
             controller._Controller__lftp.status.return_value = []
