@@ -2548,6 +2548,29 @@ class ModelBuilder:
         # same-job floor until an authoritative source supplies either proof.
         return source_unavailable
 
+    def owns_folder_progress(self, file_id: str, identity: tuple[int, str], overlay: ActiveProgressOverlay) -> bool:
+        """Distinguish a stale zero base from the live job explicitly reporting zero."""
+        status = self.__lftp_statuses.get(file_id)
+        if (status is None or (status.id, status.type.value) != identity or self.__stop_status(file_id, status)
+                or (status.total_transfer_state.size_local or 0) <= 0):
+            return False
+        current = self.__transfer_retention.freeze_folder(file_id, self.__remote_file(file_id), status, stopping=True)
+        return current is not None and current.size_local == overlay.transferred_size
+
+    def transition_folder_progress(self, file_id: str, stopping: bool) -> None:
+        remote = self.__remote_file(file_id)
+        handoff = self.__transfer_retention.freeze_folder(
+            file_id, remote, self.__lftp_statuses.get(file_id), stopping=stopping,
+        )
+        self.evict_transfer_progress_for_lifecycle({file_id})
+        if handoff is not None:
+            self.__transfer_retention.stopped[file_id] = handoff
+
+    def stopped_folder_source(self, file_id: str) -> SystemFile | None:
+        remote = self.__remote_file(file_id)
+        frozen = self.__transfer_retention.freeze_folder(file_id, remote, None, stopping=False)
+        return remote if frozen is not None else None
+
     def evict_transfer_progress_for_lifecycle(self, file_ids: Set[str]) -> None:
         """Revoke exact transient progress at Queue/Stop lifecycle replacement.
 
@@ -3279,6 +3302,16 @@ class ModelBuilder:
             self, file_id: str, model_root_id: str, remote: Optional[SystemFile], local: Optional[SystemFile],
             status: Optional[TransferStatus], observation: LiveTransferObservation | None, *, is_stopped: bool,
     ) -> RootTransferSelection:
+        # A late poll from the stopped job cannot thaw the display. This
+        # handoff is a display floor only, never a new job's byte offset.
+        if remote is not None and remote.is_dir and (is_stopped or
+                status is not None and status.state == TransferStatus.State.QUEUED):
+            snapshot = self.__transfer_retention.freeze_folder(file_id, remote, None, stopping=False)
+            if snapshot is not None and not local_transfer_snapshot_is_caught_up(local, remote):
+                frozen = _TransferState(snapshot.size_local, remote.size, snapshot.percent_local, None, None)
+                if is_stopped:
+                    return observed_stop(frozen, remote.size)
+                return queued_transfer(frozen, frozen)
         projected = None
         if observation is not None:
             current = self.__split_running_transfer_state(

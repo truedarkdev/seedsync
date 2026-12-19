@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from .queue_dispatch_registry import QueueDispatchRegistry
     from .queue_retry import DeferredQueueOwner, JoinedQueueHandoff
     from .queue_staging import QueueStagingLeaf
-    from .startup_resume import SavedFolderSource
+    from .startup_resume import FolderStageProof, SavedFolderSource
 
 
 @dataclass(frozen=True)
@@ -54,6 +54,29 @@ class FolderQueueAuthority:
     edit: FolderIntentWrite
     exclusions: tuple[list[str], list[ExactPathExclusion]]
     check_staging: bool
+
+
+@dataclass(frozen=True)
+class ResumeMeasurement:
+    authority: FolderQueueAuthority
+    sequence: int
+    roots: tuple[tuple[str, str, int, int], ...]
+    stage: FolderStageProof
+
+    def current(self, dispatch: PendingQueueDispatch) -> FolderResumeProgress | None:
+        binding = self.authority.source
+        identity = self.authority.edit.identity
+        if (dispatch.folder_queue_authority is not self.authority or self.sequence != dispatch.operation_sequence
+                or dispatch.stopped_source is not binding.source or identity is None):
+            return None
+        try:
+            if binding.root_identities() != self.roots or not self.stage.is_current():
+                return None
+        except OSError:
+            return None
+        excluded = {item.relative_path for item in self.authority.exclusions[1]}
+        size = sum(size for path, size in self.stage.bytes_by_path if path not in excluded)
+        return FolderResumeProgress(binding.source, identity[0], size, None, 0)
 
 
 class QueueReservation(Enum):
@@ -340,6 +363,17 @@ class QueueLaunch:
                 wake()
             trace_wait(reservation.value)
         return False
+
+    def measure_stopped_folder(self) -> None:
+        """Read the selected prefix on the existing folder worker, outside shared locks."""
+        dispatch = self.dispatch
+        authority = dispatch.folder_queue_authority
+        if (authority is None or authority.source.source is not dispatch.stopped_source
+                or authority.edit.identity is None or authority.exclusions[0]):
+            return
+        measured = authority.source.verified_stage(authority.edit.identity)
+        if measured is not None:
+            dispatch.resume_proof = ResumeMeasurement(authority, dispatch.operation_sequence, *measured)
 
     def defer_for_restart(
             self, dispatches: QueueDispatchRegistry, binding: SavedFolderSource | None, digest: str | None,

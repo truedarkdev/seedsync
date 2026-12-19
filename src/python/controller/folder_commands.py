@@ -135,13 +135,19 @@ class FolderWriteAuthority:
         authority = dispatch.folder_queue_authority
         if authority is None:
             return QueueStagingAuthority.CURRENT
+        # Recheck filesystem custody on the worker before taking the work
+        # lock. These bytes cannot approve a launch or replace its plan check.
+        proof, dispatch.resume_proof = dispatch.resume_proof, None
+        progress = proof.current(dispatch) if proof is not None else None
         lock = self.work_lock
         if not lock.acquire(timeout=HOLD_LIMIT_NS / 1_000_000_000):
             return QueueStagingAuthority.WORK_LOCK_BUSY
         try:
-            return (QueueStagingAuthority.CURRENT if not self.operations.closing and
-                    self.plan_current(authority)
-                    else QueueStagingAuthority.CHANGED)
+            if self.operations.closing or not self.plan_current(authority):
+                return QueueStagingAuthority.CHANGED
+            if progress is not None:
+                dispatch.startup_folder_progress = progress
+            return QueueStagingAuthority.CURRENT
         finally:
             lock.release()
 
@@ -166,9 +172,11 @@ class FolderWriteScheduling:
             StopLaunch: FolderWriteKind.STOP, StopRestore: FolderWriteKind.RESTORE,
             _NativeFolderRetirement: FolderWriteKind.RETIRE,
         }.get(type(launch), FolderWriteKind.QUEUE)
+        observer = launch.measure_stopped_folder if (isinstance(launch, _QueueLaunch)
+                                                       and launch.dispatch.stopped_source is not None) else None
         if not self.writes.schedule(
                 launch, target, edit, kind=kind, command=getattr(launch, "command", None),
-                custody=custody, can_publish=can_publish,
+                custody=custody, can_publish=can_publish, observe_stage=observer,
         ):
             return False
         self.work.dispatching.add(edit.file_id)

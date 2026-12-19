@@ -404,3 +404,230 @@ def test_local_only_and_active_unknown_or_zero_totals_are_distinct():
     view = model_file_record(row)["view"]
     assert view["total"] == view["transferred"] == 0
     assert view["visible_status"] == "downloading"
+
+
+def test_explicit_folder_stop_freezes_published_bytes_then_rebinds_only_verified_resume(tmp_path):
+    from .test_private_copy_controller_isolation import _fixture_controller
+
+    controller = _fixture_controller(tmp_path)
+    builder = controller._Controller__model_builder
+    root = item_folder()
+    peer = source("two")
+    stage = SystemFile("item", 0, True, is_staging=True)
+    stage.path_pair_id = "one"
+    builder.set_remote_files([root, peer])
+    builder.set_active_files([stage])
+    running = report(550, folder=True)
+    key = running.file_id
+    other = report(350, pair="two")
+    builder.set_lftp_statuses([running, other])
+    controller._Controller__model = builder.build_model()
+    assert controller._Controller__model.published_file(key).transferred_size == 550
+    try:
+        controller.transfer_lifecycle.advance(key, explicit_stop=True)
+        builder.set_stopped_files({key})
+        for rows in ([other], [report(750, folder=True), other], [other]):
+            builder.set_lftp_statuses(rows)
+            builder.request_rebuild()
+            stopped = builder.build_model().get_file(key)
+            assert stopped.explicitly_stopped
+            assert stopped.transferred_size == 550
+            assert stopped.downloading_speed is stopped.eta is None
+            assert model_file_record(stopped)["view"]["visible_status"] == "stopped"
+        controller.transfer_lifecycle.advance(key, queued_file=stopped)
+        builder.set_stopped_files(set())
+        builder.set_lftp_statuses([report(None, job=-8, queued=True, folder=True), other])
+        assert builder.build_model().get_file(key).transferred_size == 550
+        builder.set_startup_folder_progress(key, root, "verified", 570)
+        resumed = report(340, job=8, folder=True)
+        builder.confirm_startup_folder_progress(key, resumed)
+        builder.set_lftp_statuses([resumed, other])
+        for record, visible in records(builder):
+            assert visible == "downloading"
+            assert record["transferred_size"] == 910
+        assert builder.build_model().get_file(other.file_id).transferred_size == 350
+        builder.set_remote_files([item_folder(stamp=99), peer])
+        assert builder.build_model().get_file(key).transferred_size == 0  # empty Stage, no inherited bytes
+    finally:
+        controller.exit()
+
+
+@pytest.mark.parametrize("change", ["none", "sparse", "replacement", "source", "sequence"])
+def test_folder_resume_worker_credits_only_a_current_verified_prefix(tmp_path, change):
+    from types import SimpleNamespace
+    from threading import Event, Lock
+    from unittest.mock import Mock
+    from controller.controller_persist import FolderIntentWrite
+    from controller.folder_commands import FolderWriteAuthority, FolderWriteScheduling
+    from controller.folder_write_lifecycle import FolderWrites
+    from controller.queue_admission import QueueStagingAuthority
+    from controller.queue_dispatch import FolderQueueAuthority, QueueLaunch
+    from controller.queue_dispatch_registry import PendingQueueDispatch
+    from controller.startup_resume import SavedFolderSource
+
+    final, stage = tmp_path / "final", tmp_path / "stage"
+    final.mkdir()
+    folder = stage / "item"
+    folder.mkdir(parents=True)
+    file = folder / "leaf.lftp"
+    if change == "sparse":
+        with file.open("wb") as stream:
+            stream.truncate(570)
+    else:
+        file.write_bytes(b"x" * 570)
+    root = item_folder()
+    key = ModelFile.build_file_id("item", "one")
+    binding = SavedFolderSource(key, "item", root, "/source", str(stage), str(final), ("test", True), "", True)
+    identity = binding.identity_for_current_roots()
+    edit = FolderIntentWrite(key, identity)
+    dispatch = PendingQueueDispatch(0, "item", "one", True, 6)
+    dispatch.folder_queue_authority = FolderQueueAuthority(binding, "one", edit, ([], []), False)
+    dispatch.stopped_source = root if change != "source" else item_folder(stamp=2)
+    launch = QueueLaunch(Mock(), Mock(), dispatch, Mock(), Mock(), True, Mock(), "")
+    observed = Event()
+    lock = Lock()
+    persist = Mock()
+    persist.write_folder_intent.return_value = None
+    writes = FolderWrites(persist, observed.set, Mock())
+    schedule = FolderWriteScheduling(writes, SimpleNamespace(dispatching=set()), lock, "settings")
+    try:
+        # The filesystem read must not require the work-state lock.
+        with lock:
+            assert schedule.schedule(launch, "settings", edit)
+            assert observed.wait(3)
+        if change == "replacement":
+            replacement = folder / "new"
+            replacement.write_bytes(b"y" * 570)
+            replacement.replace(file)
+        if change == "sequence":
+            dispatch.operation_sequence += 1
+        authority = SimpleNamespace(work_lock=lock, operations=SimpleNamespace(closing=False),
+                                    plan_current=lambda candidate: candidate is dispatch.folder_queue_authority)
+        assert FolderWriteAuthority.native_current(authority, dispatch) == QueueStagingAuthority.CURRENT
+        if change == "none":
+            assert dispatch.startup_folder_progress.stage_bytes == 570
+            assert dispatch.startup_folder_progress.source is root
+        else:
+            assert dispatch.startup_folder_progress is None
+        persist.write_folder_intent.assert_called_once_with("settings", edit)
+    finally:
+        writes.begin_shutdown()
+        writes.shutdown(lambda _: True, lambda _: None)
+
+
+@pytest.mark.parametrize("target_dir", [True, False])
+@pytest.mark.parametrize("base", [0, 25])
+@pytest.mark.parametrize("other", ["disjoint", "overlap", "unknown", "replaced"])
+def test_stop_and_queue_never_republish_disjoint_peers_old_bases(tmp_path, target_dir, base, other):
+    from common import PathPair
+    from model import ActiveProgressOverlay
+    from .test_private_copy_controller_isolation import _fixture_controller
+
+    controller = _fixture_controller(tmp_path)
+    model = controller._Controller__model
+    pair = "one"
+    pairs = {pair, "two"}
+    controller._Controller__path_pairs_by_id = {
+        scope: PathPair("/source/" + scope, "/final/" + scope, name=scope, id=scope) for scope in pairs
+    }
+    controller._Controller__path_pair_staging_paths = {scope: "/stage/" + scope for scope in pairs}
+    controller.scan_authority.local = controller.scan_authority.remote = pairs
+    if other == "overlap":
+        controller._Controller__path_pair_staging_paths["two"] = "/stage/one"
+    if other == "unknown":
+        controller.scan_authority.remote = {pair}
+    roots = []
+    jobs, updates = {}, []
+    try:
+        for index, name in enumerate(("first", "second", "third", "first"), 1):
+            root = ModelFile(name, target_dir if index == 1 else True)
+            root.path_pair_id = pair if index < 4 else "two"
+            root.state = ModelFile.State.DOWNLOADING
+            root.remote_size = 100
+            root.local_size = 0
+            root.is_stoppable = True
+            root.transferred_size = root.download_progress = base
+            jobs[root.file_id] = (index, "mirror" if root.is_dir else "pget")
+            model.add_file(root, structural_job_identity=jobs[root.file_id])
+            roots.append(root)
+
+        target, *peers = roots
+        key = peers[0].file_id
+
+        from model import VersionOnlyModelListener
+
+        class Listener(VersionOnlyModelListener):
+            def model_version_changed(self, version, pair_id, file_id):
+                if file_id == key:
+                    record = model_file_record(model.published_file(key))
+                    updates.append((version, record["view"]["transferred"]))
+
+        model.add_listener(Listener())
+        overlays = {file_id: ActiveProgressOverlay(59, 59, 10, 4) for file_id in jobs}
+        assert model.publish_active_lftp_root_counters(overlays, jobs, lambda _: True, lambda _: 0)[1] == "accepted"
+        assert model.published_file(key).transferred_size == 59
+        builder = controller._Controller__model_builder
+        sources, rows = [], []
+        for root in peers:
+            remote = SystemFile(root.name, 100, True, mtime_ns=1)
+            remote.path_pair_id = root.path_pair_id
+            sources.append(remote)
+            row = TransferStatus(jobs[root.file_id][0], TransferKind.FOLDER_WORK,
+                                 TransferStatus.State.RUNNING, root.name)
+            row.path_pair_id = root.path_pair_id
+            row.total_transfer_state = TransferCounters(59, 100, 59, 10, 4)
+            rows.append(row)
+        builder.set_remote_files(sources)
+        builder.set_lftp_statuses(rows)
+        assert builder.record_read_only_lftp_root_counter_overlays({p.file_id: overlays[p.file_id] for p in peers})
+        state = controller._lftp_status
+        epoch = getattr(controller, "_Controller__progress_publication_epoch", 0)
+        state.consume(LftpStatusObservation("healthy", rows, True, datetime.now()), epoch, current_epoch=epoch)
+        cross_key = peers[-1].file_id
+        if other == "replaced":
+            assert model.clear_published_file_job_identity_if_matches(cross_key, jobs[cross_key])
+        expected = [59, 59, 59 if other == "disjoint" else base]
+        controller.transfer_lifecycle.advance(target.file_id, explicit_stop=True)
+        assert [model.published_file(peer.file_id).transferred_size for peer in peers] == expected
+        # A scan can replace the base after Stop but before a complete status arrives.
+        from controller.transfer_poll import PollMembership
+        from copy import copy
+        updater = controller._Controller__updater
+        scope = updater._capture_poll_scope(state)
+        intake = state.consume(LftpStatusObservation("inflight"), scope.epoch, current_epoch=scope.epoch)
+        publication = updater._progress_publication(
+            scope, PollMembership.capture(intake, False), intake.rows, None, model, controller._pending_completions, builder,
+        )
+        publication.replace_scan_delta(lambda: model.update_file(copy(model.get_file(key))), after_full_build=False)
+        assert [model.published_file(peer.file_id).transferred_size for peer in peers] == expected
+        target.explicitly_stopped = True
+        controller.transfer_lifecycle.advance(target.file_id, queued_file=target)
+        assert [model.published_file(peer.file_id).transferred_size for peer in peers] == expected
+        assert model.publish_active_lftp_root_counters(
+            {peer.file_id: ActiveProgressOverlay(62, 62, 10, 4) for peer in peers},
+            {peer.file_id: jobs[peer.file_id] for peer in peers}, lambda _: True, lambda _: 0,
+        )[1] == "accepted"
+        assert model.published_file(key).transferred_size == 62
+        assert [done for _, done in updates] == [59, 59, 62]
+        assert updates[0][0] < updates[1][0] < updates[2][0]
+    finally:
+        controller.exit()
+
+
+def test_admitted_saved_folder_starts_verification_before_the_next_turn():
+    from controller.startup_resume import StartupStageReads
+    from threading import Event
+    from unittest.mock import Mock
+
+    reads = StartupStageReads()
+    ready = Event()
+    request = Mock()
+    request.source.file_id = "item"
+    command = Mock()
+    reads.request_folder(command, request, ready.set)
+    assert ready.wait(2)
+    request.read.assert_called_once_with()
+    (completed, result), = reads.advance_folders(ready.set)
+    assert completed is command
+    assert result.proof is request.read.return_value
+    reads.close()

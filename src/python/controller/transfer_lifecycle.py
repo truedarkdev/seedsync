@@ -52,7 +52,8 @@ class TransferProgressFence:
     evict: Callable[[set[str]], None]
     stop_display: Callable[[], StopDisplayProgress | None]
     queue_peers: Callable[[ModelFile, Callable[[str], int]], set[str]]
-    retire_status: Callable[[], None]
+    retire_status: Callable[[set[str]], None]
+    transition: Callable[[str, bool], None] | None = None
 
 
 class TransferLifecycle:
@@ -78,20 +79,27 @@ class TransferLifecycle:
             discard(file_id)
         progress = self._progress
         progress.floors().pop(file_id, None)
-        progress.evict({file_id})
+        resuming = queued_file is not None and queued_file.is_dir and queued_file.explicitly_stopped
+        if progress.transition is not None and (explicit_stop or resuming):
+            progress.transition(file_id, explicit_stop)
+        else:
+            progress.evict({file_id})
         with progress.lock():
             display = progress.stop_display()
-            peers = set() if display is None else display.prepare(file_id, explicit_stop=explicit_stop)
+            peers: set[str] = set() if display is None else display.prepare(file_id, explicit_stop=explicit_stop)
             model = progress.model()
+            target = model.published_file(file_id) if explicit_stop else queued_file
+            if isinstance(target, ModelFile):
+                # Stop and Queue revoke only overlapping ownership. Each
+                # disjoint peer must match its own published job and epoch.
+                peers.update(progress.queue_peers(target, self.epoch))
             if explicit_stop:
                 model.withdraw_folder_progress_for_stop(file_id, self.epoch(file_id))
-            elif queued_file is not None:
-                peers = progress.queue_peers(queued_file, self.epoch)
             if peers:
                 model.clear_active_progress_overlays_except(peers)
             else:
                 model.clear_active_progress_overlays()
-            progress.retire_status()
+            progress.retire_status(peers)
         self.epochs[file_id] = self.epoch(file_id) + 1
 
         belongs = lifecycle_members(file_id)

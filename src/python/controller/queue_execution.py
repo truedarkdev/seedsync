@@ -187,6 +187,8 @@ class QueueIssuer:
             refresh, source_identity, permission,
             self.starts.snapshot(file.file_id), exclude_patterns, partial(readiness.folders().selected_remote, file),
         )
+        if target.native and stopped_marked and file.is_dir and command.origin == "manual":
+            dispatch.stopped_source = readiness.builder.stopped_folder_source(file.file_id)
         staging_guard = dispatch.queue_guard
         # Optional child authority must never change Queue admission.
         with suppress(Exception):

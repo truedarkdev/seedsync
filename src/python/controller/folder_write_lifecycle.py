@@ -103,13 +103,23 @@ class FolderWrites(Generic[Launch, Waiter]):
     def schedule(self, launch: Launch, target: str, edit: FolderIntentWrite, *,
                  kind: FolderWriteKind = FolderWriteKind.QUEUE, command: Waiter | None = None,
                  custody: Callable[[], bool] | None = None,
-                 can_publish: Callable[[], bool] | None = None) -> bool:
+                 can_publish: Callable[[], bool] | None = None,
+                 observe_stage: Callable[[], None] | None = None) -> bool:
         if self._closing or edit.file_id in self._pending:
             return False
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="seedsync-folder-persist")
         try:
-            future = self._executor.submit(self._write_folder_record, target, edit, custody, can_publish)
+            def write() -> tuple[FolderIntentWrite | None, bool]:
+                if observe_stage is not None:
+                    try:
+                        observe_stage()
+                    except Exception:
+                        # Display measurements cannot veto or authorize a write.
+                        pass
+                return self._write_folder_record(target, edit, custody, can_publish)
+
+            future = self._executor.submit(write)
         except RuntimeError:
             self._warn("Could not schedule folder restart intent")
             return False

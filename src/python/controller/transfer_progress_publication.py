@@ -113,6 +113,7 @@ class ProgressAuthority:
     ordinary_peers: Callable[[], ProtectedOverlays] | None = None
     refresh_owners: Callable[[], dict[str, JobIdentity]] | None = None
     refresh_command_targets: Callable[[], None] | None = None
+    witnessed: Callable[[str, JobIdentity, ActiveProgressOverlay], bool] | None = None
 
 
 class ProgressPublication:
@@ -159,11 +160,22 @@ class ProgressPublication:
             return {}
         return self._mirror_ownership_index
 
+    def _carried_peers(self) -> dict[str, JobIdentity]:
+        lease = self._poll.state.peers
+        witnessed = self._authority.witnessed
+        if (lease is None or witnessed is None or not self._current()
+                or lease.epoch != self._poll.epoch or datetime.now() > lease.expires):
+            return {}
+        return {key: job for key, job in lease.jobs.items()
+                if key not in self.statuses and (overlay := self._model.active_progress_overlay(key)) is not None
+                and witnessed(key, job, overlay) is True}
+
     def _refreshing_mirrors(self) -> dict[str, JobIdentity]:
+        owners = self._carried_peers()
         if (self._poll.intake.source in {"cached_inflight", "cached_retry", "cached_unhealthy", "cached_error"}
                 and callable(self._authority.refresh_owners)):
-            return self._authority.refresh_owners()
-        return {}
+            owners.update(self._authority.refresh_owners())
+        return owners
 
     def structural_identity(self, file: ModelFile) -> JobIdentity | None:
         current = self._authority.read_epoch(None)

@@ -88,7 +88,7 @@ def _prepare_stop_peer(authority: StopPeerFences, model, builder, stopped_id, ac
         if posixpath.commonpath(normalized) in normalized:
             return None
     pair = peer.path_pair_id
-    if (pair is None or pair == stopped.path_pair_id or pair in builder.unknown_local_path_pair_ids_snapshot()
+    if (pair is None or pair in builder.unknown_local_path_pair_ids_snapshot()
             or authority.completing(peer_id)):
         return None
     peer_custody = builder.active_staging_custody(peer_id)
@@ -291,6 +291,7 @@ class StopDisplayProgress:
 def queue_progress_peers(
         file: ModelFile, model: Model, roots: PlacementPaths, reconciled: Callable[[str | None], bool],
         epoch: Callable[[str], int],
+        witnessed: Callable[[str, tuple[int, str], ActiveProgressOverlay], bool] | None = None,
 ) -> set[str]:
     overlays = model.active_progress_overlays_snapshot()
     if not isinstance(overlays, dict) or not overlays:
@@ -315,7 +316,7 @@ def queue_progress_peers(
     if target is None:
         return set()
     jobs = model.active_progress_overlay_job_identities_snapshot()
-    snapshots = {}
+    snapshots: dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]] = {}
     for file_id, overlay in overlays.items():
         peer = model.published_file(file_id)
         if peer is None or file_id not in jobs or not reconciled(peer.path_pair_id):
@@ -323,4 +324,8 @@ def queue_progress_peers(
         source = paths(peer)
         if source is not None and not configured_transfers_overlap(target, source):
             snapshots[file_id] = (overlay, jobs[file_id])
-    return model.matching_active_progress_overlays(snapshots, epoch, counterless_base_file_ids=snapshots.keys())
+    continuing = {key for key, (overlay, job) in snapshots.items()
+                  if witnessed is not None and witnessed(key, job, overlay) is True}
+    return model.matching_active_progress_overlays(
+        snapshots, epoch, counterless_base_file_ids=snapshots.keys(), continuing_mirror_file_ids=continuing,
+    )

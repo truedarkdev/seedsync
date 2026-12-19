@@ -125,7 +125,7 @@ class QueueStartup:
             self.recovery.retry(file.path_pair_id)
         elif proof is SavedFolderProofWait.READ:
             assert request is not None and self.reads is not None
-            self.reads.request_folder(command, request)
+            self.reads.request_folder(command, request, self.wake)
             self.wake()
         elif proof is None or not self.readiness.builder.allows_saved_folder_resume(file.file_id):
             folders.clear_presentation(file.file_id)

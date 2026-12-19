@@ -401,6 +401,16 @@ class SavedFolderSource:
                    [root[:2] for root in roots])
         return source_digest or stream_root_fingerprint(self.source), hashlib.sha256(json.dumps(binding).encode("utf-8")).hexdigest()
 
+    def verified_stage(
+            self, saved_identity: tuple[str, str],
+    ) -> tuple[tuple[tuple[str, str, int, int], ...], FolderStageProof] | None:
+        paths = self.paths()
+        roots = self.root_identities() if paths is not None else None
+        if roots is None or self.identity(roots) != saved_identity:
+            return None
+        stage = verify_folder_stage(paths[0], self.source, self.single_stream_temp)
+        return (roots, stage) if stage is not None else None
+
     def identity_for_current_roots(self, *, source_digest: str | None = None) -> tuple[str, str] | None:
         roots = self.root_identities() if self.paths() is not None else None
         return self.identity(roots, source_digest=source_digest) if roots is not None else None
@@ -428,12 +438,8 @@ class SavedFolderRequest:
         return self.scans is None and (previous is None or previous.matches_binding(self))
 
     def read(self) -> SavedFolderProof | None:
-        paths = self.source.paths()
-        roots = self.source.root_identities() if paths is not None else None
-        if roots is None or self.source.identity(roots) != self.saved_identity:
-            return None
-        stage = verify_folder_stage(paths[0], self.source.source, self.source.single_stream_temp)
-        return SavedFolderProof(self, roots, stage) if stage is not None else None
+        verified = self.source.verified_stage(self.saved_identity)
+        return SavedFolderProof(self, *verified) if verified is not None else None
 
 
 @dataclass(frozen=True)
@@ -601,15 +607,20 @@ class StartupStageReads:
         else:
             self._work[pair_id] = _StageRead(binding)
 
-    def request_folder(self, command: Command, request: SavedFolderRequest) -> None:
+    def request_folder(self, command: Command, request: SavedFolderRequest,
+                       wake: Callable[[], None] | None = None) -> None:
         if self._closed:
             return
         existing = self._folders.get(request.source.file_id)
         if existing is None:
-            self._folders[request.source.file_id] = _FolderRead(command, request)
+            existing = self._folders[request.source.file_id] = _FolderRead(command, request)
         elif not existing.requested.matches(request):
             existing.command = command
             existing.requested = request
+        # A completed scan can hand off to the verifier in this turn. Never
+        # wait for another controller cycle just to launch the read.
+        if wake is not None and existing.reading is None and self._active_reads() < self._MAX_ACTIVE_READS:
+            existing.reading = request, _start_stage_read(request.read, wake)
 
     def pending_folder(self, file_id: str) -> SavedFolderRequest | None:
         work = self._folders.get(file_id)
@@ -624,8 +635,7 @@ class StartupStageReads:
     def advance_folders(
             self, wake: Callable[[], None],
     ) -> list[tuple[Command, SavedFolderReadResult]]:
-        active = sum(work.reading is not None and not work.reading[1].done() for work in self._work.values())
-        active += self._active_folder_reads()
+        active = self._active_reads()
         ready = []
         for file_id, work in tuple(self._folders.items()):
             reading = work.reading
@@ -644,6 +654,11 @@ class StartupStageReads:
                     work.reading = (work.requested, _start_stage_read(work.requested.read, wake))
                     active += 1
         return ready
+
+    def _active_reads(self) -> int:
+        return self._active_folder_reads() + sum(
+            work.reading is not None and not work.reading[1].done() for work in self._work.values()
+        )
 
     def _active_folder_reads(self) -> int:
         return sum(work.reading is not None and not work.reading[1].done() for work in self._folders.values())

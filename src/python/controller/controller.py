@@ -874,7 +874,8 @@ class Controller:
     def __begin_lftp_stop_poll(self, stop: StopSettlement) -> None:
         now = time.monotonic()
         with self.__model_lock:
-            self.__invalidate_transfer_status_locked()
+            handoff = self._lftp_status.peers
+            self.__invalidate_transfer_status_locked(set(handoff.jobs) if handoff else None)
             stop.begin_observing(self.__progress_publication_epoch, now)
         self._lftp_status.refresh_at()
 
@@ -1087,12 +1088,22 @@ class Controller:
             if callable(evict_progress):
                 evict_progress(file_ids)
 
+        def transition(file_id: str, stopping: bool) -> None:
+            builder = getattr(self, "_Controller__model_builder", None)
+            if isinstance(builder, ModelBuilder):
+                builder.transition_folder_progress(file_id, stopping)
+            else:
+                evict({file_id})
+
         return TransferLifecycle(
             TransferProgressFence(
                 lambda: self.__model_lock, lambda: self.__model, lambda: self.__persist.display_progress_floors, evict,
                 lambda: self.__dict__.get("stop_display"),
-                lambda file, epoch: queue_progress_peers(file, self.__model, self._placement_paths, self.scans.reconciled, epoch),
-                self.__invalidate_transfer_status_locked,
+                lambda file, epoch: queue_progress_peers(
+                    file, self.__model, self._placement_paths, self.scans.reconciled, epoch,
+                    getattr(getattr(self, "_Controller__model_builder", None), "owns_folder_progress", None),
+                ),
+                self.__invalidate_transfer_status_locked, transition,
             ),
             discard_root_evidence=(discard_copy, revoke_child_merge,
                                    lambda file_id: self._pending_completions.regular.discard(file_id), discard_final),
@@ -1100,10 +1111,10 @@ class Controller:
                                        lambda belongs: self.__child_retries.invalidate(belongs)),
         )
 
-    def __invalidate_transfer_status_locked(self) -> None:
+    def __invalidate_transfer_status_locked(self, peers: set[str] | None = None) -> None:
         """Invalidate the one in-flight status snapshot at a fence boundary."""
         self.__progress_publication_epoch = getattr(self, "_Controller__progress_publication_epoch", 0) + 1
-        self._lftp_status.retire()
+        self._lftp_status.retire(epoch=self.__progress_publication_epoch, peers=peers)
         self.__lftp_owner.discard_status(cancel=True)
         self._poll_trace.correlation = None
 

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import suppress
 from itertools import islice
 from typing import Callable, Iterable, Mapping, Optional, Sequence, TYPE_CHECKING, cast
 
@@ -20,11 +21,11 @@ from common.root_progress_trace import (
     speed_bucket,
 )
 from model.transfer import TransferStatus
-from model import ModelFile
+from model import Model, ModelFile
 
-from . import poll_trace
+from . import poll_trace, private_observation
 from .lftp_status_intake import (
-    LFTP_STATUS_SOURCES as _COMPLETION_GATE_LFTP_SOURCES,
+    LFTP_STATUS_SOURCES as _COMPLETION_GATE_LFTP_SOURCES, LftpStatusIntake,
 )
 from .status_observation import (
     COUNT_LIMIT as _LFTP_STATUS_TRACE_COUNT_LIMIT,
@@ -344,6 +345,50 @@ def _record_pending_queue_overlay_publications(
                     logger.debug("Ignoring pending Queue overlay breadcrumb failure", exc_info=True)
                 except Exception:
                     pass
+
+
+def record_poll_consumption(controller: object, model: Model, intake: LftpStatusIntake) -> str | None:
+    """Join optional lineage to this accepted result, never to the next tick."""
+    if not intake.observation.completed:
+        return None
+    with suppress(Exception):
+        if not _lftp_status_lineage_trace_enabled(controller):
+            return None
+        read = getattr(controller, "_take_lftp_status_poll_correlation", None)
+        token = _safe_lftp_status_poll_correlation(read()) if callable(read) else None
+        details = {"source": intake.source, "fresh": intake.fresh, "healthy": intake.healthy}
+        _record_lftp_poll_join_breadcrumb(controller, token, "status_consumed", details)
+        _record_progress_lineage(controller, token, "status_consume", details)
+        if token is not None:
+            def published(global_version: int, scope_version: int) -> None:
+                _record_progress_lineage(controller, token, "model_mutation", {
+                    "outcome": "mutated", "model_version": global_version, "scope_version": scope_version,
+                })
+            model.set_version_publication_callback(published)
+        return token
+    return None
+
+
+def record_private_poll(
+        intake: LftpStatusIntake, prior: Sequence[TransferStatus], filtered: Sequence[TransferStatus],
+        correlation: str | None, backend: object, epoch: int | None, retry: bool,
+) -> str | None:
+    with suppress(Exception):
+        target = private_observation.status_target()
+        if target:
+            delay = intake.retry_delay
+            with private_observation.observe_phase(target, "status_intake"):
+                private_observation.record_status_intake(target, {
+                    "poll": correlation, "poll_timing": "intake_only",
+                    "job_process_pid": "unavailable", "job_exit": "unavailable", "epoch": epoch,
+                    "source": intake.source, "fresh": intake.fresh, "healthy": intake.healthy,
+                    "retry_active": retry,
+                    "scheduled_retry_ms": int(delay.total_seconds() * 1000) if delay is not None else None,
+                    "failure_reason": _lftp_status_poll_failure_reason(backend, intake.observation.error)
+                    if delay is not None else None,
+                }, previous=prior, raw=intake.rows, filtered=filtered)
+        return target
+    return None
 
 
 def _lftp_status_lineage_trace_enabled(controller: object) -> bool:

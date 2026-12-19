@@ -37,7 +37,7 @@ from common.performance_diagnostics import (
 )
 from transfer.observation import requires_census, uses_checkpoint_files
 from model.transfer import TransferExit, TransferKind, TransferStatus
-from model import ActiveProgressOverlay, ModelFile
+from model import ActiveProgressOverlay, Model, ModelFile
 from system import SystemFile
 
 from .download_start_lifecycle import DownloadStartLifecycle
@@ -53,30 +53,28 @@ from .child_reconciliation import ChildCandidates, ChildReconciliation
 from .delete.auto_purge import AutoPurgeCandidates
 from .completion_trace import CompletionTrace
 from .child_trace import ChildTrace, ChildTraceHistory
-from .queue_dispatch_registry import QueueDispatchRegistry, pending_queue_observation
+from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry, pending_queue_observation
+from .pending_completion import PendingCompletions
 from .stage_publication import request_final_move_scan
 from .active_progress_trace import ActiveProgressTrace
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan, MeasuredLock
 from .transfer_progress_publication import (
     ProgressAuthority, ProgressPoll, ProgressPublication, healthy_mirror_sources,
 )
-from .active_progress_publication import status_rows_by_file_id
+from .transfer_poll import PollMembership, PollScope, QueueProjection, RunningOwners, idle_completions
 from .extract.observations import ExtractionBatch, trace_results
 from .final_folder_presentation import ChildScanWait, FinalFolderPresentationHolds
 from .bounded_render import OrdinaryLocalAdditionRender
 from .child_finalization import active_child_transfers
 from .lftp_status_intake import (
     LFTP_STATUS_SOURCES as _COMPLETION_GATE_LFTP_SOURCES,
-    LftpStatusObservation, observe_status_poll,
+    LftpStatusIntake, LftpStatusObservation, LftpStatusPollRequest, LftpStatusState, observe_status_poll,
 )
 from .completion_retirement import (
-    CompletionEntry, CompletionRetirement, CompletionSnapshotEviction, resolve_retired_jobs,
+    CompletionEntry, CompletionRetirement, CompletionSnapshotEviction, RetiredJobs, resolve_retired_jobs,
 )
 from .local_scan_sources import LocalScanToken
 from .model_builder import ModelBuilder
-from .status_observation import (
-    failure_reason as _lftp_status_poll_failure_reason,
-)
 from .pending_completion_floor import (
     CapturedCompletionFloor,
     PendingCompletionPublication as _PendingCompletionPublication,
@@ -120,7 +118,7 @@ from .automatic_placement import (
 from .progress_observation import (
     _active_delta_poll_decision_diagnostics,
     _active_delta_rejection_trace_enabled, _active_delta_status_count_bucket,
-    _lftp_status_lineage_trace_enabled, _pending_queue_attempts, _record_lftp_poll_join_breadcrumb, _record_lftp_status_breadcrumb,
+    record_poll_consumption, record_private_poll, _pending_queue_attempts, _record_lftp_poll_join_breadcrumb, _record_lftp_status_breadcrumb,
     _record_lftp_status_membership_transition, _record_pending_queue_overlay_publications,
     _record_progress_lineage, _record_progress_lineage_summary,
 )
@@ -134,7 +132,7 @@ from .scan_observation import (
 from .update_timing import _ModelFinalizationBreadcrumbSpan
 
 from .update_scans import FolderPublication, UpdateScans, reconcile_scans
-from .transfer_update import AuxiliaryResults, PollObservations, TransferRows, TransferUpdate
+from .transfer_update import AuxiliaryResults, PollObservations, PollTraceInputs, TransferRows, TransferUpdate
 from .scan_observation import record_scan_result_attribution
 from .source_update import adopt_sources
 from .render_choice import RebuildEvidence, select_render
@@ -1232,68 +1230,68 @@ class ModelUpdater:
 
     def _ingest_status(self, scan_wave: UpdateScans) -> tuple[TransferUpdate, AuxiliaryResults]:
         controller = self._controller
-        model, model_builder = controller._Controller__model, controller._Controller__model_builder
-        completion_progress, pending_completions = controller._Controller__pending_completion_progress, controller._pending_completions
-        lftp_status_poll_correlation: Optional[str] = None
-        status_state = controller._lftp_status
-        # Fence a status request at submission time.  A Queue/Stop/reconfigure
-        # can complete while an async owner is still obtaining this snapshot.
+        state, builder = controller._lftp_status, controller._Controller__model_builder
+        model, pending = controller._Controller__model, controller._pending_completions
+        scope = self._capture_poll_scope(state)
+        request = self._request_status(scan_wave, state)
+        initial = PollTraceInputs(False, [], False, {})
+        with suppress(Exception):
+            initial = self._observe_poll_request(scope, scan_wave, request, builder)
+        intake = self._read_status(scope, request, state, builder)
+        correlation = record_poll_consumption(controller, model, intake)
+        self.__progress_lineage_correlation = correlation
+        auxiliary = self._take_auxiliary_results()
+        membership = PollMembership.capture(intake, state.can_observe_absence(intake, scope.epoch))
+        previous = set(controller._Controller__malformed_status_only_file_ids)
+        filtered = self._filter_status(scope, scan_wave, membership, previous, builder)
+        observations = self._observe_status(scope, scan_wave, membership, filtered, previous,
+                                            initial, correlation, request.due, pending)
+        progress = self._progress_publication(scope, membership, filtered, correlation, model, pending, builder)
+        projection = self._project_queue(scope, membership, filtered, correlation, builder, state,
+                                         final=scan_wave.result.plan.final)
+        owners = RunningOwners.compare(intake.rows, projection.consumed, scope.previous)
+        retired, evictions = self._retire_jobs(
+            scope, membership, filtered, projection, owners, progress, correlation, scan_wave.drain.active, builder,
+        )
+        controller._Controller__active_downloading_file_names = owners.visible
+        if controller._Controller__malformed_status_only_file_ids != previous:
+            state.refresh_at()
+        if auxiliary.extraction.statuses is not None:
+            controller._Controller__active_extracting_file_names = auxiliary.extraction.active(
+                lambda pair: controller._Controller__get_path_pair(pair))
+        with suppress(Exception):
+            self._observe_active_jobs(intake, projection, state)
+        self._schedule_active_scan(scan_wave, pending)
+        rows = TransferRows(intake, scope.epoch, scope.active, membership.index, membership.counts,
+                            set(membership.index), filtered, projection.displayed, projection.consumed)
+        return TransferUpdate(rows, progress, retired, projection.folders, evictions,
+                              intake.recovered, observations), auxiliary
+
+    def _capture_poll_scope(self, state: LftpStatusState) -> PollScope:
+        controller = self._controller
         with controller._Controller__model_lock:
-            lftp_status_publication_epoch = getattr(
-                controller, "_Controller__progress_publication_epoch", 0,
-            )
-        pre_poll_lftp_statuses = status_state.known_rows(lftp_status_publication_epoch)
-        poll_decision_diagnostics: dict[str, object] = {}
+            epoch = getattr(controller, "_Controller__progress_publication_epoch", 0)
+        return PollScope.capture(epoch, state.known_rows(epoch),
+                                 controller._Controller__active_downloading_file_names,
+                                 controller._Controller__prev_downloading_file_names)
+
+    def _request_status(self, scan_wave: UpdateScans, status_state: LftpStatusState) -> LftpStatusPollRequest:
+        controller = self._controller
         now = datetime.now()
         current_lftp_status_poll_healthy = getattr(controller._Controller__lftp, "last_status_poll_healthy", True)
-        # Capture the controller's active LFTP identity before a fresh empty
-        # status can retire it below. The active scanner also receives
-        # extracting and pending-completion roots, so only this bounded
-        # handoff can later authorize a delayed scan to wake an idle poller.
-        pre_poll_active_lftp_file_ids = {
-            ModelFile.build_file_id(file_name, path_pair_id)
-            for file_name, path_pair_id, _ in (
-                list(controller._Controller__active_downloading_file_names) +
-                list(controller._Controller__prev_downloading_file_names)
-            )
-        }
-        pre_poll_active_lftp_file_ids.update({
-            status.file_id
-            for status in pre_poll_lftp_statuses
-            if status.state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING)
-        })
-        active_scan_trace_enabled = scan_wave.drain.active is not None and \
-            update_timing._controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info")
-        pre_poll_active_scan_targets: list[tuple[str, str, Optional[str]]] = []
-        pre_poll_active_scan_targets_incomplete = False
-        if active_scan_trace_enabled:
-            try:
-                (
-                    pre_poll_active_scan_targets,
-                    pre_poll_active_scan_targets_incomplete,
-                ) = _sample_pre_poll_active_scan_targets(
-                    controller, pre_poll_active_lftp_file_ids,
-                )
-            except Exception:
-                # Diagnostics must not change the active scan or polling path.
-                pre_poll_active_scan_targets_incomplete = True
         active_scan_poll_wakeup = controller._active_demand.needs_status(
             scan_wave.drain.active, idle=status_state.idle_authoritative, retry=status_state.retry_active,
         )
         take_manual_refresh = getattr(controller, "take_manual_retry_status_refresh", None)
         manual_refresh_due = callable(take_manual_refresh) and take_manual_refresh(now) is True
-        request = status_state.request(
+        return status_state.request(
             now, manual_refresh=manual_refresh_due, scan_wake=active_scan_poll_wakeup,
             backend_healthy=current_lftp_status_poll_healthy,
         )
-        # Snapshot the decision inputs before a fresh poll can change cache,
-        # idle authority, retry state, or its next cadence.  This remains
-        # diagnostic-only and is built only under the existing debug gate.
-        if _active_delta_rejection_trace_enabled(controller):
-            poll_decision_diagnostics = _active_delta_poll_decision_diagnostics(
-                controller, model_builder, scan_wave.drain.active, poll_due=request.due,
-                poll_due_reason=request.reason,
-            )
+
+    def _read_status(self, scope: PollScope, request: LftpStatusPollRequest,
+                     status_state: LftpStatusState, builder: ModelBuilder) -> LftpStatusIntake:
+        controller = self._controller
         observation = LftpStatusObservation("not_due")
         if request.due:
             observation = observe_status_poll(
@@ -1308,151 +1306,63 @@ class ModelUpdater:
         # Native status consumption may settle an operation. Bind retry to the epoch after that handoff.
         with controller._Controller__model_lock if observation.settled else nullcontext():
             intake = status_state.consume(
-                observation, lftp_status_publication_epoch,
+                observation, scope.epoch,
                 current_epoch=getattr(controller, "_Controller__progress_publication_epoch", 0),
                 is_stopped=getattr(controller, "_Controller__is_explicitly_stopped", None),
             )
-        lftp_statuses = intake.rows
-        lftp_status_snapshot_fresh = intake.fresh
-        lftp_status_poll_healthy = intake.healthy
-        fresh_healthy_status = intake.fresh_healthy
-        accepted_status_snapshot = intake.accepted_snapshot
-        lftp_status_retry_delay = intake.retry_delay
-        recovering_from_unhealthy_poll = intake.recovered
         if intake.observation.kind == "healthy":
             # A Remote replacement changes the admitted source reference even if the rendered root matches.
             self.__healthy_mirror_sources = healthy_mirror_sources(
-                lftp_statuses, model_builder.get_remote_source_root,
-            ) if isinstance(model_builder, ModelBuilder) else {}
-            if not lftp_statuses and pre_poll_active_lftp_file_ids:
-                controller._active_demand.await_status(pre_poll_active_lftp_file_ids)
+                intake.rows, builder.get_remote_source_root,
+            ) if isinstance(builder, ModelBuilder) else {}
+            if not intake.rows and scope.active:
+                controller._active_demand.await_status(scope.active)
 
         if intake.observation.settled:
             accept_display_status = getattr(getattr(controller, "stop_display", None), "accept_status", None)
             if callable(accept_display_status):
-                accept_display_status(lftp_statuses if intake.source == "fresh_healthy" else None)
-        if intake.observation.completed and _lftp_status_lineage_trace_enabled(controller):
-            poll_correlation_reader = getattr(
-                controller, "_take_lftp_status_poll_correlation", None,
-            )
-            if callable(poll_correlation_reader):
-                try:
-                    lftp_status_poll_correlation = _safe_lftp_status_poll_correlation(
-                        poll_correlation_reader()
-                    )
-                except Exception:
-                    lftp_status_poll_correlation = None
-            _record_lftp_poll_join_breadcrumb(
-                controller, lftp_status_poll_correlation,
-                "status_consumed",
-                {
-                    "source": intake.source
-                    if intake.source in _COMPLETION_GATE_LFTP_SOURCES else "unknown",
-                    "fresh": bool(lftp_status_snapshot_fresh),
-                    "healthy": bool(lftp_status_poll_healthy),
-                },
-            )
-            _record_progress_lineage(
-                controller, lftp_status_poll_correlation, "status_consume",
-                {"source": intake.source, "fresh": lftp_status_snapshot_fresh,
-                 "healthy": lftp_status_poll_healthy},
-            )
-            self.__progress_lineage_correlation = lftp_status_poll_correlation
-            set_publication_callback = getattr(model, "set_version_publication_callback", None)
-            if callable(set_publication_callback) and lftp_status_poll_correlation is not None:
-                def record_publication(global_version: int, scope_version: int) -> None:
-                    _record_progress_lineage(
-                        controller, lftp_status_poll_correlation, "model_mutation",
-                        {"outcome": "mutated", "model_version": global_version,
-                         "scope_version": scope_version},
-                    )
-                set_publication_callback(record_publication)
+                accept_display_status(intake.rows if intake.source == "fresh_healthy" else None)
+        return intake
 
-        # Grab the latest extract results.
+    def _take_auxiliary_results(self) -> AuxiliaryResults:
+        controller = self._controller
         latest_extract_statuses = controller.extract_process.pop_latest_statuses()
         latest_validation_statuses = controller.validate_process.pop_latest_statuses()
 
         extraction = ExtractionBatch.observe(
             latest_extract_statuses, controller.extract_process.pop_completed(), controller.extract_process.pop_failed(),
         )
-        previous_malformed_status_only_file_ids = set(controller._Controller__malformed_status_only_file_ids)
+        return AuxiliaryResults(extraction, latest_validation_statuses)
+
+    def _filter_status(self, scope: PollScope, scan_wave: UpdateScans, membership: PollMembership,
+                       previous: set[str], builder: ModelBuilder) -> list[TransferStatus]:
+        controller = self._controller
+        malformed = controller._Controller__malformed_status_only_file_ids
         if scan_wave.drain.active is not None:
-            controller._Controller__malformed_status_only_file_ids.update(scan_wave.drain.active.malformed_status_only_file_ids)
-
-        # Update list of active file names.
-        raw_lftp_statuses = lftp_statuses
-        raw_lftp_status_count = len(raw_lftp_statuses)
-        raw_status_rows = status_rows_by_file_id(raw_lftp_statuses)
-        raw_status_id_counts = {file_id: len(rows) for file_id, rows in raw_status_rows.items()}
-        raw_duplicate_status_file_ids = {
-            file_id for file_id, count in raw_status_id_counts.items() if count > 1
-        }
-        evict_ambiguous_status_snapshots = getattr(
-            model_builder, "evict_ambiguous_lftp_status_snapshots", None,
+            malformed.update(scan_wave.drain.active.malformed_status_only_file_ids)
+        if membership.duplicates:
+            evict = getattr(builder, "evict_ambiguous_lftp_status_snapshots", None)
+            if callable(evict):
+                evict(membership.duplicates)
+        intake = membership.intake
+        if intake.accepted_snapshot and membership.complete:
+            malformed.intersection_update(membership.index)
+        owners = self._checkpoint_ownership.reconcile(
+            _checkpoint_scope(controller), scope.prior, membership.index, previous,
+            scan_wave.drain.active, intake.source, intake.accepted_snapshot,
         )
-        if raw_duplicate_status_file_ids and callable(evict_ambiguous_status_snapshots):
-            evict_ambiguous_status_snapshots(raw_duplicate_status_file_ids)
-        active_status_file_ids = set(raw_status_rows)
-        # Only a fresh healthy snapshot can prove a marked job disappeared.
-        # An empty error or an in-flight poll is not a lifecycle transition.
-        complete_poll = status_state.can_observe_absence(intake, lftp_status_publication_epoch)
-        receipt = status_state.origin(lftp_status_publication_epoch)
-        if accepted_status_snapshot and complete_poll:
-            controller._Controller__malformed_status_only_file_ids.intersection_update(active_status_file_ids)
-        ownership_only_statuses = self._checkpoint_ownership.reconcile(
-            _checkpoint_scope(controller), pre_poll_lftp_statuses, raw_status_rows, previous_malformed_status_only_file_ids,
-            scan_wave.drain.active, intake.source, accepted_status_snapshot,
-        )
-        lftp_statuses = [
-            ownership_only_statuses.get(status.file_id, status) for status in lftp_statuses
-            if status.file_id not in controller._Controller__malformed_status_only_file_ids or
-            status.file_id in ownership_only_statuses
-        ]
-        # Keep this authoritative post-filter intake count before display-only
-        # pending-dispatch augmentation can add synthetic queued statuses.
-        post_filter_lftp_statuses = lftp_statuses
+        return membership.filter(malformed, owners)
 
-        try:
-            self.__active_progress_trace.intake(
-                controller, pre_poll_active_lftp_file_ids, raw_lftp_statuses, post_filter_lftp_statuses,
-                polled=intake.observation.polled_rows, source=intake.source, fresh=lftp_status_snapshot_fresh,
-                healthy=lftp_status_poll_healthy, correlation=lftp_status_poll_correlation,
-                epoch=lftp_status_publication_epoch,
-            )
-        except Exception:
-            pass
-
-        private_target = private_observation.status_target()
-        if private_target:
-            with private_observation.observe_phase(private_target, "status_intake"):
-                private_observation.record_status_intake(private_target, {
-                    "poll": lftp_status_poll_correlation,
-                    "poll_timing": "intake_only", "job_process_pid": "unavailable",
-                    "job_exit": "unavailable",
-                    "epoch": getattr(controller, "_Controller__progress_publication_epoch", None),
-                    "source": intake.source, "fresh": bool(lftp_status_snapshot_fresh),
-                    "healthy": bool(lftp_status_poll_healthy),
-                    "retry_active": bool(controller._lftp_status.retry_active),
-                    "scheduled_retry_ms": int(lftp_status_retry_delay.total_seconds() * 1000)
-                    if lftp_status_retry_delay is not None else None,
-                    "failure_reason": _lftp_status_poll_failure_reason(controller._Controller__lftp, intake.observation.error)
-                    if lftp_status_retry_delay is not None else None,
-                }, previous=pre_poll_lftp_statuses, raw=raw_lftp_statuses, filtered=post_filter_lftp_statuses)
-
-        _record_lftp_status_membership_transition(
-            controller, pre_poll_lftp_statuses, raw_lftp_statuses,
-            post_filter_lftp_statuses,
-            previous_malformed_ids=previous_malformed_status_only_file_ids,
-            current_malformed_ids=controller._Controller__malformed_status_only_file_ids,
-            source=intake.source, fresh=lftp_status_snapshot_fresh,
-            healthy=lftp_status_poll_healthy,
-            poll_correlation=lftp_status_poll_correlation,
-        )
-
-        progress = ProgressPublication(
+    def _progress_publication(self, scope: PollScope, membership: PollMembership, filtered: list[TransferStatus],
+                              correlation: str | None, model: Model, pending_completions: PendingCompletions,
+                              builder: ModelBuilder) -> ProgressPublication:
+        controller = self._controller
+        state, intake = controller._lftp_status, membership.intake
+        completion_progress = controller._Controller__pending_completion_progress
+        return ProgressPublication(
             model, controller._Controller__model_lock,
-            ProgressPoll(intake, status_state, lftp_status_publication_epoch, raw_status_rows,
-                         post_filter_lftp_statuses, pre_poll_lftp_statuses, self.__healthy_mirror_sources),
+            ProgressPoll(intake, state, scope.epoch, membership.index,
+                         filtered, scope.prior, self.__healthy_mirror_sources),
             ProgressAuthority(
                 current_model=lambda: controller._Controller__model is model,
                 read_epoch=lambda default: getattr(controller, "_Controller__progress_publication_epoch", default),
@@ -1461,164 +1371,85 @@ class ModelUpdater:
                 ordinary_peers=getattr(getattr(controller, "stop_display", None), "overlays", None),
                 refresh_owners=getattr(getattr(controller, "path_refresh", None), "owners", None),
                 refresh_command_targets=getattr(getattr(controller, "command_targets", None), "refresh", None),
+                witnessed=getattr(builder, "owns_folder_progress", None),
             ),
             pending=pending_completions, floors=completion_progress,
             clear_floor=partial(self._clear_pending_completion_progress_floor, controller),
-            trace=self.completion_trace, poll_correlation=lftp_status_poll_correlation,
+            trace=self.completion_trace, poll_correlation=correlation,
         )
 
-        def diagnostic_target_root_ids(
-                extra_ids: object = (), *, root_proof: bool = False,
-                current_active_ids: Optional[Iterable[str]] = None,
-        ) -> tuple[str, ...]:
-            """Prioritize roots already selected by this update's bounded work."""
-            try:
-                category = "scan.root_shape" if root_proof else "scan.authority"
-                if not update_timing._controller_breadcrumb_effectively_enabled(controller, category, "info"):
-                    return ()
-                if current_active_ids is None:
-                    current_active_ids = (
-                        status.file_id for status in post_filter_lftp_statuses
-                        if status.state in (
-                            TransferStatus.State.QUEUED, TransferStatus.State.RUNNING,
-                        ) and isinstance(status.file_id, str)
-                    )
-                intents = getattr(controller, "_Controller__deferred_queue_intents", None)
-                return sample_update_roots(
-                    pending_completions.snapshot().file_ids, current_active_ids, pre_poll_active_lftp_file_ids,
-                    intents.keys() if isinstance(intents, Mapping) else (), extra_ids,
-                    (file_id for file_id, _ in scan_wave.sample_roots()),
-                    final_pairs=scan_wave.result.selected_pairs, local=scan_wave.result.local_files, remote=scan_wave.result.remote_files,
-                )
-            except Exception:
-                # Optional selection must not change model route or eligibility.
-                return ()
-
-        _record_lftp_status_breadcrumb(
-            controller,
-            lftp_statuses,
-            source=intake.source,
-            fresh=lftp_status_snapshot_fresh,
-            healthy=lftp_status_poll_healthy,
-            poll_due=request.due,
-            poll_error=intake.observation.error,
-            poll_correlation=lftp_status_poll_correlation,
-            raw_status_count=raw_lftp_status_count,
-        )
-        # Render Queue intent for this already-started tick before the fresh
-        # reconciliation below transfers an absent fast GET to completion
-        # ownership. The synthetic row is display-only; all reconciliation and
-        # authorization keeps using the raw authoritative status snapshot.
-        active_scopes = {(row.name, row.path_pair_id) for row in raw_lftp_statuses}
-        exits = tuple(result for result in receipt.exits if (result.name, result.pair) not in active_scopes) \
-            if accepted_status_snapshot and receipt is not None else ()
+    def _project_queue(self, scope: PollScope, membership: PollMembership, filtered: list[TransferStatus],
+                       correlation: str | None, builder: ModelBuilder, state: LftpStatusState, *, final: bool) -> QueueProjection:
+        controller = self._controller
+        exits = membership.exits(state.origin(scope.epoch))
         dispatches = getattr(controller, "_Controller__pending_queues", None)
         if exits and isinstance(dispatches, QueueDispatchRegistry):
             exits = dispatches.accept_exits(exits)
-        pending_statuses = getattr(controller, "_lftp_statuses_with_pending_dispatches", None)
-        displayed_lftp_statuses = pending_statuses(lftp_statuses) \
-            if callable(pending_statuses) else lftp_statuses
-        _record_pending_queue_overlay_publications(
-            controller, lftp_statuses, displayed_lftp_statuses,
-        )
-        retired_queue_dispatches: set[tuple[str, Optional[str], Optional[str]]] = set()
-        retired_final_folder_file_ids: set[str] = set()
-        if fresh_healthy_status:
-            reconcile_pending_queues = getattr(
-                controller, "_reconcile_pending_queue_dispatches_from_fresh_status", None
-            )
-            if callable(reconcile_pending_queues):
-                idle_completion_proven_file_ids: Optional[set[str]] = None
-                if not lftp_statuses:
-                    pending_dispatches = _pending_queue_attempts(controller)
-                    idle_completion_proven_file_ids = set()
-                    is_reconciled = getattr(getattr(controller, "scans", None), "reconciled", None)
-                    has_complete_coverage = getattr(model_builder, "has_complete_local_coverage", None)
-                    has_verified_staging_identity = getattr(
-                        model_builder, "has_verified_complete_staging_remote_identity", None,
-                    )
-                    # Rows filtered for publication cannot certify an idle transport.
-                    if not raw_lftp_statuses and callable(is_reconciled) and callable(has_complete_coverage) and \
-                            callable(has_verified_staging_identity):
-                        for file_id, dispatch in pending_dispatches.items():
-                            if not isinstance(file_id, str):
-                                continue
-                            path_pair_id = getattr(dispatch, "path_pair_id", None)
-                            try:
-                                if is_reconciled(path_pair_id) and \
-                                        has_complete_coverage(file_id) is True and \
-                                        has_verified_staging_identity(file_id) is True:
-                                    idle_completion_proven_file_ids.add(file_id)
-                            except Exception:
-                                continue
-                reconciled_dispatches = reconcile_pending_queues(
-                    lftp_statuses, idle_completion_proven_file_ids,
-                    diagnostic_statuses=raw_lftp_statuses,
-                    filtered_status_file_ids=getattr(
-                        controller, "_Controller__malformed_status_only_file_ids", set(),
-                    ),
-                    poll_correlation=lftp_status_poll_correlation,
-                    retired_final_folder_file_ids=retired_final_folder_file_ids,
-                )
-                if isinstance(reconciled_dispatches, set):
-                    retired_queue_dispatches = {
-                        entry for entry in reconciled_dispatches
-                        if isinstance(entry, tuple) and len(entry) == 3 and
-                        isinstance(entry[0], str)
-                    }
-                if not lftp_statuses and pending_dispatches:
-                    delay, scan_pairs = pending_queue_observation(
-                        pending_dispatches.values(), transport_empty=not raw_lftp_statuses, now=time.monotonic(),
-                    )
-                    status_state.refresh_at(datetime.now() + timedelta(seconds=delay))
-                    for pair_id in scan_pairs:
-                        force_scan_with_caller(controller._Controller__local_scan_process, pair_id, caller="queue_rescan")
+        overlay = getattr(controller, "_lftp_statuses_with_pending_dispatches", None)
+        shown = cast(list[TransferStatus], overlay(filtered)) if callable(overlay) else filtered
+        with suppress(Exception):
+            _record_pending_queue_overlay_publications(controller, filtered, shown)
+        folders: set[str] = set()
+        handoffs: set[CompletionEntry] = set()
+        if membership.intake.fresh_healthy:
+            handoffs = self._settle_queues(membership, filtered, correlation, folders, builder, state)
             starts = getattr(controller, "download_starts", None)
             history = getattr(controller, "download_history", None)
             if isinstance(starts, DownloadStartLifecycle) and isinstance(history, DownloadHistory):
-                starts.confirm_running(lftp_statuses, controller._Controller__model.get_file, history.started, controller.logger)
-        if retired_final_folder_file_ids:
-            displayed_lftp_statuses = [
-                status for status in displayed_lftp_statuses
-                if status.file_id not in retired_final_folder_file_ids
-            ]
-        # When this same tick also carries both final scan sides, do not keep
-        # a synthetic Queue row in front of the newly handed-off completion:
-        # it would delay an otherwise exact fast GET by one extra idle update.
-        # Without that scan authority, retain the one-tick Queue display while
-        # the pending-completion owner waits for its proof.
-        lftp_statuses = lftp_statuses if retired_queue_dispatches and scan_wave.result.plan.final \
-            else displayed_lftp_statuses
-        lftp_statuses = status_state.include_unobserved(
-            cast(list[TransferStatus], lftp_statuses), lftp_status_publication_epoch,
-            getattr(controller, "_Controller__malformed_status_only_file_ids", set()),
+                starts.confirm_running(filtered, controller._Controller__model.get_file, history.started, controller.logger)
+        projection = QueueProjection.select(filtered, shown, handoffs, folders, exits, final_scan=final)
+        return projection._replace(consumed=state.include_unobserved(
+            projection.consumed, scope.epoch, getattr(controller, "_Controller__malformed_status_only_file_ids", set()),
             getattr(controller, "_Controller__is_explicitly_stopped", lambda name, pair: False),
+        ))
+
+    def _settle_queues(self, membership: PollMembership, filtered: list[TransferStatus],
+                       correlation: str | None, folders: set[str], builder: ModelBuilder,
+                       state: LftpStatusState) -> set[CompletionEntry]:
+        controller = self._controller
+        reconcile = getattr(controller, "_reconcile_pending_queue_dispatches_from_fresh_status", None)
+        if not callable(reconcile):
+            return set()
+        pending: Mapping[str, PendingQueueDispatch] = {}
+        if not filtered:
+            pending = cast(Mapping[str, PendingQueueDispatch], _pending_queue_attempts(controller))
+        proven = None if filtered else idle_completions(
+            membership, pending, getattr(getattr(controller, "scans", None), "reconciled", None),
+            getattr(builder, "has_complete_local_coverage", None),
+            getattr(builder, "has_verified_complete_staging_remote_identity", None),
         )
-        current_downloading_file_names: list[CompletionEntry] = [
-            (s.name, s.path_pair_id, s.path_pair_name)
-            for s in lftp_statuses if s.state == TransferStatus.State.RUNNING
-        ]
-        # A filtered owner vetoes retirement of an existing transfer but
-        # cannot establish a new transfer from a malformed row.
-        completion_downloading_file_names = list(current_downloading_file_names)
-        filtered_scopes = {(row.name, row.path_pair_id) for row in raw_lftp_statuses
-                           if row.state == TransferStatus.State.RUNNING}
-        filtered_scopes.difference_update(entry[:2] for entry in current_downloading_file_names)
-        completion_downloading_file_names.extend(
-            entry for entry in getattr(controller, "_Controller__prev_downloading_file_names", ())
-            if entry[:2] in filtered_scopes
+        result = reconcile(
+            filtered, proven, diagnostic_statuses=membership.intake.rows,
+            filtered_status_file_ids=getattr(controller, "_Controller__malformed_status_only_file_ids", set()),
+            poll_correlation=correlation, retired_final_folder_file_ids=folders,
         )
+        if pending:
+            delay, pairs = pending_queue_observation(
+                pending.values(), transport_empty=not membership.intake.rows, now=time.monotonic(),
+            )
+            state.refresh_at(datetime.now() + timedelta(seconds=delay))
+            for pair in pairs:
+                force_scan_with_caller(controller._Controller__local_scan_process, pair, caller="queue_rescan")
+        if not isinstance(result, set):
+            return set()
+        return {entry for entry in result if isinstance(entry, tuple) and len(entry) == 3 and isinstance(entry[0], str)}
+
+    def _retire_jobs(self, scope: PollScope, membership: PollMembership, filtered: list[TransferStatus],
+                     projection: QueueProjection, owners: RunningOwners, progress: ProgressPublication,
+                     correlation: str | None, active_scan: object,
+                     builder: ModelBuilder) -> tuple[RetiredJobs, CompletionSnapshotEviction | None]:
+        controller, intake = self._controller, membership.intake
         snapshot_identity_reader = getattr(
-            type(model_builder), "recent_live_transfer_snapshot_identities", None,
+            type(builder), "recent_live_transfer_snapshot_identities", None,
         )
         try:
             trace_retirement = self.completion_trace.enabled()
         except Exception:
             trace_retirement = False
         retired = resolve_retired_jobs(
-            controller._Controller__prev_downloading_file_names | retired_queue_dispatches,
-            pre_poll_lftp_statuses,
-            (lambda ids: model_builder.recent_live_transfer_snapshot_identities(ids))
+            scope.previous | projection.handoffs,
+            scope.prior,
+            (lambda ids: builder.recent_live_transfer_snapshot_identities(ids))
             if callable(snapshot_identity_reader) else None,
             trace_sources=trace_retirement,
         )
@@ -1627,55 +1458,37 @@ class ModelUpdater:
         if trace_retirement:
             with suppress(Exception):
                 completion_status_membership_by_file_id = retirement_trace.status_membership(
-                    controller._Controller__prev_downloading_file_names, completion_downloading_file_names,
-                    raw_lftp_statuses, post_filter_lftp_statuses, displayed_lftp_statuses,
-                    _pending_queue_attempts(controller), raw_duplicate_status_file_ids,
+                    scope.previous, owners.continuing,
+                    intake.rows, filtered, projection.displayed,
+                    _pending_queue_attempts(controller), membership.duplicates,
                 )
         self._revoke_stale_model_published_provenance(
             progress.statuses,
         )
         completion_snapshot_evictions = self._handle_lftp_completion_detection(
-            completion_downloading_file_names,
-            lftp_status_poll_healthy or bool(lftp_statuses),
-            retired_queue_dispatches,
-            exits=exits,
-            absence_proven=complete_poll,
+            owners.continuing,
+            intake.healthy or bool(projection.consumed),
+            projection.handoffs,
+            exits=projection.exits,
+            absence_proven=membership.complete,
             defer_snapshot_eviction=True,
             retired_job_identities=retired.identities,
             retired_identity_resolution=retired.resolution,
-            lftp_status_snapshot_fresh=lftp_status_snapshot_fresh,
-            lftp_status_poll_healthy=lftp_status_poll_healthy,
+            lftp_status_snapshot_fresh=intake.fresh,
+            lftp_status_poll_healthy=intake.healthy,
             lftp_status_source=intake.source,
-            lftp_status_poll_correlation=lftp_status_poll_correlation,
+            lftp_status_poll_correlation=correlation,
             completion_status_membership_by_file_id=completion_status_membership_by_file_id,
             retired_identity_sources=retired.sources,
-            latest_active_scan=scan_wave.drain.active,
+            latest_active_scan=active_scan,
         )
         self._clear_replaced_pending_completion_floors(
-            raw_lftp_statuses, poll_correlation=lftp_status_poll_correlation,
+            intake.rows, poll_correlation=correlation,
         )
-        controller._Controller__active_downloading_file_names = current_downloading_file_names
-        if controller._Controller__malformed_status_only_file_ids != previous_malformed_status_only_file_ids:
-            status_state.refresh_at()
-        if extraction.statuses is not None:
-            controller._Controller__active_extracting_file_names = extraction.active(lambda pair: controller._Controller__get_path_pair(pair))
-        controller.events.temporary(
-            "update_model",
-            lftp_status_source=intake.source,
-            lftp_status_poll_healthy=lftp_status_poll_healthy,
-            lftp_status_snapshot_fresh=lftp_status_snapshot_fresh,
-            lftp_status_count=len(lftp_statuses),
-            active_downloading_count=len(controller._Controller__active_downloading_file_names),
-            active_extracting_count=len(controller._Controller__active_extracting_file_names),
-            last_lftp_status_count=(
-                len(controller._lftp_status.rows)
-                if controller._lftp_status.rows is not None
-                else None
-            ),
-            next_lftp_status_poll_at=controller._lftp_status.next_poll_at,
-            lftp_status_cache_expires_at=controller._lftp_status.expires_at,
-        )
+        return retired, completion_snapshot_evictions
 
+    def _schedule_active_scan(self, scan_wave: UpdateScans, pending_completions: PendingCompletions) -> None:
+        controller = self._controller
         # Pending proof results are separate from active presentation. They
         # are accepted only for this exact current scanner and retirement.
         regular_checks = pending_completions.regular
@@ -1698,17 +1511,117 @@ class ModelUpdater:
         if callable(request_setter):
             regular_checks.schedule(authority, request_setter, active_process.force_scan)
 
-        rows = TransferRows(intake, lftp_status_publication_epoch, pre_poll_active_lftp_file_ids,
-                            raw_status_rows, raw_status_id_counts, active_status_file_ids,
-                            post_filter_lftp_statuses, displayed_lftp_statuses, lftp_statuses)
-        observations = PollObservations(
-            active_scan_trace_enabled, pre_poll_active_scan_targets, pre_poll_active_scan_targets_incomplete,
-            private_target, lftp_status_poll_correlation, poll_decision_diagnostics, diagnostic_target_root_ids,
+    def _observe_poll_request(self, scope: PollScope, scan_wave: UpdateScans,
+                              request: LftpStatusPollRequest, model_builder: ModelBuilder) -> PollTraceInputs:
+        controller = self._controller
+        poll_decision_diagnostics: dict[str, object] = {}
+        active_scan_trace_enabled = scan_wave.drain.active is not None and \
+            update_timing._controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info")
+        pre_poll_active_scan_targets: list[tuple[str, str, Optional[str]]] = []
+        pre_poll_active_scan_targets_incomplete = False
+        if active_scan_trace_enabled:
+            try:
+                (
+                    pre_poll_active_scan_targets,
+                    pre_poll_active_scan_targets_incomplete,
+                ) = _sample_pre_poll_active_scan_targets(
+                    controller, scope.active,
+                )
+            except Exception:
+                # Diagnostics must not change the active scan or polling path.
+                pre_poll_active_scan_targets_incomplete = True
+        if _active_delta_rejection_trace_enabled(controller):
+            poll_decision_diagnostics = _active_delta_poll_decision_diagnostics(
+                controller, model_builder, scan_wave.drain.active, poll_due=request.due,
+                poll_due_reason=request.reason,
+            )
+        return PollTraceInputs(active_scan_trace_enabled, pre_poll_active_scan_targets,
+                               pre_poll_active_scan_targets_incomplete, poll_decision_diagnostics)
+
+    def _observe_status(self, scope: PollScope, scan_wave: UpdateScans, membership: PollMembership,
+                        filtered: list[TransferStatus], previous: set[str], initial: PollTraceInputs,
+                        correlation: str | None, due: bool, pending: PendingCompletions) -> PollObservations:
+        controller, intake = self._controller, membership.intake
+        try:
+            self.__active_progress_trace.intake(
+                controller, scope.active, intake.rows, filtered,
+                polled=intake.observation.polled_rows, source=intake.source, fresh=intake.fresh,
+                healthy=intake.healthy, correlation=correlation,
+                epoch=scope.epoch,
+            )
+        except Exception:
+            pass
+
+        private_target = record_private_poll(
+            intake, scope.prior, filtered, correlation, controller._Controller__lftp,
+            getattr(controller, "_Controller__progress_publication_epoch", None), controller._lftp_status.retry_active,
         )
-        return TransferUpdate(
-            rows, progress, retired, retired_final_folder_file_ids, completion_snapshot_evictions,
-            recovering_from_unhealthy_poll, observations,
-        ), AuxiliaryResults(extraction, latest_validation_statuses)
+        with suppress(Exception):
+            _record_lftp_status_membership_transition(
+                controller, scope.prior, intake.rows,
+                filtered,
+                previous_malformed_ids=previous,
+                current_malformed_ids=controller._Controller__malformed_status_only_file_ids,
+                source=intake.source, fresh=intake.fresh,
+                healthy=intake.healthy,
+                poll_correlation=correlation,
+            )
+
+        with suppress(Exception):
+            _record_lftp_status_breadcrumb(
+                controller, filtered, source=intake.source, fresh=intake.fresh, healthy=intake.healthy,
+                poll_due=due, poll_error=intake.observation.error, poll_correlation=correlation, raw_status_count=len(intake.rows),
+            )
+        return PollObservations(initial.active, initial.targets, initial.incomplete, private_target,
+                                correlation, initial.decision, partial(self._sample_transfer_roots, scope, scan_wave, filtered, pending))
+
+    def _sample_transfer_roots(
+            self, scope: PollScope, scan_wave: UpdateScans, filtered: list[TransferStatus],
+            pending_completions: PendingCompletions, extra_ids: object = (), *, root_proof: bool = False,
+            current_active_ids: Optional[Iterable[str]] = None,
+    ) -> tuple[str, ...]:
+        """Prioritize roots already selected by this update's bounded work."""
+        controller = self._controller
+        try:
+            category = "scan.root_shape" if root_proof else "scan.authority"
+            if not update_timing._controller_breadcrumb_effectively_enabled(controller, category, "info"):
+                return ()
+            if current_active_ids is None:
+                current_active_ids = (
+                    status.file_id for status in filtered
+                    if status.state in (
+                        TransferStatus.State.QUEUED, TransferStatus.State.RUNNING,
+                    ) and isinstance(status.file_id, str)
+                )
+            intents = getattr(controller, "_Controller__deferred_queue_intents", None)
+            return sample_update_roots(
+                pending_completions.snapshot().file_ids, current_active_ids, scope.active,
+                intents.keys() if isinstance(intents, Mapping) else (), extra_ids,
+                (file_id for file_id, _ in scan_wave.sample_roots()),
+                final_pairs=scan_wave.result.selected_pairs, local=scan_wave.result.local_files, remote=scan_wave.result.remote_files,
+            )
+        except Exception:
+            # Optional selection must not change model route or eligibility.
+            return ()
+
+    def _observe_active_jobs(self, intake: LftpStatusIntake, projection: QueueProjection, state: LftpStatusState) -> None:
+        controller = self._controller
+        controller.events.temporary(
+            "update_model",
+            lftp_status_source=intake.source,
+            lftp_status_poll_healthy=intake.healthy,
+            lftp_status_snapshot_fresh=intake.fresh,
+            lftp_status_count=len(projection.consumed),
+            active_downloading_count=len(controller._Controller__active_downloading_file_names),
+            active_extracting_count=len(controller._Controller__active_extracting_file_names),
+            last_lftp_status_count=(
+                len(state.rows)
+                if state.rows is not None
+                else None
+            ),
+            next_lftp_status_poll_at=state.next_poll_at,
+            lftp_status_cache_expires_at=state.expires_at,
+        )
 
     def _apply_worker_results(
             self, scan_wave: UpdateScans, transfer: TransferUpdate, auxiliary: AuxiliaryResults,

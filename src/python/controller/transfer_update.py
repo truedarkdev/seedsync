@@ -4,26 +4,25 @@
 
 from __future__ import annotations
 
-from typing import Callable, Mapping, Sequence, TYPE_CHECKING
+from dataclasses import dataclass
+from typing import Callable, Mapping, Sequence
 
 from model.transfer import TransferStatus
 
-from .transfer_progress_publication import (
-    ProgressPublication,
-)
+from .completion_retirement import CompletionSnapshotEviction, RetiredJobs
 from .extract.observations import ExtractionBatch
-from .completion_retirement import (
-    CompletionSnapshotEviction,
-)
-from .scan.status_publication_trace import StatusPublication
-
-from dataclasses import dataclass
 from .lftp_status_intake import LftpStatusIntake
-from .completion_retirement import RetiredJobs
+from .scan.status_publication_trace import StatusPublication
+from .transfer_progress_publication import ProgressPublication
 from .validate.validate_process import ValidateStatusResult
 
-if TYPE_CHECKING:
-    pass
+
+@dataclass(frozen=True, slots=True)
+class PollTraceInputs:
+    active: bool
+    targets: list[tuple[str, str, str | None]]
+    incomplete: bool
+    decision: dict[str, object]
 
 
 @dataclass(frozen=True, slots=True)

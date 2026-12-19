@@ -46,6 +46,7 @@ class _RecentLiveTransferSnapshot:
     source: SourceVersion | None = None
     # Keep only the immutable counter sample, never the job or its child tree.
     measurement: _TransferState | None = field(default=None, compare=False, repr=False)
+    frozen_folder: bool = False
 
 
 class LiveTransferObservation(NamedTuple):

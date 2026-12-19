@@ -213,6 +213,22 @@ class TransferRetention:
                 if row is not None and row.source is not None:
                     store[key] = replace(row, source=row.source._replace(members=digest))
 
+    def freeze_folder(self, file_id: str, remote: SystemFile | None, status: TransferStatus | None,
+                      *, stopping: bool) -> _RecentLiveTransferSnapshot | None:
+        """Only the current folder's own observation may bridge an explicit Stop."""
+        snapshot = self.recent.get(file_id) if stopping else self.stopped.get(file_id)
+        if (snapshot is None or snapshot.root_file_id != file_id or remote is None or not remote.is_dir
+                or snapshot.source != SourceVersion.of(remote) or snapshot.size_local is None
+                or not 0 < snapshot.size_local <= remote.size):
+            return None
+        if not stopping:
+            return snapshot if snapshot.frozen_folder else None
+        if (status is None or status.state is not TransferStatus.State.RUNNING or not status.type.is_folder
+                or status.file_id != file_id or not snapshot_matches_job(snapshot, status.id, status.type.value)
+                or self.revoked_identity(file_id, status.id, status.type)):
+            return None
+        return replace(snapshot, speed=None, eta=None, measurement=None, frozen_folder=True)
+
     def discard_roots(self, roots: AbstractSet[str]) -> bool:
         if not roots:
             return False

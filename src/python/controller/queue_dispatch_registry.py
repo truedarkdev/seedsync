@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from .controller_persist import FolderIntentWrite
     from .download_start_lifecycle import DownloadStartLifecycle, DownloadStartLifecycleEntry
     from .lftp_operation_settlement import LftpOperation
-    from .queue_dispatch import FolderQueueAuthority
+    from .queue_dispatch import FolderQueueAuthority, ResumeMeasurement
     from .startup_resume import FolderResumeProgress, SavedFolderSource, VerifiedSavedFolderProgress
 
 
@@ -67,6 +67,8 @@ class PendingQueueDispatch:
     submission_started: bool = field(default=False, compare=False)
     next_evidence_scan: float = field(default=0.0, compare=False)
     job: TransferJob | None = None
+    stopped_source: SystemFile | None = field(default=None, compare=False, repr=False)
+    resume_proof: ResumeMeasurement | None = field(default=None, compare=False, repr=False)
 
     def take_guard(self) -> QueueGuard | None:
         guard, self.queue_guard = self.queue_guard, None
@@ -372,7 +374,9 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
                     and final_folder_proven is not None and self.owns(file_id, dispatch, revision=revision)
                     and final_folder_proven(file_id, dispatch, folder)):
                 disposition = QueueDisposition.IDLE_FINAL_FOLDER
-            startup = status if (disposition is QueueDisposition.RUNNING and file_id in recovering and member_count == 1) else None
+            resumed = dispatch.stopped_source is not None
+            startup = status if (disposition is QueueDisposition.RUNNING and (file_id in recovering or resumed)
+                                 and member_count == 1) else None
             progress = None
             if (startup is not None and startup.type is TransferKind.FOLDER_WORK
                     and dispatch.startup_folder_progress is not None):
@@ -390,7 +394,7 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
                                       member_count or int(rows is not None))
             if not self.owns(file_id, dispatch, revision=revision):
                 continue
-            if startup is not None and file_id not in recovering:
+            if startup is not None and not resumed and file_id not in recovering:
                 startup = None
             progress = (dispatch.take_startup_progress() if startup is not None and progress is not None
                         and progress is dispatch.startup_folder_progress else None)

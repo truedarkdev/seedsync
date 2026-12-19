@@ -1,0 +1,113 @@
+"""Interpret one transfer poll without consulting the controller or doing I/O."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from typing import NamedTuple
+
+from model import ModelFile
+from model.transfer import TransferExit, TransferStatus
+
+from .active_progress_publication import status_rows_by_file_id
+from .completion_retirement import CompletionEntry
+from .lftp_status_intake import LftpStatusIntake, StatusReceipt
+from .queue_dispatch_registry import PendingQueueDispatch
+
+
+@dataclass(frozen=True, slots=True)
+class PollScope:
+    epoch: int
+    prior: list[TransferStatus]
+    active: set[str]
+    previous: set[CompletionEntry]
+
+    @classmethod
+    def capture(cls, epoch: int, prior: list[TransferStatus],
+                active: Iterable[CompletionEntry], previous: Iterable[CompletionEntry]) -> PollScope:
+        previous = set(previous)
+        ids = {ModelFile.build_file_id(name, pair) for name, pair, _ in (*active, *previous)}
+        ids.update(row.file_id for row in prior
+                   if row.state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING))
+        return cls(epoch, prior, ids, previous)
+
+
+@dataclass(frozen=True, slots=True)
+class PollMembership:
+    """Raw membership can veto retirement even if a row cannot be rendered."""
+
+    intake: LftpStatusIntake
+    complete: bool
+    index: dict[str, list[TransferStatus]]
+    counts: dict[str, int]
+    duplicates: set[str]
+
+    @classmethod
+    def capture(cls, intake: LftpStatusIntake, complete: bool) -> PollMembership:
+        index = status_rows_by_file_id(intake.rows)
+        counts = {key: len(rows) for key, rows in index.items()}
+        return cls(intake, complete, index, counts, {key for key, count in counts.items() if count > 1})
+
+    def filter(self, malformed: set[str], owners: Mapping[str, TransferStatus]) -> list[TransferStatus]:
+        return [owners.get(row.file_id, row) for row in self.intake.rows
+                if row.file_id not in malformed or row.file_id in owners]
+
+    def exits(self, receipt: StatusReceipt | None) -> tuple[TransferExit, ...]:
+        if (not self.intake.accepted_snapshot or not self.complete or receipt is None
+                or receipt.statuses is not self.intake.rows or not receipt.exits):
+            return ()
+        active = {(row.name, row.path_pair_id) for row in self.intake.rows}
+        return tuple(exit for exit in receipt.exits if (exit.name, exit.pair) not in active)
+
+
+class RunningOwners(NamedTuple):
+    visible: list[CompletionEntry]
+    continuing: list[CompletionEntry]
+
+    @classmethod
+    def compare(cls, raw: Iterable[TransferStatus], shown: Iterable[TransferStatus],
+                previous: Iterable[CompletionEntry]) -> RunningOwners:
+        visible = [(row.name, row.path_pair_id, row.path_pair_name) for row in shown
+                   if row.state == TransferStatus.State.RUNNING]
+        hidden = {(row.name, row.path_pair_id) for row in raw if row.state == TransferStatus.State.RUNNING}
+        hidden.difference_update(entry[:2] for entry in visible)
+        # A filtered row can keep the prior owner alive but cannot start a job.
+        continuing = visible + [entry for entry in previous if entry[:2] in hidden]
+        return cls(visible, continuing)
+
+
+class QueueProjection(NamedTuple):
+    displayed: list[TransferStatus]
+    consumed: list[TransferStatus]
+    handoffs: set[CompletionEntry]
+    folders: set[str]
+    exits: tuple[TransferExit, ...]
+
+    @classmethod
+    def select(cls, filtered: list[TransferStatus], augmented: list[TransferStatus],
+               handoffs: set[CompletionEntry], folders: set[str], exits: tuple[TransferExit, ...],
+               *, final_scan: bool) -> QueueProjection:
+        shown = [row for row in augmented if row.file_id not in folders] if folders else augmented
+        # A final scan and a proved handoff can replace a synthetic Queue in
+        # this publication. Otherwise the intent stays visible for this tick.
+        consumed = filtered if handoffs and final_scan else shown
+        return cls(shown, consumed, handoffs, folders, exits)
+
+
+def idle_completions(
+        poll: PollMembership, pending: Mapping[str, PendingQueueDispatch],
+        reconciled: Callable[[str | None], bool] | None, covered: Callable[[str], bool] | None,
+        verified: Callable[[str], bool] | None,
+) -> set[str]:
+    """Only a physically proved, completely idle poll can hand off an unseen job."""
+    proven: set[str] = set()
+    if (poll.intake.rows or not poll.complete or not poll.intake.fresh_healthy
+            or not callable(reconciled) or not callable(covered) or not callable(verified)):
+        return proven
+    for key, dispatch in pending.items():
+        try:
+            if reconciled(dispatch.path_pair_id) and covered(key) is True and verified(key) is True:
+                proven.add(key)
+        except Exception:
+            continue
+    return proven

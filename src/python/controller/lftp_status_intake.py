@@ -147,6 +147,15 @@ class StatusReceipt:
                 and row[0] == status.file_id and row[5] is status.state else None for row, status in zip(rows, statuses))
 
 
+@dataclass(frozen=True, slots=True)
+class PeerLease:
+    """An omitted job may keep its own overlay until the original poll expires."""
+
+    epoch: int
+    expires: datetime
+    jobs: dict[str, tuple[int, str]]
+
+
 @dataclass
 class LftpStatusState:
     """Keep poll deadlines and adopted status together on the Controller turn."""
@@ -163,6 +172,7 @@ class LftpStatusState:
     latest: StatusReceipt | None = None
     adopted: StatusReceipt | None = None
     positive: PositiveStatusRows | None = None
+    peers: PeerLease | None = None
 
     @property
     def census(self) -> tuple | None:
@@ -175,7 +185,29 @@ class LftpStatusState:
         if not asynchronous:
             self.positive = None
 
-    def retire(self) -> None:
+    def _carry(self, keys: set[str], prior: int, epoch: int) -> PeerLease | None:
+        expiry = self.expires_at
+        if not keys:
+            return None
+        if expiry is not None and self.healthy_lease == (expiry, prior):
+            jobs: dict[str, tuple[int, str]] = {}
+            seen: set[str] = set()
+            for row in self.rows or ():
+                key = row.file_id
+                if key in seen:
+                    jobs.pop(key, None)
+                elif key in keys and (identity := positive_running_mirror_identity(row)) is not None:
+                    jobs[key] = identity
+                seen.add(key)
+        elif self.peers is not None and self.peers.epoch == prior:
+            expiry = self.peers.expires
+            jobs = {key: job for key, job in self.peers.jobs.items() if key in keys}
+        else:
+            return None
+        return PeerLease(epoch, expiry, jobs) if jobs else None
+
+    def retire(self, *, epoch: int = 0, peers: set[str] | None = None) -> None:
+        self.peers = self._carry(peers or set(), epoch - 1, epoch)
         self.latest = self.positive = self.adopted = None
 
     def accept_native(self, result: LftpStatusResult, epoch: int, poll: str | None) -> tuple[tuple[tuple[object, ...], ...], bool, bool, int, str | None]:
@@ -284,6 +316,8 @@ class LftpStatusState:
                 self.adopted = receipt
             else:
                 self.adopted = None
+            omitted_ids: set[str] = {row.file_id for row in self.adopted.unobserved} if self.adopted else set()
+            self.peers = self._carry(omitted_ids, epoch, epoch)
             self.rows, self.expires_at = rows, expiry
             complete = self.adopted is None or self.adopted.complete
             self.healthy_lease = (expiry, epoch) if complete else None
