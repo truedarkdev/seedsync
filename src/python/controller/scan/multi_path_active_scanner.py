@@ -6,7 +6,7 @@ import hashlib
 import os
 from typing import Dict, List, Optional, Tuple
 
-from .scanner_process import IScanner
+from .contract import IScanner
 from .active_scanner import _probe_pending_regular
 from common import overrides, Constants
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
@@ -92,6 +92,8 @@ class _StatusFileScanner(SystemScanner):
 
 class MultiPathActiveScanner(IScanner):
     """Route an immutable Active scanner input snapshot to its local roots."""
+    source = "active"
+
 
     def __init__(self, path_pair_paths: Dict[str, str], use_temp_file: bool = False):
         self.logger = logging.getLogger("MultiPathActiveScanner")

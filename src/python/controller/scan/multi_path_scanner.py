@@ -5,7 +5,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import threading
 from typing import Callable, List, Optional
 
-from .scanner_process import IScanner, ScannerError, ScanProgressCallback
+from .contract import IScanner, ScannerError, ScanProgressCallback
 from .local_scanner import LocalScanner
 from .remote_scanner import RemoteScanLease, RemoteScanner
 from common import overrides
@@ -79,6 +79,8 @@ class MultiPathLocalScanner(IScanner):
     """
     Scanner that aggregates local scan results from multiple path pairs.
     """
+    source = "local"
+
 
     def __init__(
         self,
@@ -286,6 +288,8 @@ class MultiPathRemoteScanner(IScanner):
     """
     Scanner that aggregates remote scan results from multiple path pairs.
     """
+    source = "remote"
+
 
     def __init__(
         self,

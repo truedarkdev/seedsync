@@ -17,12 +17,8 @@ from collections.abc import Callable
 from typing import List, Optional, cast
 import shlex
 
-from .scanner_process import (
-    IScanner,
-    ScannerError,
-    ScanProgressCallback,
-    _record_root_shape_breadcrumb,
-)
+from .contract import IScanner, ScannerError, ScanProgressCallback
+from .producer_trace import record_root_shape_breadcrumb as _record_root_shape_breadcrumb
 from common import overrides, Localization, escape_remote_path_for_shell
 from ssh import Sshcp, SshcpError, TRANSIENT_ERROR_PATTERNS
 from ssh.sshcp import Sshcp as _SshcpTransport
@@ -162,6 +158,8 @@ class RemoteScanner(IScanner):
     """
     Scanner implementation to scan the remote filesystem
     """
+    source = "remote"
+
 
     _SAFE_TILDE_PREFIX = re.compile(r"^~(?:[A-Za-z0-9_.-]+)?(?:/|$)")
     # V2 records are newline-delimited. Keep each encoded record bounded so a

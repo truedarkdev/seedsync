@@ -14,7 +14,7 @@ from scan_fs import stream_root_fingerprint
 from system import SystemFile
 
 from .authority import bounded_generation, datetime_strictly_after
-from .scanner_process import ScannerResult
+from .contract import ScannerResult
 
 
 _SCAN_MARKER_TRACE_SCHEMA = "scan_unchanged_root_marker.v1"

@@ -1512,7 +1512,7 @@ class TestScannerProcess(unittest.TestCase):
         process._ScannerProcess__poll_scan_worker()
 
         worker.terminate.assert_called_once_with()
-        self.assertEqual({"pair-6"}, process._ScannerProcess__drain_priority_target_path_pair_ids())
+        self.assertEqual(({"pair-6"}, True), process._ScannerProcess__scan_target_queue.take())
         self.assertTrue(process._ScannerProcess__priority_requires_full_followup)
 
         completed_worker = MagicMock()
@@ -1525,7 +1525,7 @@ class TestScannerProcess(unittest.TestCase):
         process._ScannerProcess__poll_scan_worker()
 
         self.assertFalse(process._ScannerProcess__priority_requires_full_followup)
-        self.assertIsNone(process._ScannerProcess__drain_scan_target_path_pair_ids())
+        self.assertEqual((None, False), process._ScannerProcess__scan_target_queue.take())
 
     def test_priority_target_is_drained_before_queued_full_scan(self):
         process = ScannerProcess(
@@ -1537,8 +1537,8 @@ class TestScannerProcess(unittest.TestCase):
         process.force_scan()
         process.prioritize_scan("pair-6")
 
-        self.assertEqual({"pair-6"}, process._ScannerProcess__drain_priority_target_path_pair_ids())
-        self.assertIsNone(process._ScannerProcess__drain_scan_target_path_pair_ids())
+        self.assertEqual(({"pair-6"}, True), process._ScannerProcess__scan_target_queue.take())
+        self.assertEqual((None, False), process._ScannerProcess__scan_target_queue.take())
 
     def test_inline_full_scan_queues_selected_pair_for_successor_generation(self):
         scanner = DummyScanner()
@@ -1551,7 +1551,7 @@ class TestScannerProcess(unittest.TestCase):
         process.prioritize_scan("pair-6")
 
         scanner.prioritize_path_pair.assert_not_called()
-        self.assertTrue(process._ScannerProcess__has_pending_priority_targets())
+        self.assertEqual("queued", process.priority_state("pair-6"))
 
     def test_inline_scoped_scan_coalesces_browser_priority_for_active_pair(self):
         process = ScannerProcess(scanner=DummyScanner(), interval_in_ms=1000, verbose=False)
@@ -1561,7 +1561,7 @@ class TestScannerProcess(unittest.TestCase):
 
         process.prioritize_scan("pair-6")
 
-        self.assertEqual(set(), process._ScannerProcess__drain_priority_target_path_pair_ids())
+        self.assertFalse(process._ScannerProcess__scan_target_queue.priority_pending())
 
     def test_inline_scoped_scan_queues_same_pair_when_successor_is_required(self):
         process = ScannerProcess(scanner=DummyScanner(), interval_in_ms=1000, verbose=False)
@@ -1571,7 +1571,7 @@ class TestScannerProcess(unittest.TestCase):
 
         process.prioritize_scan("pair-6", require_successor=True)
 
-        self.assertEqual({"pair-6"}, process._ScannerProcess__drain_priority_target_path_pair_ids())
+        self.assertEqual(({"pair-6"}, True), process._ScannerProcess__scan_target_queue.take())
 
     def test_recycled_scoped_scan_coalesces_browser_priority_for_active_pair(self):
         process = ScannerProcess(
@@ -1583,7 +1583,7 @@ class TestScannerProcess(unittest.TestCase):
 
         process.prioritize_scan("pair-6")
 
-        self.assertEqual(set(), process._ScannerProcess__drain_priority_target_path_pair_ids())
+        self.assertFalse(process._ScannerProcess__scan_target_queue.priority_pending())
 
     def test_recycled_scoped_scan_queues_same_pair_when_successor_is_required(self):
         process = ScannerProcess(
@@ -1595,7 +1595,7 @@ class TestScannerProcess(unittest.TestCase):
 
         process.prioritize_scan("pair-6", require_successor=True)
 
-        self.assertEqual({"pair-6"}, process._ScannerProcess__drain_priority_target_path_pair_ids())
+        self.assertEqual(({"pair-6"}, True), process._ScannerProcess__scan_target_queue.take())
 
     def test_priority_request_breadcrumb_records_queue_and_coalescing_with_opaque_identity(self):
         collector = BreadcrumbTraceCollector(lambda: True, max_entries=16)
@@ -1774,7 +1774,7 @@ class TestScannerProcess(unittest.TestCase):
         self.assertEqual("remote", entry["details"]["scanner_side"])
         self.assertEqual(3, entry["details"]["current_generation"])
         self.assertFalse(process._ScannerProcess__wake_event.is_set())
-        self.assertEqual(set(), process._ScannerProcess__drain_priority_target_path_pair_ids())
+        self.assertFalse(process._ScannerProcess__scan_target_queue.priority_pending())
 
     def test_recycled_priority_request_breadcrumb_records_queued_successor(self):
         collector = BreadcrumbTraceCollector(lambda: True, max_entries=8)
@@ -1794,7 +1794,7 @@ class TestScannerProcess(unittest.TestCase):
         )
         self.assertEqual("queued", entry["details"]["decision"])
         self.assertTrue(entry["details"]["require_successor"])
-        self.assertEqual({"pair-6"}, process._ScannerProcess__drain_priority_target_path_pair_ids())
+        self.assertEqual(({"pair-6"}, True), process._ScannerProcess__scan_target_queue.take())
         self.assertTrue(process._ScannerProcess__priority_interrupt_event.is_set())
         self.assertTrue(process._ScannerProcess__wake_event.is_set())
 
@@ -1817,7 +1817,7 @@ class TestScannerProcess(unittest.TestCase):
 
         self.assertLess(elapsed, 0.2)
         self.assertTrue(process._ScannerProcess__wake_event.is_set())
-        self.assertEqual({"pair-6"}, process._ScannerProcess__drain_priority_target_path_pair_ids())
+        self.assertEqual(({"pair-6"}, True), process._ScannerProcess__scan_target_queue.take())
 
     def test_priority_request_ingress_does_not_wait_for_collector_retention_lock(self):
         collector = BreadcrumbTraceCollector(lambda: True, max_entries=8)
@@ -1844,7 +1844,7 @@ class TestScannerProcess(unittest.TestCase):
             elapsed = time.monotonic() - started
             self.assertLess(elapsed, 0.2)
             self.assertTrue(process._ScannerProcess__wake_event.is_set())
-            self.assertEqual({"pair-6"}, process._ScannerProcess__drain_priority_target_path_pair_ids())
+            self.assertEqual(({"pair-6"}, True), process._ScannerProcess__scan_target_queue.take())
         finally:
             release_lock.set()
             holder.join(2)
@@ -1870,7 +1870,7 @@ class TestScannerProcess(unittest.TestCase):
             clock_process.prioritize_scan("clock-pair")
 
         self.assertTrue(clock_process._ScannerProcess__wake_event.is_set())
-        self.assertEqual({"clock-pair"}, clock_process._ScannerProcess__drain_priority_target_path_pair_ids())
+        self.assertEqual(({"clock-pair"}, True), clock_process._ScannerProcess__scan_target_queue.take())
 
         collector = BreadcrumbTraceCollector(lambda: True, max_entries=8)
         recorder_process = ScannerProcess(
@@ -1884,7 +1884,7 @@ class TestScannerProcess(unittest.TestCase):
         recorder_process.prioritize_scan("recorder-pair")
 
         self.assertTrue(recorder_process._ScannerProcess__wake_event.is_set())
-        self.assertEqual({"recorder-pair"}, recorder_process._ScannerProcess__drain_priority_target_path_pair_ids())
+        self.assertEqual(({"recorder-pair"}, True), recorder_process._ScannerProcess__scan_target_queue.take())
 
     def test_disabled_priority_request_breadcrumb_preserves_enqueue(self):
         collector = BreadcrumbTraceCollector(lambda: False, max_entries=8)
@@ -1896,7 +1896,7 @@ class TestScannerProcess(unittest.TestCase):
 
         process.prioritize_scan("pair-6")
 
-        self.assertEqual({"pair-6"}, process._ScannerProcess__drain_priority_target_path_pair_ids())
+        self.assertEqual(({"pair-6"}, True), process._ScannerProcess__scan_target_queue.take())
         self.assertTrue(process._ScannerProcess__wake_event.is_set())
         self.assertEqual([], collector.snapshot()["entries"])
 
@@ -1947,7 +1947,7 @@ class TestScannerProcess(unittest.TestCase):
         process._ScannerProcess__poll_scan_worker()
 
         self.assertLess(time.monotonic() - started_at, 0.2)
-        self.assertEqual({"pair-6"}, process._ScannerProcess__drain_priority_target_path_pair_ids())
+        self.assertEqual(({"pair-6"}, True), process._ScannerProcess__scan_target_queue.take())
 
     def test_inline_same_pair_successor_runs_after_active_scan_without_cadence_delay(self):
         """The local inline coordinator preserves the same successor contract."""
@@ -2002,7 +2002,8 @@ class TestScannerProcess(unittest.TestCase):
 
         self.assertLess(time.monotonic() - started_at, 0.2)
         self.assertFalse(process._ScannerProcess__priority_requires_full_followup)
-        self.assertIsNone(process._ScannerProcess__scan_target_queue.get_nowait())
+        self.assertFalse(process._ScannerProcess__scan_target_queue.empty())
+        self.assertEqual((None, False), process._ScannerProcess__scan_target_queue.take())
 
     def test_create_scanner_worker_uses_explicit_spawn_context(self):
         spawn_context = MagicMock()

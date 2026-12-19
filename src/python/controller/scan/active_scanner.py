@@ -6,7 +6,7 @@ from typing import List, Optional
 import stat
 from datetime import datetime
 
-from .scanner_process import IScanner
+from .contract import IScanner
 from common import overrides, Constants
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from system import SystemScanner, SystemScannerError, SystemFile
@@ -86,6 +86,8 @@ class _StatusFileScanner(SystemScanner):
 
 class ActiveScanner(IScanner):
     """Scan an immutable input snapshot on the in-process Active scanner thread."""
+    source = "active"
+
     def __init__(self, local_path: str, use_temp_file: bool = False):
         self.__scanner = SystemScanner(local_path, staging=True)
         self.__scanner.set_scan_role("active")

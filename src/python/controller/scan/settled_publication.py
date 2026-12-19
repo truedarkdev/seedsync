@@ -15,7 +15,7 @@ from .publication import (
     scan_side_publication, stamp_scan_authority_snapshot,
 )
 from .reconciliation import ReconciledScan
-from .scanner_process import ScannerResult
+from .contract import ScannerResult
 
 
 def _raw_pairs(value: object) -> frozenset[object]:

@@ -8,7 +8,7 @@ from typing import Literal
 
 from .authority import PairId
 from .progressive import _ProgressiveScanAccumulator
-from .scanner_process import ScannerResult
+from .contract import ScannerResult
 
 
 _AUTHORITY_IDENTITY_FIELDS = (

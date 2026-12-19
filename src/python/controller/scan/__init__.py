@@ -4,10 +4,10 @@ from importlib import import_module
 
 
 _LAZY_EXPORTS = {
-    "IScanner": (".scanner_process", "IScanner"),
-    "ScannerResult": (".scanner_process", "ScannerResult"),
+    "IScanner": (".contract", "IScanner"),
+    "ScannerResult": (".contract", "ScannerResult"),
     "ScannerProcess": (".scanner_process", "ScannerProcess"),
-    "ScannerError": (".scanner_process", "ScannerError"),
+    "ScannerError": (".contract", "ScannerError"),
     "ActiveScanner": (".active_scanner", "ActiveScanner"),
     "MultiPathActiveScanner": (".multi_path_active_scanner", "MultiPathActiveScanner"),
     "LocalScanner": (".local_scanner", "LocalScanner"),
