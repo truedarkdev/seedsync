@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+from contextlib import ExitStack
 import errno
 from functools import partial
 import os
@@ -13,6 +14,7 @@ from typing import Callable, cast
 from . import placement_publication as fs, retirement_journal
 from .move_copy_ownership import MoveCopyAdmission
 from .placement_manifest import verify_published_tree
+from .placement_scratch import ScratchCopy
 from .placement_namespace import file_stamp
 from .placement_strategy import MovePublicationDeferred, PublicationAttempt
 from .private_move_copy import PreparedMoveCopy
@@ -29,7 +31,8 @@ class VerifiedCopy:
         self.owner = cast(fs.PreparedCopyPlacement | None, attempt.copy if attempt.prepared_root is not None else None)
         self.prepared: PreparedMoveCopy | None = None
         self.temporary: str | None = None
-        self.scratch: str | None = None
+        self.scratch: ScratchCopy | None = None
+        self.consumed = False
         self.created = self.detached = self.directory_fallback = False
         self.worker_final: os.stat_result | None = None
         self.observe("reserve_start", operation="reserve", side="destination_parent")
@@ -47,33 +50,49 @@ class VerifiedCopy:
                                temporary_path=self.temporary, temporary_created=self.created, operation=operation, side=side)
 
     def publish(self) -> None:
+        with ExitStack() as anchors:
+            self._run(anchors)
+
+    def _run(self, anchors: ExitStack) -> None:
         failed = True
         try:
-            self._prepare()
+            self._prepare(anchors)
             self.created = True
             self.observe("create_temporary", side="destination_parent")
             self.observe("copy", side="temporary")
             assert self.temporary is not None
-            self.manifest = self.prepared.manifest if self.prepared else fs.publication_tree_manifest(self.temporary)
+            if self.prepared is not None:
+                self.manifest = self.prepared.manifest
+            else:
+                assert self.scratch is not None
+                self.manifest = self.scratch.manifest
+                self.scratch.require_current()
             self.settle_verified_copy(self._publish_temporary())
             failed = False
         finally:
             if self.prepared is None:
-                fs.clean_scratch(self.tracker, self.src, self.dst, self.parent, self.temporary, self.scratch, self.created, failed)
+                scratch = self.scratch
+                fs.clean_scratch(self.tracker, self.src, self.dst, self.parent,
+                                 scratch.payload if scratch and not self.consumed else None,
+                                 scratch.root if scratch else None, scratch.tree if scratch else None, self.created, failed)
             elif not self.detached:
                 assert self.owner is not None
                 self.owner.finish_prepared_copy()
 
-    def _prepare(self) -> None:
+    def _prepare(self, anchors: ExitStack) -> None:
         try:
             if self.owner is not None:
                 self._prepare_owned(self.owner)
                 return
-            copy = partial(fs.copy_to_publish_temporary, self.src, self.parent)
+            copy = partial(fs.copy_to_publish_temporary, self.src, self.parent, anchors=anchors)
             if self.tracker is not None:
                 copy = partial(copy, mutation_tracker=self.tracker, destination_path=self.dst)
             lane = self.attempt.copy
-            self.temporary, self.scratch = copy() if lane is None else cast(tuple[str, str | None], lane.copy_private(copy))
+            result = copy() if lane is None else lane.copy_private(copy)
+            if not isinstance(result, ScratchCopy):
+                raise MovePublicationDeferred()
+            self.scratch = result
+            self.temporary = result.payload.path
         except MovePublicationDeferred:
             raise
         except BaseException as error:
@@ -204,8 +223,7 @@ class VerifiedCopy:
         try:
             unavailable = getattr(self.verifier, "prepared_publication_rejection", None)
             if unavailable is None:
-                unavailable = fs.attempt_no_replace(partial(fs.strict_placement_rename, self.temporary, self.dst),
-                                                     self.attempt.boundary)
+                unavailable = fs.attempt_no_replace(self._rename_temporary, self.attempt.boundary)
             if unavailable is not None:
                 self._publish_reserved(self.temporary)
             elif self.tracker is not None:
@@ -213,6 +231,9 @@ class VerifiedCopy:
         except OSError as error:
             self.observe("publish", error)
             raise
+        # A successful publication consumed this private name. Never reclaim
+        # a later occupant, even if subsequent verification fails.
+        self.consumed = True
         self.observe("publish")
         if unavailable is not None:
             return None
@@ -222,7 +243,17 @@ class VerifiedCopy:
             self.observe("verify", error)
             raise
 
+    def _rename_temporary(self) -> OSError | None:
+        assert self.temporary is not None
+        if self.scratch is not None:
+            # The permit can arrive after the preparation checks. Recheck the
+            # entry inside it without walking a tree under the command lock.
+            self.scratch.payload.require_current()
+        return fs.strict_placement_rename(self.temporary, self.dst)
+
     def _publish_reserved(self, path: str) -> None:
+        if self.scratch is not None:
+            self.scratch.require_current()
         if self.prepared is not None and stat.S_ISDIR(self.prepared.identity.st_mode):
             if not self.prepared.is_current():
                 raise MovePublicationDeferred()

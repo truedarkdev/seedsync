@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 import errno
@@ -14,7 +14,7 @@ import shutil
 import stat
 import sys
 import tempfile
-from typing import Callable, Literal, Optional, Protocol, Tuple, TypeVar, cast
+from typing import Callable, Literal, Optional, Protocol, TypeVar, cast
 
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAdmission
@@ -28,6 +28,7 @@ from .placement_namespace import (
 from .retirement_journal import PreparedNativeRename
 from .placement_observation import _MoveMutationTracker as MoveMutationTracker, publication_clock, publication_elapsed, publication_timing
 from .private_move_copy import PreparedMoveCopy
+from .placement_scratch import ScratchCopy, ScratchEntry
 from .placement_strategy import MovePublicationDeferred, PlacementStrategies, PublicationAttempt, PublicationFact
 from .retry_root_proof import RetryStageCopy, RetryStageRename
 from .storage_geometry import linux_mountinfo_roots, move_path_parts, path_is_within
@@ -749,8 +750,8 @@ class EmptyDirectoryMerge:
 def copy_to_publish_temporary(
         src: str, destination_parent: str,
         mutation_tracker: Optional[MoveMutationTracker] = None,
-        destination_path: Optional[str] = None,
-) -> Tuple[str, Optional[str]]:
+        destination_path: Optional[str] = None, *, anchors: ExitStack | None = None,
+) -> ScratchCopy:
     """Copy src to a private destination-side path without following links."""
     def record_copy_phase(
             phase: str, operation: str, temporary_path: Optional[str],
@@ -773,55 +774,60 @@ def copy_to_publish_temporary(
     if stat.S_ISDIR(source_stat.st_mode):
         reject_nested_mounts_or_reparse_points(src)
         temporary_root = tempfile.mkdtemp(prefix=".seedsync-publish-", dir=destination_parent)
+        scratch = ScratchEntry.bind(temporary_root, anchors=anchors)
         temporary_path = os.path.join(temporary_root, "payload")
         record_copy_phase(
             "temporary_reserved", "reserve", temporary_path,
             residue_path=temporary_root,
         )
+        payload = None
         try:
-            record_copy_phase(
-                "copy_start", "copy", temporary_path,
-                residue_path=temporary_root,
-            )
-            shutil.copytree(src, temporary_path, symlinks=True, copy_function=copy_regular_file_to_temporary)
+            record_copy_phase("copy_start", "copy", temporary_path, residue_path=temporary_root)
+            scratch.require_current()
+            os.mkdir(temporary_path, 0o700)
+            payload = ScratchEntry.bind(temporary_path, anchors=anchors)
+            shutil.copytree(src, temporary_path, symlinks=True, copy_function=copy_regular_file_to_temporary,
+                            dirs_exist_ok=True)
+            result = ScratchCopy.capture(payload, scratch)
             record_copy_phase("copy_complete", "copy", temporary_path)
+            return result
         except BaseException:
-            shutil.rmtree(temporary_root, ignore_errors=True)
+            # Partial copies lack a verified tree. Leave any nonempty residue.
+            if payload is not None:
+                with suppress(OSError):
+                    payload.discard()
+            with suppress(OSError):
+                scratch.discard()
             raise
-        return temporary_path, temporary_root
 
     fd, temporary_path = tempfile.mkstemp(prefix=".seedsync-publish-", dir=destination_parent)
-    os.close(fd)
+    try:
+        temporary = ScratchEntry.bind(temporary_path, os.fstat(fd), anchors=anchors)
+    finally:
+        os.close(fd)
     record_copy_phase("temporary_reserved", "reserve", temporary_path)
     try:
         record_copy_phase("copy_start", "copy", temporary_path)
+        temporary.require_current()
+        observed: list[dict[str, int] | None] = []
         if stat.S_ISLNK(source_stat.st_mode):
-            os.unlink(temporary_path)
+            temporary.discard()
             os.symlink(os.readlink(src), temporary_path)
+            temporary = ScratchEntry.bind(temporary_path, anchors=anchors)
         elif stat.S_ISREG(source_stat.st_mode):
-            metrics_callback = None
-            if mutation_tracker is not None and mutation_tracker.publication_diagnostics_enabled():
-                def metrics_callback(metrics: dict[str, int] | None) -> None:
-                    record_copy_phase("copy_complete", "copy", temporary_path, copy_metrics=metrics)
             copy_regular_file_to_temporary(
-                src, temporary_path,
-                mutation_tracker=mutation_tracker,
-                destination_path=destination_path,
-                metrics_callback=metrics_callback,
+                src, temporary_path, mutation_tracker=mutation_tracker, destination_path=destination_path,
+                metrics_callback=observed.append if mutation_tracker is not None else None,
             )
-            if metrics_callback is None:
-                record_copy_phase("copy_complete", "copy", temporary_path)
         else:
             raise OSError(errno.ENOTSUP, "unsupported staging source type", src)
-        if not stat.S_ISREG(source_stat.st_mode):
-            record_copy_phase("copy_complete", "copy", temporary_path)
+        result = ScratchCopy.capture(temporary)
+        record_copy_phase("copy_complete", "copy", temporary_path, copy_metrics=observed[0] if observed else None)
+        return result
     except BaseException:
-        try:
-            os.unlink(temporary_path)
-        except FileNotFoundError:
-            pass
+        with suppress(OSError):
+            temporary.discard()
         raise
-    return temporary_path, None
 
 
 def copy_regular_file_to_temporary(
@@ -899,8 +905,11 @@ def publish_regular_file_exclusively(
         flags |= os.O_BINARY
     fd: Optional[int] = None
 
+    temporary = ScratchEntry.bind(temporary_path)
+
     def reserve_destination() -> None:
         nonlocal fd
+        temporary.require_current()
         fd = os.open(dst, flags, 0o600)
 
     _publish_within_scope(reserve_destination, automatic_move_boundary)
@@ -944,8 +953,14 @@ def publish_temporary_directory(
     """
     if expected_manifest is None:
         expected_manifest = publication_tree_manifest(temporary_path)
-    temporary_stat = os.lstat(temporary_path)
-    _publish_within_scope(lambda: os.mkdir(dst, 0o700), automatic_move_boundary)
+    temporary = ScratchEntry.bind(temporary_path)
+    temporary_stat = temporary.identity
+
+    def reserve_destination() -> None:
+        temporary.require_current()
+        os.mkdir(dst, 0o700)
+
+    _publish_within_scope(reserve_destination, automatic_move_boundary)
     if mutation_tracker is not None:
         mutation_tracker.mutated()
     published_stat = os.lstat(dst)
@@ -981,7 +996,7 @@ def publish_temporary_directory(
             dst, published_stat, expected_manifest, changed="final directory changed during publication",
             tree_changed="final directory tree changed during publication",
         )
-        os.rmdir(temporary_path)
+        temporary.discard()
         if mutation_tracker is not None and automatic_move_boundary is not None:
             mutation_tracker.capture_destination(dst, published_stat, expected_manifest)
     finally:
@@ -996,7 +1011,8 @@ def publish_temporary_no_replace(
         *, expected_manifest: Optional[TreeManifest] = None,
 ) -> None:
     """Publish a destination-side temporary object without clobbering dst."""
-    temporary_stat = os.lstat(temporary_path)
+    temporary = ScratchEntry.bind(temporary_path)
+    temporary_stat = temporary.identity
     observed_manifest = publication_tree_manifest(temporary_path)
     if expected_manifest is None:
         expected_manifest = observed_manifest
@@ -1017,11 +1033,12 @@ def publish_temporary_no_replace(
         if not stat.S_ISLNK(published_stat.st_mode) or os.readlink(dst) != link_target:
             raise OSError(errno.EAGAIN, "final symlink changed during publication", dst)
         sync_final_parent_and_verify(dst, published_stat, expected_manifest, changed="final symlink changed during publication")
-        os.unlink(temporary_path)
+        temporary.discard()
         return
     if not stat.S_ISREG(temporary_stat.st_mode):
         raise OSError(errno.ENOTSUP, "unsupported temporary publication type", temporary_path)
     def try_link() -> OSError | None:
+        temporary.require_current()
         try:
             os.link(temporary_path, dst, follow_symlinks=False)
         except OSError as error:
@@ -1031,6 +1048,7 @@ def publish_temporary_no_replace(
         return None
 
     if attempt_no_replace(try_link, automatic_move_boundary) is not None:
+        temporary.require_current()
         publish_regular_file_exclusively(
             temporary_path, dst, mutation_tracker, automatic_move_boundary,
             expected_manifest=expected_manifest,
@@ -1042,7 +1060,7 @@ def publish_temporary_no_replace(
         if mutation_tracker is not None:
             mutation_tracker.capture_regular_destination(
                 dst, temporary_stat)
-    os.unlink(temporary_path)
+    temporary.discard()
 
 
 def require_retry_stage_rename(src: str, dst: str, proof: RetryStageRename) -> None:
@@ -1473,7 +1491,8 @@ def _verify_native(attempt: PublicationAttempt, manifest: TreeManifest) -> None:
 
 def clean_scratch(
         tracker: MoveMutationTracker | None, src: str, dst: str, parent: str,
-        payload: str | None, scratch_root: str | None, temporary_created: bool, publication_error: bool,
+        payload: ScratchEntry | None, scratch_root: ScratchEntry | None, tree: bytes | None,
+        temporary_created: bool, publication_error: bool,
 ) -> None:
     def record(path: str | None, error: OSError | None = None) -> None:
         if tracker is not None:
@@ -1486,12 +1505,10 @@ def clean_scratch(
     paths = [path for path in (payload, scratch_root) if path is not None]
     if not paths:
         record(None)
-    for path in paths:
+    for entry in paths:
+        path = entry.path
         try:
-            if os.path.isdir(path) and not os.path.islink(path):
-                shutil.rmtree(path)
-            else:
-                os.unlink(path)
+            entry.discard(tree=tree if entry is payload else None, check_mounts=reject_nested_mounts_or_reparse_points)
         except OSError as error:
             record(path, error)
             # Keep uncertain residue without replacing an earlier publication error.
