@@ -147,8 +147,8 @@ def stopped_stage_transfer(
 
 @dataclass
 class SourceChanges:
-    replaced: set[str] = field(default_factory=set)
-    missing: dict[str, str] = field(default_factory=dict)
+    replaced: set[str] = field(default_factory=set[str])
+    missing: dict[str, str] = field(default_factory=dict[str, str])
 
 
 def _source(files: Mapping[str, SystemFile], key: str) -> SystemFile | None:
@@ -192,7 +192,7 @@ class TransferRetention:
                 # Take a digest only when a credited folder leaves the scan.
                 # Neither normal counter updates nor admission under the model
                 # lock should need to traverse a folder to keep its progress.
-                if complete and before.is_dir:
+                if complete and before is not None and before.is_dir:
                     changed.missing[key] = stream_root_fingerprint(before)
                 continue
             if before is None:

@@ -2731,7 +2731,7 @@ class ModelBuilder:
                 status.type != LftpJobStatus.Type.MIRROR or status.state != LftpJobStatus.State.RUNNING or \
                 self.__transfer_retention.revoked_identity(file_id, status.id, status.type.value):
             return False
-        size = status.total_transfer_state.size_local if status.total_transfer_state is not None else None
+        size = getattr(status.total_transfer_state, "size_local", None)
         if type(size) is not int or size <= 0:
             return False
         published, owner = model.published_file_with_job_identity(file_id)

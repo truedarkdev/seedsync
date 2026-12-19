@@ -13,7 +13,7 @@ import os
 import re
 import sys
 from datetime import datetime
-from typing import Dict, List, Optional, Protocol, Tuple, TypedDict
+from typing import TYPE_CHECKING, Dict, List, Optional, Protocol, Tuple, TypedDict, Union
 
 
 _STREAM_PREFIX = "SEEDSYNC_SCAN_V2\t"
@@ -597,7 +597,15 @@ class SystemScanner:
         return total_size - empty_size
 
 
-def _stream_shallow_file_data(file: SystemFile) -> SystemFileData:
+# The app also fingerprints decoded scan trees. Keep the remote script standalone.
+if TYPE_CHECKING:
+    from system.file import SystemFile as DecodedFile
+    _FingerprintSource = Union[SystemFile, DecodedFile]
+else:
+    _FingerprintSource = SystemFile
+
+
+def _stream_shallow_file_data(file: _FingerprintSource) -> SystemFileData:
     """Serialize one node without recursively materializing its descendants."""
     data: SystemFileData = {
         "name": file.name,
@@ -623,7 +631,7 @@ def _stream_shallow_file_data(file: SystemFile) -> SystemFileData:
     return data
 
 
-def stream_root_fingerprint(root: SystemFile) -> str:
+def stream_root_fingerprint(root: _FingerprintSource) -> str:
     """Return a deterministic digest of every V2-visible root field.
 
     This deliberately follows the streamed tree representation rather than
@@ -632,7 +640,7 @@ def stream_root_fingerprint(root: SystemFile) -> str:
     """
     digest = hashlib.sha256()
     next_node_id = 0
-    pending_nodes: List[Tuple[SystemFile, Optional[int]]] = [(root, None)]
+    pending_nodes: List[Tuple[_FingerprintSource, Optional[int]]] = [(root, None)]
     while pending_nodes:
         node, parent_id = pending_nodes.pop()
         node_id = next_node_id
