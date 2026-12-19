@@ -11,8 +11,7 @@ from typing import AbstractSet, Callable, Iterator, NamedTuple, TYPE_CHECKING
 from model import ModelError, ModelFile
 
 from .pending_completion_proof import CompletionRoute
-from .placement_completion import DownloadCompletion, commit_terminal_markers
-from .retry_move import MoveFromStagingResult
+from .placement_completion import MoveFromStagingResult, PlacementOperation, PlacementOutcome as AutomaticMoveOutcome
 
 if TYPE_CHECKING:
     from .completion_retirement import CompletionEntry
@@ -27,40 +26,9 @@ class MoveReservationDenial(Enum):
     OWNED = "move_reservation_unavailable"
 
 
-_FAILED = (MoveFromStagingResult.FAILED, MoveFromStagingResult.CONFLICT)
-_PENDING = (MoveFromStagingResult.DEFERRED, *_FAILED)
-
-
 class MoveExecution(NamedTuple):
     result: MoveFromStagingResult | None
     lifecycle_current: bool = True
-
-
-class AutomaticMoveOutcome(Enum):
-    DEFER = "defer"
-    RETRY = "retry"
-    LOCAL = "local"
-    SHARED_PATH = "shared_path"
-    EXISTING_FINAL = "existing_final"
-    PUBLISHED_FINAL = "published_final"
-
-    @classmethod
-    def resolve(
-        cls, result: MoveFromStagingResult, *, prior_final: bool, quiet: bool,
-    ) -> AutomaticMoveOutcome:
-        if result is MoveFromStagingResult.DEFERRED:
-            return cls.DEFER
-        if result in _FAILED:
-            return cls.RETRY
-        if result is MoveFromStagingResult.COMPLETED:
-            return cls.PUBLISHED_FINAL
-        if quiet and result is MoveFromStagingResult.NO_MOVE_APPLICABLE:
-            return cls.SHARED_PATH
-        return cls.EXISTING_FINAL if prior_final else cls.LOCAL
-
-    @property
-    def placed(self) -> bool:
-        return self in (self.EXISTING_FINAL, self.PUBLISHED_FINAL)
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,10 +70,7 @@ class AutomaticMoveMarkers:
         return self.failed_files()
 
     def complete(self, file_id: str, outcome: AutomaticMoveOutcome) -> bool:
-        if outcome is AutomaticMoveOutcome.SHARED_PATH:
-            self.persist.resume_source_identities.pop(file_id, None)
-        completion = DownloadCompletion.PLACED if outcome.placed else DownloadCompletion.LOCAL
-        return commit_terminal_markers(self.persist, file_id, completion)
+        return PlacementOperation(self.persist, file_id).complete(outcome)
 
 
 class _PreAdmission(NamedTuple):
@@ -193,33 +158,30 @@ class AutomaticMoveAttempts:
         if isinstance(token, MoveReservationDenial):
             yield token
             return
-        result = None
+        outcome = None
         superseded = False
         try:
             if pre_admitted is None:
                 self._publish_pending(file, True)
             result, lifecycle_current = place()
             if result is not None:
-                if not isinstance(result, MoveFromStagingResult):
-                    result = MoveFromStagingResult.DEFERRED
+                outcome = AutomaticMoveOutcome.resolve(result, prior_final=file_id in self._prior_final, quiet=quiet)
                 if not quiet:
                     self._attempted.add(file_id)
-            if not lifecycle_current or result in _PENDING:
+            if not lifecycle_current or (outcome is not None and outcome.pending):
                 stopped = self._stopped(file.full_path, file.path_pair_id) or (
                     lifecycle_current and self._modeled_stop(file_id)
                 )
                 superseded = not lifecycle_current and not stopped
-                if superseded or (stopped and result is not MoveFromStagingResult.COMPLETED):
-                    result = None
-            yield AutomaticMoveOutcome.resolve(
-                result, prior_final=file_id in self._prior_final, quiet=quiet,
-            ) if result is not None else None
+                if superseded or (stopped and outcome is not None and not outcome.published):
+                    outcome = None
+            yield outcome
         finally:
             if superseded:
                 assert self._release is not None
                 self._release(file_id, token)
             else:
-                self._finish(file, file_id, token, result)
+                self._finish(file, file_id, token, outcome)
 
     def _modeled_stop(self, file_id: str) -> bool:
         try:
@@ -229,17 +191,17 @@ class AutomaticMoveAttempts:
         return current.file_id == file_id and current.explicitly_stopped
 
     def _finish(
-            self, file: ModelFile, file_id: str, token: object, result: MoveFromStagingResult | None,
+            self, file: ModelFile, file_id: str, token: object, outcome: AutomaticMoveOutcome | None,
     ) -> None:
         assert self._release is not None
         try:
-            if not self._retain_pending(file_id, result):
+            if not self._retain_pending(file_id, outcome):
                 self._publish_pending(file, False)
         finally:
             self._release(file_id, token)
 
-    def _retain_pending(self, file_id: str, result: MoveFromStagingResult | None) -> bool:
-        if result not in _PENDING:
+    def _retain_pending(self, file_id: str, outcome: AutomaticMoveOutcome | None) -> bool:
+        if outcome is None or not outcome.pending:
             return False
         try:
             current = self._current_file(file_id)
@@ -247,7 +209,7 @@ class AutomaticMoveAttempts:
             return True
         if current.explicitly_stopped or self._stopped(current.full_path, current.path_pair_id):
             return False
-        return result == MoveFromStagingResult.DEFERRED or (
+        return outcome is AutomaticMoveOutcome.DEFER or (
             current.file_id == file_id and current.parent is None
             and current.final_move_pending and not current.final_move_succeeded and current.complete_local_coverage
             and current.state in (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING, ModelFile.State.DOWNLOADED)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from logging import Logger
@@ -14,7 +15,7 @@ from . import child_placement, private_observation, stage_publication
 from .archive_trace import MoveReport
 from .automatic_placement import _AutomaticMoveBoundary
 from .placement_observation import LocalMovePublication
-from .retry_move import MoveFromStagingResult
+from .placement_completion import MoveFromStagingResult
 from .scan import ScannerProcess
 
 if TYPE_CHECKING:
@@ -85,7 +86,15 @@ class StageReports:
     record: Callable[..., None]
 
     def move(self, name: str, pair_id: str | None, staging: str, final: str) -> MoveReport:
-        return MoveReport(self.logger, self.archive(), name, pair_id, staging, final, ModelFile.build_file_id(name, pair_id))
+        archive = None
+        with suppress(Exception):
+            archive = self.archive()
+        return MoveReport(self.logger, archive, name, pair_id, staging, final, ModelFile.build_file_id(name, pair_id))
+
+    def breadcrumb(self) -> object:
+        with suppress(Exception):
+            return self.trace()
+        return None
 
 
 @dataclass(frozen=True)
@@ -135,17 +144,20 @@ class StageExecution:
         return self.run(StageRequest(name, pair_id, boundary=boundary))
 
     def run(self, request: StageRequest) -> MoveFromStagingResult:
-        observation = private_observation.ScopedMoveObservation.start(
-            request.name, request.pair_id, automatic=request.boundary is not None,
-            collision_proof=request.require_collision_proof, owner=request.observation_owner,
-        )
+        observation = None
+        with suppress(Exception):
+            observation = private_observation.ScopedMoveObservation.start(
+                request.name, request.pair_id, automatic=request.boundary is not None,
+                collision_proof=request.require_collision_proof, owner=request.observation_owner,
+            )
         result = None
         try:
             result = self._publish(request, observation)
             return result
         finally:
             if observation is not None:
-                observation.finish(result)
+                with suppress(Exception):
+                    observation.finish(result)
 
     def _publish(
             self, request: StageRequest, observation: private_observation.ScopedMoveObservation | None,
@@ -161,7 +173,7 @@ class StageExecution:
         automatic = boundary if isinstance(boundary, _AutomaticMoveBoundary) else None
         move = stage_publication.StagePublication(
             name, pair_id, resolved, boundary, self.scans.publication(name, pair_id, boundary), report,
-            breadcrumb_trace=self.reports.trace(), copy_placement=automatic.copy_placement if automatic is not None else None,
+            breadcrumb_trace=self.reports.breadcrumb(), copy_placement=automatic.copy_placement if automatic is not None else None,
             retired_collision=request.retired_collision,
         )
         collisions = self.collisions

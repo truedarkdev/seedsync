@@ -7,13 +7,17 @@ from datetime import datetime
 from enum import Enum, auto
 import os
 import stat
-from typing import NamedTuple
+from typing import NamedTuple, TYPE_CHECKING
 
 from common import Constants
 from system import SystemFile
 
-from .controller_persist import ControllerPersist
 from .placement_manifest import TreeManifest
+
+if TYPE_CHECKING:
+    from .child_placement_retries import ChildPlacementRetries
+    from .child_resume import ChildResume, ChildResumeOwner
+    from .controller_persist import ControllerPersist
 
 
 class MoveBinding(NamedTuple):
@@ -103,6 +107,55 @@ def _folder_source(name: str, manifest: TreeManifest | None) -> SystemFile | Non
     return None
 
 
+class MoveFromStagingResult(Enum):
+    COMPLETED = 0
+    ALREADY_COMPLETED = 1
+    DEFERRED = 2
+    FAILED = 3
+    NO_MOVE_APPLICABLE = 4
+    CONFLICT = 5
+
+
+class PlacementOutcome(Enum):
+    DEFER = "defer"
+    RETRY = "retry"
+    LOCAL = "local"
+    SHARED_PATH = "shared_path"
+    EXISTING_FINAL = "existing_final"
+    PUBLISHED_FINAL = "published_final"
+
+    @classmethod
+    def resolve(
+        cls, result: object, *, prior_final: bool = False, quiet: bool = True,
+    ) -> PlacementOutcome:
+        if not isinstance(result, MoveFromStagingResult) or result is MoveFromStagingResult.DEFERRED:
+            return cls.DEFER
+        if result in (MoveFromStagingResult.FAILED, MoveFromStagingResult.CONFLICT):
+            return cls.RETRY
+        if result is MoveFromStagingResult.COMPLETED:
+            return cls.PUBLISHED_FINAL
+        if quiet and result is MoveFromStagingResult.NO_MOVE_APPLICABLE:
+            return cls.SHARED_PATH
+        return cls.EXISTING_FINAL if prior_final else cls.LOCAL
+
+    @property
+    def placed(self) -> bool:
+        return self in (self.EXISTING_FINAL, self.PUBLISHED_FINAL)
+
+    @property
+    def pending(self) -> bool:
+        return self in (self.DEFER, self.RETRY)
+
+    @property
+    def published(self) -> bool:
+        return self is self.PUBLISHED_FINAL
+
+    @property
+    def settled(self) -> bool:
+        """A missing source with existing Final can settle without proving a new move."""
+        return self.placed or self is self.LOCAL
+
+
 class DownloadCompletion(Enum):
     LOCAL = auto()              # No verified staging move
     PLACED = auto()             # Verified Final publication
@@ -140,16 +193,48 @@ class PlacementCompletion:
         return self.request_scans and self.history is not PlacementHistory.RETAIN
 
 
-def commit_terminal_markers(
-        persist: ControllerPersist, file_id: str, outcome: DownloadCompletion,
-) -> bool:
-    """Record one terminal result and report whether it inserted Downloaded."""
-    if outcome is DownloadCompletion.PLACED:
-        persist.final_move_succeeded_file_names.add(file_id)
-    elif outcome is DownloadCompletion.LOCAL:
-        persist.final_move_succeeded_file_names.discard(file_id)
-    if outcome is not DownloadCompletion.LOCAL:
-        persist.resume_source_identities.pop(file_id, None)
-    inserted = file_id not in persist.downloaded_file_names
-    persist.downloaded_file_names.add(file_id)
-    return inserted
+@dataclass(frozen=True, slots=True)
+class PlacementOperation:
+    """Apply one admitted operation inside its caller's existing authority fence.
+
+    Persist owns the durable state. Resuming a key does not copy it or create
+    a parallel registry. Child resume grants belong to their exact leaf.
+    """
+
+    persist: ControllerPersist
+    file_id: str
+
+    def complete(self, outcome: PlacementOutcome) -> bool:
+        if outcome.pending:
+            raise ValueError("unsettled placement")
+        if outcome is PlacementOutcome.SHARED_PATH:
+            self.persist.resume_source_identities.pop(self.file_id, None)
+        return self.commit(DownloadCompletion.PLACED if outcome.placed else DownloadCompletion.LOCAL)
+
+    def commit(self, marker: DownloadCompletion, *, child: bool = False) -> bool:
+        """Return whether this transaction inserted the downloaded marker."""
+        persist, key = self.persist, self.file_id
+        if marker is DownloadCompletion.PLACED:
+            persist.final_move_succeeded_file_names.add(key)
+        elif marker is DownloadCompletion.LOCAL:
+            persist.final_move_succeeded_file_names.discard(key)
+        if not child and marker is not DownloadCompletion.LOCAL:
+            persist.resume_source_identities.pop(key, None)
+        inserted = key not in persist.downloaded_file_names
+        persist.downloaded_file_names.add(key)
+        return inserted
+
+    def settle_child(
+            self, outcome: PlacementOutcome, retries: ChildPlacementRetries,
+            resumes: ChildResumeOwner, resume: ChildResume | None,
+    ) -> bool:
+        if outcome is PlacementOutcome.RETRY:
+            retries.failed(self.file_id)
+        if not outcome.settled:
+            return False
+        retries.discard(self.file_id)
+        marker = DownloadCompletion.PLACED if outcome.published else DownloadCompletion.ALREADY_PLACED
+        self.commit(marker, child=True)
+        if outcome.published and resume is not None:
+            resumes.consume(self.file_id, resume)
+        return True

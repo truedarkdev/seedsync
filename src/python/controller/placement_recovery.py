@@ -25,9 +25,7 @@ from .native_child_placement import (
 from .placement_commands import (
     PlacementCommandScope,
 )
-from .retry_move import (
-    MoveFromStagingResult,
-)
+from .placement_completion import MoveFromStagingResult
 from .scan import ScannerProcess, ScannerResult
 
 if TYPE_CHECKING:

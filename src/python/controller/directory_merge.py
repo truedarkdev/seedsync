@@ -19,7 +19,7 @@ from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, s
 from .placement_namespace import PRIVATE_COLLISION_ARTIFACT, file_stamp
 from .placement_observation import _MoveMutationTracker
 from .retry_collision_admission import equivalent_leaf
-from .retry_move import MoveFromStagingResult
+from .placement_completion import MoveFromStagingResult
 from .storage_geometry import linux_mountinfo_roots, path_is_within, retry_root_layout_is_disjoint, retry_root_logical_scopes
 
 

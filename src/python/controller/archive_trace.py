@@ -99,31 +99,33 @@ class ArchiveTrace:
 class MoveReport:
     """Observe a single placement without deciding its outcome or scheduling scans."""
 
-    def __init__(self, logger: Logger, archive: ArchiveTrace, name: str, pair: str | None,
+    def __init__(self, logger: Logger, archive: ArchiveTrace | None, name: str, pair: str | None,
                  staging: str, final: str, file_id: str):
         self.logger, self.name, self.pair = logger, name, pair
         self.roots = staging, final
         self.file_id = file_id
         self.archive = None
         with suppress(Exception):
-            if archive.matches(name, file_id) and archive.enabled():
+            if archive is not None and archive.matches(name, file_id) and archive.enabled():
                 self.archive = archive
 
     def attempt(self, source: str, destination: str) -> None:
-        if self.archive:
-            self.archive.emit("move_from_staging_attempt", lambda: {
-                "file_id": self.file_id, "file_name": self.name, "path_pair_id": self.pair,
-                "staging_path": self.roots[0], "final_path": self.roots[1],
-                "source_path": source, "destination_path": destination, "source_exists": os.path.exists(source),
-                "same_path": os.path.normcase(os.path.abspath(source)) == os.path.normcase(os.path.abspath(destination)),
-            })
+        with suppress(Exception):
+            if self.archive:
+                self.archive.emit("move_from_staging_attempt", lambda: {
+                    "file_id": self.file_id, "file_name": self.name, "path_pair_id": self.pair,
+                    "staging_path": self.roots[0], "final_path": self.roots[1],
+                    "source_path": source, "destination_path": destination, "source_exists": os.path.exists(source),
+                    "same_path": os.path.normcase(os.path.abspath(source)) == os.path.normcase(os.path.abspath(destination)),
+                })
 
     def result(self, result: str, *, error: OSError | None = None, **facts: object) -> None:
-        if self.archive:
-            self.archive.emit("move_from_staging_result", lambda: {
-                "file_id": self.file_id, "file_name": self.name, "result": result,
-                **({"error": str(error)} if error is not None else {}), **facts,
-            })
+        with suppress(Exception):
+            if self.archive:
+                self.archive.emit("move_from_staging_result", lambda: {
+                    "file_id": self.file_id, "file_name": self.name, "result": result,
+                    **({"error": str(error)} if error is not None else {}), **facts,
+                })
 
     def warn(self, message: str, *args: object) -> None:
         with suppress(Exception):

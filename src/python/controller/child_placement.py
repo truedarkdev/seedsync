@@ -18,7 +18,7 @@ from model import ModelFile
 
 from . import retirement_journal
 from .child_placement_retries import ChildPlacementRetries
-from .child_resume import ChildResume, ChildResumeGrant, ChildResumeOwner
+from .child_resume import ChildResume, ChildResumeGrant
 from .command_reply import CallbackObservation, CommandRecorder, CommandReply
 from .directory_merge import NativeMergePlan, PlannedNativeLeaf
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
@@ -34,7 +34,7 @@ from .scan.progressive import _ProgressiveScanAccumulator
 from .storage_geometry import retry_root_logical_scopes
 from .placement_artifacts import staging_artifacts_present
 from .placement_namespace import file_stamp
-from .retry_move import MoveFromStagingResult
+from .placement_completion import MoveFromStagingResult, PlacementOutcome
 from .storage_geometry import mkdir_if_missing, placement_path_parts
 
 
@@ -283,7 +283,7 @@ class ChildPlacementOffer:
         if recovery.unresolved_root(pair, self.scope.child):
             return MoveFromStagingResult.DEFERRED
         result = publish(self)
-        if result in (MoveFromStagingResult.FAILED, MoveFromStagingResult.CONFLICT):
+        if PlacementOutcome.resolve(result) is PlacementOutcome.RETRY:
             recovery.finish_merge_plan(pair, plan)
             return result
         return MoveFromStagingResult.DEFERRED
@@ -334,25 +334,6 @@ class ChildPlacementProof:
     source: ChildPlacementSource | None
     resume: ChildResumeGrant | None
     batch_current: Callable[[], bool] | None
-
-
-def settle_child_result(
-        retries: ChildPlacementRetries, resumes: ChildResumeOwner, persist: ControllerPersist, file_id: str,
-        result: MoveFromStagingResult, resume: ChildResume | None,
-) -> bool:
-    """Settle the exact leaf and report whether to project completion."""
-    if result in (MoveFromStagingResult.FAILED, MoveFromStagingResult.CONFLICT):
-        retries.failed(file_id)
-        return False
-    if result not in (MoveFromStagingResult.COMPLETED, MoveFromStagingResult.ALREADY_COMPLETED):
-        return False
-    retries.discard(file_id)
-    persist.downloaded_file_names.add(file_id)
-    if result is MoveFromStagingResult.COMPLETED:
-        persist.final_move_succeeded_file_names.add(file_id)
-        if resume is not None:
-            resumes.consume(file_id, resume)
-    return True
 
 
 NATIVE_CHILD_UNAVAILABLE = CommandReply("Move retry is temporarily unavailable", 409)
@@ -504,8 +485,6 @@ class NativePlacementPublication:
                 persist.display_progress_floors.pop(file_id, None)
                 backfill_recency(file_id)
                 persist.extracted_file_names.discard(file_id)
-            if record_markers:
-                persist.resume_source_identities.pop(file_id, None)
             attempt.offer_projection(persist, self.fence.is_current, record_markers=record_markers)
         return NativeChildStep.PUBLISHED
 

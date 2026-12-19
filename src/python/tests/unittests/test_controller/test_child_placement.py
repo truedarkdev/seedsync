@@ -5,9 +5,10 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from controller.placement_completion import PlacementOperation, PlacementOutcome
 from controller.child_placement import (
     AnchoredChild, ChildPlacement, ChildPlacementOffer, ChildPlacementSource, MergeLeafOffer, _prepare,
-    _sync_stage_after_settlement, open_parent, settle_child_result,
+    _sync_stage_after_settlement, open_parent,
 )
 from controller.child_placement_retries import ChildPlacementRetries
 from controller.child_resume import ChildResumeOwner
@@ -161,7 +162,8 @@ def test_settle_child_result_updates_only_the_selected_leaf(result, completed, p
     owner = Mock(spec=ChildResumeOwner)
     receipt = object()
 
-    assert settle_child_result(retries, owner, persist, "selected", result, receipt) is completed
+    operation = PlacementOperation(persist, "selected")
+    assert operation.settle_child(PlacementOutcome.resolve(result), retries, owner, receipt) is completed
     assert persist.downloaded_file_names == ({"other", "selected"} if completed else {"other"})
     assert persist.final_move_succeeded_file_names == ({"other", "selected"} if placed else {"other"})
     assert retries.blocked("other")

@@ -28,9 +28,7 @@ from .placement_commands import (
     PlacementCommandScope,
 )
 from .placement_paths import PlacementPaths
-from .retry_move import (
-    MoveFromStagingResult,
-)
+from .placement_completion import MoveFromStagingResult, PlacementOperation, PlacementOutcome
 from .scan import (
     ScannerProcess,
 )
@@ -141,12 +139,13 @@ class ChildResults:
             self, scope: NativeChildScope | PlacementCommandScope, child_file_id: str, result: MoveFromStagingResult,
             *, resume: ChildResume | None = None, request_active_scan: bool = True,
     ) -> None:
-        if not child_placement.settle_child_result(self.retries, self.resumes, self.persist,
-                                                  child_file_id, result, resume):
+        outcome = PlacementOutcome.resolve(result)
+        operation = PlacementOperation(self.persist, child_file_id)
+        if not operation.settle_child(outcome, self.retries, self.resumes, resume):
             return
         self.history(child_file_id)
         self.builder.set_downloaded_files(self.persist.downloaded_file_names)
-        completed = result is MoveFromStagingResult.COMPLETED
+        completed = outcome.published
         if completed:
             self.handoff(child_file_id)
             if request_active_scan:

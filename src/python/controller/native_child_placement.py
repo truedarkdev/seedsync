@@ -18,6 +18,7 @@ from model import ModelFile
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
 from .placement_commands import PlacementCommandScope
+from .placement_completion import DownloadCompletion, PlacementOperation
 from .retirement_journal import (
     NativeMarkerSyncError, NativeRenameBinding, NativeRenameReceipt, PendingNativeMarkerSync, PreparedNativeRename,
 )
@@ -512,8 +513,7 @@ class NativeChildAttempt(Generic[_Authority]):
         provisional_final = record_markers and file_id not in persist.final_move_succeeded_file_names
         provisional_download = not self.scope.directory and record_markers and file_id not in persist.downloaded_file_names
         if record_markers:
-            persist.downloaded_file_names.add(file_id)
-            persist.final_move_succeeded_file_names.add(file_id)
+            PlacementOperation(persist, file_id).commit(DownloadCompletion.PLACED, child=not self.scope.directory)
         self._projection = _NativeProjection(is_current, provisional_final, provisional_download)
 
     @property
