@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from copy import copy
 from dataclasses import dataclass, field
 from functools import cache
-from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, MutableMapping, Optional, Set, Tuple
+from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 import json
 import time
 from itertools import islice
@@ -85,8 +85,8 @@ from .render_arbitration_trace import ArbitrationDecision, rendered_row_details
 from .render_invalidations import RenderInvalidations
 from .rendered_lifecycle import FileLifecycleRows
 from .retained_transfer_progress import (
-    _RecentLiveTransferSnapshot, _TransferState, LiveTransferObservation, completed_snapshot_handoffs,
-    evict_scoped_transfer_snapshots, snapshot_matches_job,
+    _RecentLiveTransferSnapshot, _TransferState, LiveTransferObservation, SourceVersion, completed_snapshot_handoffs,
+    snapshot_matches_job,
 )
 from .root_decision_trace import ROOT_DEFAULT_CATEGORY, TRACE_SIGNATURE_LIMIT, RootDecisionTrace
 from .root_render_plan import RootRenderInput, RootRenderPlan
@@ -112,6 +112,7 @@ from .validate import ValidateStatus
 @dataclass
 class _ActiveTransferRootBuild:
     """Isolated render and runtime state for an active-transfer root delta."""
+    input_revision: int
     model: Optional[Model]
     recent_live_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot]
     retained_stopped_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot]
@@ -134,6 +135,7 @@ class _AuthoritativePairBuild:
     unknown_local_path_pair_ids: set[Optional[str]]
     downloaded_timestamp_overlay_generation: int
     invalidation_tokens: frozenset[int] = frozenset()
+    replaced_sources: set[str] = field(default_factory=set)
     model: Optional[Model] = None
     staging_collision_coverage: dict[str, bool] = field(default_factory=dict)
     recent_live_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot] = field(default_factory=dict)
@@ -1198,14 +1200,16 @@ class ModelBuilder:
                                               lftp_job_id: Optional[int] = None,
                                               lftp_job_type: Optional[str] = None,
                                               merge_matching_subset_floor: bool = True,
-                                              resolve_root_alias: bool = True) -> None:
+                                              resolve_root_alias: bool = True) -> Optional[_RecentLiveTransferSnapshot]:
+        remote = self.__remote_file(file_id)
         snapshot = self.__transfer_retention.recent.record(
             file_id, root_file_id, transfer_state, raw_transfer_state, lftp_job_id, lftp_job_type,
             self.__transfer_retention.revoked, merge_matching_subset_floor=merge_matching_subset_floor,
-            resolve_root_alias=resolve_root_alias,
+            resolve_root_alias=resolve_root_alias, source=SourceVersion.of(remote) if remote is not None else None,
         )
         if snapshot is not None:
             self.__promote_recent_live_pget_snapshot_to_display_floor(file_id, root_file_id, snapshot, raw_transfer_state)
+        return snapshot
 
     __candidate_snapshot_root_aliases = staticmethod(snapshot_root_aliases)
     __resolve_transfer_snapshot = staticmethod(find_snapshot)
@@ -1615,6 +1619,8 @@ class ModelBuilder:
             next_remote_files = self.__bucket_files(remote_files)
             # Invalidate the cache
             if next_remote_files != self.__remote_files_by_pair:
+                for pair, current in next_remote_files.items():
+                    self.__discard_progress(self.__replaced_sources(pair, current))
                 self.__remote_files_by_pair = next_remote_files
                 self.__mirror_final_credit.forget_missing(self.__local_file, self.__remote_file)
                 # Unchanged scanner roots retain their admitted object. A
@@ -1660,11 +1666,7 @@ class ModelBuilder:
     ) -> None:
         """Bind retained counters and lifecycle inputs after selecting source roots."""
         partial.__mirror_final_credit = self.__mirror_final_credit.copy_for_roots(root_ids)
-        partial.__transfer_retention.recent = self.__transfer_retention.recent.copy_for_roots(root_ids)
-        partial.__transfer_retention.stopped = {
-            file_id: snapshot for file_id, snapshot in self.__transfer_retention.stopped.items()
-            if file_id in root_ids or snapshot.root_file_id in root_ids
-        }
+        partial.__transfer_retention = self.__transfer_retention.copy_for_roots(root_ids)
         partial.__pget_display.floors = {
             file_id: floor for file_id, floor in self.__pget_display.floors.items()
             if file_id in root_ids
@@ -1672,10 +1674,6 @@ class ModelBuilder:
         partial.__startup_progress.entries = {
             file_id: progress for file_id, progress in self.__startup_progress.entries.items()
             if progress.matches_source(partial.__remote_file(file_id))
-        }
-        partial.__transfer_retention.revoked = {
-            file_id: identity for file_id, identity in self.__transfer_retention.revoked.items()
-            if file_id in root_ids
         }
         partial.__lifecycle.downloaded = None if self.__lifecycle.downloaded is None else set(self.__lifecycle.downloaded)
         partial.__lifecycle.downloaded_timestamps = dict(self.__lifecycle.downloaded_timestamps)
@@ -1745,6 +1743,8 @@ class ModelBuilder:
         self.__copy_partial_projection_inputs(
             partial, selected_file_ids, unknown_local_path_pair_ids, status_pair_ids=selected_pair_ids,
         )
+        for pair, current in partial.__remote_files_by_pair.items():
+            partial.__discard_progress(self.__replaced_sources(pair, current))
         self.__stage_checkpoint_invalidations(partial)
         return partial.build_model(diagnostic_target_root_ids=diagnostic_target_root_ids)
 
@@ -1757,6 +1757,18 @@ class ModelBuilder:
             return dict(standing.get(pair_id, {}))
         return ModelBuilder.__bucket_files(file for file in files if file.path_pair_id == pair_id).get(pair_id, {})
 
+    def __replaced_sources(self, pair: str | None, incoming: Mapping[str, SystemFile]) -> set[str]:
+        return self.__transfer_retention.replaced_sources(
+            self.__remote_files_by_pair.get(pair, {}), incoming, self.__pget_display.floors.keys(),
+        )
+
+    def __discard_progress(self, roots: set[str]) -> bool:
+        removed = self.__transfer_retention.discard_roots(roots)
+        for key in roots:
+            if self.__pget_display.floors.pop(key, None) is not None:
+                removed = True
+        return removed
+
     def __capture_pair_replacement(
             self, pair_id: Optional[str], local_files: dict[str, SystemFile], remote_files: dict[str, SystemFile],
             unknown_local_ids: set[Optional[str]], *, invalidation_tokens: frozenset[int] = frozenset(),
@@ -1765,6 +1777,7 @@ class ModelBuilder:
             pair_id, dict(self.__local_files_by_pair.get(pair_id, {})),
             dict(self.__remote_files_by_pair.get(pair_id, {})), local_files, remote_files,
             unknown_local_ids, self.__downloaded_timestamp_overlay_generation, invalidation_tokens,
+            replaced_sources=self.__replaced_sources(pair_id, remote_files),
         )
 
     def build_authoritative_pair_roots(
@@ -1811,6 +1824,8 @@ class ModelBuilder:
             path_pair_id, next_local, next_remote, current_unknown_ids,
             invalidation_tokens=frozenset(self.__invalidations.tokens),
         )
+
+        partial.__discard_progress(pair_build.replaced_sources)
 
         def render(staged: _AuthoritativePairBuild) -> None:
             staged.model = partial.build_model(
@@ -1884,17 +1899,9 @@ class ModelBuilder:
         selected_root_ids = set(pair_build.previous_local_files).union(pair_build.previous_remote_files)
         selected_root_ids.update(pair_build.local_files)
         selected_root_ids.update(pair_build.remote_files)
-        def replace_snapshots(
-                target: MutableMapping[str, _RecentLiveTransferSnapshot],
-                staged: dict[str, _RecentLiveTransferSnapshot],
-        ) -> None:
-            relevant = lambda key, snapshot: key in selected_root_ids or snapshot.root_file_id in selected_root_ids
-            for key, snapshot in list(target.items()):
-                if relevant(key, snapshot):
-                    target.pop(key, None)
-            target.update({key: snapshot for key, snapshot in staged.items() if relevant(key, snapshot)})
-        replace_snapshots(self.__transfer_retention.recent, pair_build.recent_live_transfer_snapshots)
-        replace_snapshots(self.__transfer_retention.stopped, pair_build.retained_stopped_transfer_snapshots)
+        self.__transfer_retention.adopt(
+            selected_root_ids, pair_build.recent_live_transfer_snapshots, pair_build.retained_stopped_transfer_snapshots,
+        )
         self.__cached_staging_collision_coverage = {
             file_id: complete for file_id, complete in self.__cached_staging_collision_coverage.items()
             if self.__file_id_path_pair_id(file_id) != pair_build.path_pair_id
@@ -2023,6 +2030,7 @@ class ModelBuilder:
         for local_file in pair_build.local_files.values():
             self.__visibility.adjust_local(local_file, pair_id, 1)
         self.__local_sources.replace_pair(pair_id, pair_build.local_files)
+        self.__discard_progress(pair_build.replaced_sources)
         if pair_build.remote_files:
             self.__remote_files_by_pair[pair_id] = dict(pair_build.remote_files)
         else:
@@ -2250,6 +2258,8 @@ class ModelBuilder:
         path-pair names can repeat), so widening to a pair would defeat the
         bounded work guarantee.
         """
+        input_revision = self.__invalidations.next_token
+
         def timed(phase: str, started_ns: int) -> None:
             if timing is not None:
                 try:
@@ -2314,6 +2324,7 @@ class ModelBuilder:
         built_model = partial.build_model()
         timed("partial_build", started_ns)
         return _ActiveTransferRootBuild(
+            input_revision=input_revision,
             model=built_model,
             recent_live_transfer_snapshots=dict(partial.__transfer_retention.recent),
             retained_stopped_transfer_snapshots=dict(partial.__transfer_retention.stopped),
@@ -2386,14 +2397,7 @@ class ModelBuilder:
             # A duplicate poll is not a status retirement.  It is an
             # ambiguous replacement, so do not let a previously published
             # live snapshot silently become the full-build fallback.
-            for snapshots in (
-                    self.__transfer_retention.recent,
-                    self.__transfer_retention.stopped,
-            ):
-                for snapshot_id, snapshot in list(snapshots.items()):
-                    if snapshot_id in self.__ambiguous_lftp_status_file_ids or \
-                            snapshot.root_file_id in self.__ambiguous_lftp_status_file_ids:
-                        snapshots.pop(snapshot_id, None)
+            self.__transfer_retention.discard_roots(self.__ambiguous_lftp_status_file_ids)
             # Invalidate the cache
             if retired_final_folder_file_ids or self.__lftp_statuses != prev_lftp_statuses or \
                     self.__ambiguous_lftp_status_file_ids != prev_ambiguous_lftp_status_file_ids:
@@ -2464,9 +2468,7 @@ class ModelBuilder:
             return
         for file_id in ambiguous_file_ids:
             self.clear_startup_folder_progress(file_id)
-        if evict_scoped_transfer_snapshots(
-                ambiguous_file_ids, self.__transfer_retention.recent, self.__transfer_retention.stopped,
-        ):
+        if self.__transfer_retention.discard_roots(ambiguous_file_ids):
             self.__invalidate_cache(
                 MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
                 touched_lftp_root_file_ids=ambiguous_file_ids,
@@ -2613,18 +2615,13 @@ class ModelBuilder:
             status = self.__lftp_statuses.get(file_id)
             if status is not None and status.state == LftpJobStatus.State.RUNNING:
                 self.__transfer_retention.revoked[file_id] = (status.id, status.type.value)
-        removed = evict_scoped_transfer_snapshots(
-            file_ids, self.__transfer_retention.recent, self.__transfer_retention.stopped,
-        )
+        removed = self.__discard_progress(file_ids)
         for file_id in file_ids:
             self.clear_startup_folder_progress(file_id)
-            if self.__pget_display.floors.pop(file_id, None) is not None:
-                removed = True
-        if removed:
-            self.__invalidate_cache(
-                MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
-                affected_file_ids=file_ids,
-            )
+        # An in-flight render can precede its first stored snapshot. Do not
+        # cancel another root's update when this scope had no progress.
+        if removed or any(key in self.__lftp_statuses or key in self.__invalidations.active_touched for key in file_ids):
+            self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES, affected_file_ids=file_ids)
 
     def __completion_snapshot_canonical_claims(
             self,
@@ -3029,6 +3026,9 @@ class ModelBuilder:
             partial_build: _ActiveTransferRootBuild, live_model: Optional[Model] = None,
     ) -> bool:
         """Validate a staged delta before it can mutate the live Model."""
+        # Reusing a path or job number cannot authorize an older render.
+        if partial_build.input_revision != self.__invalidations.next_token:
+            return False
         return self.active_transfer_delta_file_ids(known_root_file_ids) == set(root_file_ids) and \
             partial_build.model.get_file_ids() == set(root_file_ids) and \
             (live_model is None or
@@ -3040,23 +3040,8 @@ class ModelBuilder:
             partial_build: _ActiveTransferRootBuild,
     ) -> None:
         """Commit staged transfer floors after an authorized live publication."""
-        def replace_snapshot_roots(
-                target: dict[str, _RecentLiveTransferSnapshot],
-                staged: dict[str, _RecentLiveTransferSnapshot],
-        ) -> None:
-            relevant = lambda key, snapshot: key in root_file_ids or snapshot.root_file_id in root_file_ids
-            for key, snapshot in list(target.items()):
-                if relevant(key, snapshot):
-                    target.pop(key, None)
-            target.update({key: snapshot for key, snapshot in staged.items() if relevant(key, snapshot)})
-
-        replace_snapshot_roots(
-            self.__transfer_retention.recent,
-            partial_build.recent_live_transfer_snapshots,
-        )
-        replace_snapshot_roots(
-            self.__transfer_retention.stopped,
-            partial_build.retained_stopped_transfer_snapshots,
+        self.__transfer_retention.adopt(
+            root_file_ids, partial_build.recent_live_transfer_snapshots, partial_build.retained_stopped_transfer_snapshots,
         )
         self.__cached_model = applied_model
         self.__invalidations.reasons.clear()
@@ -3371,8 +3356,9 @@ class ModelBuilder:
                 model_root_id, observation.file_id, projected, observation.raw,
                 observation.status.id, observation.status.type.value,
             )
-            self.__store_recent_live_transfer_snapshot(*snapshot, merge_matching_subset_floor=False)
-            self.__transfer_retention.remember_stopped(*snapshot)
+            retained = self.__store_recent_live_transfer_snapshot(*snapshot, merge_matching_subset_floor=False)
+            if retained is not None:
+                self.__transfer_retention.stopped[model_root_id] = retained
             return selection
         if admission is RootTransferAdmission.RUNNING:
             assert observation is not None and projected is not None

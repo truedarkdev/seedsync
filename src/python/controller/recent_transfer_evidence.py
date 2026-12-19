@@ -13,7 +13,7 @@ from lftp import LftpJobStatus
 from model import ModelError
 
 from .retained_transfer_progress import (
-    LiveTransferObservation, _RecentLiveTransferSnapshot, _TransferState, normalize_download_progress,
+    LiveTransferObservation, SourceVersion, _RecentLiveTransferSnapshot, _TransferState, normalize_download_progress,
     select_recent_snapshot_key, snapshot_matches_job,
 )
 
@@ -173,6 +173,9 @@ class RecentTransferEvidence(MutableMapping[str, _Snapshot]):
         if not keys:
             del self._keys_by_root[root_file_id]
 
+    def root_ids(self) -> Set[str]:
+        return self._keys_by_root.keys()
+
     def iter_root_keys(self, root_ids: Iterable[str]) -> Iterator[str]:
         for root_id in dict.fromkeys(root_ids):
             yield from self._keys_by_root.get(root_id, ())
@@ -234,7 +237,7 @@ class RecentTransferEvidence(MutableMapping[str, _Snapshot]):
     def record(
             self, file_id: str, root_file_id: str, state: _TransferState, raw: _TransferState | None,
             job_id: int | None, job_type: str | None, revoked: _RevokedJobs, *,
-            merge_matching_subset_floor: bool, resolve_root_alias: bool,
+            merge_matching_subset_floor: bool, resolve_root_alias: bool, source: SourceVersion | None = None,
     ) -> _Snapshot | None:
         if state.size_local is None or _revoked(revoked, (job_id, job_type), root_file_id):
             return None
@@ -247,9 +250,13 @@ class RecentTransferEvidence(MutableMapping[str, _Snapshot]):
                 previous = self.get(file_id)
             if previous is not None and snapshot_matches_job(previous, job_id, job_type) and previous.subset_size_local is not None:
                 subset_local = max(subset_local, previous.subset_size_local)
+        if source is None:
+            prior = self.get(file_id)
+            if prior is not None and prior.root_file_id == root_file_id and snapshot_matches_job(prior, job_id, job_type):
+                source = prior.source
         snapshot = _Snapshot(
             root_file_id, state.size_local, normalize_download_progress(state.percent_local), state.speed, state.eta,
-            job_id, job_type, subset_local, raw.size_remote if raw is not None else None, time.monotonic_ns(),
+            job_id, job_type, subset_local, raw.size_remote if raw is not None else None, time.monotonic_ns(), source,
         )
         self[file_id] = snapshot
         return snapshot

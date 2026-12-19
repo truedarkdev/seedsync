@@ -1,7 +1,6 @@
 """Own live transfer snapshots, stopped progress and exact job revocation."""
 
-import time
-from typing import Callable, Mapping, Optional, Set, Tuple, cast
+from typing import AbstractSet, Callable, Mapping, Optional, Set, Tuple, cast
 
 from lftp import LftpJobStatus
 from model import ModelError, ModelFile
@@ -14,7 +13,7 @@ from .model_row_projection import staged_remote_leaf_bytes
 from .recent_transfer_evidence import RecentTransferEvidence, RecentTransferReuse, bind_snapshot, find_snapshot
 from .retained_transfer_progress import (
     LiveTransferObservation, RetainedProgressEviction, _RecentLiveTransferSnapshot, _TransferState,
-    coalesce_resumed_progress, normalize_download_progress, retained_progress_without_counters, snapshot_matches_job,
+    SourceVersion, coalesce_resumed_progress, retained_progress_without_counters, snapshot_matches_job,
 )
 from .split_root_progress import add_split_root_scan_credit, percent_of_root, project_split_root_counters
 
@@ -147,6 +146,63 @@ class TransferRetention:
         self.stopped: dict[str, _RecentLiveTransferSnapshot] = {}
         self.revoked: dict[str, tuple[int, str]] = {}
 
+    def copy_for_roots(self, roots: Set[str]) -> "TransferRetention":
+        selected = TransferRetention()
+        selected.recent = self.recent.copy_for_roots(roots)
+        selected.stopped = {
+            key: row for key, row in self.stopped.items() if key in roots or row.root_file_id in roots
+        }
+        selected.revoked = {key: job for key, job in self.revoked.items() if key in roots}
+        return selected
+
+    def replaced_sources(
+            self, previous: Mapping[str, SystemFile], current: Mapping[str, SystemFile],
+            display_ids: AbstractSet[str],
+    ) -> set[str]:
+        """Missing metadata is a scan gap. Only positive replacement evidence revokes credit."""
+        roots = self.recent.root_ids() | display_ids | self.stopped.keys()
+        changed = set()
+        for key in roots:
+            after = current.get(key)
+            if after is None:
+                continue
+            before = previous.get(key)
+            if before is after:
+                continue
+            if before is None:
+                # The last known version travels with retained bytes across a scan gap.
+                snapshot = self.recent.get(key) or self.stopped.get(key)
+                version = snapshot.source if snapshot is not None else None
+            else:
+                version = SourceVersion.of(before)
+            if (version is not None and version != SourceVersion.of(after)) or (
+                    before is not None and after.is_dir and before != after):
+                changed.add(key)
+        return changed
+
+    def discard_roots(self, roots: AbstractSet[str]) -> bool:
+        if not roots:
+            return False
+        previous = len(self.recent) + len(self.stopped)
+        for key in roots:
+            self.recent.evict_root(key)
+            self.recent.pop(key, None)
+        for key, row in tuple(self.stopped.items()):
+            if key in roots or row.root_file_id in roots:
+                del self.stopped[key]
+        return len(self.recent) + len(self.stopped) != previous
+
+    def adopt(
+            self, roots: AbstractSet[str], recent: Mapping[str, _RecentLiveTransferSnapshot],
+            stopped: Mapping[str, _RecentLiveTransferSnapshot],
+    ) -> None:
+        """Install the selected render without walking unrelated live transfers."""
+        self.discard_roots(roots)
+        for store, rows in ((self.recent, recent), (self.stopped, stopped)):
+            for key, row in rows.items():
+                if key in roots or row.root_file_id in roots:
+                    store[key] = row
+
     def revoked_identity(
             self, file_id: str, job_id: Optional[int], job_type: Optional[str],
     ) -> bool:
@@ -155,30 +211,6 @@ class TransferRetention:
             return False
         normalized_type = job_type.value if isinstance(job_type, LftpJobStatus.Type) else job_type
         return isinstance(normalized_type, str) and revoked == (job_id, normalized_type)
-
-    def remember_stopped(self,
-                                                   file_id: str,
-                                                   root_file_id: str,
-                                                   transfer_state: _TransferState,
-                                                   raw_transfer_state: Optional[_TransferState] = None,
-                                                   lftp_job_id: Optional[int] = None,
-                                                   lftp_job_type: Optional[str] = None) -> None:
-        if self.revoked_identity(root_file_id, lftp_job_id, lftp_job_type):
-            return
-        if transfer_state.size_local is None:
-            return
-        self.stopped[file_id] = _RecentLiveTransferSnapshot(
-            root_file_id=root_file_id,
-            size_local=transfer_state.size_local,
-            percent_local=normalize_download_progress(transfer_state.percent_local),
-            speed=transfer_state.speed,
-            eta=transfer_state.eta,
-            lftp_job_id=lftp_job_id,
-            lftp_job_type=lftp_job_type,
-            subset_size_local=raw_transfer_state.size_local if raw_transfer_state is not None else None,
-            subset_size_remote=raw_transfer_state.size_remote if raw_transfer_state is not None else None,
-            updated_at_ns=time.monotonic_ns(),
-        )
 
     def resolve_stopped(
             self,

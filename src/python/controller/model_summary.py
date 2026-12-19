@@ -93,6 +93,9 @@ def model_record_visible_state(file: ModelFile | ModelSummaryRoot) -> str:
                 ModelFile.State.DOWNLOADED,
             }:
         return "moving"
+    # A recovery scan can discover staging before it has remote metadata.
+    if file.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING):
+        return file.state.name.lower()
     if file.local_present and not file.remote_has_transferable_content:
         if not (file.final_move_pending and file.complete_local_coverage):
             return "local_only"

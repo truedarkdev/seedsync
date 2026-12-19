@@ -3,13 +3,28 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
-from typing import AbstractSet, Callable, Iterable, Mapping, MutableMapping, NamedTuple, TYPE_CHECKING
+from typing import AbstractSet, Callable, Iterable, Mapping, NamedTuple, TYPE_CHECKING
 
 from .pending_completion_floor import completion_job_identity
 
 if TYPE_CHECKING:
     from lftp.job_status import LftpJobStatus
+    from system import SystemFile
+
+
+class SourceVersion(NamedTuple):
+    """Scanner evidence for one canonical item, independent of engine job IDs."""
+
+    directory: bool
+    size: int
+    modified: int | datetime | None
+
+    @classmethod
+    def of(cls, source: SystemFile) -> SourceVersion:
+        modified = source.mtime_ns if source.mtime_ns is not None else source.timestamp_modified
+        return cls(source.is_dir, source.size, modified)
 
 
 @dataclass(frozen=True)
@@ -25,18 +40,7 @@ class _RecentLiveTransferSnapshot:
     subset_size_remote: int | None = None
     # Dict insertion order does not identify which alias was updated last.
     updated_at_ns: int = 0
-
-
-def evict_scoped_transfer_snapshots(
-        file_ids: AbstractSet[str], *stores: MutableMapping[str, _RecentLiveTransferSnapshot],
-) -> bool:
-    removed = False
-    for snapshots in stores:
-        keys = [key for key, snapshot in snapshots.items() if key in file_ids or snapshot.root_file_id in file_ids]
-        for key in keys:
-            del snapshots[key]
-        removed |= bool(keys)
-    return removed
+    source: SourceVersion | None = None
 
 
 class _TransferState(NamedTuple):

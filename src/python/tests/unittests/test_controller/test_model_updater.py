@@ -24236,10 +24236,12 @@ class TestModelUpdater(unittest.TestCase):
         local_only.transferred_size = 299
         local_only.download_progress = 100
         local_only.state = ModelFile.State.DEFAULT
+        self.assertEqual("local_only", Controller._model_record_visible_state(local_only))
         apply_pending_floor(
             local_only, PendingFloorEvidence((99, 299), pending=True, presentation=True),
         )
-        self.assertEqual("local_only", Controller._model_record_visible_state(local_only))
+        self.assertEqual(ModelFile.State.DOWNLOADING, local_only.state)
+        self.assertEqual("downloading", Controller._model_record_visible_state(local_only))
 
         reintroduced_remote = ModelFile("release", True)
         reintroduced_remote.remote_size = 320

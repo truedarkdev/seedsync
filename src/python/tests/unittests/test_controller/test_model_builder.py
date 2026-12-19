@@ -14540,17 +14540,18 @@ class TestModelBuilder(unittest.TestCase):
             percent_local=5,
             speed=1,
             eta=1,
-            updated_at_ns=time.monotonic_ns() - (60 * 1_000_000_000),
+            updated_at_ns=1_000_000_000,
         )
-        self.model_builder.record_lifecycle_completion_arbitration(subject_id, "completed", True)
+        with patch("controller.lifecycle_publication_trace.time") as clock:
+            clock.monotonic_ns.return_value = 61_000_000_000
+            self.model_builder.record_lifecycle_completion_arbitration(subject_id, "completed", True)
         entry = next(
             item for item in self.__trace_entries(collector)
             if item["message"] == "completion_finalized_arbitration"
         )
         self.assertEqual("unresolved", entry["details"]["arbitration_source"])
         self.assertTrue(entry["details"]["snapshot_candidate_present"])
-        self.assertGreaterEqual(entry["details"]["snapshot_age_ms"], 0)
-        self.assertLessEqual(entry["details"]["snapshot_age_ms"], 2_147_483_647)
+        self.assertEqual(60_000, entry["details"]["snapshot_age_ms"])
 
     def test_completion_arbitration_trace_reports_unambiguous_root_alias_snapshot(self):
         collector = self.__enable_trace()
