@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
 from common.status import TransferIssue
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 
 from .lftp_operation_owner import LftpOperationOwner, poll_lftp_status
 from .lftp_status_intake import LftpStatusState, StatusReceipt
@@ -46,7 +46,7 @@ class StatusPublicationFence:
 @dataclass(frozen=True)
 class CensusListeners:
     discard_child_receipts: Callable[[], None]
-    observe_children: Callable[[list[LftpJobStatus], tuple], None]
+    observe_children: Callable[[list[TransferStatus], tuple], None]
     resolve_stops: Callable[[tuple, bool, int, bool], None]
 
 
@@ -66,14 +66,14 @@ class TransferStatusRuntime:
     def status_authority_context(self, poll_due: bool, *, dispatch_count: Callable[[], int]) -> dict[str, object]:
         return self._transport.owner().status_observation(poll_due, dispatch_count())
 
-    def has_current_complete_membership(self, statuses: list[LftpJobStatus] | None) -> bool:
+    def has_current_complete_membership(self, statuses: list[TransferStatus] | None) -> bool:
         states = self._state().membership_states(statuses, self._publication.epoch())
         return states is not None and all(state is not None for state in states)
 
     def _publish(
-            self, statuses: list[LftpJobStatus], healthy: bool, correlation: str | None,
+            self, statuses: list[TransferStatus], healthy: bool, correlation: str | None,
             disposition: str = "accepted",
-    ) -> tuple[list[LftpJobStatus], bool]:
+    ) -> tuple[list[TransferStatus], bool]:
         backend, context = self._transport.backend(), self._diagnostics.context()
         if disposition == "accepted":
             issue = getattr(backend, "last_transfer_issue", None)
@@ -81,10 +81,11 @@ class TransferStatusRuntime:
                 status = context.status.controller
                 if status.latest_transfer_issue != issue:
                     status.latest_transfer_issue = issue
-        self._diagnostics.trace().snapshot(context, backend, correlation, statuses, healthy, disposition)
+        with suppress(Exception):
+            self._diagnostics.trace().snapshot(context, backend, correlation, statuses, healthy, disposition)
         return statuses, healthy
 
-    def poll_snapshot(self) -> tuple[list[LftpJobStatus], bool] | None:
+    def poll_snapshot(self) -> tuple[list[TransferStatus], bool] | None:
         state, trace = self._state(), self._diagnostics.trace()
         asynchronous = self._transport.uses_executor()
         if asynchronous:
@@ -94,7 +95,10 @@ class TransferStatusRuntime:
 
         state.begin_poll(asynchronous=asynchronous)
         backend = self._transport.backend()
-        correlation, command_correlation, observe = trace.begin(self._diagnostics.context(), backend)
+        try:
+            correlation, command_correlation, observe = trace.begin(self._diagnostics.context(), backend)
+        except Exception:
+            trace.correlation = correlation = command_correlation = observe = None
         poll = partial(poll_lftp_status, backend, private_census=asynchronous,
                        command_correlation=command_correlation, observe=observe)
         if asynchronous:
@@ -109,12 +113,13 @@ class TransferStatusRuntime:
         except Exception:
             trace.correlation = None
             raise
-        state.latest = StatusReceipt(result.statuses, self._publication.epoch(), correlation)
+        state.latest = StatusReceipt(result.statuses, self._publication.epoch(), correlation,
+                                     complete=result.complete, exits=result.exits if result.complete and result.healthy else ())
         return self._publish(result.statuses, result.healthy, correlation)
 
     def _harvest(
             self, owner: LftpOperationOwner, state: LftpStatusState, trace: PollTrace,
-    ) -> tuple[list[LftpJobStatus], bool] | None:
+    ) -> tuple[list[TransferStatus], bool] | None:
         completed = owner.completed_status()
         if completed is None:
             return None

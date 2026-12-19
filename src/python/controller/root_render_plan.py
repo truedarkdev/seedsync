@@ -4,7 +4,7 @@ from collections.abc import Iterator, Mapping
 from itertools import chain
 from typing import NamedTuple
 
-from lftp.job_status import LftpJobStatus
+from model.transfer import FILE_KINDS, TransferStatus
 from model import ModelError
 from system import SystemFile
 
@@ -20,7 +20,7 @@ class RootRenderInput(NamedTuple):
     file_id: str
     remote: SystemFile | None
     local: SystemFile | None
-    status: LftpJobStatus | None
+    status: TransferStatus | None
 
     def shape(self) -> RootShape:
         remote, local, status = self.remote, self.local, self.status
@@ -30,12 +30,12 @@ class RootRenderInput(NamedTuple):
                 raise ModelError("Zero sources have a file object")
             # The input key already includes the pair. Rendering it as a name
             # would add the pair again when the row computes its own file ID.
-            return RootShape(status.name, status.type == LftpJobStatus.Type.MIRROR,
+            return RootShape(status.name, status.type.is_folder,
                              status.path_pair_id, status.path_pair_name)
 
         is_dir = source.is_dir
         if (local is not None and is_dir != local.is_dir) or (
-                status is not None and is_dir != (status.type == LftpJobStatus.Type.MIRROR)
+                status is not None and is_dir != (status.type.is_folder)
         ):
             raise ModelError("Mismatch in is_dir between sources")
         pair_id = remote.path_pair_id if remote is not None and remote.path_pair_id is not None else \
@@ -70,7 +70,7 @@ class RootRenderPlan:
         return self._remote_files
 
     def roots(self, local_files: Mapping[str, SystemFile],
-              statuses: Mapping[str, LftpJobStatus]) -> Iterator[RootRenderInput]:
+              statuses: Mapping[str, TransferStatus]) -> Iterator[RootRenderInput]:
         remote_files = self.remote_files
         file_ids = set(local_files).union(remote_files)
         for file_id, status in statuses.items():
@@ -79,8 +79,8 @@ class RootRenderPlan:
         for file_id in file_ids:
             yield RootRenderInput(file_id, remote_files.get(file_id), local_files.get(file_id), statuses.get(file_id))
 
-    def status_owner(self, status: LftpJobStatus) -> str | None:
-        if status.type not in (LftpJobStatus.Type.PGET, LftpJobStatus.Type.GET):
+    def status_owner(self, status: TransferStatus) -> str | None:
+        if status.type not in FILE_KINDS:
             return None
         return self._nested_owner(status.path_pair_id, status.name)
 

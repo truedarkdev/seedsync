@@ -1,6 +1,9 @@
 """Ordered common wire fields for a rendered model file."""
 
 from datetime import datetime
+from typing import cast
+
+from .download_view import RowFacts, project_download, row_actions
 
 from .file import ModelFile
 
@@ -48,16 +51,25 @@ def capture_model_file_record(
         "final_move_succeeded": file.final_move_succeeded,
         "final_move_pending": file.final_move_pending,
         "final_move_active": file.final_move_active,
+        # Keep the common wire field order on both paged and nested records.
+        "view": None,
     }
 
 
 
-def render_model_file_record(record: dict[str, object]) -> dict[str, object]:
+def render_model_file_record(record: dict[str, object], *, startup_queued: bool = False) -> dict[str, object]:
     """Format the owned scalar snapshot without retaining live model references."""
     for key in ("local_created_timestamp", "local_modified_timestamp", "remote_created_timestamp",
                 "remote_modified_timestamp", "downloaded_timestamp"):
         value = record[key]
         record[key] = str(value.timestamp()) if isinstance(value, datetime) else None
+    # Project after detaching, outside the publication lock. Existing
+    # scalar fields stay available to clients predating the view contract.
+    # Legacy events retain the structural state field. The view still
+    # reflects a separately committed startup Queue, as scoped pages do.
+    facts = cast(RowFacts, dict(record, state="queued") if startup_queued else record)
+    view = project_download(facts)
+    record["view"] = {**view._asdict(), "actions": row_actions(facts, view.status)}
     return record
 
 

@@ -9,7 +9,7 @@ import json
 import time
 from typing import NamedTuple
 
-from lftp import LftpJobStatus
+from model.transfer import TransferKind, TransferStatus
 from model import ModelError
 
 from .retained_transfer_progress import (
@@ -109,8 +109,8 @@ class _FileScope(NamedTuple):
         return candidate_path == self.path.replace("\\", "/")
 
 
-def _job_type(job_type: LftpJobStatus.Type | str | None) -> str | None:
-    return job_type.value if isinstance(job_type, LftpJobStatus.Type) else job_type
+def _job_type(job_type: TransferKind | str | None) -> str | None:
+    return job_type.value if isinstance(job_type, TransferKind) else job_type
 
 
 def _revoked(
@@ -199,7 +199,7 @@ class RecentTransferEvidence(MutableMapping[str, _Snapshot]):
 
     def resolve_for_job(
             self, file_id: str, root_file_id: str | None, job_id: int | None,
-            job_type: LftpJobStatus.Type | str | None, revoked: _RevokedJobs,
+            job_type: TransferKind | str | None, revoked: _RevokedJobs,
     ) -> _Lookup:
         if not self:
             return None, None
@@ -242,14 +242,14 @@ class RecentTransferEvidence(MutableMapping[str, _Snapshot]):
         if state.size_local is None or _revoked(revoked, (job_id, job_type), root_file_id):
             return None
         subset_local = raw.size_local if raw is not None else None
-        if merge_matching_subset_floor and subset_local not in (None, 0):
+        if merge_matching_subset_floor and subset_local != 0:
             if resolve_root_alias:
                 _, previous = self.resolve(file_id, root_file_id)
             else:
                 # Nested counters are independent of their root's subset.
                 previous = self.get(file_id)
             if previous is not None and snapshot_matches_job(previous, job_id, job_type) and previous.subset_size_local is not None:
-                subset_local = max(subset_local, previous.subset_size_local)
+                subset_local = max(subset_local or 0, previous.subset_size_local)
         if source is None:
             prior = self.get(file_id)
             if prior is not None and prior.root_file_id == root_file_id and snapshot_matches_job(prior, job_id, job_type):
@@ -264,8 +264,8 @@ class RecentTransferEvidence(MutableMapping[str, _Snapshot]):
     def reuse(
             self, file_id: str, root_file_id: str, remote_size: int | None,
             observation: LiveTransferObservation | None, revoked: _RevokedJobs, *,
-            status_for: Callable[[str], LftpJobStatus | None],
-            is_stopped: Callable[[str, LftpJobStatus | None], bool],
+            status_for: Callable[[str], TransferStatus | None],
+            is_stopped: Callable[[str, TransferStatus | None], bool],
             parse_transfer: Callable[[object], _TransferState],
             scan_caught_up: Callable[[int], bool], local_progress_bytes: Callable[[], int],
             root_aliases: tuple[str, ...] | None = None,
@@ -315,10 +315,10 @@ class RecentTransferEvidence(MutableMapping[str, _Snapshot]):
 
     @staticmethod
     def _older_counterless(
-            current: LftpJobStatus, snapshot: _Snapshot, observation: LiveTransferObservation,
+            current: TransferStatus, snapshot: _Snapshot, observation: LiveTransferObservation,
             parse_transfer: Callable[[object], _TransferState],
     ) -> bool:
-        if (current.state != LftpJobStatus.State.RUNNING or type(current.id) is not int
+        if (current.state != TransferStatus.State.RUNNING or type(current.id) is not int
                 or type(snapshot.lftp_job_id) is not int or snapshot.lftp_job_id <= current.id):
             return False
         try:

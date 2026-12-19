@@ -5970,6 +5970,7 @@ class TestController(unittest.TestCase):
         file = ModelFile("release", True)
         file.path_pair_id = "pair-a"
         self.controller._Controller__model.iter_file_items.return_value = [(file.file_id, file)]
+        self.controller._Controller__model.published_file.return_value = None
         self.controller._Controller__model.version = 1
         self.controller._Controller__model_builder.local_library_inventory_snapshot.return_value = (0, {})
         self.controller.scan_authority.local = {"pair-a"}
@@ -5991,6 +5992,7 @@ class TestController(unittest.TestCase):
         file = ModelFile("release", True)
         file.path_pair_id = "pair-a"
         self.controller._Controller__model.iter_file_items.return_value = [(file.file_id, file)]
+        self.controller._Controller__model.published_file.return_value = None
         self.controller._Controller__model.version = 1
         self.controller._Controller__model_builder.local_library_inventory_snapshot.return_value = (0, {})
         self.controller.scan_authority.local = {"pair-a"}

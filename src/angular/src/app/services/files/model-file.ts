@@ -4,7 +4,17 @@ import {Record, Set} from "immutable";
  * Model file received from the backend
  * Note: Naming convention matches that used in the JSON
  */
+export interface DownloadView {
+    readonly status: string;
+    readonly visible_status: string;
+    readonly total: number | null;
+    readonly transferred: number | null;
+    readonly percent: number | null;
+    readonly actions: readonly string[];
+}
+
 interface IModelFile {
+    view: DownloadView | null;
     file_id: string;
     path_pair_id: string;
     path_pair_name: string;
@@ -44,6 +54,7 @@ interface IModelFile {
 
 // Boiler plate code to set up an immutable class
 const DefaultModelFile: IModelFile = {
+    view: null,
     file_id: null,
     path_pair_id: null,
     path_pair_name: null,
@@ -89,6 +100,7 @@ const ModelFileRecord = Record(DefaultModelFile);
  *                      -immutable-js-js
  */
 export class ModelFile extends ModelFileRecord implements IModelFile {
+    view: DownloadView | null;
     file_id: string;
     path_pair_id: string;
     path_pair_name: string;

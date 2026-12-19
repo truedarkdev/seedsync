@@ -6,7 +6,7 @@ import json
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
-from lftp import LftpJobStatus
+from model.transfer import FILE_KINDS, TransferStatus
 from model import ModelFile
 
 
@@ -44,11 +44,11 @@ def normalize_child_candidates(candidates: object) -> tuple[ChildFinalizationCan
     )
 
 
-def active_child_transfers(statuses: Iterable[LftpJobStatus]) -> list[LftpJobStatus]:
+def active_child_transfers(statuses: Iterable[TransferStatus]) -> list[TransferStatus]:
     return [
         status for status in statuses
-        if getattr(status, "type", None) in (LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET)
-        and getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
+        if getattr(status, "type", None) in FILE_KINDS
+        and getattr(status, "state", None) in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING)
     ]
 
 

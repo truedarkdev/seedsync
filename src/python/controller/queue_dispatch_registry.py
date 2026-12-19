@@ -9,7 +9,7 @@ from functools import cache
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from lftp import LftpJobStatus
+from model.transfer import TransferExit, TransferJob, TransferKind, TransferStatus
 from model import ModelError, ModelFile
 from model.file import rendered_descendant_matches
 
@@ -66,6 +66,7 @@ class PendingQueueDispatch:
     startup_folder_ack_pending: bool = False
     submission_started: bool = field(default=False, compare=False)
     next_evidence_scan: float = field(default=0.0, compare=False)
+    job: TransferJob | None = None
 
     def take_guard(self) -> QueueGuard | None:
         guard, self.queue_guard = self.queue_guard, None
@@ -106,7 +107,7 @@ class QueueStatusSettlement:
     dispatch: PendingQueueDispatch
     disposition: QueueDisposition
     future_outcome: str
-    startup_status: LftpJobStatus | None = None
+    startup_status: TransferStatus | None = None
     saved_progress: FolderResumeProgress | None = None
 
 
@@ -304,11 +305,29 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
         if dispatch is not None and dispatch.final_folder is not None and self.owns(root_file_id, dispatch):
             dispatch.final_folder.child_placed = True
 
+    def accept_exits(self, exits: tuple[TransferExit, ...]) -> tuple[TransferExit, ...]:
+        """Only an exit for this exact submission can release an unseen Queue."""
+        accepted: list[TransferExit] = []
+        settled: dict[str, PendingQueueDispatch] = {}
+        for result in exits:
+            file_id = ModelFile.build_file_id(result.name, result.pair)
+            dispatch = self._pending.get(file_id)
+            if dispatch is not None:
+                if dispatch.job != result.identity or not self.owns(file_id, dispatch):
+                    continue
+                settled[file_id] = dispatch
+            accepted.append(result)
+        # Bind the whole response before releasing anything. Otherwise an
+        # older exit following the current one would look like an unbound job.
+        for file_id, dispatch in settled.items():
+            self.retire(file_id, dispatch)
+        return tuple(accepted)
+
     def reconcile_status(
             self, poll: QueueStatusPoll, operations: Iterable[LftpOperation], proven: set[str] | None, *,
             recovering: Container[str] = (),
             final_folder_proven: Callable[[str, PendingQueueDispatch, PendingFinalFolderQueue], bool] | None = None,
-            record_membership: Callable[[str, int, LftpJobStatus | None, int], None] | None = None,
+            record_membership: Callable[[str, int, TransferStatus | None, int], None] | None = None,
     ) -> Iterator[QueueStatusSettlement]:
         """Settle current attempts for one poll before handing effects to the caller."""
         statuses, membership = poll.operational, poll.membership
@@ -326,6 +345,9 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
                 continue
             rows = statuses.get(file_id)
             status = rows[-1] if rows else None
+            if dispatch.job is not None and (not rows or len(rows) != 1 or status is None
+                                             or dispatch.job != (status.id, status.type.value)):
+                continue
             members = rows if membership is statuses else membership.get(file_id)
             member_count = len(members) if members else 0
             member_status = status if members is rows else members[-1] if members else None
@@ -352,7 +374,7 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
                 disposition = QueueDisposition.IDLE_FINAL_FOLDER
             startup = status if (disposition is QueueDisposition.RUNNING and file_id in recovering and member_count == 1) else None
             progress = None
-            if (startup is not None and startup.type is LftpJobStatus.Type.MIRROR
+            if (startup is not None and startup.type is TransferKind.FOLDER_WORK
                     and dispatch.startup_folder_progress is not None):
                 acknowledged = dispatch.startup_folder_ack_pending
                 if not acknowledged:

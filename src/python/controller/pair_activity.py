@@ -9,7 +9,7 @@ from itertools import chain
 from queue import Queue
 from typing import TYPE_CHECKING
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 
 from .delete_ingress import DELETE_ACTIONS
@@ -36,11 +36,11 @@ class PairActivity:
     def include(self, keys: Iterable[str]) -> None:
         self.ids.update(key for key in keys if pair_path(key, self.pair) is not None)
 
-    def running(self, active: Iterable[CompletionEntry], statuses: Iterable[LftpJobStatus]) -> None:
+    def running(self, active: Iterable[CompletionEntry], statuses: Iterable[TransferStatus]) -> None:
         self.ids.update(ModelFile.build_file_id(name, pair) for name, pair, _ in active if pair == self.pair)
         for row in statuses:
             if (getattr(row, "path_pair_id", None) == self.pair
-                    and getattr(row, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)):
+                    and getattr(row, "state", None) in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING)):
                 self.ids.add(row.file_id)
 
     def completing(self, snapshot: PendingCompletionSnapshot, scope: str | None, ignore: str | None) -> None:
@@ -103,7 +103,7 @@ class CommandActivity:
 
 @dataclass(frozen=True)
 class PairActivityReader:
-    running: Callable[[], tuple[Iterable[CompletionEntry], Iterable[LftpJobStatus]]]
+    running: Callable[[], tuple[Iterable[CompletionEntry], Iterable[TransferStatus]]]
     completions: Callable[[], PendingCompletionSnapshot]
     direct_dispatches: Callable[[], Iterable[str]]
     work: PairWork

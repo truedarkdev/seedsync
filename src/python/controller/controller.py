@@ -180,7 +180,9 @@ from .model_query import (
     MODEL_LEGACY_SCOPE_ID as MODEL_LEGACY_SCOPE_ID, ModelReadAccess, ModelReads, ModelReadSources,
     model_page_record,
 )
-from lftp import Lftp, LftpError, LftpJobStatus
+from lftp import Lftp, LftpError
+from model.transfer import TransferStatus
+from transfer.observation import requires_census, uses_serial_worker
 from transfer import RcloneTransferBackend, create_transfer_backend, RcloneTransferError
 from .controller_persist import ControllerPersist, FolderIntentWrite
 from .folder_commands import (
@@ -596,8 +598,7 @@ class Controller:
 
     def __uses_async_lftp_owner(self) -> bool:
         """Only the real LFTP backend owns its PTY through this executor."""
-        backend_name = getattr(self.__lftp, "backend_name", None)
-        return isinstance(self.__lftp, Lftp) or backend_name == "lftp"
+        return uses_serial_worker(self.__lftp)
 
     def __submit_lftp_operation(
             self,
@@ -892,7 +893,7 @@ class Controller:
 
 
     def __bind_transfer_status(self) -> None:
-        def observe_children(statuses: list[LftpJobStatus], census: tuple) -> None:
+        def observe_children(statuses: list[TransferStatus], census: tuple) -> None:
             self.__child_resumes.observe_census(
                 statuses, census, lambda: self._placement_paths.census_roots(), self.__pending_queues.sequence,
             )
@@ -919,7 +920,7 @@ class Controller:
         self._get_lftp_status_snapshot = status.poll_snapshot
         self._has_current_complete_lftp_membership = status.has_current_complete_membership
 
-    def _lftp_statuses_with_pending_dispatches(self, statuses: list[LftpJobStatus]) -> list[LftpJobStatus]:
+    def _lftp_statuses_with_pending_dispatches(self, statuses: list[TransferStatus]) -> list[TransferStatus]:
         return Controller._pending_progress(self).overlay(statuses, self.__is_explicitly_stopped, self.__get_path_pair)
 
     def _revoke_changed_saved_folder_queue_progress(self, changed_roots: set[tuple[Optional[str], str]]) -> None:
@@ -1021,7 +1022,7 @@ class Controller:
                 self.transfer_lifecycle.epoch,
                 partial(owns_completion_publication, self._pending_completions, self.__pending_completion_progress), self.__is_explicitly_stopped,
             ),
-            native=lambda: isinstance(self.__lftp, Lftp), model=lambda: self.__model, builder=lambda: self.__model_builder,
+            native=lambda: requires_census(self.__lftp), model=lambda: self.__model, builder=lambda: self.__model_builder,
         )
 
     @cached_property
@@ -1854,7 +1855,7 @@ class Controller:
         return FolderResumeStore(
             self.__persist, self.__model, self.__model_builder, self.__model_lock,
             getattr(self, "_Controller__folder_writes", None), self._placement_paths, self.__context.config.lftp,
-            isinstance(self.__lftp, Lftp), self._transfer_settings.exclude_patterns, self._path_pair_refresh,
+            requires_census(self.__lftp), self._transfer_settings.exclude_patterns, self._path_pair_refresh,
             self.transfer_lifecycle.epochs,
             getattr(self, "_Controller__progressive_remote_scan_state", None),
             getattr(self, "_Controller__persist_controller_state", None), self.logger,
@@ -2019,9 +2020,9 @@ class Controller:
         )
 
     def _reconcile_pending_queue_dispatches_from_fresh_status(
-            self, statuses: Sequence[LftpJobStatus] | Set[str],
+            self, statuses: Sequence[TransferStatus] | Set[str],
             idle_completion_proven_file_ids: Optional[Set[str]] = None,
-            diagnostic_statuses: Optional[Sequence[LftpJobStatus]] = None,
+            diagnostic_statuses: Optional[Sequence[TransferStatus]] = None,
             filtered_status_file_ids: Optional[Set[str]] = None,
             poll_correlation: Optional[str] = None,
             retired_final_folder_file_ids: Optional[Set[str]] = None,
@@ -2031,7 +2032,7 @@ class Controller:
         return QueueStatusReconciler(
             self.__pending_queues, self.__lftp_owner, self.__startup_recovery_owners, self.__persist, self.__model_builder,
             self._pending_completions, self.__path_pairs_by_id, self.__active_downloading_file_names,
-            isinstance(self.__lftp, Lftp), self._has_current_complete_lftp_membership,
+            requires_census(self.__lftp), self._has_current_complete_lftp_membership,
             lambda file_id, dispatch, receipt: self._folder_resume().proves_final_queue(
                 file_id, dispatch, receipt, reconciled=self.scans.reconciled,
                 local_proof=self.scans.proof, stopped=self.__is_explicitly_stopped,

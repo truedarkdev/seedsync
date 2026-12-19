@@ -16,7 +16,7 @@ from threading import get_ident
 from typing import Callable, Iterable, Iterator, Mapping, Optional, Sequence, TYPE_CHECKING, TypeVar, cast
 
 from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import Model, ModelError, ModelFile
 from system import SystemFile
 
@@ -376,7 +376,7 @@ def record_model_join(target: str, phase: str, candidate: Model, live: Model, **
         incomplete(target, phase)
 
 
-def _status_rows(statuses: Iterable[LftpJobStatus], target: str) -> tuple[list[dict[str, object]], bool]:
+def _status_rows(statuses: Iterable[TransferStatus], target: str) -> tuple[list[dict[str, object]], bool]:
     rows: list[dict[str, object]] = []
     for status in statuses:
         if getattr(status, "file_id", None) != target:
@@ -397,8 +397,8 @@ def _status_rows(statuses: Iterable[LftpJobStatus], target: str) -> tuple[list[d
         rows.append({
             "job": job if isinstance(job, str) and len(job) == 25 and job.startswith("lftp-job:") and
             all(c in "0123456789abcdef" for c in job[9:]) else None,
-            "state": "running" if status.state == LftpJobStatus.State.RUNNING else
-            "queued" if status.state == LftpJobStatus.State.QUEUED else "unknown",
+            "state": "running" if status.state == TransferStatus.State.RUNNING else
+            "queued" if status.state == TransferStatus.State.QUEUED else "unknown",
             "job_type": kind if kind in ("get", "pget", "mirror") else "unknown",
             "record_shape": shape if shape in ("at", "got", "none") else "unknown",
             "field_presence": {key: presence.get(key) is True for key in ("bytes", "percent", "speed", "eta")}
@@ -411,8 +411,8 @@ def _status_rows(statuses: Iterable[LftpJobStatus], target: str) -> tuple[list[d
 
 
 def record_status_intake(
-        target: str, details: dict[str, object], *, previous: Iterable[LftpJobStatus],
-        raw: Iterable[LftpJobStatus], filtered: Iterable[LftpJobStatus],
+        target: str, details: dict[str, object], *, previous: Iterable[TransferStatus],
+        raw: Iterable[TransferStatus], filtered: Iterable[TransferStatus],
 ) -> None:
     snapshots = {name: _status_rows(statuses, target)
                  for name, statuses in (("previous", previous), ("raw", raw), ("filtered", filtered))}

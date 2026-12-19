@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field, replace
 from typing import AbstractSet, Callable, Mapping, Optional, Set, Tuple, cast
 
-from lftp import LftpJobStatus
+from model.transfer import TransferKind, TransferStatus
 from model import ModelError, ModelFile
 from system import SystemFile
 from scan_fs import stream_root_fingerprint
@@ -17,11 +17,11 @@ from .retained_transfer_progress import (
     LiveTransferObservation, RetainedProgressEviction, _RecentLiveTransferSnapshot, _TransferState,
     SourceVersion, coalesce_resumed_progress, retained_progress_without_counters, snapshot_matches_job,
 )
-from .split_root_progress import add_split_root_scan_credit, percent_of_root, project_split_root_counters
+from .split_root_progress import add_split_root_scan_credit, percent_of_root
 
 
-StopStatus = Callable[[str, LftpJobStatus | None], bool]
-StopSource = Callable[[str, SystemFile | None, SystemFile | None, LftpJobStatus | None], bool]
+StopStatus = Callable[[str, TransferStatus | None], bool]
+StopSource = Callable[[str, SystemFile | None, SystemFile | None, TransferStatus | None], bool]
 
 
 def read_transfer_state(value: object) -> _TransferState:
@@ -130,9 +130,6 @@ def stopped_stage_transfer(
         None,
     )
     if has_staging_descendant(local):
-        staged_state = project_split_root_counters(
-            staged_state, remote.size, None, mirror=False, pget=False,
-        ).transfer
         return add_split_root_scan_credit(
             staged_state, remote.size, final_bytes=final_bytes, checkpoint_bytes=0, verified_mirror_subset=False,
         )
@@ -240,12 +237,12 @@ class TransferRetention:
                     store[key] = row
 
     def revoked_identity(
-            self, file_id: str, job_id: Optional[int], job_type: Optional[str],
+            self, file_id: str, job_id: Optional[int], job_type: TransferKind | str | None,
     ) -> bool:
         revoked = self.revoked.get(file_id)
         if revoked is None or type(job_id) is not int:
             return False
-        normalized_type = job_type.value if isinstance(job_type, LftpJobStatus.Type) else job_type
+        normalized_type = job_type.value if isinstance(job_type, TransferKind) else job_type
         return isinstance(normalized_type, str) and revoked == (job_id, normalized_type)
 
     def resolve_stopped(
@@ -263,7 +260,7 @@ class TransferRetention:
 
     def resolve_checkpoint(
             self, file_id: str, root_file_id: str,
-            lftp_job_id: Optional[int], lftp_job_type: Optional[LftpJobStatus.Type],
+            lftp_job_id: Optional[int], lftp_job_type: Optional[TransferKind],
             raw_size_local: Optional[int],
     ) -> Tuple[Optional[str], Optional[_RecentLiveTransferSnapshot]]:
         resolved, snapshot = self.resolve_job(
@@ -280,7 +277,7 @@ class TransferRetention:
             file_id: str,
             root_file_id: Optional[str],
             lftp_job_id: Optional[int],
-            lftp_job_type: Optional[LftpJobStatus.Type | str],
+            lftp_job_type: Optional[TransferKind | str],
     ) -> Tuple[Optional[str], Optional[_RecentLiveTransferSnapshot]]:
         return self.recent.resolve_for_job(
             file_id, root_file_id, lftp_job_id, lftp_job_type, self.revoked,
@@ -300,16 +297,16 @@ class TransferRetention:
     def coalesce_running(
             self, file_id: str, root_file_id: Optional[str], remote: Optional[SystemFile],
             current: _TransferState, raw: Optional[_TransferState], lftp_job_id: Optional[int],
-            lftp_job_type: Optional[LftpJobStatus.Type],
+            lftp_job_type: Optional[TransferKind],
     ) -> _TransferState:
         snapshot_key, snapshot = self.resolve_stopped(file_id, root_file_id)
         if snapshot is None:
             return current
-        job_type = lftp_job_type.value if isinstance(lftp_job_type, LftpJobStatus.Type) else lftp_job_type
+        job_type = lftp_job_type.value if isinstance(lftp_job_type, TransferKind) else lftp_job_type
         state, eviction = coalesce_resumed_progress(
             current, snapshot, remote_size=remote.size if remote is not None else None,
             job_id=lftp_job_id, job_type=job_type,
-            raw_mirror_bytes=raw.size_local if raw is not None and lftp_job_type == LftpJobStatus.Type.MIRROR else None,
+            raw_mirror_bytes=raw.size_local if raw is not None and lftp_job_type == TransferKind.FOLDER_WORK else None,
         )
         if eviction == RetainedProgressEviction.STOPPED:
             self.stopped.pop(snapshot_key if snapshot_key is not None else file_id, None)
@@ -384,7 +381,7 @@ class TransferRetention:
             self, file_id: str, remote: Optional[SystemFile], local: Optional[SystemFile],
             root_remote: Optional[SystemFile] = None, root_local: Optional[SystemFile] = None,
             observation: LiveTransferObservation | None = None, *,
-            statuses: Mapping[str, LftpJobStatus], is_stopped: StopSource,
+            statuses: Mapping[str, TransferStatus], is_stopped: StopSource,
             child_root_scope: tuple[str, tuple[str, ...]] | None = None,
     ) -> RecentTransferReuse | None:
         if not self.recent:
@@ -403,7 +400,7 @@ class TransferRetention:
             root_aliases=aliases,
         )
 
-    def sweep_recent(self, statuses: Mapping[str, LftpJobStatus], is_stopped: StopStatus,
+    def sweep_recent(self, statuses: Mapping[str, TransferStatus], is_stopped: StopStatus,
                      seen_file_ids: Optional[Set[str]] = None) -> None:
         for file_id, snapshot in list(self.recent.items()):
             root_status = statuses.get(snapshot.root_file_id)
@@ -416,7 +413,7 @@ class TransferRetention:
             if seen_file_ids is not None and file_id not in seen_file_ids:
                 self.recent.pop(file_id, None)
 
-    def has_pending_recent(self, statuses: Mapping[str, LftpJobStatus], is_stopped: StopStatus) -> bool:
+    def has_pending_recent(self, statuses: Mapping[str, TransferStatus], is_stopped: StopStatus) -> bool:
         for file_id, snapshot in self.recent.items():
             root_status = statuses.get(snapshot.root_file_id)
             if is_stopped(file_id, None) or is_stopped(snapshot.root_file_id, root_status):

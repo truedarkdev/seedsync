@@ -9,6 +9,7 @@ from controller.lftp_status_intake import LftpStatusObservation, LftpStatusState
 from controller.model_summary import model_record_visible_state
 from lftp import LftpJobStatus
 from model import ModelFile
+from model.transfer import TransferCounters, TransferKind, TransferStatus
 from model.file_record import model_file_record
 from system import SystemFile
 
@@ -318,3 +319,88 @@ def test_verified_resume_rebinds_measurement_after_previous_attempt(job):
     for row, _ in records(builder):
         assert row["transferred_size"] == 350
     assert builder.recent_live_transfer_snapshot_identities({key}) == {key: (job, "mirror")}
+
+
+@pytest.mark.parametrize("folder", [True, False])
+@pytest.mark.parametrize("measured", [True, False])
+def test_engines_agree_on_whole_source_history_through_counter_and_root_publications(folder, measured):
+    builder = ModelBuilder()
+    builder.set_remote_files([item_folder() if folder else source()])
+    builder.build_model()
+    for done, expected in ((None, None), (0, 0), (1, 1), (600, 600), (None, 600), (700, 700), (1200, 1000)):
+        if measured:
+            kind = TransferKind.MEASURED_FOLDER if folder else TransferKind.MEASURED_FILE
+            row = TransferStatus(7, kind, TransferStatus.State.RUNNING, "item")
+            row.path_pair_id = "one"
+            row.total_transfer_state = TransferCounters(done, None, None, None, None)
+        else:
+            row = report(done, folder=folder)
+            if done is not None and done > 1000:
+                row.total_transfer_state = TransferCounters(done, 1000, 100, 10, 4)
+        builder.set_lftp_statuses([row])
+        fast = builder.build_read_only_lftp_root_counter_overlays({row.file_id})
+        if expected is not None:
+            assert fast[row.file_id].transferred_size == expected
+        for record, visible in records(builder):
+            assert visible == "downloading"
+            assert record["transferred_size"] == expected
+            if measured:
+                assert record["downloading_speed"] is None
+                assert record["eta"] is None
+
+
+def test_child_activity_changes_only_the_parent_label_and_never_grants_stop():
+    root = ModelFile("folder", True)
+    root.remote_size = 200
+    root.remote_present = root.remote_has_transferable_content = True
+    root.local_present = True
+    root.local_size = root.transferred_size = 1
+    root.is_stoppable = True
+    before = model_file_record(root)["view"]
+    root.current_child_active = True
+    after = model_file_record(root)["view"]
+    assert before["visible_status"] == "stopped"
+    assert after["visible_status"] == model_record_visible_state(root) == "downloading"
+    assert before["actions"] == after["actions"]
+    assert "stop" not in after["actions"]
+    assert root.state == ModelFile.State.DEFAULT
+
+
+def test_unknown_active_bytes_do_not_use_local_apparent_length():
+    root = ModelFile("item", False)
+    root.state = ModelFile.State.DOWNLOADING
+    root.remote_size = root.local_size = 1000
+    root.local_present = root.remote_present = root.remote_has_transferable_content = True
+    view = model_file_record(root)["view"]
+    assert view["transferred"] is view["percent"] is None
+    root.download_progress = 43
+    view = model_file_record(root)["view"]
+    assert view["transferred"] is None and view["percent"] == 43
+    root.download_progress = None
+    root.state = ModelFile.State.DEFAULT
+    idle = model_file_record(root)["view"]
+    assert idle["visible_status"] == "default"
+    assert idle["transferred"] is idle["percent"] is None
+    root.state = ModelFile.State.DOWNLOADING
+    root.transferred_size = 0
+    view = model_file_record(root)["view"]
+    assert view["transferred"] == view["percent"] == 0
+    assert "delete_local" not in view["actions"]
+
+
+def test_local_only_and_active_unknown_or_zero_totals_are_distinct():
+    row = ModelFile("item", False)
+    row.local_present = True
+    row.local_size = 700
+    view = model_file_record(row)["view"]
+    assert view["visible_status"] == "local_only"
+    assert (view["total"], view["transferred"], view["percent"]) == (700, 700, 100)
+    row.state = ModelFile.State.DOWNLOADING
+    row.transferred_size = 20
+    view = model_file_record(row)["view"]
+    assert view["visible_status"] == "downloading"
+    assert view["total"] is None and view["transferred"] == 20
+    row.remote_size = 0
+    view = model_file_record(row)["view"]
+    assert view["total"] == view["transferred"] == 0
+    assert view["visible_status"] == "downloading"

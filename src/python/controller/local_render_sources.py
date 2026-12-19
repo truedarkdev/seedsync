@@ -4,7 +4,7 @@ from collections import OrderedDict
 from collections.abc import Mapping, Set
 from typing import Dict, Optional
 
-from lftp import LftpJobStatus
+from model.transfer import TransferKind, TransferStatus
 from model import ModelFile
 from system import SystemFile
 
@@ -79,7 +79,7 @@ def selected_local_source_current(
 class LocalRenderSources:
     def __init__(
             self, local: LocalScanSources, remote_buckets: SourceBuckets, active: Mapping[str, SystemFile],
-            statuses: Mapping[str, LftpJobStatus], *, unknown_pairs: Set[str | None], child_owned: Set[str],
+            statuses: Mapping[str, TransferStatus], *, unknown_pairs: Set[str | None], child_owned: Set[str],
             is_stopped: StopSource, mirror_credit: MirrorFinalCredit,
     ) -> None:
         self.local = local
@@ -169,7 +169,7 @@ class LocalRenderSources:
             return evidence._replace(empty_stage_retention="retired")
         if (
             status.file_id == file_id and status.path_pair_id == pair_id
-            and status.type == LftpJobStatus.Type.MIRROR and status.state == LftpJobStatus.State.RUNNING
+            and status.type == TransferKind.FOLDER_WORK and status.state == TransferStatus.State.RUNNING
             and status.total_transfer_state.size_local is None and status.total_transfer_state.percent_local is None
             and self.mirror_credit.running_bytes(
                 file_id, remote, self.local.get(pair_id, file_id), active, status,
@@ -249,7 +249,7 @@ class StagePlacementProof:
 
     def verify(
             self, owner: LocalScanSources, file_id: str, remote: SystemFile, authority: Optional[_LocalScanAuthority],
-            *, unknown_pairs: Set[Optional[str]], stopped: Set[str], statuses: Mapping[str, LftpJobStatus],
+            *, unknown_pairs: Set[Optional[str]], stopped: Set[str], statuses: Mapping[str, TransferStatus],
             ambiguous_status: Set[str],
     ) -> bool:
         scanned = owner.get(remote.path_pair_id, file_id)

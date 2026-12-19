@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import posixpath
 from typing import Iterator, Mapping, TYPE_CHECKING
 
-from lftp import LftpJobStatus
+from model.transfer import TransferKind, TransferStatus
 from model import ModelFile
 
 if TYPE_CHECKING:
@@ -52,8 +52,8 @@ class TransferRoots:
 
     def match(self, file_id: object, pair: _Pair, remote: object, local: object, kind: object, state: object,
               *, unique_stage: bool) -> tuple[str, str] | None:
-        if (kind not in (LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET, LftpJobStatus.Type.MIRROR)
-                or state not in (LftpJobStatus.State.RUNNING, LftpJobStatus.State.QUEUED)
+        if (not isinstance(kind, TransferKind)
+                or state not in (TransferStatus.State.RUNNING, TransferStatus.State.QUEUED)
                 or (pair is not None and not isinstance(pair, str)) or pair not in self._pairs):
             return None
         path, target = _absolute(remote), _absolute(local)
@@ -102,7 +102,7 @@ class StopCensus:
                 return None
             active.add((pair, path))
             ancestors.update((pair, p) for p in _parents(path))
-            if kind == LftpJobStatus.Type.MIRROR:
+            if isinstance(kind, TransferKind) and kind.is_folder:
                 mirrors.add((pair, path))
         return cls(frozenset(roots), frozenset(active), frozenset(mirrors), frozenset(ancestors))
 

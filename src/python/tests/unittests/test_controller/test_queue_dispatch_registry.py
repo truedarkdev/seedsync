@@ -10,6 +10,7 @@ from controller.queue_status_reconciliation import QueueDisposition, QueueStatus
 from controller.startup_resume import FolderResumeProgress
 from lftp import LftpJobStatus
 from model import Model, ModelFile
+from model.transfer import TransferExit, TransferJob, TransferKind
 from system import SystemFile
 
 
@@ -24,6 +25,20 @@ def _status(dispatch, state):
     row = LftpJobStatus(1, LftpJobStatus.Type.PGET, state, dispatch.name, "")
     row.path_pair_id = dispatch.path_pair_id
     return row
+
+
+@pytest.mark.parametrize("stale_first", [False, True])
+def test_exit_order_does_not_change_ownership_of_a_pending_dispatch(stale_first):
+    registry = QueueDispatchRegistry()
+    key, dispatch = _admit(registry, "one")
+    peer, other = _admit(registry, "two")
+    dispatch.job = TransferJob(7, TransferKind.MEASURED_FILE.value)
+    current = TransferExit(dispatch.name, "one", None, dispatch.job, "succeeded")
+    stale = current._replace(identity=(6, dispatch.job.kind), outcome="failed")
+    outcomes = (stale, current) if stale_first else (current, stale)
+    assert registry.accept_exits(outcomes) == (current,)
+    assert key not in registry
+    assert registry[peer] is other
 
 
 def test_empty_queue_poll_requests_local_evidence_only_for_submitted_pairs():

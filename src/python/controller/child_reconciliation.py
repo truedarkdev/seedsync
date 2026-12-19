@@ -8,7 +8,7 @@ from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from functools import partial
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 
 from .child_finalization import (
     ChildFinalizationAuthority, ChildFinalizationCandidate, child_batch_candidates, child_finalization_authority,
@@ -57,7 +57,7 @@ class ChildCandidates:
         return {candidate.file_id for candidate in self.rows}
 
     @classmethod
-    def read(cls, discover: Callable[[], object], active: Iterable[LftpJobStatus]) -> ChildCandidates:
+    def read(cls, discover: Callable[[], object], active: Iterable[TransferStatus]) -> ChildCandidates:
         ids = {row.file_id for row in active if isinstance(getattr(row, "file_id", None), str)}
         try:
             rows = discover()

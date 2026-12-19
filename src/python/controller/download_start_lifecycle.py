@@ -7,7 +7,7 @@ from logging import Logger
 from threading import Lock
 from typing import Literal
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelError, ModelFile
 
 from .file_event import FileEvent
@@ -133,13 +133,13 @@ class DownloadStartLifecycle:
 
 
     def confirm_running(
-            self, statuses: Iterable[LftpJobStatus], lookup: Callable[[str], ModelFile],
+            self, statuses: Iterable[TransferStatus], lookup: Callable[[str], ModelFile],
             record_start: Callable[[str], None], logger: Logger,
     ) -> None:
         # The caller serializes model state and recency under the existing
         # Persist and Work locks. Capture listener payloads before re-entry.
         listeners, candidates = self.confirmation_candidates(
-            status.file_id for status in statuses if status.state == LftpJobStatus.State.RUNNING
+            status.file_id for status in statuses if status.state == TransferStatus.State.RUNNING
         )
         needs_snapshot = any(not isinstance(listener, DownloadStartMetadataListener) for listener in listeners)
         needs_metadata = any(isinstance(listener, DownloadStartMetadataListener) for listener in listeners)

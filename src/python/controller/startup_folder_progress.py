@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping, Set
 from dataclasses import dataclass, replace
 from typing import Optional
 
-from lftp import LftpJobStatus
+from model.transfer import TransferKind, TransferStatus
 from system import SystemFile
 
 from .model_row_projection import completion_file_path
@@ -72,10 +72,10 @@ class StartupFolderProgresses:
                 )
         return gone
 
-    def confirm_job(self, file_id: str, status: LftpJobStatus) -> bool:
+    def confirm_job(self, file_id: str, status: TransferStatus) -> bool:
         progress = self.entries.get(file_id)
         if progress is not None and progress.job_id is None and status.file_id == file_id and \
-                status.type == LftpJobStatus.Type.MIRROR and status.state == LftpJobStatus.State.RUNNING:
+                status.type == TransferKind.FOLDER_WORK and status.state == TransferStatus.State.RUNNING:
             self.entries[file_id] = replace(progress, job_id=status.id)
             return True
         return False
@@ -83,14 +83,14 @@ class StartupFolderProgresses:
     def discard(self, file_id: str) -> bool:
         return self.entries.pop(file_id, None) is not None
 
-    def observe_jobs(self, statuses: Mapping[str, LftpJobStatus], ambiguous: Set[str]) -> tuple[list[str], set[str]]:
+    def observe_jobs(self, statuses: Mapping[str, TransferStatus], ambiguous: Set[str]) -> tuple[list[str], set[str]]:
         gone: list[str] = []
         retired_recent: set[str] = set()
         for file_id, progress in tuple(self.entries.items()):
             status = statuses.get(file_id)
             if file_id in ambiguous or (
-                    progress.job_id is not None and (status is None or status.state != LftpJobStatus.State.RUNNING)) or (
-                    status is not None and status.type != LftpJobStatus.Type.MIRROR):
+                    progress.job_id is not None and (status is None or status.state != TransferStatus.State.RUNNING)) or (
+                    status is not None and status.type != TransferKind.FOLDER_WORK):
                 del self.entries[file_id]
                 gone.append(file_id)
                 continue

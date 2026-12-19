@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from common.breadcrumb_trace import trace_session_digest
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import Model, ModelFile
 
 from . import private_observation
@@ -32,10 +32,10 @@ class CompletionPoll:
     unscoped: set[str]
 
     @classmethod
-    def capture(cls, healthy: bool, rows: Iterable[LftpJobStatus]) -> CompletionPoll:
+    def capture(cls, healthy: bool, rows: Iterable[TransferStatus]) -> CompletionPoll:
         active, unscoped = set(), set()
         for row in rows:
-            if row.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
+            if row.state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING):
                 if isinstance(key := row.file_id, str):
                     active.add(key)
                 if row.path_pair_id is None and isinstance(row.name, str):

@@ -7,7 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Callable, Optional
 
-from lftp import LftpJobStatus
+from model.transfer import TransferKind, TransferStatus
 from model import Model, ModelError, ModelFile
 
 from .model_builder import ModelBuilder
@@ -56,10 +56,10 @@ class PendingQueueProgress:
 
     def overlay(
         self,
-        statuses: list[LftpJobStatus],
+        statuses: list[TransferStatus],
         stopped: Callable,
         pair: Callable,
-    ) -> list[LftpJobStatus]:
+    ) -> list[TransferStatus]:
         """Make accepted queue intent visible before LFTP can acknowledge its prompt."""
         result = list(statuses)
         seen = {status.file_id for status in result}
@@ -70,12 +70,11 @@ class PendingQueueProgress:
                 progress = self.current(file_id, dispatch)
                 status = SavedFolderQueueStatus(dispatch.operation_sequence, dispatch.name, progress)
             else:
-                status = LftpJobStatus(
+                status = TransferStatus(
                     -dispatch.operation_sequence,
-                    LftpJobStatus.Type.MIRROR if dispatch.is_dir else LftpJobStatus.Type.PGET,
-                    LftpJobStatus.State.QUEUED,
+                    TransferKind.FOLDER_WORK if dispatch.is_dir else TransferKind.SEGMENTED,
+                    TransferStatus.State.QUEUED,
                     dispatch.name,
-                    "",
                 )
             status.path_pair_id = dispatch.path_pair_id
             path_pair = pair(dispatch.path_pair_id)

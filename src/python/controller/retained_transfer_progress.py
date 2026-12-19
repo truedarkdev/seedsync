@@ -12,7 +12,7 @@ from model.transfer import TransferCounters as _TransferState
 from .pending_completion_floor import completion_job_identity
 
 if TYPE_CHECKING:
-    from lftp.job_status import LftpJobStatus
+    from model.transfer import TransferStatus
     from system import SystemFile
 
 
@@ -51,7 +51,7 @@ class _RecentLiveTransferSnapshot:
 class LiveTransferObservation(NamedTuple):
     """The validated raw counters and their owner before scan or retained credit."""
 
-    status: LftpJobStatus
+    status: TransferStatus
     file_id: str
     raw: _TransferState
 

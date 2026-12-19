@@ -7,6 +7,7 @@ from typing import NamedTuple, NotRequired, Protocol, TypedDict
 
 from common import PathPair
 from model import ModelFile
+from model.download_view import DownloadView, project_download
 
 from .scan.publication import scan_authority_semantic_snapshot
 
@@ -72,61 +73,35 @@ class ModelSummaryRoot(NamedTuple):
 
     def project(self) -> ModelSummaryRow:
         state = "queued" if self.startup_queued else self.state.name.lower()
-        completed = self.display_transferred_size
-        if completed is None:
-            completed = self.effective_transferred if self.effective_transferred is not None else self.local_size
+        view = _download_view(self)
+        # Summary totals describe remote work. Purely local rows are counted
+        # in local library inventory, outside the transfer denominator.
+        total = self.display_size_total if self.display_size_total is not None else self.remote_size
         return ModelSummaryRow(
-            self.path_pair_id, self.path_pair_name, state,
-            state if self.startup_queued else model_record_visible_state(self),
+            self.path_pair_id, self.path_pair_name, state, view.visible_status,
             self.state == ModelFile.State.DOWNLOADING, self.remote_size,
-            self.display_size_total if self.display_size_total is not None else self.remote_size,
-            completed, self.effective_transferred, self.effective_speed, self.effective_eta,
+            total, view.transferred, self.effective_transferred, self.effective_speed, self.effective_eta,
         )
 
 
+def _download_view(file: ModelFile | ModelSummaryRoot) -> DownloadView:
+    summary = isinstance(file, ModelSummaryRoot)
+    return project_download({
+        "state": "queued" if summary and file.startup_queued else file.state.name.lower(),
+        "is_dir": file.is_dir, "final_move_active": file.final_move_active,
+        "final_move_pending": file.final_move_pending, "final_move_succeeded": file.final_move_succeeded,
+        "complete_local_coverage": file.complete_local_coverage, "explicitly_stopped": file.explicitly_stopped,
+        "local_present": file.local_present, "remote_has_transferable_content": file.remote_has_transferable_content,
+        "display_size_total": file.display_size_total, "display_transferred_size": file.display_transferred_size,
+        "remote_size": file.remote_size, "local_size": file.local_size,
+        "transferred_size": file.effective_transferred if summary else file.transferred_size,
+        "download_progress": file.download_progress, "current_child_active": file.current_child_active,
+    })
+
+
 def model_record_visible_state(file: ModelFile | ModelSummaryRoot) -> str:
-    if (file.final_move_active or file.final_move_pending and file.complete_local_coverage) and \
-            not file.explicitly_stopped and not file.final_move_succeeded and \
-            file.state in {
-                ModelFile.State.DEFAULT,
-                ModelFile.State.DOWNLOADING,
-                ModelFile.State.DOWNLOADED,
-            }:
-        return "moving"
-    # A recovery scan can discover staging before it has remote metadata.
-    if file.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING):
-        return file.state.name.lower()
-    if file.local_present and not file.remote_has_transferable_content:
-        if not (file.final_move_pending and file.complete_local_coverage):
-            return "local_only"
-    has_display_union = file.display_size_total is not None and \
-        file.display_transferred_size is not None
-    has_complete_display_union = file.display_size_total is not None and \
-        file.display_transferred_size is not None and file.display_size_total > 0 and \
-        file.display_transferred_size >= file.display_size_total
-    progress_total = file.display_size_total if has_display_union else file.remote_size
-    progress_transferred = file.display_transferred_size if has_display_union else file.transferred_size
-    has_complete_progress = file.complete_local_coverage and \
-        (not has_display_union or has_complete_display_union) and \
-        not file.explicitly_stopped
-    has_retained_progress = (
-        file.remote_has_transferable_content
-        and (progress_total or 0) > 0
-        and ((progress_transferred or 0) > 0 or (file.download_progress or 0) > 0)
-    )
-    if file.state in (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED) and \
-            file.explicitly_stopped:
-        return "stopped"
-    if file.state == ModelFile.State.DEFAULT:
-        if has_complete_progress:
-            return "downloaded"
-        if file.is_dir and file.current_child_active:
-            return "downloading"
-        if has_retained_progress:
-            return "stopped"
-    if file.state == ModelFile.State.DOWNLOADED:
-        return "downloaded"
-    return file.state.name.lower()
+    return _download_view(file).visible_status
+
 
 class _CapturedInventory(NamedTuple):
     file_count: int | None

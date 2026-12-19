@@ -9,7 +9,7 @@ from functools import cache, partial
 from itertools import chain
 from typing import TYPE_CHECKING, Callable, Iterable, NamedTuple, Optional, Set
 
-from lftp import LftpJobStatus
+from model.transfer import FILE_KINDS, TransferStatus
 from model import ModelFile
 
 from .queue_trace import QueueTrace, status_membership_fields
@@ -45,11 +45,11 @@ def retire_missing_queue_dispatches(
         )
 
 class QueueStatusPoll(NamedTuple):
-    operational: Mapping[str, Sequence[LftpJobStatus]]
-    membership: Mapping[str, Sequence[LftpJobStatus]]
+    operational: Mapping[str, Sequence[TransferStatus]]
+    membership: Mapping[str, Sequence[TransferStatus]]
 
     @classmethod
-    def capture(cls, statuses: Sequence[LftpJobStatus] | set[str], raw: Sequence[LftpJobStatus] | None) -> QueueStatusPoll:
+    def capture(cls, statuses: Sequence[TransferStatus] | set[str], raw: Sequence[TransferStatus] | None) -> QueueStatusPoll:
         operational = dict.fromkeys(statuses, ()) if isinstance(statuses, set) else status_rows_by_file_id(statuses)
         membership = operational if raw is None or raw is statuses else status_rows_by_file_id(raw)
         return cls(operational, membership)
@@ -92,15 +92,15 @@ def queue_operations_by_attempt(operations: Iterable[LftpOperation]) -> dict[tup
 
 
 def acknowledge_queue_status(
-        status: LftpJobStatus | None, *, target_present: bool, any_active_work: bool,
+        status: TransferStatus | None, *, target_present: bool, any_active_work: bool,
         resume_binding_required: bool, operation: LftpOperation | None, completion_proven: bool,
 ) -> tuple[QueueDisposition, str]:
     if target_present:
-        if status is not None and status.state == LftpJobStatus.State.QUEUED:
+        if status is not None and status.state == TransferStatus.State.QUEUED:
             return QueueDisposition.QUEUED, "not_observed"
         if resume_binding_required and (
-                status is None or status.state != LftpJobStatus.State.RUNNING or
-                status.type not in (LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET)
+                status is None or status.state != TransferStatus.State.RUNNING or
+                status.type not in FILE_KINDS
         ):
             # Only a running GET/PGET can make a replacement resume binding durable.
             return QueueDisposition.RUNNING_UNPROVEN, "not_observed"
@@ -133,7 +133,7 @@ class QueueStatusReconciler:
     path_pairs: Mapping[str, PathPair]
     downloading: Iterable[tuple[str, str | None, str | None]]
     native: bool
-    complete_membership: Callable[[list[LftpJobStatus]], bool]
+    complete_membership: Callable[[list[TransferStatus]], bool]
     final_proof: Callable[[str, PendingQueueDispatch, PendingFinalFolderQueue], bool]
     publish_progress: Callable[[str, PendingQueueDispatch, FolderResumeProgress], object]
     stopped: Callable[[str, str | None], bool]
@@ -142,9 +142,9 @@ class QueueStatusReconciler:
     membership_trace: Callable[[str, int], Callable[[str, dict[str, object]], None] | None]
 
     def reconcile(
-            self, statuses: Sequence[LftpJobStatus] | Set[str],
+            self, statuses: Sequence[TransferStatus] | Set[str],
             idle_completion_proven_file_ids: Optional[Set[str]] = None,
-            diagnostic_statuses: Optional[Sequence[LftpJobStatus]] = None,
+            diagnostic_statuses: Optional[Sequence[TransferStatus]] = None,
             filtered_status_file_ids: Optional[Set[str]] = None,
             poll_correlation: Optional[str] = None,
             retired_final_folder_file_ids: Optional[Set[str]] = None,
@@ -176,7 +176,7 @@ class QueueStatusReconciler:
                     and self.operations.status_future is None and complete_membership()
                     and self.final_proof(file_id, dispatch, receipt))
 
-        def record_membership(file_id: str, sequence: int, status: LftpJobStatus | None, count: int) -> None:
+        def record_membership(file_id: str, sequence: int, status: TransferStatus | None, count: int) -> None:
             recorder = self.membership_trace(file_id, sequence)
             if recorder is not None:
                 recorder("status_membership", status_membership_fields(

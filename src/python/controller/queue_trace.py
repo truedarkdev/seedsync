@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from logging import Logger
 
 from common.breadcrumb_trace import breadcrumb_effectively_enabled, opaque_trace_correlation
-from lftp import LftpJobStatus
+from model.transfer import TransferKind, TransferStatus
 
 from .command_reply import CallbackObservation
 from .command_trace import record_ingress
@@ -289,7 +289,7 @@ def startup_dispatch_trace(submission: QueueSubmission) -> dict[str, object]:
 
 
 def status_membership_fields(
-        status: LftpJobStatus | None, count: int, *, raw_available: bool, filtered: bool,
+        status: TransferStatus | None, count: int, *, raw_available: bool, filtered: bool,
         poll_correlation: str | None,
 ) -> dict[str, object]:
     """Describe membership from one fresh, healthy poll for an exact Queue target."""
@@ -304,9 +304,9 @@ def status_membership_fields(
         elif count != 1:
             membership = "ambiguous"
         elif status is not None:
-            if status.state == LftpJobStatus.State.QUEUED:
+            if status.state == TransferStatus.State.QUEUED:
                 membership, reason, state = "present", "none", "queued"
-            elif status.state == LftpJobStatus.State.RUNNING:
+            elif status.state == TransferStatus.State.RUNNING:
                 membership, reason, state = "present", "none", "running"
 
     fields: dict[str, object] = {
@@ -316,8 +316,8 @@ def status_membership_fields(
     }
     if membership == "present" and status is not None:
         try:
-            status_type = status.type
-            if isinstance(status_type, LftpJobStatus.Type):
+            status_type = getattr(status, 'type', None)
+            if isinstance(status_type, TransferKind):
                 fields["job_type"] = status_type.value
             job_correlation = status.job_correlation
         except Exception:

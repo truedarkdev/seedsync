@@ -8,7 +8,7 @@ from contextlib import suppress
 import time
 from typing import TYPE_CHECKING, Callable, ContextManager
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 
 from . import stop_trace
 from .command import Command
@@ -96,7 +96,7 @@ class StopExecution:
                                    command.saved_folder_result.request.saved_identity == saved)
                               for command in self.ingress.queue)
         return pending and not any(
-            status.file_id == file_id and status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
+            status.file_id == file_id and status.state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING)
             for status in self.status.rows or ()
         )
 

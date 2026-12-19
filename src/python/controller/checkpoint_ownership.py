@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Iterable, Mapping, Sequence
 
-from lftp import LftpJobStatus
+from model.transfer import TransferKind, TransferStatus
 from model import ModelFile
 from system import SystemFile
 
@@ -16,9 +16,9 @@ _UNHEALTHY = {"cached_unhealthy", "fresh_unhealthy", "error_empty", "unhealthy_e
 _CACHED = {"cached_inflight", "cached_retry"}
 
 
-def _identity(status: LftpJobStatus) -> tuple[int, str] | None:
-    if (isinstance(status, LftpJobStatus) and status.state == LftpJobStatus.State.RUNNING
-            and status.type in (LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET)
+def _identity(status: TransferStatus) -> tuple[int, str] | None:
+    if (isinstance(status, TransferStatus) and status.state == TransferStatus.State.RUNNING
+            and status.type in (TransferKind.STREAM, TransferKind.SEGMENTED)
             and type(status.id) is int and status.id >= 0):
         return status.id, status.type.value
     return None
@@ -62,7 +62,7 @@ class CheckpointScope:
     def accepted(self) -> set[str]:
         return {ModelFile.build_file_id(name, pair) for name, pair, _ in self.active}
 
-    def owner(self, row: LftpJobStatus) -> _Witness | None:
+    def owner(self, row: TransferStatus) -> _Witness | None:
         identity = _identity(row)
         lifecycle = self.lifecycles.get(row.file_id, 0)
         if identity is None or type(lifecycle) is not int or self.stopped is None:
@@ -74,7 +74,7 @@ class CheckpointScope:
             return None
         return _Witness(identity, lifecycle, self.epoch, self.session, self.expiry)
 
-    def witnesses(self, rows: Sequence[LftpJobStatus], counts: Mapping[str, int], poll_epoch: int) -> dict[str, _Witness]:
+    def witnesses(self, rows: Sequence[TransferStatus], counts: Mapping[str, int], poll_epoch: int) -> dict[str, _Witness]:
         if not rows or self.epoch != poll_epoch or not self.current():
             return {}
         accepted = self.accepted()
@@ -92,7 +92,7 @@ class CheckpointOwnership:
         self._committed: dict[str, _Witness] = {}
         self._pending: dict[str, _Witness] | None = None
 
-    def stage(self, scope: CheckpointScope, rows: Sequence[LftpJobStatus], counts: Mapping[str, int],
+    def stage(self, scope: CheckpointScope, rows: Sequence[TransferStatus], counts: Mapping[str, int],
               epoch: int, source: str, fresh: bool) -> None:
         if fresh:
             self._pending = scope.witnesses(rows, counts, epoch)
@@ -106,7 +106,7 @@ class CheckpointOwnership:
             self._committed = self._pending
         self._pending = None
 
-    def presentation(self, scope: CheckpointScope, rows: Sequence[LftpJobStatus], filtered: Sequence[LftpJobStatus],
+    def presentation(self, scope: CheckpointScope, rows: Sequence[TransferStatus], filtered: Sequence[TransferStatus],
                      counts: Mapping[str, int], epoch: int, source: str, fresh: bool) -> set[str]:
         if not rows or scope.retry is not False or not scope.current() or not (fresh or source in _CACHED):
             return set()
@@ -131,9 +131,9 @@ class CheckpointOwnership:
             return True
         return False
 
-    def reconcile(self, scope: CheckpointScope, prior: Sequence[LftpJobStatus],
-                  current: Mapping[str, Sequence[LftpJobStatus]], previous_markers: set[str],
-                  scan: ScannerResult | None, source: str, fresh: bool) -> dict[str, LftpJobStatus]:
+    def reconcile(self, scope: CheckpointScope, prior: Sequence[TransferStatus],
+                  current: Mapping[str, Sequence[TransferStatus]], previous_markers: set[str],
+                  scan: ScannerResult | None, source: str, fresh: bool) -> dict[str, TransferStatus]:
         ordered = self._ordered(scope, scan)
         if not scope.markers and not self.rechecks:
             return {}
@@ -187,7 +187,7 @@ class CheckpointOwnership:
                 scope.markers.discard(key)
                 del self.rechecks[key]
                 continue
-            replacement = LftpJobStatus(row.id, row.type, row.state, row.name, "", row.remote_path, row.local_path)
+            replacement = TransferStatus(row.id, row.type, row.state, row.name, row.remote_path, row.local_path)
             replacement.path_pair_id, replacement.path_pair_name = row.path_pair_id, row.path_pair_name
             replacements[key] = replacement
         return replacements

@@ -6,6 +6,7 @@ from threading import Lock
 from typing import TYPE_CHECKING
 
 from common import Config, Constants
+from transfer.observation import uses_checkpoint_files
 
 from .process_wake import busy
 from .startup_config import runtime_bool_or_default, runtime_int_or_default, runtime_str_or_default
@@ -58,7 +59,7 @@ class TransferSettings:
             backend.use_temp_file = use_temp
         backend.rate_limit = 0 if rate in (None, "") else rate
         backend.net_socket_buffer = 0 if buffer in (None, "") else buffer
-        if getattr(backend, "backend_name", "lftp") != "rclone":
+        if uses_checkpoint_files(backend):
             backend.temp_file_name = "*" + Constants.LFTP_TEMP_FILE_SUFFIX
             backend.xfer_verify = verify
             if verify:

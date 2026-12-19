@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 
 from .pair_work import pair_path
@@ -38,7 +38,7 @@ class RetryObservations:
     purge: Callable[[], set[str]]
     status: LftpStatusState
     non_status_operation: Callable[[], bool]
-    complete_membership: Callable[[list[LftpJobStatus] | None], bool]
+    complete_membership: Callable[[list[TransferStatus] | None], bool]
 
     def current_claim(self) -> CollisionClaim | None:
         coordinator = self.coordinator()
@@ -60,7 +60,7 @@ class RetryObservations:
         busy = activity.busy_ids(pair_id, file.file_id, pending_completion_scope=file.full_path if pair_id is not None else None)
         statuses = evidence.statuses
         cached_active = {row.file_id for row in statuses or []
-                         if row.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)}
+                         if row.state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING)}
         status_witness = self.status.latest
         owners = {
             "active_owners": evidence.active_file_ids,

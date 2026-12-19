@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import AbstractSet, Iterable, Literal, Mapping, Sequence, TypeVar
 
-from lftp.job_status import LftpJobStatus
+from model.transfer import TransferKind, TransferStatus
 from model import ActiveProgressOverlay, Model, ModelError, ModelFile
 
 _Row = TypeVar("_Row")
@@ -46,9 +46,9 @@ def active_delta_replacement_roots(
 
 
 def direct_root_status_rejection(
-        statuses: Sequence[LftpJobStatus], raw_root_count: int, raw_status_count: int,
+        statuses: Sequence[TransferStatus], raw_root_count: int, raw_status_count: int,
 ) -> Literal["status_shape", "status_identity"] | None:
-    if not statuses or any(status.state != LftpJobStatus.State.RUNNING for status in statuses):
+    if not statuses or any(status.state != TransferStatus.State.RUNNING for status in statuses):
         return "status_shape"
     if raw_root_count != raw_status_count:
         # A duplicate or unkeyed raw row cannot authorize a root projection.
@@ -63,7 +63,7 @@ class DirectRootCounterAdmission:
 
 
 def admit_direct_root_counters(
-        statuses: Sequence[LftpJobStatus], overlays: Mapping[str, ActiveProgressOverlay] | None,
+        statuses: Sequence[TransferStatus], overlays: Mapping[str, ActiveProgressOverlay] | None,
         prior_job_identities: Mapping[str, tuple[int, str]],
 ) -> DirectRootCounterAdmission:
     """Validate wire counters before the Model applies its own ownership fences."""
@@ -76,11 +76,11 @@ def admit_direct_root_counters(
         identity = status.id, status.type.value
         overlay = overlays.get(file_id)
         counterless_pget = (
-            status.type == LftpJobStatus.Type.PGET and state.size_local is None and state.percent_local is None
+            status.type == TransferKind.SEGMENTED and state.size_local is None and state.percent_local is None
             and isinstance(overlay, ActiveProgressOverlay) and type(overlay.transferred_size) is int
             and overlay.transferred_size >= 0 and prior_job_identities.get(file_id) == identity
         )
-        if (type(identity[0]) is not int or identity[0] < 0 or not isinstance(identity[1], str)
+        if (type(identity[0]) is not int or identity[0] < 0 or type(identity[1]) is not str
                 or (not counterless_pget and (type(state.size_local) is not int or state.size_local < 0))
                 or (state.percent_local is not None
                     and (type(state.percent_local) is not int or not 0 <= state.percent_local <= 100))
@@ -127,7 +127,7 @@ def replacement_status_evidence(
 
 def older_counterless_overlay_ids(
         owners: Mapping[str, tuple[int, str]], overlay_ids: AbstractSet[str],
-        raw: Mapping[str, Sequence[LftpJobStatus]], displayed: Sequence[LftpJobStatus],
+        raw: Mapping[str, Sequence[TransferStatus]], displayed: Sequence[TransferStatus],
         *, raw_observed: bool, excluded_ids: AbstractSet[str],
 ) -> set[str]:
     """Find older rows that cannot replace the bound overlay's counters."""
@@ -141,7 +141,7 @@ def older_counterless_overlay_ids(
             continue
         row = rows[0]
         job_id = getattr(row, "id", None)
-        if (getattr(row, "state", None) == LftpJobStatus.State.RUNNING and type(job_id) is int
+        if (getattr(row, "state", None) == TransferStatus.State.RUNNING and type(job_id) is int
                 and (not raw_observed or job_id >= 0) and job_id < prior_job
                 and getattr(getattr(row, "type", None), "value", None) == prior_type
                 and getattr(row.total_transfer_state, "size_local", None) is None
@@ -152,7 +152,7 @@ def older_counterless_overlay_ids(
 
 def other_roots_need_reconciliation(
         retained: AbstractSet[str], overlay_ids: AbstractSet[str],
-        raw: Mapping[str, Sequence[LftpJobStatus]], displayed: Iterable[LftpJobStatus],
+        raw: Mapping[str, Sequence[TransferStatus]], displayed: Iterable[TransferStatus],
 ) -> bool:
     if not retained:
         return False
@@ -162,7 +162,7 @@ def other_roots_need_reconciliation(
     ) or any(
         file_id not in retained and any(
             type(job_id := getattr(row, "id", None)) is int and job_id >= 0
-            and getattr(row, "state", None) == LftpJobStatus.State.RUNNING
+            and getattr(row, "state", None) == TransferStatus.State.RUNNING
             for row in rows
         )
         for file_id, rows in raw.items()

@@ -4,6 +4,7 @@ import builtins
 import importlib.util
 import unittest
 import logging
+from model.transfer import TransferExit, TransferJob, TransferKind, TransferPoll, TransferStatus
 from controller.stage_execution import StageExecution
 from controller.controller_events import ControllerEvents
 from controller.folder_write_lifecycle import FolderWrites
@@ -7330,6 +7331,110 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual("get", membership["details"]["job_type"])
         self.assertEqual(status.job_correlation, membership["details"]["job_correlation"])
         self.assertNotIn("poll_correlation", membership["details"])
+
+    @staticmethod
+    def _bind_engine_polls(controller, results):
+        class Backend:
+            backend_name = "rclone"
+            last_status_poll_healthy = True
+
+            def poll_transfers(self):
+                return next(results)
+
+        controller._Controller__lftp = Backend()
+        controller._Controller__uses_async_lftp_owner = lambda: False
+        controller._poll_trace = PollTrace()
+        Controller._Controller__bind_transfer_status(controller)
+
+    def test_progress_observer_cannot_suppress_an_engine_exit(self):
+        for mode in ("disabled", "enabled", "begin_failure", "snapshot_failure"):
+            with self.subTest(mode=mode):
+                controller, _, key = self._make_v092_fast_get_controller(local_scan=False, pending_dispatch=False)
+                result = TransferExit(key, None, None, (2, TransferKind.MEASURED_FILE.value), "succeeded")
+                self._bind_engine_polls(controller, iter([TransferPoll([], True, True, exits=(result,))]))
+                trace = BreadcrumbTraceCollector(lambda: mode != "disabled", max_entries=32,
+                    policy={"default": "off", "rules": {"transfer.lftp.status": "info"}})
+                controller._Controller__context.breadcrumb_trace = trace
+                if mode == "begin_failure":
+                    controller._poll_trace.begin = MagicMock(side_effect=RuntimeError())
+                if mode == "snapshot_failure":
+                    controller._poll_trace.snapshot = MagicMock(side_effect=RuntimeError())
+                ModelUpdater(controller).update()
+                self.assertIn(key, controller._pending_completions)
+                controller._Controller__local_scan_process.force_scan.assert_called_once()
+                controller._Controller__move_from_staging.assert_not_called()
+
+    def test_incomplete_or_failed_direct_poll_cannot_handoff_queue_to_completion(self):
+        controller, model, key = self._make_v092_fast_get_controller(defer_scans=True)
+        self._bind_engine_polls(controller, iter([
+            TransferPoll([], False, True), TransferPoll([], True, False), TransferPoll([], True, True),
+        ]))
+        updater = ModelUpdater(controller)
+        for _ in range(2):
+            controller._lftp_status.refresh_at()
+            updater.update()
+            self.assertFalse(controller._lftp_status.idle_authoritative)
+            self.assertIn(key, controller._Controller__pending_queues)
+            self.assertEqual(ModelFile.State.QUEUED, model.get_file(key).state)
+            controller._Controller__move_from_staging.assert_not_called()
+        controller._lftp_status.refresh_at()
+        updater.update()
+        self.assertNotIn(key, controller._Controller__pending_queues)
+
+    def test_exit_releases_only_matching_direct_queue_before_first_poll(self):
+        for outcome in ("failed", "cancelled", "succeeded"):
+            with self.subTest(outcome=outcome):
+                controller, model, key = self._make_v092_fast_get_controller(local_scan=False)
+                registry = controller._Controller__pending_queues
+                dispatch = registry[key]
+                registry._revisions[key] = dispatch.operation_sequence
+                dispatch.job = TransferJob(7, TransferKind.MEASURED_FILE.value)
+                result = TransferExit(key, None, None, dispatch.job, outcome)
+                self._bind_engine_polls(controller, iter([
+                    TransferPoll([], True, True, exits=(result._replace(identity=(6, dispatch.job.kind)),)),
+                    TransferPoll([], True, True, exits=(result,)),
+                ]))
+                updater = ModelUpdater(controller)
+                updater.update()
+                self.assertIs(dispatch, registry[key])
+                self.assertEqual(ModelFile.State.QUEUED, model.get_file(key).state)
+                self.assertNotIn(key, controller._pending_completions)
+                controller._lftp_status.refresh_at()
+                updater.update()
+                self.assertNotIn(key, registry)
+                self.assertEqual(outcome == "succeeded", key in controller._pending_completions)
+                controller._Controller__move_from_staging.assert_not_called()
+
+    def test_direct_poll_exit_and_missing_peer_have_distinct_authority(self):
+        kind = TransferKind.MEASURED_FILE
+        for outcome in ("succeeded", "cancelled", "failed", "stale", "conflict", "short"):
+            with self.subTest(outcome=outcome):
+                controller, _, key = self._make_v092_fast_get_controller(local_scan=False, pending_dispatch=False)
+                owned = TransferStatus(7, kind, TransferStatus.State.RUNNING, key)
+                peer = TransferStatus(8, kind, TransferStatus.State.RUNNING, "peer")
+                result = TransferExit(key, None, None, (7, kind.value), "succeeded")
+                exits = {
+                    "cancelled": (result._replace(outcome="cancelled"),),
+                    "failed": (result._replace(outcome="failed"),),
+                    "stale": (result._replace(identity=(6, kind.value)),),
+                    "conflict": (result._replace(outcome="failed"), result),
+                }.get(outcome, (result,))
+                controller._lftp_status.rows = [owned] if outcome != "short" else []
+                entry = key, None, None
+                if outcome != "short":
+                    controller._Controller__prev_downloading_file_names = {entry}
+                self._bind_engine_polls(controller, iter([
+                    TransferPoll([peer], True, False), TransferPoll([peer], True, True, exits=exits),
+                ]))
+                updater = ModelUpdater(controller)
+                for partial in (True, False):
+                    controller._lftp_status.refresh_at()
+                    updater.update()
+                    self.assertEqual(not partial and outcome in ("short", "succeeded"),
+                                     key in controller._pending_completions.snapshot().file_ids)
+                    controller._Controller__move_from_staging.assert_not_called()
+                    if partial and outcome != "short":
+                        self.assertIn(entry, controller._Controller__prev_downloading_file_names)
 
     def test_idle_accepted_queue_requests_scoped_evidence_before_slow_background_scan(self):
         controller, _, file_id = self._make_v092_fast_get_controller(local_scan=False)
@@ -16692,7 +16797,7 @@ class TestModelUpdater(unittest.TestCase):
             "root/child.bin", "",
         )
         status.path_pair_id = "pair-a"
-        status._LftpJobStatus__state = object()
+        status.state = object()
 
         controller = self._run_child_finalization_candidate_update([status])
 

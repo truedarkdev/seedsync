@@ -4,7 +4,7 @@ from collections.abc import Callable, Set
 from enum import Enum
 from typing import NamedTuple, Optional
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 from system import SystemFile
 
@@ -118,7 +118,7 @@ class ArbitrationDecision(NamedTuple):
     remote_present: bool
     local: SystemFile | None
     active_present: bool
-    status: LftpJobStatus | None
+    status: TransferStatus | None
     transfer: _TransferState | None
     source: str
     queued_children: int | None = None

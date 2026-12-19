@@ -35,7 +35,8 @@ from common.performance_diagnostics import (
     MODEL_REBUILD_REASON_MOVE_RETRY_DUE,
     MODEL_REBUILD_REASON_TERMINALIZABLE_COLLISION,
 )
-from lftp import Lftp, LftpJobStatus
+from transfer.observation import requires_census, uses_checkpoint_files
+from model.transfer import TransferExit, TransferKind, TransferStatus
 from model import ActiveProgressOverlay, ModelFile
 from system import SystemFile
 
@@ -52,7 +53,7 @@ from .child_reconciliation import ChildCandidates, ChildReconciliation
 from .delete.auto_purge import AutoPurgeCandidates
 from .completion_trace import CompletionTrace
 from .child_trace import ChildTrace, ChildTraceHistory
-from .queue_dispatch_registry import pending_queue_observation
+from .queue_dispatch_registry import QueueDispatchRegistry, pending_queue_observation
 from .stage_publication import request_final_move_scan
 from .active_progress_trace import ActiveProgressTrace
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan, MeasuredLock
@@ -550,9 +551,9 @@ class ModelUpdater:
                 not isinstance(identity[1], str) or not identity[1]:
             return "unknown"
         known_types = {
-            LftpJobStatus.Type.PGET.value: "pget",
-            LftpJobStatus.Type.GET.value: "get",
-            LftpJobStatus.Type.MIRROR.value: "mirror",
+            TransferKind.SEGMENTED.value: "pget",
+            TransferKind.STREAM.value: "get",
+            TransferKind.FOLDER_WORK.value: "mirror",
         }
         return known_types.get(identity[1], "other")
 
@@ -782,7 +783,7 @@ class ModelUpdater:
         return selected.floor
 
     def _clear_replaced_pending_completion_floors(
-        self, statuses: Iterable[LftpJobStatus],
+        self, statuses: Iterable[TransferStatus],
         poll_correlation: Optional[str] = None,
     ) -> None:
         """Drop a retired floor when a distinct active LFTP identity returns."""
@@ -792,7 +793,7 @@ class ModelUpdater:
         final_sources = final_presentation_sources(controller)
         if final_sources:
             owners = [status for status in statuses
-                      if status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)]
+                      if status.state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING)]
             exact_ids = {getattr(status, "file_id", None) for status in owners}
             unscoped_names = {getattr(status, "name", None) for status in owners
                               if getattr(status, "path_pair_id", None) is None}
@@ -800,7 +801,7 @@ class ModelUpdater:
         progress = controller._Controller__pending_completion_progress
         pending = controller._pending_completions
         for status in statuses:
-            if status.state not in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
+            if status.state not in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING):
                 continue
             file_id = getattr(status, "file_id", None)
             pending.regular.take_over(file_id, status.id)
@@ -836,7 +837,7 @@ class ModelUpdater:
         def revoke_statuses() -> None:
             for file_id, status in statuses_by_file_id.items():
                 if not isinstance(file_id, str) or getattr(status, "state", None) not in (
-                        LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING,
+                        TransferStatus.State.QUEUED, TransferStatus.State.RUNNING,
                 ):
                     continue
                 status_id = getattr(status, "id", None)
@@ -947,11 +948,13 @@ class ModelUpdater:
         completion_status_membership_by_file_id: Optional[Mapping[str, Mapping[str, object]]] = None,
         retired_identity_sources: Optional[Mapping[str, str]] = None,
         latest_active_scan: object = None,
+        exits: tuple[TransferExit, ...] = (),
+        absence_proven: bool = True,
     ) -> CompletionSnapshotEviction | None:
         controller = self._controller
         retirement = CompletionRetirement(
             controller._Controller__prev_downloading_file_names, current_downloading_file_names,
-            retired_queue_dispatches or (),
+            retired_queue_dispatches or (), exits=exits, owners=retired_job_identities,
         )
         completion_trace_enabled = False
         with suppress(Exception):
@@ -1008,10 +1011,12 @@ class ModelUpdater:
                     poll_correlation=poll_correlation,
                 )
 
-        if not should_process_completion_detection or not poll_authoritative:
+        if not should_process_completion_detection or not poll_authoritative or not absence_proven:
             for entry in sorted(retirement.missing, key=_completion_entry_sort_key):
                 record_decision(entry, RetirementOutcome.BLOCKED)
-            return None
+            if not should_process_completion_detection or not poll_authoritative:
+                return None
+            retirement.retain_unobserved()
 
         for entry in sorted(retirement.continuing, key=_completion_entry_sort_key):
             record_decision(entry, RetirementOutcome.RUNNING)
@@ -1113,9 +1118,8 @@ class ModelUpdater:
         now: Optional[datetime] = None,
     ) -> None:
         controller = self._controller
-        # Rclone never writes LFTP pget checkpoints.
         backend = getattr(controller, "_Controller__lftp", None)
-        active = set() if getattr(backend, "backend_name", "lftp") == "rclone" else {
+        active = set() if not uses_checkpoint_files(backend) else {
             ModelFile.build_file_id(name, pair) for name, pair, _ in active_file_names
         }
         controller._active_demand.check_stoppability(
@@ -1232,13 +1236,13 @@ class ModelUpdater:
         completion_progress, pending_completions = controller._Controller__pending_completion_progress, controller._pending_completions
         lftp_status_poll_correlation: Optional[str] = None
         status_state = controller._lftp_status
-        pre_poll_lftp_statuses = list(status_state.rows or [])
         # Fence a status request at submission time.  A Queue/Stop/reconfigure
         # can complete while an async owner is still obtaining this snapshot.
         with controller._Controller__model_lock:
             lftp_status_publication_epoch = getattr(
                 controller, "_Controller__progress_publication_epoch", 0,
             )
+        pre_poll_lftp_statuses = status_state.known_rows(lftp_status_publication_epoch)
         poll_decision_diagnostics: dict[str, object] = {}
         now = datetime.now()
         current_lftp_status_poll_healthy = getattr(controller._Controller__lftp, "last_status_poll_healthy", True)
@@ -1256,7 +1260,7 @@ class ModelUpdater:
         pre_poll_active_lftp_file_ids.update({
             status.file_id
             for status in pre_poll_lftp_statuses
-            if status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
+            if status.state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING)
         })
         active_scan_trace_enabled = scan_wave.drain.active is not None and \
             update_timing._controller_breadcrumb_effectively_enabled(controller, "scan.authority", "info")
@@ -1295,7 +1299,7 @@ class ModelUpdater:
             observation = observe_status_poll(
                 controller._get_lftp_status_snapshot, datetime.now,
                 verify_native_empty=controller._has_current_complete_lftp_membership
-                if isinstance(controller._Controller__lftp, Lftp) else None,
+                if requires_census(controller._Controller__lftp) else None,
             )
             if observation.error is not None:
                 controller.logger.warning("Caught transfer backend error: {}".format(str(observation.error)))
@@ -1391,7 +1395,9 @@ class ModelUpdater:
         active_status_file_ids = set(raw_status_rows)
         # Only a fresh healthy snapshot can prove a marked job disappeared.
         # An empty error or an in-flight poll is not a lifecycle transition.
-        if accepted_status_snapshot:
+        complete_poll = status_state.can_observe_absence(intake, lftp_status_publication_epoch)
+        receipt = status_state.origin(lftp_status_publication_epoch)
+        if accepted_status_snapshot and complete_poll:
             controller._Controller__malformed_status_only_file_ids.intersection_update(active_status_file_ids)
         ownership_only_statuses = self._checkpoint_ownership.reconcile(
             _checkpoint_scope(controller), pre_poll_lftp_statuses, raw_status_rows, previous_malformed_status_only_file_ids,
@@ -1474,7 +1480,7 @@ class ModelUpdater:
                     current_active_ids = (
                         status.file_id for status in post_filter_lftp_statuses
                         if status.state in (
-                            LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING,
+                            TransferStatus.State.QUEUED, TransferStatus.State.RUNNING,
                         ) and isinstance(status.file_id, str)
                     )
                 intents = getattr(controller, "_Controller__deferred_queue_intents", None)
@@ -1503,6 +1509,12 @@ class ModelUpdater:
         # reconciliation below transfers an absent fast GET to completion
         # ownership. The synthetic row is display-only; all reconciliation and
         # authorization keeps using the raw authoritative status snapshot.
+        active_scopes = {(row.name, row.path_pair_id) for row in raw_lftp_statuses}
+        exits = tuple(result for result in receipt.exits if (result.name, result.pair) not in active_scopes) \
+            if accepted_status_snapshot and receipt is not None else ()
+        dispatches = getattr(controller, "_Controller__pending_queues", None)
+        if exits and isinstance(dispatches, QueueDispatchRegistry):
+            exits = dispatches.accept_exits(exits)
         pending_statuses = getattr(controller, "_lftp_statuses_with_pending_dispatches", None)
         displayed_lftp_statuses = pending_statuses(lftp_statuses) \
             if callable(pending_statuses) else lftp_statuses
@@ -1577,21 +1589,25 @@ class ModelUpdater:
         # the pending-completion owner waits for its proof.
         lftp_statuses = lftp_statuses if retired_queue_dispatches and scan_wave.result.plan.final \
             else displayed_lftp_statuses
-        current_downloading_file_names = [
+        lftp_statuses = status_state.include_unobserved(
+            cast(list[TransferStatus], lftp_statuses), lftp_status_publication_epoch,
+            getattr(controller, "_Controller__malformed_status_only_file_ids", set()),
+            getattr(controller, "_Controller__is_explicitly_stopped", lambda name, pair: False),
+        )
+        current_downloading_file_names: list[CompletionEntry] = [
             (s.name, s.path_pair_id, s.path_pair_name)
-            for s in lftp_statuses if s.state == LftpJobStatus.State.RUNNING
+            for s in lftp_statuses if s.state == TransferStatus.State.RUNNING
         ]
-        # Duplicate rows are ambiguous, not a proved transfer retirement.
-        # Keep their running identities in completion detection only, so an
-        # invalid filtered poll cannot turn a live floor into a completion.
+        # A filtered owner vetoes retirement of an existing transfer but
+        # cannot establish a new transfer from a malformed row.
         completion_downloading_file_names = list(current_downloading_file_names)
-        if raw_duplicate_status_file_ids:
-            completion_downloading_file_names.extend(
-                (s.name, s.path_pair_id, s.path_pair_name)
-                for s in raw_lftp_statuses
-                if s.file_id in raw_duplicate_status_file_ids and
-                s.state == LftpJobStatus.State.RUNNING
-            )
+        filtered_scopes = {(row.name, row.path_pair_id) for row in raw_lftp_statuses
+                           if row.state == TransferStatus.State.RUNNING}
+        filtered_scopes.difference_update(entry[:2] for entry in current_downloading_file_names)
+        completion_downloading_file_names.extend(
+            entry for entry in getattr(controller, "_Controller__prev_downloading_file_names", ())
+            if entry[:2] in filtered_scopes
+        )
         snapshot_identity_reader = getattr(
             type(model_builder), "recent_live_transfer_snapshot_identities", None,
         )
@@ -1622,6 +1638,8 @@ class ModelUpdater:
             completion_downloading_file_names,
             lftp_status_poll_healthy or bool(lftp_statuses),
             retired_queue_dispatches,
+            exits=exits,
+            absence_proven=complete_poll,
             defer_snapshot_eviction=True,
             retired_job_identities=retired.identities,
             retired_identity_resolution=retired.resolution,
@@ -1977,7 +1995,7 @@ class ModelUpdater:
             }
             protected_file_ids = {
                 status.file_id for status in (transfer.rows.consumed or [])
-                if status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
+                if status.state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING)
             }
             protected_file_ids.update(pending_completions.snapshot().file_ids)
             protected_file_ids.update(

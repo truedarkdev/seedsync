@@ -33,7 +33,7 @@ from .storage_geometry import (
 if TYPE_CHECKING:
     from logging import Logger
 
-    from lftp import LftpJobStatus
+    from model.transfer import TransferStatus
     from model import ModelFile
     from .command import Command
     from .collision_claim import Signature
@@ -55,7 +55,7 @@ class RetryFirstClaim:
     command: Command | None
     target: RootProofTarget
     scanner: ScannerProcess
-    admitted_statuses: list[LftpJobStatus] | None
+    admitted_statuses: list[TransferStatus] | None
     publication_epoch: int
     requested_census: bool = False
 

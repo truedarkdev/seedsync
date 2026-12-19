@@ -15,7 +15,7 @@ import time
 from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Sequence
 
 from common import Config, Context, PathPair, PathPairError
-from lftp import LftpJobStatus
+from model.transfer import TransferKind, TransferStatus
 
 from .errors import ControllerError
 from .scan import (
@@ -199,7 +199,7 @@ class PathPairProgressHandoff:
         for status in evidence.statuses:
             roots = old.scoped_roots(status.path_pair_id)
             if roots is None or roots != new.scoped_roots(status.path_pair_id) or \
-                    status.type is not LftpJobStatus.Type.MIRROR or status.state is not LftpJobStatus.State.RUNNING:
+                    status.type is not TransferKind.FOLDER_WORK or status.state is not TransferStatus.State.RUNNING:
                 continue
             _, remote, stage = roots
             size = status.total_transfer_state.size_local
@@ -219,7 +219,7 @@ class PathPairProgressHandoff:
         return cls(evidence, expires_ns, overlays)
 
     def current_owners(
-            self, model: Model, statuses: list[LftpJobStatus], publication_epoch: int, now_ns: int,
+            self, model: Model, statuses: list[TransferStatus], publication_epoch: int, now_ns: int,
             lifecycle_epoch_for: Callable[[str], int],
     ) -> dict[str, tuple[int, str]]:
         if (publication_epoch != self.evidence.publication_epoch + 1 or statuses is not self.evidence.statuses

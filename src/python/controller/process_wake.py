@@ -8,7 +8,7 @@ from queue import Queue
 from threading import Condition
 from time import monotonic
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 
 
 class ProcessWake:
@@ -55,8 +55,8 @@ def scanners_pending(scanners: Sequence[object]) -> bool:
     return False
 
 
-def transfer_active(statuses: Iterable[LftpJobStatus]) -> bool:
-    return any(status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING) for status in statuses)
+def transfer_active(statuses: Iterable[TransferStatus]) -> bool:
+    return any(status.state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING) for status in statuses)
 
 
 class ProcessCadence:

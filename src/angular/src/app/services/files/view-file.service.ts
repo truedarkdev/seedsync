@@ -6,6 +6,7 @@ import * as Immutable from "immutable";
 
 import {LoggerService} from "../utils/logger.service";
 import {ModelFile} from "./model-file";
+import {legacyDownloadView} from "./legacy-download-view";
 import {ModelFileService} from "./model-file.service";
 import {ViewFile} from "./view-file";
 import {MOCK_MODEL_FILES} from "./mock-model-files";
@@ -471,229 +472,38 @@ export class ViewFileService {
     }
 
     private static createViewFile(modelFile: ModelFile, isSelected: boolean = false): ViewFile {
-        // Use zero for unknown sizes
-        let localSize: number = modelFile.local_size;
-        if (localSize == null) {
-            localSize = 0;
-        }
-        let remoteSize: number = modelFile.remote_size;
-        if (remoteSize == null) {
-            remoteSize = 0;
-        }
-        const remotePresent: boolean = modelFile.remote_present === true;
-        const localPresent: boolean = modelFile.local_present === true;
-        const remoteHasTransferableContent: boolean =
-            modelFile.remote_has_transferable_content === true;
-        const rawTransferredSize: number = modelFile.transferred_size;
-        const hasUnknownActiveProgress: boolean = [ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING].includes(modelFile.state)
-            && modelFile.display_size_total == null
-            && modelFile.display_transferred_size == null
-            && rawTransferredSize == null
-            && modelFile.download_progress == null;
-        let transferredSize: number | null = rawTransferredSize;
-        if (transferredSize == null && !hasUnknownActiveProgress) {
-            transferredSize = localSize;
-        }
-        // A live transfer state is authoritative presentation evidence even
-        // while a recovery-side scan has not yet supplied remote-content
-        // metadata for that exact row.  Do not let the Local Only fallback
-        // hide an active Queue or Downloading status.
-        const hasActiveFinalMove: boolean = modelFile.final_move_active === true
-            && modelFile.final_move_succeeded !== true && modelFile.explicitly_stopped !== true
-            && [ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING, ModelFile.State.DOWNLOADED].includes(modelFile.state);
-        const isLocalOnly: boolean = localPresent && !remoteHasTransferableContent && !hasActiveFinalMove &&
-            !(modelFile.final_move_pending === true && modelFile.complete_local_coverage === true) &&
-            ![ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING].includes(modelFile.state);
-        if (isLocalOnly) {
-            transferredSize = localSize;
-        }
-        const hasDisplayUnion: boolean = !isLocalOnly
-            && modelFile.display_size_total != null
-            && modelFile.display_transferred_size != null;
-        if (hasDisplayUnion) {
-            transferredSize = modelFile.display_transferred_size;
-        }
-        const displaySizeTotal: number = isLocalOnly ? localSize :
-            hasDisplayUnion ? modelFile.display_size_total : remoteSize;
-        const hasCompleteDisplayUnion: boolean = hasDisplayUnion
-            && modelFile.display_size_total > 0
-            && modelFile.display_transferred_size >= modelFile.display_size_total;
-        const hasCompleteProgress: boolean = modelFile.complete_local_coverage === true
-            && (!hasDisplayUnion || hasCompleteDisplayUnion)
-            && modelFile.explicitly_stopped !== true;
-        const hasRetainedProgress: boolean = !isLocalOnly
-            && remoteHasTransferableContent
-            && !hasCompleteProgress
-            && (
-            displaySizeTotal > 0
-            && (transferredSize > 0 || (modelFile.download_progress != null && modelFile.download_progress > 0))
-        );
-        let percentDownloaded: number | null = 0;
-        // Prefer the live transfer percentage for active downloads; fall back to size ratios otherwise.
-        if (hasUnknownActiveProgress) {
-            percentDownloaded = null;
-        } else if (hasDisplayUnion && displaySizeTotal > 0) {
-            percentDownloaded = Math.round(100.0 * transferredSize / displaySizeTotal);
-        } else if (modelFile.state === ModelFile.State.DOWNLOADING && modelFile.download_progress != null) {
-            percentDownloaded = modelFile.download_progress;
-        } else if (modelFile.state === ModelFile.State.DEFAULT && hasRetainedProgress && modelFile.download_progress != null) {
-            percentDownloaded = modelFile.download_progress;
-        } else if (isLocalOnly) {
-            percentDownloaded = 100;
-        } else if (remoteSize > 0) {
-            percentDownloaded = Math.round(100.0 * transferredSize / remoteSize);
-        } else if (remoteHasTransferableContent && localPresent && [
-            ModelFile.State.DOWNLOADED,
-            ModelFile.State.EXTRACTING,
-            ModelFile.State.EXTRACTED,
-            ModelFile.State.VALIDATING,
-            ModelFile.State.VALIDATED,
-            ModelFile.State.CORRUPT
-        ].includes(modelFile.state)) {
-            percentDownloaded = 100;
-        }
-
-        // Translate the status
-        let status = null;
-        switch (modelFile.state) {
-            case ModelFile.State.DEFAULT: {
-                if (hasCompleteProgress) {
-                    status = ViewFile.Status.DOWNLOADED;
-                } else if (hasRetainedProgress) {
-                    status = ViewFile.Status.STOPPED;
-                } else {
-                    status = ViewFile.Status.DEFAULT;
-                }
-                break;
-            }
-            case ModelFile.State.QUEUED: {
-                status = ViewFile.Status.QUEUED;
-                break;
-            }
-            case ModelFile.State.DOWNLOADING: {
-                status = ViewFile.Status.DOWNLOADING;
-                break;
-            }
-            case ModelFile.State.DOWNLOADED: {
-                status = ViewFile.Status.DOWNLOADED;
-                break;
-            }
-            case ModelFile.State.DELETED: {
-                status = ViewFile.Status.DELETED;
-                break;
-            }
-            case ModelFile.State.EXTRACTING: {
-                status = ViewFile.Status.EXTRACTING;
-                break;
-            }
-            case ModelFile.State.EXTRACTED: {
-                status = ViewFile.Status.EXTRACTED;
-                break;
-            }
-            case ModelFile.State.VALIDATING: {
-                status = ViewFile.Status.VALIDATING;
-                break;
-            }
-            case ModelFile.State.VALIDATED: {
-                status = ViewFile.Status.VALIDATED;
-                break;
-            }
-            case ModelFile.State.CORRUPT: {
-                status = ViewFile.Status.CORRUPT;
-                break;
-            }
-            case ModelFile.State.MOVE_FAILED: {
-                status = ViewFile.Status.MOVE_FAILED;
-                break;
-            }
-        }
-
-        if (modelFile.explicitly_stopped === true
-            && [ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED].includes(modelFile.state)) {
-            status = ViewFile.Status.STOPPED;
-        }
-        if (hasActiveFinalMove || (modelFile.final_move_pending === true
-            && modelFile.complete_local_coverage === true
-            && modelFile.final_move_succeeded !== true
-            && modelFile.explicitly_stopped !== true
-            && [ViewFile.Status.DOWNLOADED, ViewFile.Status.DOWNLOADING].includes(status))) {
-            status = ViewFile.Status.MOVING;
-        }
-
-        const isQueueable: boolean = [ViewFile.Status.DEFAULT,
-                                    ViewFile.Status.STOPPED,
-                                    ViewFile.Status.DELETED,
-                                    ViewFile.Status.CORRUPT].includes(status)
-                                    && remoteHasTransferableContent;
-        const isStoppable: boolean = [ViewFile.Status.QUEUED,
-                                    ViewFile.Status.DOWNLOADING,
-                                    ViewFile.Status.MOVING].includes(status)
-                                    && modelFile.is_stoppable;
-        const isExtractable: boolean = [ViewFile.Status.DEFAULT,
-                                    ViewFile.Status.STOPPED,
-                                    ViewFile.Status.DOWNLOADED,
-                                    ViewFile.Status.EXTRACTED,
-                                    ViewFile.Status.VALIDATED].includes(status)
-                                    && localPresent;
-        const isLocallyDeletable: boolean = [ViewFile.Status.DEFAULT,
-                                    ViewFile.Status.STOPPED,
-                                    ViewFile.Status.DOWNLOADED,
-                                    ViewFile.Status.EXTRACTED,
-                                    ViewFile.Status.VALIDATED,
-                                    ViewFile.Status.CORRUPT,
-                                    ViewFile.Status.MOVE_FAILED].includes(status)
-                                    && (localPresent || status === ViewFile.Status.MOVE_FAILED);
-        const isRemotelyDeletable: boolean = [ViewFile.Status.DEFAULT,
-                                    ViewFile.Status.STOPPED,
-                                    ViewFile.Status.DOWNLOADED,
-                                    ViewFile.Status.EXTRACTED,
-                                    ViewFile.Status.DELETED,
-                                    ViewFile.Status.VALIDATED,
-                                    ViewFile.Status.CORRUPT].includes(status)
-                                    && remotePresent;
-        const isValidatable: boolean = [ViewFile.Status.DOWNLOADED,
-                                    ViewFile.Status.EXTRACTED,
-                                    ViewFile.Status.VALIDATED,
-                                    ViewFile.Status.CORRUPT].includes(status)
-                                    && localPresent && remoteHasTransferableContent;
-        const isMoveRetryable = status === ViewFile.Status.MOVE_FAILED;
-
-        // Descendant ownership changes only the visible label; action eligibility
-        // above remains based on the actual root state.
-        if (modelFile.current_child_active === true && modelFile.is_dir &&
-            modelFile.state === ModelFile.State.DEFAULT && !modelFile.explicitly_stopped &&
-            [ViewFile.Status.DEFAULT, ViewFile.Status.STOPPED].includes(status)) {
-            status = ViewFile.Status.DOWNLOADING;
-        }
-
+        const view = modelFile.view;
+        const presentation = view == null ? legacyDownloadView(modelFile) : {
+            status: ViewFile.Status[(view.visible_status === "local_only" ? view.status : view.visible_status).toUpperCase()],
+            isLocalOnly: view.visible_status === "local_only",
+            transferredSize: view.transferred,
+            displaySizeTotal: view.total ?? 0,
+            percentDownloaded: view.percent,
+            isQueueable: view.actions.includes("queue"),
+            isStoppable: view.actions.includes("stop"),
+            isExtractable: view.actions.includes("extract"),
+            isLocallyDeletable: view.actions.includes("delete_local"),
+            isRemotelyDeletable: view.actions.includes("delete_remote"),
+            isValidatable: view.actions.includes("validate"),
+            isMoveRetryable: view.actions.includes("retry_move")
+        };
         return new ViewFile({
+            ...presentation,
             fileId: modelFile.file_id,
             pathPairId: modelFile.path_pair_id,
             pathPairName: modelFile.path_pair_name,
             name: modelFile.name,
             isDir: modelFile.is_dir,
-            localSize: localSize,
-            remoteSize: remoteSize,
-            remotePresent: remotePresent,
-            localPresent: localPresent,
-            remoteHasTransferableContent: remoteHasTransferableContent,
-            isLocalOnly: isLocalOnly,
-            transferredSize: transferredSize,
-            displaySizeTotal: displaySizeTotal,
-            percentDownloaded: percentDownloaded,
-            status: status,
+            localSize: modelFile.local_size ?? 0,
+            remoteSize: modelFile.remote_size ?? 0,
+            remotePresent: modelFile.remote_present,
+            localPresent: modelFile.local_present,
+            remoteHasTransferableContent: modelFile.remote_has_transferable_content,
             downloadingSpeed: modelFile.downloading_speed,
             eta: modelFile.eta,
             fullPath: modelFile.full_path,
             isArchive: modelFile.is_extractable,
-            isSelected: isSelected,
-            isQueueable: isQueueable,
-            isStoppable: isStoppable,
-            isExtractable: isExtractable,
-            isLocallyDeletable: isLocallyDeletable,
-            isRemotelyDeletable: isRemotelyDeletable,
-            isValidatable: isValidatable,
-            isMoveRetryable: isMoveRetryable,
+            isSelected,
             localCreatedTimestamp: modelFile.local_created_timestamp,
             localModifiedTimestamp: modelFile.local_modified_timestamp,
             remoteCreatedTimestamp: modelFile.remote_created_timestamp,

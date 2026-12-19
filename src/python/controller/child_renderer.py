@@ -3,7 +3,7 @@
 from collections.abc import Callable, Mapping, Set
 from typing import NamedTuple, Optional
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 from system import SystemFile
 
@@ -17,6 +17,7 @@ from .input_arbitration_witness import InputArbitrationWitness, RootInputWitness
 from .model_row_projection import _RenderedTransfer, apply_path_pair_metadata, fill_model_file, is_stoppable_model_file
 from .recent_transfer_evidence import RecentTransferReuse, snapshot_root_aliases
 from .retained_transfer_progress import LiveTransferObservation, SourceVersion, _RecentLiveTransferSnapshot, _TransferState
+from .split_root_progress import project_transfer
 from .transfer_retention import StopSource, TransferRetention, read_transfer_state, resolve_transfer_root_id
 
 
@@ -31,8 +32,8 @@ class ChildArbitration(NamedTuple):
     file_id: str
     remote: SystemFile | None
     local: SystemFile | None
-    canonical_status: LftpJobStatus | None
-    live_status: LftpJobStatus | None
+    canonical_status: TransferStatus | None
+    live_status: TransferStatus | None
     transfer: _TransferState | None
     source: str
 
@@ -46,16 +47,10 @@ class RenderedChildren(NamedTuple):
     seen_file_ids: set[str]
 
 
-SplitChildTransfer = Callable[[
-    _TransferState, SystemFile | None, SystemFile | None, _RecentLiveTransferSnapshot | None,
-    int, LftpJobStatus.Type, int,
-], _TransferState]
-
-
 class ChildTransfers:
     def __init__(
-            self, statuses: Mapping[str, LftpJobStatus], is_stopped: StopSource,
-            retention: TransferRetention, combine: SplitChildTransfer,
+            self, statuses: Mapping[str, TransferStatus], is_stopped: StopSource,
+            retention: TransferRetention,
             checkpoint_bytes: Callable[[str, SystemFile | None, SystemFile | None], int],
             timestamps: Mapping[str, float],
             promote_live: Callable[[str, str, _RecentLiveTransferSnapshot, _TransferState | None], None],
@@ -63,7 +58,6 @@ class ChildTransfers:
         self.statuses = statuses
         self.is_stopped = is_stopped
         self.retention = retention
-        self.combine = combine
         self.checkpoint_bytes = checkpoint_bytes
         self.timestamps = timestamps
         self.promote_live = promote_live
@@ -105,7 +99,7 @@ class ChildRenderer:
         self,
         root_model_file: ModelFile,
         sources: ChildSourcePlan,
-        status: Optional[LftpJobStatus],
+        status: Optional[TransferStatus],
         root_owns_counter: bool,
         *, root_file_id: str,
         input_witness: InputArbitrationWitness | None = None,
@@ -129,7 +123,7 @@ class ChildRenderer:
         check_rendered_completion = root_model_file.state == ModelFile.State.DEFAULT and remote is not None
         remote_leaves_downloaded = None
         stage_leaf_bytes_complete = True if check_stage_bytes else None
-        if (remote or local) and status is not None and status.state == LftpJobStatus.State.RUNNING and \
+        if (remote or local) and status is not None and status.state == TransferStatus.State.RUNNING and \
                 not self.transfers.is_stopped(status.file_id, remote, local, status):
             root_transfers = RootChildTransferIndex(status)
         parent_index = -1
@@ -197,7 +191,7 @@ class ChildRenderer:
             _child_arbitration_source = rendering.source
 
             if observation is not None and not _ancestor_has_staging_collision and not _is_dir:
-                _child_current_transfer_state = self.transfers.combine(
+                _child_current_transfer_state = project_transfer(
                     observation.raw, _remote_child, _local_child,
                     self.transfers.retention.recent.get(_child_file_id) or
                     self.transfers.retention.stopped.get(_child_file_id),

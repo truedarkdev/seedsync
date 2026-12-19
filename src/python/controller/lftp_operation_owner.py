@@ -13,12 +13,13 @@ from typing import TYPE_CHECKING, Callable, Iterator, Literal
 import pexpect
 
 from lftp import Lftp, LftpError, LftpJobStatusParserError
-from lftp.job_status_parser import LftpRunningRowProvenance
+from transfer.observation import poll_transfers
 
 from .lftp_operation_settlement import LftpOperation, LftpSettlementActions, SettledQueueOperation, drain_lftp_operations
 from .lftp_status_intake import LftpStatusResult, LftpStatusState
 
 if TYPE_CHECKING:
+    from transfer import RcloneTransferBackend
     from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
     from .stop_settlement import StopSettlement
 
@@ -52,29 +53,13 @@ def _emit(callback: Callable[..., None], *args: object, **kwargs: object) -> Non
         pass
 
 
-def poll_lftp_status(backend, *, private_census: bool, command_correlation: str | None,
+def poll_lftp_status(backend: Lftp | RcloneTransferBackend, *, private_census: bool, command_correlation: str | None,
                      observe: Callable[..., None] | None) -> LftpStatusResult:
     """Capture status and positive/membership evidence in the same transport turn."""
     if observe is not None:
         _emit(observe, "status_start")
     try:
-        kwargs = {"trace_poll_correlation": command_correlation} if command_correlation is not None else {}
-        complete = positive = False
-        if private_census and isinstance(backend, Lftp):
-            statuses, healthy, complete = backend._status_with_private_census(settle_timed_out_reply=True, **kwargs)
-            positive = backend._running_row_provenance(statuses) is LftpRunningRowProvenance.UNAMBIGUOUS
-        else:
-            statuses = backend.status(**kwargs) if isinstance(backend, Lftp) else backend.status()
-            healthy = bool(getattr(backend, "last_status_poll_healthy", True))
-        rows = ()
-        if complete or positive:
-            try:
-                rows = tuple((status.file_id, status.path_pair_id, status.remote_path,
-                              status.local_path, status.type, status.state, status.job_correlation)
-                             for status in statuses)
-            except Exception:
-                complete = positive = False
-        result = LftpStatusResult(list(statuses or []), healthy, complete, rows, positive)
+        result = poll_transfers(backend, private_census, command_correlation)
     except Exception:
         if private_census and observe is not None:
             _emit(observe, "status_finish", {"outcome": "exception"})

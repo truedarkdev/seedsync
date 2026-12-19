@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Callable, Protocol
 
-from lftp import Lftp
+from transfer.observation import requires_census
 
 from . import command_trace
 from .child_resume import ChildQueueSource
@@ -104,7 +104,7 @@ class QueueIssuer:
         stage = paths.stage(file.path_pair_id if pair else None)
         return turn.target(
             intent, self.writes.retries, fail, pair, stage, asynchronous=asynchronous,
-            native=asynchronous and isinstance(self.transport.backend, Lftp),
+            native=asynchronous and requires_census(self.transport.backend),
             submission=partial(self.transport.observe_submission, file.file_id, None, exclusions=False, stopped_marked=False),
             observe_stop=lambda stopped: self.transport.observe_stop(
                 "queue_after_stop" if stopped else "queue_fresh", file.file_id, file.name, file.path_pair_id,
@@ -207,7 +207,7 @@ class QueueIssuer:
 
         queue_lftp = transfer.bind(
             self.transport.backend, exclude_patterns, transport_flow_id, queue_diagnostic_recorder,
-            check_authority, authority_refusal=authority_refusal,
+            check_authority, authority_refusal=authority_refusal, dispatch=dispatch if not target.asynchronous else None,
         )
         submit = partial(self.transport.submission, queue_lftp, file.file_id,
                          dispatch if target.asynchronous else None, queue_diagnostic_recorder)

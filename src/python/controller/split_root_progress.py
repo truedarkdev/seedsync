@@ -4,9 +4,15 @@ import re
 from typing import NamedTuple
 
 from model import ModelFile
+from model.transfer import CounterBasis, TransferKind
 from system import SystemFile
 
-from .retained_transfer_progress import _RecentLiveTransferSnapshot, _TransferState, normalize_download_progress
+from .effective_local_source import has_staging_descendant
+from .final_leaf_inventory import portable_final_inventory
+from .model_row_projection import staged_remote_leaf_bytes
+from .retained_transfer_progress import (
+    _RecentLiveTransferSnapshot, _TransferState, normalize_download_progress, snapshot_matches_job,
+)
 
 
 _LEGACY_PUBLICATION_TEMPORARY_NAME = re.compile(r"\.seedsync-publish-[a-z0-9_]{8}")
@@ -41,16 +47,28 @@ def transfer_with_root_bytes(
 
 def project_split_root_counters(
         transfer: _TransferState, root_size: int | None, matching_snapshot: _RecentLiveTransferSnapshot | None,
-        *, mirror: bool, pget: bool,
+        *, kind: TransferKind,
 ) -> SplitRootCounters:
-    # An intermediate PGET row can refresh rate and ETA without a new counter.
-    if pget and transfer.size_local is None and transfer.percent_local is None and \
-            matching_snapshot is not None and matching_snapshot.size_local is not None:
-        transfer = transfer._replace(
+    """Resolve the engine's measurement to bytes relative to the source root."""
+    basis = kind.basis(transfer.size_remote, root_size)
+    if basis is CounterBasis.DESTINATION:
+        # A destination measurement includes resumed bytes. It can never
+        # justify adding the difference between source and job totals.
+        size = transfer.size_local
+        if size is None and matching_snapshot is not None:
+            size = matching_snapshot.size_local
+        if size is not None:
+            transfer = transfer_with_root_bytes(transfer, root_size, size)
+        return SplitRootCounters(transfer, False)
+
+    if (kind is TransferKind.SEGMENTED and transfer.size_local is None and transfer.percent_local is None
+            and matching_snapshot is not None and matching_snapshot.size_local is not None):
+        # A rate-only sample may refresh speed and ETA without replacing bytes.
+        return SplitRootCounters(transfer._replace(
             size_local=matching_snapshot.size_local,
             size_remote=root_size if root_size is not None else matching_snapshot.subset_size_remote,
             percent_local=matching_snapshot.percent_local,
-        )
+        ), True)
     if root_size is None or transfer.size_remote is None or transfer.size_local is None:
         return SplitRootCounters(transfer, True)
 
@@ -58,15 +76,15 @@ def project_split_root_counters(
     subset_bytes = _clamp_bytes(transfer.size_local, subset_size)
     if subset_bytes == 0:
         return SplitRootCounters(transfer._replace(size_local=0, size_remote=root_size, percent_local=0), True)
-    if transfer.size_remote == root_size and (matching_snapshot is None or matching_snapshot.size_local is None):
+    if (transfer.size_remote == root_size and transfer.size_local == subset_bytes
+            and (matching_snapshot is None or matching_snapshot.size_local is None)):
         return SplitRootCounters(transfer, True)
 
     previous_floor = None
     if matching_snapshot is not None:
-        previous_floor = matching_snapshot.subset_size_local if mirror else matching_snapshot.size_local
-    # Only a non-MIRROR selected subset proves that omitted source bytes
-    # already belong to this root. MIRROR discovers its work as it runs.
-    selected_subset = not mirror and subset_size < root_size
+        previous_floor = (matching_snapshot.subset_size_local if basis is CounterBasis.RECEIVED
+                          else matching_snapshot.size_local)
+    selected_subset = basis is CounterBasis.SELECTED
     projected_bytes = root_size - subset_size + subset_bytes if selected_subset else subset_bytes
     return SplitRootCounters(
         transfer_with_root_bytes(
@@ -130,6 +148,64 @@ def add_split_root_scan_credit(
         # Stage witnesses can be added to Final when calculating the minimum.
         root_bytes = max(staged_bytes, final_bytes + max(mirror_stage_floor, checkpoint_bytes))
     return transfer_with_root_bytes(transfer, root_size, root_bytes, keep_percent=root_size == 0)
+
+
+def project_transfer(
+        raw: _TransferState, remote: SystemFile | None, local: SystemFile | None,
+        previous: _RecentLiveTransferSnapshot | None = None, job_id: int | None = None,
+        kind: TransferKind | None = None, fresh_checkpoint_bytes: int = 0,
+        verified_final: int | None = None, resumed_bytes: int = 0,
+) -> _TransferState:
+    """Combine one engine sample with matching, non-overlapping scan evidence."""
+    total = remote.size if remote is not None else None
+    tag = kind.value if kind is not None else None
+    prior = previous if previous is not None and snapshot_matches_job(previous, job_id, tag) else None
+    method = kind or TransferKind.STREAM
+    if (raw.size_local is None and raw.percent_local is None and prior is not None
+            and prior.size_local is not None and local is None and not resumed_bytes and verified_final is None):
+        # A rate-only sample still belongs to this job even when no Local
+        # scan is available. The retained count is already root-relative.
+        return transfer_with_root_bytes(raw, total, prior.size_local)
+    if method is TransferKind.MEASURED_FOLDER and verified_final is not None:
+        # The adapter omits exact exclusions from its Stage measurement.
+        # Re-evaluate only their Final proof, never reuse the union as Stage.
+        staged = raw.size_local
+        if staged is None and prior is not None:
+            staged = prior.subset_size_local
+        if staged is None and not verified_final:
+            return raw
+        return transfer_with_root_bytes(raw, total, (staged or 0) + verified_final)
+    counters = project_split_root_counters(raw, total, prior, kind=method)
+    transfer = counters.transfer
+    if not counters.allows_scan_credit:
+        return transfer
+
+    received = method is TransferKind.FOLDER_WORK
+    if resumed_bytes and received:
+        transfer = transfer_with_root_bytes(transfer, total, resumed_bytes + (transfer.size_local or 0))
+    verified = verified_final is not None
+    split = verified or (local is not None and has_staging_descendant(local))
+    transfer = retain_split_root_live_floor(
+        transfer, prior, use_subset_floor=received and split, keep_percent_floor=not verified,
+    )
+    if not split or (verified and transfer.size_local is None):
+        return transfer
+
+    final = verified_final if verified_final is not None else portable_final_inventory(remote, local).byte_count
+    limit = split_root_stage_checkpoint_limit(
+        raw.size_local, prior, previous_observed=previous is not None, final_bytes=final,
+    )
+    checkpoint = 0
+    if limit != 0 and type(transfer.size_local) is int:
+        staged = staged_remote_leaf_bytes(remote, local)
+        checkpoint = staged if limit is None else min(staged, limit)
+    if raw.size_local == 0 and prior is not None:
+        checkpoint = max(checkpoint, fresh_checkpoint_bytes)
+    whole = verified_final and total is not None and not mirror_reports_subset(raw.size_remote, total)
+    return add_split_root_scan_credit(
+        transfer, total, final_bytes=final, checkpoint_bytes=checkpoint,
+        verified_mirror_subset=verified, mirror_stage_floor=resumed_bytes if whole else None,
+    )
 
 
 def apply_local_only_union_progress(

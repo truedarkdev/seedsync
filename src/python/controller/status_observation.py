@@ -4,7 +4,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import re
 
-from lftp import LFTP_STATUS_POLL_FAILURE_REASONS, LftpJobStatus, LftpJobStatusParserError
+from lftp import LFTP_STATUS_POLL_FAILURE_REASONS, LftpJobStatusParserError
+from model.transfer import TransferStatus
 
 COUNT_LIMIT = 128
 WARNING_OUTCOMES = frozenset({
@@ -58,7 +59,7 @@ def _row_counts(statuses: Sequence[object]) -> dict[str, object]:
     fields = dict.fromkeys(_FIELDS, 0)
     samples = []
     for row in statuses:
-        if getattr(row, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
+        if getattr(row, "state", None) in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING):
             active += 1
         if len(samples) < 16:
             sample = record_sample(row)

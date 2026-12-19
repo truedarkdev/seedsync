@@ -6,7 +6,7 @@ import json
 import logging
 
 from common.breadcrumb_trace import BreadcrumbTraceEmitter, model_trace_enabled, opaque_trace_correlation
-from lftp.job_status import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 
 from .file_state_policy import RootCompletion, RootCompletionProjection
@@ -49,7 +49,7 @@ class _SourceFacts:
         file_id, remote, local, status = inputs
         remote_type = remote.is_dir if remote is not None else None
         local_type = local.is_dir if local is not None else None
-        status_type = status.type == LftpJobStatus.Type.MIRROR if status is not None else None
+        status_type = status.type.is_folder if status is not None else None
 
         def relation(left: bool | None, right: bool | None) -> str:
             return "unknown" if left is None or right is None else "match" if left == right else "mismatch"
@@ -71,7 +71,7 @@ class _SourceFacts:
             "unknown" if local is None else "staging" if local.is_staging else "authoritative",
             size_relation,
             remote is not None, local is not None, status is not None,
-            status is not None and status.state == LftpJobStatus.State.QUEUED,
+            status is not None and status.state == TransferStatus.State.QUEUED,
             {
                 "root_local": root_relation,
                 "root_status": relation(remote_type, status_type),

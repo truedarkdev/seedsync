@@ -21,7 +21,7 @@ from common.performance_diagnostics import (
     MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
     MODEL_BUILDER_INVALIDATION_UNKNOWN_LOCAL_PAIRS,
 )
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 from system import SystemFile
 
@@ -47,7 +47,7 @@ class RootVisibility:
         self._active_files.clear()
         self.active_names.clear()
 
-    def refresh_sources(self, local: RootBucket, remote: RootBucket, statuses: Mapping[str, LftpJobStatus],
+    def refresh_sources(self, local: RootBucket, remote: RootBucket, statuses: Mapping[str, TransferStatus],
                         active: Mapping[str, SystemFile], has_source: Callable[[str], bool]) -> None:
         self.source_names = dict(Counter((local.get(file_id) or remote[file_id]).name
                                          for file_id in local.keys() | remote.keys()))
@@ -120,7 +120,7 @@ class RootVisibility:
             self, path_pair_id: Optional[str], local_files: dict[str, SystemFile],
             remote_files: dict[str, SystemFile], unknown_local_path_pair_ids: set[Optional[str]], *,
             previous_local: RootBucket, previous_remote: RootBucket, unknown_before: Set[str | None],
-            extracted: Set[str], statuses: Mapping[str, LftpJobStatus], active: Mapping[str, SystemFile],
+            extracted: Set[str], statuses: Mapping[str, TransferStatus], active: Mapping[str, SystemFile],
             reasons: Set[str], touched: Set[str],
     ) -> str | None:
         """Fail closed when a pair render would rely on global root identity.

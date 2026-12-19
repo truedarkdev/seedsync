@@ -6,7 +6,7 @@ from datetime import datetime
 from time import monotonic
 
 from common.breadcrumb_trace import breadcrumb_effectively_enabled, opaque_trace_correlation
-from lftp import LftpJobStatus
+from model.transfer import TransferKind, TransferStatus
 from model import ModelFile
 
 from .transfer_inventory import TransferRoots
@@ -15,7 +15,7 @@ from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 
 
 CensusRoots = dict[str | None, tuple[str, str]]
-CensusInventory = dict[tuple[str | None, str], list[LftpJobStatus]]
+CensusInventory = dict[tuple[str | None, str], list[TransferStatus]]
 ScanToken = tuple[str, int]
 _MAX_RESUMES = 1024
 _RESUME_MAX_AGE = 3600
@@ -31,7 +31,7 @@ def child_census_inventory(statuses: object, roots: CensusRoots) -> CensusInvent
     except (ValueError, TypeError):
         return None
     for status in statuses:
-        if not isinstance(status, LftpJobStatus) or type(status.id) is not int or status.id < 0:
+        if not isinstance(status, TransferStatus) or type(status.id) is not int or status.id < 0:
             return None
         match = index.match(status.file_id, status.path_pair_id, status.remote_path, status.local_path,
                             status.type, status.state, unique_stage=True)
@@ -41,16 +41,16 @@ def child_census_inventory(statuses: object, roots: CensusRoots) -> CensusInvent
     return inventory
 
 
-def _child_census_matches_from_inventory(inventory: CensusInventory, child: str, pair_id: str | None) -> list[LftpJobStatus]:
+def _child_census_matches_from_inventory(inventory: CensusInventory, child: str, pair_id: str | None) -> list[TransferStatus]:
     matches = list(inventory.get((pair_id, child), ()))
     parts = child.split("/")
     for index in range(1, len(parts)):
         matches.extend(status for status in inventory.get((pair_id, "/".join(parts[:index])), ())
-                       if status.type == LftpJobStatus.Type.MIRROR)
+                       if status.type.is_folder)
     return matches
 
 
-def child_census_matches(statuses: object, roots: CensusRoots, child: str, pair_id: str | None) -> list[LftpJobStatus] | None:
+def child_census_matches(statuses: object, roots: CensusRoots, child: str, pair_id: str | None) -> list[TransferStatus] | None:
     if pair_id not in roots:
         return None
     inventory = child_census_inventory(statuses, roots)
@@ -218,7 +218,7 @@ class ChildResumeOwner:
                 self.consume(file_id, resume)
 
     @staticmethod
-    def _observe_job(resume: ChildResume, matches: list[LftpJobStatus]) -> bool:
+    def _observe_job(resume: ChildResume, matches: list[TransferStatus]) -> bool:
         if not matches:
             if resume.phase == "running":
                 resume.phase, resume.retired_at = "retired", datetime.now()
@@ -226,12 +226,12 @@ class ChildResumeOwner:
         if resume.phase == "retired" or len(matches) != 1:
             return False
         status = matches[0]
-        if status.type not in (LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET):
+        if status.type not in (TransferKind.STREAM, TransferKind.SEGMENTED):
             return False
         job = status.id, status.type.value
         if resume.job is not None and resume.job != job:
             return False
-        if status.state == LftpJobStatus.State.RUNNING:
+        if status.state == TransferStatus.State.RUNNING:
             resume.phase = "running"
         elif resume.phase == "running":
             return False

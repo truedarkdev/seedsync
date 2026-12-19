@@ -7,7 +7,7 @@ import posixpath
 from threading import Thread, get_ident
 from time import monotonic, monotonic_ns
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ActiveProgressOverlay, Model, ModelError, ModelFile
 from system import SystemFile
 
@@ -98,9 +98,9 @@ class OrdinaryLocalAdditionRender:
                 or not controller._startup_recovery.complete
                 or controller._path_pair_refresh.requested
                 or model.has_pairless_roots() or not statuses
-                or not all(isinstance(row, LftpJobStatus) and row.path_pair_id not in (None, source.path_pair_id)
+                or not all(isinstance(row, TransferStatus) and row.path_pair_id not in (None, source.path_pair_id)
                            for row in statuses)
-                or not any(row.state is LftpJobStatus.State.RUNNING for row in statuses)):
+                or not any(row.state is TransferStatus.State.RUNNING for row in statuses)):
             return False
         pair = source.path_pair_id
         file_id = ModelFile.build_file_id(source.name, pair)

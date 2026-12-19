@@ -246,6 +246,13 @@ class ModelDiffCompletion:
                     new, old, reserved=reserved is not None, stopped=stopped,
                     folder_waiting=prepared.folder_waiting, recovering=file_id in self.recovering,
                 )
+                # An engine can finish before the first local scan. A
+                # status-only rebuild says nothing about local absence.
+                # Preserve the established reset when previously observed
+                # Local bytes have disappeared.
+                if (completion is CompletionDiff.LOCAL_MISSING and not self.local_scan_present
+                        and old is not None and old.local_size is None):
+                    completion = CompletionDiff.EVIDENCE_MISSING
                 if completion in (CompletionDiff.STOPPED, CompletionDiff.LOCAL_MISSING):
                     self.moves.cancel_pre_admission(new)
                     self.discard(file_id)

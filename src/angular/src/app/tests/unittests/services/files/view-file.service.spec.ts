@@ -86,6 +86,34 @@ describe("Testing view file service", () => {
         storageService = TestBed.get(LOCAL_STORAGE);
     });
 
+    it("renders the committed view on initial load and subsequent updates", fakeAsync(() => {
+        let current: ViewFile;
+        viewService.files.subscribe(list => { if (list.size) { current = list.get(0); } });
+        const show = (visible: string, actions: string[]) => {
+            const file = ModelFile.fromJson({
+                file_id: "root", name: "root", state: "default", local_present: true, is_stoppable: true,
+                remote_has_transferable_content: false, transferred_size: 1, download_progress: 1,
+                downloading_speed: 12, eta: 7,
+                view: {status: "default", visible_status: visible, transferred: 50, total: 100, percent: 50, actions}
+            });
+            mockModelService._files.next(Immutable.Map<string, ModelFile>().set("root", file));
+            tick();
+        };
+        show("downloading", ["queue"]);
+        expect(current.visibleStatus).toBe(ViewFile.Status.DOWNLOADING);
+        expect(current.transferredSize).toBe(50);
+        expect(current.displaySizeTotal).toBe(100);
+        expect(current.percentDownloaded).toBe(50);
+        expect(current.downloadingSpeed).toBe(12);
+        expect(current.eta).toBe(7);
+        expect(current.isQueueable).toBeTrue();
+        expect(current.isStoppable).toBeFalse();
+        show("moving", []);
+        expect(current.visibleStatus).toBe(ViewFile.Status.MOVING);
+        expect(current.isLocallyDeletable).toBeFalse();
+        expect(current.isQueueable).toBeFalse();
+    }));
+
     it("shows current child activity without changing root actions", fakeAsync(() => {
         let current: ViewFile;
         viewService.files.subscribe(list => { if (list.size) { current = list.get(0); } });

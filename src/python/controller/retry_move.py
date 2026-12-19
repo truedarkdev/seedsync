@@ -15,7 +15,7 @@ from queue import Queue
 import time
 from typing import AbstractSet, TYPE_CHECKING, Protocol
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 
 from . import collision_claim
@@ -81,7 +81,7 @@ class RetryMoveCensus:
     file_id: str
     lifecycle: tuple[int, int]
     publication_epoch: int
-    previous_statuses: list[LftpJobStatus] | None
+    previous_statuses: list[TransferStatus] | None
     comparison_claim: CollisionClaim | None
     previous_status_witness: object
 
@@ -335,7 +335,7 @@ class RetryMoveCollisionEvidence:
     held_scan: bool
     refusal: str | None
     active_file_ids: set[str]
-    statuses: list[LftpJobStatus] | None
+    statuses: list[TransferStatus] | None
     poll_pending: bool
     status_healthy: bool
     status_expired: bool
@@ -369,7 +369,7 @@ class RetryMoveCollisionEvidence:
         statuses = status.rows
         active = set(owners)
         active.update(row.file_id for row in statuses or () if getattr(row, "state", None) in (
-            LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING,
+            TransferStatus.State.QUEUED, TransferStatus.State.RUNNING,
         ))
         refusal = None
         if not reconciled and not held:
@@ -494,7 +494,7 @@ class RetryMoveOperations:
     has_failed_move: Callable[[ModelFile], bool]
     inspect_collision: Callable[[ModelFile, bool], RetryMoveCollision]
     collision_evidence: Callable[[ModelFile, RetryMoveCollision, str | None], RetryMoveCollisionEvidence]
-    complete_membership: Callable[[list[LftpJobStatus] | None], bool]
+    complete_membership: Callable[[list[TransferStatus] | None], bool]
     idle_for_collision: Callable[[ModelFile], bool]
     explain_refusal: Callable[[ModelFile, RetryMoveCollisionEvidence, RetryMoveCensus | None], dict[str, object]]
     request_poll: Callable[[datetime], None]
@@ -747,7 +747,7 @@ class RetryMoveCoordinator:
                 census_refusal = "native_poll_pending"
             elif not operations.complete_membership(evidence.statuses):
                 census_refusal = "native_membership_incomplete"
-            elif any(status.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
+            elif any(status.state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING)
                      for status in evidence.statuses or []):
                 census_refusal = "native_membership_active"
             elif evidence.held_scan and evidence.statuses:

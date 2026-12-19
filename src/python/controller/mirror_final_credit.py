@@ -2,11 +2,10 @@
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
-import re
 from types import MappingProxyType
 from typing import Callable, Iterator, Mapping
 
-from lftp import LftpJobStatus
+from model.transfer import TransferKind, TransferStatus
 from system import SystemFile
 
 from .final_leaf_inventory import (
@@ -17,7 +16,6 @@ from .split_root_progress import mirror_reports_subset
 
 
 _RETAINED_ROOT_LIMIT = 16
-_ESCAPED_CHARACTER = re.compile(r"\\(.)", re.DOTALL)
 _LeafEvidence = Mapping[str, PortableFinalLeaf]
 
 
@@ -29,13 +27,9 @@ class _SelectedPaths:
 
 def _selected_paths(patterns: frozenset[str], previous: _LeafEvidence | None) -> _SelectedPaths:
     root = _SelectedPaths()
-    for pattern in patterns:
-        if not isinstance(pattern, str) or not pattern.startswith("^") or not pattern.endswith("$"):
-            continue
-        path = _ESCAPED_CHARACTER.sub(r"\1", pattern[1:-1])
+    for path in patterns:
         parts = path.split("/")
-        if (pattern != f"^{re.escape(path)}$" or any(part in ("", ".", "..") for part in parts)
-                or (previous is not None and path not in previous)):
+        if any(part in ("", ".", "..") for part in parts) or (previous is not None and path not in previous):
             continue
         current = root
         for part in parts:
@@ -145,23 +139,23 @@ class MirrorFinalCredit:
 
     def running_bytes(
             self, file_id: str, remote: SystemFile | None, local: SystemFile | None, active: SystemFile | None,
-            status: LftpJobStatus | None, *, local_refreshing: bool, verify_counterless: bool = False,
+            status: TransferStatus | None, *, local_refreshing: bool, verify_counterless: bool = False,
     ) -> int | None:
         """Return verified Final bytes, or None for a job outside this projection."""
-        if (status is None or status.type != LftpJobStatus.Type.MIRROR or status.state != LftpJobStatus.State.RUNNING
-                or status.file_id != file_id or status.path_pair_id is None or not status.mirror_exclusion_patterns):
+        if (status is None or not status.type.is_folder or status.state != TransferStatus.State.RUNNING
+                or status.file_id != file_id or status.path_pair_id is None or (paths := status.excluded_paths) is None):
             return None
         if remote is None or not remote.is_dir or local is None or not local.is_dir:
             return 0
         raw_bytes, reported_total = status.total_transfer_state[:2]
         # A whole-root report needs the proof only if Final can raise its floor.
-        if not mirror_reports_subset(reported_total, remote.size) and not (
+        if status.type is TransferKind.FOLDER_WORK and not mirror_reports_subset(reported_total, remote.size) and not (
                 verify_counterless if raw_bytes is None else raw_bytes < local.size):
             return 0
         previous = self._verified.get(file_id) if local_refreshing else None
         if local_refreshing and previous is None:
             return 0
-        selected = _selected_paths(status.mirror_exclusion_patterns, previous)
+        selected = _selected_paths(paths, previous)
         leaves = _verified_leaves(selected, remote, local, active, previous)
         if local_refreshing:
             return sum(leaf.size for _, leaf in leaves)

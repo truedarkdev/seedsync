@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING, AbstractSet, Callable, Iterable, Iterator, Map
 
 from common import Constants
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
-from lftp import Lftp, LftpJobStatus
+from lftp import Lftp
+from model.transfer import TransferKind, TransferStatus
 from model import ModelFile
 from scan_fs import stream_root_fingerprint
 from system import SystemFile
@@ -494,12 +495,15 @@ class VerifiedSavedFolderProgress:
     final_bytes: int = 0
 
 
-class SavedFolderQueueStatus(LftpJobStatus):
+class SavedFolderQueueStatus(TransferStatus):
     """A display-only pending Queue row carrying the exact source proof."""
 
     def __init__(self, sequence: int, name: str, progress: VerifiedSavedFolderProgress | None):
-        super().__init__(-sequence, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.QUEUED, name, "")
+        super().__init__(-sequence, TransferKind.FOLDER_WORK, TransferStatus.State.QUEUED, name)
         self.progress = progress
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, SavedFolderQueueStatus) and super().__eq__(other) and self.progress == other.progress
 
 
 def eligible_saved_folder(name: str, source: SystemFile | None, blocked_paths: AbstractSet[str]) -> bool:

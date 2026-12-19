@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Callable, Mapping, Sequence, TYPE_CHECKING
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 
 from .transfer_progress_publication import (
     ProgressPublication,
@@ -44,12 +44,12 @@ class TransferRows:
     intake: LftpStatusIntake
     epoch: int
     prior_active: set[str]
-    raw_index: Mapping[str, Sequence[LftpJobStatus]]
+    raw_index: Mapping[str, Sequence[TransferStatus]]
     counts: Mapping[str, int]
     active_ids: set[str]
-    filtered: Sequence[LftpJobStatus]
-    displayed: Sequence[LftpJobStatus]
-    consumed: Sequence[LftpJobStatus]
+    filtered: Sequence[TransferStatus]
+    displayed: Sequence[TransferStatus]
+    consumed: Sequence[TransferStatus]
 
     def publication(self, malformed: set[str], correlation: str | None) -> StatusPublication:
         return StatusPublication(

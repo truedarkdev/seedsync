@@ -7,12 +7,14 @@ from enum import Enum
 from functools import partial
 from queue import Queue
 import time
-from typing import TYPE_CHECKING, Callable, Iterable, Literal, NamedTuple, Protocol, TypedDict
+from typing import TYPE_CHECKING, Callable, Iterable, Literal, NamedTuple, Protocol, TypedDict, cast
 from contextlib import suppress
 
 from common.exclude_patterns import ExactPathExclusion, parse_exclude_patterns, partition_transfer_exclusions
 
 from lftp import Lftp
+from transfer.observation import requires_census
+from model.transfer import TransferJob
 
 from . import executor_trace, stop_trace
 from .child_resume import CensusRoots, child_census_matches
@@ -199,6 +201,7 @@ class QueueTransfer:
             self, backend: Lftp | RcloneTransferBackend, exclusions: str | list[str | ExactPathExclusion] | None,
             trace_flow_id: str | None = None, diagnostic_recorder: Callable[[str, dict[str, object]], None] | None = None,
             check_authority: Callable[[], QueueStagingAuthority] | None = None, *, authority_refusal: str | None = None,
+            dispatch: PendingQueueDispatch | None = None,
     ) -> Callable[[], object]:
         patterns = tuple(exclusions) if isinstance(exclusions, list) else exclusions
 
@@ -221,8 +224,11 @@ class QueueTransfer:
                     options["trace_flow_id"] = trace_flow_id
                 if diagnostic_recorder is not None:
                     options["diagnostic_recorder"] = diagnostic_recorder
-            return backend.queue(self.name, self.is_dir, remote_base_dir_path=self.remote_path,
-                                 local_base_dir_path=self.staging_path, **options)
+            result = cast(object, backend.queue(self.name, self.is_dir, remote_base_dir_path=self.remote_path,
+                                                local_base_dir_path=self.staging_path, **options))
+            if dispatch is not None and isinstance(result, TransferJob):
+                dispatch.job = result
+            return result
 
         return send
 
@@ -243,7 +249,7 @@ def bind_queue_worker(
 
     def send() -> LftpQueueResult:
         cleared = False
-        if census is not None and isinstance(backend, Lftp):
+        if census is not None and requires_census(backend):
             try:
                 statuses, healthy, complete = backend._status_with_private_census()
                 cleared = healthy is True and complete is True and child_census_matches(statuses, *census) == []

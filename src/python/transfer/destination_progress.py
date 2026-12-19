@@ -26,7 +26,7 @@ def _regular_size(info: os.stat_result) -> int | None:
     return info.st_size
 
 
-def _size(path: str, folder: bool) -> int | None:
+def _size(path: str, folder: bool, excluded: frozenset[str]) -> int | None:
     info = os.stat(path, follow_symlinks=False)
     if not folder:
         return _regular_size(info)
@@ -37,6 +37,10 @@ def _size(path: str, folder: bool) -> int | None:
     while pending:
         with os.scandir(pending.pop()) as items:
             for item in items:
+                # Final evidence is verified separately. Never include a
+                # stale staged copy of an excluded file in the measured sum.
+                if excluded and os.path.relpath(item.path, path).replace(os.sep, "/") in excluded:
+                    continue
                 child = item.stat(follow_symlinks=False)
                 if stat.S_ISDIR(child.st_mode):
                     pending.append(item.path)
@@ -48,10 +52,10 @@ def _size(path: str, folder: bool) -> int | None:
     return total
 
 
-def measure(path: str, folder: bool) -> Measurement:
+def measure(path: str, folder: bool, excluded: frozenset[str] = frozenset()) -> Measurement:
     started = time.monotonic()
     try:
-        size = _size(path, folder)
+        size = _size(path, folder, excluded)
     except OSError:
         # A partial directory walk cannot establish a smaller total.
         size = None
@@ -65,11 +69,11 @@ class DestinationProgress:
     previous: Measurement | None = None
     pending: Future[Measurement] | None = None
 
-    def folder_sample(self, pool: Executor, path: str) -> Measurement | None:
+    def folder_sample(self, pool: Executor, path: str, excluded: frozenset[str] = frozenset()) -> Measurement | None:
         pending = self.pending
         if pending is not None and not pending.done():
             return None
-        self.pending = pool.submit(measure, path, True)
+        self.pending = pool.submit(measure, path, True, excluded)
         return pending.result() if pending is not None else None
 
     def counters(self, sample: Measurement | None) -> TransferCounters:

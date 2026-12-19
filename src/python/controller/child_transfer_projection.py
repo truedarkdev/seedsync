@@ -3,7 +3,7 @@
 import os
 from typing import Literal, NamedTuple
 
-from lftp.job_status import LftpJobStatus
+from model.transfer import FILE_KINDS, TransferStatus
 from model import ModelFile
 
 
@@ -11,8 +11,8 @@ _LiveSource = Literal["scan_only", "canonical_child_status", "canonical_child_qu
 
 
 class ChildLiveSelection(NamedTuple):
-    status: LftpJobStatus | None
-    raw_transfer: LftpJobStatus.TransferState | None
+    status: TransferStatus | None
+    raw_transfer: TransferStatus.TransferState | None
     source: _LiveSource
 
     @property
@@ -26,9 +26,9 @@ _NO_LIVE_TRANSFER = ChildLiveSelection(None, None, "scan_only")
 class RootChildTransferIndex:
     """Materialize the first row for each exact path only when first needed."""
 
-    def __init__(self, status: LftpJobStatus) -> None:
+    def __init__(self, status: TransferStatus) -> None:
         self._status = status
-        self._by_path: dict[str, LftpJobStatus.TransferState] | None = None
+        self._by_path: dict[str, TransferStatus.TransferState] | None = None
 
     def select(self, child_full_path: str) -> ChildLiveSelection:
         by_path = self._by_path
@@ -44,18 +44,18 @@ class RootChildTransferIndex:
         return _NO_LIVE_TRANSFER
 
 
-def canonical_child_status_eligible(status: LftpJobStatus, *, root_has_status: bool) -> bool:
-    return status.type in (LftpJobStatus.Type.PGET, LftpJobStatus.Type.GET) and (
-        status.state == LftpJobStatus.State.RUNNING or
-        (status.state == LftpJobStatus.State.QUEUED and not root_has_status)
+def canonical_child_status_eligible(status: TransferStatus, *, root_has_status: bool) -> bool:
+    return status.type in FILE_KINDS and (
+        status.state == TransferStatus.State.RUNNING or
+        (status.state == TransferStatus.State.QUEUED and not root_has_status)
     )
 
 
 def select_child_live_status(
-        canonical: LftpJobStatus | None, root: RootChildTransferIndex | None, child_full_path: str,
+        canonical: TransferStatus | None, root: RootChildTransferIndex | None, child_full_path: str,
 ) -> ChildLiveSelection:
     if canonical is not None:
-        if canonical.state == LftpJobStatus.State.RUNNING:
+        if canonical.state == TransferStatus.State.RUNNING:
             return ChildLiveSelection(canonical, canonical.total_transfer_state, "canonical_child_status")
         return ChildLiveSelection(canonical, None, "canonical_child_queued_status")
     return root.select(child_full_path) if root is not None else _NO_LIVE_TRANSFER

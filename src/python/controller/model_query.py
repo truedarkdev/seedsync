@@ -321,7 +321,7 @@ def _summary_roots(model: Model) -> Iterator[ModelSummaryRoot]:
             file.final_move_active, file.final_move_pending, file.final_move_succeeded,
             file.complete_local_coverage, file.explicitly_stopped, file.local_present,
             file.remote_has_transferable_content, file.display_size_total, file.display_transferred_size,
-            file.remote_size, file.transferred_size, file.download_progress, file.current_child_active,
+            file.remote_size, counters.transferred_size, counters.download_progress, file.current_child_active,
             file.local_size, published is not None and startup_folder_is_published_queued(model, file, published, file_id),
             counters.transferred_size, counters.downloading_speed, counters.eta,
         )

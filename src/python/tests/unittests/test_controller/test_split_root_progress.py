@@ -8,6 +8,7 @@ from controller.split_root_progress import (
     retain_split_root_live_floor, split_root_stage_checkpoint_limit,
 )
 from model import ModelFile
+from model.transfer import TransferKind
 from system import SystemFile
 
 
@@ -27,7 +28,7 @@ from system import SystemFile
 def test_project_split_root_counters(raw, matching, mirror, pget, expected, scan_credit):
     snapshot = _RecentLiveTransferSnapshot("root", 60, 60, 9, 6, subset_size_local=30, subset_size_remote=60)
     counters = project_split_root_counters(
-        raw, 100, snapshot if matching else None, mirror=mirror, pget=pget,
+        raw, 100, snapshot if matching else None, kind=TransferKind.FOLDER_WORK if mirror else TransferKind.SEGMENTED,
     )
     assert counters == SplitRootCounters(expected, scan_credit)
 

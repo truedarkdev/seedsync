@@ -3,7 +3,7 @@
 from collections.abc import Callable, Mapping, Set
 from typing import NamedTuple
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ActiveProgressOverlay, ModelError
 from system import SystemFile
 
@@ -12,12 +12,12 @@ from .transfer_retention import StopSource, read_transfer_state
 
 
 SourceLookup = Callable[[str], SystemFile | None]
-RunningProjection = Callable[[str, LftpJobStatus, SystemFile | None, SystemFile | None],
+RunningProjection = Callable[[str, TransferStatus, SystemFile | None, SystemFile | None],
                              tuple[_TransferState, _TransferState]]
 
 
 class LiveRoot(NamedTuple):
-    status: LftpJobStatus
+    status: TransferStatus
     remote: SystemFile | None
     local: SystemFile | None
 
@@ -37,7 +37,7 @@ class LiveProgressProjection(NamedTuple):
 
 
 class LiveProgressSources:
-    def __init__(self, statuses: Mapping[str, LftpJobStatus], remote: SourceLookup, local: SourceLookup,
+    def __init__(self, statuses: Mapping[str, TransferStatus], remote: SourceLookup, local: SourceLookup,
                  is_stopped: StopSource) -> None:
         self._statuses = statuses
         self._remote = remote
@@ -47,7 +47,7 @@ class LiveProgressSources:
     def running_root(self, file_id: str) -> LiveRoot | None:
         status = self._statuses.get(file_id)
         remote, local = self._remote(file_id), self._local(file_id)
-        if status is None or status.file_id != file_id or status.state != LftpJobStatus.State.RUNNING or \
+        if status is None or status.file_id != file_id or status.state != TransferStatus.State.RUNNING or \
                 self._is_stopped(file_id, remote, local, status):
             return None
         return LiveRoot(status, remote, local)
@@ -94,7 +94,7 @@ class LiveProgressSources:
                     return None
                 status, remote, _ = root
                 status_type = status.type.value
-                if type(status.id) is not int or status.id < 0 or not isinstance(status_type, str) or not status_type:
+                if type(status.id) is not int or status.id < 0 or type(status_type) is not str or not status_type:
                     return None
                 raw = read_transfer_state(status.total_transfer_state)
             except (AttributeError, ModelError, TypeError, ValueError):

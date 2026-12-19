@@ -59,6 +59,58 @@ class TestModelApi(unittest.TestCase):
         ModelApiHandler(self.controller).add_routes(self.app)
         self.client = TestApp(self.app)
 
+    def test_one_projection_serves_initial_stream_change_reconnect_and_summary(self):
+        def sample(state):
+            file = self._file("item", "pair-a")
+            file.local_size = 100
+            file.local_present = True
+            file.state = state
+            file.transferred_size = 100
+            file.download_progress = 100
+            return file
+
+        def stream():
+            environ = {}
+            setup_testing_defaults(environ)
+            bottle.request.bind(environ)
+            bottle.response.bind()
+            return ModelApiHandler(self.controller)._ModelApiHandler__handle_stream("pair-a")
+
+        def read(iterator, expected):
+            event = json.loads(next(iterator).split("data: ", 1)[1])
+            page = self.client.get("/server/model/v1/pairs/pair-a/roots").json
+            summary = self.client.get("/server/model/v1/summary").json
+            self.assertEqual(page["model_version"], event["model_version"])
+            self.assertEqual(page["model_version"], summary["model_version"])
+            view = event["records"][0]["view"]
+            self.assertEqual(page["records"][0]["view"], view)
+            self.assertEqual(expected, view["visible_status"])
+            self.assertEqual({expected: 1}, summary["path_pairs"][0]["visible_state_counts"])
+            return view
+
+        self.model.add_file(sample(ModelFile.State.QUEUED))
+        initial = stream()
+        try:
+            read(initial, "queued")
+            self.model.update_file(sample(ModelFile.State.DOWNLOADING))
+            read(initial, "downloading")
+            moving = sample(ModelFile.State.DOWNLOADED)
+            moving.complete_local_coverage = True
+            moving.final_move_pending = True
+            moving.remote_has_transferable_content = moving.remote_present = True
+            moving.remote_size = 100
+            self.model.update_file(moving)
+            view = read(initial, "moving")
+            self.assertEqual((100, 100, []), (view["percent"], view["transferred"], view["actions"]))
+            self.assertFalse(moving.final_move_succeeded)
+        finally:
+            initial.close()
+        resumed = stream()
+        try:
+            self.assertEqual(view, read(resumed, "moving"))
+        finally:
+            resumed.close()
+
     def test_scoped_startup_queue_page_and_delta_use_committed_state(self):
         pending = ModelFile("work", True)
         pending.path_pair_id = "pair-a"
@@ -72,6 +124,8 @@ class TestModelApi(unittest.TestCase):
         delta = self.controller.get_model_root_updates("pair-a", [pending.file_id])
         self.assertEqual("queued", page["records"][0]["state"])
         self.assertEqual("queued", delta["records"][0]["state"])
+        self.assertEqual("queued", delta["records"][0]["view"]["visible_status"])
+        self.assertEqual(page["records"][0]["view"], delta["records"][0]["view"])
         self.assertFalse(page["records"][0]["is_stoppable"])
         self.assertEqual(ModelFile.State.DEFAULT, self.model.get_file(pending.file_id).state)
 

@@ -3,7 +3,7 @@
 from collections.abc import Callable, Mapping, Set
 from typing import Optional
 
-from lftp import LftpJobStatus
+from model.transfer import TransferKind, TransferStatus
 from system import SystemFile
 
 from .retained_transfer_progress import _RecentLiveTransferSnapshot, _TransferState, normalize_download_progress
@@ -22,7 +22,7 @@ class PgetDisplayProgress:
             self,
             file_id: str,
             snapshot: _RecentLiveTransferSnapshot, raw_transfer_state: Optional[_TransferState], *,
-            status: LftpJobStatus | None, remote: SystemFile | None, local: SystemFile | None, stopped: bool,
+            status: TransferStatus | None, remote: SystemFile | None, local: SystemFile | None, stopped: bool,
     ) -> None:
         """Synchronously hand off an accepted PGET snapshot to its display floor.
 
@@ -31,14 +31,14 @@ class PgetDisplayProgress:
         changes presentation state; lifecycle transitions still clear the map.
         """
         raw = raw_transfer_state
-        if status is not None and status.state == LftpJobStatus.State.RUNNING and \
-                status.type == LftpJobStatus.Type.PGET and raw is not None and raw.size_local == 0:
+        if status is not None and status.state == TransferStatus.State.RUNNING and \
+                status.type == TransferKind.SEGMENTED and raw is not None and raw.size_local == 0:
             # A real zero is the existing reset boundary.  Retire the prior
             # presentation handoff before a later positive sample arrives.
             self.floors.pop(file_id, None)
             return
-        if status is None or status.state != LftpJobStatus.State.RUNNING or \
-                status.type != LftpJobStatus.Type.PGET or remote is None or remote.is_dir or \
+        if status is None or status.state != TransferStatus.State.RUNNING or \
+                status.type != TransferKind.SEGMENTED or remote is None or remote.is_dir or \
                 stopped or \
                 not getattr(local, "status_sidecar_ready", False) or raw is None or \
                 type(raw.size_local) is not int or type(raw.size_remote) is not int or \
@@ -67,7 +67,7 @@ class PgetDisplayProgress:
         }
 
     def harvest(
-            self, statuses: Mapping[str, LftpJobStatus], retention: TransferRetention, *,
+            self, statuses: Mapping[str, TransferStatus], retention: TransferRetention, *,
             stopped_files: Set[str], stopped: StopSource,
             remote_for: SourceLookup, local_for: Callable[[str, str], SystemFile | None],
     ) -> dict[str, Floor]:
@@ -81,7 +81,7 @@ class PgetDisplayProgress:
             remote = remote_for(file_id)
             local = local_for(file_id, file_id)
             if file_id in stopped_files or status is None or \
-                    status.state != LftpJobStatus.State.RUNNING or status.type != LftpJobStatus.Type.PGET:
+                    status.state != TransferStatus.State.RUNNING or status.type != TransferKind.SEGMENTED:
                 continue
             if retention.revoked_identity(file_id, status.id, status.type):
                 continue
@@ -103,8 +103,8 @@ class PgetDisplayProgress:
             remote = remote_for(file_id)
             local = local_for(file_id, snapshot.root_file_id)
             raw = read_transfer_state(status.total_transfer_state) if status is not None and \
-                status.state == LftpJobStatus.State.RUNNING else None
-            if status is None or status.type != LftpJobStatus.Type.PGET or \
+                status.state == TransferStatus.State.RUNNING else None
+            if status is None or status.type != TransferKind.SEGMENTED or \
                     stopped(file_id, remote, local, status) or \
                     remote is None or remote.is_dir or not getattr(local, "status_sidecar_ready", False) or \
                     raw is None or type(raw.size_remote) is not int or not 0 < raw.size_remote <= remote.size or \
@@ -121,7 +121,7 @@ class PgetDisplayProgress:
 
     def apply(
             self, file_id: str, state: _TransferState, raw_state: _TransferState,
-            remote: Optional[SystemFile], local: Optional[SystemFile], status: Optional[LftpJobStatus],
+            remote: Optional[SystemFile], local: Optional[SystemFile], status: Optional[TransferStatus],
             retention: TransferRetention,
     ) -> _TransferState:
         """Apply a conservative post-restart presentation floor.
@@ -132,8 +132,8 @@ class PgetDisplayProgress:
         existing authoritative paths.
         """
         floor = self.floors.get(file_id)
-        if floor is None or status is None or status.state != LftpJobStatus.State.RUNNING or \
-                status.type != LftpJobStatus.Type.PGET or \
+        if floor is None or status is None or status.state != TransferStatus.State.RUNNING or \
+                status.type != TransferKind.SEGMENTED or \
                 remote is None or remote.is_dir or not getattr(local, "status_sidecar_ready", False) or \
                 type(raw_state.size_local) is not int or type(raw_state.size_remote) is not int or \
                 not 0 < raw_state.size_local <= raw_state.size_remote or \

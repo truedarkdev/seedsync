@@ -18,7 +18,7 @@ from common.performance_diagnostics import (
     finish_optional_duration,
 )
 from common.root_progress_trace import duration_bucket
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import Model
 
 from .command_cleanup import CommandProcesses
@@ -61,8 +61,8 @@ def observe_cycle(context: object, correlation: str | None) -> Iterator[StageTim
 
 
 def status_counts(
-        statuses: list[LftpJobStatus] | None, expires_at: datetime | None, healthy: bool, retained_empty: bool,
-        pending: bool, read_membership: Callable[[list[LftpJobStatus]], Iterator[LftpJobStatus.State | None] | None],
+        statuses: list[TransferStatus] | None, expires_at: datetime | None, healthy: bool, retained_empty: bool,
+        pending: bool, read_membership: Callable[[list[TransferStatus]], Iterator[TransferStatus.State | None] | None],
 ) -> tuple[int, ...] | str:
     if not healthy:
         return "status_unhealthy"
@@ -81,8 +81,8 @@ def status_counts(
     for state in states:
         if state is None:
             return "status_membership_incomplete"
-        queued += state is LftpJobStatus.State.QUEUED
-        running += state is LftpJobStatus.State.RUNNING
+        queued += state is TransferStatus.State.QUEUED
+        running += state is TransferStatus.State.RUNNING
     return queued, running
 
 

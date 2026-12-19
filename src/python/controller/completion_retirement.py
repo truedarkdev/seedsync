@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterable, Mapping
 from typing import NamedTuple
 
-from lftp import LftpJobStatus
+from model.transfer import TransferExit, TransferStatus
 from model import ModelFile
 
 
@@ -21,7 +21,8 @@ class CompletionRetirement:
 
     def __init__(
             self, previous: set[CompletionEntry], current: Iterable[CompletionEntry],
-            queue_handoffs: Iterable[CompletionEntry] = (),
+            queue_handoffs: Iterable[CompletionEntry] = (), *,
+            exits: Iterable[TransferExit] = (), owners: Mapping[str, JobIdentity] | None = None,
     ) -> None:
         self.previous = previous
         self.current = set(current)
@@ -31,6 +32,29 @@ class CompletionRetirement:
         # A fast Queue with proven Stage custody may retire before RUNNING.
         # A running row in this same scope still owns the transfer.
         self.missing.update(entry for entry in queue_handoffs if entry[:2] not in active)
+        outcomes: dict[tuple[str, str | None], TransferExit | None] = {}
+        for result in exits:
+            key = result.name, result.pair
+            # Conflicting outcomes or multiple attempts cannot be attributed
+            # by iteration order. A still-active scope owns its own fate.
+            if key not in active:
+                outcomes[key] = result if outcomes.get(key, result) == result else None
+        if outcomes:
+            missing = {entry[:2]: entry for entry in self.missing}
+            for key, result in outcomes.items():
+                prior = owners.get(ModelFile.build_file_id(*key)) if owners else None
+                if (result is None or result.outcome != "succeeded"
+                        or (prior is not None and prior != result.identity)):
+                    missing.pop(key, None)
+                else:
+                    # A short job can finish before the first active poll.
+                    missing.setdefault(key, (*key, result.pair_name))
+            self.missing = set(missing.values())
+
+    def retain_unobserved(self) -> None:
+        """A partial listing can add owners but cannot retire an omitted owner."""
+        self.current.update(self.missing)
+        self.missing.clear()
 
     def select(self, is_stopped: Callable[[str, str | None], bool]) -> CompletionSelection:
         stopped = {entry for entry in self.missing if is_stopped(*entry[:2])}
@@ -51,7 +75,7 @@ class CompletionSnapshotEviction(NamedTuple):
 
 
 def resolve_retired_jobs(
-        entries: Iterable[CompletionEntry], prior_statuses: Iterable[LftpJobStatus],
+        entries: Iterable[CompletionEntry], prior_statuses: Iterable[TransferStatus],
         read_snapshots: Callable[[set[str]], Mapping[str, JobIdentity]] | None,
         *, trace_sources: bool,
 ) -> RetiredJobs:
@@ -59,10 +83,10 @@ def resolve_retired_jobs(
     identities: dict[str, JobIdentity] = {}
     sources: dict[str, str] | None = {} if trace_sources else None
     for status in prior_statuses:
-        if status.state != LftpJobStatus.State.RUNNING or type(status.id) is not int or status.id < 0:
+        if status.state != TransferStatus.State.RUNNING or type(status.id) is not int or status.id < 0:
             continue
         job_type = status.type.value
-        if not isinstance(job_type, str):
+        if type(job_type) is not str:
             continue
         file_id = status.file_id
         if file_id not in file_ids:

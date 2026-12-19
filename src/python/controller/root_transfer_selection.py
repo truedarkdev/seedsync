@@ -4,7 +4,7 @@ from collections.abc import Callable
 from enum import Enum, auto
 from typing import NamedTuple
 
-from lftp.job_status import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 
 from .recent_transfer_evidence import RecentTransferReuse
@@ -38,7 +38,7 @@ class RootTransferSelection(NamedTuple):
 _SCAN_ONLY = RootTransferSelection(ModelFile.State.DEFAULT, "scan_only")
 
 
-def admit_root_transfer(status: LftpJobStatus | None, projected: _TransferState | None, *,
+def admit_root_transfer(status: TransferStatus | None, projected: _TransferState | None, *,
                         explicitly_stopped: bool) -> RootTransferAdmission:
     if explicitly_stopped:
         if projected is not None:
@@ -46,7 +46,7 @@ def admit_root_transfer(status: LftpJobStatus | None, projected: _TransferState 
         return RootTransferAdmission.STOPPED_NO_STATUS if status is None else RootTransferAdmission.STOPPED_STATUS
     if status is None:
         return RootTransferAdmission.NO_STATUS
-    if status.state == LftpJobStatus.State.QUEUED:
+    if status.state == TransferStatus.State.QUEUED:
         return RootTransferAdmission.QUEUED
     if projected is None:
         return RootTransferAdmission.STATUS_WITHOUT_OBSERVATION

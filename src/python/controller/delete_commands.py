@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Callable, ContextManager, Mapping, Optional
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 
 from .command import Command
@@ -153,7 +153,7 @@ class DeleteExecution:
         owned.update(ModelFile.build_file_id(name, pair) for name, pair, _ in self.downloading())
         owned.update(
             status.file_id for status in self.status.rows or ()
-            if getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
+            if getattr(status, "state", None) in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING)
         )
         with self.ingress.mutex:
             owned.update(command.filename for command in self.ingress.queue

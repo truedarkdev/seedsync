@@ -7,7 +7,7 @@ import time
 
 from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_correlation
 from common.root_progress_trace import duration_bucket
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelError, ModelFile
 
 
@@ -123,7 +123,7 @@ def _poll(value):
 def _status_index(statuses):
     rows = {}
     for status in islice(statuses, STATUS_LIMIT):
-        if isinstance(status, LftpJobStatus):
+        if isinstance(status, TransferStatus):
             file_id = status.file_id
             rows[file_id] = status if file_id not in rows else None
     return rows
@@ -200,7 +200,7 @@ class ActiveProgressTrace:
         poll_rows = raw_rows if polled is raw else _status_index(polled or ())
         current = active_ids.union(raw_rows, filtered_rows)
         running = {file_id for file_id, status in filtered_rows.items()
-                   if status is not None and status.state is LftpJobStatus.State.RUNNING}
+                   if status is not None and status.state is TransferStatus.State.RUNNING}
         known = {file_id for file_id, owner in self.owners.items() if owner.job is not None}
         retiring = [file_id for file_id in self.owners if file_id not in current]
         cohort = nsmallest(OWNER_LIMIT, current, key=lambda file_id: (

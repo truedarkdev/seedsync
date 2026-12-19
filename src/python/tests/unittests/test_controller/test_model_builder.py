@@ -27,6 +27,7 @@ from controller.effective_local_source import (
 from controller.scan import LocalScanner, MultiPathLocalScanner
 from controller.persist_keys import model_marker_ids
 from controller.model_row_projection import staged_remote_leaf_bytes
+from controller.split_root_progress import project_transfer
 from controller.transfer_retention import trusted_final_leaf_bytes
 from controller.model_builder import (
     _RecentLiveTransferSnapshot, _TransferState,
@@ -605,10 +606,10 @@ class TestModelBuilder(unittest.TestCase):
             speed=10, eta=40, lftp_job_id=7,
         )
 
-        continued = ModelBuilder._ModelBuilder__combine_split_root_transfer_state(
+        continued = project_transfer(
             _TransferState(1, 900, 0, 10, 40), remote, None, previous, 7,
         )
-        reset = ModelBuilder._ModelBuilder__combine_split_root_transfer_state(
+        reset = project_transfer(
             _TransferState(0, 900, 0, 10, 40), remote, None, previous, 8,
         )
 
@@ -7360,7 +7361,7 @@ class TestModelBuilder(unittest.TestCase):
             lftp_job_type=LftpJobStatus.Type.PGET.value,
         )
 
-        lower = ModelBuilder._ModelBuilder__combine_split_root_transfer_state(
+        lower = project_transfer(
             _TransferState(92, None, 92, 8, 2),
             remote,
             None,
@@ -7368,7 +7369,7 @@ class TestModelBuilder(unittest.TestCase):
             7,
             LftpJobStatus.Type.PGET,
         )
-        recovered = ModelBuilder._ModelBuilder__combine_split_root_transfer_state(
+        recovered = project_transfer(
             _TransferState(99, None, 99, 12, 0),
             remote,
             None,
@@ -7376,7 +7377,7 @@ class TestModelBuilder(unittest.TestCase):
             7,
             LftpJobStatus.Type.PGET,
         )
-        replacement = ModelBuilder._ModelBuilder__combine_split_root_transfer_state(
+        replacement = project_transfer(
             _TransferState(92, None, 92, 8, 2),
             remote,
             None,

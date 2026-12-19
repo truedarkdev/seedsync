@@ -1,12 +1,12 @@
 """Decide which LFTP status observation an updater tick can use."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 import time
 from typing import Callable, Iterator, Literal, NamedTuple, Sequence, get_args
 
 from lftp import LftpError, LftpJobStatusParserError
-from lftp.job_status import LftpJobStatus
+from model.transfer import TransferExit, TransferKind, TransferPoll as LftpStatusResult, TransferStatus
 
 
 LftpStatusSource = Literal[
@@ -27,18 +27,18 @@ _FIRST_ACTIVE_RETRY = timedelta(seconds=5)
 _REPEATED_ACTIVE_RETRY = timedelta(seconds=10)
 
 
-class PendingMeasurement(LftpJobStatus):
+class PendingMeasurement(TransferStatus):
     """Keep the job visible while waiting for a sample for its new source."""
 
     __slots__ = ("_previous",)
 
-    def __init__(self, row: LftpJobStatus):
-        super().__init__(row.id, row.type, row.state, row.name, "", row.remote_path, row.local_path)
+    def __init__(self, row: TransferStatus):
+        super().__init__(row.id, row.type, row.state, row.name, row.remote_path, row.local_path)
         self.path_pair_id, self.path_pair_name = row.path_pair_id, row.path_pair_name
         self._previous = row.total_transfer_state
 
     @staticmethod
-    def accept(row: LftpJobStatus, prior: LftpJobStatus | None) -> LftpJobStatus:
+    def accept(row: TransferStatus, prior: TransferStatus | None) -> TransferStatus:
         if (isinstance(prior, PendingMeasurement) and row.id == prior.id and row.type == prior.type
                 and row.state == prior.state and row.total_transfer_state is prior._previous):
             return prior
@@ -52,7 +52,7 @@ class LftpStatusPollRequest(NamedTuple):
 
 class LftpStatusObservation(NamedTuple):
     kind: _ObservationKind
-    polled_rows: list[LftpJobStatus] | None = None
+    polled_rows: list[TransferStatus] | None = None
     completed: bool = False
     finished_at: datetime | None = None
     error: Exception | None = None
@@ -64,9 +64,9 @@ class LftpStatusObservation(NamedTuple):
 
 
 def observe_status_poll(
-        read_snapshot: Callable[[], tuple[list[LftpJobStatus], bool] | None],
+        read_snapshot: Callable[[], tuple[list[TransferStatus], bool] | None],
         clock: Callable[[], datetime], *,
-        verify_native_empty: Callable[[list[LftpJobStatus]], bool] | None = None,
+        verify_native_empty: Callable[[list[TransferStatus]], bool] | None = None,
 ) -> LftpStatusObservation:
     snapshot = None
     rows = None
@@ -90,7 +90,7 @@ def observe_status_poll(
 
 class LftpStatusIntake(NamedTuple):
     source: LftpStatusSource
-    rows: list[LftpJobStatus]
+    rows: list[TransferStatus]
     observation: LftpStatusObservation
     retry_delay: timedelta | None = None
     recovered: bool = False
@@ -112,17 +112,9 @@ class LftpStatusIntake(NamedTuple):
         return self.observation.completed and self.fresh_healthy
 
 
-class LftpStatusResult(NamedTuple):
-    statuses: list[LftpJobStatus]
-    healthy: bool
-    complete: bool = False
-    rows: tuple = ()
-    positive: bool = False
-
-
 @dataclass(frozen=True)
 class PositiveStatusRows:
-    statuses: list[LftpJobStatus]
+    statuses: list[TransferStatus]
     identities: tuple
     publication_epoch: int
     accepted_ns: int = field(default_factory=lambda: time.monotonic_ns())
@@ -132,13 +124,17 @@ class PositiveStatusRows:
 class StatusReceipt:
     """One accepted poll. Keep native membership bound to the exact returned list."""
 
-    statuses: list[LftpJobStatus]
+    statuses: list[TransferStatus]
     epoch: int
     poll: str | None
     census: tuple | None = None
     accepted_ns: int = field(default_factory=lambda: time.monotonic_ns())
 
-    def membership_states(self, statuses: list[LftpJobStatus] | None, epoch: int) -> Iterator[LftpJobStatus.State | None] | None:
+    exits: tuple[TransferExit, ...] = ()
+    complete: bool = True
+    unobserved: tuple[TransferStatus, ...] = ()
+
+    def membership_states(self, statuses: list[TransferStatus] | None, epoch: int) -> Iterator[TransferStatus.State | None] | None:
         census = self.census
         if (self.epoch != epoch or self.statuses is not statuses or not isinstance(statuses, list)
                 or not isinstance(census, tuple) or len(census) != 5 or census[1] is not True
@@ -155,7 +151,7 @@ class StatusReceipt:
 class LftpStatusState:
     """Keep poll deadlines and adopted status together on the Controller turn."""
 
-    rows: list[LftpJobStatus] | None = field(default_factory=list)
+    rows: list[TransferStatus] | None = field(default_factory=list)
     idle_authoritative: bool = False
     next_poll_at: datetime | None = None
     expires_at: datetime | None = None
@@ -182,14 +178,15 @@ class LftpStatusState:
     def retire(self) -> None:
         self.latest = self.positive = self.adopted = None
 
-    def accept_native(self, result: LftpStatusResult, epoch: int, poll: str | None) -> tuple:
+    def accept_native(self, result: LftpStatusResult, epoch: int, poll: str | None) -> tuple[tuple[tuple[object, ...], ...], bool, bool, int, str | None]:
         census = (result.rows if result.complete else (), result.healthy, result.complete, epoch, poll)
         self.positive = (PositiveStatusRows(result.statuses, result.rows, epoch)
                          if result.healthy is True and result.positive is True else None)
-        self.latest = StatusReceipt(result.statuses, epoch, poll, census)
+        self.latest = StatusReceipt(result.statuses, epoch, poll, census, complete=result.complete,
+                                    exits=result.exits if result.complete and result.healthy else ())
         return census
 
-    def membership_states(self, statuses: list[LftpJobStatus] | None, epoch: int) -> Iterator[LftpJobStatus.State | None] | None:
+    def membership_states(self, statuses: list[TransferStatus] | None, epoch: int) -> Iterator[TransferStatus.State | None] | None:
         receipt = self.latest
         return receipt.membership_states(statuses, epoch) if receipt is not None else None
 
@@ -198,6 +195,31 @@ class LftpStatusState:
         if receipt is None or receipt.statuses is not self.rows or receipt.epoch != epoch:
             return None
         return receipt
+
+    def known_rows(self, epoch: int) -> list[TransferStatus]:
+        receipt = self.origin(epoch)
+        if receipt is not None and receipt.unobserved:
+            return [*receipt.statuses, *receipt.unobserved]
+        return list(self.rows or ())
+
+    def include_unobserved(
+            self, rows: list[TransferStatus], epoch: int, malformed: set[str],
+            stopped: Callable[[str, str | None], bool],
+    ) -> list[TransferStatus]:
+        receipt = self.origin(epoch)
+        if receipt is None or not receipt.unobserved:
+            return rows
+        shown = {row.file_id for row in rows}
+        return [*rows, *(row for row in receipt.unobserved if row.file_id not in shown
+                         and row.file_id not in malformed and not stopped(row.name, row.path_pair_id))]
+
+    def can_observe_absence(self, intake: LftpStatusIntake, epoch: int) -> bool:
+        if intake.fresh_healthy:
+            receipt = self.origin(epoch)
+            # Direct adapters return an atomic listing. A native census may
+            # positively identify a running job while still omitting others.
+            return receipt is None or receipt.complete
+        return intake.healthy and self.idle_authoritative and not self.retry_active
 
     def configure(self, interval_ms: int) -> None:
         self.retry_seconds = max(1, int(interval_ms / 1000))
@@ -244,13 +266,28 @@ class LftpStatusState:
         finished_at = observation.finished_at
         assert finished_at is not None
         expiry = finished_at + timedelta(seconds=self.max_age_seconds)
+        if (kind == "healthy" and not rows and self.latest is not None
+                and self.latest.statuses is rows and not self.latest.complete):
+            kind = "incomplete_membership"
+            observation = observation._replace(kind=kind)
         if kind == "healthy":
             recovered = self.retry_active
-            self.rows, self.expires_at = rows, expiry
             receipt = self.latest
-            self.adopted = receipt if receipt is not None and receipt.statuses is rows and receipt.epoch == epoch else None
-            self.healthy_lease = (expiry, epoch)
-            self.idle_authoritative = not rows
+            if receipt is not None and receipt.statuses is rows and receipt.epoch == epoch:
+                if not receipt.complete:
+                    # Preserve omitted owners separately. A partial response
+                    # cannot refresh their samples or settle their jobs.
+                    observed = {row.file_id for row in rows}
+                    omitted = tuple(row for row in self.known_rows(epoch) if row.file_id not in observed
+                                    and not (is_stopped and is_stopped(row.name, row.path_pair_id)))
+                    receipt = replace(receipt, unobserved=omitted)
+                self.adopted = receipt
+            else:
+                self.adopted = None
+            self.rows, self.expires_at = rows, expiry
+            complete = self.adopted is None or self.adopted.complete
+            self.healthy_lease = (expiry, epoch) if complete else None
+            self.idle_authoritative = complete and not rows
             self.retry_active = False
             self.next_poll_at = accepted_status_poll_deadline(finished_at, rows)
             return LftpStatusIntake("fresh_healthy", rows, observation, recovered=recovered)
@@ -272,16 +309,16 @@ class LftpStatusState:
         return LftpStatusIntake(source, rows, observation, retry_delay=retry)
 
 
-def accepted_status_poll_deadline(finished_at: datetime, rows: Sequence[LftpJobStatus]) -> datetime | None:
-    if any(row.state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING) for row in rows):
+def accepted_status_poll_deadline(finished_at: datetime, rows: Sequence[TransferStatus]) -> datetime | None:
+    if any(row.state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING) for row in rows):
         return finished_at + _ACTIVE_POLL_INTERVAL
     return None
 
 
 def positive_running_mirror_identity(status: object) -> tuple[int, str] | None:
     """Return the identity of a running MIRROR with a positive native counter."""
-    if (isinstance(status, LftpJobStatus) and status.type is LftpJobStatus.Type.MIRROR
-            and status.state is LftpJobStatus.State.RUNNING and type(status.id) is int and status.id >= 0):
+    if (isinstance(status, TransferStatus) and status.type is TransferKind.FOLDER_WORK
+            and status.state is TransferStatus.State.RUNNING and type(status.id) is int and status.id >= 0):
         transferred = getattr(status.total_transfer_state, "size_local", None)
         if type(transferred) is int and transferred > 0:
             return status.id, status.type.value
@@ -290,13 +327,13 @@ def positive_running_mirror_identity(status: object) -> tuple[int, str] | None:
 
 def status_retry_delay(
         finished_at: datetime, configured_seconds: int, *, alive_until: datetime | None,
-        cached: Sequence[LftpJobStatus], retry_active: bool, repeat_from_healthy_cache: bool,
+        cached: Sequence[TransferStatus], retry_active: bool, repeat_from_healthy_cache: bool,
 ) -> timedelta:
     # Retry fast while a previously observed running owner is still current.
     # Repeated fast retries require healthy cache provenance through the next attempt.
     delay = timedelta(seconds=configured_seconds)
     if alive_until is None or alive_until <= finished_at or not any(
-            row.state == LftpJobStatus.State.RUNNING for row in cached):
+            row.state == TransferStatus.State.RUNNING for row in cached):
         return delay
     if not retry_active:
         return min(delay, _FIRST_ACTIVE_RETRY)

@@ -5,7 +5,7 @@ import json
 import math
 from typing import NamedTuple, Optional, Set
 
-from lftp import LftpJobStatus
+from model.transfer import TransferKind, TransferStatus
 from model import ModelFile
 from system import SystemFile
 
@@ -28,7 +28,7 @@ def apply_path_pair_metadata(
 def is_stoppable_model_file(model_file: ModelFile,
                               local_file: Optional[SystemFile],
                               current_transfer_state: Optional[_TransferState],
-                              status: Optional[LftpJobStatus] = None) -> bool:
+                              status: Optional[TransferStatus] = None) -> bool:
     if model_file.state == ModelFile.State.QUEUED:
         return True
     if model_file.state != ModelFile.State.DOWNLOADING:
@@ -41,8 +41,8 @@ def is_stoppable_model_file(model_file: ModelFile,
     # A single-stream GET continuation has no map by design, but a parsed
     # authoritative running GET status identifies that narrower safe case.
     return (local_file is not None and getattr(local_file, "status_sidecar_ready", False)) or \
-        (status is not None and status.state == LftpJobStatus.State.RUNNING and
-         status.type == getattr(LftpJobStatus.Type, "GET", None))
+        (status is not None and status.state == TransferStatus.State.RUNNING and
+         status.type in (TransferKind.STREAM, TransferKind.MEASURED_FILE))
 
 def _fill_scan_transferred_size(model_file: ModelFile, remote: SystemFile, local: SystemFile) -> None:
     if model_file.transferred_size is not None:

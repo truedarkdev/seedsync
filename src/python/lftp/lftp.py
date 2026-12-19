@@ -20,6 +20,7 @@ import pexpect
 
 # my libs
 from common import AppError
+from model.transfer import TransferPoll
 from common.breadcrumb_trace import opaque_trace_correlation
 from common.config import Checkers
 from common.exclude_patterns import ExactPathExclusion, partition_transfer_exclusions
@@ -4309,6 +4310,21 @@ class Lftp:
             self.__pending_error = "Lftp status terminal reported a backend error"
             if _SOURCE_READ_DENIED.search(reply):
                 self.__record_source_read_denied()
+
+    def poll_transfers(self, *, command_correlation: str | None = None) -> TransferPoll:
+        """Read job measurements and membership on the same terminal turn."""
+        kwargs = {"trace_poll_correlation": command_correlation} if command_correlation is not None else {}
+        statuses, healthy, complete = self._status_with_private_census(settle_timed_out_reply=True, **kwargs)
+        positive = self._running_row_provenance(statuses) is LftpRunningRowProvenance.UNAMBIGUOUS
+        rows = ()
+        if complete or positive:
+            try:
+                rows = tuple((status.file_id, status.path_pair_id, status.remote_path,
+                              status.local_path, status.type, status.state, status.job_correlation)
+                             for status in statuses or ())
+            except Exception:
+                complete = positive = False
+        return TransferPoll(list(statuses or []), healthy, complete, rows, positive)
 
     def _status_with_private_census(
             self, *, settle_timed_out_reply: bool = False, **kwargs: object,

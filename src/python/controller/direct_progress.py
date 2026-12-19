@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import time
 from typing import ContextManager, TYPE_CHECKING
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ActiveProgressOverlay, Model, ModelError
 
 from .active_progress_publication import (
@@ -26,8 +26,8 @@ _Overlays = dict[str, ActiveProgressOverlay]
 @dataclass(frozen=True, slots=True)
 class CounterPoll:
     fresh: bool
-    rows: Sequence[LftpJobStatus]
-    raw: Mapping[str, Sequence[LftpJobStatus]]
+    rows: Sequence[TransferStatus]
+    raw: Mapping[str, Sequence[TransferStatus]]
     raw_count: int
     malformed: Set[str]
 
@@ -109,6 +109,12 @@ class DirectProgress:
                 if refusal is not None:
                     self.outcome = refusal
                     self._preserve_older(model, poll, stopped)
+                    return
+                # An older owner cannot claim a newer counter via retained
+                # evidence. Reconcile peers through the structural route.
+                self._preserve_older(model, poll, stopped)
+                if self.preserve:
+                    self.outcome = "counter_shape"
                     return
                 version = model.version
                 eligible = {}

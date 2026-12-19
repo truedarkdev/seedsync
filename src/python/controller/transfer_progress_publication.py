@@ -8,7 +8,7 @@ from datetime import datetime
 from functools import cached_property
 from typing import ContextManager, TYPE_CHECKING
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ActiveProgressOverlay, Model, ModelError, ModelFile
 from system import SystemFile
 
@@ -49,7 +49,7 @@ def apply_pending_floor(file: ModelFile, evidence: PendingFloorEvidence) -> Pend
 
 
 def healthy_mirror_sources(
-        rows: Iterable[LftpJobStatus], remote_root: Callable[[str], SystemFile | None],
+        rows: Iterable[TransferStatus], remote_root: Callable[[str], SystemFile | None],
 ) -> dict[str, SystemFile]:
     return {
         status.file_id: source for status in rows
@@ -86,7 +86,7 @@ def retained_structural_mirror_identity(
     return previous_identity
 
 def accepted_structural_mirror_identity(file: ModelFile, status: object, *, publication_current: bool) -> JobIdentity | None:
-    if (publication_current is not True or not isinstance(status, LftpJobStatus) or not _running_folder(file)
+    if (publication_current is not True or not isinstance(status, TransferStatus) or not _running_folder(file)
             or status.file_id != file.file_id or status.name != file.full_path or status.path_pair_id != file.path_pair_id):
         return None
     percent = getattr(status.total_transfer_state, "percent_local", None)
@@ -98,9 +98,9 @@ class ProgressPoll:
     intake: LftpStatusIntake
     state: LftpStatusState
     epoch: int
-    raw: Mapping[str, Sequence[LftpJobStatus]]
-    filtered: Sequence[LftpJobStatus]
-    prior: Sequence[LftpJobStatus]
+    raw: Mapping[str, Sequence[TransferStatus]]
+    filtered: Sequence[TransferStatus]
+    prior: Sequence[TransferStatus]
     healthy_sources: Mapping[str, SystemFile]
 
 
@@ -137,7 +137,7 @@ class ProgressPublication:
     def _current(self) -> bool:
         return self._authority.current_model() and self._authority.read_epoch(0) == self._poll.epoch
 
-    def publish_direct(self, builder: ModelBuilder, rows: Sequence[LftpJobStatus], raw_count: int, malformed: Set[str]) -> None:
+    def publish_direct(self, builder: ModelBuilder, rows: Sequence[TransferStatus], raw_count: int, malformed: Set[str]) -> None:
         counter_poll = CounterPoll(self._poll.intake.fresh_healthy, rows, self._poll.raw, raw_count, malformed)
         self.direct.publish(self._model, builder, self._lock, counter_poll, known=self._contains,
                             stopped=self._authority.stopped, current=self._current, lifecycle=self._authority.root_epoch)

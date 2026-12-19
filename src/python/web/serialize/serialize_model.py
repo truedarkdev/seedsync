@@ -7,7 +7,7 @@ from typing import Callable, List, Mapping, Optional
 
 from .serialize import Serialize
 from model import ModelFile
-from model.file_record import model_file_record
+from model.file_record import capture_model_file_record, render_model_file_record
 
 
 class SerializeModel(Serialize):
@@ -91,7 +91,8 @@ class SerializeModel(Serialize):
             Callable[[ModelFile], Mapping[str, object]]
         ] = None,
     ) -> dict[str, object]:
-        json_dict = model_file_record(model_file)
+        json_dict = capture_model_file_record(model_file)
+        startup_queued = False
         if progress_presentation_provider is not None:
             try:
                 presentation = progress_presentation_provider(model_file)
@@ -99,6 +100,8 @@ class SerializeModel(Serialize):
                 # Presentation diagnostics must never interrupt model delivery.
                 presentation = None
             if isinstance(presentation, Mapping):
+                startup_queued = (model_file.is_dir and model_file.state == ModelFile.State.DEFAULT
+                                  and presentation.get("state") == "queued")
                 for key in ("download_progress", "transferred_size", "downloading_speed", "eta"):
                     if key in presentation:
                         json_dict[key] = presentation[key]
@@ -106,7 +109,7 @@ class SerializeModel(Serialize):
             SerializeModel.__model_file_to_json_dict(child, progress_presentation_provider)
             for child in model_file.get_children()
         ]
-        return json_dict
+        return render_model_file_record(json_dict, startup_queued=startup_queued)
 
     def model(self, model_files: List[ModelFile]) -> str:
         """

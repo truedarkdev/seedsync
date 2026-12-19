@@ -4,7 +4,7 @@ from collections.abc import Iterable, Mapping, Set
 from typing import NamedTuple, Optional
 import os
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 from system import SystemFile
 
@@ -126,7 +126,7 @@ class ActiveScanSources:
         self.roots: dict[str, SystemFile] = {}
         self.file_ids: set[str] = set()
 
-    def adopt(self, files: Iterable[SystemFile], statuses: Mapping[str, LftpJobStatus],
+    def adopt(self, files: Iterable[SystemFile], statuses: Mapping[str, TransferStatus],
               status_changes: Set[str]) -> ActiveScanChange | None:
         roots: dict[str, SystemFile] = {}
         file_ids: set[str] = set()
@@ -152,7 +152,7 @@ class ActiveScanSources:
             before, after, status = previous.get(file_id), roots.get(file_id), statuses.get(file_id)
             if before is None or after is None:
                 return ActiveScanChange(touched, False, set(), "unknown")
-            if status is None or status.file_id != file_id or status.state != LftpJobStatus.State.RUNNING:
+            if status is None or status.file_id != file_id or status.state != TransferStatus.State.RUNNING:
                 return ActiveScanChange(touched, False, set(), "status")
             if not _same_tree_structure(before, after):
                 return ActiveScanChange(touched, False, set(), _tree_difference(before, after) or "unknown")

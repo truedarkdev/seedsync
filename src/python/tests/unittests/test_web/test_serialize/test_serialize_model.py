@@ -11,6 +11,31 @@ from model import ModelFile
 
 
 class TestSerializeModel(unittest.TestCase):
+    def test_nested_update_projects_once_after_committed_counter_overrides(self):
+        parent = ModelFile("folder", True)
+        child = ModelFile("item", False)
+        parent.add_child(child)
+        for file in (parent, child):
+            file.state = ModelFile.State.DOWNLOADING
+            file.remote_size = 100
+            file.download_progress = file.transferred_size = 1
+
+        def committed(file):
+            count = 60 if file.is_dir else 40
+            return dict(download_progress=count, transferred_size=count, downloading_speed=count + 1, eta=count + 2)
+
+        event = SerializeModel.UpdateEvent(SerializeModel.UpdateEvent.Change.UPDATED, parent, parent)
+        from model.download_view import project_download
+        with patch("model.file_record.project_download", wraps=project_download) as project:
+            data = json.loads(parse_stream(SerializeModel().update_event(event, committed))["data"])
+        self.assertEqual(4, project.call_count)
+        self.assertEqual(1, data["old_file"]["view"]["transferred"])
+        record = data["new_file"]
+        for row, count in ((record, 60), (record["children"][0], 40)):
+            self.assertEqual((count, count, count + 1, count + 2),
+                             (row["transferred_size"], row["download_progress"], row["downloading_speed"], row["eta"]))
+            self.assertEqual((count, count), (row["view"]["transferred"], row["view"]["percent"]))
+
     def test_move_failed_state(self):
         file = ModelFile("movie.mkv", False)
         file.state = ModelFile.State.MOVE_FAILED

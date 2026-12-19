@@ -22,7 +22,7 @@ from common.performance_diagnostics import (
     MODEL_BUILDER_INVALIDATION_UNKNOWN_LOCAL_PAIRS,
     MODEL_BUILDER_INVALIDATION_VALIDATION_STATUSES,
 )
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 
 from .live_progress_projection import known_roots
@@ -217,7 +217,7 @@ class RenderInvalidations:
     def select_roots(
             self, known_root_file_ids: Set[str] | Callable[[str], bool], *,
             status_match_evidence: Optional[Callable[[str, Optional[str]], Mapping[str, object]]] = None,
-            statuses: Mapping[str, LftpJobStatus], stopped: Set[str],
+            statuses: Mapping[str, TransferStatus], stopped: Set[str],
             root_pair: Callable[[str], str | None], globally_safe: Callable[[Set[str]], bool],
     ) -> Optional[set[str]]:
         """Return roots eligible for a transfer-lifecycle partial publication.
@@ -282,7 +282,7 @@ class RenderInvalidations:
                     return reject("status_missing", file_id)
                 if status.file_id != file_id:
                     return reject("status_file_id_mismatch")
-                if status.state not in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
+                if status.state not in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING):
                     return reject("status_not_queued_or_running")
         # Inspect the current status shape before the aggregate regression
         # marker. A fresh empty poll is both a regression and a missing row,

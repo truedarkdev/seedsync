@@ -7,7 +7,7 @@ import time
 from typing import Optional
 
 from common.breadcrumb_trace import opaque_trace_correlation
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import Model, ModelError, ModelFile
 from system import SystemFile
 
@@ -286,7 +286,7 @@ class LifecyclePublicationTrace:
             self, file_id: str, completion_outcome: str,
             current_process_final_publication: bool, *,
             downloaded: set[str] | None, finalized: set[str], cached_model: Model | None,
-            statuses: Mapping[str, LftpJobStatus], retention: TransferRetention,
+            statuses: Mapping[str, TransferStatus], retention: TransferRetention,
             local_lookup: SourceLookup, remote_lookup: SourceLookup,
     ) -> None:
         """Record raw post-finalization inputs without inferring a winner."""
@@ -369,19 +369,19 @@ class LifecyclePublicationTrace:
         return None
 
     @staticmethod
-    def _status_state(status: Optional[LftpJobStatus]) -> str:
+    def _status_state(status: Optional[TransferStatus]) -> str:
         if status is None:
             return "absent"
         try:
-            if status.state == LftpJobStatus.State.RUNNING:
+            if status.state == TransferStatus.State.RUNNING:
                 return "running"
-            if status.state == LftpJobStatus.State.QUEUED:
+            if status.state == TransferStatus.State.QUEUED:
                 return "queued"
         except Exception:
             pass
         return "unknown"
 
-    def _status_observations(self, file_id: str, statuses: Mapping[str, LftpJobStatus]) -> dict[str, object]:
+    def _status_observations(self, file_id: str, statuses: Mapping[str, TransferStatus]) -> dict[str, object]:
         """Capture direct/root status observations without selecting authority."""
         child_path, child_pair_id = completion_file_path(file_id)
         direct_status = statuses.get(file_id)

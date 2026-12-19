@@ -1,134 +1,52 @@
 # Copyright 2017, Inderpreet Singh, All rights reserved.
 
-from enum import Enum
-from typing import List, Optional, Tuple
+import re
 
-from model import ModelFile
-from model.transfer import TransferCounters
+from model.transfer import TransferKind, TransferStatus
 
 
-class LftpJobStatus:
-    """
-    Represents the status of a single Lftp jobs
-    """
-    class Type(Enum):
-        MIRROR = "mirror"
-        PGET = "pget"
-        GET = "get"
+_ESCAPED_CHARACTER = re.compile(r"\\(.)", re.DOTALL)
 
-    class State(Enum):
-        QUEUED = 0
-        RUNNING = 1
 
-    TransferState = TransferCounters
+def _literal_exclusions(patterns: frozenset[str]) -> frozenset[str] | None:
+    if not patterns:
+        return None
+    paths: set[str] = set()
+    for pattern in patterns:
+        if not pattern.startswith("^") or not pattern.endswith("$"):
+            continue
+        path = _ESCAPED_CHARACTER.sub(r"\1", pattern[1:-1])
+        if pattern == f"^{re.escape(path)}$" and all(part not in ("", ".", "..") for part in path.split("/")):
+            paths.add(path)
+    return frozenset(paths)
 
-    def __init__(self,
-                 job_id: int,
-                 job_type: Type,
-                 state: State,
-                 name: str,
-                 flags: str,
-                 remote_path: Optional[str] = None,
-                 local_path: Optional[str] = None,
-                 mirror_exclusion_patterns: frozenset[str] = frozenset()):
-        self.__id = job_id
-        self.__type = job_type
-        self.__state = state
-        self.__name = name
+
+
+class LftpJobStatus(TransferStatus):
+    """LFTP parser fields and the mapping from native commands to transfer semantics."""
+
+    class Type:
+        MIRROR = TransferKind.FOLDER_WORK
+        PGET = TransferKind.SEGMENTED
+        GET = TransferKind.STREAM
+
+    def __init__(
+            self, job_id: int, job_type: TransferKind, state: TransferStatus.State, name: str,
+            flags: str, remote_path: str | None = None, local_path: str | None = None,
+            mirror_exclusion_patterns: frozenset[str] = frozenset(),
+    ):
+        super().__init__(job_id, job_type, state, name, remote_path, local_path)
         self.__flags = flags
-        self.__mirror_exclusion_patterns = mirror_exclusion_patterns
-        self.__remote_path = remote_path.strip() if remote_path is not None else None
-        self.__local_path = local_path.strip() if local_path is not None else None
-        self.__path_pair_id: str | None = None
-        self.__path_pair_name: str | None = None
-        self.__total_transfer_state = LftpJobStatus.TransferState(None, None, None, None, None)
-        # dict of active file transfer states, maps filename to their transfer state
-        # there's no hierarchical info for now
-        self.__active_files_state: dict[str, LftpJobStatus.TransferState] = {}
-        # Parser provenance is deliberately kept on the status record rather
-        # than in a parallel controller cache. It is bounded to fixed enums
-        # and booleans; callers can derive an opaque job correlation lazily
-        # when the diagnostic gate is enabled.
+        self.mirror_exclusion_patterns = mirror_exclusion_patterns
+        self.excluded_paths = _literal_exclusions(mirror_exclusion_patterns)
         self.__record_shape = "none"
-        self.__record_field_presence = {
-            "bytes": False,
-            "percent": False,
-            "speed": False,
-            "eta": False,
-        }
+        self.__record_field_presence: dict[str, bool] = dict.fromkeys(("bytes", "percent", "speed", "eta"), False)
 
-    @property
-    def id(self) -> int: return self.__id
-
-    @property
-    def type(self) -> Type: return self.__type
-
-    @property
-    def state(self) -> "LftpJobStatus.State": return self.__state
-
-    @property
-    def name(self) -> str: return self.__name
-
-    @name.setter
-    def name(self, name: str):
-        if not isinstance(name, str) or not name:
-            raise TypeError
-        self.__name = name
-
-    @property
-    def remote_path(self) -> Optional[str]: return self.__remote_path
-
-    @property
-    def local_path(self) -> Optional[str]: return self.__local_path
-
-    @property
-    def mirror_exclusion_patterns(self) -> frozenset[str]:
-        """Anchored regex arguments on the parser's running mirror row."""
-        return self.__mirror_exclusion_patterns
-
-    @property
-    def path_pair_id(self) -> Optional[str]: return self.__path_pair_id
-
-    @path_pair_id.setter
-    def path_pair_id(self, path_pair_id: Optional[str]):
-        if path_pair_id is not None and type(path_pair_id) != str:
-            raise TypeError
-        self.__path_pair_id = path_pair_id
-
-    @property
-    def path_pair_name(self) -> Optional[str]: return self.__path_pair_name
-
-    @path_pair_name.setter
-    def path_pair_name(self, path_pair_name: Optional[str]):
-        if path_pair_name is not None and type(path_pair_name) != str:
-            raise TypeError
-        self.__path_pair_name = path_pair_name
-
-    @property
-    def file_id(self) -> str:
-        return ModelFile.build_file_id(self.__name, self.__path_pair_id)
-
-    @property
-    def total_transfer_state(self) -> TransferState:
-        return self.__total_transfer_state
-
-    @total_transfer_state.setter
-    def total_transfer_state(self, total_transfer_state: TransferState):
-        if self.__state == LftpJobStatus.State.QUEUED:
-            raise TypeError("Cannot set transfer state on job of type queue")
-        self.__total_transfer_state = total_transfer_state
-
-    def add_active_file_transfer_state(self, filename: str, transfer_state: TransferState):
-        if self.__state == LftpJobStatus.State.QUEUED:
-            raise TypeError("Cannot set transfer state on job of type queue")
-        self.__active_files_state[filename] = transfer_state
-
-    def get_active_file_transfer_states(self) -> List[Tuple[str, TransferState]]:
-        """
-        Returns list of pairs (filename, transfer state)
-        :return:
-        """
-        return list(zip(self.__active_files_state.keys(), self.__active_files_state.values()))
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, LftpJobStatus):
+            return NotImplemented
+        return (super().__eq__(other) and self.__flags == other.__flags
+                and self.mirror_exclusion_patterns == other.mirror_exclusion_patterns)
 
     @property
     def record_shape(self) -> str:
@@ -152,7 +70,7 @@ class LftpJobStatus:
         # consumers should not initialize the breadcrumb machinery.
         from common.breadcrumb_trace import opaque_trace_correlation
         return "lftp-job:{}".format(
-            opaque_trace_correlation("lftp.job.v1|{}|{}".format(self.__id, self.__type.value))
+            opaque_trace_correlation("lftp.job.v1|{}|{}".format(self.id, self.type.value))
         )
 
     def set_record_provenance(
@@ -163,31 +81,10 @@ class LftpJobStatus:
         """Set parser-owned, privacy-safe provenance for one status record."""
         if shape not in {"at", "got", "none"}:
             shape = "none"
-        self.__record_shape = shape
+        self.__record_shape = str(shape)
         self.__record_field_presence = {
             "bytes": bytes_present is True,
             "percent": percent_present is True,
             "speed": speed_present is True,
             "eta": eta_present is True,
         }
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, LftpJobStatus):
-            return NotImplemented
-        ignored = {
-            "_LftpJobStatus__remote_path",
-            "_LftpJobStatus__local_path",
-            "_LftpJobStatus__path_pair_id",
-            "_LftpJobStatus__path_pair_name",
-            "_LftpJobStatus__record_shape",
-            "_LftpJobStatus__record_field_presence",
-        }
-        self_dict = {k: v for k, v in self.__dict__.items() if k not in ignored}
-        other_dict = {k: v for k, v in other.__dict__.items() if k not in ignored}
-        return self_dict == other_dict
-
-    def __str__(self) -> str:
-        return str(self.__dict__)
-
-    def __repr__(self) -> str:
-        return str(self.__dict__)

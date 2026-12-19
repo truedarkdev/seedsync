@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from model.transfer import TransferJob, TransferKind
+from transfer.destination_progress import measure
 from transfer.rclone_backend import RcloneTransferBackend, RcloneTransferError
 from common.exclude_patterns import ExactPathExclusion
 
@@ -52,6 +54,65 @@ class _CompletedProcess:
 
 
 class TestRcloneTransferBackend(unittest.TestCase):
+    def test_measurement_skips_exact_exclusions_and_rejects_sparse_lengths(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "nested").mkdir()
+            Path(root, "nested", "done").write_bytes(b"finished")
+            Path(root, "active").write_bytes(b"new")
+            self.assertEqual(3, measure(root, True, frozenset({"nested/done"})).size)
+            with open(Path(root, "sparse"), "wb") as stream:
+                stream.truncate(1024 * 1024)
+            if hasattr(os.stat(root), "st_blocks"):
+                self.assertIsNone(measure(root, True).size)
+
+
+    @patch("transfer.rclone_backend.shutil.which", return_value="rclone")
+    @patch("transfer.rclone_backend.subprocess.run", return_value=_CompletedProcess())
+    @patch("transfer.rclone_backend.subprocess.Popen", side_effect=_FakePopen)
+    def test_terminal_batch_survives_launch_and_finalize_errors(self, popen, *_):
+        for finalize_error in (False, True):
+            with self.subTest(finalize_error=finalize_error), tempfile.TemporaryDirectory() as root:
+                backend = RcloneTransferBackend("example.test", 22, "user", password="password")
+                self.addCleanup(backend.exit)
+                backend.set_base_local_dir_path(root)
+                backend.use_temp_file = finalize_error
+                popen.side_effect = _FakePopen
+                first = backend.queue("first", False)
+                second = backend.queue("second", False)
+                _FakePopen.instances[-1]._returncode = 0
+                popen.side_effect = PermissionError()
+                # A missing temporary file cannot be finalized. A failed
+                # spawn for the accepted peer cannot hide either result.
+                poll = backend.poll_transfers()
+                self.assertEqual([], poll.statuses)
+                self.assertEqual([(first, "failed" if finalize_error else "succeeded"), (second, "failed")],
+                                 [(exit.identity, exit.outcome) for exit in poll.exits])
+                self.assertFalse(backend.poll_transfers().exits)
+                with self.assertRaises(RcloneTransferError):
+                    backend.raise_pending_error()
+
+    @patch("transfer.rclone_backend.shutil.which", return_value="rclone")
+    @patch("transfer.rclone_backend.subprocess.run", return_value=_CompletedProcess())
+    @patch("transfer.rclone_backend.subprocess.Popen", side_effect=_FakePopen)
+    def test_short_jobs_emit_one_terminal_fact_bound_to_submission(self, *_):
+        with tempfile.TemporaryDirectory() as root:
+            backend = RcloneTransferBackend("example.test", 22, "user", password="password")
+            self.addCleanup(backend.exit)
+            backend.set_base_local_dir_path(root)
+            for outcome in ("failed", "cancelled", "succeeded"):
+                job = backend.queue("item", False)
+                self.assertIsInstance(job, TransferJob)
+                self.assertEqual(job.kind, TransferKind.MEASURED_FILE.value)
+                if outcome == "cancelled":
+                    self.assertTrue(backend.kill("item"))
+                else:
+                    _FakePopen.instances[-1]._returncode = 0 if outcome == "succeeded" else 7
+                poll = backend.poll_transfers()
+                self.assertEqual([], poll.statuses)
+                self.assertTrue(poll.healthy and poll.complete)
+                self.assertEqual([(job, outcome)], [(exit.identity, exit.outcome) for exit in poll.exits])
+                self.assertFalse(backend.poll_transfers().exits)
+
     @patch("transfer.rclone_backend.shutil.which", return_value="rclone")
     @patch("transfer.rclone_backend.subprocess.run", return_value=_CompletedProcess())
     @patch("transfer.rclone_backend.subprocess.Popen", side_effect=_FakePopen)

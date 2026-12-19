@@ -11,7 +11,7 @@ from datetime import datetime
 from itertools import chain
 from typing import TYPE_CHECKING, Callable, ContextManager, Optional, Protocol
 
-from lftp import Lftp
+from transfer.observation import requires_census
 from model import ModelFile
 
 from . import stage_publication
@@ -26,7 +26,7 @@ from .storage_geometry import backing_directory, path_contains, safe_local_candi
 if TYPE_CHECKING:
     from logging import Logger
 
-    from lftp import LftpJobStatus
+    from model.transfer import TransferStatus
     from model import Model
 
     from .child_resume import CensusRoots, ChildResumeOwner
@@ -248,7 +248,7 @@ class CompletionCustody:
     mounts: Callable[[], MountRoots]
     census_roots: Callable[[], CensusRoots]
     busy_ids: CompletionBusy
-    complete_membership: Callable[[list[LftpJobStatus]], bool]
+    complete_membership: Callable[[list[TransferStatus]], bool]
 
     def census_current(self) -> bool:
         statuses = self.status.rows
@@ -257,10 +257,12 @@ class CompletionCustody:
         # An empty same-epoch census remains authoritative while the single
         # backend owner is idle. Dispatch and lifecycle advance retire it.
         idle = self.status.idle_authoritative and statuses == []
+        adopted = getattr(self.status, "adopted", None)
         return (isinstance(statuses, list) and (current or idle) and
+                (adopted is None or adopted.complete) and
                 getattr(self.backend, "last_status_poll_healthy", False) is True and not self.status.retry_active and
                 self.lftp.status_future is None and
-                (not isinstance(self.backend, Lftp) or self.complete_membership(statuses)) and
+                (not requires_census(self.backend) or self.complete_membership(statuses)) and
                 all(status.path_pair_id in self.paths.pairs for status in statuses))
 
     def regular_ownership_clear(self, file: ModelFile) -> bool:
@@ -268,7 +270,7 @@ class CompletionCustody:
         pair_id = file.path_pair_id
         if (file.is_dir or file.full_path != file.name or pair_id is None or pair_id not in self.paths.pairs or
                 self.refresh.requested or self.work.reserved(pair_id) or
-                not isinstance(self.backend, Lftp) or not self.census_current()):
+                not requires_census(self.backend) or not self.census_current()):
             return False
 
         def overlaps_or_unknown(file_id: object) -> bool:

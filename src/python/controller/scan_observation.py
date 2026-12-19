@@ -19,7 +19,7 @@ from common.breadcrumb_trace import safe_lftp_poll_correlation as _safe_lftp_sta
 from common.root_progress_trace import (
     count_bucket,
 )
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 from system import SystemFile
 
@@ -329,7 +329,7 @@ def _sample_pre_poll_active_scan_targets(
             else:
                 incomplete = True
     for status in getattr(getattr(controller, "_lftp_status", None), "rows", ()) or ():
-        if getattr(status, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
+        if getattr(status, "state", None) in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING):
             add_target(getattr(status, "name", None), getattr(status, "path_pair_id", None))
     return targets, incomplete
 

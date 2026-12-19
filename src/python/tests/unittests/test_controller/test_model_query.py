@@ -55,6 +55,9 @@ def test_standing_queue_preserves_distinct_legacy_and_scoped_overrides():
     assert (record["state"], new["state"], parent.state) == ("queued", "default", ModelFile.State.DEFAULT)
     assert (record["transferred_size"], record["display_size_total"], record["display_transferred_size"]) == (None, 17, 6)
     assert (old["transferred_size"], new["transferred_size"]) == (5, None)
+    assert record["view"] == new["view"]
+    assert new["view"]["visible_status"] == "queued"
+    assert (new["view"]["total"], new["view"]["transferred"]) == (17, 6)
     assert record["children"] == [] and new["children"][0]["file_id"] == child.file_id
 
 

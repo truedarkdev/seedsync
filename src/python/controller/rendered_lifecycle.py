@@ -4,7 +4,7 @@ from collections.abc import Callable
 import os
 from typing import Optional
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 from system import SystemFile
 
@@ -33,7 +33,7 @@ class FileLifecycleRows:
     def _candidate_stopped_file_ids(file_id: Optional[str],
                                      remote: Optional[SystemFile] = None,
                                      local: Optional[SystemFile] = None,
-                                     status: Optional[LftpJobStatus] = None) -> set[str]:
+                                     status: Optional[TransferStatus] = None) -> set[str]:
         candidate_ids: set[str] = set()
         if file_id is not None:
             candidate_ids.add(file_id)
@@ -57,8 +57,8 @@ class FileLifecycleRows:
                           file_id: str,
                           remote: Optional[SystemFile] = None,
                           local: Optional[SystemFile] = None,
-                          status: Optional[LftpJobStatus] = None, *, remote_for: SourceLookup, local_for: SourceLookup,
-                          status_for: Callable[[str], LftpJobStatus | None]) -> bool:
+                          status: Optional[TransferStatus] = None, *, remote_for: SourceLookup, local_for: SourceLookup,
+                          status_for: Callable[[str], TransferStatus | None]) -> bool:
         if any(candidate_id in self.stopped for candidate_id in
                self._candidate_stopped_file_ids(file_id, remote, local, status)):
             return True

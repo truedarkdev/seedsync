@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping, Set
 from typing import NamedTuple
 import re
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 from system import SystemFile
 
@@ -99,7 +99,7 @@ class RootRenderer:
             origin = "final"
 
         observation = None
-        if status is not None and status.state == LftpJobStatus.State.RUNNING:
+        if status is not None and status.state == TransferStatus.State.RUNNING:
             observation = LiveTransferObservation(status, status.file_id, read_transfer_state(status.total_transfer_state))
         transfer = choose_transfer(selected, row, observation, collision_coverage)
         row.state = transfer.state

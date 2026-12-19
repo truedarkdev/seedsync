@@ -8,7 +8,8 @@ import posixpath
 from threading import get_ident
 from time import monotonic_ns
 
-from lftp import LftpError, LftpJobStatus
+from lftp import LftpError
+from model.transfer import TransferKind, TransferStatus
 from model import ActiveProgressOverlay, Model, ModelFile
 
 from .lftp_status_intake import LftpStatusState, PositiveStatusRows
@@ -34,7 +35,7 @@ class StopPeerFences:
 
 @dataclass(frozen=True)
 class _AcceptedStatuses:
-    rows: list[LftpJobStatus]
+    rows: list[TransferStatus]
     publication_epoch: int
     accepted_ns: int
 
@@ -77,7 +78,7 @@ def _prepare_stop_peer(authority: StopPeerFences, model, builder, stopped_id, ac
     peer_id, = jobs.keys() - {stopped_id}
     peer = by_id[peer_id]
     stopped = by_id[stopped_id]
-    if not all(row.type is LftpJobStatus.Type.MIRROR and row.state is LftpJobStatus.State.RUNNING
+    if not all(row.type is TransferKind.FOLDER_WORK and row.state is TransferStatus.State.RUNNING
                and (row.id, row.type.value) == jobs[row.file_id] for row in (peer, stopped)):
         return None
     for paths in ((peer.remote_path, stopped.remote_path), (peer.local_path, stopped.local_path)):
@@ -155,8 +156,8 @@ class OrdinaryStopPeerProgress:
             return
         for row, status in zip(evidence.identities, statuses, strict=True):
             transfer = getattr(status, "total_transfer_state", None)
-            if (not isinstance(status, LftpJobStatus) or type(status.id) is not int or status.id < 0
-                    or status.type is not LftpJobStatus.Type.MIRROR or status.state is not LftpJobStatus.State.RUNNING
+            if (not isinstance(status, TransferStatus) or type(status.id) is not int or status.id < 0
+                    or status.type is not TransferKind.FOLDER_WORK or status.state is not TransferStatus.State.RUNNING
                     or type(getattr(transfer, "size_local", None)) is not int or transfer.size_local <= 0
                     or type(getattr(transfer, "percent_local", None)) is not int or transfer.percent_local <= 0
                     or row != (status.file_id, status.path_pair_id, status.remote_path, status.local_path,
@@ -248,7 +249,7 @@ class StopDisplayProgress:
         self.fences, self._native, self._model, self._builder = fences, native, model, builder
         self.witness: OrdinaryStopPeerProgress | None = None
 
-    def accept_status(self, statuses: list[LftpJobStatus] | None) -> None:
+    def accept_status(self, statuses: list[TransferStatus] | None) -> None:
         if not self._native():
             return
         evidence = self.fences.status.positive

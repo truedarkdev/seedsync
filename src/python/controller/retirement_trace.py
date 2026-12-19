@@ -6,7 +6,7 @@ from collections.abc import Container, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 
 from .completion_retirement import CompletionEntry
@@ -20,19 +20,19 @@ class Outcome(Enum):
     PENDING = ("completion_pending_registered", "pending", "lftp_job_finished")
 
 
-def _states(rows: Iterable[LftpJobStatus]) -> dict[str, str]:
+def _states(rows: Iterable[TransferStatus]) -> dict[str, str]:
     result = {}
     for row in rows:
         file_id = getattr(row, "file_id", None)
         if not isinstance(file_id, str):
             continue
         state = getattr(row, "state", None)
-        if state == LftpJobStatus.State.RUNNING:
+        if state == TransferStatus.State.RUNNING:
             label = "running"
-        elif state == LftpJobStatus.State.QUEUED:
+        elif state == TransferStatus.State.QUEUED:
             label = "queued"
         else:
-            label = "other" if isinstance(state, LftpJobStatus.State) else "unknown"
+            label = "other" if isinstance(state, TransferStatus.State) else "unknown"
         if result.setdefault(file_id, label) != label:
             result[file_id] = "mixed"
     return result
@@ -40,7 +40,7 @@ def _states(rows: Iterable[LftpJobStatus]) -> dict[str, str]:
 
 def status_membership(
         previous: Iterable[CompletionEntry], consumed: Iterable[CompletionEntry],
-        raw: Iterable[LftpJobStatus], filtered: Iterable[LftpJobStatus], displayed: Iterable[LftpJobStatus],
+        raw: Iterable[TransferStatus], filtered: Iterable[TransferStatus], displayed: Iterable[TransferStatus],
         pending: Container[str], duplicate_ids: Container[str],
 ) -> dict[str, dict[str, object]]:
     active = {entry[:2] for entry in consumed}
@@ -49,7 +49,7 @@ def status_membership(
         return {}
     raw = tuple(raw)
     running = {row.file_id for row in raw if getattr(row, "file_id", None) in duplicate_ids
-               and row.state == LftpJobStatus.State.RUNNING and (row.name, row.path_pair_id) in active}
+               and row.state == TransferStatus.State.RUNNING and (row.name, row.path_pair_id) in active}
     before, after, visible = _states(raw), _states(filtered), _states(displayed)
     return {
         file_id: {

@@ -5,7 +5,7 @@ from datetime import datetime
 from itertools import chain
 from typing import Iterable, Mapping, Sequence, TYPE_CHECKING
 
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import Model, ModelFile
 
 from .active_progress_publication import status_rows_by_file_id
@@ -32,10 +32,10 @@ class CheckpointRelease:
             file.is_stoppable = False
 
 
-def _replacement_active(rows: Iterable[LftpJobStatus], retired: tuple[int, str]) -> bool:
+def _replacement_active(rows: Iterable[TransferStatus], retired: tuple[int, str]) -> bool:
     # Hidden transport rows still count. Synthetic Queue rows lack a real job identity.
     for row in rows:
-        if getattr(row, "state", None) in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING):
+        if getattr(row, "state", None) in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING):
             job = completion_job_identity((getattr(row, "id", None), getattr(getattr(row, "type", None), "value", None)))
             if job is not None and job != retired:
                 return True
@@ -59,7 +59,7 @@ class CheckpointSources:
 
     def releases(
             self, pending: PendingCompletions, progress: PendingCompletionProgress, retired: Mapping[str, tuple[int, str]],
-            raw: Mapping[str, Sequence[LftpJobStatus]], displayed: Iterable[LftpJobStatus],
+            raw: Mapping[str, Sequence[TransferStatus]], displayed: Iterable[TransferStatus],
     ) -> dict[str, CheckpointRelease]:
         active = visible = None
         releases = {}

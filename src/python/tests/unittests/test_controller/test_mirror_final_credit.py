@@ -9,6 +9,7 @@ from controller.mirror_final_credit import MirrorFinalCredit
 from controller.model_builder import ModelBuilder
 from lftp import LftpJobStatus
 from model import ModelFile
+from model.transfer import TransferCounters, TransferKind, TransferStatus
 from system import SystemFile
 
 
@@ -49,6 +50,25 @@ def _status(pair, paths=(_SELECTED,), *, patterns=None, raw=10, selected=40):
         raw, selected, raw * 100 // selected if raw is not None and selected else None, 1, 1,
     )
     return status
+
+
+def test_measured_folder_adds_verified_excluded_final_once_and_revokes_disproved_credit():
+    remote, local, active = _sources("pair")
+    builder = ModelBuilder()
+    builder.set_remote_files([remote])
+    builder.set_local_files([local])
+    builder.set_active_files([active])
+    for measured, expected in ((10, 60), (None, 60), (None, 60), (0, 50), (25, 75)):
+        row = TransferStatus(7, TransferKind.MEASURED_FOLDER, TransferStatus.State.RUNNING, "release")
+        row.path_pair_id = "pair"
+        row.excluded_paths = frozenset({_SELECTED})
+        row.total_transfer_state = TransferCounters(measured, None, None, None, None)
+        builder.set_lftp_statuses([row])
+        builder.request_rebuild()
+        assert builder.build_model().get_file(row.file_id).transferred_size == expected
+    _, changed, _ = _sources("pair", final_mtime=_MTIME + _SECOND)
+    builder.set_local_files([changed])
+    assert builder.build_model().get_file(row.file_id).transferred_size == 25
 
 
 def test_refresh_credit_uses_detached_witnesses_for_previously_verified_exclusions():

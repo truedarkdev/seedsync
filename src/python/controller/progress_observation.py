@@ -19,7 +19,7 @@ from common.root_progress_trace import (
     scalar_percent,
     speed_bucket,
 )
-from lftp import LftpJobStatus
+from model.transfer import TransferStatus
 from model import ModelFile
 
 from . import poll_trace
@@ -548,7 +548,7 @@ def _record_lftp_status_membership_transition(
                 try:
                     file_id, candidate_job, state = (getattr(status, key, None) for key in ("file_id", "job_correlation", "state"))
                     valid_job = type(candidate_job) is str and candidate_job.startswith("lftp-job:") and len(candidate_job) == 25 and all(c in "0123456789abcdef" for c in candidate_job[9:])
-                    state_name = "queued" if state is LftpJobStatus.State.QUEUED else "running" if state is LftpJobStatus.State.RUNNING else "invalid"
+                    state_name = "queued" if state is TransferStatus.State.QUEUED else "running" if state is TransferStatus.State.RUNNING else "invalid"
                     key = file_id if type(file_id) is str and file_id and valid_job and state_name != "invalid" else None
                 except Exception:
                     candidate_job, valid_job, state_name, key = None, False, "invalid", None
@@ -706,4 +706,4 @@ def _record_root_progress_status(
 
 def details_state_is_active(status: object) -> bool:
     state = getattr(status, "state", None)
-    return state in (LftpJobStatus.State.QUEUED, LftpJobStatus.State.RUNNING)
+    return state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING)
