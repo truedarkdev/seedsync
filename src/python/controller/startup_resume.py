@@ -269,6 +269,7 @@ class StartupRecovery:
     def __init__(self) -> None:
         self._inspected: set[PairId] = set()
         self._awaiting: set[PairId] | None = None
+        self._deferred: set[PairId] = set()
 
     @property
     def complete(self) -> bool:
@@ -280,10 +281,23 @@ class StartupRecovery:
     def pending(self, enabled: Iterable[PairId]) -> set[PairId]:
         return (set(enabled) or {None}) - self._inspected
 
+    def admissions(self, enabled: AbstractSet[str], *, source_arrived: bool) -> set[PairId]:
+        """Retain a named pair's trigger until inspection, never its scan authority."""
+        if self.complete:
+            return set()
+        if source_arrived:
+            scopes = self.pending(enabled)
+            # Legacy admission requires the current drain's remote health.
+            self._deferred = scopes - {None}
+            return scopes
+        return self._deferred.intersection(enabled)
+
     def inspect(self, enabled: Iterable[PairId], roots: Iterable[SystemFile], *,
                 selected: AbstractSet[PairId] | None = None) -> dict[PairId, list[SystemFile]]:
         self._awaiting = self.pending(enabled)
         scopes = self._awaiting if selected is None else self._awaiting.intersection(selected)
+        # A failed listing waits for new evidence rather than spinning on I/O.
+        self._deferred.difference_update(scopes)
         return _startup_roots_by_pair(roots, scopes) if scopes else {}
 
     def finish(self, scopes: AbstractSet[PairId]) -> None:
@@ -599,6 +613,9 @@ class StartupStageReads:
     def __bool__(self) -> bool:
         return bool(self._work)
 
+    def requested(self, pair_id: PairId) -> bool:
+        return pair_id in self._work
+
     def request(self, pair_id: PairId, binding: StartupStageBinding) -> None:
         if self._closed:
             return
@@ -679,7 +696,10 @@ class StartupStageReads:
                 del self._work[pair_id]
                 continue
             # Local scan churn can postpone adoption without restarting the read.
-            if not current.eligible or current.local_token != work.requested.local_token:
+            if not current.eligible:
+                continue
+            if current.local_token != work.requested.local_token:
+                del self._work[pair_id]
                 continue
             if reading is not None and reading[0] == current and reading[0].saved_folders <= current.saved_folders:
                 del self._work[pair_id]

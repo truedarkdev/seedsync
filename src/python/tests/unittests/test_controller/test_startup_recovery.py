@@ -1,4 +1,6 @@
 from collections import Counter
+from types import SimpleNamespace
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -10,6 +12,7 @@ from controller.startup_resume import (
     recover_startup_scope, safe_recovery_staging_entry,
 )
 from model import ModelFile
+from model.transfer import TransferCounters, TransferKind, TransferStatus
 from system import SystemFile
 
 
@@ -110,3 +113,189 @@ def test_startup_scope_keeps_saved_folder_stop_and_transfer_ownership_exact(tmp_
         StartupCheckpointDecision.ADMIT: 1, StartupCheckpointDecision.STOPPED: 1,
         StartupCheckpointDecision.OWNED: 1, StartupCheckpointDecision.SKIP: 1,
     }
+
+
+@pytest.fixture
+def saved_pairs(tmp_path):
+    from lftp import Lftp
+    from controller.scan.local_scanner import LocalScanner
+    from controller.scan.multi_path_scanner import MultiPathLocalScanner
+    from controller.scan.scanner_process import ScannerProcess
+    from .test_private_copy_controller_isolation import _fixture_controller
+
+    controller = _fixture_controller(tmp_path)
+    updater = controller._Controller__updater
+    builder = controller._Controller__model_builder
+    pairs, stages, local, remote = {}, {}, [], []
+    for key in ("first", "second"):
+        final, stage, source = (tmp_path / key / side for side in ("final", "stage", "remote"))
+        for directory in (final, stage, source):
+            (directory / "same").mkdir(parents=True)
+        (source / "same" / "leaf").write_bytes(b"payload")
+        (stage / "same" / "leaf.lftp").write_bytes(b"pa")
+        pairs[key] = PathPair(str(source), str(final), name=key, id=key)
+        stages[key] = str(stage)
+        local.append(LocalScanner(str(final), False, staging_path=str(stage), path_pair_id=key))
+        remote.append(LocalScanner(str(source), False, path_pair_id=key))
+    controller._Controller__path_pairs_by_id = pairs
+    controller._Controller__path_pair_staging_paths = stages
+    cfg = controller._Controller__context.config.lftp
+    cfg.use_temp_file = True
+    cfg.num_max_connections_per_dir_file = 1
+    cfg.protocol, cfg.remote_address, cfg.remote_port, cfg.remote_username = "sftp", "test", 22, "test"
+    controller._Controller__context.config.general.exclude_patterns = ""
+    controller._Controller__explicit_staging_path_configured = True
+    backend = controller._Controller__lftp = Mock(spec=Lftp)
+    backend.last_status_poll_healthy = True
+    backend._status_with_private_census.return_value = ([], True, True)
+    backend.status.return_value = []
+    scans = [ScannerProcess(MultiPathLocalScanner(group), 0, False) for group in (local, remote)]
+    controller._Controller__local_scan_process, controller._Controller__remote_scan_process = scans
+    try:
+        # Seed production accumulators and model with one real completed scan of both pairs.
+        for scanner in scans:
+            scanner.run_loop()
+        updater.update()
+        for key in pairs:
+            assert controller.scans.reconciled(key)
+            file_id = ModelFile.build_file_id("same", key)
+            assert builder.get_remote_source_root(file_id).size == 7
+            identity = controller._folder_resume().identity(controller._Controller__model.get_file(file_id))
+            assert identity is not None
+            controller._Controller__persist.folder_resume_intents[file_id] = identity
+        controller._startup_recovery = StartupRecovery()
+        yield controller, scans
+    finally:
+        controller.exit()
+        for scanner in scans:
+            scanner.close_queues()
+
+
+@pytest.mark.parametrize("wait", ["unknown", "binding", "superseded"])
+def test_pair_recovery_rechecks_deferred_admission_without_another_scan(saved_pairs, monkeypatch, wait):
+    """A missing wakeup cannot bypass the current pair generation or drop valid work."""
+    controller, scans = saved_pairs
+    updater = controller._Controller__updater
+    builder = controller._Controller__model_builder
+    pairs = controller._Controller__path_pairs_by_id
+    recovery = controller._startup_recovery
+    enqueued = []
+    monkeypatch.setattr(controller, "queue_command", enqueued.append)
+    if wait == "unknown":
+        builder.set_unknown_local_path_pair_ids({"second"})
+    wave = SimpleNamespace(drain=SimpleNamespace(local=None, remote=SimpleNamespace(failed=False)))
+    updater._recover_startup(wave, set(pairs), None, builder)
+    if wait == "binding":
+        # The authority changed after the request but before starting the I/O.
+        with monkeypatch.context() as context:
+            context.setattr(controller._path_pair_refresh, "requested", True)
+            updater._ModelUpdater__advance_startup_stage_reads()
+    if wait == "superseded":
+        with scans[1].root_scan_admission_lock:
+            scans[1]._ScannerProcess__admit_scan_generation_locked({"second"})
+    if wait == "unknown":
+        builder.set_unknown_local_path_pair_ids(set())
+    # No new scanner result arrives. Each turn must use current pair authority.
+    deadline = time.monotonic() + 1
+    while not recovery.complete and time.monotonic() < deadline:
+        updater.update()
+        if wait == "superseded" and recovery.recovered("first"):
+            break
+        time.sleep(0.005)
+    for _ in range(2):
+        updater.update()
+    expected = {"first"} if wait == "superseded" else set(pairs)
+    assert sorted(command.filename for command in enqueued) == sorted(
+        ModelFile.build_file_id("same", key) for key in expected)
+    assert all(command.origin == "startup_recovery" for command in enqueued)
+    assert recovery.pending(pairs) == set(pairs) - expected
+
+
+def test_second_saved_folder_reaches_engine_while_first_is_still_running(saved_pairs):
+    """A two-slot engine can start both resumed folders with no further scan or completion."""
+    controller, _ = saved_pairs
+    backend = controller._Controller__lftp
+    updater = controller._Controller__updater
+    builder = controller._Controller__model_builder
+    pairs = controller._Controller__path_pairs_by_id
+    running = {}
+
+    def start(name, is_dir, remote_base_dir_path, **_):
+        assert is_dir and len(running) < 2
+        pair = next(key for key, cfg in pairs.items() if cfg.remote_path == remote_base_dir_path)
+        row = TransferStatus(len(running) + 1, TransferKind.FOLDER_WORK, TransferStatus.State.RUNNING, name)
+        row.path_pair_id = pair
+        row.total_transfer_state = TransferCounters(3, 7, 42, 1, 4)
+        running[pair] = row
+        return True
+
+    backend.queue.side_effect = start
+    backend._status_with_private_census.side_effect = lambda **_: (list(running.values()), True, True)
+    builder.set_unknown_local_path_pair_ids({"second"})
+    wave = SimpleNamespace(drain=SimpleNamespace(local=None, remote=SimpleNamespace(failed=False)))
+    updater._recover_startup(wave, set(pairs), None, builder)
+
+    def settle(count):
+        deadline = time.monotonic() + 2
+        while len(running) < count and time.monotonic() < deadline:
+            controller.runtime_turn.run()
+            time.sleep(0.005)
+
+    settle(1)
+    assert set(running) == {"first"}
+    builder.set_unknown_local_path_pair_ids(set())
+    settle(2)
+    assert set(running) == set(pairs)
+    assert backend.queue.call_count == 2
+    assert controller._startup_recovery.complete
+
+
+def test_admission_recheck_stops_at_inspection_and_never_uses_legacy_health_from_an_old_turn():
+    recovery = StartupRecovery()
+    enabled = {"ready", "waiting"}
+    assert recovery.admissions(enabled, source_arrived=False) == set()
+    assert recovery.admissions(enabled, source_arrived=True) == enabled
+    assert recovery.admissions({"ready"}, source_arrived=False) == {"ready"}
+    # Even on a failed listing, wait for a new scan before performing more I/O.
+    recovery.inspect(enabled, (), selected={"ready"})
+    assert recovery.admissions(enabled, source_arrived=False) == {"waiting"}
+    assert recovery.admissions(enabled, source_arrived=True) == enabled
+    assert recovery.admissions(set(), source_arrived=True) == {None}
+    assert recovery.admissions(set(), source_arrived=False) == set()
+
+
+@pytest.mark.parametrize("targeted_remote", [False, True])
+def test_coalesced_final_scan_chunks_do_not_narrow_startup_recovery(saved_pairs, monkeypatch, targeted_remote):
+    from controller import candidate_diff
+
+    controller, (local, remote) = saved_pairs
+    updater = controller._Controller__updater
+    builder = controller._Controller__model_builder
+    pairs = controller._Controller__path_pairs_by_id
+    expected = {ModelFile.build_file_id("same", key) for key in pairs}
+    seen = []
+    enqueued = []
+    completed = candidate_diff.completed_scopes
+
+    def observe(enabled, *scans):
+        covered = completed(enabled, *scans)
+        seen.append((set(enabled), set(covered)))
+        return covered
+
+    monkeypatch.setattr(candidate_diff, "completed_scopes", observe)
+    monkeypatch.setattr(controller, "queue_command", enqueued.append)
+    local.force_scan("first")
+    local.run_loop()
+    if targeted_remote:
+        remote.force_scan("second")
+    remote.run_loop()
+    builder.request_rebuild()
+    updater.update()
+    assert seen == [(set(pairs), set() if targeted_remote else {"first"})]
+    assert all(controller.scans.reconciled(key) for key in pairs)
+    deadline = time.monotonic() + 1
+    while not controller._startup_recovery.complete and time.monotonic() < deadline:
+        updater.update()
+        time.sleep(0.005)
+    assert sorted(command.filename for command in enqueued) == sorted(expected)
+    assert controller._startup_recovery.complete

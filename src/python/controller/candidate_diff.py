@@ -270,13 +270,13 @@ def release_retired(moves: CandidateMoves, evict_snapshots: Callable) -> None:
             release.clear_live_progress()
 
 
-def reconcile_history(moves: CandidateMoves) -> set[str]:
+def reconcile_history(moves: CandidateMoves) -> None:
     candidate = moves.candidate
     controller = moves.controller
-    enabled_path_pair_ids = candidate.evidence.enabled
     archive_trace = moves.archive_trace
     if candidate.evidence.healthy:
-        enabled_path_pair_ids = completed_scopes(
+        # Only marker removal needs both scan chunks to cover the same pair.
+        marker_scopes = completed_scopes(
             set(getattr(controller, "_Controller__path_pairs_by_id", {})),
             candidate.scan_wave.drain.remote, candidate.scan_wave.drain.local,
         )
@@ -285,7 +285,7 @@ def reconcile_history(moves: CandidateMoves) -> set[str]:
         ), _ModelUpdateDurationSpan(
             candidate.diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
         ):
-            history = CompletionHistory.reconcile(candidate.new_model, moves.markers, enabled_path_pair_ids)
+            history = CompletionHistory.reconcile(candidate.new_model, moves.markers, marker_scopes)
             history.apply(moves.markers, candidate.model_builder)
             if history.final or history.downloaded:
                 final_projection(controller, "sync_markers", "_sync_final_move_succeeded_files_to_model")()
@@ -294,12 +294,11 @@ def reconcile_history(moves: CandidateMoves) -> set[str]:
                     archive_trace.markers_removed("extracted_marker_removed", history.deleted)
                 if history.downloaded:
                     archive_trace.markers_removed("downloaded_marker_removed", history.downloaded)
-    return enabled_path_pair_ids
 
 
 def publish_candidate(candidate: CandidatePublication, observation: RenderObservation, evict_snapshots: Callable,
                       trace: CompletionTrace, archive_trace: ArchiveTrace | None,
-                      tracing: bool, warnings: bool) -> set[str]:
+                      tracing: bool, warnings: bool) -> None:
     """Apply one ordered diff. A failed candidate never becomes the next baseline."""
     controller = candidate.folders.controller
     diagnostics = candidate.diagnostics
@@ -331,7 +330,7 @@ def publish_candidate(candidate: CandidatePublication, observation: RenderObserv
         moves.settle_pending()
         if model_diff:
             controller._auto_purge.observe(model_diff, controller._Controller__should_auto_purge_local_file)
-        enabled = reconcile_history(moves)
+        reconcile_history(moves)
     observation.capture(candidate)
     # Commit candidate authority before later external queues/status
     # work, so an unrelated post-lifecycle failure cannot strand the
@@ -348,7 +347,6 @@ def publish_candidate(candidate: CandidatePublication, observation: RenderObserv
                 staged_pair_count=1,
             )
             model_builder.request_rebuild()
-    return enabled
 
 
 def finish_adoption(candidate: CandidatePublication | None, sources: SourceUpdate,

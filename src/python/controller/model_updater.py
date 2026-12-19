@@ -1992,9 +1992,11 @@ class ModelUpdater:
         controller = self._controller
         remote_scan_failed = bool(getattr(scan_wave.drain.remote, "failed", False))
         startup_recovery_gates = None
-        if (scan_wave.drain.local is not None or scan_wave.drain.remote is not None) \
-                and not controller._startup_recovery.complete:
-            unrecovered_scopes = controller._startup_recovery.pending(enabled_path_pair_ids)
+        source_arrived = scan_wave.drain.local is not None or scan_wave.drain.remote is not None
+        unrecovered_scopes = controller._startup_recovery.admissions(
+            enabled_path_pair_ids, source_arrived=source_arrived,
+        )
+        if unrecovered_scopes:
             is_path_pair_reconciled = getattr(getattr(controller, "scans", None), "reconciled", None)
 
             def recovery_scope_gate(pair_id: Optional[str]) -> tuple[str, tuple[ScanToken | None, ScanToken | None] | None]:
@@ -2015,6 +2017,8 @@ class ModelUpdater:
             recovery_scopes = {}
             startup_recovery_gates = Counter()
             for pair_id in unrecovered_scopes:
+                if not source_arrived and self.startup_stage_reads.requested(pair_id):
+                    continue
                 gate, tokens = recovery_scope_gate(pair_id)
                 if gate == "pair_reconciliation" and self.__request_startup_local_refresh(pair_id, model_builder):
                     gate = "local_refresh_requested"
@@ -2142,7 +2146,6 @@ class ModelUpdater:
         self._apply_worker_results(scan_wave, transfer, auxiliary)
 
         evidence = self._prepare_rebuild(scan_wave, transfer, pending_completion_ids, stage_timer)
-        enabled_path_pair_ids = evidence.enabled
         choice = select_render(folders, model_builder, scan_wave, transfer, sources, evidence, self.completion_trace)
 
         pending = PendingObservation.begin(controller, scan_wave, choice, evidence, transfer, self.completion_trace)
@@ -2157,7 +2160,7 @@ class ModelUpdater:
             candidate = CandidatePublication.render(
                 folders, model_builder, choice, transfer, scan_wave, evidence, self.__publication_retry,
             )
-            enabled_path_pair_ids = publish_candidate(
+            publish_candidate(
                 candidate, observation, self._evict_recent_completion_snapshots,
                 self.completion_trace, self.__archive_trace, tracing, warnings,
             )
@@ -2168,7 +2171,8 @@ class ModelUpdater:
             folders, model_builder, scan_wave, sources, choice, self.__remote_refresh_overlay,
             self._REMOTE_OVERLAY_RECHECK_SECONDS, self.__local_addition_render, transfer, evidence,
         )
-        recovery = self._recover_startup(scan_wave, enabled_path_pair_ids, evidence, model_builder)
+        # Recovery checks each enabled pair's standing, current scan tokens.
+        recovery = self._recover_startup(scan_wave, evidence.enabled, evidence, model_builder)
         publish_scan(folders, model_builder, scan_wave, sources, choice, transfer, authority,
                      recovery, self.__scan_publication_trace, self.__progress_lineage_correlation,
                      local_inventory_revision_before)
