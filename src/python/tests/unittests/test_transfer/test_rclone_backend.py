@@ -1,6 +1,9 @@
 # Copyright 2026, SeedSync Contributors, All rights reserved.
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -49,6 +52,64 @@ class _CompletedProcess:
 
 
 class TestRcloneTransferBackend(unittest.TestCase):
+    @patch("transfer.rclone_backend.shutil.which", return_value="rclone")
+    @patch("transfer.rclone_backend.subprocess.run", return_value=_CompletedProcess())
+    @patch("transfer.rclone_backend.subprocess.Popen", side_effect=_FakePopen)
+    def test_missing_and_failed_samples_do_not_invent_zero_or_a_rate(self, *_):
+        with tempfile.TemporaryDirectory() as root:
+            backend = RcloneTransferBackend("example.test", 22, "user", password="password")
+            self.addCleanup(backend.exit)
+            backend.set_base_local_dir_path(root)
+            backend.queue("item", False)
+            item = Path(root, "item")
+            self.assertIsNone(backend.status()[0].total_transfer_state.size_local)
+            item.touch()
+            measured = backend.status()[0].total_transfer_state
+            self.assertEqual(0, measured.size_local)
+            self.assertIsNone(measured.speed)
+            with patch("os.stat", side_effect=PermissionError()):
+                self.assertIsNone(backend.status()[0].total_transfer_state.size_local)
+            item.write_bytes(b"partial")
+            recovered = backend.status()[0].total_transfer_state
+            self.assertEqual(7, recovered.size_local)
+            self.assertIsNone(recovered.speed)
+
+    @patch("transfer.rclone_backend.shutil.which", return_value="rclone")
+    @patch("transfer.rclone_backend.subprocess.run", return_value=_CompletedProcess())
+    @patch("transfer.rclone_backend.subprocess.Popen", side_effect=_FakePopen)
+    def test_blocked_folder_measurement_leaves_queue_status_and_stop_available(self, *_):
+        entered, release = Event(), Event()
+        original = os.scandir
+
+        def held(path):
+            if path == folder:
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError("directory walk blocked caller")
+            return original(path)
+
+        with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(max_workers=1) as pool:
+            folder = os.path.join(root, "folder")
+            os.mkdir(folder)
+            Path(root, "item").write_bytes(b"data")
+            backend = RcloneTransferBackend("example.test", 22, "user", password="password")
+            backend.num_parallel_jobs = 2
+            backend.set_base_local_dir_path(root)
+            self.addCleanup(backend.exit)
+            with patch("os.scandir", side_effect=held):
+                try:
+                    pool.submit(backend.queue, "folder", True).result(timeout=2)
+                    pool.submit(backend.status).result(timeout=2)
+                    self.assertTrue(entered.wait(2))
+                    pool.submit(backend.queue, "item", False).result(timeout=2)
+                    rows = {r.name: r for r in pool.submit(backend.status).result(timeout=2)}
+                    self.assertEqual(4, rows["item"].total_transfer_state.size_local)
+                    self.assertIsNone(rows["folder"].total_transfer_state.size_local)
+                    self.assertTrue(pool.submit(backend.kill, "folder").result(timeout=2))
+                finally:
+                    release.set()
+            self.assertEqual(["item"], [r.name for r in backend.status()])
+
     def setUp(self):
         _FakePopen.instances = []
 

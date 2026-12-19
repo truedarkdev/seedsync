@@ -9,8 +9,8 @@ import shutil
 import subprocess
 import tempfile
 import threading
-import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Deque, Dict, Iterable, List, Optional, Protocol
 
@@ -18,6 +18,8 @@ from common import AppError, Constants
 from common.exclude_patterns import ExactPathExclusion, partition_transfer_exclusions
 from common.redaction import redact_sensitive_text
 from lftp import LftpJobStatus
+
+from .destination_progress import DestinationProgress, Measurement, measure
 
 
 class RcloneTransferError(AppError):
@@ -37,12 +39,6 @@ class _PathPair(Protocol):
 
 
 @dataclass
-class _TransferSample:
-    size_local: int = 0
-    observed_at: float = field(default_factory=time.monotonic)
-
-
-@dataclass
 class _RcloneJob:
     job_id: int
     name: str
@@ -57,7 +53,7 @@ class _RcloneJob:
     exact_exclude_paths: Iterable[ExactPathExclusion]
     process: Optional[subprocess.Popen[str]] = None
     cancel_requested: bool = False
-    sample: _TransferSample = field(default_factory=_TransferSample)
+    progress: DestinationProgress = field(default_factory=DestinationProgress)
 
 
 class RcloneTransferBackend:
@@ -85,6 +81,7 @@ class RcloneTransferBackend:
         self.__running_jobs: Dict[int, _RcloneJob] = {}
         self.__next_job_id = 1
         self.__lock = threading.RLock()
+        self.__measurements = ThreadPoolExecutor(thread_name_prefix="rclone-progress")
         self.__pending_error: Optional[str] = None
         self.__temp_dir_obj = tempfile.TemporaryDirectory(prefix="seedsync-rclone-")
         self.__config_path = os.path.join(self.__temp_dir_obj.name, "rclone.conf")
@@ -278,11 +275,21 @@ class RcloneTransferBackend:
     def status(self) -> List[LftpJobStatus]:
         with self.__lock:
             self.__reap_finished_jobs()
-            statuses: List[LftpJobStatus] = []
-            for job in self.__pending_jobs:
-                statuses.append(self.__build_status(job, LftpJobStatus.State.QUEUED))
+            files = [
+                (job.job_id, job.destination_path) for job in self.__running_jobs.values()
+                if not job.is_dir and not job.cancel_requested
+            ]
+
+        # A slow stat must not hold up Queue or Stop. Job IDs are never reused
+        # on this backend, so a replacement cannot inherit an old measurement.
+        samples = {key: measure(path, False) for key, path in files}
+        with self.__lock:
+            statuses = [self.__build_status(job, LftpJobStatus.State.QUEUED) for job in self.__pending_jobs]
             for job in self.__running_jobs.values():
-                statuses.append(self.__build_status(job, LftpJobStatus.State.RUNNING))
+                sample = None if job.cancel_requested else samples.get(job.job_id)
+                if job.is_dir and not job.cancel_requested:
+                    sample = job.progress.folder_sample(self.__measurements, job.destination_path)
+                statuses.append(self.__build_status(job, LftpJobStatus.State.RUNNING, sample))
             return statuses
 
     def kill_all(self):
@@ -296,6 +303,7 @@ class RcloneTransferBackend:
 
     def exit(self):
         self.kill_all()
+        self.__measurements.shutdown(wait=False, cancel_futures=True)
         self.__temp_dir_obj.cleanup()
 
     def __resolve_path_pair(self, remote_base: str, local_base: str) -> tuple[Optional[str], Optional[str]]:
@@ -304,7 +312,9 @@ class RcloneTransferBackend:
                 return pair_id, pair["name"]
         return None, None
 
-    def __build_status(self, job: _RcloneJob, state: LftpJobStatus.State) -> LftpJobStatus:
+    def __build_status(
+            self, job: _RcloneJob, state: LftpJobStatus.State, sample: Measurement | None = None,
+    ) -> LftpJobStatus:
         status = LftpJobStatus(
             job.job_id,
             LftpJobStatus.Type.MIRROR if job.is_dir else LftpJobStatus.Type.PGET,
@@ -317,21 +327,7 @@ class RcloneTransferBackend:
         status.path_pair_id = job.path_pair_id
         status.path_pair_name = job.path_pair_name
         if state == LftpJobStatus.State.RUNNING:
-            size_local = self.__measure_local_size(job.destination_path)
-            now = time.monotonic()
-            speed = None
-            elapsed = now - job.sample.observed_at
-            if elapsed > 0 and size_local >= job.sample.size_local:
-                delta = size_local - job.sample.size_local
-                speed = int(delta / elapsed) if delta > 0 else 0
-            job.sample = _TransferSample(size_local=size_local, observed_at=now)
-            status.total_transfer_state = LftpJobStatus.TransferState(
-                size_local,
-                None,
-                None,
-                speed,
-                None,
-            )
+            status.total_transfer_state = job.progress.counters(sample)
         return status
 
     def __job_matches(
@@ -376,10 +372,6 @@ class RcloneTransferBackend:
                     )
                 except FileNotFoundError as exc:
                     raise RcloneTransferError(self._MISSING_EXECUTABLE_MESSAGE) from exc
-                job.sample = _TransferSample(
-                    size_local=self.__measure_local_size(job.destination_path),
-                    observed_at=time.monotonic(),
-                )
                 self.__running_jobs[job.job_id] = job
 
     def __reap_finished_jobs(self, force: bool = False):
@@ -401,7 +393,9 @@ class RcloneTransferBackend:
                 self.__pending_error = self.__sanitize_error_output(error_output)
             finished_job_ids.append(job_id)
         for job_id in finished_job_ids:
-            self.__running_jobs.pop(job_id, None)
+            finished = self.__running_jobs.pop(job_id)
+            if finished.progress.pending is not None:
+                finished.progress.pending.cancel()
         if finished_job_ids:
             self.__start_jobs_if_capacity()
 
@@ -511,22 +505,3 @@ class RcloneTransferBackend:
         if isinstance(temp_dir_path, str) and temp_dir_path:
             sanitized_message = sanitized_message.replace(temp_dir_path, "<rclone-tempdir>")
         return sanitized_message
-
-    @staticmethod
-    def __measure_local_size(path: str) -> int:
-        if os.path.isfile(path):
-            try:
-                return os.path.getsize(path)
-            except OSError:
-                return 0
-        if os.path.isdir(path):
-            total_size = 0
-            for root, _, files in os.walk(path):
-                for file_name in files:
-                    file_path = os.path.join(root, file_name)
-                    try:
-                        total_size += os.path.getsize(file_path)
-                    except OSError:
-                        continue
-            return total_size
-        return 0
