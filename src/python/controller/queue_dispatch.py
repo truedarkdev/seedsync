@@ -75,8 +75,7 @@ class ResumeMeasurement:
         except OSError:
             return None
         excluded = {item.relative_path for item in self.authority.exclusions[1]}
-        size = sum(size for path, size in self.stage.bytes_by_path if path not in excluded)
-        return FolderResumeProgress(binding.source, identity[0], size, None, 0)
+        return self.stage.progress(binding.source, identity[0], excluded, None, 0)
 
 
 class QueueReservation(Enum):
@@ -468,10 +467,9 @@ class QueueLaunch:
             globs, exact = partition_transfer_exclusions(self.exclude_patterns)
             if not globs:
                 excluded = {entry.relative_path for entry in exact}
-                stage_bytes = sum(size for path, size in resume.stage.bytes_by_path if path not in excluded)
                 final = self.startup_final
-                dispatch.startup_folder_progress = FolderResumeProgress(
-                    resume.request.source.source, resume.request.saved_identity[0], stage_bytes, local_source(),
+                dispatch.startup_folder_progress = resume.stage.progress(
+                    resume.request.source.source, resume.request.saved_identity[0], excluded, local_source(),
                     final.byte_count if final is not None and excluded == set(final.paths) else 0,
                 )
         submission, error = self.submit_to_backend()

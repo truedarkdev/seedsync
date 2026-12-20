@@ -51,6 +51,7 @@ class PendingQueueProgress:
             source,
             resume.fingerprint,
             resume.stage_bytes,
+            counted_stage_bytes=resume.counted_stage_bytes,
             queued_final_bytes=progress.final_bytes if progress is not None else 0,
         )
 

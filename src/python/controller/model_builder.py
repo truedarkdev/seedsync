@@ -2040,7 +2040,7 @@ class ModelBuilder:
             source, remote, local, previous, status.id, status.type,
             self.__fresh_checkpoint_bytes(file_id, remote, local) if source.size_local == 0 else 0,
             self.__running_mirror_final_bytes(file_id, remote, status),
-            resumed_bytes=resumed_bytes,
+            resumed_bytes=resumed_bytes, counted_stage_bytes=resumed.counted_stage_bytes if resumed else 0,
         )
         if (resumed_bytes and resumed is not None and resumed.queued_final_bytes and not resumed.positive_counter_seen
                 and source.size_local in (None, 0) and file_id not in self.__cached_staging_collision_coverage):
@@ -2277,10 +2277,13 @@ class ModelBuilder:
         )
 
     def set_startup_folder_progress(
-            self, file_id: str, source: SystemFile, fingerprint: str, stage_bytes: int, *, queued_final_bytes: int = 0,
+            self, file_id: str, source: SystemFile, fingerprint: str, stage_bytes: int, *,
+            queued_final_bytes: int = 0, counted_stage_bytes: int = 0,
     ) -> None:
-        if self.__startup_progress.install(file_id, source, fingerprint, stage_bytes, queued_final_bytes=queued_final_bytes,
-                                           current=self.__remote_file(file_id), stopped=file_id in self.__lifecycle.stopped):
+        if self.__startup_progress.install(
+                file_id, source, fingerprint, stage_bytes, queued_final_bytes=queued_final_bytes,
+                current=self.__remote_file(file_id), stopped=file_id in self.__lifecycle.stopped,
+                counted_stage_bytes=counted_stage_bytes):
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES, {file_id})
 
     def has_startup_folder_final_progress(self) -> bool:

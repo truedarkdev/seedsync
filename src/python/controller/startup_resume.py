@@ -104,6 +104,19 @@ def _stage_entry_identity(info: os.stat_result) -> tuple[int, ...]:
 class FolderStageProof:
     entries: tuple[tuple[str, tuple[int, ...] | None], ...]
     bytes_by_path: tuple[tuple[str, int], ...]
+    counted_paths: frozenset[str] = frozenset()
+
+    def progress(
+            self, source: SystemFile, fingerprint: str, excluded: set[str], local: SystemFile | None, final_bytes: int,
+    ) -> FolderResumeProgress:
+        """A segmented counter includes its checkpoint. A stream counts only new bytes."""
+        staged = counted = 0
+        for path, size in self.bytes_by_path:
+            if path not in excluded:
+                staged += size
+                if path in self.counted_paths:
+                    counted += size
+        return FolderResumeProgress(source, fingerprint, staged, local, final_bytes, counted)
 
     def is_current(self) -> bool:
         for path, expected in self.entries:
@@ -142,6 +155,7 @@ def verify_folder_stage(stage: str, source: SystemFile, single_stream_temp: bool
     suffix = Constants.LFTP_TEMP_FILE_SUFFIX
     status_suffix = ".lftp-pget-status"
     retained_bytes: dict[str, int] = {}
+    counted_paths: set[str] = set()
     entries = {stage: _stage_entry_identity(root)}
     for directory, directories, filenames in os.walk(stage, onerror=propagate, followlinks=False):
         parent = os.path.relpath(directory, stage).replace(os.sep, "/")
@@ -198,6 +212,7 @@ def verify_folder_stage(stage: str, source: SystemFile, single_stream_temp: bool
                         (status.base_segment_overrun and payload_info.st_size != status.total_size):
                     return None
                 retained_bytes[relative_payload] = status.covered_size
+                counted_paths.add(relative_payload)
             elif name + status_suffix in filename_set:
                 # The checkpoint's own entry verifies the exact payload.
                 if relative + status_suffix in remote:
@@ -225,7 +240,7 @@ def verify_folder_stage(stage: str, source: SystemFile, single_stream_temp: bool
                         local.st_mtime_ns // 1_000_000_000 != remote_payload.mtime_ns // 1_000_000_000:
                     return None
                 retained_bytes[relative] = remote_payload.size
-    return FolderStageProof(tuple(entries.items()), tuple(retained_bytes.items()))
+    return FolderStageProof(tuple(entries.items()), tuple(retained_bytes.items()), frozenset(counted_paths))
 
 
 @dataclass(frozen=True)
@@ -400,6 +415,7 @@ class FolderResumeProgress:
     stage_bytes: int
     local: SystemFile | None = field(repr=False)
     final_bytes: int
+    counted_stage_bytes: int = 0
 
 
 @dataclass(frozen=True)

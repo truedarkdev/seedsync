@@ -7,7 +7,6 @@ import pytest
 
 from common.exclude_patterns import ExactPathExclusion
 from controller.command import Command
-from controller.controller import Controller
 from controller.controller_persist import ControllerPersist, FolderIntentWrite
 from controller.final_leaf_inventory import FinalLeafInventory
 from controller.folder_write_lifecycle import FolderWriteResult
@@ -317,7 +316,8 @@ def test_saved_folder_coverage_is_bound_before_submission_and_counts_only_admitt
     remote, local = SystemFile("folder", 24, True), SystemFile("folder", 15, True)
     binding = SavedFolderSource(launch.file.file_id, "folder", remote, "/remote", "/stage", "/final", (), "", False)
     request = SavedFolderRequest(binding, "pair-a", ("source-digest", "binding"), ("local",), 1, 0)
-    proof = SavedFolderProof(request, (), FolderStageProof((), (("arrived", 7), ("placed", 4))))
+    stage = FolderStageProof((), (("arrived", 7), ("placed", 4)), frozenset({"arrived", "placed"}))
+    proof = SavedFolderProof(request, (), stage)
     launch = replace(launch, admission=replace(launch.admission, folder_resume_progress=proof),
                      exclude_patterns=[ExactPathExclusion("placed")],
                      startup_final=FinalLeafInventory(("placed",), 8))
@@ -326,6 +326,7 @@ def test_saved_folder_coverage_is_bound_before_submission_and_counts_only_admitt
         progress = launch.dispatch.startup_folder_progress
         assert progress is not None
         assert (progress.stage_bytes, progress.final_bytes, progress.local) == (7, 8, local)
+        assert progress.counted_stage_bytes == 7
         return True
 
     send.side_effect = sent

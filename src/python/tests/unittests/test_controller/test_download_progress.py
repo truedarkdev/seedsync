@@ -631,3 +631,71 @@ def test_admitted_saved_folder_starts_verification_before_the_next_turn():
     assert completed is command
     assert result.proof is request.read.return_value
     reads.close()
+
+
+@pytest.mark.parametrize("with_map", [False, True])
+def test_checkpoint_coverage_overlaps_only_segmented_mirror_counters(tmp_path, with_map):
+    from unittest.mock import Mock
+
+    from controller.command import Command
+    from controller.pending_queue_progress import PendingQueueProgress
+    from controller.queue_admission import QueueCollisionObservation, QueueSubmission, QueueTransportAdmission
+    from controller.queue_dispatch import QueueLaunch, QueueTransfer
+    from controller.queue_dispatch_registry import QueueDispatchRegistry
+    from controller.startup_resume import (
+        FileResumePermission, SavedFolderProof, SavedFolderRequest, SavedFolderSource, verify_folder_stage,
+    )
+
+    root = item_folder()
+    partial = tmp_path / "leaf.lftp"
+    if with_map:
+        # The checkpoint describes 550 actual bytes in a preallocated file.
+        partial.write_bytes(bytes(1000))
+        (tmp_path / "leaf.lftp.lftp-pget-status").write_bytes(
+            b"size=1000\n0.pos=320\n0.limit=500\n1.pos=730\n1.limit=1000\n"
+        )
+    else:
+        partial.write_bytes(b"a" * 550)
+    stage = verify_folder_stage(str(tmp_path), root, not with_map)
+    assert stage is not None
+    builder = ModelBuilder()
+    builder.set_remote_files([root])
+    job = report(0, folder=True)
+    key = job.file_id
+    file = ModelFile("item", True)
+    file.path_pair_id = "one"
+    pending = QueueDispatchRegistry()
+    transfer = QueueTransfer("item", True, "/remote", str(tmp_path), None, FileResumePermission.NONE, True)
+    dispatch = transfer.pending("one", pending.next_sequence(key))
+    binding = SavedFolderSource(key, "item", root, "/remote", str(tmp_path), "/final", (), "", not with_map)
+    request = SavedFolderRequest(binding, "one", ("verified", "binding"), ("session",), 1, 0)
+    proof = SavedFolderProof(request, (), stage)
+    admission = QueueTransportAdmission(proof, True, True, QueueCollisionObservation())
+    launch = QueueLaunch(Command(Command.Action.QUEUE, key), file, dispatch, lambda: (QueueSubmission.ASYNC_SUBMITTED, None),
+                         transfer, False, admission, [])
+    assert pending.reserve(key, dispatch)
+    assert launch.submit(pending, lambda: None, rollback=Mock(), retire=Mock()).submission.submitted
+    saved = dispatch.startup_folder_progress
+    assert saved is not None and saved.stage_bytes == 550
+    bridge = PendingQueueProgress(pending, builder, Mock(), Mock(), Mock(), Mock())
+    bridge.publish(key, dispatch, saved)
+    builder.confirm_startup_folder_progress(key, job)
+    for received, expected in [(0, 550), (610 if with_map else 60, 610), (735 if with_map else 185, 735)]:
+        job = report(received, folder=True)
+        builder.set_lftp_statuses([job])
+        for record, visible in records(builder):
+            assert visible == "downloading"
+            assert record["transferred_size"] == record["view"]["transferred"] == expected
+            assert not record["complete_local_coverage"]
+
+
+def test_mixed_folder_only_adds_completed_files_outside_the_live_counter():
+    builder = ModelBuilder()
+    folder = item_folder()
+    builder.set_remote_files([folder])
+    job = report(400, folder=True)
+    builder.set_startup_folder_progress(job.file_id, folder, "verified", 550, counted_stage_bytes=350)
+    builder.confirm_startup_folder_progress(job.file_id, job)
+    builder.set_lftp_statuses([job])
+    for record, _ in records(builder):
+        assert record["transferred_size"] == 600

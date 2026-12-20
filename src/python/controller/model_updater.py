@@ -1995,19 +1995,16 @@ class ModelUpdater:
         controller._Controller__progressive_remote_scan_session_changed = False
         return pending_completion_ids
 
-    def __recover_partial_folders(self, pair_id: str, gates: Counter) -> None:
+    def __recover_partial_folders(self, pair_id: str, gates: Counter[str]) -> None:
         controller = self._controller
         local = getattr(controller, "_Controller__progressive_local_scan_state", None)
         if not isinstance(local, _ProgressiveScanAccumulator) or not local.pair_scan_membership(pair_id)[1]:
             return
-        names = controller._startup_recovery_saved_folders(pair_id)
-        if names:
-            started = controller._queue_startup().recover_proven_folders(pair_id, names, controller.queue_command)
-            if started:
-                gates["saved_root_admitted"] += started
+        if started := controller.recover_verified_startup_folders(pair_id):
+            gates["saved_root_admitted"] += started
 
     def _recover_startup(self, scan_wave: UpdateScans, enabled_path_pair_ids: set[str],
-                         evidence: RebuildEvidence, model_builder: ModelBuilder) -> Counter | None:
+                         evidence: RebuildEvidence, model_builder: ModelBuilder) -> Counter[str] | None:
         controller = self._controller
         remote_scan_failed = bool(getattr(scan_wave.drain.remote, "failed", False))
         startup_recovery_gates = None
@@ -2034,7 +2031,7 @@ class ModelUpdater:
                 return "ready", (tokens[0], tokens[1])
 
             recovery_scopes = {}
-            startup_recovery_gates = Counter()
+            startup_recovery_gates = Counter[str]()
             for pair_id in unrecovered_scopes:
                 if not source_arrived and self.startup_stage_reads.requested(pair_id):
                     continue

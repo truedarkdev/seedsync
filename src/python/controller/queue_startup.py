@@ -142,6 +142,7 @@ class QueueStartup:
         if not launch.transfer.asynchronous and (progress := dispatch.startup_folder_progress) is not None:
             self.readiness.builder.set_startup_folder_progress(
                 file.file_id, progress.source, progress.fingerprint, progress.stage_bytes,
+                counted_stage_bytes=progress.counted_stage_bytes,
             )
 
     def dispatch_checkpoint(

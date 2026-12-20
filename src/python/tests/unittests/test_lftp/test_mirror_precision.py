@@ -69,4 +69,5 @@ def test_exact_child_counter_and_reported_job_size_are_preserved():
     [(name, counter)] = status.get_active_file_transfer_states()
     assert name == "part"
     assert counter.size_local == 18_414_784
+    assert status.total_transfer_state.size_local == 18_414_784
     assert counter.size_remote == 62_914_560

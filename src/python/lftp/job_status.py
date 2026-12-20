@@ -49,8 +49,16 @@ class LftpJobStatus(TransferStatus):
         raw = self.total_transfer_state
         if self.received_minimum is None or self.received_minimum == raw.size_local:
             return self
+        # A "got ... of ..." child is an exact segmented count included
+        # in this aggregate. Offset-only "at" records carry no byte count.
+        known = sum(child.size_local for child in self._children.values()
+                    if child.size_local is not None and child.size_remote is not None
+                    and 0 <= child.size_local <= child.size_remote)
+        minimum = self.received_minimum
+        if raw.size_local is not None and minimum < known <= raw.size_local:
+            minimum = known
         sample = copy(self)
-        sample.total_transfer_state = raw._replace(size_local=self.received_minimum)
+        sample.total_transfer_state = raw._replace(size_local=minimum)
         return sample
 
     def __eq__(self, other: object) -> bool:

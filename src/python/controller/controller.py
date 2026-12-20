@@ -1907,6 +1907,10 @@ class Controller:
             getattr(self.__persist, "folder_resume_intents", {}), pair_id,
         ))
 
+    def recover_verified_startup_folders(self, pair_id: str) -> int:
+        names = self._startup_recovery_saved_folders(pair_id)
+        return self._queue_startup().recover_proven_folders(pair_id, names, self.queue_command) if names else 0
+
     def __recover_interrupted_downloads(
             self, remote_files: list[SystemFile], *, path_pair_ids: Optional[set[Optional[str]]] = None,
             stage_listings: Optional[Mapping[Optional[str], StartupStageListing | OSError]] = None,

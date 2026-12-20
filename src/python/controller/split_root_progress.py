@@ -154,7 +154,7 @@ def project_transfer(
         raw: _TransferState, remote: SystemFile | None, local: SystemFile | None,
         previous: _RecentLiveTransferSnapshot | None = None, job_id: int | None = None,
         kind: TransferKind | None = None, fresh_checkpoint_bytes: int = 0,
-        verified_final: int | None = None, resumed_bytes: int = 0,
+        verified_final: int | None = None, resumed_bytes: int = 0, counted_stage_bytes: int = 0,
 ) -> _TransferState:
     """Combine one engine sample with matching, non-overlapping scan evidence."""
     total = remote.size if remote is not None else None
@@ -182,7 +182,10 @@ def project_transfer(
 
     received = method is TransferKind.FOLDER_WORK
     if resumed_bytes and received:
-        transfer = transfer_with_root_bytes(transfer, total, resumed_bytes + (transfer.size_local or 0))
+        # Credit the saved prefix once. For segmented work the job already
+        # reports its starting positions, even on the first positive sample.
+        additional = max(0, (transfer.size_local or 0) - counted_stage_bytes)
+        transfer = transfer_with_root_bytes(transfer, total, resumed_bytes + additional)
     verified = verified_final is not None
     split = verified or (local is not None and has_staging_descendant(local))
     transfer = retain_split_root_live_floor(

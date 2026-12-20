@@ -17,6 +17,7 @@ class StartupFolderProgress:
     fingerprint: str
     stage_bytes: int
     queued_final_bytes: int = 0
+    counted_stage_bytes: int = 0
     job_id: Optional[int] = None
     positive_counter_seen: bool = False
     accepted_successor: Optional[SystemFile] = None
@@ -32,11 +33,13 @@ class StartupFolderProgresses:
 
     def install(
             self, file_id: str, source: SystemFile, fingerprint: str, stage_bytes: int, *, queued_final_bytes: int,
-            current: SystemFile | None, stopped: bool,
+            current: SystemFile | None, stopped: bool, counted_stage_bytes: int = 0,
     ) -> bool:
         """Retain display-only bytes from the verified saved-folder dispatch."""
         if stage_bytes + queued_final_bytes > 0 and current is source and not stopped:
-            self.entries[file_id] = StartupFolderProgress(source, fingerprint, stage_bytes, queued_final_bytes)
+            self.entries[file_id] = StartupFolderProgress(
+                source, fingerprint, stage_bytes, queued_final_bytes, counted_stage_bytes,
+            )
             return True
         return False
 
