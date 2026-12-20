@@ -152,10 +152,15 @@ class RootRenderer:
             apply_local_only_union_progress(row, remote, facts.scanned)
         apply_lifecycle(row, local)
         final_mtime = None
-        if (row.state == ModelFile.State.DOWNLOADED and row.complete_local_coverage and origin == "final"
-                and remote is not None and local is not None and type(local.mtime_ns) is int
-                and matches_portable_final_identity(remote, local)):
-            final_mtime = local.mtime_ns
+        if (row.state == ModelFile.State.DOWNLOADED and origin == "final"
+                and local is not None and type(local.mtime_ns) is int):
+            if remote is not None and row.complete_local_coverage and matches_portable_final_identity(remote, local):
+                final_mtime = local.mtime_ns
+            elif (remote is None and local is facts.scanned and not local.is_dir and status is None
+                  and not (facts.stopped or facts.active) and file_id in (facts.downloaded or ())):
+                # A remote removal leaves the independently scanned Final.
+                # This timestamp can confirm history, never remote coverage.
+                final_mtime = local.mtime_ns
         keep_stage = completion.mark_pending_placement(
             row, staged=origin == "staging", independent=independent_placement,
         )

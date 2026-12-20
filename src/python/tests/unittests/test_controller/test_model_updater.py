@@ -19192,7 +19192,12 @@ class TestModelUpdater(unittest.TestCase):
             with self.subTest(state=state):
                 self._check_cold_scanned_final_regular_file(journal_state=state)
 
-    def _check_cold_scanned_final_regular_file(self, journal_state=None):
+    def test_settled_local_history_after_remote_removal_does_not_restart_placement(self):
+        for state in ("rebased_inode", "settled_legacy", "retained_claim", "deleting"):
+            with self.subTest(state=state):
+                self._check_cold_scanned_final_regular_file(journal_state=state, remote_removed=True)
+
+    def _check_cold_scanned_final_regular_file(self, journal_state=None, *, remote_removed=False):
         pair_id = "fixture-pair"
         name = "already-placed.bin"
         file_id = ModelFile.build_file_id(name, pair_id)
@@ -19299,7 +19304,10 @@ class TestModelUpdater(unittest.TestCase):
             remote_mtime_ns = payload.stat().st_mtime_ns if journal_state is None else original_mtime_ns + 123_456_789
             remote = SystemFile(name, payload.stat().st_size, False, mtime_ns=remote_mtime_ns)
             remote.path_pair_id = pair_id
-            builder.set_remote_files([remote])
+            if remote_removed:
+                controller._Controller__persist.downloaded_file_names.add(file_id)
+                builder.set_downloaded_files({file_id})
+            builder.set_remote_files([] if remote_removed else [remote])
             builder.set_local_files([])
             builder.set_lftp_statuses([])
             controller._Controller__move_from_staging.return_value = Controller.MoveFromStagingResult.DEFERRED
@@ -19327,8 +19335,22 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual(pair_id, source.path_pair_id)
             self.assertFalse(source.is_staging)
             row = model.get_file(file_id)
-            self.assertTrue(row.complete_local_coverage)
-            if journal_state in (None, "settled", "rebased_inode", "settled_legacy"):
+            self.assertEqual(not remote_removed, row.complete_local_coverage)
+            if remote_removed:
+                self.assertFalse(row.remote_present)
+                if journal_state in ("settled_legacy", "rebased_inode"):
+                    self.assertNotIn(file_id, controller._pending_completions)
+                self.assertEqual(journal_state in ("retained_claim", "deleting"), row.final_move_pending)
+                self.assertEqual(journal_state in ("retained_claim", "deleting"),
+                                 controller._Controller__move_from_staging.called)
+                self.assertEqual(prior_journal, journal_path.read_bytes())
+                self.assertEqual(data, payload.read_bytes())
+                self.assertNotIn(file_id, controller._Controller__persist.final_move_succeeded_file_names)
+                if claim_path is not None:
+                    self.assertTrue(claim_path.exists())
+                if journal_state in ("retained_claim", "deleting"):
+                    return
+            elif journal_state in (None, "settled", "rebased_inode", "settled_legacy"):
                 self.assertEqual(["downloaded"], visible_phases)
                 self.assertEqual("downloaded", Controller._model_record_visible_state(row))
                 self.assertIn(file_id, controller._Controller__persist.downloaded_file_names)

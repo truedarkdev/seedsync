@@ -79,6 +79,16 @@ class _PreAdmission(NamedTuple):
     route: CompletionRoute
 
 
+def regular_final_size(file: ModelFile, *, recovering: bool) -> int | None:
+    if file.parent is not None or file.is_dir or file.state != ModelFile.State.DOWNLOADED:
+        return None
+    if recovering and not file.remote_present and file.remote_size is None:
+        return file.local_size if file.local_present else None
+    if file.complete_local_coverage is True and file.local_size == file.remote_size:
+        return file.remote_size
+    return None
+
+
 class AutomaticMoveAttempts:
     """Track admissions and physical attempts for a model update."""
 
@@ -113,15 +123,16 @@ class AutomaticMoveAttempts:
             retirement_known: bool, recovering: bool,
     ) -> AutomaticMoveOutcome | None:
         """Use the candidate's Final proof when no reserved move needs to run."""
-        if (not self.available or self.pre_admitted(file.file_id) or not retirement_known
-                or file.parent is not None or file.is_dir or file.state != ModelFile.State.DOWNLOADED
-                or file.complete_local_coverage is not True or file.remote_size is None or file.local_size != file.remote_size):
+        if not self.available or self.pre_admitted(file.file_id) or not retirement_known:
+            return None
+        size = regular_final_size(file, recovering=recovering)
+        if size is None:
             return None
         origin, mtime = read_origin(file.file_id, file)
-        if origin != "final":
+        if origin != "final" or (file.remote_size is None and mtime is None):
             return None
         if recovering:
-            settled = confirm_retirement(file.name, file.path_pair_id, file.remote_size, mtime) if confirm_retirement is not None else None
+            settled = confirm_retirement(file.name, file.path_pair_id, size, mtime) if confirm_retirement is not None else None
             if type(settled) is not bool:
                 return None
             if settled:
