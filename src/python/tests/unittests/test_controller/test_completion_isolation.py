@@ -208,7 +208,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
     fixture=model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(path_pair_id=pair)
     controller.__dict__.update(fixture.__dict__)
     retained = controller.final_publication.transient
-    controller._Controller__updater = ModelUpdater(controller)
+    updater = controller._Controller__updater = ModelUpdater(controller)
     for attr in ('_Controller__move_from_staging','_reserve_move_attempt','_release_move_attempt',
                  '_record_download_completion', '_mark_successful_final_move_handoff',
                  '_mark_current_process_final_publication', '_record_path_pair_reconciliation',
@@ -278,7 +278,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if process.has_pending_results():
-                ModelUpdater(controller).update()
+                updater.update()
                 if any(row.generation > previous and row.is_scan_final and not row.failed
                        and pair in row.completed_path_pair_ids for row in intake["events"][offset:]):
                     return previous
@@ -346,7 +346,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
             if case == "replacement_reissue":
                 replacement = LftpJobStatus(2, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, name, "")
                 replacement.path_pair_id = pair
-                updater = ModelUpdater(owner)
+                assert owner is controller
                 updater._clear_replaced_pending_completion_floors([replacement])
                 assert owner._pending_completions.regular.record(target) is None
                 assert not owner._pending_completions.regular.has_proof(target)
@@ -454,29 +454,29 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 running.total_transfer_state=LftpJobStatus.TransferState(10,10,100,100,0)
                 controller._Controller__lftp.status.return_value=[running]
                 controller._lftp_status.next_poll_at=None
-                ModelUpdater(controller).update()
+                updater.update()
                 active_process._ScannerProcess__run_inline_scan()
-                ModelUpdater(controller).update()
+                updater.update()
                 assert builder._ModelBuilder__active_files.get(file_id) is not None
                 assert not builder._ModelBuilder__local_files_by_pair.get(pair)
                 if case == "source_ordinary":
                     intake["hold"] = False
                     release.set(); release_early.set(); assert first_done.wait(10)
-                    ModelUpdater(controller).update()
+                    updater.update()
                     assert pair in controller.scan_authority.local
                     assert builder.has_verified_complete_staging_remote_identity(file_id)
                     assert controller._pending_completions.regular.record(file_id) is None
                 controller._Controller__lftp.status.return_value=[]
                 controller._lftp_status.next_poll_at=None
             retired = {} if case == "source_ordinary" else {file_id:(1,'pget')}
-            ModelUpdater(controller)._handle_lftp_completion_detection([],True,retired_job_identities=retired,
+            updater._handle_lftp_completion_detection([],True,retired_job_identities=retired,
                 lftp_status_poll_authoritative=True,lftp_status_snapshot_fresh=True,lftp_status_poll_healthy=True,
                 lftp_status_source='fresh_healthy')
             assert (name,pair,None) in controller._pending_completions.snapshot().entries
             assert file_id not in completion_progress_field(controller, 'publications')
             # Keep the full local scanner blocked on the earlier sibling:
             # the selected root has not been observed by that scanner.
-            ModelUpdater(controller).update()
+            updater.update()
             sidecar=stage/(name+('.lftp' if case.startswith('temp_') else '')+'.lftp-pget-status')
             if case.endswith('_before'): sidecar.write_bytes(b'pending')
             active_process._ScannerProcess__run_inline_scan()
@@ -489,24 +489,50 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
             if case == 'replacement':
                 replacement=LftpJobStatus(2,LftpJobStatus.Type.PGET,LftpJobStatus.State.RUNNING,name,'')
                 replacement.path_pair_id=pair
-                ModelUpdater(controller)._clear_replaced_pending_completion_floors([replacement])
+                updater._clear_replaced_pending_completion_floors([replacement])
                 assert controller._pending_completions.regular.record(file_id) is None
-            ModelUpdater(controller).update()
+            updater.update()
             if case in ("source_recovery", "source_recovery_metadata_failure"):
                 assert claim_failure and (final/name).exists() and not (stage/name).exists()
                 assert file_id not in retained
                 intake["hold"] = False
                 release.set(); release_early.set(); assert first_done.wait(10)
-                ModelUpdater(controller).update()
+                updater.update()
                 old_generation=process.generation; continue_scan.set(); process.force_scan(pair)
                 deadline=time.monotonic()+10
                 while time.monotonic()<deadline and not any(g > old_generation and final_result and not failed
                         for g,final_result,failed,_ in scan_events): time.sleep(0.02)
                 assert any(g > old_generation and final_result and not failed for g,final_result,failed,_ in scan_events)
-                time.sleep(1.1)
-                for _ in range(4):
-                    ModelUpdater(controller).update()
-                    if file_id in controller._Controller__persist.final_move_succeeded_file_names: break
+                # The runtime keeps one updater for the lifetime of the controller.
+                # Make the journal read span two turns, even on a fast local disk.
+                from controller.placement_paths import RegularFinalCheck
+
+                entered_read, finish_read = threading.Event(), threading.Event()
+                original_read = RegularFinalCheck.read
+
+                def delayed_read(check):
+                    if check.name == name:
+                        entered_read.set()
+                        assert finish_read.wait(5)
+                    return original_read(check)
+
+                def drive_until(predicate):
+                    deadline = time.monotonic() + 5
+                    while not predicate() and time.monotonic() < deadline:
+                        wake = controller.process_wake_generation()
+                        updater.update()
+                        if not predicate():
+                            controller.wait_for_process_wake(wake, 0.05)
+                    assert predicate()
+
+                markers = controller._Controller__persist.final_move_succeeded_file_names
+                with patch.object(RegularFinalCheck, "read", delayed_read):
+                    try:
+                        drive_until(entered_read.is_set)
+                        assert file_id not in markers
+                    finally:
+                        finish_read.set()
+                    drive_until(lambda: file_id in markers)
                 assert file_id in controller._Controller__persist.final_move_succeeded_file_names
                 final_stat=os.lstat(final/name)
                 if case == "source_recovery":
@@ -531,7 +557,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 if case != "session_change": assert active_process.generation > reissue["old_generation"]
                 assert process.is_alive() and (stage/name).exists() and not (final/name).exists()
                 request_count = len(reissue["requests"])
-                ModelUpdater(controller).update()
+                updater.update()
                 if negative_case:
                     assert any(request[3] == (1, "pget") for batch in reissue["requests"][request_count:] for request in batch)
                     assert original_current(controller, file_id) is None
@@ -541,7 +567,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                         stale = ScannerResult(datetime.now(), [], generation=reissue["old_generation"],
                                               session_token=session, pending_regular_proofs={file_id: reissue["old_proof"]})
                         active_process._ScannerProcess__queue.put(stale)
-                        ModelUpdater(controller).update()
+                        updater.update()
                         assert original_current(controller, file_id) is None
                         assert (stage/name).exists() and not (final/name).exists()
                     return
@@ -556,7 +582,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 active_process._ScannerProcess__run_inline_scan()
                 successor_generation = active_process.generation
                 reissue["allow_publish"] = True
-                ModelUpdater(controller).update()
+                updater.update()
                 assert any(proof["job"] == expected_job and proof["scan_generation"] == successor_generation
                            and proof["scan_session"] == active_process.session_token for proof in reissue["proofs"])
                 assert process.is_alive()
@@ -626,7 +652,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                     if case == "source_link": assert os.path.samestat(before_stat, source_identity)
                     assert intake["events"] == [] and process.has_pending_results()
                     intake["hold"] = False
-                    ModelUpdater(controller).update()
+                    updater.update()
                     assert len(intake["events"]) == 1 and not intake["events"][0].is_scan_final
                     assert not intake["events"][0].files and name in intake["events"][0].root_names
                     if case in ("source_session", "source_session_missing"):
@@ -634,7 +660,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                         replacement_process.run_init()
                         assert replacement_process.session_token != process.session_token
                         controller._Controller__local_scan_process=replacement_process
-                        ModelUpdater(controller).update()
+                        updater.update()
                         assert file_id in retained
                         assert file_id in builder._ModelBuilder__transient_final_sources
                         current=controller._Controller__model.get_file(file_id)
@@ -645,7 +671,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                             replacement_process.start()
                             deadline=time.monotonic()+10
                             while time.monotonic()<deadline and file_id in retained:
-                                ModelUpdater(controller).update()
+                                updater.update()
                                 time.sleep(0.02)
                             assert file_id not in retained
                             assert controller._Controller__model.get_file(file_id).local_size is None
@@ -675,10 +701,10 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                         if case in ("source_owner", "source_unscoped_owner"):
                             replacement=LftpJobStatus(2,LftpJobStatus.Type.PGET,LftpJobStatus.State.RUNNING,name,"")
                             replacement.path_pair_id=None if case == "source_unscoped_owner" else pair
-                            ModelUpdater(controller)._clear_replaced_pending_completion_floors([replacement])
+                            updater._clear_replaced_pending_completion_floors([replacement])
                         elif case == "source_config":
                             controller._path_pair_refresh.generation += 1
-                            ModelUpdater(controller).update()
+                            updater.update()
                         elif case == "source_lifecycle":
                             controller.transfer_lifecycle.advance(file_id)
                         elif case == "source_delete":
@@ -686,10 +712,10 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                             controller._command_completions().delete_local(file_id, pair, name, name)
                         elif case == "source_confirmed":
                             assert accumulator.confirm_local_deletion(pair, name, (), process.generation, process.session_token)
-                            ModelUpdater(controller).update()
+                            updater.update()
                         else:
                             assert accumulator.begin_root_invalidation(pair, name, process.generation) is not None
-                            ModelUpdater(controller).update()
+                            updater.update()
                         assert file_id not in retained
                         assert file_id not in builder._ModelBuilder__transient_final_sources
                         if case == "source_delete": assert not (final/name).exists()
@@ -698,7 +724,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 release.set(); release_early.set()
                 assert first_done.wait(10)
                 for _ in range(8):
-                    ModelUpdater(controller).update()
+                    updater.update()
                     if not process.has_pending_results(): break
                 after_old=controller._Controller__model.get_file(file_id).state.name
                 if case == "source_metadata_failure":
@@ -727,11 +753,11 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                     release.clear(); continue_scan.set(); process.force_scan(pair)
                     assert entered.get(timeout=10) == "early"
                     assert entered.get(timeout=10) == "late"
-                    ModelUpdater(controller).update()
+                    updater.update()
                     actual=builder._ModelBuilder__local_files_by_pair.get(pair, {}).get(file_id)
                     if actual is not None:
                         assert actual.size == 3
-                        ModelUpdater(controller).update()
+                        updater.update()
                         assert controller._Controller__model.get_file(file_id).local_size == 3
                     else:
                         assert file_id in retained
@@ -762,6 +788,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                       "old_generation":old_generation,"scan_events":scan_events,
                       "fence_after":str(fences.get((pair,name)))}))
     finally:
+        updater.close()
         continue_scan.set()
         if process.is_alive(): process.terminate();release.set();release_early.set();process.join(10)
         process.close_queues()
