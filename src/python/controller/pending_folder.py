@@ -50,7 +50,10 @@ class FolderHandoffs:
         if token is not None:
             self._waiting[file_id] = (name, pair, token, monotonic() + 60)
 
-    def reconcile(self, session: object, generation: object, scans: FolderScans | None) -> bool:
+    def reconcile(
+            self, session: object, generation: object, scans: FolderScans | None,
+            adopted: Callable[[str], SystemFile | None],
+    ) -> bool:
         """Wake a rebuild even if the new scan confirms identical partial bytes."""
         if not self._waiting:
             return False
@@ -63,6 +66,10 @@ class FolderHandoffs:
                 root = scans.current_root_scan_source_with_proof(pair, name)
                 token = root[1:] if root is not None else scans.completed_pair_token(pair)
                 if token is None or token[0] != run or not baseline < token[1] <= generation:
+                    continue
+                # A progressive scan can report the new tree one turn before
+                # settle_sources adopts it. The intervening row is still old.
+                if adopted(key) is not (root[0] if root is not None else None):
                     continue
             self.discard(key)
             changed = True

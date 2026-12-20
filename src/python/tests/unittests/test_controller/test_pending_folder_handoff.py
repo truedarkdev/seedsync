@@ -58,14 +58,16 @@ def test_handoff_only_waits_for_the_retired_scope(kind, release, monkeypatch):
     scans.completed_pair_token.return_value = None
     folders = pending.folders
     folders.retire(key, "folder", "selected", (7, kind.value), scanner)
+    adopted = Mock(return_value=None)
     assert key in folders
-    assert not folders.reconcile("run", 4, scans)
+    assert not folders.reconcile("run", 4, scans, adopted)
     # A peer can advance the process generation without refreshing this root.
-    assert not folders.reconcile("run", 6, scans)
+    assert not folders.reconcile("run", 6, scans, adopted)
     scans.current_root_scan_source_with_proof.assert_called_once_with("selected", "folder")
     assert key in folders
     if release == "root":
-        scans.current_root_scan_source_with_proof.return_value = (object(), "run", 5)
+        adopted.return_value = object()
+        scans.current_root_scan_source_with_proof.return_value = (adopted.return_value, "run", 5)
     elif release == "pair":
         scans.current_root_scan_source_with_proof.return_value = None
         scans.completed_pair_token.return_value = ("run", 6)
@@ -75,9 +77,30 @@ def test_handoff_only_waits_for_the_retired_scope(kind, release, monkeypatch):
         clock.return_value = 70
     else:
         pending.discard(key)
-    assert folders.reconcile(scanner.session_token, 6, scans) is (release != "discard")
+    assert folders.reconcile(scanner.session_token, 6, scans, adopted) is (release != "discard")
     assert key not in folders
-    assert not folders.reconcile(scanner.session_token, 6, scans)
+    assert not folders.reconcile(scanner.session_token, 6, scans, adopted)
+
+
+def test_scan_receipt_cannot_end_activity_while_builder_still_has_the_prior_root():
+    from controller.model_builder import ModelBuilder
+    from system import SystemFile
+
+    key = ModelFile.build_file_id("folder", "selected")
+    old = SystemFile("folder", 7, True, is_staging=True)
+    updated = SystemFile("folder", 10, True, is_staging=True)
+    old.path_pair_id = updated.path_pair_id = "selected"
+    builder = ModelBuilder()
+    builder.adopt_local_root_scan_sources({key: (old, "run", 4)})
+    folders = FolderHandoffs()
+    folders.retire(key, "folder", "selected", (7, "mirror"), Mock(session_token="run", generation=4))
+    scans = Mock()
+    scans.current_root_scan_source_with_proof.return_value = (updated, "run", 5)
+    assert not folders.reconcile("run", 5, scans, builder.get_local_source_root)
+    assert folders.awaits_scan(key, old)
+    builder.adopt_local_root_scan_sources({key: (updated, "run", 5)})
+    assert folders.reconcile("run", 5, scans, builder.get_local_source_root)
+    assert key not in folders
 
 
 @pytest.mark.parametrize("job", [None, (-1, "mirror"), (3, "pget"), (3, "unknown")])

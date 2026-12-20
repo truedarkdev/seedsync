@@ -1833,6 +1833,7 @@ class ModelUpdater:
         )
         handoff_released = pending_completions.folders.reconcile(
             local_scan_session, local_scan_generation, getattr(controller, "_Controller__progressive_local_scan_state", None),
+            lambda key: model_builder.get_local_source_root(key),
         )
         if completion_gate.needs_rebuild(
                 pending_completions, model, scan_wave.result.selected_pairs,
