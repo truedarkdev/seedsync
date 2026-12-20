@@ -689,6 +689,37 @@ def test_checkpoint_coverage_overlaps_only_segmented_mirror_counters(tmp_path, w
             assert not record["complete_local_coverage"]
 
 
+@pytest.mark.parametrize("reported_total, excluded", [(700, 0), (1000, 0), (500, 200), (800, 200)])
+def test_resumed_folder_does_not_count_a_placed_child_twice(reported_total, excluded):
+    builder = ModelBuilder()
+    folder = source(folder=True)
+    folder.add_child(SystemFile("ready", 300, mtime_ns=1))
+    folder.add_child(SystemFile("partial", 700 - excluded, mtime_ns=2))
+    job = report(150, total=reported_total, folder=True)
+    if excluded:
+        folder.add_child(SystemFile("prior", excluded, mtime_ns=3))
+        job.excluded_paths = frozenset({"prior"})
+    builder.set_remote_files([folder])
+    builder.set_startup_folder_progress(job.file_id, folder, "verified", 400, counted_stage_bytes=100,
+                                        queued_final_bytes=excluded)
+    builder.confirm_startup_folder_progress(job.file_id, job)
+    builder.set_lftp_statuses([job])
+
+    for moved in (False, True):
+        # The 300-byte leaf was already credited in the saved Stage snapshot.
+        local = SystemFile("item", 450 + excluded, True)
+        local.path_pair_id = "one"
+        if excluded:
+            local.add_child(SystemFile("prior", excluded, mtime_ns=3))
+        local.add_child(SystemFile("ready", 300, mtime_ns=1, is_staging=not moved))
+        local.add_child(SystemFile("partial", 150, is_staging=True))
+        builder.set_local_files([local])
+        for record, visible in records(builder):
+            assert visible == "downloading"
+            assert record["transferred_size"] == record["view"]["transferred"] == 450 + excluded
+            assert record["download_progress"] == (450 + excluded) // 10
+
+
 def test_mixed_folder_only_adds_completed_files_outside_the_live_counter():
     builder = ModelBuilder()
     folder = item_folder()

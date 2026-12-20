@@ -204,10 +204,17 @@ def project_transfer(
         checkpoint = staged if limit is None else min(staged, limit)
     if raw.size_local == 0 and prior is not None:
         checkpoint = max(checkpoint, fresh_checkpoint_bytes)
-    whole = verified_final and total is not None and not mirror_reports_subset(raw.size_remote, total)
+    stage_floor = None
+    if received and resumed_bytes and not verified:
+        # A child moved out of Stage may already be in the saved prefix or
+        # the running counter. Without exact exclusions, compare the two
+        # observations as floors instead of adding the same child again.
+        stage_floor = 0
+    elif verified_final and total is not None and not mirror_reports_subset(raw.size_remote, total):
+        stage_floor = resumed_bytes
     return add_split_root_scan_credit(
         transfer, total, final_bytes=final, checkpoint_bytes=checkpoint,
-        verified_mirror_subset=verified, mirror_stage_floor=resumed_bytes if whole else None,
+        verified_mirror_subset=verified, mirror_stage_floor=stage_floor,
     )
 
 
