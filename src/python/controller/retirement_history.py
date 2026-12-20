@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 import stat
-from typing import AbstractSet, TYPE_CHECKING
+from typing import AbstractSet, Callable, TYPE_CHECKING
 
 from model import ModelFile
 from system import SystemFile
@@ -14,6 +14,7 @@ from .automatic_move import regular_final_size
 from .automatic_placement import move_publication_binding
 from .placement_paths import RetirementJournals
 from .retirement_journal import marker_path
+from .retirement_reads import Checking, RetirementReads
 
 if TYPE_CHECKING:
     from .candidate_publication import CandidatePublication
@@ -32,7 +33,9 @@ class _Observation:
 class RetirementHistory:
     """One updater's checked records. Never supply a move result or grant authority."""
 
-    def __init__(self) -> None:
+    def __init__(self, wake: Callable[[], None] | None = None) -> None:
+        self.reads = RetirementReads(wake) if wake is not None else None
+        self._reading: dict[str, _Observation] = {}
         self._checked: dict[str, _Observation] = {}
         self._offered: dict[str, _Observation] = {}
 
@@ -41,6 +44,8 @@ class RetirementHistory:
             pending: AbstractSet[str], failed: AbstractSet[str], downloaded: AbstractSet[str],
     ) -> set[str]:
         self._offered.clear()
+        for key in self._reading.keys() - keys:
+            self.discard(key)
         if not isinstance(journals, RetirementJournals) or not journals.paths.config or not keys:
             self._checked.clear()
             return keys
@@ -66,6 +71,7 @@ class RetirementHistory:
     @staticmethod
     def _observe(
             journals: RetirementJournals, candidate: CandidatePublication, row: ModelFile, *, selected: bool,
+            for_read: bool = False,
     ) -> _Observation | None:
         size = regular_final_size(row, recovering=True)
         if size is None or row.explicitly_stopped:
@@ -76,7 +82,9 @@ class RetirementHistory:
             return None
         if selected:
             origin, mtime = candidate.local_source(key, row)
-            if origin != "final" or mtime is None:
+            # A fresh historical check can prove the original publication
+            # even without a paired scan timestamp. Cached Local proof cannot.
+            if origin != "final" or (mtime is None and not for_read):
                 return None
         else:
             # Peer renders lack a fresh origin. They can only retain a check
@@ -97,6 +105,36 @@ class RetirementHistory:
             binding, journals.paths.remote(row.path_pair_id), size, mtime, path,
             entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns,
         ))
+
+    def confirm(
+            self, journals: RetirementJournals, candidate: CandidatePublication, file: ModelFile,
+            size: int, mtime: int | None,
+    ) -> bool | None | Checking:
+        """Consume a result only for the same scan sources, lifecycle and journal."""
+        key = file.file_id
+        assert self.reads is not None
+        check = journals.regular_check(file.name, file.path_pair_id, size, mtime)
+        observation = self._offered.get(key) or self._observe(
+            journals, candidate, file, selected=True, for_read=True,
+        )
+        if check is None or observation is None:
+            self.discard(key)
+            return None
+        prior = self._reading.get(key)
+        if prior is not None and not prior.matches(observation):
+            self.discard(key)
+        result = self.reads.resolve(key, check)
+        if result is Checking.PENDING:
+            self._reading[key] = observation
+        else:
+            self._reading.pop(key, None)
+            self._offered[key] = observation
+        return result
+
+    def discard(self, key: str) -> None:
+        self._reading.pop(key, None)
+        if self.reads is not None:
+            self.reads.discard(key)
 
     def checked_local(self, key: str) -> None:
         # Only an independently confirmed Final with unverified old publication

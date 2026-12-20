@@ -31,6 +31,8 @@ from .pending_completion_proof import (
 )
 from .scan.scanner_process import force_scan_with_caller
 from .placement_cycle import PlacementCycle
+from .placement_paths import RetirementJournals
+from .retirement_reads import Checking
 from .automatic_move import AutomaticMoveAttempts, AutomaticMoveMarkers, AutomaticMoveOutcome, MoveExecution, MoveReservationDenial
 from .placement_completion import MoveFromStagingResult
 
@@ -67,7 +69,7 @@ class CandidateMoves:
         self.sources = CompletionCandidateSources(
             candidate.model_builder, candidate.choice.pair.build, candidate.evidence.local_scope,
         )
-        journals = getattr(controller, "_retirement_journals", None)
+        self.journals = journals = getattr(controller, "_retirement_journals", None)
         retirement_reader = getattr(journals, "recovering", None)
         retirement_recovery_ids = retirement_reader(new_model) if callable(retirement_reader) else set()
         retirement_discovery_unknown = retirement_recovery_ids is None
@@ -154,6 +156,7 @@ class CandidateMoves:
             return route
 
     def discard(self, file_id: str) -> None:
+        self.candidate.history.discard(file_id)
         self.controller._pending_completions.discard(file_id)
         clear_floor(self.controller, file_id)
 
@@ -362,17 +365,24 @@ class CandidateMoves:
             return False
         return verified_final_folder(*self.candidate.source_roots(file))
 
-    def _existing_final(self, file: ModelFile, quiet: bool) -> tuple[AutomaticMoveOutcome | None, bool]:
+    def _existing_final(self, file: ModelFile, quiet: bool) -> tuple[AutomaticMoveOutcome | Checking | None, bool]:
         key, pair = file.file_id, file.path_pair_id
         recovering = key in self.recovering
         if file.is_dir and self._rediscovered_folder(file):
             if key in self.markers.persist.final_move_succeeded_file_names:
                 return AutomaticMoveOutcome.EXISTING_FINAL, True
             return AutomaticMoveOutcome.LOCAL, True
+        history = self.candidate.history
+        journals = self.journals
+        if recovering and history.reads is not None and isinstance(journals, RetirementJournals):
+            return self.attempts.existing_final(
+                file, self.candidate.local_source,
+                lambda _name, _pair, size, mtime: history.confirm(journals, self.candidate, file, size, mtime),
+                retirement_known=not self.unknown, recovering=True,
+            ), True
         confirm = self.confirm_retirement if callable(self.confirm_retirement) else None
         model = self.candidate.folders.model
-        # Only the post-diff pass has a fully published model. Keep the work
-        # transaction, but allow readers through the read-only filesystem probe.
+        # Standalone callers without a controller wakeup must finish inline.
         if quiet and recovering and confirm is not None:
             published = model.published_file(key)
             binding = move_publication_binding(self.controller, key, pair)
@@ -397,6 +407,8 @@ class CandidateMoves:
         existing_final, current = self._existing_final(file, quiet)
         if not current:
             self.candidate.model_builder.request_rebuild()
+            return
+        if existing_final is Checking.PENDING:
             return
         if existing_final is not None:
             self.complete(file, existing_final)

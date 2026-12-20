@@ -238,7 +238,7 @@ class ModelUpdater:
         )
         self.__child_history = ChildTraceHistory()
         self.__publication_retry = PublicationRetry(controller)
-        self.__retirement_history = RetirementHistory()
+        self.__retirement_history = RetirementHistory(getattr(controller, "wake_process", None))
         self.__final_folder_presentations = FinalFolderPresentationHolds()
         self.__local_addition_render = OrdinaryLocalAdditionRender()
         self.__children = ChildReconciliation(
@@ -1141,6 +1141,11 @@ class ModelUpdater:
             lambda: controller._Controller__active_scan_process.force_scan(), now or datetime.now(),
         )
 
+    def close(self) -> None:
+        self.startup_stage_reads.close()
+        if self.__retirement_history.reads is not None:
+            self.__retirement_history.reads.close()
+
     def update(self) -> None:
         """Run one model refresh bracketed by the optional trace cycle."""
         controller = self._controller
@@ -1835,6 +1840,9 @@ class ModelUpdater:
             local_scan_session, local_scan_generation, getattr(controller, "_Controller__progressive_local_scan_state", None),
             lambda key: model_builder.get_local_source_root(key),
         )
+        history = self.__retirement_history.reads
+        if history is not None and history.take_ready():
+            _request_model_rebuild(model_builder, diagnostics, MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING)
         if completion_gate.needs_rebuild(
                 pending_completions, model, scan_wave.result.selected_pairs,
                 lambda name, pair: controller._Controller__is_explicitly_stopped(name, pair),

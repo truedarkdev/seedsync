@@ -1322,7 +1322,7 @@ class Controller:
     def exit(self) -> None:
         def stage_reads():
             updater = getattr(self, "_Controller__updater", None)
-            return updater.startup_stage_reads if isinstance(updater, ModelUpdater) else None
+            return updater if isinstance(updater, ModelUpdater) else None
 
         def invalidate_progress() -> None:
             with self.__model_lock:

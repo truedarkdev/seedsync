@@ -93,6 +93,34 @@ class PlacementPaths:
                      for root in (self.stage(key), pair.local_path))
 
 
+@dataclass(frozen=True, slots=True)
+class RegularFinalCheck:
+    """Immutable journal inputs. Resolving paths can itself require filesystem I/O."""
+
+    roots: tuple[str, str]
+    config: str | None
+    remote: str | None
+    name: str
+    pair: str | None
+    size: int
+    mtime: int | None
+
+    def read(self) -> bool | None:
+        try:
+            resolved = resolve_placement_paths(*self.roots, self.name, legacy_lookup=True)
+            if resolved is not None:
+                source, final = resolved[2:]
+                path, context = retirement_journal.placement_journal(
+                    self.config, ModelFile.build_file_id(self.name, self.pair), self.remote, source, final, resolved[:2],
+                )
+                return retirement_journal.settled_regular_final(
+                    source, final, path, context, resolved[:2], self.size, self.mtime,
+                )
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return None
+        return None
+
+
 @dataclass(frozen=True)
 class RetirementJournals:
     """Discover and settle journals against one captured placement layout."""
@@ -121,13 +149,14 @@ class RetirementJournals:
 
     def settled(self, name: str, path_pair_id: str | None, size: int,
                 scanned_final_mtime_ns: int | None) -> bool | None:
-        try:
-            binding = self._binding(name, path_pair_id)
-            if binding is not None:
-                return retirement_journal.settled_regular_final(*binding, size, scanned_final_mtime_ns)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        check = self.regular_check(name, path_pair_id, size, scanned_final_mtime_ns)
+        return check.read() if check is not None else None
+
+    def regular_check(self, name: str, pair_id: str | None, size: int, mtime: int | None) -> RegularFinalCheck | None:
+        roots = self.paths.roots(name, pair_id)
+        if roots is None:
             return None
-        return None
+        return RegularFinalCheck(roots, self.paths.config, self.paths.remote(pair_id), name, pair_id, size, mtime)
 
     def reset(self, name: str, pair_id: str | None) -> None:
         binding = self._binding(name, pair_id)

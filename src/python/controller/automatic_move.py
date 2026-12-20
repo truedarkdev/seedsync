@@ -11,6 +11,7 @@ from typing import AbstractSet, Callable, Iterator, NamedTuple, TYPE_CHECKING
 from model import ModelError, ModelFile
 
 from .pending_completion_proof import CompletionRoute
+from .retirement_reads import Checking
 from .placement_completion import PlacementOperation, PlacementOutcome as AutomaticMoveOutcome
 
 if TYPE_CHECKING:
@@ -119,9 +120,9 @@ class AutomaticMoveAttempts:
 
     def existing_final(
             self, file: ModelFile, read_origin: Callable[[str, ModelFile], tuple[str, int | None]],
-            confirm_retirement: Callable[[str, str | None, int, int | None], bool | None] | None, *,
+            confirm_retirement: Callable[[str, str | None, int, int | None], bool | None | Checking] | None, *,
             retirement_known: bool, recovering: bool,
-    ) -> AutomaticMoveOutcome | None:
+    ) -> AutomaticMoveOutcome | Checking | None:
         """Use the candidate's Final proof when no reserved move needs to run."""
         if not self.available or self.pre_admitted(file.file_id) or not retirement_known:
             return None
@@ -133,6 +134,8 @@ class AutomaticMoveAttempts:
             return None
         if recovering:
             settled = confirm_retirement(file.name, file.path_pair_id, size, mtime) if confirm_retirement is not None else None
+            if settled is Checking.PENDING:
+                return settled
             if type(settled) is not bool:
                 return None
             if settled:
