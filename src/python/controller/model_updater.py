@@ -280,11 +280,19 @@ class ModelUpdater:
         token = accumulator.completed_pair_token(pair_id)
         return token if self._current_pair_scan_token(process, pair_id, token) else None
 
-    def saved_folder_scan_authority(self, pair_id: Optional[str]) -> tuple[object, ...] | None:
+    def saved_folder_scan_authority(
+            self, pair_id: Optional[str], file: ModelFile | None = None,
+    ) -> tuple[object, ...] | None:
         controller = self._controller
-        if not controller.scans.reconciled(pair_id):
-            return None
         local, local_session, remote, remote_session = self.saved_folder_scan_sessions()
+        if not controller.scans.reconciled(pair_id):
+            # A complete, current root proof covers both Stage and Final.
+            # Neither a partial sibling nor a stale pair-wide cache can supply it.
+            if (pair_id is None or file is None or file.path_pair_id != pair_id
+                    or self.__startup_scan_token("remote", remote, pair_id) is None
+                    or not controller.scans.has_proof(file)):
+                return None
+            return local, local_session, remote, remote_session
         if pair_id is not None:
             for process, session, state in (
                     (local, local_session, controller._Controller__progressive_local_scan_state),
@@ -1987,6 +1995,17 @@ class ModelUpdater:
         controller._Controller__progressive_remote_scan_session_changed = False
         return pending_completion_ids
 
+    def __recover_partial_folders(self, pair_id: str, gates: Counter) -> None:
+        controller = self._controller
+        local = getattr(controller, "_Controller__progressive_local_scan_state", None)
+        if not isinstance(local, _ProgressiveScanAccumulator) or not local.pair_scan_membership(pair_id)[1]:
+            return
+        names = controller._startup_recovery_saved_folders(pair_id)
+        if names:
+            started = controller._queue_startup().recover_proven_folders(pair_id, names, controller.queue_command)
+            if started:
+                gates["saved_root_admitted"] += started
+
     def _recover_startup(self, scan_wave: UpdateScans, enabled_path_pair_ids: set[str],
                          evidence: RebuildEvidence, model_builder: ModelBuilder) -> Counter | None:
         controller = self._controller
@@ -2020,8 +2039,11 @@ class ModelUpdater:
                 if not source_arrived and self.startup_stage_reads.requested(pair_id):
                     continue
                 gate, tokens = recovery_scope_gate(pair_id)
-                if gate == "pair_reconciliation" and self.__request_startup_local_refresh(pair_id, model_builder):
-                    gate = "local_refresh_requested"
+                if gate == "pair_reconciliation":
+                    if pair_id is not None and source_arrived:
+                        self.__recover_partial_folders(pair_id, startup_recovery_gates)
+                    if self.__request_startup_local_refresh(pair_id, model_builder):
+                        gate = "local_refresh_requested"
                 startup_recovery_gates[gate] += 1
                 if gate == "ready":
                     recovery_scopes[pair_id] = tokens

@@ -1966,7 +1966,7 @@ class Controller:
             self.__pending_queues, self.__startup_recovery_owners, self._startup_recovery,
             self._queue_transport() if transport is None else transport, self._queue_readiness(),
             getattr(updater, "startup_stage_reads", None),
-            getattr(updater, "saved_folder_scan_authority", lambda _pair: None),
+            getattr(updater, "saved_folder_scan_authority", lambda _pair, _file: None),
             partial(startup_owned_paths, busy_for_pair=self.pair_activity.busy_ids,
                     pending=self.__pending_queues, intents=self.__deferred_queue_intents,
                     children=self.__child_resumes, operations=self.__lftp_owner),

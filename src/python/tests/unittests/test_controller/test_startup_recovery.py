@@ -1,3 +1,5 @@
+import errno
+import os
 from collections import Counter
 from types import SimpleNamespace
 import time
@@ -299,3 +301,81 @@ def test_coalesced_final_scan_chunks_do_not_narrow_startup_recovery(saved_pairs,
         time.sleep(0.005)
     assert sorted(command.filename for command in enqueued) == sorted(expected)
     assert controller._startup_recovery.complete
+
+
+@pytest.mark.parametrize("blocked", ["sibling", "segmented", "damaged", "requested", "stopped", "changed"])
+def test_saved_folder_restart_isolated_from_failed_local_sibling(saved_pairs, monkeypatch, tmp_path, blocked):
+    """Use real scanner intake. A bad neighbor cannot authorize or block this folder."""
+    controller, scans = saved_pairs
+    local, remote = scans
+    pair = "second"
+    target = ModelFile.build_file_id("same", pair)
+    persist = controller._Controller__persist
+    stage = tmp_path / pair / "stage"
+    final = tmp_path / pair / "final"
+    other = final / "inaccessible"
+    other.mkdir()
+    denied = stage / "same" if blocked == "requested" else other
+    if blocked == "stopped":
+        persist.stopped_file_names.add(target)
+    if blocked == "changed":
+        (tmp_path / pair / "remote/same/leaf").write_bytes(b"changed content")
+    if blocked in {"segmented", "damaged"}:
+        controller._Controller__context.config.lftp.num_max_connections_per_dir_file = 4
+        (stage / "same/leaf.lftp").write_bytes(b"pa" + bytes(5))
+        sidecar = stage / "same/leaf.lftp.lftp-pget-status"
+        sidecar.write_bytes(b"size=7\n0.pos=2\n0.limit=7\n" if blocked == "segmented" else b"invalid")
+    original = os.scandir
+
+    def selective_error(path):
+        if not isinstance(path, int) and os.fsdecode(path) == str(denied):
+            raise PermissionError(errno.EACCES, "access denied", str(denied))
+        return original(path)
+
+    monkeypatch.setattr(os, "scandir", selective_error)
+    backend = controller._Controller__lftp
+    calls = []
+
+    def queue(name, is_dir, remote_base_dir_path, **_):
+        if remote_base_dir_path == str(tmp_path / pair / "remote"):
+            calls.append((name, is_dir))
+        return True
+
+    backend.queue.side_effect = queue
+    for scan in scans:
+        scan.force_scan(pair)
+        scan.run_loop()
+    updater = controller._Controller__updater
+    updater.update()
+    assert not controller.scans.reconciled(pair)
+    file = controller._Controller__model.get_file(target)
+    assert controller.scans.has_proof(file) == (blocked != "requested")
+    for _ in range(32):
+        controller.runtime_turn.run()
+        time.sleep(0.005)
+    assert not controller._startup_recovery.recovered(pair)
+    valid = blocked in {"sibling", "segmented"}
+    assert calls == ([("same", True)] if valid else [])
+    if valid:
+        # A later full scan must retire the pair without replaying this dispatch.
+        monkeypatch.setattr(os, "scandir", original)
+        local.force_scan(pair)
+        local.run_loop()
+        for _ in range(30):
+            controller.runtime_turn.run()
+            time.sleep(0.005)
+        assert controller._startup_recovery.recovered(pair)
+        assert calls == [("same", True)]
+
+
+def test_retry_reopens_only_the_saved_folder_that_lost_scan_authority():
+    recovery = StartupRecovery()
+    recovery.admit_early("first", "one")
+    recovery.admit_early("first", "two")
+    recovery.admit_early("other", "one")
+    recovery.retry("first", "one")
+    assert not recovery.admitted_early("first", "one")
+    assert recovery.admitted_early("first", "two")
+    recovery.finish({"first"})
+    assert not recovery.admitted_early("first", "two")
+    assert recovery.admitted_early("other", "one")

@@ -505,7 +505,7 @@ class FolderResumeStore:
         return source, accepted[1] if accepted is not None and accepted[0] is source else None
 
     def request(self, file: ModelFile, blocked: set[str], *, pending_completion: bool,
-                scanner_authority: Callable[[str | None], tuple[object, ...] | None]) -> SavedFolderRequest | None:
+                scanner_authority: Callable[[str | None, ModelFile], tuple[object, ...] | None]) -> SavedFolderRequest | None:
         saved = self.persist.folder_resume_intents.get(file.file_id)
         source, digest = self.selected_remote(file)
         if (saved is None or not eligible_saved_folder(file.full_path, source, blocked)
@@ -515,7 +515,7 @@ class FolderResumeStore:
         candidate = self.source(file, source)
         if candidate is None:
             return None
-        scans = scanner_authority(file.path_pair_id)
+        scans = scanner_authority(file.path_pair_id, file)
         return SavedFolderRequest(candidate, file.path_pair_id, saved, scans, self.refresh.generation,
                                   self.epochs.get(file.file_id, 0),
                                   digest)

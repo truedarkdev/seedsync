@@ -254,7 +254,7 @@ class LftpCommandRollback:
                     # The saved Queue did not send a PTY command.
                     # A new current scan can retry without reusing the old proof.
                     self.recovery_owners.release(file_id)
-                    self.recovery.retry(dispatch.path_pair_id)
+                    self.recovery.retry(dispatch.path_pair_id, dispatch.name)
         elif operation.action == "stop" and file_id is not None and stop is not None:
             admission = stop.admission.completed_rollback(
                 getattr(self.persist, "folder_resume_intents", {}), backend_outcome=completion.outcome,

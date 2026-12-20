@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional, Protocol
 
 from lftp import LftpError
-from model import ModelFile
+from model import ModelError, ModelFile
 from transfer import RcloneTransferError
 
 from . import startup_resume
@@ -60,7 +60,7 @@ class QueueStartup:
     transport: QueueTransport
     readiness: QueueReadiness
     reads: StartupStageReads | None
-    scan_authority: Callable[[str | None], tuple[object, ...] | None]
+    scan_authority: Callable[[str | None, ModelFile], tuple[object, ...] | None]
     owned_paths: StartupBusyRead
     completion_owned: Callable[[str], bool]
     moves: MoveReservations
@@ -122,7 +122,7 @@ class QueueStartup:
         )
         proof = read_saved_folder_proof(request, command.saved_folder_result, asynchronous=self.transport.asynchronous)
         if proof is SavedFolderProofWait.REFRESH:
-            self.recovery.retry(file.path_pair_id)
+            self.recovery.retry(file.path_pair_id, file.name)
         elif proof is SavedFolderProofWait.READ:
             assert request is not None and self.reads is not None
             self.reads.request_folder(command, request, self.wake)
@@ -190,7 +190,34 @@ class QueueStartup:
         self.logger.info("Recovered interrupted download '%s' from '%s'", name, staging_path)
         return True
 
+    def recover_proven_folders(
+            self, pair: str, names: frozenset[str], enqueue: Callable[[Command], None],
+    ) -> int:
+        """Route only proven saved roots through the normal guarded Queue."""
+        folders = self.readiness.folders()
+        blocked = self.owned_paths(pair) | marker_paths_for_pair(folders.persist.stopped_file_names, pair)
+        admitted = 0
+        for name in names:
+            if self.recovery.admitted_early(pair, name):
+                continue
+            file_id = ModelFile.build_file_id(name, pair)
+            try:
+                file = self.readiness.model.get_file(file_id)
+            except ModelError:
+                continue
+            request = folders.request(
+                file, blocked, pending_completion=self.completion_owned(file_id),
+                scanner_authority=self.scan_authority,
+            )
+            if request is not None and request.scans is not None:
+                self.recovery.admit_early(pair, name)
+                enqueue(Command(Command.Action.QUEUE, file_id, origin="startup_recovery"))
+                admitted += 1
+        return admitted
+
     def recover_folder(self, pair_id: Optional[str], name: str, eligible: bool, enqueue: Callable[[Command], None]) -> None:
+        if self.recovery.admitted_early(pair_id, name):
+            return
         file_id = ModelFile.build_file_id(name, pair_id)
         if eligible:
             enqueue(Command(Command.Action.QUEUE, file_id, origin="startup_recovery"))

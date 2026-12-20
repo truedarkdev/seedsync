@@ -270,6 +270,9 @@ class StartupRecovery:
         self._inspected: set[PairId] = set()
         self._awaiting: set[PairId] | None = None
         self._deferred: set[PairId] = set()
+        # A proven folder can start before its unrelated siblings settle.
+        # Remember only these early admissions until the pair catches up.
+        self._early: set[tuple[PairId, str]] = set()
 
     @property
     def complete(self) -> bool:
@@ -302,10 +305,20 @@ class StartupRecovery:
 
     def finish(self, scopes: AbstractSet[PairId]) -> None:
         self._inspected.update(scopes)
+        if self._early:
+            self._early = {key for key in self._early if key[0] not in scopes}
         if self._awaiting is not None:
             self._awaiting.difference_update(scopes)
 
-    def retry(self, pair_id: PairId) -> None:
+    def admitted_early(self, pair_id: PairId, name: str) -> bool:
+        return (pair_id, name) in self._early
+
+    def admit_early(self, pair_id: str, name: str) -> None:
+        self._early.add((pair_id, name))
+
+    def retry(self, pair_id: PairId, name: str | None = None) -> None:
+        if name is not None:
+            self._early.discard((pair_id, name))
         self._inspected.discard(pair_id)
         self._awaiting = None
 
