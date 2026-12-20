@@ -108,7 +108,7 @@ class ObservedLock:
         if owner is not None:
             self._report_slow_hold(owner, monotonic_ns())
 
-    def _report_slow_hold(self, owner, observed_ns):
+    def _report_slow_hold(self, owner: _Hold, observed_ns: int) -> None:
         elapsed = observed_ns - owner.started_ns
         if elapsed >= HOLD_LIMIT_NS and self._reported is not owner:
             self._reported = owner

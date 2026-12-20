@@ -113,7 +113,7 @@ from .placement_completion import MoveBinding
 from . import update_timing
 from .automatic_placement import (
     _current_final_presentation_binding,
-    _move_publication_binding, _pending_regular_proof_current, _regular_authority,
+    move_publication_binding, _pending_regular_proof_current, _regular_authority,
 )
 from .progress_observation import (
     _active_delta_poll_decision_diagnostics,
@@ -139,6 +139,7 @@ from .render_choice import RebuildEvidence, select_render
 
 from .render_choice import RenderChoice
 from .candidate_publication import CandidatePublication, PublicationRetry, clear_floor
+from .retirement_history import RetirementHistory
 from .pending_observation import PendingObservation
 from .render_observation import RenderObservation
 from .candidate_publication import _filter_actionable_move_retry_ids
@@ -237,6 +238,7 @@ class ModelUpdater:
         )
         self.__child_history = ChildTraceHistory()
         self.__publication_retry = PublicationRetry(controller)
+        self.__retirement_history = RetirementHistory()
         self.__final_folder_presentations = FinalFolderPresentationHolds()
         self.__local_addition_render = OrdinaryLocalAdditionRender()
         self.__children = ChildReconciliation(
@@ -1051,7 +1053,7 @@ class ModelUpdater:
                 for (name, pair_id, _), file_id in pending.items():
                     controller._pending_completions.regular.retire(
                         file_id, name, pair_id, retired_jobs.get(file_id),
-                        _move_publication_binding(controller, file_id, pair_id),
+                        move_publication_binding(controller, file_id, pair_id),
                     )
             live_model = getattr(controller, "_Controller__model", None)
             overlay_snapshot_reader = getattr(live_model, "active_progress_overlays_snapshot", None)
@@ -2185,6 +2187,7 @@ class ModelUpdater:
         if choice.route.required:
             candidate = CandidatePublication.render(
                 folders, model_builder, choice, transfer, scan_wave, evidence, self.__publication_retry,
+                self.__retirement_history,
             )
             publish_candidate(
                 candidate, observation, self._evict_recent_completion_snapshots,

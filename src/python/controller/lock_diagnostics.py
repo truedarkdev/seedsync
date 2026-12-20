@@ -7,8 +7,8 @@ def owner_location(thread_id: int) -> str:
     """Snapshot only the live owner's application frames, innermost first."""
     frame = None
     try:
-        frame = sys._current_frames().get(thread_id)
-        sites = []
+        frame = sys._current_frames().get(thread_id)  # pyright: ignore[reportPrivateUsage]  # CPython diagnostic API
+        sites: list[str] = []
         while frame is not None and len(sites) < 10:
             module = frame.f_globals.get("__name__")
             if type(module) is str and module.partition(".")[0] in {

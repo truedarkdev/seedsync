@@ -32,7 +32,7 @@ def _regular_authority(controller, pending) -> RegularAuthority:
     return RegularAuthority(
         getattr(process, "session_token", None),
         getattr(getattr(controller, "_path_pair_refresh", None), "requested", False),
-        partial(_move_publication_binding, controller), pending.contains_scope,
+        partial(move_publication_binding, controller), pending.contains_scope,
         getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {}),
     )
 
@@ -46,7 +46,7 @@ def _pending_regular_proof_current(
     return pending.regular.current(file_id, _regular_authority(controller, pending), own_fence)
 
 
-def _move_publication_binding(controller: object, file_id: str, pair_id: Optional[str]) -> MoveBinding:
+def move_publication_binding(controller: object, file_id: str, pair_id: Optional[str]) -> MoveBinding:
     publication = getattr(controller, "final_publication", None)
     if isinstance(publication, FinalMovePublication):
         if (binding := publication.identity(file_id, pair_id)) is not None:
@@ -78,7 +78,7 @@ def _current_final_presentation_binding(
         persisted = getattr(getattr(controller, "_Controller__persist", None), "final_move_succeeded_file_names", set())
         if not isinstance(current, set) or not isinstance(persisted, set) or file_id not in current or file_id not in persisted:
             return None
-    return _move_publication_binding(controller, file_id, pair_id)
+    return move_publication_binding(controller, file_id, pair_id)
 
 
 def _copy_publication_source(file: object) -> tuple[object, ...]:
@@ -103,7 +103,7 @@ class _AutomaticMoveBoundary:
         self.publication_scope: Optional[MovePublicationScope] = None
         self.final_publication: Optional[FinalPublicationReceipt] = None
         pair_id = file.path_pair_id
-        self.__publication_binding = _move_publication_binding(controller, file.file_id, pair_id)
+        self.__publication_binding = move_publication_binding(controller, file.file_id, pair_id)
         provider = (getattr(getattr(controller, "placement_continuity", None), "root_attempt", None) or getattr(controller, "_automatic_root_copy_attempt", None))
         attempt = provider(pair_id, file.file_id) if callable(provider) and pair_id is not None and not native_only else None
         if not isinstance(attempt, MoveCopyAttempt):
@@ -169,7 +169,7 @@ class _AutomaticMoveBoundary:
         return self.__pending_regular
 
     def lifecycle_current(self) -> bool:
-        current = _move_publication_binding(self.__controller, self.__file.file_id, self.__file.path_pair_id)
+        current = move_publication_binding(self.__controller, self.__file.file_id, self.__file.path_pair_id)
         return current.lifecycle_epoch == self.__publication_binding.lifecycle_epoch
 
     def bind_move_invalidation(self, pair_id: object, root_name: str, generation: int, token: int) -> None:

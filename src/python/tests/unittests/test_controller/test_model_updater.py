@@ -19314,7 +19314,10 @@ class TestModelUpdater(unittest.TestCase):
             listener.file_updated.side_effect = lambda _, new: record_phase(new)
             model.add_listener(listener)
 
-            ModelUpdater(controller).update()
+            if journal_state in ("settled_legacy", "rebased_inode"):
+                controller._retirement_journals = durable._retirement_journals
+            updater = ModelUpdater(controller)
+            updater.update()
 
             source, = (
                 source for source in builder.local_source_roots_snapshot()
@@ -19347,6 +19350,24 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual([] if claim_path is None else [claim_path], list(staging.iterdir()))
             if journal_path is not None:
                 self.assertEqual(prior_journal, journal_path.read_bytes())
+            if journal_state in ("settled_legacy", "rebased_inode"):
+                with patch.object(retirement_journal, "settled_regular_final",
+                                  wraps=retirement_journal.settled_regular_final) as check:
+                    builder.request_rebuild()
+                    updater.update()
+                    check.assert_not_called()
+                    self.assertNotIn(file_id, controller._pending_completions)
+                    self.assertNotIn(file_id, controller._Controller__persist.final_move_succeeded_file_names)
+                    # Even a byte-identical journal replacement requires fresh evidence.
+                    retirement_journal.write(journal_file, journal)
+                    builder.request_rebuild()
+                    updater.update()
+                    check.assert_called_once()
+                    self.assertEqual(prior_journal, journal_path.read_bytes())
+                    controller._pending_completions.add((name, pair_id, None))
+                    builder.request_rebuild()
+                    updater.update()
+                    self.assertEqual(check.call_count, 2)
 
     def test_deferred_completion_does_not_repeat_the_same_local_scan_request(self):
         controller = self._make_v092_pending_completion_controller()

@@ -26,6 +26,7 @@ from system import SystemFile
 from . import private_observation
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .build_route import BuildRoute
+from .retirement_history import RetirementHistory
 from .command_completion import clear_owned_floor
 from .model_builder import ModelBuilder, _AuthoritativePairBuild
 
@@ -181,11 +182,12 @@ class CandidatePublication:
     kind: str
     observation: private_observation.EffectiveBuildObservation | None
     applied_tokens: set[int] = field(default_factory=set)
+    history: RetirementHistory = field(default_factory=RetirementHistory)
 
     @classmethod
     def render(cls, folders: FolderPublication, model_builder: ModelBuilder, choice: RenderChoice,
                transfer: TransferUpdate, scan_wave: UpdateScans, evidence: RebuildEvidence,
-               retry: PublicationRetry) -> CandidatePublication:
+               retry: PublicationRetry, history: RetirementHistory) -> CandidatePublication:
         controller = folders.controller
         effective_observation = None
         diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
@@ -234,7 +236,7 @@ class CandidatePublication:
         )
 
         return cls(folders, model_builder, choice, transfer, scan_wave, evidence, retry, diagnostics, new_model,
-                   lifecycle_publication_build_kind, effective_observation)
+                   lifecycle_publication_build_kind, effective_observation, history=history)
 
     def annotate_move(self, file: ModelFile, previous: ModelFile | None = None) -> None:
         self.folders.annotate(self.scan_wave, file, previous)

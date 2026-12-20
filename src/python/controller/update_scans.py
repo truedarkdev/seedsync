@@ -31,7 +31,7 @@ from .placement_completion import MoveBinding
 
 from . import update_timing
 from .automatic_placement import (
-    _copy_publication_source, _move_publication_binding,
+    _copy_publication_source, move_publication_binding,
 )
 from .progress_observation import (
     _pending_queue_attempts,
@@ -80,7 +80,7 @@ class FolderPublication:
         moving = (getattr(getattr(self.controller, "placement_continuity", None), "has_active", None) or getattr(self.controller, "_has_active_root_copy", None))
         if callable(moving):
             file.final_move_active = moving(
-                file, _move_publication_binding(self.controller, file.file_id, file.path_pair_id),
+                file, move_publication_binding(self.controller, file.file_id, file.path_pair_id),
                 _copy_publication_source(file),
             ) is True
         if (file.final_move_active or previous is None or previous.file_id != file.file_id

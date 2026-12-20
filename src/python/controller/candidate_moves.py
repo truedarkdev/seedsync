@@ -8,7 +8,7 @@ from contextlib import suppress
 
 import time
 from functools import partial
-from typing import Callable, Optional, TYPE_CHECKING
+from typing import Callable, Optional, TYPE_CHECKING, cast
 
 from common.performance_diagnostics import (
     DURATION_MODEL_UPDATE_FINALIZATION_COMPLETION_GATE_PHYSICAL_PROOF,
@@ -70,10 +70,13 @@ class CandidateMoves:
         retirement_reader = getattr(journals, "recovering", None)
         retirement_recovery_ids = retirement_reader(new_model) if callable(retirement_reader) else set()
         retirement_discovery_unknown = retirement_recovery_ids is None
+        retirement_recovery_ids = candidate.history.discover(
+            journals, candidate, cast(set[str], retirement_recovery_ids) if isinstance(retirement_recovery_ids, set) else set(),
+            pending=pending_completions.snapshot().file_ids, failed=persist.move_failure_counts.keys(),
+            downloaded=persist.downloaded_file_names,
+        )
         if retirement_discovery_unknown:
             retirement_recovery_ids = set(new_model.get_file_ids())
-        elif not isinstance(retirement_recovery_ids, set):
-            retirement_recovery_ids = set()
         self.unknown = retirement_discovery_unknown
         self.recovering = retirement_recovery_ids
         self.resolve_folder = resolve_folder = getattr(controller, "_Controller__resolve_safe_final_move_paths", None)
@@ -356,6 +359,8 @@ class CandidateMoves:
         )
         if existing_final is not None:
             self.complete(file, existing_final)
+            if existing_final is AutomaticMoveOutcome.LOCAL and file.file_id in self.recovering:
+                self.candidate.history.checked_local(file.file_id)
             self.candidate.set_moving(file, False)
             return
         place = partial(self.execute, file, route, trace_completion_gate, quiet)
