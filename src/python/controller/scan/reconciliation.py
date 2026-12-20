@@ -51,6 +51,11 @@ class ReconciledScan:
     local: ScanSideState | None = None
     remote: ScanSideState | None = None
     remote_before_exclusions: dict[RootKey, SystemFile] | None = None
+    standing_remote_incomplete: set[PairId] | None = None
+
+    @property
+    def remote_incomplete(self) -> set[PairId] | None:
+        return self.remote.incomplete if self.remote is not None else self.standing_remote_incomplete
 
     def disjoint_local_presence(self, adopted_pairs: Collection[PairId]) -> set[RootKey]:
         if not self.plan.partial or not self.plan.allowed or self.local is None or self.remote is None:
@@ -133,10 +138,8 @@ class ReconciliationIntake:
     def reconcile(
             self, enabled_pairs: set[PairId], read_excludes: Callable[[], str], *, pair_delta: bool,
     ) -> ReconciledScan:
-        # Idle authoritative turns need no source walk or exclusion filtering.
-        excludes = read_excludes() if self.progressive and (
-            self.local.result is not None or self.remote.result is not None or not self.authoritative
-        ) else ""
+        arrived = self.local.result is not None or self.remote.result is not None
+        excludes = read_excludes() if self.progressive and arrived else ""
         return reconcile_scan_publication(
             self.reconciler, self.local, self.remote, enabled_pairs or {None}, excludes,
             authoritative=self.authoritative, first_published=self.first_published, pair_delta=pair_delta,
@@ -202,12 +205,22 @@ def reconcile_scan_publication(
 ) -> ReconciledScan:
     """Choose one reconciliation pass from the drain's joined coverage and change scope."""
     progressive = reconciler is not None
-    if not progressive or authoritative and local.result is None and remote.result is None:
+    if not progressive or (local.result is None and remote.result is None):
+        # A waiting pair can keep the joint scan incomplete for hours.
+        # Preserve its coverage fences without treating standing trees as a
+        # new observation on every progress tick.
+        unknown: set[PairId] = set()
+        incomplete = None
+        if progressive and not authoritative:
+            left = ScanSideState.observe(local, None, set())
+            right = ScanSideState.observe(remote, None, set())
+            unknown = _unknown_pairs(left, right, enabled_pairs)
+            incomplete = right.incomplete
         plan = plan_joint_scan_publication(
             local, remote, progressive=progressive, authoritative=authoritative, first_published=first_published,
-            unknown_pairs=set(), selected_final_pairs=None, changed_roots=False, has_roots=False,
+            unknown_pairs=unknown, selected_final_pairs=None, changed_roots=False, has_roots=False,
         )
-        return ReconciledScan(plan, [], [], set(), set(), set(), set())
+        return ReconciledScan(plan, [], [], unknown, set(), set(), set(), standing_remote_incomplete=incomplete)
 
     assert reconciler is not None
     local_touched = local.touched_keys()

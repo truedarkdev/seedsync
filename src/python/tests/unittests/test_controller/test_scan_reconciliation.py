@@ -82,3 +82,33 @@ def test_unjoined_remote_final_keeps_peer_progress_in_the_partial_scope():
     assert [(file.path_pair_id, file.size) for file in wave.remote_files] == [("peer", 30)]
     assert wave.disjoint_local_presence({"selected"}) == {("peer", "file.bin")}
     assert not wave.disjoint_local_presence(_PAIRS)
+
+
+def test_quiet_incomplete_pair_retains_uncertainty_without_replaying_the_library():
+    from controller.scan.reconciliation import ReconciliationIntake
+
+    local, remote = _ProgressiveScanAccumulator(), _ProgressiveScanAccumulator()
+    owner = JointScanReconciler()
+    _reconcile(owner, _observe(local, "local", 1, {"selected": 7, "peer": 11}),
+               _observe(remote, "remote", 1, {"selected": 7, "peer": 11}), authoritative=False)
+    partial = _observe(remote, "remote", 2, {"peer": 19}, final=False)
+    left = ScanPublicationInput.observe(None, local, progressive=True)
+    _reconcile(owner, left, partial, authoritative=False)
+    assert remote.incomplete_pairs() == {"peer"}
+    standing = owner.snapshot("peer")
+    idle = ReconciliationIntake(left, ScanPublicationInput.observe(None, remote, progressive=True),
+                                owner, authoritative=False, first_published=True)
+    with patch.object(local, "snapshot_for_pairs", side_effect=AssertionError("local replay")), \
+            patch.object(remote, "authority_for_pairs", side_effect=AssertionError("remote replay")), \
+            patch.object(owner, "reconcile", side_effect=AssertionError("unexpected publication")), \
+            patch("controller.scan.reconciliation.filter_remote_roots") as filtering:
+        result = idle.reconcile(_PAIRS, lambda: "*.tmp", pair_delta=True)
+        filtering.assert_not_called()
+    assert not result.plan.final and not result.plan.allowed and not result.plan.partial
+    assert result.unknown == {"peer"} and result.remote_incomplete == {"peer"}
+    assert result.local is None and result.remote is None
+    assert owner.snapshot("peer") == standing
+
+    changed = _reconcile(owner, left, _observe(remote, "remote", 2, {"peer": 19}), authoritative=False)
+    assert changed.plan.final and changed.plan.allowed and not changed.unknown
+    assert next(item for item in changed.remote_files if item.path_pair_id == "peer").size == 19

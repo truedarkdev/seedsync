@@ -145,8 +145,7 @@ class UpdateScans:
 
     @property
     def remote_incomplete(self):
-        side = self.result.remote
-        return side.incomplete if side is not None else None
+        return self.result.remote_incomplete
 
 
 def reconcile_scans(

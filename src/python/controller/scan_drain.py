@@ -154,7 +154,7 @@ def _drain_progressive_scan_updates(
     breadcrumb_trace = getattr(
         getattr(controller, "_Controller__context", None), "breadcrumb_trace", None,
     )
-    trace_enabled = _breadcrumb_effectively_enabled(
+    trace_enabled = bool(events) and _breadcrumb_effectively_enabled(
         breadcrumb_trace, "scan.lifecycle", "info",
     )
     root_shape_trace_enabled = _breadcrumb_effectively_enabled(
@@ -303,7 +303,7 @@ def _drain_progressive_scan_updates(
     if trace_enabled:
         after_details = _lifecycle_scan_details(events, accumulator, handoff_file_ids)
         authority_state_changed = before_authority_state != accumulator.lifecycle_trace_transition_token()
-        if events and _lifecycle_scan_transition_is_meaningful(
+        if _lifecycle_scan_transition_is_meaningful(
                 events, before_details, after_details, session_changed, authority_state_changed,
         ):
             _record_lifecycle_scan_breadcrumb(
