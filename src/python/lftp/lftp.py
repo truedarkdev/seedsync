@@ -3662,7 +3662,10 @@ class Lftp:
             "health", status_count=(len(statuses) if statuses is not None else None),
             healthy=self.__last_status_poll_healthy,
         )
-        return self._mirror_window.observe(statuses, self.__last_status_poll_healthy)
+        return self._mirror_window.observe(
+            statuses, self.__last_status_poll_healthy,
+            trace=getattr(self, "_Lftp__breadcrumb_trace", None), poll=safe_trace_poll_correlation,
+        )
 
     @cached_property
     def _mirror_window(self) -> MirrorWindow:
