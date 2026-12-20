@@ -449,3 +449,65 @@ def test_retryable_startup_guard_does_not_clear_saved_queue(reason, keep):
     assert retire.called is not keep
     assert recovery.admitted_early(pair, name) is not keep
     assert (key not in owners) is keep
+
+
+@pytest.mark.parametrize("rescan", ["peer", "same", "full", "session", "replaced"])
+def test_finish_folder_uses_only_scans_covering_its_pair(saved_pairs, monkeypatch, tmp_path, rescan):
+    from controller.completion_gate import CompletionGate, CompletionPoll
+    from controller.pending_completion_proof import CompletionBlocker, CompletionCandidateSources, CompletionRoute
+
+    controller, (local, _) = saved_pairs
+    controller._startup_recovery.finish({"first", "second"})
+    controller._Controller__persist.folder_resume_intents.clear()
+    pair = "first"
+    key = ModelFile.build_file_id("same", pair)
+    denied = tmp_path / pair / "final" / "denied"
+    denied.mkdir()
+    original = os.scandir
+
+    def selective_error(path):
+        if not isinstance(path, int) and os.fsdecode(path) == str(denied):
+            raise PermissionError(errno.EACCES, "access denied", str(denied))
+        return original(path)
+
+    monkeypatch.setattr(os, "scandir", selective_error)
+    source = tmp_path / pair / "remote/same/leaf"
+    stage = tmp_path / pair / "stage/same/leaf"
+    stage.with_suffix(".lftp").rename(stage)
+    stage.write_bytes(source.read_bytes())
+    os.utime(stage, ns=(source.stat().st_mtime_ns,) * 2)
+    local.force_scan(pair)
+    local.run_loop()
+    controller._Controller__updater.update()
+    file = controller._Controller__model.get_file(key)
+    builder = controller._Controller__model_builder
+    assert controller.scans.has_proof(file)
+    assert not controller.scans.reconciled(pair)
+    pending = controller._pending_completions
+    pending.add(("same", pair, "test"))
+    gate = CompletionGate(
+        CompletionPoll(True, set(), set()), set(), {pair}, builder,
+        lambda: (local, controller._Controller__progressive_local_scan_state),
+        Mock(), lambda _: None, None, lambda: True, Mock(), None,
+    )
+    assert gate.read(file, key)[0].blocker is None
+    local.force_scan("second")
+    local.run_loop()
+    if rescan == "session":
+        monkeypatch.setattr(local, "_ScannerProcess__session_token", "different")
+    elif rescan in {"same", "full"}:
+        local.force_scan(pair if rescan == "same" else None)
+        local.run_loop()
+    elif rescan == "replaced":
+        builder.set_local_files([])
+    allowed = rescan == "peer"
+    assert controller.scans.has_proof(file) is allowed
+    authority, regular = gate.read(file, key)
+    assert authority.blocker is (None if allowed else CompletionBlocker.LOCAL)
+    if allowed:
+        sources = CompletionCandidateSources(builder, None, {
+            "local_scan_session": local.session_token, "local_scan_generation": local.generation,
+            "reconciled_remote_path_pair_ids": {pair},
+        })
+        proof = sources.placement(pending, key, authority, regular, None, recovering=False)
+        assert proof.route is CompletionRoute.ORDINARY

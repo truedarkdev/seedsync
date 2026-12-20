@@ -13,6 +13,8 @@ from model import Model, ModelFile
 
 from . import private_observation
 from .completion_trace import CompletionTrace
+from .scan import root_proof
+from .scan.scanner_process import ScannerProcess
 from .pending_completion import PendingCompletions
 from .pending_completion_floor import PendingFloorProvenance
 from .pending_completion_proof import (
@@ -98,7 +100,14 @@ class CompletionGate:
         try:
             if file.full_path != file.name or ModelFile.build_file_id(file.full_path, file.path_pair_id) != file_id:
                 return False
-            cohort, accumulator = self.current_scan()
+            process, accumulator = self.scans()
+            if file.is_dir and file.path_pair_id is not None and isinstance(process, ScannerProcess):
+                # Queue and finish must agree on the latest scan covering this folder.
+                # A scan of another pair advances the process but not this root.
+                return root_proof.assess(
+                    file, self.builder, process, accumulator, remote_pairs=set(self.remote),
+                ).proof is not None
+            cohort = LocalScanCohort.bind(getattr(process, "session_token", None), getattr(process, "generation", None))
             if cohort is None:
                 return False
             if file.is_dir is not True and witness().verified:
