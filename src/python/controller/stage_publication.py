@@ -28,7 +28,8 @@ from .placement_observation import LocalMovePublication, _MoveMutationTracker
 from .retry_collision_admission import (
     collision_leaf_destination, collision_sources, collision_sources_match, equivalent_leaf, held_collision_leaf_matches,
 )
-from .retry_move import MoveFromStagingResult, RetiredRetryCollision, RetryCollisionSettlement
+from .placement_completion import MoveFromStagingResult
+from .retry_move import RetiredRetryCollision, RetryCollisionSettlement
 from .retry_root_proof import RetryStageRename
 from .scan import ScannerProcess
 from .placement_artifacts import StagingArtifactScope, scanned_remote_leaf, source_has_artifact, staging_artifacts_present
@@ -344,7 +345,8 @@ class StagePublication:
                 or owners.overlaps(self.source, self.final, native_owner)):
             return MoveFromStagingResult.DEFERRED
         if observe_paths is not None:
-            observe_paths(self.source, self.final)
+            with suppress(Exception):
+                observe_paths(self.source, self.final)
         if collision_paths is not None:
             relatives = collision_paths(self.file_id) if self._retired_collision is None else None
             claim = held_claim() if self._retired_collision is None else None

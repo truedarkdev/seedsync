@@ -1,0 +1,124 @@
+"""One coordinator's pending scan requests. No engine or controller calls under the lock."""
+
+from collections.abc import Callable, MutableSequence, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import suppress
+from multiprocessing import get_context
+from threading import Lock
+from typing import TypeVar, cast
+
+_Engine = TypeVar("_Engine")
+_Result = TypeVar("_Result")
+
+
+class StartupOrder:
+    """One generation's hints. A late preference changes order only, never scan coverage."""
+
+    def __init__(self, pairs: frozenset[str]) -> None:
+        self._indices = {pair: index for index, pair in enumerate(sorted(pairs))}
+        # Each byte changes only from zero to one. No shared lock can be left
+        # behind by an interrupted worker. A reader racing a hint can simply
+        # choose the next ordinary pair, with the same authority and scope.
+        self._flags = cast(MutableSequence[int], get_context("spawn").RawArray("B", len(pairs)))
+
+    def prefer(self, pair: str) -> None:
+        self._flags[self._indices[pair]] = 1
+
+    def selected(self, pair: str | None) -> bool:
+        return pair is not None and pair in self._indices and bool(self._flags[self._indices[pair]])
+
+
+class ScanSchedule:
+    def __init__(self) -> None:
+        self.mutex = Lock()
+        self.queue: dict[str | None, None] = {}
+        self._priority: set[str] = set()
+
+    def request(self, pair: str | None) -> str:
+        with self.mutex:
+            if None in self.queue:
+                return "coalesced_full"
+            if pair in self.queue:
+                return "coalesced_pair"
+            replacing = pair is None and bool(self.queue)
+            if replacing:
+                self.queue.clear()
+            self.queue[pair] = None
+            return "full_replaced" if replacing else "queued"
+
+    def prioritize(self, pair: str, active: set[str] | None, *, successor: bool) -> str:
+        with self.mutex:
+            if not successor and active is not None and pair in active:
+                return "coalesced_active"
+            if pair in self._priority:
+                return "coalesced_pending"
+            self._priority.add(pair)
+            return "queued"
+
+    def take(self) -> tuple[set[str] | None, bool]:
+        """A higher priority scan covers pending ordinary requests for those same pairs."""
+        with self.mutex:
+            priority = self._take_priority()
+            if priority:
+                for pair in priority:
+                    self.queue.pop(pair, None)
+                return priority, True
+            return self._take_ordinary(), False
+
+    def _take_priority(self) -> set[str]:
+        pairs, self._priority = self._priority, set()
+        return pairs
+
+    def _take_ordinary(self) -> set[str] | None:
+        requests, self.queue = self.queue, {}
+        return {pair for pair in requests if pair is not None} or None
+
+    def priority_pending(self, pair: str | None = None) -> bool:
+        with self.mutex:
+            return pair in self._priority if pair is not None else bool(self._priority)
+
+    def select_waiting(self, pairs: Sequence[str | None], remaining: list[int]) -> int | None:
+        """Prefer a waiting pair in a running batch. Its required successor stays queued."""
+        with self.mutex:
+            return next((index for index in remaining if pairs[index] in self._priority), None)
+
+    def empty(self) -> bool:
+        with self.mutex:
+            return not self.queue and not self._priority
+
+
+def run_bounded(
+        scanners: Sequence[_Engine], scan: Callable[[_Engine], _Result], name: str, *,
+        priority: Callable[[list[int]], int | None] | None = None,
+        on_priority: Callable[[], None] | None = None, reserve_local_slot: bool = False,
+) -> list[_Result]:
+    """Maintain four ordinary slots and optionally reserve a fifth for selected local work."""
+    if not scanners:
+        return []
+    ordinary = min(4, len(scanners))
+    capacity = min(ordinary + int(reserve_local_slot), len(scanners))
+    pending: dict[Future[_Result], int] = {}
+    completed: dict[int, _Result] = {}
+    remaining = list(range(len(scanners)))
+    with ThreadPoolExecutor(max_workers=capacity, thread_name_prefix=name) as pool:
+        while remaining or pending:
+            while remaining and len(pending) < capacity:
+                selected = priority(remaining) if priority is not None else None
+                if selected is None and len(pending) >= ordinary:
+                    break
+                index = selected if selected is not None else remaining[0]
+                remaining.remove(index)
+                pending[pool.submit(scan, scanners[index])] = index
+                if selected is not None and on_priority is not None:
+                    with suppress(Exception):
+                        on_priority()
+            timeout = 0.05 if priority is not None and remaining and len(pending) < capacity else None
+            done, _ = wait(tuple(pending), timeout=timeout, return_when=FIRST_COMPLETED)
+            try:
+                for future in done:
+                    completed[pending.pop(future)] = future.result()
+            except Exception:
+                for future in pending:
+                    future.cancel()
+                raise
+    return [completed[index] for index in range(len(scanners))]

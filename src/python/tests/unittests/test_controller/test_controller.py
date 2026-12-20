@@ -17001,7 +17001,8 @@ class TestController(unittest.TestCase):
             original_unlink = os.unlink
 
             def preserve_temporary_residue(path: str) -> None:
-                if path == temporary_path:
+                if path == temporary_path or (os.path.basename(path).startswith(".seedsync-publish-")
+                                               and os.path.samefile(os.path.dirname(path), residue_root)):
                     raise OSError(errno.EACCES, "temporary cleanup denied")
                 original_unlink(path)
 
@@ -17010,7 +17011,9 @@ class TestController(unittest.TestCase):
                     side_effect=disappear_destination_parent), \
                     patch.object(
                         placement_publication, "copy_to_publish_temporary",
-                        return_value=(temporary_path, None),
+                        return_value=placement_publication.ScratchCopy.capture(
+                            placement_publication.ScratchEntry.bind(temporary_path),
+                        ),
                     ), \
                     patch("controller.controller.os.unlink", side_effect=preserve_temporary_residue):
                 result = self.controller._Controller__move_from_staging("sample-file.bin")

@@ -8,7 +8,7 @@ import time
 from datetime import datetime
 from typing import List, Optional
 
-from .scanner_process import IScanner, ScannerError, ScanProgressCallback
+from .contract import IScanner, ScannerError, ScanProgressCallback
 from common import overrides, Localization, Constants
 from common.breadcrumb_trace import opaque_trace_correlation
 from common.performance_diagnostics import (
@@ -40,6 +40,8 @@ class LocalScanner(IScanner):
     """
     Scanner implementation to scan the local filesystem
     """
+    source = "local"
+
     def __init__(self,
                  local_path: str,
                  use_temp_file: bool,

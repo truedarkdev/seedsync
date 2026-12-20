@@ -18,6 +18,7 @@ from model import ModelFile
 from . import retirement_journal
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
 from .placement_commands import PlacementCommandScope
+from .placement_completion import PlacementOperation, ProvisionalPlacement
 from .retirement_journal import (
     NativeMarkerSyncError, NativeRenameBinding, NativeRenameReceipt, PendingNativeMarkerSync, PreparedNativeRename,
 )
@@ -70,6 +71,7 @@ class NativeChildPlacement:
     def __init__(self, binding: NativeRenameBinding) -> None:
         self.binding = binding
         self._directory_renamed = False
+        self._awaiting_verification = False
         self.directory_admitting = False
         self._preparation: Future[PreparedNativeRename] | None = None
         self._preparation_lane: MoveCopyAttempt | None = None
@@ -110,6 +112,7 @@ class NativeChildPlacement:
             if not self._receipt_work.done():
                 return NativeChildStep.WAITING
             finished, self._receipt_work = self._receipt_work, None
+            self._awaiting_verification = False
             outcome = finished.result()
             if isinstance(outcome, NativeRenameReceipt):
                 self.close_anchors()
@@ -183,7 +186,7 @@ class NativeChildPlacement:
         rename = self._rename
         work = rename or self._receipt_work
         if work is None:
-            return self._receipt is not None
+            return self._awaiting_verification or self._receipt is not None
         if not work.done():
             return True
         if work.cancelled() or work.exception() is not None:
@@ -191,6 +194,9 @@ class NativeChildPlacement:
         result = work.result()
         if rename is not None:
             return result is None
+        if result is NativeChildStep.WAITING:
+            # A busy nonblocking commit keeps its verified receipt for retry.
+            return self._receipt is not None
         return isinstance(result, NativeRenameReceipt) or (
             result in _PUBLISHED_PHASES and result is not NativeChildStep.HANDOFF_UNCONFIRMED
         )
@@ -238,6 +244,9 @@ class NativeChildPlacement:
         return result is None, failure
 
     def finish_rename(self) -> None:
+        # Harvest and verification occur on different controller turns. The
+        # exact journal still owns this move while neither future is present.
+        self._awaiting_verification = self.prepared is not None and self.prepared.record is not None
         self.prepared = None
         self.fallback = None
         self.close_anchors()
@@ -482,13 +491,6 @@ class VerifiedChildWork:
     handed_off: bool
 
 
-@dataclass(frozen=True, slots=True)
-class _NativeProjection:
-    is_current: Callable[[], bool]
-    provisional_final: bool
-    provisional_download: bool
-
-
 @dataclass
 class NativeChildAttempt(Generic[_Authority]):
     scope: NativeChildScope
@@ -500,7 +502,7 @@ class NativeChildAttempt(Generic[_Authority]):
     directory_command: Command | None = None
     resume_retirement_handled: bool = False
     publication_effects: Callable[[], None] | None = None
-    _projection: _NativeProjection | None = field(default=None, init=False, repr=False)
+    _projection: ProvisionalPlacement | None = field(default=None, init=False, repr=False)
     _publication_confirmed: bool = field(default=False, init=False, repr=False)
     directory_admission_current: Callable[[], bool] | None = None
     _directory_command_lock: Lock = field(default_factory=Lock, repr=False)
@@ -508,13 +510,9 @@ class NativeChildAttempt(Generic[_Authority]):
     def offer_projection(
             self, persist: ControllerPersist, is_current: Callable[[], bool], *, record_markers: bool = True,
     ) -> None:
-        file_id = self.scope.file_id
-        provisional_final = record_markers and file_id not in persist.final_move_succeeded_file_names
-        provisional_download = not self.scope.directory and record_markers and file_id not in persist.downloaded_file_names
-        if record_markers:
-            persist.downloaded_file_names.add(file_id)
-            persist.final_move_succeeded_file_names.add(file_id)
-        self._projection = _NativeProjection(is_current, provisional_final, provisional_download)
+        self._projection = PlacementOperation(persist, self.scope.file_id).offer_publication(
+            is_current, directory=self.scope.directory, record=record_markers,
+        )
 
     @property
     def publication_confirmed(self) -> bool:
@@ -522,7 +520,7 @@ class NativeChildAttempt(Generic[_Authority]):
 
     def confirm_projection(self) -> bool:
         if not self._publication_confirmed:
-            if self._projection is not None and not self._projection.is_current():
+            if self._projection is not None and not self._projection.confirm():
                 return False
             self._publication_confirmed = True
         return True
@@ -538,11 +536,7 @@ class NativeChildAttempt(Generic[_Authority]):
         if self._projection is None or self._publication_confirmed:
             return
         projection, self._projection = self._projection, None
-        file_id = self.scope.file_id
-        if projection.provisional_final:
-            persist.final_move_succeeded_file_names.discard(file_id)
-        if projection.provisional_download:
-            persist.downloaded_file_names.discard(file_id)
+        projection.revoke(persist)
 
     def take_directory_command(self) -> Command | None:
         with self._directory_command_lock:

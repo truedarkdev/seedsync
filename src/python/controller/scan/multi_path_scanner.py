@@ -1,13 +1,12 @@
 # Copyright 2024, RapidCopy Contributors, All rights reserved.
 
 import logging
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-import threading
 from typing import Callable, List, Optional
 
-from .scanner_process import IScanner, ScannerError, ScanProgressCallback
+from .schedule import ScanSchedule, StartupOrder, run_bounded
+from .contract import IScanner, ScannerError, ScanProgressCallback
 from .local_scanner import LocalScanner
-from .remote_scanner import RemoteScanLease, RemoteScanner
+from .remote_scanner import GenerationInstall, RemoteScanLease, RemoteScanner
 from common import overrides
 from common.performance_diagnostics import (
     begin_optional_duration,
@@ -19,66 +18,12 @@ from common.performance_diagnostics import (
 from system import SystemFile
 
 
-def _run_bounded_scan_tasks(scanners: List[object], scan_one: Callable[[object], object],
-                            thread_name_prefix: str) -> List[object]:
-    """Run one task per selected scanner with a bounded rolling worker pool.
-
-    ``Executor.map`` submits the whole iterable up front and yields results in
-    input order.  That ordering can leave later path pairs invisible when an
-    early worker is slow or fails.  Keep at most four futures in flight, submit
-    the next scanner as soon as any worker finishes, and restore input order
-    only after every selected pair has had a chance to run.
-    """
-    if not scanners:
-        return []
-
-    max_workers = min(4, len(scanners))
-    completed: dict[int, object] = {}
-    pending = {}
-    next_index = 0
-    fatal_error: Optional[Exception] = None
-
-    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=thread_name_prefix) as executor:
-        while next_index < max_workers:
-            pending[executor.submit(scan_one, scanners[next_index])] = next_index
-            next_index += 1
-
-        while pending:
-            done, _ = wait(tuple(pending), return_when=FIRST_COMPLETED)
-            for future in done:
-                index = pending.pop(future)
-                try:
-                    completed[index] = future.result()
-                except Exception as error:
-                    fatal_error = error
-
-            if fatal_error is not None:
-                # A fatal worker error preserves the existing fail-fast
-                # contract.  Cancel queued futures; running tasks are joined
-                # by the executor context before the error is re-raised.
-                for future in pending:
-                    future.cancel()
-                break
-
-            for _ in done:
-                if next_index < len(scanners):
-                    pending[executor.submit(scan_one, scanners[next_index])] = next_index
-                    next_index += 1
-
-    if fatal_error is not None:
-        raise fatal_error
-
-    ordered_results: List[object] = []
-    for index in range(len(scanners)):
-        result = completed[index]
-        ordered_results.append(result)
-    return ordered_results
-
-
 class MultiPathLocalScanner(IScanner):
     """
     Scanner that aggregates local scan results from multiple path pairs.
     """
+    source = "local"
+
 
     def __init__(
         self,
@@ -91,8 +36,8 @@ class MultiPathLocalScanner(IScanner):
         self.__scan_target_path_pair_ids: Optional[set[str]] = None
         self.__progress_callback: Optional[ScanProgressCallback] = None
         self.__failed_path_pair_ids: set[str | None] = set()
-        self.__priority_lock = threading.Lock()
-        self.__priority_path_pair_ids: set[str] = set()
+        self.__schedule = ScanSchedule()
+        self.__standalone = True
 
     @overrides(IScanner)
     def set_base_logger(self, base_logger: logging.Logger) -> None:
@@ -130,8 +75,11 @@ class MultiPathLocalScanner(IScanner):
 
     def prioritize_path_pair(self, path_pair_id: str) -> None:
         """Reserve one extra startup worker for a newly selected pair."""
-        with self.__priority_lock:
-            self.__priority_path_pair_ids.add(path_pair_id)
+        self.__schedule.prioritize(path_pair_id, None, successor=True)
+
+    def bind_schedule(self, schedule: ScanSchedule) -> None:
+        self.__schedule = schedule
+        self.__standalone = False
 
     @overrides(IScanner)
     def scanned_path_pair_ids(self) -> set[str | None]:
@@ -166,7 +114,21 @@ class MultiPathLocalScanner(IScanner):
                     raise
                 return scanner, err.files or [], err
 
-        scan_results = self.__run_priority_bounded_tasks(scanners, scan_one)
+        ids = [scanner.path_pair_id for scanner in scanners]
+
+        def record_priority() -> None:
+            if self.__performance_diagnostics is not None:
+                self.__performance_diagnostics.increment("scan_priority_targeted_runs")
+
+        try:
+            scan_results = run_bounded(
+                scanners, scan_one, "local-scan",
+                priority=lambda remaining: self.__schedule.select_waiting(ids, remaining),
+                on_priority=record_priority, reserve_local_slot=True,
+            )
+        finally:
+            if self.__standalone:
+                self.__schedule.take()
         aggregation_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION)
         try:
             for scanner, files, err in scan_results:
@@ -210,71 +172,6 @@ class MultiPathLocalScanner(IScanner):
             )
         return all_files
 
-    def __take_priority_index(self, scanners: List[LocalScanner], remaining: List[int]) -> Optional[int]:
-        with self.__priority_lock:
-            for index in remaining:
-                path_pair_id = scanners[index].path_pair_id
-                if path_pair_id in self.__priority_path_pair_ids:
-                    self.__priority_path_pair_ids.discard(path_pair_id)
-                    return index
-            # Drop requests for pairs not participating in this generation.
-            active_ids = {scanners[index].path_pair_id for index in remaining}
-            self.__priority_path_pair_ids.intersection_update(active_ids)
-        return None
-
-    def __run_priority_bounded_tasks(
-        self,
-        scanners: List[LocalScanner],
-        scan_one: Callable[[LocalScanner], tuple[LocalScanner, List[SystemFile], Optional[ScannerError]]],
-    ) -> List[tuple[LocalScanner, List[SystemFile], Optional[ScannerError]]]:
-        """Run four ordinary pairs while reserving one slot for UI priority."""
-        if not scanners:
-            return []
-        normal_workers = min(4, len(scanners))
-        total_workers = min(normal_workers + 1, len(scanners))
-        completed: dict[int, tuple[LocalScanner, List[SystemFile], Optional[ScannerError]]] = {}
-        pending: dict[object, int] = {}
-        remaining = list(range(len(scanners)))
-        fatal_error: Optional[Exception] = None
-
-        with ThreadPoolExecutor(max_workers=total_workers, thread_name_prefix="local-scan") as executor:
-            def submit(index: int) -> None:
-                remaining.remove(index)
-                pending[executor.submit(scan_one, scanners[index])] = index
-
-            while remaining and len(pending) < normal_workers:
-                submit(remaining[0])
-
-            while pending:
-                priority_index = self.__take_priority_index(scanners, remaining)
-                if priority_index is not None and len(pending) < total_workers:
-                    submit(priority_index)
-                    diagnostics = self.__performance_diagnostics
-                    if diagnostics is not None:
-                        try:
-                            diagnostics.increment("scan_priority_targeted_runs")
-                        except Exception:
-                            pass
-
-                done, _ = wait(tuple(pending), timeout=0.05, return_when=FIRST_COMPLETED)
-                for future in done:
-                    index = pending.pop(future)
-                    try:
-                        completed[index] = future.result()
-                    except Exception as error:
-                        fatal_error = error
-                if fatal_error is not None:
-                    for future in pending:
-                        future.cancel()
-                    break
-                while remaining and len(pending) < normal_workers:
-                    priority_index = self.__take_priority_index(scanners, remaining)
-                    submit(priority_index if priority_index is not None else remaining[0])
-
-        if fatal_error is not None:
-            raise fatal_error
-        return [completed[index] for index in range(len(scanners))]
-
     def pop_managed_extract_file_ids(self) -> List[str]:
         managed_extract_file_ids: List[str] = []
         for scanner in self.__scanners:
@@ -282,10 +179,15 @@ class MultiPathLocalScanner(IScanner):
         return sorted(set(managed_extract_file_ids))
 
 
+RemoteObservation = tuple[RemoteScanner, List[SystemFile], Optional[ScannerError]]
+
+
 class MultiPathRemoteScanner(IScanner):
     """
     Scanner that aggregates remote scan results from multiple path pairs.
     """
+    source = "remote"
+
 
     def __init__(
         self,
@@ -293,6 +195,7 @@ class MultiPathRemoteScanner(IScanner):
         performance_diagnostics: Optional[PerformanceDiagnosticsCollector] = None,
     ):
         self.logger = logging.getLogger("MultiPathRemoteScanner")
+        self.__startup_order: StartupOrder | None = None
         self.__scanners = scanners
         self.__performance_diagnostics = performance_diagnostics
         self.__scan_target_path_pair_ids: Optional[set[str]] = None
@@ -367,19 +270,18 @@ class MultiPathRemoteScanner(IScanner):
         scanners = [scanner for scanner in self.__scanners if self.__scan_target_path_pair_ids is None or
                     scanner.path_pair_id in self.__scan_target_path_pair_ids]
 
-        # RemoteScanner performs setup (including scanfs check/copy) and the
-        # scan over one SSH transport.  Keep a generation serialized while any
-        # selected scanner is still on its first run: multiple first-run
-        # transports to the same destination can contend for one password
-        # prompt.  Once all selected scanners have completed setup, refreshes
-        # use the bounded worker pool to avoid making every refresh wait for
-        # the slowest path pair.
+        # First-run authentication and installation must never race. Compatible
+        # concrete members share a master and one installation under the lease.
         first_run_states = [self.__scanner_is_first_run(scanner) for scanner in scanners]
 
-        def scan_one(scanner: RemoteScanner, lease_held: bool = False) -> tuple[RemoteScanner, List[SystemFile], Optional[ScannerError]]:
+        def scan_one(scanner: RemoteScanner, lease_held: bool = False,
+                     installation: GenerationInstall | None = None) -> RemoteObservation:
             err: Optional[ScannerError] = None
             try:
-                files = scanner.scan_with_remote_scan_lease_held() if lease_held else scanner.scan()
+                if installation is not None:
+                    files = scanner.scan_with_remote_scan_lease_held(installation=installation)
+                else:
+                    files = scanner.scan_with_remote_scan_lease_held() if lease_held else scanner.scan()
             except ScannerError as scan_error:
                 if not scan_error.recoverable:
                     raise
@@ -405,8 +307,15 @@ class MultiPathRemoteScanner(IScanner):
                     try:
                         for scanner in scanners[1:]:
                             scanner.set_generation_ssh_reuse(control_master)
-                        scan_results = self.__run_scan_tasks(
-                            scanners, lambda scanner: scan_one(scanner, lease_held=True), first_run_states)
+                        if self.__compatible_startup(scanners):
+                            shared = GenerationInstall()
+                            scan_results = run_bounded(
+                                scanners, lambda scanner: scan_one(scanner, True, shared), "remote-startup",
+                                priority=lambda remaining: self.__preferred_index(scanners, remaining),
+                            )
+                        else:
+                            scan_results = self.__run_scan_tasks(
+                                scanners, lambda scanner: scan_one(scanner, lease_held=True), first_run_states)
                     finally:
                         try:
                             scanners[0].close_generation_ssh_reuse()
@@ -446,11 +355,38 @@ class MultiPathRemoteScanner(IScanner):
             )
         return all_files
 
+    def set_startup_order(self, order: StartupOrder | None) -> None:
+        self.__startup_order = order
+
+    def __preferred_index(self, scanners: List[RemoteScanner], remaining: list[int]) -> int | None:
+        order = self.__startup_order
+        if order is None:
+            return None
+        return next((index for index in remaining if order.selected(scanners[index].path_pair_id)), None)
+
     @staticmethod
-    def __run_scan_tasks(scanners: List[RemoteScanner], scan_one, first_run_states: List[bool]):
+    def __compatible_startup(scanners: List[RemoteScanner]) -> bool:
+        if len(scanners) < 2 or any(type(scanner) is not RemoteScanner for scanner in scanners):
+            return False
+        key = scanners[0].startup_script_key()
+        return key is not None and all(scanner.startup_script_key() == key for scanner in scanners)
+
+    def startup_parallel_pairs(self) -> frozenset[str]:
+        """Only a compatible startup may reorder reads without requesting another scan."""
+        scanners = self.__scanners
+        if not self.__compatible_startup(scanners) or self.__shared_generation_lease(scanners) is None:
+            return frozenset()
+        ids = frozenset(s.path_pair_id for s in scanners if s.path_pair_id)
+        return ids if len(ids) == len(scanners) else frozenset()
+
+    @staticmethod
+    def __run_scan_tasks(
+            scanners: List[RemoteScanner], scan_one: Callable[[RemoteScanner], RemoteObservation],
+            first_run_states: List[bool],
+    ) -> List[RemoteObservation]:
         if any(first_run_states):
             return [scan_one(scanner) for scanner in scanners]
-        return _run_bounded_scan_tasks(scanners, scan_one, "remote-scan")
+        return run_bounded(scanners, scan_one, "remote-scan")
 
     @staticmethod
     def __shared_generation_lease(scanners: List[RemoteScanner]) -> Optional[RemoteScanLease]:

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Optional, Sequence, TYPE_CHECKING
+from typing import Callable, Optional, Sequence, TYPE_CHECKING, cast
 
 from common.breadcrumb_trace import model_trace_enabled as _breadcrumb_effectively_enabled
 from common.breadcrumb_trace import trace_session_digest
@@ -17,14 +17,15 @@ from . import private_observation
 from .completion_trace import CompletionTrace
 from .model_builder import ModelBuilder
 from .placement_recovery import NativeRecovery
-from .scan import ScannerProcess, ScannerResult
+from .scan.scanner_process import ScannerProcess
+from .scan.contract import ScannerResult
 from .scan.intake import (
     ProgressiveScanIntake, ScanSessionBinding, confirmed_failed_local_absences,
     scan_session_token,
 )
 from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.reconciliation import JointScanReconciler
-from .scan.scanner_process import _record_root_shape_breadcrumb
+from .scan.producer_trace import record_root_shape_breadcrumb as _record_root_shape_breadcrumb
 
 from .scan_observation import (
     _SCAN_MARKER_TRACE_CATEGORY, _lifecycle_scan_details, _lifecycle_scan_transition_is_meaningful,
@@ -67,6 +68,14 @@ def _current_scan_session_token(controller: "Controller", side: str) -> Optional
     return scan_session_token(process)
 
 
+def file_inventory(controller: "Controller") -> JointScanReconciler:
+    inventory = getattr(controller, "_Controller__progressive_joint_reconciler", None)
+    if not isinstance(inventory, JointScanReconciler):
+        inventory = JointScanReconciler()
+        setattr(controller, "_Controller__progressive_joint_reconciler", inventory)
+    return inventory
+
+
 def _ensure_progressive_scan_state(
         controller: "Controller", side: str, *, bind_current_session: bool = True,
 ) -> _ProgressiveScanAccumulator:
@@ -74,7 +83,9 @@ def _ensure_progressive_scan_state(
     state_name = "_Controller__progressive_{}_scan_state".format(side)
     accumulator = getattr(controller, state_name, None)
     if not isinstance(accumulator, _ProgressiveScanAccumulator):
-        accumulator = _ProgressiveScanAccumulator(retain_remote_fingerprints=side == "remote")
+        accumulator = _ProgressiveScanAccumulator(
+            retain_remote_fingerprints=side == "remote", inventory=file_inventory(controller),
+        )
         setattr(controller, state_name, accumulator)
     updater = getattr(controller, "_Controller__updater", None)
     trace = getattr(updater, "completion_trace", None)
@@ -117,7 +128,7 @@ def _pop_scan_updates(controller: "Controller", side: str, process: object) -> O
                 not accumulator.has_move_invalidations() and accumulator.session_token is None:
             delattr(controller, state_name)
         pop_latest = getattr(process, "pop_latest_result", None)
-        return pop_latest() if callable(pop_latest) else None
+        return cast(Callable[[], ScannerResult | None], pop_latest)() if callable(pop_latest) else None
     return _drain_progressive_scan_updates(controller, side, process)
 
 
@@ -180,7 +191,7 @@ def _drain_progressive_scan_updates(
             flow_id="scan-accumulator:{}".format(side),
         )
 
-    terminal_selected = None
+    terminal_selected: private_observation.TerminalSelection | None = None
 
     def read_terminal_observer():
         nonlocal terminal_selected
@@ -219,14 +230,10 @@ def _drain_progressive_scan_updates(
                  event.diagnostic_terminal_source["producer_lineage"].get("session") ==
                      trace_session_digest(event.session_token))]
             if relevant:
-                proof_map = getattr(accumulator, "_ProgressiveScanAccumulator__regular_root_observations", {})
-                authority = getattr(accumulator, "_ProgressiveScanAccumulator__authoritative_by_pair", {})
-                fences = getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {})
-                proof = proof_map.get((selected_pair, selected_name)) if isinstance(proof_map, dict) else None
+                proof, current = accumulator.regular_trace_inputs(selected_pair, selected_name)
                 root = proof[0] if isinstance(proof, tuple) and len(proof) == 4 else None
-                event_root_present = any(isinstance(item, SystemFile) and item.path_pair_id == selected_pair
+                event_root_present = any(item.path_pair_id == selected_pair
                                          and item.name == selected_name for event in relevant for item in event.files)
-                current = authority.get(selected_pair, {}).get(selected_name) if isinstance(authority, dict) else None
                 proof_time = proof[3] if isinstance(proof, tuple) and len(proof) == 4 else None
                 witness_states = [event.diagnostic_terminal_source["regular_lineage"].get("state")
                     for event in relevant
@@ -244,19 +251,19 @@ def _drain_progressive_scan_updates(
                     "witness_source_omitted": not witness_source_present,
                     "witness_source_state": witness_source_state,
                     "witness_source_incomplete": witness_source_state in ("observing", "unknown"),
-                    "proof_session": trace_session_digest(proof[1]) if root is not None else None,
-                    "proof_generation": proof[2] if root is not None else None,
+                    "proof_session": trace_session_digest(proof[1]) if proof is not None else None,
+                    "proof_generation": proof[2] if proof is not None else None,
                     "proof_matches_offered_object": any(root is item for event in relevant for item in event.files)
                         if root is not None else None,
                     "proof_matches_authoritative_object": root is current if root else None,
                     "proof_start_wall_us": str(int(proof_time.timestamp() * 1_000_000))
                         if isinstance(proof_time, datetime) else None,
-                    "fence_present": bool(fences.get((selected_pair, selected_name))) if isinstance(fences, dict) else None,
+                    "fence_present": accumulator.has_root_move_invalidation(selected_pair, selected_name),
                     "event_failed": bool(getattr(relevant[-1], "failed", False)),
                     "order_basis": "accumulator_intake",
                 }, deduplicate=True)
     if root_shape_trace_enabled and events:
-        result_files = list(getattr(result, "files", ())) if result is not None else []
+        result_files: list[SystemFile] = result.files if result is not None else []
         raw_result_generation = getattr(result, "generation", 0) if result is not None else 0
         result_generation = raw_result_generation if type(raw_result_generation) is int else 0
         _record_root_shape_breadcrumb(
@@ -271,7 +278,7 @@ def _drain_progressive_scan_updates(
             progressive=True,
             phase="accumulator_commit",
             flow_id="scan-accumulator:{}".format(side),
-            extra_details=accumulator.root_shape_trace(),
+            extra_details=dict(accumulator.root_shape_trace()),
         )
     if scan_marker_trace_enabled:
         # The accumulator may reject every queued row as stale.  Emit the
@@ -299,23 +306,10 @@ def _merge_targeted_legacy_scan_files(
     controller: "Controller", side: str, result: ScannerResult, files: Sequence[SystemFile],
 ) -> list[SystemFile]:
     """Retain unselected roots when a legacy scanner returns one target pair."""
-    state_name = "_Controller__legacy_{}_scan_files".format(side)
-    cached = getattr(controller, state_name, None)
-    if not isinstance(cached, dict):
-        cached = {}
-    targeted = bool(getattr(result, "is_targeted_scan", False))
-    raw_ids = getattr(result, "scanned_path_pair_ids", set())
-    selected_ids = set(raw_ids) if isinstance(raw_ids, set) else set()
-    if not targeted:
-        cached = {
-            (getattr(file, "path_pair_id", None), file.name): file
-            for file in files
-        }
-    elif selected_ids:
-        for key in [key for key in cached if key[0] in selected_ids]:
-            cached.pop(key, None)
-        for file in files:
-            if getattr(file, "path_pair_id", None) in selected_ids:
-                cached[(file.path_pair_id, file.name)] = file
-    setattr(controller, state_name, cached)
-    return list(cached.values())
+    # Real scanner drains already include retained roots from the inventory.
+    # An unbound one-shot producer needs the same per-pair replacement here.
+    evidence = getattr(controller, "_Controller__progressive_{}_scan_state".format(side), None)
+    if isinstance(evidence, _ProgressiveScanAccumulator) and evidence.session_token == result.session_token:
+        return list(files)
+    inventory = file_inventory(controller)
+    return inventory.replace_legacy("local" if side == "local" else "remote", result, files)

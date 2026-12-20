@@ -28,6 +28,7 @@ from .root_publication import (
     StructuralRootInstall, current_tree_file_count, rendered_node_count, selected_root_membership,
 )
 from .model_builder import ModelBuilder, _AuthoritativePairBuild
+from .pending_completion_proof import TERMINAL_COMPLETION_STATES
 from .completion_gate import CompletionGate, CompletionPoll
 from .collision_admission import CollisionAdmission
 
@@ -125,7 +126,6 @@ class ProgressiveRoots:
             ):
                 return
             publication = StructuralRootInstall(model)
-            pending = pending_completions.snapshot().file_ids if after_full_build else set()
             partial_file_ids = selected_root_membership(partial_model, delta_file_ids)
             model_file_ids = selected_root_membership(model, delta_file_ids)
 
@@ -152,8 +152,12 @@ class ProgressiveRoots:
                         self.eligible = False
                         model_builder.request_rebuild()
                         continue
+                    # Presence-only updates precede Local adoption. A terminal
+                    # pending row must pass the ordinary placement gate first.
+                    if file_id in pending_completions and (after_full_build or new_file.state in TERMINAL_COMPLETION_STATES):
+                        continue
                     if after_full_build and (
-                            file_id in pending or new_file.explicitly_stopped
+                            new_file.explicitly_stopped
                             or model.active_progress_overlay(file_id) is not None
                             or controller._Controller__is_explicitly_stopped(new_file.full_path, new_file.path_pair_id)
                             or local_evidence is None or scan_wave.result.local is None

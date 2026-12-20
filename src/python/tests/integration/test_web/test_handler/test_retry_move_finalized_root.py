@@ -22,6 +22,7 @@ import pytest
 
 from common.path_pair import PathPair
 from controller import placement_publication
+from controller.verified_copy import VerifiedCopy
 from controller.command_completion import CompletionCustody
 from controller.retry_execution import RetryMoveExecution
 from controller.local_render_sources import remote_indicates_newer_content
@@ -887,7 +888,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 witness_reads = []
                 witness_code = (retirement_journal.source_tree_witness.__code__,
                                 retirement_journal.source_tree_snapshot.__code__)
-                publication_code = placement_publication.publish_staging_no_replace.__code__
+                publication_code = (placement_publication.publish_staging_no_replace.__code__, VerifiedCopy.__init__.__code__)
 
                 def admission_witness_walk():
                     # Direct reads by the publisher establish the copy admission witness.
@@ -895,7 +896,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                     while frame is not None:
                         if frame.f_code in witness_code:
                             caller = frame.f_back
-                            return caller is not None and caller.f_code is publication_code
+                            return caller is not None and caller.f_code in publication_code
                         frame = frame.f_back
                     return False
 
@@ -1188,7 +1189,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                 journal_patch = patch.object(retirement_journal, "plan_copy_claim", change_before_journal) \
                     if case == "held-native-payload-final-tree-after-proof" else nullcontext()
                 if fallback_temp:
-                    require_exact_stage = placement_publication._require_retry_stage_rename
+                    require_exact_stage = placement_publication.require_retry_stage_rename
 
                     def arrive_before_owned_rename(path, dst, proof):
                         nonlocal before
@@ -1199,7 +1200,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             before = (topology(stage), {})
                         return require_exact_stage(path, dst, proof)
 
-                    journal_patch = patch.object(placement_publication, "_require_retry_stage_rename", arrive_before_owned_rename)
+                    journal_patch = patch.object(placement_publication, "require_retry_stage_rename", arrive_before_owned_rename)
                 effects_rejected = Event()
                 native_start = Thread.start
 

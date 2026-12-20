@@ -32,6 +32,9 @@ class _BlockingPathPairScanner:
         self.first_run = first_run
         self.__progress_callback = None
 
+    def pop_managed_extract_file_ids(self):
+        return []
+
     def set_base_logger(self, logger):
         return None
 
@@ -626,6 +629,38 @@ class TestMultiPathLocalScanner(unittest.TestCase):
         published_ids = {path_pair_id for path_pair_id, _ in published}
         self.assertIn("pair-5", published_ids)
         self.assertIn("pair-6", published_ids)
+
+    def test_coordinator_selected_pair_publishes_beside_held_peers_and_keeps_successor(self):
+        release = threading.Event()
+        started = [threading.Event() for _ in range(6)]
+        scanners = [_BlockingPathPairScanner(str(i), started[i], release, block=i < 4) for i in range(6)]
+        published = threading.Event()
+        process = ScannerProcess(MultiPathLocalScanner(scanners), 0, verbose=False,
+                                 result_available_callback=published.set)
+        worker = threading.Thread(target=process.run_loop)
+        worker.start()
+        try:
+            self.assertTrue(all(signal.wait(2) for signal in started[:4]))
+            process.prioritize_scan("5", require_successor=True)
+            self.assertTrue(published.wait(2))
+            self.assertFalse(started[4].is_set())
+            first = process.pop_results()[0]
+            self.assertEqual({"5"}, first.scanned_path_pair_ids)
+            self.assertEqual(1, first.generation)
+            self.assertEqual("queued", process.priority_state("5"))
+            self.assertTrue(worker.is_alive())
+            release.set()
+            worker.join(3)
+            self.assertFalse(worker.is_alive())
+            process.pop_results()
+            process.run_loop()
+            successor = process.pop_latest_result()
+            self.assertEqual({"5"}, successor.completed_path_pair_ids)
+            self.assertEqual(2, successor.generation)
+        finally:
+            release.set()
+            worker.join(3)
+            process.close_queues()
 
     def test_selected_pair_uses_reserved_worker_while_first_four_are_busy(self):
         release = threading.Event()

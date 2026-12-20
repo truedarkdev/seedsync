@@ -9,7 +9,7 @@ from controller.controller_persist import ControllerPersist
 from controller.move_copy_ownership import MoveCopyAttempt
 from controller.placement_boundary import PlacementControls, PlacementFence
 from controller.placement_commands import PlacementCommand, PlacementCommandScope
-from controller.placement_completion import DownloadCompletion, commit_terminal_markers
+from controller.placement_completion import DownloadCompletion, PlacementOperation
 from controller.retirement_journal import CopyRecoveryPermitUnavailable, PreparedCopyRecovery
 from controller.scan import ScannerProcess
 from controller.settled_copy_recovery import (
@@ -89,8 +89,8 @@ def test_terminal_marker_rules(outcome, prior_move, expected_move, retain_resume
     if prior_move:
         persist.final_move_succeeded_file_names.add(file_id)
 
-    assert commit_terminal_markers(persist, file_id, outcome)
-    assert not commit_terminal_markers(persist, file_id, outcome)
+    assert PlacementOperation(persist, file_id).commit(outcome)
+    assert not PlacementOperation(persist, file_id).commit(outcome)
     assert persist.downloaded_file_names == {file_id}
     assert persist.final_move_succeeded_file_names == ({file_id, peer_id} if expected_move else {peer_id})
     assert (file_id in persist.resume_source_identities) is retain_resume

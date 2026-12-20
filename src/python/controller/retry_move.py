@@ -21,6 +21,7 @@ from model import ModelFile
 from . import collision_claim
 from .collision_claim import CollisionTerminalFence
 from .command import Command
+from .placement_completion import MoveFromStagingResult, PlacementCompletion, PlacementOutcome
 from .persist_keys import has_persist_marker
 from .retry_collision_admission import RetryCollisionAdmission, RetryCollisionPaths, collision_sources, collision_sources_match
 from .retry_root_proof import CompletedRootRetries, RootProof, RootProofAuthority, RootProofKind, RootProofTarget
@@ -47,15 +48,6 @@ if TYPE_CHECKING:
 
 _COVERAGE_REQUIRED = "Final move requires current collision-free coverage"
 _TEMPORARILY_UNAVAILABLE = "Move retry is temporarily unavailable"
-
-
-class MoveFromStagingResult(Enum):
-    COMPLETED = 0
-    ALREADY_COMPLETED = 1
-    DEFERRED = 2
-    FAILED = 3
-    NO_MOVE_APPLICABLE = 4
-    CONFLICT = 5
 
 
 @dataclass(frozen=True)
@@ -512,7 +504,7 @@ class RetryMoveOperations:
          RetiredRetryCollision | None, Command | None],
         MoveFromStagingResult,
     ]
-    publish_completion: Callable[[ModelFile, MoveFromStagingResult, bool], None]
+    publish_completion: Callable[[ModelFile, PlacementCompletion], None]
     claim_adopted: Callable[[Command, CollisionClaim], None]
 
 
@@ -1003,10 +995,11 @@ class RetryMoveCoordinator:
                 not command.retry_collision_fallback else None
             result = MoveFromStagingResult.ALREADY_COMPLETED if finalized else \
                 operations.place(file, collision.unresolved, manual, retired, first_claim)
-            if result in (MoveFromStagingResult.COMPLETED, MoveFromStagingResult.ALREADY_COMPLETED):
-                operations.publish_completion(file, result, finalized)
+            outcome = PlacementOutcome.resolve(result)
+            if outcome.settled:
+                operations.publish_completion(file, PlacementCompletion.retry(published=outcome.published, already_final=finalized))
                 return True
-            if result is MoveFromStagingResult.DEFERRED:
+            if outcome is PlacementOutcome.DEFER:
                 if manual is not None and manual.directory_settlement_pending:
                     # The native journal owner has the reply and the path fence.
                     return False

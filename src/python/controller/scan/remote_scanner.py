@@ -12,17 +12,14 @@ import os
 import posixpath
 import stat
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from typing import List, Optional, cast
 import shlex
 
-from .scanner_process import (
-    IScanner,
-    ScannerError,
-    ScanProgressCallback,
-    _record_root_shape_breadcrumb,
-)
+from .contract import IScanner, ScannerError, ScanProgressCallback
+from .producer_trace import record_root_shape_breadcrumb as _record_root_shape_breadcrumb
 from common import overrides, Localization, escape_remote_path_for_shell
 from ssh import Sshcp, SshcpError, TRANSIENT_ERROR_PATTERNS
 from ssh.sshcp import Sshcp as _SshcpTransport
@@ -158,10 +155,34 @@ class RemoteScanLease:
         return _RemoteScanLeaseHandle(self.path)
 
 
+class GenerationInstall:
+    """One installation decision for identical scripts behind one authenticated generation master."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._path: str | None = None
+        self._error: tuple[str, bool] | None = None
+
+    def resolve(self, install: Callable[[], str]) -> str:
+        with self._lock:
+            if self._error is not None:
+                message, recoverable = self._error
+                raise ScannerError(message, recoverable=recoverable)
+            if self._path is None:
+                try:
+                    self._path = install()
+                except ScannerError as error:
+                    self._error = str(error), error.recoverable
+                    raise
+            return self._path
+
+
 class RemoteScanner(IScanner):
     """
     Scanner implementation to scan the remote filesystem
     """
+    source = "remote"
+
 
     _SAFE_TILDE_PREFIX = re.compile(r"^~(?:[A-Za-z0-9_.-]+)?(?:/|$)")
     # V2 records are newline-delimited. Keep each encoded record bounded so a
@@ -389,8 +410,19 @@ class RemoteScanner(IScanner):
         """Expose the shared generation lease to the aggregate owner only."""
         return self.__remote_scan_lease
 
-    def scan_with_remote_scan_lease_held(self) -> List[SystemFile]:
+    def startup_script_key(self) -> tuple[str, str, str | None] | None:
+        if not self.__first_run:
+            return None
+        return self.__local_path_to_scan_script, self.__remote_path_to_scan_script, self.__remote_python_path
+
+    def scan_with_remote_scan_lease_held(self, *, installation: GenerationInstall | None = None) -> List[SystemFile]:
         """Scan while MultiPathRemoteScanner owns this generation's lease."""
+        if installation is not None:
+            return self.__scan(installation)
+        self.__start_master()
+        return self.__scan()
+
+    def __start_master(self) -> None:
         try:
             self.__ssh.start_generation_control_master()
         except SshcpError as error:
@@ -400,7 +432,6 @@ class RemoteScanner(IScanner):
                  Localization.Error.REMOTE_SERVER_SCAN).format(str(error).strip()),
                 recoverable=(not first_run) or self._is_transient_ssh_error(error),
             ) from error
-        return self.__scan()
 
     def __publish_progress(self, *args: object) -> None:
         callback = self.__progress_callback
@@ -475,7 +506,7 @@ class RemoteScanner(IScanner):
             # master without reacquiring the lease around a generation.
             return self.scan_with_remote_scan_lease_held()
 
-    def __scan(self) -> List[SystemFile]:
+    def __scan(self, installation: GenerationInstall | None = None) -> List[SystemFile]:
         if not self.__is_valid_remote_script_path(self.__remote_path_to_scan_script):
             raise ScannerError(
                 Localization.Error.REMOTE_SERVER_INSTALL.format(
@@ -486,7 +517,13 @@ class RemoteScanner(IScanner):
                 recoverable=False
             )
         if self.__first_run:
-            self._install_scanfs()
+            if installation is None:
+                self._install_scanfs()
+            else:
+                # Shell detection is per transport. Share only the verified script path,
+                # including a resolved home fallback, for the lifetime of this lease.
+                self.__remote_path_to_scan_script = installation.resolve(self.__install_for_generation)
+                self.__detect_shell()
 
         try:
             remote_scanfs_path = escape_remote_path_for_shell(
@@ -1109,6 +1146,22 @@ class RemoteScanner(IScanner):
             recoverable=False
         )
 
+    def __install_for_generation(self) -> str:
+        # A failed authentication is shared too. Peers must not open another prompt.
+        self.__start_master()
+        self._install_scanfs()
+        return self.__remote_path_to_scan_script
+
+    def __detect_shell(self) -> None:
+        try:
+            self.__ssh.detect_shell()
+        except SshcpError as e:
+            self.logger.exception("Shell detection failed")
+            raise ScannerError(
+                Localization.Error.REMOTE_SERVER_INSTALL.format(str(e).strip()),
+                recoverable=self.__first_run and self._is_transient_ssh_error(e)
+            )
+
     def _install_scanfs(self):
         # Check md5sum on remote to see if we can skip installation
         if not self.__is_valid_local_script_path(self.__local_path_to_scan_script):
@@ -1118,14 +1171,7 @@ class RemoteScanner(IScanner):
                 ),
                 recoverable=False
             )
-        try:
-            self.__ssh.detect_shell()
-        except SshcpError as e:
-            self.logger.exception("Shell detection failed")
-            raise ScannerError(
-                Localization.Error.REMOTE_SERVER_INSTALL.format(str(e).strip()),
-                recoverable=self.__first_run and self._is_transient_ssh_error(e)
-            )
+        self.__detect_shell()
         with open(self.__local_path_to_scan_script, "rb") as f:
             local_md5sum = hashlib.md5(f.read()).hexdigest()
         self.logger.debug("Local scanfs md5sum = {}".format(local_md5sum))

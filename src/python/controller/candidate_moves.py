@@ -15,7 +15,7 @@ from common.performance_diagnostics import (
 )
 from model import ActiveProgressOverlay, Model, ModelFile
 
-from .final_folder_presentation import final_presentation_sources, final_projection
+from .final_folder_presentation import final_projection
 from . import private_observation
 from .archive_trace import ArchiveTrace
 from .completion_trace import CompletionTrace
@@ -32,7 +32,7 @@ from .pending_completion_proof import (
 from .scan.scanner_process import force_scan_with_caller
 from .placement_cycle import PlacementCycle
 from .automatic_move import AutomaticMoveAttempts, AutomaticMoveMarkers, AutomaticMoveOutcome, MoveExecution, MoveReservationDenial
-from .retry_move import MoveFromStagingResult
+from .placement_completion import MoveFromStagingResult
 
 from .stage_execution import StageExecution
 from .automatic_placement import (
@@ -309,7 +309,7 @@ class CandidateMoves:
             move_result = self.automatic_move(file.name, file.path_pair_id, boundary)
         else:
             move_result = self.move_from_staging(file.name, file.path_pair_id)
-        if move_result == MoveFromStagingResult.COMPLETED and boundary is not None:
+        if boundary is not None and AutomaticMoveOutcome.resolve(move_result).published:
             try:
                 receipt = boundary.final_publication
                 if receipt is not None and self.candidate.scan_wave.presentations is not None:
@@ -363,10 +363,11 @@ class CandidateMoves:
             if isinstance(outcome, MoveReservationDenial):
                 reason = outcome.value
                 if trace_completion_gate:
-                    self.trace.record(
-                        file.file_id, "completion_gate_move_deferred", {"reason": reason},
-                        poll_correlation=self.candidate.transfer.observations.correlation,
-                    )
+                    with suppress(Exception):
+                        self.trace.record(
+                            file.file_id, "completion_gate_move_deferred", {"reason": reason},
+                            poll_correlation=self.candidate.transfer.observations.correlation,
+                        )
                 if quiet:
                     self.pending.decision(
                         file.file_id, "move", "skipped", reason, "move_reservation",
@@ -374,9 +375,11 @@ class CandidateMoves:
                 elif file.file_id == self.pending.file_id:
                     self.pending.event(file.file_id, "move", "skipped", reason, "move_reservation")
                 return
-            if outcome in (AutomaticMoveOutcome.DEFER, AutomaticMoveOutcome.RETRY):
+            if outcome is None:
+                return
+            if outcome.pending:
                 self.retain(file, outcome)
-            elif outcome is not None:
+            else:
                 self.complete(file, outcome)
 
     def park_collision(self, file: ModelFile) -> None:

@@ -6,7 +6,7 @@ from typing import List, Optional
 import stat
 from datetime import datetime
 
-from .scanner_process import IScanner
+from .contract import IScanner
 from common import overrides, Constants
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from system import SystemScanner, SystemScannerError, SystemFile
@@ -73,19 +73,51 @@ def _probe_pending_regular(scanner: SystemScanner, request: tuple) -> Optional[d
         return None
 
 
-class _StatusFileScanner(SystemScanner):
-    @staticmethod
-    def status_file_size(content: str) -> Optional[int]:
-        return SystemScanner._lftp_status_file_size(content)
+def _status_only_partial(
+        scanner: SystemScanner, name: str, use_temp_file: bool, trace: object, role: str,
+) -> bool | None:
+    """Distinguish a valid status-only partial from a missing or malformed one."""
+    def record(classification: str, status_only: bool | None) -> None:
+        _record_lftp_sidecar_breadcrumb(
+            trace, classification, lambda: lftp_sidecar_target_identity(scanner.path_to_scan, name),
+            status_only=status_only, parser_coverage="known" if status_only else "unknown", scan_role=role,
+        )
 
-    @staticmethod
-    def status_file_bytes(content: bytes) -> Optional[int]:
-        parsed = parse_lftp_pget_status_bytes(content)
-        return parsed.covered_size if parsed is not None else None
+    if not use_temp_file:
+        record("unknown", None)
+        return False
+    base = os.path.join(scanner.path_to_scan, name)
+    temp = base + Constants.LFTP_TEMP_FILE_SUFFIX
+    if os.path.exists(base) or os.path.exists(temp):
+        record("unknown", False)
+        return False
+    path = temp + ".lftp-pget-status"
+    if not os.path.isfile(path):
+        record("absent", False)
+        return False
+    with open(path, "rb") as handle:
+        parsed = parse_lftp_pget_status_bytes(handle.read(MAX_LFTP_PGET_STATUS_BYTES + 1))
+    record("valid" if parsed is not None else "malformed", True)
+    return True if parsed is not None else None
+
+
+def read_active_root(
+        scanner: SystemScanner, name: str, *, use_temp_file: bool, trace: object, role: str, logger: logging.Logger,
+) -> tuple[SystemFile | None, bool]:
+    """Report one staging root and whether it has only an invalid status file."""
+    try:
+        return scanner.scan_single(name), False
+    except SystemScannerError as error:
+        status = _status_only_partial(scanner, name, use_temp_file, trace, role)
+        if status is not True:
+            logger.warning(str(error))
+        return None, status is None
 
 
 class ActiveScanner(IScanner):
     """Scan an immutable input snapshot on the in-process Active scanner thread."""
+    source = "active"
+
     def __init__(self, local_path: str, use_temp_file: bool = False):
         self.__scanner = SystemScanner(local_path, staging=True)
         self.__scanner.set_scan_role("active")
@@ -136,16 +168,14 @@ class ActiveScanner(IScanner):
 
         result: List[SystemFile] = []
         for file_name in active_files:
-            try:
-                result.append(self.__scanner.scan_single(file_name))
-            except SystemScannerError as ex:
-                # Ignore errors here, file may have been deleted
-                status_only_partial = self.__is_status_only_partial(file_name)
-                if status_only_partial is True:
-                    continue
-                if status_only_partial is None:
-                    self.__malformed_status_only_file_ids.append(file_name)
-                self.logger.warning(str(ex))
+            root, malformed = read_active_root(
+                self.__scanner, file_name, use_temp_file=self.__use_temp_file, trace=self.__breadcrumb_trace,
+                role="active", logger=self.logger,
+            )
+            if root is not None:
+                result.append(root)
+            if malformed:
+                self.__malformed_status_only_file_ids.append(file_name)
         return result
 
     def pop_malformed_status_only_file_ids(self) -> List[str]:
@@ -156,45 +186,3 @@ class ActiveScanner(IScanner):
     def close(self) -> None:
         self.__active_files = ()
         self.__pending_regular_requests = ()
-
-    def __is_status_only_partial(self, file_name: str) -> Optional[bool]:
-        if not self.__use_temp_file:
-            _record_lftp_sidecar_breadcrumb(
-                self.__breadcrumb_trace,
-                "unknown",
-                lambda: lftp_sidecar_target_identity(self.__scanner.path_to_scan, file_name),
-                status_only=None, parser_coverage="unknown", scan_role="active",
-            )
-            return False
-
-        base_path = os.path.join(self.__scanner.path_to_scan, file_name)
-        temp_path = base_path + Constants.LFTP_TEMP_FILE_SUFFIX
-        if os.path.exists(base_path) or os.path.exists(temp_path):
-            _record_lftp_sidecar_breadcrumb(
-                self.__breadcrumb_trace,
-                "unknown",
-                lambda: lftp_sidecar_target_identity(self.__scanner.path_to_scan, file_name),
-                status_only=False, parser_coverage="unknown", scan_role="active",
-            )
-            return False
-        status_path = temp_path + ".lftp-pget-status"
-        if not os.path.isfile(status_path):
-            _record_lftp_sidecar_breadcrumb(
-                self.__breadcrumb_trace,
-                "absent",
-                lambda: lftp_sidecar_target_identity(self.__scanner.path_to_scan, file_name),
-                status_only=False, parser_coverage="unknown", scan_role="active",
-            )
-            return False
-        with open(status_path, "rb") as handle:
-            parsed = _StatusFileScanner.status_file_bytes(
-                handle.read(MAX_LFTP_PGET_STATUS_BYTES + 1)
-            )
-        classification = "valid" if parsed is not None else "malformed"
-        _record_lftp_sidecar_breadcrumb(
-            self.__breadcrumb_trace,
-            classification,
-            lambda: lftp_sidecar_target_identity(self.__scanner.path_to_scan, file_name),
-            status_only=True, parser_coverage="known", scan_role="active",
-        )
-        return True if parsed is not None else None

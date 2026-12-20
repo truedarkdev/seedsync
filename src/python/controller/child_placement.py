@@ -18,7 +18,7 @@ from model import ModelFile
 
 from . import retirement_journal
 from .child_placement_retries import ChildPlacementRetries
-from .child_resume import ChildResume, ChildResumeGrant, ChildResumeOwner
+from .child_resume import ChildResume, ChildResumeGrant
 from .command_reply import CallbackObservation, CommandRecorder, CommandReply
 from .directory_merge import NativeMergePlan, PlannedNativeLeaf
 from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
@@ -34,7 +34,7 @@ from .scan.progressive import _ProgressiveScanAccumulator
 from .storage_geometry import retry_root_logical_scopes
 from .placement_artifacts import staging_artifacts_present
 from .placement_namespace import file_stamp
-from .retry_move import MoveFromStagingResult
+from .placement_completion import MoveFromStagingResult, PlacementOutcome
 from .storage_geometry import mkdir_if_missing, placement_path_parts
 
 
@@ -231,6 +231,11 @@ class ChildPlacementAuthority:
     boundary: ChildPublicationBoundary
     child_resume: ChildResume | None = None
     merge: MergeLeafOffer | None = None
+    handoff_current: Callable[[], bool] | None = None
+
+    @property
+    def scan_guard(self) -> Callable[[], bool]:
+        return self.handoff_current or self.boundary.child_scan_guard()
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,7 +288,7 @@ class ChildPlacementOffer:
         if recovery.unresolved_root(pair, self.scope.child):
             return MoveFromStagingResult.DEFERRED
         result = publish(self)
-        if result in (MoveFromStagingResult.FAILED, MoveFromStagingResult.CONFLICT):
+        if PlacementOutcome.resolve(result) is PlacementOutcome.RETRY:
             recovery.finish_merge_plan(pair, plan)
             return result
         return MoveFromStagingResult.DEFERRED
@@ -334,25 +339,6 @@ class ChildPlacementProof:
     source: ChildPlacementSource | None
     resume: ChildResumeGrant | None
     batch_current: Callable[[], bool] | None
-
-
-def settle_child_result(
-        retries: ChildPlacementRetries, resumes: ChildResumeOwner, persist: ControllerPersist, file_id: str,
-        result: MoveFromStagingResult, resume: ChildResume | None,
-) -> bool:
-    """Settle the exact leaf and report whether to project completion."""
-    if result in (MoveFromStagingResult.FAILED, MoveFromStagingResult.CONFLICT):
-        retries.failed(file_id)
-        return False
-    if result not in (MoveFromStagingResult.COMPLETED, MoveFromStagingResult.ALREADY_COMPLETED):
-        return False
-    retries.discard(file_id)
-    persist.downloaded_file_names.add(file_id)
-    if result is MoveFromStagingResult.COMPLETED:
-        persist.final_move_succeeded_file_names.add(file_id)
-        if resume is not None:
-            resumes.consume(file_id, resume)
-    return True
 
 
 NATIVE_CHILD_UNAVAILABLE = CommandReply("Move retry is temporarily unavailable", 409)
@@ -504,8 +490,6 @@ class NativePlacementPublication:
                 persist.display_progress_floors.pop(file_id, None)
                 backfill_recency(file_id)
                 persist.extracted_file_names.discard(file_id)
-            if record_markers:
-                persist.resume_source_identities.pop(file_id, None)
             attempt.offer_projection(persist, self.fence.is_current, record_markers=record_markers)
         return NativeChildStep.PUBLISHED
 
@@ -549,7 +533,7 @@ def confirmed_child_scan_guard(
     if (completed and not attempt.scope.directory and attempt.publication_confirmed and attempt.authority is not None
             and (fence := attempt.fence) is not None and fence.token is not None and fence.matches(scanner, session)
             and attempt.scope.file_id in persisted_final):
-        return attempt.authority.boundary.child_scan_guard()
+        return attempt.authority.scan_guard
     return None
 
 
@@ -558,6 +542,7 @@ class NativeChildEnvironment:
     config_path: str
     remote_path: str | None
     read_peer_roots: Callable[[], tuple[str | None, ...]]
+    handoff_current: Callable[[], bool]
 
 
 ChildStagePublisher = Callable[[tuple[str, str, str, str], ChildPublicationBoundary], MoveFromStagingResult]
@@ -636,7 +621,7 @@ class ChildPlacement:
                 result = publish(anchor.paths, boundary)
                 continuation = boundary.native_continuation
                 if continuation is not None and continuation.step is NativeChildPublishStep.PREPARE:
-                    assert retirement is not None and native_scope is not None and copies is not None
+                    assert retirement is not None and native_scope is not None and copies is not None and self.native is not None
                     binding, expected = retirement
                     child = NativeChildPlacement(binding)
                     lane = copies.child_attempt(scope.pair_id, scope.root, self.fence.child_id, native=True,
@@ -647,6 +632,7 @@ class ChildPlacement:
                         recovery.register(NativeChildAttempt(
                             native_scope, child, ChildPlacementAuthority(
                                 boundary, self.resume.receipt.resume if self.resume is not None else None, self.merge,
+                                self.native.handoff_current,
                             ), reservation,
                         ))
                     return result

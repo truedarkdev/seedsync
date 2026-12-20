@@ -33,7 +33,14 @@ class RootMoveRetries:
         blockers = RootMoveRetryBlockers(counts.get(file_id, 0) >= limit, due is not None and datetime.now() < due)
         return blockers if any(blockers) else None
 
-    def reset(self, file_id: str) -> None:
+    @staticmethod
+    def exhausted(counts: dict[str, int], limit: int) -> set[str]:
+        return {key for key, count in counts.items() if count >= limit}
+
+    def reset(self, file_id: str, counts: dict[str, int] | None = None) -> None:
+        """Optionally clear the durable failures with the matching runtime state."""
+        if counts is not None:
+            counts.pop(file_id, None)
         self.due.pop(file_id, None)
         self.deferred.discard(file_id)
         self._issued.pop(file_id, None)

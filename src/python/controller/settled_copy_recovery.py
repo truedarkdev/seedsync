@@ -14,7 +14,7 @@ from . import retirement_journal
 from .controller_persist import ControllerPersist, FolderIntentWrite
 from .move_copy_ownership import MoveCopyAttempt
 from .placement_boundary import PlacementControls, PlacementFence
-from .placement_completion import DownloadCompletion, commit_terminal_markers
+from .placement_completion import DownloadCompletion, PlacementOperation
 from .retirement_journal import PreparedCopyRecovery
 from .scan import ScannerProcess
 
@@ -234,7 +234,7 @@ class SettledCopyRecovery:
         persist.display_progress_floors.pop(file_id, None)
         persist.extracted_file_names.discard(file_id)
         persist.move_failure_counts.pop(file_id, None)
-        commit_terminal_markers(persist, file_id, DownloadCompletion.PLACED)
+        PlacementOperation(persist, file_id).commit(DownloadCompletion.PLACED)
         self._ready[file_id] = CopyRecoveryProjection(fence, retired_saved_intent=revoke is not None)
         return True
 

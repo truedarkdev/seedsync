@@ -18,11 +18,11 @@ from .collision_work import CollisionPreparation, RetryFirstClaim
 from .persist_keys import has_persist_marker
 from .placement_boundary import ManualRetryMove
 from .placement_commands import PlacementCommandScope, ScopedOwnerOverlap
-from .placement_completion import PlacementCompletion, PlacementHistory, commit_terminal_markers
+from .placement_completion import MoveFromStagingResult, PlacementCompletion, PlacementHistory, PlacementOperation
 from .placement_observation import _MoveMutationTracker
 from .queue_collision import CollisionLeafTrace
 from .retry_move import (
-    MoveFromStagingResult, RetiredRetryCollision, RetryCollisionSettlement,
+    RetiredRetryCollision, RetryCollisionSettlement,
     RetryMoveAdmissionSnapshot, RetryMoveCollision, RetryMoveCollisionEvidence,
     RetryMoveFailure, RetryRootAdmission, RetryRootPaths,
 )
@@ -454,14 +454,9 @@ class RetryMoveExecution:
                 with suppress(Exception):
                     self.logger.warning("Unable to schedule the local scan for a held Retry Move claim")
 
-    def publish_completion(
-            self, file: ModelFile, result: MoveFromStagingResult, already_proved_final: bool,
-    ) -> None:
-        completion = PlacementCompletion.retry(
-            published=result is MoveFromStagingResult.COMPLETED, already_final=already_proved_final,
-        )
+    def publish_completion(self, file: ModelFile, completion: PlacementCompletion) -> None:
         self.completions.clear_retry(file.file_id)
         if completion.history is PlacementHistory.RECORD:
             self.effects.record_completion(file)
-        commit_terminal_markers(self.persist, file.file_id, completion.marker)
+        PlacementOperation(self.persist, file.file_id).commit(completion.marker)
         self.completions.publish_placement(file, completion)

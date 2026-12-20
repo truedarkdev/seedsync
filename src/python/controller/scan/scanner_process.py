@@ -1,23 +1,20 @@
 # Copyright 2017, Inderpreet Singh, All rights reserved.
 
 import copy
-import json
 import logging
-import os
 import time
-from abc import ABC, abstractmethod
+from contextlib import suppress
 import multiprocessing
 import threading
 from collections import deque
 from datetime import datetime, timezone
 from functools import partial
-from typing import Callable, List, Optional, Protocol
+from typing import Callable, List, Optional, cast
 import queue
 import uuid
 from multiprocessing.queues import Queue as MPQueue
 from multiprocessing.synchronize import Event as EventType
 
-from common import AppError
 from common.app_process import ExceptionWrapper
 from common.breadcrumb_trace import (
     breadcrumb_effectively_enabled as _breadcrumb_effectively_enabled,
@@ -25,14 +22,21 @@ from common.breadcrumb_trace import (
     trace_session_digest,
 )
 from common.performance_diagnostics import FixedDurationRecorder, PerformanceDiagnosticsCollector
-from system import SystemFile
 from ..process_wake import queue_busy
 
 
-class _BreadcrumbEmitter(Protocol):
-    def is_effectively_enabled(self, category: object, level: object = "info") -> bool: ...
+from .contract import IScanner, ScannerError as ScannerError, ScannerResult, ScanProgressCallback as ScanProgressCallback
+from .execution import execute_scan
+from .schedule import ScanSchedule, StartupOrder
+from .producer_trace import (
+    BreadcrumbEmitter as _BreadcrumbEmitter, build_root_shape_details, record_root_shape_breadcrumb,
+    record_scan_breadcrumb as _record_scan_breadcrumb, scanner_side as _scanner_side,
+)
 
-    def record(self, source: str, message: str, details: object = None, **metadata: object) -> str: ...
+
+# Compatibility names for existing diagnostic readers.
+_build_root_shape_details = build_root_shape_details
+_record_root_shape_breadcrumb = record_root_shape_breadcrumb
 
 
 def bind_force_scan(process: object, *, caller: str) -> Callable[..., None]:
@@ -45,365 +49,6 @@ def bind_force_scan(process: object, *, caller: str) -> Callable[..., None]:
 
 def force_scan_with_caller(process: object, *args: object, caller: str) -> None:
     bind_force_scan(process, caller=caller)(*args)
-
-
-class ScannerError(AppError):
-    """
-    Indicates a scanner error
-
-    Args:
-        recoverable: indicates scans can be retried
-    """
-    def __init__(self,
-                 message: str,
-                 recoverable: bool = False,
-                 files: Optional[List[SystemFile]] = None,
-                 failure_origin: Optional[dict[str, object]] = None,
-                 failed_local_namespace_by_pair: Optional[dict[Optional[str], frozenset[str]]] = None,
-                 local_access_denied_pairs: Optional[set[str | None]] = None):
-        super().__init__(message)
-        self.recoverable = recoverable
-        self.files = files
-        # LocalScanner supplies only a fixed, path-free diagnostic projection.
-        # Keep it transient on the failure object; it is never scan authority.
-        self.failure_origin = failure_origin
-        self.failed_local_namespace_by_pair = failed_local_namespace_by_pair or {}
-        self.local_access_denied_pairs = set(local_access_denied_pairs or ())
-
-
-_SCAN_FAILURE_SITES = frozenset({
-    "missing_final_root", "missing_staging_root", "scan_had_errors",
-    "system_scanner_error", "filesystem_error", "invalid_scan_path",
-})
-_SCAN_FAILURE_CLASSES = frozenset({
-    "permission_error", "system_scanner_error", "os_error", "scanner_error", "unknown",
-})
-
-
-def _scan_failure_origin_fields(error: ScannerError) -> dict[str, object]:
-    """Return only the fixed finite origin facts attached by LocalScanner."""
-    origin = getattr(error, "failure_origin", None)
-    if not isinstance(origin, dict):
-        return {}
-    site = origin.get("failure_site")
-    recoverable = origin.get("failure_recoverable")
-    error_number = origin.get("failure_errno")
-    exception_class = origin.get("failure_exception")
-    root_ref = origin.get("failure_root_ref")
-    pair_ref = origin.get("failure_pair_ref")
-    return {
-        "failure_site": site if type(site) is str and site in _SCAN_FAILURE_SITES else "unknown",
-        "failure_recoverable": recoverable if type(recoverable) is bool else None,
-        "failure_errno": error_number if type(error_number) is int and 0 <= error_number <= 65535 else None,
-        "failure_exception": exception_class if type(exception_class) is str and
-        exception_class in _SCAN_FAILURE_CLASSES else None,
-        "failure_root_ref": root_ref if type(root_ref) is str and len(root_ref) == 16 and
-        all(character in "0123456789abcdef" for character in root_ref) else None,
-        "failure_pair_ref": pair_ref if type(pair_ref) is str and len(pair_ref) == 16 and
-        all(character in "0123456789abcdef" for character in pair_ref) else None,
-    }
-
-
-class IScanner(ABC):
-    """
-    Interface to scan the system.
-    This hides the scanning implementation from the scanner process.
-    """
-    @abstractmethod
-    def scan(self) -> List[SystemFile]:
-        """Scan system"""
-        pass
-
-    @abstractmethod
-    def set_base_logger(self, base_logger: logging.Logger) -> None:
-        pass
-
-    def pop_malformed_status_only_file_ids(self) -> List[str]:
-        return []
-
-    def pop_managed_extract_file_ids(self) -> List[str]:
-        return []
-
-    def scanned_path_pair_ids(self) -> set[str | None]:
-        """Roots covered by a successful scan; empty roots still count."""
-        return {None}
-
-    def failed_path_pair_ids(self) -> set[str | None]:
-        """Path pairs whose current generation ended in a recoverable error."""
-        return set()
-
-    def set_progress_callback(self, callback: Optional["ScanProgressCallback"]) -> None:
-        """Receive bounded manifest/root/completion events during a scan."""
-        # Optional for legacy scanners.  Concrete scanners override this hook.
-        return None
-
-    def set_accepted_root_fingerprints(self, fingerprints: dict[str | None, dict[str, str]]) -> None:
-        """Optional remote-only hint; absence must retain full-stream behavior."""
-        return None
-
-
-ScanProgressCallback = Callable[..., None]
-
-
-_ROOT_SHAPE_TRACE_CATEGORY = "scan.root_shape"
-_ROOT_SHAPE_TRACE_SCHEMA = "scan.root_shape.v1"
-_ROOT_SHAPE_TRACE_STAGE = "remote_scanner_stream"
-_ROOT_SHAPE_TRACE_SIGNATURE_LIMIT = 4096
-_ROOT_SHAPE_TRACE_FINGERPRINT_LIMIT = 64
-
-
-def _build_root_shape_details(
-        roots: List[SystemFile], is_final: bool, protocol_mode: str,
-        *, scanner_side: str = "unknown", generation: int = 0,
-        session_token: object = None, progressive: bool = False,
-        phase: str = "unknown",
-) -> dict[str, object]:
-    """Build the bounded, topology-only root-shape breadcrumb payload."""
-    directory_root_count = 0
-    direct_child_count = 0
-    total_child_count = 0
-    max_depth = 0
-    shape_tokens: list[str] = []
-    pair_ids: set[object] = set()
-    unassigned_root_count = 0
-    explicit_pair_ids: set[object] = set()
-    root_fingerprints: list[str] = []
-    for root in roots:
-        path_pair_id = getattr(root, "path_pair_id", None)
-        pair_ids.add(path_pair_id)
-        if path_pair_id is None:
-            unassigned_root_count += 1
-        else:
-            explicit_pair_ids.add(path_pair_id)
-        if root.is_dir:
-            directory_root_count += 1
-        root_tokens: Optional[list[str]] = [] if len(root_fingerprints) < _ROOT_SHAPE_TRACE_FINGERPRINT_LIMIT else None
-        stack: list[tuple[SystemFile, int]] = [(root, 0)]
-        while stack:
-            current, depth = stack.pop()
-            max_depth = max(max_depth, depth)
-            children = list(current.iter_children())
-            child_count = len(children)
-            total_child_count += child_count
-            if depth == 0:
-                direct_child_count += child_count
-            if len(shape_tokens) < _ROOT_SHAPE_TRACE_SIGNATURE_LIMIT:
-                shape_tokens.append("{}:{}".format(int(bool(current.is_dir)), child_count))
-            elif len(shape_tokens) == _ROOT_SHAPE_TRACE_SIGNATURE_LIMIT:
-                shape_tokens.append("truncated")
-            if root_tokens is not None:
-                if len(root_tokens) < _ROOT_SHAPE_TRACE_SIGNATURE_LIMIT:
-                    root_tokens.append("{}:{}".format(int(bool(current.is_dir)), child_count))
-                elif len(root_tokens) == _ROOT_SHAPE_TRACE_SIGNATURE_LIMIT:
-                    root_tokens.append("truncated")
-            stack.extend((child, depth + 1) for child in reversed(children))
-        if root_tokens is not None:
-            root_fingerprints.append(opaque_trace_correlation(
-                "{}|{}|{}".format(
-                    getattr(root, "path_pair_id", None),
-                    getattr(root, "name", ""),
-                    "|".join(root_tokens),
-                ),
-            ))
-    return {
-        "schema": _ROOT_SHAPE_TRACE_SCHEMA,
-        "stage": _ROOT_SHAPE_TRACE_STAGE,
-        "scanner_side": scanner_side,
-        "generation": generation if type(generation) is int else 0,
-        "session_digest": trace_session_digest(session_token),
-        "progressive": bool(progressive),
-        "phase": phase,
-        "pair_count": len(pair_ids),
-        "unassigned_root_count": unassigned_root_count,
-        "explicit_path_pair_count": len(explicit_pair_ids),
-        "root_count": len(roots),
-        "directory_root_count": directory_root_count,
-        "direct_child_count": direct_child_count,
-        "total_child_count": total_child_count,
-        "max_depth": max_depth,
-        "root_shape_digest": opaque_trace_correlation("|".join(shape_tokens)),
-        "root_shape_truncated": len(shape_tokens) > _ROOT_SHAPE_TRACE_SIGNATURE_LIMIT,
-        "root_fingerprints": sorted(root_fingerprints),
-        "root_fingerprint_truncated": len(roots) > _ROOT_SHAPE_TRACE_FINGERPRINT_LIMIT,
-        "is_final": is_final,
-        "protocol_mode": protocol_mode,
-    }
-
-
-def _record_root_shape_breadcrumb(
-        breadcrumb_trace: object, roots: List[SystemFile], is_final: bool,
-        protocol_mode: str, source: str, *, scanner_side: str = "unknown",
-        generation: int = 0, session_token: object = None,
-        progressive: bool = False, phase: str = "unknown", flow_id: object = None,
-        extra_details: Optional[dict[str, object]] = None,
-) -> None:
-    """Record root shape only after the category gate admits the work."""
-    if not _breadcrumb_effectively_enabled(breadcrumb_trace, _ROOT_SHAPE_TRACE_CATEGORY, "info"):
-        return
-    try:
-        details = _build_root_shape_details(
-            roots, is_final, protocol_mode, scanner_side=scanner_side,
-            generation=generation, session_token=session_token,
-            progressive=progressive, phase=phase,
-        )
-        if extra_details:
-            details.update(extra_details)
-        recorder = getattr(breadcrumb_trace, "record", None)
-        if callable(recorder):
-            root_shape_digest = details["root_shape_digest"]
-            corr_id = opaque_trace_correlation(
-                "scan.root_shape|{}|{}".format(source, root_shape_digest),
-            )
-            recorder(
-                source,
-                "root_shape",
-                details,
-                stage=_ROOT_SHAPE_TRACE_STAGE,
-                event_type="diagnostic",
-                trace_scope="aggregate",
-                category=_ROOT_SHAPE_TRACE_CATEGORY,
-                level="info",
-                corr_id=corr_id,
-                flow_id=(opaque_trace_correlation(flow_id) if isinstance(flow_id, str) else None),
-            )
-    except Exception:
-        # Breadcrumb diagnostics must never alter scan behavior.
-        return
-
-
-class ScannerResult:
-    """
-    Results of a system scan
-    """
-    def __init__(self,
-                 timestamp: datetime,
-                 files: List[SystemFile],
-                 malformed_status_only_file_ids: Optional[List[str]] = None,
-                 managed_extract_file_ids: Optional[List[str]] = None,
-                 scanned_path_pair_ids: Optional[set[str | None]] = None,
-                 failed: bool = False,
-                 error_message: str | None = None,
-                 generation: int = 0,
-                 is_progress: bool = False,
-                 root_names: Optional[set[str]] = None,
-                 completed_path_pair_ids: Optional[set[str | None]] = None,
-                 is_scan_final: bool = True,
-                 unknown_path_pair_ids: Optional[set[str | None]] = None,
-                 session_token: Optional[str] = None,
-                 is_full_snapshot: bool = False,
-                 full_snapshot_path_pair_ids: Optional[set[str | None]] = None,
-                 is_targeted_scan: bool = False,
-                 unchanged_root_fingerprints: Optional[dict[str, str]] = None,
-                 unchanged_root_fingerprints_by_pair: Optional[dict[str | None, dict[str, str]]] = None,
-                 duration_aggregates: Optional[dict[str, dict[str, float | int]]] = None,
-                 duration_aggregate_token: Optional[tuple[str, int, int]] = None,
-                 recoverable_failure_path_pair_ids: Optional[set[str | None]] = None,
-                 terminal_failure_path_pair_ids: Optional[set[str | None]] = None,
-                 root_scan_outcomes_by_pair: Optional[
-                     dict[str | None, dict[str, tuple[bool, bool]]]
-                 ] = None,
-                 scan_started_at: Optional[datetime] = None,
-                 failure_origin: Optional[dict[str, object]] = None,
-                 diagnostic_terminal_source: Optional[dict[str, object]] = None,
-                 regular_root_observed_at_by_pair: Optional[dict[str | None, dict[str, datetime]]] = None,
-                 pending_regular_proofs: Optional[dict[str, dict[str, object]]] = None,
-                 diagnostic_sidecar: Optional[dict[str, object]] = None,
-                 failed_local_namespace_by_pair: Optional[dict[Optional[str], frozenset[str]]] = None,
-                 local_access_denied_pairs: Optional[set[str | None]] = None):
-        self.timestamp = timestamp
-        self.files = files
-        self.malformed_status_only_file_ids = [] if malformed_status_only_file_ids is None else malformed_status_only_file_ids
-        self.managed_extract_file_ids = [] if managed_extract_file_ids is None else managed_extract_file_ids
-        self.scanned_path_pair_ids = {None} if scanned_path_pair_ids is None else scanned_path_pair_ids
-        self.failed = failed
-        self.error_message = error_message
-        self.generation = generation
-        self.is_progress = is_progress
-        self.root_names = root_names
-        self.completed_path_pair_ids = set() if completed_path_pair_ids is None else completed_path_pair_ids
-        self.is_scan_final = is_scan_final
-        self.unknown_path_pair_ids = set() if unknown_path_pair_ids is None else unknown_path_pair_ids
-        self.session_token = session_token
-        self.is_full_snapshot = is_full_snapshot
-        self.full_snapshot_path_pair_ids = set() if full_snapshot_path_pair_ids is None else full_snapshot_path_pair_ids
-        self.is_targeted_scan = is_targeted_scan
-        self.unchanged_root_fingerprints = {} if unchanged_root_fingerprints is None else unchanged_root_fingerprints
-        self.unchanged_root_fingerprints_by_pair = {} if unchanged_root_fingerprints_by_pair is None \
-            else unchanged_root_fingerprints_by_pair
-        self.duration_aggregates = duration_aggregates
-        self.duration_aggregate_token = duration_aggregate_token
-        # Appended for positional compatibility with downstream result readers.
-        self.recoverable_failure_path_pair_ids = set() if recoverable_failure_path_pair_ids is None \
-            else recoverable_failure_path_pair_ids
-        # ``None`` preserves legacy direct-result terminal fallback. The
-        # progressive accumulator supplies concrete transient evidence.
-        self.terminal_failure_path_pair_ids = terminal_failure_path_pair_ids
-        self.local_access_denied_pairs = set(local_access_denied_pairs or ())
-        self.root_scan_outcomes_by_pair = {} if root_scan_outcomes_by_pair is None \
-            else root_scan_outcomes_by_pair
-        self.scan_started_at = scan_started_at
-        self.failure_origin = failure_origin
-        self.diagnostic_terminal_source = diagnostic_terminal_source
-        self.regular_root_observed_at_by_pair = regular_root_observed_at_by_pair or {}
-        self.pending_regular_proofs = pending_regular_proofs or {}
-        self.diagnostic_sidecar = diagnostic_sidecar
-        self.failed_local_namespace_by_pair = failed_local_namespace_by_pair or {}
-
-
-def _terminal_source_for_progress(scanner: IScanner, pair_id: Optional[str], files: List[SystemFile],
-                                  root_names: Optional[set[str]], complete: bool,
-                                  session_token: Optional[str], generation: int,
-                                  targets: Optional[set[str]]) -> Optional[dict[str, object]]:
-    """Attach selected producer facts and native emission timing to this result."""
-    if os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") != "1" or not os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_DIR"):
-        return None
-    try:
-        parts = json.loads(os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID", ""))
-        if not isinstance(parts, list) or len(parts) != 2 or pair_id != parts[0]:
-            return None
-        if root_names is None and not complete and not any(item.name == parts[1] for item in files):
-            return None
-        getter = getattr(scanner, "private_terminal_source", None)
-        source = getter(pair_id) if callable(getter) else None
-        if not isinstance(source, dict):
-            return source
-        source["producer_lineage"] = {
-            "session": trace_session_digest(session_token), "generation": generation,
-            "request_scope": "full" if targets is None else "selected_pair" if pair_id in targets else "other_pair",
-            "emit_wall_ns": str(time.time_ns()), "emit_monotonic_ns": str(time.monotonic_ns()),
-            "order_basis": "producer_native_time", "inflight_visibility": "unavailable_until_progress_or_failure",
-        }
-        return source
-    except Exception:
-        return {"outcome": "capture_failed"}
-
-
-def _terminal_failure_lineage(scanner: IScanner, session: Optional[str], generation: int,
-                              targets: Optional[set[str]], request_started_ns: int) -> Optional[dict[str, object]]:
-    """Recover worker-local selected failure facts without probing paths."""
-    try:
-        if os.environ.get("SEEDSYNC_PRIVATE_TERMINAL_JOIN") != "1" or not os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_DIR"):
-            return None
-        parts = json.loads(os.environ.get("SEEDSYNC_PRIVATE_STATUS_JOIN_FILE_ID", ""))
-        if not isinstance(parts, list) or len(parts) != 2 or not isinstance(parts[0], str) or \
-                (targets is not None and parts[0] not in targets):
-            return None
-        getter = getattr(scanner, "private_terminal_regular_lineage", None)
-        lineage = getter(parts[0]) if callable(getter) else None
-        if not isinstance(lineage, dict):
-            return None
-        if lineage.get("state") in ("observing", "finished", "failed"):
-            started = lineage.get("start_monotonic_ns")
-            if not isinstance(started, str) or not started.isdecimal() or \
-                    type(request_started_ns) is not int or int(started) < request_started_ns:
-                return None
-        return {"outcome": "failure_lineage", "regular_lineage": lineage,
-                "producer_lineage": {"session": trace_session_digest(session), "generation": generation,
-                    "request_scope": "full" if targets is None else "selected_pair" if parts[0] in targets else "other_pair",
-                    "emit_wall_ns": str(time.time_ns()), "emit_monotonic_ns": str(time.monotonic_ns()),
-                    "order_basis": "producer_native_time", "inflight_visibility": "unavailable_until_progress_or_failure"}}
-    except Exception:
-        return {"outcome": "capture_failed"}
 
 
 class _ScannerQueueReleaseMarker:
@@ -587,78 +232,6 @@ def _publish_bounded_result(output_queue: object,
                 return False
 
 
-def _scanner_side(scanner: IScanner) -> str:
-    scanner_name = scanner.__class__.__name__.lower()
-    return "active" if "active" in scanner_name else (
-        "local" if "local" in scanner_name else ("remote" if "remote" in scanner_name else "unknown")
-    )
-
-
-def _failed_scan_path_pair_ids(scanner: IScanner,
-                               scan_target_path_pair_ids: Optional[set[str]]) -> set[str | None]:
-    """Return authoritative scope for a recoverable scan failure.
-
-    A targeted generation's selected IDs are known at the process boundary,
-    even when a legacy scanner leaves its failure scope at the default
-    ``{None}``. Preserve explicit string IDs from scanners that can report a
-    narrower subset; use the selected target set only when no such IDs exist.
-    Full scans retain the unscoped ``None`` marker for existing reconciliation
-    behavior.
-    """
-    failed_ids = getattr(scanner, "failed_path_pair_ids", scanner.scanned_path_pair_ids)()
-    explicit_failed_ids = {
-        path_pair_id for path_pair_id in failed_ids
-        if isinstance(path_pair_id, str)
-    }
-    if explicit_failed_ids:
-        return explicit_failed_ids
-    if scan_target_path_pair_ids:
-        return set(scan_target_path_pair_ids)
-    return {None}
-
-
-def _scanner_correlation(scanner: IScanner, session_token: str, generation: int) -> str:
-    """Join parent and worker scan events without exposing scan identity."""
-    return "{}:{}:{}".format(_scanner_side(scanner), trace_session_digest(session_token), generation)
-
-
-def _record_scan_breadcrumb(scanner: IScanner, breadcrumb_trace: Optional[_BreadcrumbEmitter], flow_id: str,
-                            message: str,
-                            details: dict[str, object] | Callable[[], dict[str, object]],
-                            event_type: str = "state_transition") -> None:
-    if not _breadcrumb_effectively_enabled(breadcrumb_trace, "scanner_process", "info"):
-        return
-    if callable(details):
-        details = details()
-    scanner_side = _scanner_side(scanner)
-    correlation = "{}:{}:{}".format(
-        scanner_side, details.get("session_digest", ""), details.get("generation", 0),
-    )
-    breadcrumb_trace.record("scanner_process", message, details, stage="scan", event_type=event_type,
-                            corr_id=correlation, flow_id=opaque_trace_correlation(flow_id),
-                            trace_scope="flow", scanner_side=scanner_side,
-                            category="scanner_process", level="info")
-
-
-def _completed_pair_snapshot(
-        pair: Optional[str], generation: int, session_token: str, started_at: datetime,
-        files: list[SystemFile], fingerprints: Optional[dict[str, str]],
-        outcomes: Optional[dict[str, tuple[bool, bool]]], observed: Optional[dict[str, datetime]],
-) -> ScannerResult:
-    """Freeze only this worker's pair. Other workers can still be adding roots."""
-    hints = dict(fingerprints) if fingerprints else {}
-    return ScannerResult(
-        datetime.now(), list(files), scanned_path_pair_ids={pair}, generation=generation,
-        is_progress=True, completed_path_pair_ids={pair}, is_full_snapshot=True,
-        full_snapshot_path_pair_ids={pair}, session_token=session_token,
-        unchanged_root_fingerprints=hints,
-        unchanged_root_fingerprints_by_pair={pair: hints} if hints else {},
-        regular_root_observed_at_by_pair={pair: dict(observed)} if observed else {},
-        root_scan_outcomes_by_pair={pair: dict(outcomes)} if outcomes else {},
-        scan_started_at=started_at,
-    )
-
-
 def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
                       scan_target_path_pair_ids: Optional[set[str]], control_connection: object,
                       breadcrumb_trace: Optional[_BreadcrumbEmitter], flow_id: str,
@@ -681,17 +254,8 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
             root_logger.setLevel(mp_log_level)
         logger = root_logger.getChild("{}ScanRun".format(scanner.__class__.__name__))
 
-    setter = getattr(scanner, "set_scan_target_path_pair_ids", None)
-    breadcrumb_setter = getattr(scanner, "set_breadcrumb_trace", None)
     duration_recorder = FixedDurationRecorder(performance_diagnostics_enabled)
     diagnostics_setter = getattr(scanner, "set_performance_diagnostics", None)
-    if callable(diagnostics_setter):
-        diagnostics_setter(duration_recorder)
-    progress_emitted = False
-    progress_files_by_pair: dict[Optional[str], list[SystemFile]] = {}
-    unchanged_root_fingerprints_by_pair: dict[Optional[str], dict[str, str]] = {}
-    root_scan_outcomes_by_pair: dict[Optional[str], dict[str, tuple[bool, bool]]] = {}
-    regular_root_observed_at_by_pair: dict[Optional[str], dict[str, datetime]] = {}
     control_send_lock = threading.Lock()
 
     def send_control_message(message: object) -> None:
@@ -702,192 +266,26 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
         with control_send_lock:
             control_connection.send(message)
 
-    def publish_progress(files: List[SystemFile], path_pair_id: Optional[str], path_pair_name: Optional[str],
-                         root_names: Optional[set[str]], complete: bool,
-                         unchanged_root_fingerprints: Optional[dict[str, str]] = None,
-                         root_scan_outcomes: Optional[dict[str, tuple[bool, bool]]] = None,
-                         regular_root_observed_at: Optional[dict[str, datetime]] = None) -> None:
-        nonlocal progress_emitted
-        progress_emitted = True
-        for system_file in files:
-            system_file.path_pair_id = path_pair_id
-            system_file.path_pair_name = path_pair_name
-        if _scanner_side(scanner) in ("local", "remote") and files:
-            _record_root_shape_breadcrumb(
-                breadcrumb_trace, files, complete, "unknown", "scanner_process",
-                scanner_side=_scanner_side(scanner), generation=generation,
-                session_token=session_token, progressive=True,
-                phase="scanner_process_progress", flow_id=flow_id,
-            )
-        progress_files_by_pair.setdefault(path_pair_id, []).extend(files)
-        if unchanged_root_fingerprints:
-            unchanged_root_fingerprints_by_pair.setdefault(path_pair_id, {}).update(unchanged_root_fingerprints)
-        if root_scan_outcomes:
-            root_scan_outcomes_by_pair.setdefault(path_pair_id, {}).update(root_scan_outcomes)
-        if regular_root_observed_at:
-            regular_root_observed_at_by_pair.setdefault(path_pair_id, {}).update(regular_root_observed_at)
-        progress_result = ScannerResult(
-            datetime.now(),
-            files,
-            scanned_path_pair_ids={path_pair_id},
-            generation=generation,
-            is_progress=True,
-            root_names=None if root_names is None else set(root_names),
-            completed_path_pair_ids={path_pair_id} if complete else set(),
-            is_scan_final=False,
-            session_token=session_token,
-            unchanged_root_fingerprints=unchanged_root_fingerprints,
-            unchanged_root_fingerprints_by_pair=({path_pair_id: unchanged_root_fingerprints}
-                                                 if unchanged_root_fingerprints else None),
-            root_scan_outcomes_by_pair={path_pair_id: dict(root_scan_outcomes)}
-            if root_scan_outcomes else None,
-            regular_root_observed_at_by_pair={path_pair_id: dict(regular_root_observed_at)}
-            if regular_root_observed_at else None,
-            scan_started_at=scan_started_at,
-            diagnostic_terminal_source=_terminal_source_for_progress(scanner, path_pair_id, files, root_names, complete,
-                                                                      session_token, generation, scan_target_path_pair_ids),
-        )
+    def publish(result: ScannerResult) -> None:
         if result_via_control:
-            send_control_message(("result", progress_result))
+            send_control_message(("result", result))
         elif output_queue is not None:
-            _publish_bounded_result(output_queue, progress_result)
-        if complete:
-            pair_snapshot = _completed_pair_snapshot(
-                path_pair_id, generation, session_token, scan_started_at, progress_files_by_pair[path_pair_id],
-                unchanged_root_fingerprints_by_pair.get(path_pair_id), root_scan_outcomes_by_pair.get(path_pair_id),
-                regular_root_observed_at_by_pair.get(path_pair_id),
-            )
-            if result_via_control:
-                send_control_message(("result", pair_snapshot))
-            elif output_queue is not None:
-                _publish_bounded_result(output_queue, pair_snapshot)
+            _publish_bounded_result(output_queue, result)
 
     outcome: tuple[str, object | None] = ("success", None)
     try:
         scanner.set_base_logger(logger)
-        if callable(breadcrumb_setter):
-            breadcrumb_setter(breadcrumb_trace)
-        scanner.set_progress_callback(publish_progress)
-        if callable(setter):
-            setter(scan_target_path_pair_ids)
-        timestamp = datetime.now()
-        try:
-            scan_started_at = datetime.now()
-            scan_started_monotonic_ns = time.monotonic_ns()
-            files = scanner.scan()
-            pending_proof_reader = getattr(scanner, "pop_pending_regular_proofs", None)
-            try:
-                pending_regular_proofs = pending_proof_reader() if callable(pending_proof_reader) else {}
-            except Exception:
-                pending_regular_proofs = {}
-            try:
-                reader = getattr(scanner, "pop_private_sidecar_observation", None)
-                diagnostic_sidecar = reader() if callable(reader) else None
-            except Exception:
-                diagnostic_sidecar = {"state": "omitted"}
-            malformed = scanner.pop_malformed_status_only_file_ids()
-            managed = scanner.pop_managed_extract_file_ids()
-            scanned_ids = scanner.scanned_path_pair_ids()
-            result = ScannerResult(
-                timestamp,
-                files,
-                malformed,
-                managed,
-                scanned_ids,
-                generation=generation,
-                is_progress=progress_emitted,
-                completed_path_pair_ids=scanned_ids if progress_emitted else set(),
-                is_full_snapshot=progress_emitted,
-                full_snapshot_path_pair_ids=scanned_ids if progress_emitted else set(),
-                is_targeted_scan=scan_target_path_pair_ids is not None,
-                session_token=session_token,
-                unchanged_root_fingerprints_by_pair=unchanged_root_fingerprints_by_pair,
-                regular_root_observed_at_by_pair={pair_id: dict(values) for pair_id, values in regular_root_observed_at_by_pair.items()},
-                root_scan_outcomes_by_pair={
-                    pair_id: dict(outcomes) for pair_id, outcomes in root_scan_outcomes_by_pair.items()
-                },
-                scan_started_at=scan_started_at,
-                pending_regular_proofs=pending_regular_proofs if isinstance(pending_regular_proofs, dict) else None,
-                diagnostic_sidecar=diagnostic_sidecar if isinstance(diagnostic_sidecar, dict) else None,
-                duration_aggregates=duration_recorder.snapshot(),
-                duration_aggregate_token=(session_token, generation, performance_diagnostics_generation),
-            )
-            if _scanner_side(scanner) in ("local", "remote"):
-                _record_root_shape_breadcrumb(
-                    breadcrumb_trace, files, True, "unknown", "scanner_process",
-                    scanner_side=_scanner_side(scanner), generation=generation,
-                    session_token=session_token, progressive=progress_emitted,
-                    phase="scanner_process_return", flow_id=flow_id,
-                )
-            _record_scan_breadcrumb(scanner, breadcrumb_trace, flow_id, "scan_completed",
-                                    lambda: {"file_count": len(files),
-                                             "targeted": scan_target_path_pair_ids is not None,
-                                             "progress": progress_emitted, "failed": False,
-                                             "generation": generation,
-                                             "session_digest": trace_session_digest(session_token),
-                                             "monotonic_ms": int(time.monotonic_ns() / 1_000_000)})
-        except ScannerError as error:
-            if not error.recoverable:
-                _record_scan_breadcrumb(scanner, breadcrumb_trace, flow_id, "scan_failed",
-                                        lambda: {"failed": True, "generation": generation,
-                                                 "session_digest": trace_session_digest(session_token),
-                                                 "monotonic_ms": int(time.monotonic_ns() / 1_000_000),
-                                                 **_scan_failure_origin_fields(error)}, "failure")
-                raise
-            files = error.files if error.files is not None else []
-            malformed = scanner.pop_malformed_status_only_file_ids()
-            managed = scanner.pop_managed_extract_file_ids()
-            failed_ids = _failed_scan_path_pair_ids(scanner, scan_target_path_pair_ids)
-            result = ScannerResult(
-                timestamp,
-                [] if progress_emitted else files,
-                malformed,
-                managed,
-                failed_ids,
-                failed=True,
-                error_message=str(error),
-                generation=generation,
-                # A setup failure can happen before the first stream batch.
-                # Treat its affected IDs as a progressive event so the
-                # reconciler marks them unknown and preserves last-good data.
-                is_progress=progress_emitted or bool(failed_ids),
-                unknown_path_pair_ids=failed_ids,
-                is_targeted_scan=scan_target_path_pair_ids is not None,
-                session_token=session_token,
-                duration_aggregates=duration_recorder.snapshot(),
-                duration_aggregate_token=(session_token, generation, performance_diagnostics_generation),
-                recoverable_failure_path_pair_ids=failed_ids or {None},
-                # A failure aggregate keeps the per-root outcomes from this
-                # worker.  The accumulator still requires the corresponding
-                # root object in an admitted progress event before it can use
-                # any outcome, so dropped progress cannot create authority.
-                regular_root_observed_at_by_pair={pair_id: dict(values) for pair_id, values in regular_root_observed_at_by_pair.items()},
-                root_scan_outcomes_by_pair={
-                    pair_id: dict(outcomes) for pair_id, outcomes in root_scan_outcomes_by_pair.items()
-                },
-                scan_started_at=scan_started_at,
-                failure_origin=_scan_failure_origin_fields(error) or None,
-                failed_local_namespace_by_pair=error.failed_local_namespace_by_pair,
-                local_access_denied_pairs=error.local_access_denied_pairs,
-                diagnostic_terminal_source=_terminal_failure_lineage(
-                    scanner, session_token, generation, scan_target_path_pair_ids, scan_started_monotonic_ns),
-            )
-            outcome = ("recoverable", str(error))
-            _record_scan_breadcrumb(scanner, breadcrumb_trace, flow_id, "scan_failed",
-                                    lambda: {"file_count": len(files), "failed": True,
-                                             "targeted": scan_target_path_pair_ids is not None,
-                                             "generation": generation,
-                                             "session_digest": trace_session_digest(session_token),
-                                             "monotonic_ms": int(time.monotonic_ns() / 1_000_000),
-                                             **_scan_failure_origin_fields(error)}, "failure")
-        if result_via_control:
-            # A spawn child must not leave a multiprocessing.Queue feeder
-            # thread behind.  Send the authoritative aggregate over the
-            # control pipe; the coordinator drains it while the worker is
-            # still alive and publishes it to its bounded local queue.
-            send_control_message(("result", result))
-        elif output_queue is not None:
-            _publish_bounded_result(output_queue, result)
+        if callable(diagnostics_setter):
+            with suppress(Exception):
+                diagnostics_setter(duration_recorder)
+        result = execute_scan(
+            scanner, publish, scan_target_path_pair_ids=scan_target_path_pair_ids,
+            generation=generation, session_token=session_token, breadcrumb_trace=breadcrumb_trace,
+            flow_id=flow_id, duration_recorder=duration_recorder,
+            performance_diagnostics_generation=performance_diagnostics_generation,
+        )
+        if result.failed:
+            outcome = ("recoverable", result.error_message)
         _record_scan_breadcrumb(scanner, breadcrumb_trace, flow_id, "scan_result_published", lambda: {
             "targeted": scan_target_path_pair_ids is not None,
             "final": bool(result.is_scan_final), "full": bool(result.is_full_snapshot),
@@ -895,7 +293,7 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
             "scanned_pair_count": len(result.scanned_path_pair_ids),
             "completed_pair_count": len(result.completed_path_pair_ids),
             "unknown_pair_count": len(result.unknown_path_pair_ids),
-            "root_count": sum(len(files) for files in progress_files_by_pair.values()),
+            "root_count": len(result.files),
             "file_count": len(result.files), "generation": generation,
             "failed_local_namespace_pair_count": len(result.failed_local_namespace_by_pair),
             "session_digest": trace_session_digest(session_token),
@@ -904,20 +302,13 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
         # The parent-facing queue/pipe now owns the result; keep no completed
         # scan graph in the coordinator or in this child while it exits.
         del result
-        del files
-        del malformed
-        del managed
     except Exception as error:
         logger.debug("Process caught an exception")
         outcome = ("fatal", ExceptionWrapper(error))
     finally:
-        scanner.set_progress_callback(None)
-        if callable(breadcrumb_setter):
-            breadcrumb_setter(None)
         if callable(diagnostics_setter):
-            diagnostics_setter(None)
-        if callable(setter):
-            setter(None)
+            with suppress(Exception):
+                diagnostics_setter(None)
         recycled_state: object | None = None
         try:
             exporter = getattr(scanner, "export_recycled_state", None)
@@ -959,12 +350,13 @@ class ScannerProcess:
                  breadcrumb_trace: Optional[_BreadcrumbEmitter] = None,
                  recycle_scan_worker: bool = False,
                  performance_diagnostics: Optional[PerformanceDiagnosticsCollector] = None,
-                 result_available_callback: Optional[Callable[[], None]] = None):
+                 result_available_callback: Optional[Callable[[], None]] = None, source: str | None = None):
         """
         Create a scanner process
         :param scanner: IScanner implementation
         :param interval_in_ms: Minimum interval (in ms) between results
         """
+        self.source = source
         self.name = scanner.__class__.__name__
         self.logger = logging.getLogger(self.name)
         # Spawned workers publish over their control pipe.  Keeping the
@@ -975,9 +367,18 @@ class ScannerProcess:
             maxsize=128,
         )
         self.__queue_is_multiprocessing = False
-        self.__scan_target_queue: Optional[queue.Queue[Optional[str]]] = queue.Queue()
+        self.__scan_target_queue: ScanSchedule | None = ScanSchedule()
         self.__wake_event: Optional[threading.Event] = threading.Event()
         self.__scanner = scanner
+        bind_schedule = getattr(type(scanner), "bind_schedule", None)
+        if not recycle_scan_worker and callable(bind_schedule):
+            bind_schedule(scanner, self.__scan_target_queue)
+        self.__startup_order: StartupOrder | None = None
+        self.__parallel_startup: frozenset[str] = frozenset()
+        if recycle_scan_worker:
+            startup = getattr(type(scanner), "startup_parallel_pairs", None)
+            if callable(startup):
+                self.__parallel_startup = cast(Callable[[IScanner], frozenset[str]], startup)(scanner)
         self.__configured_path_pair_ids: Optional[frozenset[str | None]] = None
         configured_ids = getattr(scanner, "scanned_path_pair_ids", None)
         if callable(configured_ids):
@@ -1013,8 +414,6 @@ class ScannerProcess:
         self.__pending_accepted_root_fingerprints: object = {}
         self.__has_pending_accepted_root_fingerprints = False
         self.__priority_interrupt_event = threading.Event()
-        self.__priority_target_lock = threading.Lock()
-        self.__priority_target_path_pair_ids: set[str] = set()
         self.__priority_requires_full_followup = False
         self.__inline_scan_active = threading.Event()
         self.__inline_scan_target_path_pair_ids: Optional[set[str]] = None
@@ -1160,32 +559,53 @@ class ScannerProcess:
         finally:
             self.run_cleanup()
 
+    def __next_scan(self) -> tuple[datetime, str, set[str] | None]:
+        started = datetime.now()
+        flow_id = "{}:{}".format(self.__scanner.__class__.__name__, int(started.timestamp() * 1000))
+        assert self.__scan_target_queue is not None
+        scope, priority = self.__scan_target_queue.take()
+        if priority:
+            self.__priority_interrupt_event.clear()
+            self.__increment_diagnostic("scan_priority_targeted_runs")
+        with suppress(Exception):
+            self.__record_scan_started(scope, flow_id)
+        return started, flow_id, scope
+
+    def __bind_startup_order(self, generation: int, targets: set[str] | None) -> None:
+        if generation != 1 or targets is not None or len(self.__parallel_startup) <= 4:
+            return
+        setter = getattr(self.__scanner, "set_startup_order", None)
+        if not callable(setter):
+            self.__parallel_startup = frozenset()
+            return
+        try:
+            order = StartupOrder(self.__parallel_startup)
+        except (OSError, ValueError):
+            # Shared storage is an optimization. Fall back to the existing
+            # targeted-interrupt route if the worker cannot receive hints.
+            self.__parallel_startup = frozenset()
+            return
+        setter(order)
+        self.__startup_order = order
+
+    def __release_startup_order(self) -> None:
+        if self.__startup_order is not None:
+            self.__startup_order = None
+            getattr(self.__scanner, "set_startup_order")(None)
+
     def __run_recycled_scan(self) -> None:
         if self.__scan_worker is not None:
             self.__poll_scan_worker()
             return
-        timestamp_start = datetime.now()
-        if self.verbose:
-            self.logger.debug("Running a scan")
-        flow_id = "{}:{}".format(self.__scanner.__class__.__name__, int(timestamp_start.timestamp() * 1000))
-        priority_target_path_pair_ids = self.__drain_priority_target_path_pair_ids()
-        scan_target_path_pair_ids = priority_target_path_pair_ids \
-            if priority_target_path_pair_ids else self.__drain_scan_target_path_pair_ids()
-        is_priority_targeted = bool(priority_target_path_pair_ids)
-        self.__record_scan_started(scan_target_path_pair_ids, flow_id)
-        if is_priority_targeted:
-            # A priority queued before worker creation is already being
-            # honored by this targeted generation; do not interrupt it.
-            self.__priority_interrupt_event.clear()
-            self.__increment_diagnostic("scan_priority_targeted_runs")
+        timestamp_start, flow_id, scan_target_path_pair_ids = self.__next_scan()
         assert self.__queue is not None
         spawn_context = multiprocessing.get_context("spawn")
         receive_connection, send_connection = spawn_context.Pipe(duplex=False)
         diagnostics = self.__performance_diagnostics
-        if diagnostics is None:
-            diagnostics_enabled, diagnostics_generation = False, 0
-        else:
-            diagnostics_enabled, diagnostics_generation = diagnostics.duration_worker_state()
+        diagnostics_enabled, diagnostics_generation = False, 0
+        if diagnostics is not None:
+            with suppress(Exception):
+                diagnostics_enabled, diagnostics_generation = diagnostics.duration_worker_state()
         # Keep setting the hint and spawning its consumer in one admission
         # critical section.  A concurrent model update is then deterministically
         # either part of this worker's scanner snapshot or staged for its
@@ -1193,6 +613,7 @@ class ScannerProcess:
         with self.__scan_admission_lock:
             generation = self.__admit_scan_generation_locked(scan_target_path_pair_ids)
             try:
+                self.__bind_startup_order(generation, scan_target_path_pair_ids)
                 self.__apply_pending_accepted_root_fingerprints()
                 worker = _create_scanner_worker(
                     self.__scanner, None, scan_target_path_pair_ids, send_connection,
@@ -1207,6 +628,7 @@ class ScannerProcess:
                 # partial-start failure, and release both local pipe ends.
                 send_connection.close()
                 receive_connection.close()
+                self.__release_startup_order()
                 raise
             self.__scan_worker = worker
             self.__scan_worker_target_path_pair_ids = scan_target_path_pair_ids
@@ -1219,151 +641,25 @@ class ScannerProcess:
             self.__poll_scan_worker()
 
     def __run_inline_scan(self) -> None:
-        timestamp_start = datetime.now()
-        if self.verbose:
-            self.logger.debug("Running a scan")
-        flow_id = "{}:{}".format(self.__scanner.__class__.__name__, int(timestamp_start.timestamp() * 1000))
-        priority_target_path_pair_ids = self.__drain_priority_target_path_pair_ids()
-        scan_target_path_pair_ids = priority_target_path_pair_ids \
-            if priority_target_path_pair_ids else self.__drain_scan_target_path_pair_ids()
-        self.__record_scan_started(scan_target_path_pair_ids, flow_id)
+        timestamp_start, flow_id, scan_target_path_pair_ids = self.__next_scan()
         with self.__scan_admission_lock:
             self.__apply_pending_accepted_root_fingerprints()
-            setter = getattr(self.__scanner, "set_scan_target_path_pair_ids", None)
-            breadcrumb_setter = getattr(self.__scanner, "set_breadcrumb_trace", None)
-            if callable(breadcrumb_setter):
-                breadcrumb_setter(self.__breadcrumb_trace)
-            if callable(setter):
-                setter(scan_target_path_pair_ids)
             generation = self.__admit_scan_generation_locked(scan_target_path_pair_ids)
             self.__inline_scan_target_path_pair_ids = scan_target_path_pair_ids
             self.__inline_scan_active.set()
-        scan_started_at = datetime.now()
-        scan_started_monotonic_ns = time.monotonic_ns()
-        progress_emitted = False
-        progress_files_by_pair: dict[Optional[str], list[SystemFile]] = {}
-        unchanged_root_fingerprints_by_pair: dict[Optional[str], dict[str, str]] = {}
-        root_scan_outcomes_by_pair: dict[Optional[str], dict[str, tuple[bool, bool]]] = {}
-        regular_root_observed_at_by_pair: dict[Optional[str], dict[str, datetime]] = {}
-
-        def publish_progress(files: List[SystemFile], path_pair_id: Optional[str], path_pair_name: Optional[str],
-                             root_names: Optional[set[str]], complete: bool,
-                             unchanged_root_fingerprints: Optional[dict[str, str]] = None,
-                             root_scan_outcomes: Optional[dict[str, tuple[bool, bool]]] = None,
-                             regular_root_observed_at: Optional[dict[str, datetime]] = None) -> None:
-            nonlocal progress_emitted
-            progress_emitted = True
-            for system_file in files:
-                system_file.path_pair_id = path_pair_id
-                system_file.path_pair_name = path_pair_name
-            progress_files_by_pair.setdefault(path_pair_id, []).extend(files)
-            if unchanged_root_fingerprints:
-                unchanged_root_fingerprints_by_pair.setdefault(path_pair_id, {}).update(unchanged_root_fingerprints)
-            if root_scan_outcomes:
-                root_scan_outcomes_by_pair.setdefault(path_pair_id, {}).update(root_scan_outcomes)
-            if regular_root_observed_at:
-                regular_root_observed_at_by_pair.setdefault(path_pair_id, {}).update(regular_root_observed_at)
-            if _scanner_side(self.__scanner) in ("local", "remote") and files:
-                _record_root_shape_breadcrumb(
-                    self.__breadcrumb_trace, files, complete, "unknown", "scanner_process",
-                    scanner_side=_scanner_side(self.__scanner), generation=generation,
-                    session_token=self.__session_token, progressive=True,
-                    phase="scanner_process_progress", flow_id=flow_id,
-                )
-            assert self.__queue is not None
-            self.__publish_result(ScannerResult(
-                datetime.now(), files,
-                scanned_path_pair_ids={path_pair_id},
-                generation=generation,
-                is_progress=True,
-                root_names=None if root_names is None else set(root_names),
-                completed_path_pair_ids={path_pair_id} if complete else set(),
-                is_scan_final=False,
-                session_token=self.__session_token,
-                unchanged_root_fingerprints=unchanged_root_fingerprints,
-                unchanged_root_fingerprints_by_pair=({path_pair_id: unchanged_root_fingerprints}
-                                                     if unchanged_root_fingerprints else None),
-                root_scan_outcomes_by_pair={path_pair_id: dict(root_scan_outcomes)}
-                if root_scan_outcomes else None,
-                regular_root_observed_at_by_pair={path_pair_id: dict(regular_root_observed_at)}
-                if regular_root_observed_at else None,
-                scan_started_at=scan_started_at,
-                diagnostic_terminal_source=_terminal_source_for_progress(
-                    self.__scanner, path_pair_id, files, root_names, complete,
-                    self.__session_token, generation, scan_target_path_pair_ids),
-            ))
-            if complete:
-                self.__publish_result(_completed_pair_snapshot(
-                    path_pair_id, generation, self.__session_token, scan_started_at, progress_files_by_pair[path_pair_id],
-                    unchanged_root_fingerprints_by_pair.get(path_pair_id), root_scan_outcomes_by_pair.get(path_pair_id),
-                    regular_root_observed_at_by_pair.get(path_pair_id),
-                ))
-        self.__scanner.set_progress_callback(publish_progress)
         try:
-            files = self.__scanner.scan()
-            pending_proof_reader = getattr(self.__scanner, "pop_pending_regular_proofs", None)
-            try:
-                pending_regular_proofs = pending_proof_reader() if callable(pending_proof_reader) else {}
-            except Exception:
-                pending_regular_proofs = {}
-            try:
-                reader = getattr(self.__scanner, "pop_private_sidecar_observation", None)
-                diagnostic_sidecar = reader() if callable(reader) else None
-            except Exception:
-                diagnostic_sidecar = {"state": "omitted"}
-            malformed = self.__scanner.pop_malformed_status_only_file_ids()
-            managed = self.__scanner.pop_managed_extract_file_ids()
-            self.__last_recoverable_error_message = None
-            result = ScannerResult(timestamp_start, files, malformed, managed,
-                                    self.__scanner.scanned_path_pair_ids(), generation=generation,
-                                    is_progress=progress_emitted,
-                completed_path_pair_ids=self.__scanner.scanned_path_pair_ids()
-                                    if progress_emitted else set(),
-                                    is_full_snapshot=progress_emitted,
-                                    full_snapshot_path_pair_ids=self.__scanner.scanned_path_pair_ids()
-                                    if progress_emitted else set(),
-                                    is_targeted_scan=scan_target_path_pair_ids is not None,
-                                    session_token=self.__session_token,
-                                    pending_regular_proofs=pending_regular_proofs if isinstance(pending_regular_proofs, dict) else None,
-                                    diagnostic_sidecar=diagnostic_sidecar if isinstance(diagnostic_sidecar, dict) else None,
-                                    unchanged_root_fingerprints_by_pair=unchanged_root_fingerprints_by_pair,
-                                    regular_root_observed_at_by_pair={pair_id: dict(values) for pair_id, values in regular_root_observed_at_by_pair.items()},
-                                    root_scan_outcomes_by_pair={
-                                        pair_id: dict(outcomes)
-                                        for pair_id, outcomes in root_scan_outcomes_by_pair.items()
-                                    },
-                                    scan_started_at=scan_started_at)
-            if _scanner_side(self.__scanner) in ("local", "remote"):
-                _record_root_shape_breadcrumb(
-                    self.__breadcrumb_trace, files, True, "unknown", "scanner_process",
-                    scanner_side=_scanner_side(self.__scanner), generation=generation,
-                    session_token=self.__session_token, progressive=progress_emitted,
-                    phase="scanner_process_return", flow_id=flow_id,
-                )
-            self.__record_breadcrumb("scan_completed", lambda: {
-                    "file_count": len(files), "targeted": scan_target_path_pair_ids is not None,
-                    "scanner_side": _scanner_side(self.__scanner),
-                    "progress": progress_emitted, "failed": False,
-                    "generation": generation,
-                    "session_digest": trace_session_digest(self.__session_token),
-                    "monotonic_ms": int(time.monotonic_ns() / 1_000_000),
-                }, flow_id=flow_id)
-        except ScannerError as error:
-            if not error.recoverable:
-                self.__record_breadcrumb("scan_failed", lambda: {
-                    "failed": True, "generation": generation,
-                    "scanner_side": _scanner_side(self.__scanner),
-                    "session_digest": trace_session_digest(self.__session_token),
-                    "monotonic_ms": int(time.monotonic_ns() / 1_000_000),
-                    **_scan_failure_origin_fields(error),
-                }, event_type="failure", flow_id=flow_id)
-                raise
-            files = error.files if error.files is not None else []
-            malformed = self.__scanner.pop_malformed_status_only_file_ids()
-            managed = self.__scanner.pop_managed_extract_file_ids()
-            error_message = str(error)
+            result = execute_scan(
+                self.__scanner, self.__publish_result, scan_target_path_pair_ids=scan_target_path_pair_ids,
+                generation=generation, session_token=self.__session_token, breadcrumb_trace=self.__breadcrumb_trace,
+                flow_id=flow_id,
+            )
+        finally:
+            self.__inline_scan_active.clear()
+            self.__inline_scan_target_path_pair_ids = None
+        if result.failed:
+            error_message = result.error_message
             if error_message != self.__last_recoverable_error_message:
-                origin_fields = _scan_failure_origin_fields(error)
+                origin_fields = result.failure_origin
                 if origin_fields:
                     self.logger.warning(
                         "Recoverable scanner error; returning failed result "
@@ -1376,74 +672,34 @@ class ScannerProcess:
                 else:
                     self.logger.warning("Recoverable scanner error; returning failed result: {}".format(error_message))
                 self.__last_recoverable_error_message = error_message
-            failed_ids = _failed_scan_path_pair_ids(self.__scanner, scan_target_path_pair_ids)
-            result = ScannerResult(timestamp_start, [] if progress_emitted else files, malformed, managed,
-                                   failed_ids,
-                                   failed=True, error_message=error_message,
-                                   generation=generation,
-                                   is_progress=progress_emitted or bool(failed_ids),
-                                   unknown_path_pair_ids=failed_ids,
-                                   is_targeted_scan=scan_target_path_pair_ids is not None,
-                                   session_token=self.__session_token,
-                                   recoverable_failure_path_pair_ids=failed_ids or {None},
-                                   regular_root_observed_at_by_pair={pair_id: dict(values) for pair_id, values in regular_root_observed_at_by_pair.items()},
-                                   root_scan_outcomes_by_pair={
-                                       pair_id: dict(outcomes)
-                                       for pair_id, outcomes in root_scan_outcomes_by_pair.items()
-                                   },
-                                   scan_started_at=scan_started_at,
-                                   failure_origin=_scan_failure_origin_fields(error) or None,
-                                   failed_local_namespace_by_pair=error.failed_local_namespace_by_pair,
-                                   local_access_denied_pairs=error.local_access_denied_pairs,
-                                   diagnostic_terminal_source=_terminal_failure_lineage(
-                                       self.__scanner, self.__session_token, generation, scan_target_path_pair_ids,
-                                       scan_started_monotonic_ns))
-            self.__record_breadcrumb("scan_failed", lambda: {
-                "file_count": len(files), "failed": True,
-                "scanner_side": _scanner_side(self.__scanner),
-                "targeted": scan_target_path_pair_ids is not None,
-                "generation": generation,
-                "session_digest": trace_session_digest(self.__session_token),
-                "monotonic_ms": int(time.monotonic_ns() / 1_000_000),
-                **_scan_failure_origin_fields(error),
-            }, event_type="failure", flow_id=flow_id)
-        finally:
-            self.__inline_scan_active.clear()
-            self.__inline_scan_target_path_pair_ids = None
-            self.__scanner.set_progress_callback(None)
-            if callable(breadcrumb_setter):
-                breadcrumb_setter(None)
-            if callable(setter):
-                setter(None)
-        assert self.__queue is not None
-        assert self.__queue is not None
-        self.__publish_result(result)
-        # Do not retain the completed graph in this long-lived coordinator.
+        else:
+            self.__last_recoverable_error_message = None
         del result
-        del files
-        del malformed
-        del managed
-        delta_in_ms = int((datetime.now() - timestamp_start).total_seconds() * 1000)
+        self.__finish_scan(timestamp_start, scan_target_path_pair_ids)
+
+    def __has_pending_priority_targets(self) -> bool:
+        return self.__scan_target_queue is not None and self.__scan_target_queue.priority_pending()
+
+    def __finish_scan(self, started_at: datetime | None, targets: set[str] | None) -> None:
+        schedule = self.__scan_target_queue
+        assert schedule is not None
+        if self.__priority_requires_full_followup and targets is not None and not self.__has_pending_priority_targets():
+            self.__priority_requires_full_followup = False
+            schedule.request(None)
+            self.__increment_diagnostic("scan_priority_full_followups")
+            self.__record_breadcrumb(
+                "scan_priority_full_followup_scheduled", {"scanner": self.__scanner.__class__.__name__},
+            )
+        delta = int((datetime.now() - started_at).total_seconds() * 1000) if started_at else 0
         if self.verbose:
-            self.logger.debug("Scan took {:.3f}s".format(float(delta_in_ms) / 1000.0))
-        priority_followup_pending = False
-        if self.__priority_requires_full_followup and scan_target_path_pair_ids is not None:
-            if self.__has_pending_priority_targets():
-                priority_followup_pending = True
-            else:
-                self.__priority_requires_full_followup = False
-                assert self.__scan_target_queue is not None
-                self.__scan_target_queue.put(None)
-                self.__increment_diagnostic("scan_priority_full_followups")
-                self.__record_breadcrumb(
-                    "scan_priority_full_followup_scheduled",
-                    {"scanner": self.__scanner.__class__.__name__},
-                )
-                priority_followup_pending = True
-        if not priority_followup_pending and delta_in_ms < self.__interval_in_ms:
-            assert self.__wake_event is not None
-            self.__wake_event.wait(timeout=float(self.__interval_in_ms - delta_in_ms) / 1000.0)
-            self.__wake_event.clear()
+            self.logger.debug("Scan took %.3fs", delta / 1000)
+        assert self.__wake_event is not None
+        if not self.__scan_worker_force_pending and schedule.empty() and delta < self.__interval_in_ms:
+            self.__wake_event.wait(timeout=(self.__interval_in_ms - delta) / 1000)
+        # Work queued during this run is already due. Its wake must not
+        # authorize another unrequested generation after the successor.
+        self.__wake_event.clear()
+        self.__scan_worker_force_pending = False
 
     def __poll_scan_worker(self) -> None:
         worker = self.__scan_worker
@@ -1508,26 +764,7 @@ class ScannerProcess:
         finally:
             self.__teardown_scan_worker(terminate=False)
 
-        if self.__priority_requires_full_followup and completed_target_path_pair_ids is not None:
-            if not self.__has_pending_priority_targets():
-                self.__priority_requires_full_followup = False
-                assert self.__scan_target_queue is not None
-                self.__scan_target_queue.put(None)
-                self.__increment_diagnostic("scan_priority_full_followups")
-                self.__record_breadcrumb(
-                    "scan_priority_full_followup_scheduled",
-                    {"scanner": self.__scanner.__class__.__name__},
-                )
-            self.__scan_worker_force_pending = True
-
-        delta_in_ms = int((datetime.now() - started_at).total_seconds() * 1000) if started_at is not None else 0
-        if self.verbose:
-            self.logger.debug("Scan took {:.3f}s".format(float(delta_in_ms) / 1000.0))
-        if not self.__scan_worker_force_pending and delta_in_ms < self.__interval_in_ms:
-            assert self.__wake_event is not None
-            self.__wake_event.wait(timeout=float(self.__interval_in_ms - delta_in_ms) / 1000.0)
-            self.__wake_event.clear()
-        self.__scan_worker_force_pending = False
+        self.__finish_scan(started_at, completed_target_path_pair_ids)
 
     def __drain_scan_worker_messages(self, wait_timeout: float = 0.0) -> object | None:
         """Forward bounded progress and the final aggregate from a child.
@@ -1555,7 +792,8 @@ class ScannerProcess:
             if isinstance(message, tuple) and len(message) == 2 and message[0] == "result":
                 result = message[1]
                 if isinstance(result, ScannerResult):
-                    self.__ingest_duration_aggregates(result)
+                    with suppress(Exception):
+                        self.__ingest_duration_aggregates(result)
                     assert self.__queue is not None
                     self.__publish_result(result)
             else:
@@ -1579,38 +817,52 @@ class ScannerProcess:
 
     def __publish_result(self, result: ScannerResult) -> None:
         assert self.__queue is not None
-        trace_enabled = _breadcrumb_effectively_enabled(self.__breadcrumb_trace, "scanner_process", "info")
-        before_enqueue_monotonic_ms = int(time.monotonic_ns() / 1_000_000) if trace_enabled else None
+        if result.source is None:
+            result.source = self.source
+        before_enqueue_monotonic_ms = None
+        with suppress(Exception):
+            if _breadcrumb_effectively_enabled(self.__breadcrumb_trace, "scanner_process", "info"):
+                before_enqueue_monotonic_ms = time.monotonic_ns() // 1_000_000
         was_published = _publish_bounded_result(self.__queue, result)
-        after_enqueue_monotonic_ms = int(time.monotonic_ns() / 1_000_000) if trace_enabled else None
+        after_enqueue_monotonic_ms = None
+        if before_enqueue_monotonic_ms is not None:
+            with suppress(Exception):
+                after_enqueue_monotonic_ms = time.monotonic_ns() // 1_000_000
         self.__notify_result_available()
-        if trace_enabled:
-            details: dict[str, object] = {
-                "scanner_side": _scanner_side(self.__scanner),
-                "session_digest": trace_session_digest(result.session_token),
-                "generation": result.generation,
-                "targeted": result.is_targeted_scan,
-                "full": result.is_full_snapshot,
-                "final": result.is_scan_final,
-                "progress": result.is_progress,
-                "failed": result.failed,
-                "queue_published": was_published,
-                "monotonic_before_enqueue_ms": before_enqueue_monotonic_ms,
-                "monotonic_ms": after_enqueue_monotonic_ms,
-                "utc": datetime.now(timezone.utc).isoformat(),
-                "file_count": len(result.files),
-                "failed_local_namespace_pair_count": len(result.failed_local_namespace_by_pair),
-            }
-            # The parent sees one emitted result at a time; unlike the old
-            # inline path, it cannot report a scan-wide accumulated root_count.
-            details.update(_scan_pair_trace_membership(result.scanned_path_pair_ids, "scanned"))
-            details.update(_scan_pair_trace_membership(result.completed_path_pair_ids, "completed"))
-            details.update(_scan_pair_trace_membership(result.unknown_path_pair_ids, "unknown"))
-            self.__record_breadcrumb(
-                "scan_result_published" if was_published else "scan_result_dropped",
-                details,
-                event_type=("failure" if not was_published and result.is_scan_final else "state_transition"),
-            )
+        if after_enqueue_monotonic_ms is not None:
+            with suppress(Exception):
+                self.__record_publication(result, was_published, before_enqueue_monotonic_ms, after_enqueue_monotonic_ms)
+
+    def __record_publication(
+            self, result: ScannerResult, was_published: bool,
+            before_enqueue_monotonic_ms: int | None, after_enqueue_monotonic_ms: int,
+    ) -> None:
+        details: dict[str, object] = {
+            "scanner_side": _scanner_side(self.__scanner),
+            "session_digest": trace_session_digest(result.session_token),
+            "generation": result.generation,
+            "targeted": result.is_targeted_scan,
+            "full": result.is_full_snapshot,
+            "final": result.is_scan_final,
+            "progress": result.is_progress,
+            "failed": result.failed,
+            "queue_published": was_published,
+            "monotonic_before_enqueue_ms": before_enqueue_monotonic_ms,
+            "monotonic_ms": after_enqueue_monotonic_ms,
+            "utc": datetime.now(timezone.utc).isoformat(),
+            "file_count": len(result.files),
+            "failed_local_namespace_pair_count": len(result.failed_local_namespace_by_pair),
+        }
+        # The parent sees one emitted result at a time; unlike the old
+        # inline path, it cannot report a scan-wide accumulated root_count.
+        details.update(_scan_pair_trace_membership(result.scanned_path_pair_ids, "scanned"))
+        details.update(_scan_pair_trace_membership(result.completed_path_pair_ids, "completed"))
+        details.update(_scan_pair_trace_membership(result.unknown_path_pair_ids, "unknown"))
+        self.__record_breadcrumb(
+            "scan_result_published" if was_published else "scan_result_dropped",
+            details,
+            event_type=("failure" if not was_published and result.is_scan_final else "state_transition"),
+        )
 
     def __notify_result_available(self) -> None:
         callback = self.__result_available_callback
@@ -1626,6 +878,7 @@ class ScannerProcess:
         worker = self.__scan_worker
         connection = self.__scan_worker_control_connection
         self.__scan_worker = None
+        self.__release_startup_order()
         self.__scan_worker_control_connection = None
         self.__scan_worker_pending_status = None
         self.__scan_worker_started_at = None
@@ -1673,11 +926,11 @@ class ScannerProcess:
                             event_type: str = "state_transition",
                             corr_id: str | None = None, flow_id: str | None = None,
                             path_pair_id: str | None = None, path_pair_name: str | None = None) -> None:
-        if not _breadcrumb_effectively_enabled(self.__breadcrumb_trace, "scanner_process", "info"):
-            return
-        if callable(details):
-            details = details()
         try:
+            if not _breadcrumb_effectively_enabled(self.__breadcrumb_trace, "scanner_process", "info"):
+                return
+            if callable(details):
+                details = details()
             self.__breadcrumb_trace.record(
                 "scanner_process",
                 message,
@@ -1779,30 +1032,7 @@ class ScannerProcess:
                 requested_generation = self.__scan_generation
             except Exception:
                 trace_enabled = False
-        # Coalesce force requests while a scan is active.  The queue is only
-        # used by this coordinator thread, but its mutex gives the producer
-        # side an atomic inspect/merge boundary with the drain at scan start.
-        with target_queue.mutex:
-            pending = list(target_queue.queue)
-            if path_pair_id is None:
-                if None not in pending:
-                    decision = "full_replaced" if pending else "queued"
-                    target_queue.queue.clear()
-                    target_queue.unfinished_tasks = 0
-                    target_queue._put(None)
-                    target_queue.unfinished_tasks += 1
-                    target_queue.not_empty.notify()
-                else:
-                    decision = "coalesced_full"
-            elif None not in pending and path_pair_id not in pending:
-                decision = "queued"
-                target_queue._put(path_pair_id)
-                target_queue.unfinished_tasks += 1
-                target_queue.not_empty.notify()
-            elif None in pending:
-                decision = "coalesced_full"
-            else:
-                decision = "coalesced_pair"
+        decision = target_queue.request(path_pair_id)
         assert self.__wake_event is not None
         self.__wake_event.set()
         if trace_enabled:
@@ -1861,57 +1091,31 @@ class ScannerProcess:
             # Missing diagnostic timestamps omit the event, never the request.
             requested_utc = requested_monotonic_ms = None
         current_generation = self.__scan_generation
-        if not self.__recycle_scan_worker:
-            self.__increment_diagnostic("scan_priority_requests")
-            if not require_successor and self.__inline_scan_active.is_set():
-                active_targets = self.__inline_scan_target_path_pair_ids
-                if active_targets is not None and path_pair_id in active_targets:
-                    self.__record_priority_request(
-                        path_pair_id, "coalesced_active", current_generation,
-                        require_successor, requested_utc, requested_monotonic_ms,
-                    )
-                    return
-            # Queue admission uses the active scoped scan as its authority
-            # baseline and therefore explicitly requests a successor. Browser
-            # stream priority retains its existing active-target coalescing.
-            with self.__priority_target_lock:
-                decision = "coalesced_pending" if path_pair_id in self.__priority_target_path_pair_ids else "queued"
-                self.__priority_target_path_pair_ids.add(path_pair_id)
-            if self.__scan_generation == 0:
+        schedule = self.__scan_target_queue
+        assert schedule is not None
+        active = self.__scan_worker_target_path_pair_ids if self.__recycle_scan_worker else (
+            self.__inline_scan_target_path_pair_ids if self.__inline_scan_active.is_set() else None
+        )
+        if (current_generation == 1 and active is None and self.__parallel_startup
+                and (self.__scan_worker is not None or self.__startup_order is not None)):
+            # Keep admitted peers alive. If all readers are busy, a waiting
+            # selection takes the next slot. Queue still gets a fresh successor.
+            order = self.__startup_order
+            if order is not None and not require_successor and path_pair_id in self.__parallel_startup:
+                order.prefer(path_pair_id)
+            active = set(self.__parallel_startup)
+        decision = schedule.prioritize(path_pair_id, active, successor=require_successor)
+        if decision != "coalesced_active":
+            if current_generation == 0:
                 self.__priority_requires_full_followup = True
+            if self.__recycle_scan_worker:
+                self.__priority_interrupt_event.set()
             assert self.__wake_event is not None
             self.__wake_event.set()
-            self.__record_priority_request(
-                path_pair_id, decision, current_generation,
-                require_successor, requested_utc, requested_monotonic_ms,
-            )
-            return
-        with self.__priority_target_lock:
-            if not require_successor:
-                active_targets = self.__scan_worker_target_path_pair_ids
-                if active_targets is not None and path_pair_id in active_targets:
-                    decision = "coalesced_active"
-                else:
-                    decision = "coalesced_pending" if path_pair_id in self.__priority_target_path_pair_ids else "queued"
-            else:
-                decision = "coalesced_pending" if path_pair_id in self.__priority_target_path_pair_ids else "queued"
-            if decision != "coalesced_active":
-                self.__priority_target_path_pair_ids.add(path_pair_id)
-        if decision == "coalesced_active":
-            self.__record_priority_request(
-                path_pair_id, decision, current_generation,
-                require_successor, requested_utc, requested_monotonic_ms,
-            )
-            return
-        if self.__scan_generation == 0:
-            self.__priority_requires_full_followup = True
-        self.__increment_diagnostic("scan_priority_requests")
-        self.__priority_interrupt_event.set()
-        assert self.__wake_event is not None
-        self.__wake_event.set()
+        if decision != "coalesced_active" or not self.__recycle_scan_worker:
+            self.__increment_diagnostic("scan_priority_requests")
         self.__record_priority_request(
-            path_pair_id, decision, current_generation,
-            require_successor, requested_utc, requested_monotonic_ms,
+            path_pair_id, decision, current_generation, require_successor, requested_utc, requested_monotonic_ms,
         )
 
     def __record_priority_request(
@@ -1943,28 +1147,16 @@ class ScannerProcess:
             # Priority scheduling must remain independent of diagnostic work.
             return
 
-    def __drain_priority_target_path_pair_ids(self) -> set[str]:
-        with self.__priority_target_lock:
-            path_pair_ids = set(self.__priority_target_path_pair_ids)
-            self.__priority_target_path_pair_ids.clear()
-        return path_pair_ids
-
-    def __has_pending_priority_targets(self) -> bool:
-        with self.__priority_target_lock:
-            return bool(self.__priority_target_path_pair_ids)
-
     def priority_state(self, path_pair_id: object) -> str:
-        """Return the selected pair's bounded priority state for diagnostics."""
-        if not isinstance(path_pair_id, str) or not path_pair_id:
+        schedule = self.__scan_target_queue
+        if not isinstance(path_pair_id, str) or not path_pair_id or schedule is None:
             return "absent"
-        with self.__priority_target_lock:
-            if path_pair_id in self.__priority_target_path_pair_ids:
-                return "queued"
-            active_targets = self.__scan_worker_target_path_pair_ids if self.__recycle_scan_worker \
-                else self.__inline_scan_target_path_pair_ids
-            if active_targets is not None and path_pair_id in active_targets:
-                return "active"
-        return "absent"
+        if schedule.priority_pending(path_pair_id):
+            return "queued"
+        targets = self.__scan_worker_target_path_pair_ids if self.__recycle_scan_worker else (
+            self.__inline_scan_target_path_pair_ids
+        )
+        return "active" if targets is not None and path_pair_id in targets else "absent"
 
     def __increment_diagnostic(self, counter: str) -> None:
         diagnostics = self.__performance_diagnostics
@@ -1974,25 +1166,3 @@ class ScannerProcess:
             diagnostics.increment(counter)
         except Exception:
             pass
-
-    def __drain_scan_target_path_pair_ids(self) -> Optional[set[str]]:
-        scan_target_path_pair_ids: set[str] = set()
-        full_scan_requested = False
-        while True:
-            try:
-                assert self.__scan_target_queue is not None
-                scan_target_path_pair_id = self.__scan_target_queue.get(block=False)
-            except queue.Empty:
-                break
-            except (OSError, EOFError) as exc:
-                self.logger.warning("Scanner target queue read failed: {}".format(exc))
-                break
-            if scan_target_path_pair_id is None:
-                full_scan_requested = True
-            elif not full_scan_requested:
-                scan_target_path_pair_ids.add(scan_target_path_pair_id)
-        if full_scan_requested:
-            return None
-        if not scan_target_path_pair_ids:
-            return None
-        return scan_target_path_pair_ids

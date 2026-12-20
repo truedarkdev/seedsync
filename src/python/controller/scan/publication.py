@@ -8,7 +8,7 @@ from typing import Literal
 
 from .authority import PairId
 from .progressive import _ProgressiveScanAccumulator
-from .scanner_process import ScannerResult
+from .contract import InventoryChange, ScannerResult
 
 
 _AUTHORITY_IDENTITY_FIELDS = (
@@ -94,9 +94,14 @@ class ScanPublicationInput:
         return not bool(getattr(self.result, "failed", False)) and bool(getattr(self.result, "files", ()))
 
     def touched_keys(self) -> set[tuple[PairId, str]]:
+        if self.result is None:
+            return set()
+        change = getattr(self.result, "change", None)
+        if isinstance(change, InventoryChange):
+            return set(change.touched)
         if self.accumulator is not None:
             return self.accumulator.touched_keys()
-        return {(file.path_pair_id, file.name) for file in self.result.files} if self.result is not None else set()
+        return {(file.path_pair_id, file.name) for file in self.result.files}
 
     def reconciled_pairs(
             self, previous: Iterable[PairId], *, progressive: bool, session_changed: bool,
