@@ -84,6 +84,13 @@ class InventoryChange(NamedTuple):
     committed: frozenset[tuple[str | None, str]]
 
 
+class LocalNamespace(NamedTuple):
+    """Complete top-level names even when a descendant was unreadable."""
+    generation: int
+    names: frozenset[str]
+    started_at: Optional[datetime]
+
+
 class ScannerResult:
     """
     Results of a system scan
@@ -166,4 +173,5 @@ class ScannerResult:
         self.regular_root_observed_at_by_pair = regular_root_observed_at_by_pair or {}
         self.pending_regular_proofs = pending_regular_proofs or {}
         self.diagnostic_sidecar = diagnostic_sidecar
+        self.admitted_local_namespaces: dict[Optional[str], LocalNamespace] = {}
         self.failed_local_namespace_by_pair = failed_local_namespace_by_pair or {}

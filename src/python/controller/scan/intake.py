@@ -129,30 +129,34 @@ def adopt_active_scan(
 def confirmed_failed_local_absences(
         process: ScannerProcess, accumulator: _ProgressiveScanAccumulator, scan: ScannerResult,
         roots: Collection[SystemFile], protected_roots: Callable[[PairId], Collection[str] | None],
+        completed: Collection[tuple[PairId, str]] = (),
 ) -> Iterator[set[tuple[PairId, str]]]:
     """Keep the proving scanner cohort current through any authorized source retirement."""
-    namespaces = scan._failed_local_namespaces
-    roots_by_pair: dict[PairId, list[SystemFile]] = {}
+    namespaces = scan.admitted_local_namespaces
+    roots_by_pair: dict[PairId, set[str]] = {}
     for root in roots:
         if root.path_pair_id in namespaces:
-            roots_by_pair.setdefault(root.path_pair_id, []).append(root)
+            roots_by_pair.setdefault(root.path_pair_id, set()).add(root.name)
+    for pair_id, root_name in completed:
+        roots_by_pair.setdefault(pair_id, set()).add(root_name)
     candidates: dict[PairId, set[tuple[PairId, str]]] = {}
-    for pair_id, (_, namespace) in namespaces.items():
+    for pair_id, namespace in namespaces.items():
         protected = protected_roots(pair_id)
         if protected is None:
             continue
         protected_names = {os.path.normcase(name) for name in protected}
         for root in roots_by_pair.get(pair_id, ()):
-            if (not root.name or root.name in (".", "..") or "/" in root.name or "\\" in root.name
-                    or accumulator.has_root_move_invalidation(pair_id, root.name)):
+            if not root or root in (".", "..") or "/" in root or "\\" in root:
                 continue
-            name = os.path.normcase(root.name)
+            if (pair_id, root) not in completed and accumulator.has_root_move_invalidation(pair_id, root):
+                continue
+            name = os.path.normcase(root)
             temporary = name + os.path.normcase(Constants.LFTP_TEMP_FILE_SUFFIX)
-            if name in protected_names or any(candidate in namespace for candidate in (
+            if name in protected_names or any(candidate in namespace.names for candidate in (
                     name, temporary, name + ".lftp-pget-status", temporary + ".lftp-pget-status",
             )):
                 continue
-            candidates.setdefault(pair_id, set()).add((pair_id, root.name))
+            candidates.setdefault(pair_id, set()).add((pair_id, root))
 
     retired: set[tuple[PairId, str]] = set()
     if not candidates:
@@ -160,7 +164,7 @@ def confirmed_failed_local_absences(
         return
     with process.root_scan_admission_lock:
         for pair_id, missing in candidates.items():
-            generation, _ = namespaces[pair_id]
+            generation = namespaces[pair_id].generation
             authority = process.root_scan_authority_snapshot(pair_id)
             if authority is not None and authority[0] == scan.session_token and authority[2] == generation:
                 retired.update(missing)

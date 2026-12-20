@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from functools import partial
 from typing import Callable, Optional, Sequence, TYPE_CHECKING, cast
 
 from common.breadcrumb_trace import model_trace_enabled as _breadcrumb_effectively_enabled
@@ -40,7 +41,7 @@ def _retire_failed_local_scan_absences(
         controller: "Controller", scan: Optional[ScannerResult],
         builder: ModelBuilder, reconciler: JointScanReconciler,
 ) -> None:
-    namespaces = getattr(scan, "_failed_local_namespaces", None)
+    namespaces = getattr(scan, "admitted_local_namespaces", None)
     if scan is None or not namespaces or not isinstance(builder, ModelBuilder):
         return
     process = controller._Controller__local_scan_process
@@ -49,14 +50,27 @@ def _retire_failed_local_scan_absences(
         return
 
     roots = builder.local_source_roots_snapshot()
+    custody = controller._completion_custody()
+    sources = custody.presentation_sources
+    completed = sources.post_move_candidates(namespaces) if sources else {}
+    completed = {key: receipt for key, receipt in completed.items() if accumulator.awaits_post_move_scan(
+        *receipt.scope.fence, receipt.completed_at, allow_released=True,
+    )}
+    protected = partial(custody.protected_roots, superseded_presentations=frozenset(
+        ModelFile.build_file_id(name, pair) for pair, name in completed
+    ))
     with confirmed_failed_local_absences(
-            process, accumulator, scan, roots, controller._completion_custody().protected_roots,
+            process, accumulator, scan, roots, protected, completed,
     ) as retired:
         if retired:
             builder.set_local_files([root for root in roots if (root.path_pair_id, root.name) not in retired])
             for pair_id, root_name in retired:
+                if (receipt := completed.get((pair_id, root_name))) is not None:
+                    accumulator.release_absent_move(*receipt.scope.fence, receipt.completed_at)
                 accumulator.prune_confirmed_local_deletion(pair_id, root_name, ())
                 reconciler.prune_confirmed_local_deletion(pair_id, root_name, ())
+            if sources:
+                sources.discard_absent(retired.intersection(completed))
     _record_lifecycle_scan_breadcrumb(controller, "local", scan.session_token, "failed_local_namespace_reconciled", {
         "pair_count": len(namespaces), "retired_root_count": len(retired),
     })

@@ -9933,6 +9933,9 @@ class TestModelUpdater(unittest.TestCase):
         ))
 
     def test_recoverable_local_scan_retires_only_proven_missing_roots(self):
+        from controller.final_folder_presentation import FinalPresentationSources
+        from controller.placement_completion import FinalPublicationReceipt, MoveBinding, MoveFence, MovePublicationScope
+
         pair_id = "pair-a"
         names = {"absent", "blocked", "checkpoint", "moving", "queued", "remote-only", "staged"}
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -9984,11 +9987,14 @@ class TestModelUpdater(unittest.TestCase):
             controller._Controller__child_retries = ChildPlacementRetries(Controller._Controller__MOVE_RETRY_DELAYS)
             controller._Controller__lftp_owner.discard_status()
             controller._Controller__lftp_owner._operations = []
+            binding = MoveBinding(0, 0, str(final), str(staging))
+            receipts = FinalPresentationSources(builder.set_transient_final_sources, lambda *_: binding, lambda _: True)
+            controller._final_presentation_sources = receipts
             custody = CompletionCustody(
                 controller._pair_work, controller._Controller__lftp_owner, controller._lftp_status,
                 controller._Controller__lftp, SimpleNamespace(pairs=controller._Controller__path_pairs_by_id),
                 PathPairRefreshRequests(), controller._Controller__deferred_queue_intents, active_children,
-                SimpleNamespace(due={}), None, lambda: {}, lambda: {}, lambda _: {queued_child_id}, lambda _: False,
+                SimpleNamespace(due={}), receipts, lambda: {}, lambda: {}, lambda _: {queued_child_id}, lambda _: False,
             )
             controller._completion_custody = lambda: custody
             controller._Controller__local_scan_process = local
@@ -10007,6 +10013,21 @@ class TestModelUpdater(unittest.TestCase):
             peer_source = next(root for root in builder.local_source_roots_snapshot() if root.path_pair_id == "pair-b")
             accumulator = controller._Controller__progressive_local_scan_state
             self.assertIsNotNone(accumulator.begin_root_invalidation(pair_id, "moving", local.generation))
+            # A completed placement can still be presented while an unreadable
+            # neighbor prevents the pair from ever producing a healthy snapshot.
+            for name in ("absent", "queued", "checkpoint", "late", "receipt-only", "replaced"):
+                completed = datetime.now() + timedelta(days=1 if name == "late" else -1)
+                token = accumulator.begin_root_invalidation(pair_id, name, local.generation)
+                accumulator.finish_root_invalidation(pair_id, name, token, True, completed)
+                scope = MovePublicationScope(MoveFence(pair_id, name, local.generation, token), binding)
+                source = SystemFile(name, 4, is_dir=True)
+                source.path_pair_id = pair_id
+                source.add_child(SystemFile("payload", 4))
+                receipts.record(root_id(name), FinalPublicationReceipt(scope, source, completed))
+                if name == "receipt-only":
+                    accumulator.finish_root_invalidation(pair_id, name, token, False)
+            accumulator.begin_root_invalidation(pair_id, "replaced", local.generation)
+            self.assertEqual(6, len(receipts.file_ids()))
             for name in ("absent", "checkpoint", "moving", "queued", "remote-only"):
                 (final / name).rename(base / name)
             (final / "staged").rename(staging / "staged")
@@ -10055,6 +10076,7 @@ class TestModelUpdater(unittest.TestCase):
                 local._ScannerProcess__publish_result(rejected)
                 updater.update()
                 self.assertIn(root_id("absent"), model.get_file_ids())
+                self.assertEqual(6, len(receipts.file_ids()))
             local._ScannerProcess__publish_result(failure)
             set_local_files = builder.set_local_files
 
@@ -10071,6 +10093,10 @@ class TestModelUpdater(unittest.TestCase):
             self.assertEqual({pair_id}, accumulator.incomplete_pairs())
             self.assertEqual({"pair-b"}, accumulator.completed_pairs())
             self.assertTrue(accumulator.has_root_move_invalidation(pair_id, "moving"))
+            keep = {"queued", "checkpoint", "late", "replaced"}
+            self.assertEqual({root_id(name) for name in keep}, set(receipts.file_ids()))
+            self.assertFalse(accumulator.has_root_move_invalidation(pair_id, "absent"))
+            self.assertNotIn(root_id("receipt-only"), model.get_file_ids())
             for name in ("blocked", "checkpoint", "moving", "queued", "staged"):
                 self.assertEqual(4, model.get_file(root_id(name)).local_size, name)
             self.assertIsNone(model.get_file(root_id("remote-only")).local_size)

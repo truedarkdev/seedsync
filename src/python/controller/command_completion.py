@@ -321,13 +321,15 @@ class CompletionCustody:
             return False
         return True
 
-    def protected_roots(self, pair_id: Optional[str]) -> Optional[set[str]]:
+    def protected_roots(
+            self, pair_id: Optional[str], *, superseded_presentations: frozenset[str] = frozenset(),
+    ) -> Optional[set[str]]:
         """Read exact root owners while the updater holds the work-state lock."""
         if self.refresh.requested or self.work.reserved(pair_id) or \
                 not self.census_current():
             return None
         activity = PairActivity(pair_id, collected=self.busy_ids(pair_id))
         final_sources = self.presentation_sources
-        activity.include(chain(self.intents, self.children,
-                               final_sources.file_ids() if final_sources else (), self.retries.due))
+        presentations = set(final_sources.file_ids()) - superseded_presentations if final_sources else ()
+        activity.include(chain(self.intents, self.children, presentations, self.retries.due))
         return activity.protected_roots(self.lftp.non_status_file_ids())

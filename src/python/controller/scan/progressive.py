@@ -16,7 +16,7 @@ from system import SystemFile
 
 from .authority import PairId, ScanSide, bounded_generation, datetime_strictly_after
 from .inventory import Generation, Inventory, RootKey, SourceFacts
-from .contract import InventoryChange, ScannerResult
+from .contract import InventoryChange, LocalNamespace, ScannerResult
 
 
 _SCAN_MARKER_TRACE_SCHEMA = "scan_unchanged_root_marker.v1"
@@ -53,8 +53,7 @@ class _Drain:
     diagnostic_root_outcomes_omitted: set[PairId] = field(default_factory=set[PairId])
     failure_origin_candidates: list[tuple[PairId, int, dict[str, object]]] = field(
         default_factory=list[tuple[PairId, int, dict[str, object]]])
-    failed_local_namespaces: dict[PairId, tuple[int, frozenset[str]]] = field(
-        default_factory=dict[PairId, tuple[int, frozenset[str]]])
+    failed_local_namespaces: dict[PairId, LocalNamespace] = field(default_factory=dict[PairId, LocalNamespace])
     newest_generation: int = 0
 
 
@@ -175,8 +174,8 @@ class _ProgressiveScanAccumulator:
             pass
 
     def __record_move_root_lifecycle(
-            self, key, phase: str, captured_generation: int, *,
-            completed_at: Optional[datetime] = None, event=None,
+            self, key: RootKey, phase: str, captured_generation: int, *,
+            completed_at: Optional[datetime] = None, event: ScannerResult | None = None,
             scan_started_after_completion: Optional[bool] = None,
             root_present: Optional[bool] = None,
             root_final_complete: Optional[bool] = None,
@@ -366,6 +365,15 @@ class _ProgressiveScanAccumulator:
         entry = entries.get(token)
         return (len(entries) == 1 and entry is not None and entry[:2] == (generation, "committed")
                 and entry[2] is not None and (completed_at is None or entry[2] == completed_at))
+
+    def release_absent_move(self, pair: PairId, name: str, generation: int, token: int, completed: datetime) -> None:
+        """Only release the exact committed move superseded by a current namespace."""
+        if self.awaits_post_move_scan(pair, name, generation, token, completed):
+            del self.__move_invalidations_by_root[pair, name]
+            self.__record_move_root_lifecycle(
+                (pair, name), "released", generation, completed_at=completed,
+                scan_started_after_completion=True, root_present=False,
+            )
 
     def __confirmed_delete_generation(self, pair_id: Optional[str], root_name: str) -> Optional[int]:
         invalidations = self.__move_invalidations_by_root.get((pair_id, root_name))
@@ -949,7 +957,7 @@ class _ProgressiveScanAccumulator:
                 isinstance(self.__session_token, str) and type(event.generation) is int and generation > 0:
             namespace = event.failed_local_namespace_by_pair.get(pair_id)
             if isinstance(namespace, frozenset):
-                drain.failed_local_namespaces[pair_id] = (generation, namespace)
+                drain.failed_local_namespaces[pair_id] = LocalNamespace(generation, namespace, event.scan_started_at)
         if ids == {None} and not drain.configured_ids:
             # Legacy pre-manifest transport failures have no
             # concrete scope.  Retain inventory but force fresh
@@ -1401,7 +1409,7 @@ class _ProgressiveScanAccumulator:
             if isinstance(self.__session_token, str)
             and type(generation) is int and 0 <= generation <= 2**63 - 1
         }
-        result._failed_local_namespaces = {
+        result.admitted_local_namespaces = {
             pair_id: proof for pair_id, proof in drain.failed_local_namespaces.items()
             if pair_id in self.__recoverable_incomplete_pairs
         }

@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .model_builder import ModelBuilder
     from .path_pair_runtime import PathPairRuntimePaths
     from .scan.final_visibility import FinalMoveVisibility
+    from .scan.contract import LocalNamespace
 
 
 CurrentMoveBinding = Callable[[str, Optional[str]], Optional[MoveBinding]]
@@ -69,6 +70,24 @@ class FinalPresentationSources:
         if self.__receipts:
             self.__remove(lambda file_id, receipt: file_id in file_ids or receipt.source.name in unscoped_names)
             self.__reconcile()
+
+    def post_move_candidates(
+            self, namespaces: dict[str | None, LocalNamespace],
+    ) -> dict[tuple[str | None, str], FinalPublicationReceipt]:
+        """A newer listing can replace a receipt only after the move was published."""
+        candidates: dict[tuple[str | None, str], FinalPublicationReceipt] = {}
+        for file_id, receipt in self.__receipts.items():
+            fence = receipt.scope.fence
+            scan = namespaces.get(fence.pair_id)
+            if (scan is not None and scan.generation > fence.generation
+                    and datetime_strictly_after(scan.started_at, receipt.completed_at) is True
+                    and self.__current(file_id, receipt, require_published=True)):
+                candidates[fence.pair_id, fence.name] = receipt
+        return candidates
+
+    def discard_absent(self, keys: set[tuple[str | None, str]]) -> None:
+        if keys and self.__remove(lambda _, receipt: receipt.scope.fence[:2] in keys):
+            self.__project()
 
     def retire_after_local_scan(
         self, pair_id: Optional[str], started_at: object, protected: AbstractSet[str],
