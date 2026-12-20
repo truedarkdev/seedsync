@@ -758,15 +758,10 @@ class ModelUpdater:
         overlay = overlays.get(file_id)
         reader = getattr(getattr(self._controller, "_Controller__model", None), "published_file_with_job_identity", None)
 
-        def read(root_id):
-            lock = getattr(self._controller, "_Controller__model_lock", None)
-            with lock if callable(getattr(lock, "__enter__", None)) else nullcontext():
-                return reader(root_id)
-
         selected = select_floor(
             file_id, retired_job_identity, overlay,
             overlay_identities.get(file_id) if isinstance(overlay, ActiveProgressOverlay) else None,
-            read if callable(reader) else None,
+            reader if callable(reader) else None,
             lookup_failed=retired_identity_resolution == "snapshot_lookup_failed",
         )
         with suppress(Exception):
@@ -842,9 +837,7 @@ class ModelUpdater:
         revoke = getattr(model, "clear_published_file_job_identity_if_replaced", None)
         if not callable(revoke):
             return
-        model_lock = getattr(self._controller, "_Controller__model_lock", None)
-
-        def revoke_statuses() -> None:
+        try:
             for file_id, status in statuses_by_file_id.items():
                 if not isinstance(file_id, str) or getattr(status, "state", None) not in (
                         TransferStatus.State.QUEUED, TransferStatus.State.RUNNING,
@@ -857,12 +850,6 @@ class ModelUpdater:
                     continue
                 revoke(file_id, (status_id, status_type))
 
-        try:
-            if model_lock is not None and callable(getattr(model_lock, "__enter__", None)):
-                with model_lock:
-                    revoke_statuses()
-            else:
-                revoke_statuses()
         except (AttributeError, TypeError):
             pass
 
@@ -1068,14 +1055,12 @@ class ModelUpdater:
             live_overlay_identity_snapshot: dict[str, tuple[int, str]] = {}
             if callable(overlay_snapshot_reader):
                 try:
-                    model_lock = getattr(controller, "_Controller__model_lock", None)
-                    with model_lock if callable(getattr(model_lock, "__enter__", None)) else nullcontext():
-                        snapshot = overlay_snapshot_reader()
-                        identity_reader = getattr(
-                            live_model, "active_progress_overlay_job_identities_snapshot", None,
-                        )
-                        identity_snapshot = identity_reader() \
-                            if callable(identity_reader) else {}
+                    snapshot = overlay_snapshot_reader()
+                    identity_reader = getattr(
+                        live_model, "active_progress_overlay_job_identities_snapshot", None,
+                    )
+                    identity_snapshot = identity_reader() \
+                        if callable(identity_reader) else {}
                     if isinstance(snapshot, dict):
                         live_overlay_snapshot = snapshot
                     if isinstance(identity_snapshot, dict):
@@ -1245,7 +1230,10 @@ class ModelUpdater:
             return result
         finally:
             try:
-                self.__active_progress_trace.finish(self._controller, succeeded)
+                self.__active_progress_trace.finish(
+                    getattr(self._controller, "_Controller__model"),
+                    getattr(self._controller, "_Controller__progress_publication_epoch", None), succeeded,
+                )
             except Exception:
                 pass
             stage_timer.finish()
@@ -1380,7 +1368,7 @@ class ModelUpdater:
         state, intake = controller._lftp_status, membership.intake
         completion_progress = controller._Controller__pending_completion_progress
         return ProgressPublication(
-            model, controller._Controller__model_lock,
+            model,
             ProgressPoll(intake, state, scope.epoch, membership.index,
                          filtered, scope.prior, self.__healthy_mirror_sources),
             ProgressAuthority(
@@ -1567,10 +1555,11 @@ class ModelUpdater:
         controller, intake = self._controller, membership.intake
         try:
             self.__active_progress_trace.intake(
-                controller, scope.active, intake.rows, filtered,
+                getattr(controller, "_Controller__model"), getattr(controller, "_lftp_status"), scope.active, intake.rows, filtered,
                 polled=intake.observation.polled_rows, source=intake.source, fresh=intake.fresh,
-                healthy=intake.healthy, correlation=correlation,
-                epoch=scope.epoch,
+                healthy=intake.healthy, correlation=correlation, epoch=scope.epoch,
+                model_epoch=getattr(controller, "_Controller__progress_publication_epoch", None),
+                inflight_poll=getattr(getattr(controller, "_Controller__lftp_owner", None), "status_correlation", None),
             )
         except Exception:
             pass
@@ -2139,11 +2128,10 @@ class ModelUpdater:
         selected = private_observation.terminal_target()
         if selected is not None:
             with private_observation.observe_phase(selected[0], "terminal_retained_sources"):
-                with controller._Controller__model_lock:
-                    snapshot = private_observation.retained_snapshot(
-                        controller._Controller__model, private_observation.page_reader(controller._Controller__model),
-                        model_builder.retained_path_pair_sources, selected,
-                    )
+                snapshot = private_observation.retained_snapshot(
+                    controller._Controller__model, private_observation.page_reader(controller._Controller__model),
+                    model_builder.retained_path_pair_sources, selected,
+                )
                 private_observation.record_retained(selected[0], snapshot, scan_wave.drain.local, scan_wave.drain.remote)
 
     def _observe_choice(self, choice: RenderChoice, transfer: TransferUpdate, tracing: bool) -> None:

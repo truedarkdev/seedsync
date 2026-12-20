@@ -1454,10 +1454,12 @@ class Model:
             job_identities: Dict[str, tuple[int, str]],
             lifecycle_epoch_matches: Callable[[str], bool],
             lifecycle_epoch_for: Optional[Callable[[str], object]] = None,
+            *, retire_omitted: bool = True,
     ) -> tuple[set[str], str]:
         """Publish counters independently. Structural reconciliation resolves rejected owners."""
         changed, outcome = self.__active.observe(
             self.__files_by_id, overlays, job_identities, lifecycle_epoch_matches, lifecycle_epoch_for,
+            retire_omitted=retire_omitted,
         )
         for file_id in sorted(changed):
             self.__publish_overlay_change(

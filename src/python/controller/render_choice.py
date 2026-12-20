@@ -17,11 +17,10 @@ from common.performance_diagnostics import (
     COUNTER_CANDIDATE_PAIR_FALLBACK,
     DURATION_MODEL_UPDATE_FINALIZATION_PAIR_CANDIDATE_COMPOSITION,
 )
-from model import Model, ModelError, ModelFile
+from model import ActiveProgressOverlay, Model, ModelError, ModelFile
 
 from . import private_observation
 from .completion_trace import CompletionTrace
-from .active_progress_trace import retiring_counter
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .build_route import BuildInputs, BuildRoute
 from .root_publication import (
@@ -222,7 +221,7 @@ class RenderChoice:
     delta: DeltaResult
     roots: ProgressiveRoots
     pair: PairRender
-    retired_counter: tuple | None
+    retired_counter: tuple[str, ActiveProgressOverlay] | None
 
     @property
     def changed(self) -> bool:
@@ -387,7 +386,7 @@ def select_render(
     if not transfer.rows.consumed and transfer.rows.intake.fresh_healthy and \
             update_timing._controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
         with suppress(Exception):
-            retired_counter = retiring_counter(model, controller._Controller__model_lock)
+            retired_counter = model.single_active_progress_owner()
     transfer.progress.publish_direct(
         model_builder, transfer.rows.consumed, len(transfer.rows.intake.rows), controller._Controller__malformed_status_only_file_ids,
     )

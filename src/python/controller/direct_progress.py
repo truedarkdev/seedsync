@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 import time
-from typing import ContextManager, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 from model.transfer import TransferStatus
 from model import ActiveProgressOverlay, Model, ModelError
@@ -83,7 +83,7 @@ class DirectProgress:
         self.reconcile = other_roots_need_reconciliation(self.preserve, self.prior.keys(), poll.raw, poll.rows)
 
     def publish(
-            self, model: Model, builder: ModelBuilder, lock: ContextManager, poll: CounterPoll, *,
+            self, model: Model, builder: ModelBuilder, poll: CounterPoll, *,
             known: Callable[[str], bool], stopped: Callable[[str, str | None], bool],
             current: Callable[[], bool], lifecycle: Callable[[str], object],
     ) -> None:
@@ -97,36 +97,35 @@ class DirectProgress:
         project = getattr(builder, "build_read_only_lftp_root_counter_overlays", None)
         if not callable(project):
             return
-        acquired = None
+        started = time.monotonic_ns()
         stale = False
+        self.wait_ms = 0  # The single writer has no model-lock wait on this path.
         try:
-            started = time.monotonic_ns()
-            with lock:
-                self._capture(model)
-                acquired = time.monotonic_ns()
-                self.wait_ms = (acquired - started) // 1_000_000
-                refusal = direct_root_status_rejection(poll.rows, len(poll.raw), poll.raw_count)
-                if refusal is not None:
-                    self.outcome = refusal
-                    self._preserve_older(model, poll, stopped)
-                    return
-                # An older owner cannot claim a newer counter via retained
-                # evidence. Reconcile peers through the structural route.
+            self._capture(model)
+            refusal = direct_root_status_rejection(poll.rows, len(poll.raw), poll.raw_count)
+            if refusal is not None:
+                self.outcome = refusal
                 self._preserve_older(model, poll, stopped)
-                if self.preserve:
-                    self.outcome = "counter_shape"
-                    return
-                version = model.version
-                eligible = {}
-                for row in poll.rows:
-                    key = row.file_id
-                    if not known(key):
-                        continue
-                    file = model.get_file(key)
-                    self.base[key] = file.transferred_size, file.download_progress
-                    if (file.display_size_total is None and file.display_transferred_size is None
-                            and not stopped(file.full_path, file.path_pair_id)):
-                        eligible[key] = lifecycle(key)
+                return
+            # An older owner cannot claim a newer counter via retained
+            # evidence. Reconcile peers through the structural route.
+            self._preserve_older(model, poll, stopped)
+            if self.preserve:
+                self.outcome = "counter_shape"
+                return
+            version = model.version
+            sources: dict[str, object] = {}
+            eligible = {}
+            for row in poll.rows:
+                key = row.file_id
+                if not known(key):
+                    continue
+                file = model.get_file(key)
+                sources[key] = model.published_file(key)
+                self.base[key] = file.transferred_size, file.download_progress
+                if (file.display_size_total is None and file.display_transferred_size is None
+                        and not stopped(file.full_path, file.path_pair_id)):
+                    eligible[key] = lifecycle(key)
 
             # The updater still owns its builder. It sees only detached predicates
             # while projecting trees, never a reference into the published model.
@@ -136,48 +135,49 @@ class DirectProgress:
             except Exception:
                 # A failed calculation can also return after a newer publication.
                 admission = None
-            with lock:
-                # Never replace a newer publication when this attempt returns.
-                if not current() or model.version != version:
-                    stale = True
+            # Never replace a newer publication when this attempt returns.
+            # A peer can publish without invalidating this root. An older
+            # poll can no longer retire missing peers after that handoff.
+            changed = model.version != version
+            if not current() or (changed and any(model.published_file(key) is not value for key, value in sources.items())):
+                stale = True
+                self.outcome = "lifecycle_epoch"
+                return
+            if admission is None:
+                self.outcome = "exception"
+                return
+            self.outcome = admission.outcome
+            self.jobs = admission.job_identities
+            if not self.accepted:
+                self._preserve_older(model, poll, stopped)
+                return
+            if len(self.jobs) == 1:
+                self.target = next(iter(self.jobs))
+            if any(key in self.prior_jobs and self.prior_jobs[key] != job for key, job in self.jobs.items()):
+                # Replace ownership and reconcile the other current rows
+                # together. Dropping every overlay here exposes stale bases.
+                self.outcome = "job_identity"
+                self.reconcile = len(self.jobs) > 1
+                return
+            for key in overlays:
+                file = model.get_file(key)
+                if (key not in eligible or lifecycle(key) != eligible[key]
+                        or file.display_size_total is not None or file.display_transferred_size is not None
+                        or stopped(file.full_path, file.path_pair_id)):
                     self.outcome = "lifecycle_epoch"
                     return
-                if admission is None:
-                    self.outcome = "exception"
-                    return
-                self.outcome = admission.outcome
-                self.jobs = admission.job_identities
-                if not self.accepted:
-                    self._preserve_older(model, poll, stopped)
-                    return
-                if len(self.jobs) == 1:
-                    self.target = next(iter(self.jobs))
-                if any(key in self.prior_jobs and self.prior_jobs[key] != job for key, job in self.jobs.items()):
-                    # Replace ownership and reconcile the other current rows
-                    # together. Dropping every overlay here exposes stale bases.
-                    self.outcome = "job_identity"
-                    self.reconcile = len(self.jobs) > 1
-                    return
-                for key in overlays:
-                    file = model.get_file(key)
-                    if (key not in eligible or lifecycle(key) != eligible[key]
-                            or file.display_size_total is not None or file.display_transferred_size is not None
-                            or stopped(file.full_path, file.path_pair_id)):
-                        self.outcome = "lifecycle_epoch"
-                        return
-                _, self.outcome = model.publish_active_lftp_root_counters(
-                    overlays, self.jobs, lambda _: current(), lifecycle,
-                )
-                if self.accepted:
-                    self._retain(model, builder, overlays)
+            _, self.outcome = model.publish_active_lftp_root_counters(
+                overlays, self.jobs, lambda _: current(), lifecycle, retire_omitted=not changed,
+            )
+            if self.accepted:
+                self._retain(model, builder, overlays)
         except Exception:
             self.outcome = "exception"
         finally:
             # A rejected projection retires with the replacement, so observers
             # cannot see the previous raw base between two validated counters.
             self.clear_pending = not stale and not self.accepted
-            if acquired is not None:
-                self.publish_ms = (time.monotonic_ns() - acquired) // 1_000_000
+            self.publish_ms = (time.monotonic_ns() - started) // 1_000_000
 
     def _retain(self, model: Model, builder: ModelBuilder, overlays: _Overlays) -> None:
         snapshot = model.active_progress_overlays_snapshot()

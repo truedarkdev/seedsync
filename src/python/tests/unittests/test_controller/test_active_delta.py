@@ -1,7 +1,6 @@
 """Direct contracts for admission, publication and optional observation."""
 
 from functools import partial
-from threading import Lock
 from unittest.mock import Mock
 
 import pytest
@@ -16,7 +15,6 @@ TOKEN = "lftp-poll:0123456789abcdef"
 
 
 def fixture():
-    lock = Lock()
     model, rendered = Model(), Model()
     for current in (model, rendered):
         current.add_file(ModelFile("active", False))
@@ -26,15 +24,15 @@ def fixture():
     builder.authorize_active_transfer_delta.return_value = True
     install = Mock(return_value=True)
     reconcile = partial(
-        reconcile_active_delta, builder, model, lock, contains=model.has_root_file,
+        reconcile_active_delta, builder, model, contains=model.has_root_file,
         install=install, eligible=True, blocked=False,
     )
-    return lock, builder, install, reconcile
+    return builder, install, reconcile
 
 
 @pytest.mark.parametrize("failure", ["select", "build", "stale", "authorize", "removed"])
 def test_failed_delta_does_not_consume_dirty_inputs(failure):
-    lock, builder, install, reconcile = fixture()
+    builder, install, reconcile = fixture()
     if failure == "select":
         builder.active_transfer_delta_file_ids.return_value = None
     elif failure == "build":
@@ -46,7 +44,7 @@ def test_failed_delta_does_not_consume_dirty_inputs(failure):
     else:
         builder.build_active_transfer_roots.return_value.model = Model()
     result = reconcile()
-    assert not lock.locked() and not result.applied and not result.adopted
+    assert not result.applied and not result.adopted
     assert result.requires_full_build is (failure == "stale")
     assert result.selection_rejected is (failure == "select")
     install.assert_not_called()
@@ -54,7 +52,7 @@ def test_failed_delta_does_not_consume_dirty_inputs(failure):
 
 
 def test_retry_diagnostics_never_admit_a_render():
-    _, builder, _, reconcile = fixture()
+    builder, _, reconcile = fixture()
     assert reconcile(blocked=True).rejected
     builder.active_transfer_delta_file_ids.assert_not_called()
     result = reconcile(blocked=True, diagnostics_only=True)
@@ -64,12 +62,13 @@ def test_retry_diagnostics_never_admit_a_render():
 
 
 @pytest.mark.parametrize("fails", [True, False])
-def test_render_and_trace_sink_do_not_own_model_lock(fails):
-    lock, builder, install, reconcile = fixture()
+def test_mutation_observations_wait_for_install_to_return(fails):
+    builder, install, reconcile = fixture()
     observed = []
+    installing = False
 
     def emit(token, phase, details):
-        observed.append((phase, lock.locked()))
+        observed.append((phase, installing))
         if fails:
             raise OSError("collector unavailable")
 
@@ -78,13 +77,18 @@ def test_render_and_trace_sink_do_not_own_model_lock(fails):
     built = builder.build_active_transfer_roots.return_value
 
     def render(ids):
-        assert not lock.locked()
+        assert not installing
         return built
 
     def commit(replacements):
-        assert lock.locked()
-        record("model_mutation", {"model_version": 1})
-        return False
+        nonlocal installing
+        installing = True
+        try:
+            record("model_mutation", {"model_version": 1})
+            assert not any(name == "model_mutation" for name, _ in observed)
+            return False
+        finally:
+            installing = False
 
     builder.build_active_transfer_roots.side_effect = render
     install.side_effect = commit

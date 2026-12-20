@@ -27,7 +27,7 @@ def cached_owners(prior, filtered, source, expiry, lease, epoch):
     poll = ProgressPoll(intake, state, EPOCH, {}, filtered, prior, {})
     authority = ProgressAuthority(lambda: True, lambda _: epoch, lambda _: EPOCH, lambda *_: False)
     return ProgressPublication(
-        Model(), Mock(), poll, authority, pending=PendingCompletions(), floors=PendingCompletionProgress(),
+        Model(), poll, authority, pending=PendingCompletions(), floors=PendingCompletionProgress(),
         clear_floor=Mock(), trace=Mock(), poll_correlation=None,
     ).healthy_cached_mirrors()
 

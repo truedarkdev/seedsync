@@ -1,9 +1,8 @@
-from threading import Lock
 from unittest.mock import Mock
 
 import pytest
 
-from controller.active_progress_trace import direct_counter_details, retiring_counter
+from controller.active_progress_trace import direct_counter_details
 from controller.direct_progress import CounterPoll, DirectProgress
 from lftp import LftpJobStatus
 from model import ActiveProgressOverlay, Model, ModelFile
@@ -11,7 +10,7 @@ from model import ActiveProgressOverlay, Model, ModelFile
 
 @pytest.mark.parametrize("change", ["none", "epoch", "stop", "generation", "publication", "late_failure", "projection", "retain"])
 def test_counter_projection_rechecks_ownership_before_publication(change):
-    model, lock = Model(), Lock()
+    model = Model()
     file = ModelFile("folder", True)
     file.path_pair_id = "one"
     file.state = ModelFile.State.DOWNLOADING
@@ -33,12 +32,11 @@ def test_counter_projection_rechecks_ownership_before_publication(change):
     observation = []
 
     def project(known, safe):
-        observation.append((lock.locked(), known(key), safe(key)))
+        observation.append((known(key), safe(key)))
         if change == "projection":
             raise ValueError("counter unavailable")
         if change in ("publication", "late_failure"):
-            with lock:
-                model.publish_active_lftp_root_counters({key: newer}, {key: (7, "mirror")}, lambda _: True, lambda _: 1)
+            model.publish_active_lftp_root_counters({key: newer}, {key: (7, "mirror")}, lambda _: True, lambda _: 1)
         if change == "late_failure":
             raise ValueError("counter unavailable")
         return {key: projected}
@@ -46,12 +44,12 @@ def test_counter_projection_rechecks_ownership_before_publication(change):
     builder.build_read_only_lftp_root_counter_overlays.side_effect = project
     attempt = DirectProgress()
     attempt.publish(
-        model, builder, lock, poll, known=model.has_root_file,
+        model, builder, poll, known=model.has_root_file,
         stopped=lambda *_: bool(observation) and change == "stop",
         current=lambda: change != "generation",
         lifecycle=lambda _: 2 if observation and change == "epoch" else 1,
     )
-    assert observation == [(False, True, True)]
+    assert observation == [(True, True)]
     assert attempt.accepted == (change == "none")
     if change in ("none", "retain"):
         retain.assert_called_once_with({key: projected})
@@ -66,22 +64,16 @@ def test_counter_projection_rechecks_ownership_before_publication(change):
             assert model.active_progress_overlay(key) is None
 
 
-def test_direct_observations_skip_busy_model_and_release_failed_read():
-    attempt = DirectProgress(target="private", prior={"private": ActiveProgressOverlay(20, 20, 4, 5)})
-    busy = Mock()
-    busy.acquire.return_value = False
+def test_direct_observations_skip_irrelevant_roots_and_isolate_failed_read():
     read_model = Mock(side_effect=RuntimeError("optional read failed"))
-    assert retiring_counter(read_model, busy) is None
-    details = direct_counter_details(attempt, busy, read_model)
-    assert busy.acquire.call_count == 2
-    assert all(call.args == (False,) for call in busy.acquire.call_args_list)
-    busy.release.assert_not_called()
+    details = direct_counter_details(DirectProgress(), read_model)
     read_model.assert_not_called()
     assert details["destination"] == "unknown"
     assert details["monotonic_relation"] == "unknown"
-    assert "private" not in repr(details)
 
-    lock = Lock()
+    attempt = DirectProgress(target="private", prior={"private": ActiveProgressOverlay(20, 20, 4, 5)})
+    details = direct_counter_details(attempt, Model)
+    assert "private" not in repr(details)
+    assert details["destination"] == "unknown"
     with pytest.raises(RuntimeError):
-        direct_counter_details(attempt, lock, read_model)
-    assert not lock.locked()
+        direct_counter_details(attempt, read_model)

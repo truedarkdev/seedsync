@@ -1,6 +1,5 @@
 from copy import copy
 from datetime import datetime, timedelta
-from threading import RLock
 from unittest.mock import Mock
 
 from controller.active_progress_publication import status_rows_by_file_id
@@ -35,7 +34,7 @@ def _turn(model, row, *, epoch=None, stopped=None, poll_source="fresh_healthy", 
     intake = LftpStatusIntake(poll_source, rows, LftpStatusObservation("healthy", rows))
     poll = ProgressPoll(intake, state or LftpStatusState(), 4, status_rows_by_file_id(rows), rows, rows, {})
     return ProgressPublication(
-        model, RLock(), poll, ProgressAuthority(lambda: True, epoch or (lambda _: 4), lambda _: 7,
+        model, poll, ProgressAuthority(lambda: True, epoch or (lambda _: 4), lambda _: 7,
                                                stopped or (lambda *_: False)),
         pending=PendingCompletions(), floors=PendingCompletionProgress(), clear_floor=Mock(), trace=Mock(),
         poll_correlation=None,
@@ -213,3 +212,35 @@ def test_quiet_mirror_retirement_does_not_publish_an_old_base_when_only_its_peer
         assert model.downloads.scope(file.path_pair_id).get(file.file_id).record()["transferred_size"] == expected
         if case == "pending":
             assert (published.downloading_speed, published.eta) == (None, None)
+
+
+def test_peer_publication_during_projection_cannot_cancel_or_retire_independent_jobs():
+    for same_pair in (True, False):
+        model = Model()
+        model.start_download_snapshots()
+        root = _file()
+        peer = ModelFile("peer" if same_pair else "root", False)
+        peer.path_pair_id = root.path_pair_id if same_pair else "other"
+        peer.state = ModelFile.State.DOWNLOADING
+        peer.remote_size = 100
+        peer.local_size = peer.transferred_size = peer.download_progress = 10
+        peer.is_stoppable = True
+        model.add_file(root)
+        model.add_file(peer)
+
+        def publish_peer():
+            result = model.publish_active_lftp_root_counters(
+                {peer.file_id: ActiveProgressOverlay(77, 77, 3, 5)}, {peer.file_id: (3, "pget")},
+                lambda _: True, lambda _: 7,
+            )
+            assert result[1] == "accepted"
+
+        row = _status(2, 60)
+        publication = _turn(model, row)
+        publication.publish_direct(_project(row, publish_peer), [row], 1, set())
+        assert publication.direct.accepted
+        assert model.published_file(root.file_id).transferred_size == 60
+        assert model.published_file(peer.file_id).transferred_size == 77
+        assert model.active_progress_overlay_job_identities_snapshot() == {
+            root.file_id: (2, "pget"), peer.file_id: (3, "pget"),
+        }

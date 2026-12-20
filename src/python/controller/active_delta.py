@@ -1,14 +1,15 @@
 """Admit, render and commit one active progress delta.
 
-Only the live selection and validated installation need the model lock.
+The controller owns selection, rendering and validated installation.
 A rejected, missing or incomplete render leaves the builder dirty.
 """
 
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 
 from common.root_progress_trace import duration_bucket
-from model import Model
+from model import Model, ModelFile
 
 from .active_progress_publication import (
     ActiveDeltaAuthorization as Authorization,
@@ -39,8 +40,11 @@ class DeltaResult:
         return self.authorization is not None and self.authorization.requires_full_build
 
 
-def reconcile_active_delta(builder, model, lock, *, contains, install, eligible, blocked,
-                           diagnostics_only=False, trace=False, lineage=None) -> DeltaResult:
+def reconcile_active_delta(
+        builder: ModelBuilder, model: Model, *, contains: Callable[[str], bool],
+        install: Callable[[list[tuple[ModelFile, ModelFile]]], bool], eligible: bool, blocked: bool,
+        diagnostics_only: bool = False, trace: bool = False, lineage: Callable[..., None] | None = None,
+) -> DeltaResult:
     """Commit through install only after checking the rendering against the live model."""
     skipped = DeltaResult(blocked=blocked)
     if not eligible or (blocked and not diagnostics_only):
@@ -66,12 +70,11 @@ def reconcile_active_delta(builder, model, lock, *, contains, install, eligible,
         missing = file_id, pair_id
         return {}
 
-    instrument = trace and isinstance(builder, ModelBuilder)
+    instrument = trace and type(builder) is ModelBuilder
     try:
-        with lock:
-            candidates = builder.active_transfer_delta_file_ids(
-                contains, status_match_evidence=observe_missing,
-            ) if instrument else builder.active_transfer_delta_file_ids(contains)
+        candidates = builder.active_transfer_delta_file_ids(
+            contains, status_match_evidence=observe_missing,
+        ) if instrument else builder.active_transfer_delta_file_ids(contains)
     except Exception:
         return skipped
     record("selector")
@@ -79,7 +82,7 @@ def reconcile_active_delta(builder, model, lock, *, contains, install, eligible,
     if ids is None:
         return DeltaResult(blocked=blocked, selection_rejected=True, missing_status=missing)
 
-    stale = type(builder) is ModelBuilder and isinstance(model, Model) and (
+    stale = type(builder) is ModelBuilder and (
         builder.downloaded_timestamp_overlay_generation != model.downloaded_timestamp_overlay_generation
     )
     timing = {}
@@ -106,7 +109,7 @@ def reconcile_active_delta(builder, model, lock, *, contains, install, eligible,
     private = type(rendered) is Model and rendered is not model
     roots = rendered_active_delta_roots(rendered, ids) if private else None
     applied = adopted = False
-    with deferred_publications(), lock:
+    with deferred_publications():
         try:
             accepted = bool(builder.authorize_active_transfer_delta(contains, ids, partial, model))
         except Exception:

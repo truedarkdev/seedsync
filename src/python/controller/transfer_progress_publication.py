@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property
-from typing import ContextManager, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 from model.transfer import TransferStatus
 from model import ActiveProgressOverlay, Model, ModelError, ModelFile
@@ -120,11 +120,11 @@ class ProgressPublication:
     """Use one poll's evidence for direct, delta, and structural publication."""
 
     def __init__(
-            self, model: Model, lock: ContextManager, poll: ProgressPoll, authority: ProgressAuthority, *,
+            self, model: Model, poll: ProgressPoll, authority: ProgressAuthority, *,
             pending: PendingCompletions, floors: PendingCompletionProgress, clear_floor: Callable[[str], None],
             trace: CompletionTrace, poll_correlation: str | None,
     ) -> None:
-        self._model, self._lock, self._poll, self._authority = model, lock, poll, authority
+        self._model, self._poll, self._authority = model, poll, authority
         self._pending, self._floors, self._clear_floor = pending, floors, clear_floor
         self._trace, self._correlation = trace, poll_correlation
         self.statuses = replacement_status_evidence(poll.raw, poll.filtered, fresh_healthy=poll.intake.fresh_healthy)
@@ -140,7 +140,7 @@ class ProgressPublication:
 
     def publish_direct(self, builder: ModelBuilder, rows: Sequence[TransferStatus], raw_count: int, malformed: Set[str]) -> None:
         counter_poll = CounterPoll(self._poll.intake.fresh_healthy, rows, self._poll.raw, raw_count, malformed)
-        self.direct.publish(self._model, builder, self._lock, counter_poll, known=self._contains,
+        self.direct.publish(self._model, builder, counter_poll, known=self._contains,
                             stopped=self._authority.stopped, current=self._current, lifecycle=self._authority.root_epoch)
 
     @cached_property
@@ -327,8 +327,7 @@ class ProgressPublication:
 
     def retire_rejected(self) -> None:
         if self.direct.clear_pending:
-            with self._lock:
-                self._clear_rejected()
+            self._clear_rejected()
             self.direct.clear_pending = False
 
     def clear_before_adoption(self, replace: Callable[[Callable[[], object]], object]) -> None:
@@ -368,7 +367,7 @@ class ProgressPublication:
         blocked = ((bool(direct.preserve) and not direct.reconcile) or direct.outcome in {"lifecycle_epoch", "job_identity"}
                    or (direct.outcome == "status_identity" and not direct.preserve) or not self._poll.intake.fresh_healthy)
         return reconcile_active_delta(
-            builder, self._model, self._lock, contains=self._contains, install=install,
+            builder, self._model, contains=self._contains, install=install,
             eligible=not direct.accepted and not scoped_candidate, blocked=blocked,
             diagnostics_only=blocked and self._poll.intake.source == "cached_retry" and trace, trace=trace, lineage=lineage,
         )

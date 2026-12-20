@@ -1,6 +1,10 @@
 # Copyright 2026, SeedSync Contributors, All rights reserved.
 
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
 from heapq import nsmallest
 from itertools import chain, islice
 import time
@@ -8,7 +12,11 @@ import time
 from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_correlation
 from common.root_progress_trace import duration_bucket
 from model.transfer import TransferStatus
-from model import ModelError, ModelFile
+from model import ActiveProgressOverlay, Model, ModelError, ModelFile
+
+if TYPE_CHECKING:
+    from .lftp_status_intake import LftpStatusState
+    from .direct_progress import DirectProgress
 
 
 CATEGORY = "model.progress.owners"
@@ -20,11 +28,11 @@ RETIREMENT_WINDOW_MS = 900_000
 TERMINAL_STATES = {ModelFile.State.DOWNLOADED, ModelFile.State.MOVE_FAILED, ModelFile.State.CORRUPT}
 
 
-def _counter(value):
+def _counter(value: object) -> int | None:
     return value if type(value) is int and 0 <= value < 2**63 else None
 
 
-def _relation(before, after):
+def _relation(before: int | None, after: int | None) -> str:
     if before is None or after is None:
         return "unknown"
     return "advance" if after > before else "regress" if after < before else "same"
@@ -49,9 +57,9 @@ def _progress_counter_bucket(value: object) -> str:
     return "100"
 
 
-def _final_counter(key, lock, model_reader):
+def _final_counter(key: str | None, model_reader: Callable[[], Model]) -> tuple[str, int | None, int | None]:
     """Trace one root without waiting behind or copying another owner's state."""
-    if key is None or not lock.acquire(False):
+    if key is None:
         return "unknown", None, None
     try:
         model = model_reader()
@@ -62,32 +70,22 @@ def _final_counter(key, lock, model_reader):
         return "base", file.transferred_size, file.download_progress
     except (AttributeError, ModelError):
         return "unknown", None, None
-    finally:
-        lock.release()
 
 
-def retiring_counter(model, lock):
-    """An empty poll has no row to identify its prior owner."""
-    if not lock.acquire(False):
-        return None
-    try:
-        return model.single_active_progress_owner()
-    finally:
-        lock.release()
-
-
-def direct_counter_details(attempt, lock, model_reader, retired=None):
+def direct_counter_details(
+        attempt: DirectProgress, model_reader: Callable[[], Model], retired: tuple[str, ActiveProgressOverlay] | None = None,
+) -> dict[str, object]:
     if attempt.target is None and retired is not None:
         key, prior = retired
     else:
         key = attempt.target
-        prior = (attempt.published or attempt.prior).get(key)
+        prior = (attempt.published or attempt.prior).get(key) if key is not None else None
     if prior is not None:
         source, before, percent = "overlay", prior.transferred_size, prior.download_progress
     else:
         source = "base" if key in attempt.base else "unknown"
-        before, percent = attempt.base.get(key, (None, None))
-    destination, after, final_percent = _final_counter(key, lock, model_reader)
+        before, percent = attempt.base.get(key, (None, None)) if key is not None else (None, None)
+    destination, after, final_percent = _final_counter(key, model_reader)
     relation = _relation(_counter(before), _counter(after))
     if relation == "unknown" and prior is None and destination == "overlay":
         relation = "advance"
@@ -113,15 +111,15 @@ def direct_counter_details(attempt, lock, model_reader, retired=None):
     }
 
 
-def _poll(value):
+def _poll(value: object) -> str | None:
     if isinstance(value, str) and value.startswith("lftp-poll:") and len(value) == 26 and \
             all(character in "0123456789abcdef" for character in value[10:]):
         return value
     return None
 
 
-def _status_index(statuses):
-    rows = {}
+def _status_index(statuses: Iterable[object]) -> dict[str, TransferStatus | None]:
+    rows: dict[str, TransferStatus | None] = {}
     for status in islice(statuses, STATUS_LIMIT):
         if isinstance(status, TransferStatus):
             file_id = status.file_id
@@ -129,7 +127,12 @@ def _status_index(statuses):
     return rows
 
 
-def _status_row(index, file_id, within_bound, *, census_complete=False):
+_StatusRow = tuple[str, tuple[int, str] | None, int | None]
+
+
+def _status_row(
+        index: dict[str, TransferStatus | None], file_id: str, within_bound: bool, *, census_complete: bool = False,
+) -> _StatusRow:
     if file_id not in index:
         if not within_bound:
             return "unknown", None, None
@@ -143,32 +146,28 @@ def _status_row(index, file_id, within_bound, *, census_complete=False):
     return status.state.name.lower(), (status.id, status.type.value), _counter(status.total_transfer_state.size_local)
 
 
-def _model_snapshot(controller, file_ids):
+_ObservedRoot = tuple[tuple[int, str] | None, int | None, str, bool, bool, int]
+
+
+def _model_snapshot(model: Model, file_ids: Iterable[str]) -> tuple[int, dict[str, _ObservedRoot]]:
     """Use existing published rows without walking the tree or waiting for the model lock."""
-    lock = controller._Controller__model_lock
-    if not lock.acquire(False):
-        return None, None, {}
-    try:
-        model = controller._Controller__model
-        rows = {}
-        for file_id in file_ids:
-            row, job = model.published_file_with_job_identity(file_id)
-            if row is not None:
-                terminal = row.explicitly_stopped or (not row.final_move_pending and row.state in TERMINAL_STATES)
-                rows[file_id] = (job, _counter(row.transferred_size), row.state.name.lower(),
-                                 row.final_move_pending, terminal, model.scope_version(row.path_pair_id))
-        return controller._Controller__progress_publication_epoch, model.version, rows
-    finally:
-        lock.release()
+    rows: dict[str, _ObservedRoot] = {}
+    for file_id in file_ids:
+        row, job = model.published_file_with_job_identity(file_id)
+        if row is not None:
+            terminal = row.explicitly_stopped or (not row.final_move_pending and row.state in TERMINAL_STATES)
+            rows[file_id] = (job, _counter(row.transferred_size), row.state.name.lower(),
+                             row.final_move_pending, terminal, model.scope_version(row.path_pair_id))
+    return model.version, rows
 
 
 @dataclass
 class _Owner:
     seen_ms: int
     epoch: int
-    job: object = None
+    job: tuple[int, str] | None = None
     intake_bytes: int | None = None
-    signature: tuple = ()
+    signature: tuple[object, ...] = ()
     emitted_ms: int = -HEARTBEAT_MS
 
 
@@ -178,15 +177,19 @@ class ActiveProgressTrace:
     def __init__(self, emitter):
         self.emitter = emitter
         self.process_session = opaque_trace_correlation(MODEL_TRACE_PROCESS_SCOPE)
-        self.owners = {}
+        self.owners: dict[str, _Owner] = {}
         self.cycle = None
         self.events = []
         self.pending_terminal = {}
         self.terminal_retry_ms = 0
         self.rejected = 0
 
-    def intake(self, controller, active_ids, raw, filtered, *, polled=None, source,
-               fresh, healthy, correlation, epoch):
+    def intake(
+            self, model: Model, state: LftpStatusState, active_ids: set[str],
+            raw: Sequence[TransferStatus], filtered: Sequence[TransferStatus],
+            *, polled: Sequence[object] | None = None, source: str, fresh: bool, healthy: bool, correlation: str | None,
+            epoch: int, model_epoch: int | None, inflight_poll: str | None,
+    ) -> None:
         if self.events:
             self.rejected = min(2**31 - 1, self.rejected + len(self.events))
             self.events.clear()
@@ -203,15 +206,15 @@ class ActiveProgressTrace:
                    if status is not None and status.state is TransferStatus.State.RUNNING}
         known = {file_id for file_id, owner in self.owners.items() if owner.job is not None}
         retiring = [file_id for file_id in self.owners if file_id not in current]
-        cohort = nsmallest(OWNER_LIMIT, current, key=lambda file_id: (
+        cohort: list[str] = nsmallest(OWNER_LIMIT, current, key=lambda file_id: (
             file_id not in known, file_id not in running, file_id not in active_ids, file_id,
         ))
         owners_omitted = len(current) - len(cohort)
         cohort.extend(retiring[:RETIRING_LIMIT])
         if not cohort:
             return
-        before_epoch, before_version, before = _model_snapshot(controller, cohort)
-        receipt = controller._lftp_status.origin(epoch)
+        before_version, before = _model_snapshot(model, cohort)
+        receipt = state.origin(epoch)
         input_poll, age = None, None
         if receipt is not None:
             input_poll = _poll(receipt.poll)
@@ -219,19 +222,18 @@ class ActiveProgressTrace:
             if input_poll is not None and type(stamp) is int and 0 <= stamp // 1_000_000 <= now:
                 age = now - stamp // 1_000_000
         poll = _poll(correlation)
-        polled_receipt = controller._lftp_status.latest
+        polled_receipt = state.latest
         census = "unavailable"
         if (poll is not None and polled is not None and polled_receipt is not None
                 and polled_receipt.statuses is polled and polled_receipt.epoch == epoch and polled_receipt.poll == poll):
-            membership = polled_receipt.census
+            membership = cast(tuple[object, ...] | None, getattr(polled_receipt, "census", None))
             if isinstance(membership, tuple) and len(membership) == 5 and membership[3:] == (epoch, poll):
                 census = "complete" if membership[1] is True and membership[2] is True else "incomplete"
         if fresh and polled is raw:
             input_poll = poll
-        tick = {"source": source, "fresh": fresh, "healthy": healthy, "poll": poll,
+        tick: dict[str, object] = {"source": source, "fresh": fresh, "healthy": healthy, "poll": poll,
                 "poll_census": census,
-                "inflight_poll": _poll(getattr(getattr(controller, "_Controller__lftp_owner", None),
-                                               "status_correlation", None)),
+                "inflight_poll": _poll(inflight_poll),
                 "input_poll": input_poll, "epoch": epoch,
                 "input_age_ms": age,
                 "input_age_band": "unknown" if age is None else "over_30s" if age >= 30_000
@@ -240,30 +242,33 @@ class ActiveProgressTrace:
                 "retiring_omitted": max(0, len(retiring) - RETIRING_LIMIT),
                 "status_rows_omitted": max(0, len(raw) - STATUS_LIMIT, len(filtered) - STATUS_LIMIT,
                                            len(polled or ()) - STATUS_LIMIT)}
-        samples = {}
+        samples: dict[str, tuple[bool, _StatusRow, _StatusRow, _StatusRow]] = {}
         for file_id in cohort:
             samples[file_id] = (file_id in current,
                                 _status_row(poll_rows, file_id, polled is not None and len(polled) <= STATUS_LIMIT,
                                             census_complete=census == "complete"),
                                 _status_row(raw_rows, file_id, len(raw) <= STATUS_LIMIT),
                                 _status_row(filtered_rows, file_id, len(filtered) <= STATUS_LIMIT))
-        self.cycle = (now, before_epoch, before_version, before, tick, samples)
+        self.cycle = (now, model_epoch, before_version, before, epoch, tick, samples)
 
-    def finish(self, controller, succeeded):
+    def finish(self, model: Model, epoch: int | None, succeeded: bool) -> None:
         cycle, self.cycle = self.cycle, None
         if cycle is None:
             return
-        now, before_epoch, before_version, before, tick, samples = cycle
-        epoch, version, after = _model_snapshot(controller, samples) if succeeded else (None, None, {})
+        now, before_epoch, before_version, before, generation, tick, samples = cycle
+        if succeeded:
+            version, after = _model_snapshot(model, samples)
+        else:
+            epoch, version, after = None, None, {}
         same_epoch = epoch is not None and epoch == tick["epoch"] == before_epoch
         detail = self.emitter.is_effectively_enabled(CATEGORY, "debug")
-        owners = {}
+        owners: dict[str, _Owner] = {}
         for file_id, (current, polled, raw, filtered) in samples.items():
             prior = self.owners.get(file_id)
             _, job, size = filtered
             observed_job = job or (raw[1] if tick["fresh"] and tick["healthy"] else None)
-            owner = prior if prior is not None and prior.epoch == tick["epoch"] and \
-                (observed_job is None or prior.job == observed_job) else _Owner(now, tick["epoch"], observed_job)
+            owner = prior if prior is not None and prior.epoch == generation and \
+                (observed_job is None or prior.job == observed_job) else _Owner(now, generation, observed_job)
             if current:
                 owner.seen_ms = now
             previous = before.get(file_id)
@@ -273,7 +278,8 @@ class ActiveProgressTrace:
             intake_delta = _relation(owner.intake_bytes, size) if tick["fresh"] and tick["healthy"] and job else "unknown"
             if tick["fresh"] and tick["healthy"] and job and size is not None:
                 owner.intake_bytes = size
-            public_delta = _relation(previous[1], published[1]) if matched and previous and previous[0] == identity else "unknown"
+            public_delta = (_relation(previous[1], published[1])
+                            if matched and previous and published and previous[0] == identity else "unknown")
             ended = bool(same_epoch and published and published[4] and not current)
             expired = not current and now - owner.seen_ms >= RETIREMENT_WINDOW_MS
             if ended or expired:
@@ -293,7 +299,7 @@ class ActiveProgressTrace:
                            "job_match": matched, "binding": "intake" if job else "polled_only" if observed_job else
                            "prior_only" if identity else "unknown", "counter_delta": public_delta, "model_before": before_version,
                            "model_version": version, "scope_version": published[5] if published else None}
-            evidence = {"schema": "active_progress_owner.v1", "owner": disposition, "process_ref": self.process_session,
+            evidence: dict[str, object] = {"schema": "active_progress_owner.v1", "owner": disposition, "process_ref": self.process_session,
                         "status": status_details, "publication": publication}
             if identity is not None:
                 evidence["job"] = opaque_trace_correlation("lftp.job.v1|{}|{}".format(*identity))

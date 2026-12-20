@@ -70,7 +70,7 @@ def settle_sources(folders: FolderPublication, model_builder: ModelBuilder, scan
     setter_unknown_local = getattr(model_builder, "set_unknown_local_path_pair_ids", None)
     if (scan_wave.intake.progressive and scan_wave.reconciler is not None
             and callable(setter_unknown_local) and (scan_wave.drain.source_arrived or remote_refresh.has_rechecks())):
-        with controller._Controller__model_lock, ExitStack() as scan_admission:
+        with ExitStack() as scan_admission:
             wave = SourceSettlementWave(
                 scan_wave.drain.source_arrived, scan_wave.result.unknown, scan_wave.before.local_reconciled,
                 sources.inventory, sources.adoptions, choice.pair.adopted,
@@ -118,17 +118,16 @@ def settle_sources(folders: FolderPublication, model_builder: ModelBuilder, scan
                 local_root_source_adopter(local_root_sources)
 
         try:
-            with controller._Controller__model_lock:
-                _run_local_root_proof_writer(
-                    controller, model_builder, "adopt_local_root_scan_sources", proof_inputs.route,
-                    adopt_local_root_sources,
-                    target_ids=lambda: transfer.observations.roots(
-                        local_root_sources.keys(), root_proof=True,
-                        current_active_ids=evidence.poll.active,
-                    ),
-                    input_sources=local_root_sources if proof_inputs.input_known else None,
-                    input_presence="absent" if proof_inputs.input_known else "unknown",
-                )
+            _run_local_root_proof_writer(
+                controller, model_builder, "adopt_local_root_scan_sources", proof_inputs.route,
+                adopt_local_root_sources,
+                target_ids=lambda: transfer.observations.roots(
+                    local_root_sources.keys(), root_proof=True,
+                    current_active_ids=evidence.poll.active,
+                ),
+                input_sources=local_root_sources if proof_inputs.input_known else None,
+                input_presence="absent" if proof_inputs.input_known else "unknown",
+            )
         except Exception:
             # Failed source adoption must not publish Queue proof or fail
             # the ordinary model-update cycle.
@@ -256,11 +255,10 @@ def record_scan_publication(controller: Controller, model_builder: ModelBuilder,
             root_sampler = getattr(model_builder, "local_source_root_sample", None)
             builder_roots = root_sampler(_SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT) \
                 if callable(root_sampler) else ()
-            with controller._Controller__model_lock:
-                model_roots = tuple(islice(
-                    controller._Controller__model.iter_files(),
-                    _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT + 1,
-                ))
+            model_roots = tuple(islice(
+                controller._Controller__model.iter_files(),
+                _SCAN_ADOPTION_TRACE_ROOT_SAMPLE_LIMIT + 1,
+            ))
             fast_path_rejection_reason = "active_delta" if choice.delta.rejected else (
                 "pair_fallback" if settled.facts.pair_delta_fallback else None
             )

@@ -113,15 +113,13 @@ class RenderObservation:
             with suppress(Exception):
                 _record_progress_lineage(
                     controller, transfer.observations.correlation, "direct_root_counter_publish",
-                    direct_counter_details(transfer.progress.direct, controller._Controller__model_lock,
-                                           lambda: controller._Controller__model, choice.retired_counter),
+                    direct_counter_details(transfer.progress.direct, lambda: controller._Controller__model, choice.retired_counter),
                 )
         self.pending.finish(controller)
         terminal_selected = private_observation.terminal_target()
         if effective_observation is not None:
             try:
-                with controller._Controller__model_lock:
-                    after = effective_observation.live_snapshot(controller._Controller__model)
+                after = effective_observation.live_snapshot(controller._Controller__model)
                 effective_observation.published(after)
             except Exception:
                 effective_observation.incomplete("terminal_effective_after")
@@ -225,9 +223,8 @@ class RenderObservation:
                     metric = "active"
                 else:
                     metric = "noop"
-                with controller._Controller__model_lock:
-                    output_root_count = getattr(controller._Controller__model, "file_count", 0)
-                    output_tree_file_count = getattr(controller._Controller__model, "tree_file_count", 0)
+                output_root_count = getattr(controller._Controller__model, "file_count", 0)
+                output_tree_file_count = getattr(controller._Controller__model, "tree_file_count", 0)
                 diagnostics.increment({
                     "full": "model_update_choice_full",
                     "progressive": "model_update_choice_progressive",

@@ -151,6 +151,7 @@ class ActiveDownloads:
     def observe(
             self, files: Mapping[str, ModelFile], counters: Mapping[str, ActiveProgressOverlay],
             jobs: Mapping[str, Job], current: Callable[[str], bool], epoch_for: Callable[[str], object] | None,
+        *, retire_omitted: bool = True,
     ) -> tuple[set[str], str]:
         """Resolve roots independently. Only a complete poll can retire omitted roots."""
         result = "accepted"
@@ -161,7 +162,7 @@ class ActiveDownloads:
                 result = outcome
             if row is not None:
                 accepted[key] = row
-        if result != "accepted":
+        if result != "accepted" or not retire_omitted:
             for key in self._rows.keys() - counters.keys():
                 accepted[key] = self._rows[key]
         return self.replace(accepted), result
