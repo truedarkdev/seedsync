@@ -352,3 +352,22 @@ def test_first_proof_fence_preserves_a_real_later_recreation_and_same_name_peer(
         builder.adopt_local_root_scan_sources(initial)
         assert builder.get_local_source_root(key) is current
         assert builder.has_current_local_root_scan_proof(peer_key, "scope-session", 81, expected_source=peer)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_refresh_local_only_proof_invalidates_only_for_data_changes(changed):
+    pair = "selected"
+    builder = ModelBuilder(publish_rendered_roots=False)
+    initial = _root(pair)
+    builder.set_local_files([initial])
+    builder.set_unknown_local_path_pair_ids({pair})
+    key, = _source(initial, 1)
+    builder.adopt_local_root_scan_sources(_source(initial, 1))
+    builder.build_model(
+        local_scan_session="scope-session", local_scan_generation=1, reconciled_remote_path_pair_ids={pair},
+    )
+    replacement = _root(pair, 9 if changed else 6)
+    builder.adopt_local_root_scan_sources(_source(replacement, 2))
+    assert builder.has_current_local_root_scan_proof(key, "scope-session", 2, expected_source=replacement)
+    assert builder.get_local_source_root(key) is replacement
+    assert builder.has_changes() is changed

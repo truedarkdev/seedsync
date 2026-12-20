@@ -294,3 +294,22 @@ def test_child_scan_wait_follows_only_its_committed_fence(release):
     assert holds.retire(scans, same_move)
     assert not holds
     assert not holds.retire(scans, same_move)
+
+
+def test_committed_folder_does_not_reenter_moving_while_final_scan_is_being_adopted(held_folder):
+    holds, scans, remote, local, published = held_folder
+    local.is_staging = True
+    scans.current_fence = None
+    candidate = root(PAIR_ID, ModelFile.State.DOWNLOADED)
+    candidate.final_move_pending = True
+    first = SystemFile(ROOT_NAME, 100, True)
+    first.path_pair_id = PAIR_ID
+    scans.current_root_scan_source_with_proof = lambda pair, name: (first, scans.session_token, FENCE[2] + 1)
+    check = dict(scans=scans, current_binding=same_move, explicitly_stopped=False)
+    assert not holds.retire(scans, same_move)
+    assert holds.should_keep(published, candidate, published, remote, local, **check)
+    assert not holds.should_keep(published, candidate, published, remote, first, **check)
+    candidate.final_move_active = True
+    assert not holds.should_keep(published, candidate, published, remote, local, **check)
+    scans.completed_generation += 1
+    assert holds.retire(scans, same_move)

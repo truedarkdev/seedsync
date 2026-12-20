@@ -113,6 +113,7 @@ class Model:
         # cursor was produced from an older model without retaining a tree.
         self.__version = 0
         self.__structure_generation = 0
+        self.__command_revision: object | None = None
         self.__scope_versions: Dict[Optional[str], int] = {}
         self.__tree_file_count = 0
         # Scoped publication may reuse roots only if their render overlay
@@ -584,6 +585,28 @@ class Model:
         """Stable canonical root order without allocating/sorting a snapshot."""
         return (self.__files_by_id[file_id] for file_id in self.__ordered_file_ids)
 
+    @property
+    def command_revision(self) -> object:
+        """Identity of the ordered command paths, independent of progress and row versions."""
+        if self.__command_revision is None:
+            self.__command_revision = object()
+        return self.__command_revision
+
+    @staticmethod
+    def __same_command_paths(old: ModelFile, new: ModelFile) -> bool:
+        # Equal ordered names and scopes imply equal full paths down the tree.
+        # Reused mutable objects and custom child traversal require a fresh index.
+        pending = [(old, new)]
+        while pending:
+            before, after = pending.pop()
+            if (before is after or type(before) is not ModelFile or type(after) is not ModelFile
+                    or before.name != after.name or before.path_pair_id != after.path_pair_id
+                    or before.child_count != after.child_count):
+                return False
+            if before.child_count:
+                pending.extend(zip(before.iter_children(), after.iter_children()))
+        return True
+
     def rendered_command_identities(self, *, limit: int | None = None) -> tuple[ModelFileCommandIdentity, ...] | None:
         """Capture rendered identities in the command layer's established order."""
         if limit is not None and len(self.__ordered_file_ids) > limit:
@@ -741,6 +764,7 @@ class Model:
         self.__scope_versions.update(prepared.scope_versions)
         self.__version = prepared.notifications[-1][2]
         self.__structure_generation += len(prepared.notifications) + 1
+        self.__command_revision = None
         prepared.committed = True
 
     def dispatch_owner_additions(self, prepared: _PreparedOwnerAdditions) -> Optional[dict[str, int]]:
@@ -777,6 +801,7 @@ class Model:
         file_id = file.file_id
         if file_id in self.__files_by_id:
             raise ModelError("Duplicate root while composing model candidate")
+        self.__command_revision = None
         self.__files_by_id[file_id] = file
         self.__pairless_root_count += file.path_pair_id is None
         self.__structure_generation += 1
@@ -1521,6 +1546,7 @@ class Model:
         file_id = file.file_id
         if file_id in self.__files_by_id:
             raise ModelError("File already exists in the model")
+        self.__command_revision = None
         self.__files_by_id[file_id] = file
         self.__pairless_root_count += file.path_pair_id is None
         self.__structure_generation += 1
@@ -1564,6 +1590,7 @@ class Model:
         listeners = self.__file_listeners()
         legacy_published = self.__full_effective_file(file) if listeners else None
         self.logger.debug("LftpModel: Removing file '{}'".format(self.__format_file_for_log(file)))
+        self.__command_revision = None
         del self.__files_by_id[file_id]
         self.__pairless_root_count -= file.path_pair_id is None
         self.__structure_generation += 1
@@ -1616,6 +1643,8 @@ class Model:
         listeners = self.__file_listeners()
         legacy_old_published = self.__full_effective_file(old_file) if listeners else None
         new_file = file
+        if self.__command_revision is not None and not self.__same_command_paths(old_file, new_file):
+            self.__command_revision = None
         self.__files_by_id[file_id] = new_file
         self.__pairless_root_count += (new_file.path_pair_id is None) - (old_file.path_pair_id is None)
         self.__structure_generation += 1

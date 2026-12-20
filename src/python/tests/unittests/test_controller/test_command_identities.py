@@ -150,6 +150,37 @@ class TestControllerCommandIdentities(unittest.TestCase):
         model.add_file(make_root("later", "source"))
         self.assertIsNone(controller.command_targets.additions(scoped_render, model))
 
+    def test_progress_refresh_keeps_the_exact_index_without_walking_another_root(self):
+        def folder(names, percent=0):
+            root = ModelFile("running", True)
+            root.path_pair_id = "one"
+            root.download_progress = percent
+            for name in names:
+                child = ModelFile(name, False)
+                child.path_pair_id = "one"
+                root.add_child(child)
+            return root
+
+        model = Model()
+        original = folder(["left", "right"])
+        model.add_file(original)
+        model.add_file(ModelFile("peer", True))
+        targets = self._controller_for_model(model).command_targets
+        targets.refresh()
+        before = targets.identities()
+        with patch.object(model, "rendered_command_identities", side_effect=AssertionError("global walk")):
+            model.update_file(folder(["left", "right"], 50))
+            targets.refresh()
+            self.assertIs(before, targets.identities())
+            self.assertEqual(model.structure_generation, targets._snapshot.generation)
+        for names in (["right", "left"], ["right", "other"], ["right"]):
+            model.update_file(folder(names))
+            targets.refresh()
+            self.assertEqual(model.rendered_command_identities(), targets.identities())
+        model.remove_file("peer")
+        targets.refresh()
+        self.assertEqual(model.rendered_command_identities(), targets.identities())
+
     def test_refresh_replaces_snapshot_after_model_publication(self):
         first = ModelFile("first", False)
         model = Model()

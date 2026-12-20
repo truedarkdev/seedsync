@@ -736,6 +736,9 @@ class ModelBuilder:
                 for pair, file_ids in adoption.changed_proofs.items()
                 if pair in self.__lifecycle.unknown_pairs and pair in cached_authority[2]
                 for file_id in file_ids
+                # A proof alone can only change a rendered folder through a
+                # Remote comparison. Actual source changes invalidate separately.
+                if self.__remote_file(file_id) is not None
             }
             if affected:
                 self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=affected)

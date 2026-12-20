@@ -233,6 +233,7 @@ class _HeldFolder:
     session: str
     move: MovePublicationScope
     withheld: bool = False
+    last_stage_render: bool = False
 
 
 def _published_folder_complete(file: object, file_id: str) -> bool:
@@ -314,7 +315,9 @@ class FinalFolderPresentationHolds:
             return False
         if scans.awaits_post_move_scan(*fence):
             return True
-        if not held.withheld or scans.has_root_move_invalidation(fence.pair_id, fence.name):
+        if scans.has_root_move_invalidation(fence.pair_id, fence.name):
+            return False
+        if not held.withheld and not held.last_stage_render:
             return False
         # A root-only scan can release the move fence before the old Local
         # source is replaced. A completed post-move pair ends that hold.
@@ -328,6 +331,16 @@ class FinalFolderPresentationHolds:
                 wait = self.__children.pop(key)
                 rebuild = rebuild or wait.displayed
         for file_id, held in tuple(self.__held.items()):
+            # A partial scan releases the move fence before its Final root
+            # replaces the old Stage object in the builder. Bridge that one
+            # render only, never a competing move or another scanner session.
+            last_stage = (scans is not None and held.local is not None and held.local.is_staging
+                          and not scans.awaits_post_move_scan(*held.move.fence))
+            if last_stage and held.last_stage_render:
+                del self.__held[file_id]
+                rebuild = rebuild or held.withheld
+                continue
+            held.last_stage_render = last_stage
             if not self.__current(file_id, held, scans, current_binding):
                 del self.__held[file_id]
                 rebuild = rebuild or held.withheld
@@ -340,8 +353,15 @@ class FinalFolderPresentationHolds:
     ) -> bool:
         file_id = candidate.file_id
         held = self.__held.get(file_id)
-        if (held is None or candidate.state != ModelFile.State.DEFAULT or not candidate.is_dir
-                or candidate.parent is not None or not candidate.remote_present or candidate.complete_local_coverage
+        stale_pending = (
+            candidate.final_move_pending and not candidate.final_move_active
+            and not old.final_move_pending and not old.final_move_active
+            and local is not None and local.is_staging
+            and _published_folder_complete(candidate, file_id)
+        )
+        incomplete = candidate.state == ModelFile.State.DEFAULT and not candidate.complete_local_coverage
+        if (held is None or not (incomplete or stale_pending) or not candidate.is_dir
+                or candidate.parent is not None or not candidate.remote_present
                 or candidate.explicitly_stopped or explicitly_stopped
                 or remote is not held.remote or local is not held.local
                 or candidate.remote_size != held.remote_size or candidate.remote_modified_timestamp != held.remote_mtime

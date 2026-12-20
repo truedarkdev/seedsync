@@ -107,6 +107,7 @@ class CommandTargetPublication:
     def __init__(self, current: Callable[[], Model]) -> None:
         self._current = current
         self._snapshot = EMPTY_TARGETS
+        self._revision: object | None = None
 
     def identities(self, file_id: str | None = None) -> tuple[Identity, ...]:
         return self._snapshot.select(file_id)
@@ -115,10 +116,17 @@ class CommandTargetPublication:
         return self._snapshot.additions(additions, live)
 
     def install(self, identities: tuple[Identity, ...]) -> None:
-        self._snapshot = CommandTargets.publish(self._current().structure_generation, identities)
+        model = self._current()
+        self._snapshot = CommandTargets.publish(model.structure_generation, identities)
+        self._revision = model.command_revision
 
     def refresh(self) -> None:
-        identities = self._current().rendered_command_identities()
+        model = self._current()
+        if self._revision is model.command_revision:
+            prior = self._snapshot
+            self._snapshot = CommandTargets(model.structure_generation, prior.ordered, prior.by_id)
+            return
+        identities = model.rendered_command_identities()
         assert identities is not None
         self.install(identities)
 
