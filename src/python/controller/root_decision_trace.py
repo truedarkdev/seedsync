@@ -13,6 +13,7 @@ from .file_state_policy import RootCompletion, RootCompletionProjection
 from .local_library_inventory import LocalLibraryInventory
 from .root_render_evidence import RootCoverageObservation
 from .root_render_plan import RootRenderInput
+from .render_diagnostics import record_render
 
 
 MIXED_ROOT_CATEGORY = "model.mixed_root"
@@ -241,13 +242,15 @@ class RootDecisionObservation:
                 history.remember(key, signature, True)
                 return
             record = getattr(sink, "record", None)
-            if not callable(record):
+            if sink is None or not callable(record):
                 history.remember(key, signature, True)
                 return
-            details = {name: item.copy() if isinstance(item, dict) else item for name, item in context.items()}
+            details: dict[str, object] = {
+                name: item.copy() if isinstance(item, dict) else item for name, item in context.items()
+            }
             details.update(decision_kind=decision, outcome=value, reason=reason, counts=counts.copy())
-            retained = record(
-                "model_builder", "mixed_root_decision", details, stage=stage, event_type="diagnostic",
+            retained = record_render(
+                sink, "mixed_root_decision", details, stage=stage, event_type="diagnostic",
                 category=MIXED_ROOT_CATEGORY, level="info", corr_id=correlation, trace_scope="aggregate",
                 _coalesce_key=opaque_trace_correlation(f"{correlation}|{stage}|{signature}"),
             ) == "retained"
@@ -304,8 +307,8 @@ class RootDecisionObservation:
                 "staging": {"collision": collision, "unmatched": unmatched},
                 "root_state": state.name.lower(),
             }
-            sink.record(
-                "model_builder", "root_default_decision", details, stage="model_root_default_decision",
+            record_render(
+                sink, "root_default_decision", details, stage="model_root_default_decision",
                 event_type="diagnostic", category=ROOT_DEFAULT_CATEGORY, level="info", corr_id=self.correlation,
                 trace_scope="flow",
             )

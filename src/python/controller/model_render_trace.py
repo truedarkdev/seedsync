@@ -11,6 +11,7 @@ from common.breadcrumb_trace import opaque_trace_correlation
 from model import ModelFile
 
 from .root_decision_trace import TraceSignatureHistory
+from .render_diagnostics import record_render
 
 
 def state_category(model_file: ModelFile) -> str:
@@ -232,8 +233,8 @@ class ModelRenderTrace:
         try:
             breadcrumb = self.emitter
             if breadcrumb is not None:
-                breadcrumb.record(
-                    "model_builder",
+                record_render(
+                    breadcrumb,
                     "model_presentation_anomaly",
                     details,
                     stage="model_presentation",
@@ -285,8 +286,8 @@ class ModelRenderTrace:
                 return
             breadcrumb = self.emitter
             if breadcrumb is not None:
-                outcome = breadcrumb.record(
-                    "model_builder", event, {**details, "monotonic_ms": int(time.monotonic_ns() / 1_000_000)},
+                outcome = record_render(
+                    breadcrumb, event, {**details, "monotonic_ms": int(time.monotonic_ns() / 1_000_000)},
                     stage="persist_authority", event_type="diagnostic",
                     category="lifecycle.persist", level="info",
                     corr_id=opaque_trace_correlation(file_id), trace_scope="flow",

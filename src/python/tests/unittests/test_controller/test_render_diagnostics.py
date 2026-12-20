@@ -1,0 +1,87 @@
+"""Exercise render observation delivery through a controller turn and the real collector."""
+
+from contextlib import contextmanager
+from logging import getLogger
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+
+from common.breadcrumb_trace import BreadcrumbTraceCollector
+from controller.model_render_trace import ModelRenderTrace
+from controller.render_diagnostics import record_render, render_observations
+from controller.runtime_turn import CommandPhases, RuntimeTurn, RuntimeTurnWork
+
+
+@pytest.mark.parametrize("mode", ["enabled", "disabled", "failed", "interrupted"])
+def test_render_diagnostics_leave_state_before_ingress(mode):
+    collector = BreadcrumbTraceCollector(lambda: mode != "disabled", max_entries=32)
+    emitter = collector.create_emitter()
+    trace = ModelRenderTrace(getLogger(__name__))
+    trace.set_emitter(emitter)
+    order = []
+
+    @contextmanager
+    def transaction():
+        order.append("acquired")
+        try:
+            yield
+        finally:
+            order.append("released")
+
+    def render(publications, replies):
+        trace.persist_file("model_candidate", "example", {"candidate_state": "default"})
+        order.append("applied")
+        if mode == "interrupted":
+            raise ValueError("update interrupted")
+        trace.persist_file("model_live_publication", "example", {"live_state": "downloaded"})
+        replies.append(lambda: order.append("replied"))
+        publications.append(lambda: order.append("published"))
+
+    original = emitter.record_observation
+
+    def observe(*args):
+        order.append("ingress")
+        if mode == "failed":
+            raise OSError("collector unavailable")
+        return original(*args)
+
+    turn = RuntimeTurn(
+        Mock(), CommandPhases(Mock(), Mock(), Mock()), RuntimeTurnWork(Mock(), Mock(), render, Mock(), Mock()),
+        context=SimpleNamespace, persist=lambda: SimpleNamespace(state_transaction=transaction),
+        poll_correlation=lambda: None, breadcrumb=Mock(), logger=getLogger(__name__),
+    )
+    try:
+        with patch.object(emitter, "record_observation", side_effect=observe), \
+                patch("controller.render_diagnostics.time_ns", return_value=1234567890000000):
+            if mode == "interrupted":
+                with pytest.raises(ValueError, match="update interrupted"):
+                    turn.run()
+                assert order == ["acquired", "applied", "released", "ingress"]
+            else:
+                turn.run()
+                assert order == ["acquired", "applied", "released", "replied", "published"] + (
+                    [] if mode == "disabled" else ["ingress", "ingress"]
+                )
+        entries = collector.snapshot()["entries"]
+        if mode in ("enabled", "interrupted"):
+            assert [row["message"] for row in entries] == ["model_candidate", "model_live_publication"][:order.count("ingress")]
+            assert all(row["created_ms"] == 1234567890 for row in entries)
+        else:
+            assert not entries
+    finally:
+        collector.close(timeout=2)
+
+
+def test_nested_turns_flush_in_order_at_the_bound_without_dropping_records():
+    collector = BreadcrumbTraceCollector(lambda: True, max_entries=32)
+    emitter = collector.create_emitter()
+    try:
+        with patch("controller.render_diagnostics._LIMIT", 2), render_observations():
+            with render_observations():
+                for index in range(3):
+                    record_render(emitter, "root_default_decision", {"index": index})
+            assert [row["details"]["index"] for row in collector.snapshot()["entries"]] == [0, 1]
+        assert [row["details"]["index"] for row in collector.snapshot()["entries"]] == [0, 1, 2]
+    finally:
+        collector.close(timeout=2)

@@ -6,7 +6,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Lock, Thread
-from typing import AbstractSet, Callable, Optional, TypeVar, cast
+from typing import AbstractSet, Any, Callable, Optional, TypeVar, cast
 import errno
 import hashlib
 import json
@@ -273,7 +273,7 @@ class PrivateMoveCopy:
             os.close(fd)
             raise
 
-    def _read_ticket(self) -> Optional[dict]:
+    def _read_ticket(self) -> Optional[dict[str, Any]]:
         try:
             fd = os.open(self._record, _READ_FLAGS)
         except FileNotFoundError:

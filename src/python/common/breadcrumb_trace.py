@@ -1762,6 +1762,12 @@ class BreadcrumbTraceEmitter:
         return policy is not None and policy.has_explicit_rule(category)
 
     def record(self, source: str, message: str, details: object = None, **metadata: Any) -> str:
+        return self.record_observation(None, source, message, details, metadata)
+
+    def record_observation(
+            self, observed_ns: int | None, source: str, message: str, details: object, metadata: dict[str, Any],
+    ) -> str:
+        """Use producer time for detached observations, preserving the normal admission and shutdown gates."""
         admitted, disposition = self.__begin_ingress_token()
         if not admitted:
             # A lock/cap rejection while OPEN is a real bounded loss and must
@@ -1787,16 +1793,18 @@ class BreadcrumbTraceEmitter:
             # than reporting a stale dropped result.
             return "dropped" if rejection_admitted else "disabled"
         try:
-            return self.__record_internal(source, message, details, **metadata)
+            return self.__record_internal(source, message, details, metadata, observed_ns)
         finally:
             admission.release(self.__ingress_inflight_count)
 
-    def __record_internal(self, source: str, message: str, details: object = None, **metadata: Any) -> str:
+    def __record_internal(
+            self, source: str, message: str, details: object, metadata: dict[str, Any], observed_ns: int | None,
+    ) -> str:
         if not self.is_enabled():
             return "disabled"
         if not self.is_effectively_enabled(metadata.get("category", source), metadata.get("level", "info")):
             return "dropped"
-        created_ns = time.time_ns()
+        created_ns = time.time_ns() if observed_ns is None else observed_ns
         record = _bounded_ingress_record(source, message, details, metadata, created_ns, self.__policy_revision, self.__policy_epoch)
         if record is None:
             self.__reject(is_critical_breadcrumb(source, message, details, metadata))
@@ -2141,13 +2149,17 @@ def _bounded_ingress_record(source: object, message: object, details: object,
                     # prefix/suffix truncation or keyword scan, and never
                     # allow an unbounded/custom key conversion to decide
                     # whether the value is safe.
-                    if type(item_key) is str and len(item_key) <= 64:
-                        item_key_str = item_key
-                        charge(len(item_key_str), 24)
-                        sanitized_value = sanitize(item_value, _sensitive_ingress_key(item_key), depth + 1)
+                    if type(item_key) is str:
+                        item_key_str = item_key[:64]
+                        if len(item_key) <= 64:
+                            charge(len(item_key_str), 24)
+                            sanitized_value = sanitize(item_value, _sensitive_ingress_key(item_key), depth + 1)
+                        else:
+                            sanitized_value = sanitize(item_value, True, depth + 1)
+                            charge(len(item_key_str), 24)
                     else:
                         sanitized_value = sanitize(item_value, True, depth + 1)
-                        item_key_str = item_key[:64] if type(item_key) is str else "<{}>".format(type(item_key).__name__[:48])
+                        item_key_str = "<{}>".format(type(item_key).__name__[:48])
                         charge(len(item_key_str), 24)
                     sanitized[item_key_str] = sanitized_value
             except Exception:

@@ -14,6 +14,7 @@ from common.performance_diagnostics import (
     DURATION_MODEL_UPDATE, StageTimer,
 )
 from .command_reply import terminal_replies
+from .render_diagnostics import render_observations
 from .runtime_diagnostics import QueueRecoveryObservation, observe_cycle
 
 if TYPE_CHECKING:
@@ -102,7 +103,7 @@ class RuntimeTurn:
         self.breadcrumb, self.logger = breadcrumb, logger
 
     def run(self) -> None:
-        with observe_cycle(self.context(), self.poll_correlation()) as timer:
+        with observe_cycle(self.context(), self.poll_correlation()) as timer, render_observations():
             publications: Effects = []
             with terminal_replies(self.logger) as deliveries:
                 started = time.monotonic()
