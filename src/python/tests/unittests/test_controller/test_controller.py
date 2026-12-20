@@ -19438,7 +19438,7 @@ class TestController(unittest.TestCase):
 
     def test_transfer_exclusions_preserve_user_patterns_and_escape_final_leaf_globs(self):
         self.controller._transfer_settings.exclude_patterns = "*.nfo, Sample/"
-        self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = (
+        self.controller._Controller__model_builder.get_trusted_final_leaf_inventory.return_value.paths = (
             "nested/[E06]*?.mkv",
             "name,with,commas.mkv",
         )
@@ -19463,7 +19463,7 @@ class TestController(unittest.TestCase):
             "trusted/nested/semicolon;name.bin",
         ))
         self.controller._transfer_settings.exclude_patterns = ""
-        self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = tuple(trusted_paths)
+        self.controller._Controller__model_builder.get_trusted_final_leaf_inventory.return_value.paths = tuple(trusted_paths)
 
         exclusions = self.controller._Controller__transfer_exclude_patterns("Incoming", True)
 
@@ -19474,7 +19474,7 @@ class TestController(unittest.TestCase):
         trace = BreadcrumbTraceCollector(lambda: True, max_entries=16)
         self.controller._Controller__context.breadcrumb_trace = trace
         self.controller._transfer_settings.exclude_patterns = "*.nfo"
-        self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = (
+        self.controller._Controller__model_builder.get_trusted_final_leaf_inventory.return_value.paths = (
             "existing.bin", "nested/other.bin",
         )
 
@@ -19533,7 +19533,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__persist.stopped_file_names.add(root.file_id)
         self.controller._Controller__model_builder.has_unresolved_staging_collision.return_value = True
         self.controller._Controller__model_builder.get_terminalizable_staging_collision_file_ids.return_value = set()
-        self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = ()
+        self.controller._Controller__model_builder.get_trusted_final_leaf_inventory.return_value.paths = ()
         self.controller._Controller__lftp.queue.return_value = True
 
         # Generic stopped-root fixture: the old path would submit the root
@@ -20181,7 +20181,7 @@ class TestController(unittest.TestCase):
         controller._Controller__path_pair_staging_paths["pair-b"] = "/local/b/incomplete"
         controller.scan_authority.local.add("pair-b")
         controller.scan_authority.remote.add("pair-b")
-        controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = ()
+        controller._Controller__model_builder.get_trusted_final_leaf_inventory.return_value.paths = ()
 
         def enqueue(file):
             callback = MagicMock()
@@ -23959,7 +23959,7 @@ class TestController(unittest.TestCase):
         trace = BreadcrumbTraceCollector(lambda: False, max_entries=16)
         self.controller._Controller__context.breadcrumb_trace = trace
         self.controller._transfer_settings.exclude_patterns = "*.nfo"
-        self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = ("existing.bin",)
+        self.controller._Controller__model_builder.get_trusted_final_leaf_inventory.return_value.paths = ("existing.bin",)
 
         self.controller._Controller__transfer_exclude_patterns("sample-directory", True)
 
@@ -24122,7 +24122,7 @@ class TestController(unittest.TestCase):
 
     def test_transfer_exclusions_skip_unrepresentable_exact_path_without_losing_user_globs(self):
         self.controller._transfer_settings.exclude_patterns = "*.nfo"
-        self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = (
+        self.controller._Controller__model_builder.get_trusted_final_leaf_inventory.return_value.paths = (
             "E06.mkv",
             "nested/bad\nname.mkv",
             "nested/tab\tname.mkv",
@@ -24139,7 +24139,7 @@ class TestController(unittest.TestCase):
         self.controller.scan_authority.local = {None}
         self.controller.scan_authority.remote = {None}
         self.controller._transfer_settings.exclude_patterns = "*.nfo"
-        self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = (
+        self.controller._Controller__model_builder.get_trusted_final_leaf_inventory.return_value.paths = (
             "E06.mkv",
         )
         command = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
@@ -26400,7 +26400,7 @@ class TestController(unittest.TestCase):
             "local": {"pair-a": ("local-test-session", 1)},
             "remote": {"pair-a": ("remote-test-session", 1)},
         }
-        self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = ()
+        self.controller._Controller__model_builder.get_trusted_final_leaf_inventory.return_value.paths = ()
         admitted_callback = MagicMock()
         admitted = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
         admitted.add_callback(admitted_callback)
@@ -26432,7 +26432,7 @@ class TestController(unittest.TestCase):
         self.controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot.return_value = frozenset(
             {"pair-a"},
         )
-        self.controller._Controller__model_builder.get_trusted_final_leaf_paths.return_value = ()
+        self.controller._Controller__model_builder.get_trusted_final_leaf_inventory.return_value.paths = ()
         local_process = SimpleNamespace(
             root_scan_admission_lock=RLock(),
             session_token="local-test-session",
