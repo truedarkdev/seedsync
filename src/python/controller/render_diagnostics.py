@@ -1,11 +1,12 @@
 """Report detached render observations after the controller releases shared state."""
 
+import json
 from contextlib import contextmanager, suppress
 from threading import local
-from time import time_ns
-from typing import Any, Generator, NamedTuple
+from time import monotonic_ns, time_ns
+from typing import Any, Generator, Mapping, NamedTuple, cast
 
-from common.breadcrumb_trace import BreadcrumbTraceEmitter
+from common.breadcrumb_trace import BreadcrumbTraceEmitter, opaque_trace_correlation
 
 
 class _Record(NamedTuple):
@@ -14,6 +15,7 @@ class _Record(NamedTuple):
     message: str
     details: object
     metadata: dict[str, Any]
+    publication: bool = False
 
 
 _current = local()
@@ -26,9 +28,36 @@ _DETACHED = frozenset({
 })
 
 
+def coalesce_key(event: str, stage: str, correlation: str, details: Mapping[str, object]) -> str:
+    payload = {"event": event, "stage": stage, "corr_id": correlation, "details": details}
+    return opaque_trace_correlation(json.dumps(payload, sort_keys=True, default=str))
+
+
+def defer_publication(emitter: BreadcrumbTraceEmitter | None, event: str, file_id: str,
+                      details: dict[str, object]) -> bool:
+    """The real asynchronous emitter cannot acknowledge retention at enqueue time."""
+    pending: list[_Record] | None = getattr(_current, "pending", None)
+    if pending is None or type(emitter) is not BreadcrumbTraceEmitter:
+        return False
+    if len(pending) >= _LIMIT:
+        _send(pending)
+    pending.append(_Record(emitter, time_ns(), event, {**details, "monotonic_ms": monotonic_ns() // 1_000_000}, {
+        "stage": "persist_authority", "event_type": "diagnostic", "category": "lifecycle.persist", "level": "info",
+        "corr_id": opaque_trace_correlation(file_id), "trace_scope": "flow",
+    }, publication=True))
+    return True
+
+
 def _send(records: list[_Record]) -> None:
     for event in records:
         with suppress(Exception):
+            if event.publication:
+                details = cast(dict[str, object], event.details)
+                semantic = {key: value for key, value in details.items()
+                            if key not in ("candidate_version", "live_version", "monotonic_ms")}
+                event.metadata["_coalesce_key"] = coalesce_key(
+                    event.message, event.metadata["stage"], event.metadata["corr_id"], semantic,
+                )
             event.emitter.record_observation(
                 event.observed_ns, "model_builder", event.message, event.details, event.metadata,
             )

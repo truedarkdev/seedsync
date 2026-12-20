@@ -13,6 +13,43 @@ from controller.render_diagnostics import record_render, render_observations
 from controller.runtime_turn import CommandPhases, RuntimeTurn, RuntimeTurnWork
 
 
+def test_publication_signature_work_leaves_the_turn_and_preserves_coalescing():
+    collector = BreadcrumbTraceCollector(lambda: True, max_entries=32)
+    emitter = collector.create_emitter()
+    trace = ModelRenderTrace(getLogger(__name__))
+    trace.set_emitter(emitter)
+    import json
+    from threading import get_ident
+    producer = get_ident()
+    calls = []
+    encode = json.dumps
+
+    def observe(*args, **kwargs):
+        if get_ident() == producer:
+            calls.append(inside)
+        return encode(*args, **kwargs)
+
+    try:
+        details = {"live_state": "default", "candidate_version": 1, "live_version": 4}
+        with patch.object(json, "dumps", side_effect=observe):
+            inside = True
+            with render_observations():
+                for version in (1, 2):
+                    trace.persist_file("model_live_publication", "first", dict(details, live_version=version))
+                trace.persist_file("model_live_publication", "second", details)
+                trace.persist_file("model_candidate", "first", details)
+                trace.persist_file("model_live_publication", "first", dict(details, live_state="downloaded"))
+                inside = False
+        assert calls and not any(calls)
+        entries = collector.snapshot()["entries"]
+        assert len(entries) == 4
+        assert sorted(row["repeat_count"] for row in entries) == [1, 1, 1, 2]
+        assert len({row["corr_id"] for row in entries}) == 2
+        assert {row["details"]["live_state"] for row in entries} == {"default", "downloaded"}
+    finally:
+        collector.close(timeout=2)
+
+
 @pytest.mark.parametrize("mode", ["enabled", "disabled", "failed", "interrupted"])
 def test_render_diagnostics_leave_state_before_ingress(mode):
     collector = BreadcrumbTraceCollector(lambda: mode != "disabled", max_entries=32)

@@ -11,7 +11,7 @@ from common.breadcrumb_trace import opaque_trace_correlation
 from model import ModelFile
 
 from .root_decision_trace import TraceSignatureHistory
-from .render_diagnostics import record_render
+from .render_diagnostics import coalesce_key, defer_publication, record_render
 
 
 def state_category(model_file: ModelFile) -> str:
@@ -253,19 +253,6 @@ class ModelRenderTrace:
         """Emit deduplicated generic persist-arbitration evidence under the shared gate."""
         self.persist_file(event, model_file.file_id, details)
 
-    @staticmethod
-    def _persist_coalesce_key(
-            event: str, stage: str, file_id: str, details: dict[str, object],
-    ) -> str:
-        """Create a private semantic key without retaining any source identity."""
-        payload = {
-            "event": event,
-            "stage": stage,
-            "corr_id": opaque_trace_correlation(file_id),
-            "details": details,
-        }
-        return opaque_trace_correlation(json.dumps(payload, sort_keys=True, default=str))
-
     def persist_file(
             self, event: str, file_id: str, details: dict[str, object],
     ) -> None:
@@ -275,6 +262,8 @@ class ModelRenderTrace:
         try:
             signature_details = details
             if event in ("model_candidate", "model_live_publication"):
+                if defer_publication(self.emitter, event, file_id, details):
+                    return
                 signature_details = {
                     key: value for key, value in details.items()
                     if key not in ("candidate_version", "live_version")
@@ -291,8 +280,8 @@ class ModelRenderTrace:
                     stage="persist_authority", event_type="diagnostic",
                     category="lifecycle.persist", level="info",
                     corr_id=opaque_trace_correlation(file_id), trace_scope="flow",
-                    _coalesce_key=self._persist_coalesce_key(
-                        event, "persist_authority", file_id, signature_details,
+                    _coalesce_key=coalesce_key(
+                        event, "persist_authority", opaque_trace_correlation(file_id), signature_details,
                     ),
                 )
                 # Enqueued signatures are bounded bookkeeping only; they are
@@ -437,8 +426,8 @@ class ModelRenderTrace:
                 stage="model_remote_publication", event_type="diagnostic",
                 category="model.publication", level="info",
                 corr_id=opaque_trace_correlation(file_id), trace_scope="flow",
-                _coalesce_key=self._persist_coalesce_key(
-                    "remote_publication", "model_remote_publication", file_id, details,
+                _coalesce_key=coalesce_key(
+                    "remote_publication", "model_remote_publication", opaque_trace_correlation(file_id), details,
                 ),
             )
             self._remember_signature(signature_key, signature, outcome == "retained")
