@@ -44,14 +44,14 @@ class LftpJobStatus(TransferStatus):
         self.__record_shape = "none"
         self.__record_field_presence: dict[str, bool] = dict.fromkeys(("bytes", "percent", "speed", "eta"), False)
 
-    def observation(self) -> "LftpJobStatus":
+    def observation(self, omitted: int = 0) -> "LftpJobStatus":
         """Keep the original header for diagnostics and expose only credible bytes to SeedSync."""
         raw = self.total_transfer_state
         if self.received_minimum is None or self.received_minimum == raw.size_local:
             return self
         # A "got ... of ..." child is an exact segmented count included
         # in this aggregate. Offset-only "at" records carry no byte count.
-        known = sum(child.size_local for child in self._children.values()
+        known = omitted + sum(child.size_local for child in self._children.values()
                     if child.size_local is not None and child.size_remote is not None
                     and 0 <= child.size_local <= child.size_remote)
         minimum = self.received_minimum

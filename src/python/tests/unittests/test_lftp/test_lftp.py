@@ -3942,6 +3942,26 @@ class TestQueueLifecycleLftpBreadcrumbs(unittest.TestCase):
                 self.assertEqual(expected_outcome, queue_records[0]["command_outcome"])
                 self.assertEqual(expected_classification, queue_records[0]["classification"])
 
+    def test_mirror_keeps_measured_sibling_bytes_across_rounded_headers(self):
+        client = TestLftp._build_status_poll_test_lftp()
+        client._Lftp__job_status_parser = LftpJobStatusParser()
+
+        def sample(received, first):
+            lines = [
+                "jobs -v", "[0] queue (sftp://someone:@localhost)", "sftp://someone:@localhost/remote",
+                "Queue is running.", "[2] mirror -c /remote/set /local/  -- 3.2G/4.3G (73%) 5.0 MiB/s",
+            ]
+            if first:
+                lines += ["\\transfer `a'", "`a', got 1310000000 of 1342177280 (97%)"]
+            lines += ["\\transfer `b'", f"`b', got {received} of 2900000000 (63%)"]
+            with patch.object(client, "_Lftp__run_command", return_value="\n".join(lines) + "\n"):
+                row, = client.status()
+            return row.total_transfer_state.size_local
+
+        self.assertEqual(3130000000, sample(1820000000, True))
+        self.assertEqual(3140000000, sample(1830000000, False))
+        self.assertEqual(3150000000, sample(1840000000, False))
+
     def test_status_without_callback_does_not_collect_observation(self):
         lftp = TestLftp._build_status_poll_test_lftp()
         self.assertEqual([], lftp.status())

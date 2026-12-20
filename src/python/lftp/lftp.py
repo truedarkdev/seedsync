@@ -12,7 +12,7 @@ import sys
 import time
 import secrets
 from threading import RLock
-from functools import wraps
+from functools import cached_property, wraps
 from typing import Any, Callable, Union, List, Optional, Dict, Iterable, Concatenate, ParamSpec, Protocol, TypeVar
 
 # 3rd party libs
@@ -27,6 +27,7 @@ from common.exclude_patterns import ExactPathExclusion, partition_transfer_exclu
 from common.lftp_status import LftpPgetStatus, MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from common.redaction import redact_sensitive_text
 from common.status import TransferIssue
+from .mirror_window import MirrorWindow
 from .job_status_parser import (
     LftpJobStatus, LftpJobStatusParser, LftpJobStatusParserError, LftpRunningRowProvenance,
 )
@@ -3661,7 +3662,11 @@ class Lftp:
             "health", status_count=(len(statuses) if statuses is not None else None),
             healthy=self.__last_status_poll_healthy,
         )
-        return [row.observation() for row in statuses] if statuses else statuses
+        return self._mirror_window.observe(statuses, self.__last_status_poll_healthy)
+
+    @cached_property
+    def _mirror_window(self) -> MirrorWindow:
+        return MirrorWindow()
 
     def __annotate_status_path_pairs(self, statuses: List[LftpJobStatus]):
         if not self.__path_pairs_by_id:
