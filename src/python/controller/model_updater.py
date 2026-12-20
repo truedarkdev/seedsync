@@ -813,8 +813,9 @@ class ModelUpdater:
                 continue
             file_id = getattr(status, "file_id", None)
             pending.regular.take_over(file_id, status.id)
-            if file_id not in pending:
+            if not isinstance(file_id, str) or file_id not in pending:
                 continue
+            pending.folders.discard(file_id)
             record = progress.record(file_id)
             retired_identity = record.floor_identity
             if not isinstance(retired_identity, tuple) or len(retired_identity) != 2 or \
@@ -1046,12 +1047,17 @@ class ModelUpdater:
                     )
                 )
                 record_decision(entry, RetirementOutcome.PENDING, file_id)
-            controller._pending_completions.register_retirements(pending)
+            completions = controller._pending_completions
+            completions.register_retirements(pending)
             # Exact retired job authority is independent of whether a UI floor
             # or overlay happened to be available at this transition.
             if poll_authoritative and poll_snapshot_fresh and poll_healthy and poll_source == "fresh_healthy":
                 for (name, pair_id, _), file_id in pending.items():
-                    controller._pending_completions.regular.retire(
+                    completions.folders.retire(
+                        file_id, name, pair_id, retired_jobs.get(file_id),
+                        getattr(controller, "_Controller__local_scan_process", None),
+                    )
+                    completions.regular.retire(
                         file_id, name, pair_id, retired_jobs.get(file_id),
                         move_publication_binding(controller, file_id, pair_id),
                     )
@@ -1825,11 +1831,14 @@ class ModelUpdater:
             idle=lambda: bool(getattr(getattr(controller, "_lftp_status", None), "idle_authoritative", False)),
             trace=self.completion_trace, correlation=transfer.observations.correlation,
         )
+        handoff_released = pending_completions.folders.reconcile(
+            local_scan_session, local_scan_generation, getattr(controller, "_Controller__progressive_local_scan_state", None),
+        )
         if completion_gate.needs_rebuild(
                 pending_completions, model, scan_wave.result.selected_pairs,
                 lambda name, pair: controller._Controller__is_explicitly_stopped(name, pair),
                 (getattr(getattr(controller, "placement_continuity", None), "take_root_ready", None) or getattr(controller, "_take_root_copy_ready_signal", None)),
-        ):
+        ) or handoff_released:
             _request_model_rebuild(
                 model_builder, diagnostics, MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING,
             )

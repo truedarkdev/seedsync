@@ -5,8 +5,68 @@ from __future__ import annotations
 import os
 import stat
 from enum import Enum, auto
+from time import monotonic
+from typing import Callable, Protocol
 
 from model import ModelError, ModelFile
+from model.transfer import FOLDER_KINDS
+from system import SystemFile
+
+from .pending_completion_floor import completion_job_identity
+from .scan.authority import ScanToken, read_scan_token
+
+
+class FolderScans(Protocol):
+    def current_root_scan_source_with_proof(
+            self, path_pair_id: str | None, root_name: str,
+    ) -> tuple[SystemFile, str, int] | None: ...
+
+    def completed_pair_token(self, pair_id: str | None) -> ScanToken | None: ...
+
+
+class FolderHandoffs:
+    """Bridge the last running poll to Local verification, never to placement."""
+
+    def __init__(self) -> None:
+        self._waiting: dict[str, tuple[str, str | None, ScanToken, float]] = {}
+
+    def __contains__(self, file_id: str) -> bool:
+        return file_id in self._waiting
+
+    def discard(self, file_id: str) -> None:
+        self._waiting.pop(file_id, None)
+
+    def awaits_scan(self, file_id: str, local: SystemFile | None) -> bool:
+        # A partial Final tree alone says nothing about the retired writer.
+        return (file_id in self and local is not None and local.is_dir
+                and (local.is_staging or local.has_staging_origin is True))
+
+    def retire(self, file_id: str, name: str, pair: str | None, job: object, scanner: object) -> None:
+        identity = completion_job_identity(job)
+        if identity is None or identity[1] not in {kind.value for kind in FOLDER_KINDS}:
+            return
+        token = read_scan_token((getattr(scanner, "session_token", None), getattr(scanner, "generation", None)),
+                                bounded=True)
+        if token is not None:
+            self._waiting[file_id] = (name, pair, token, monotonic() + 60)
+
+    def reconcile(self, session: object, generation: object, scans: FolderScans | None) -> bool:
+        """Wake a rebuild even if the new scan confirms identical partial bytes."""
+        if not self._waiting:
+            return False
+        now = monotonic()
+        changed = False
+        for key, (name, pair, (run, baseline), deadline) in tuple(self._waiting.items()):
+            if session == run and type(generation) is int and generation >= baseline and now < deadline:
+                if generation == baseline or scans is None:
+                    continue
+                root = scans.current_root_scan_source_with_proof(pair, name)
+                token = root[1:] if root is not None else scans.completed_pair_token(pair)
+                if token is None or token[0] != run or not baseline < token[1] <= generation:
+                    continue
+            self.discard(key)
+            changed = True
+        return changed
 
 
 class FolderEvidence(Enum):
@@ -63,14 +123,20 @@ def staged_partial_folders(candidate, pending_ids, allowed, resolve) -> set[str]
     return staged
 
 
-def retains_activity(previous, current, evidence, staged_partial, stopped) -> bool:
+def retains_activity(
+        previous: ModelFile | None, current: ModelFile | None, evidence: FolderEvidence,
+        staged_partial: bool, stopped: Callable[[str, str | None], bool], *, awaiting_scan: bool = False,
+) -> bool:
     """Never infer success, speed, or move authority from a terminal counter."""
     if (previous is None or current is None or previous.state != ModelFile.State.DOWNLOADING
             or current.explicitly_stopped or current.remote_size is None or current.remote_size != previous.remote_size):
         return False
     if evidence is not FolderEvidence.STAGED and not (
         staged_partial and waiting_folder(current)
-        and previous.transferred_size == previous.remote_size
+        and (previous.transferred_size == previous.remote_size or (
+            awaiting_scan and type(previous.transferred_size) is int
+            and 0 < previous.transferred_size < current.remote_size
+        ))
         and current.remote_modified_timestamp == previous.remote_modified_timestamp
     ):
         return False

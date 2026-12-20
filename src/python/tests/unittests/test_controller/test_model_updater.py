@@ -17596,6 +17596,55 @@ class TestModelUpdater(unittest.TestCase):
             else:
                 self.assertEqual(ModelFile.State.DEFAULT, current.state)
 
+    def test_retired_folder_waits_for_its_scan_when_last_poll_was_short(self):
+        controller = self._make_v092_pending_completion_controller(
+            directory_root=True, complete=False, path_pair_id="selected",
+        )
+        file_id = ModelFile.build_file_id("pending.bin", "selected")
+        builder = controller._Controller__model_builder
+        remote = SystemFile("pending.bin", 10, True, mtime_ns=1)
+        remote.path_pair_id = "selected"
+        remote.add_child(SystemFile("payload.bin", 10))
+        local = SystemFile("pending.bin", 9, True, is_staging=True, mtime_ns=1)
+        local.path_pair_id = "selected"
+        local.add_child(SystemFile("payload.bin", 9, is_staging=True))
+        builder.set_remote_files([remote])
+        builder.adopt_local_root_scan_sources({file_id: (local, "pending-local-session", 4)})
+        owner = LftpJobStatus(1, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "pending.bin", "")
+        owner.path_pair_id = "selected"
+        owner.total_transfer_state = LftpJobStatus.TransferState(9, 10, 90, 100, 0)
+        controller._Controller__lftp.last_status_poll_healthy = True
+        controller._Controller__lftp.status.side_effect = [[owner], [], []]
+        updater = ModelUpdater(controller)
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory) / "pending.bin"
+            stage.mkdir()
+            controller._Controller__resolve_safe_final_move_paths = MagicMock(
+                return_value=(directory, directory, str(stage), str(Path(directory) / "final")),
+            )
+            updater.update()
+            live = controller._Controller__model
+            self.assertEqual(live.get_file(file_id).state, ModelFile.State.DOWNLOADING)
+            self.assertEqual(live.get_file(file_id).transferred_size, 9)
+            controller._lftp_status.next_poll_at = datetime.min
+            updater.update()
+
+            self.assertIn(file_id, controller._pending_completions)
+            published = live.get_file(file_id)
+            self.assertEqual(published.state, ModelFile.State.DOWNLOADING)
+            self.assertEqual(published.transferred_size, 9)
+            self.assertFalse(published.complete_local_coverage)
+            self.assertIsNone(published.downloading_speed)
+            controller._Controller__move_from_staging.assert_not_called()
+
+            # Even without a new scan or changed counters, expiration must
+            # publish the ordinary idle partial state again.
+            with patch("controller.pending_folder.monotonic", return_value=float("inf")):
+                updater.update()
+            self.assertNotIn(file_id, controller._pending_completions.folders)
+            self.assertEqual(live.get_file(file_id).state, ModelFile.State.DEFAULT)
+            controller._Controller__move_from_staging.assert_not_called()
+
     def test_pending_folder_completion_does_not_discard_an_unscanned_staged_folder(self):
         controller = self._make_v092_pending_completion_controller(directory_root=True)
         file_id = ModelFile.build_file_id("pending.bin", None)

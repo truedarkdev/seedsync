@@ -2,7 +2,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from controller.pending_folder import FolderEvidence, retains_activity, staged_partial_folders
+from controller.pending_completion import PendingCompletions
+from controller.pending_folder import FolderEvidence, FolderHandoffs, retains_activity, staged_partial_folders
+from model.transfer import TransferKind
 from model import Model, ModelFile
 
 
@@ -41,3 +43,45 @@ def test_scoped_presentation_rechecks_the_current_row(tmp_path, change):
     assert retains_activity(previous, current, FolderEvidence.UNKNOWN, current.file_id in selected,
                             lambda path, pair: change == "stop") is (change == "unchanged")
     assert current.state == ModelFile.State.DEFAULT and not current.complete_local_coverage
+
+
+@pytest.mark.parametrize("kind", [TransferKind.FOLDER_WORK, TransferKind.MEASURED_FOLDER])
+@pytest.mark.parametrize("release", ["root", "pair", "session", "timeout", "discard"])
+def test_handoff_only_waits_for_the_retired_scope(kind, release, monkeypatch):
+    clock = Mock(return_value=10)
+    monkeypatch.setattr("controller.pending_folder.monotonic", clock)
+    pending = PendingCompletions([("folder", "selected", None)])
+    key = ModelFile.build_file_id("folder", "selected")
+    scanner = Mock(session_token="run", generation=4)
+    scans = Mock()
+    scans.current_root_scan_source_with_proof.return_value = (object(), "run", 4)
+    scans.completed_pair_token.return_value = None
+    folders = pending.folders
+    folders.retire(key, "folder", "selected", (7, kind.value), scanner)
+    assert key in folders
+    assert not folders.reconcile("run", 4, scans)
+    # A peer can advance the process generation without refreshing this root.
+    assert not folders.reconcile("run", 6, scans)
+    scans.current_root_scan_source_with_proof.assert_called_once_with("selected", "folder")
+    assert key in folders
+    if release == "root":
+        scans.current_root_scan_source_with_proof.return_value = (object(), "run", 5)
+    elif release == "pair":
+        scans.current_root_scan_source_with_proof.return_value = None
+        scans.completed_pair_token.return_value = ("run", 6)
+    elif release == "session":
+        scanner.session_token = "new"
+    elif release == "timeout":
+        clock.return_value = 70
+    else:
+        pending.discard(key)
+    assert folders.reconcile(scanner.session_token, 6, scans) is (release != "discard")
+    assert key not in folders
+    assert not folders.reconcile(scanner.session_token, 6, scans)
+
+
+@pytest.mark.parametrize("job", [None, (-1, "mirror"), (3, "pget"), (3, "unknown")])
+def test_unidentified_and_non_folder_transfers_never_extend_activity(job):
+    folders = FolderHandoffs()
+    folders.retire("folder", "folder", None, job, Mock(session_token="run", generation=4))
+    assert "folder" not in folders

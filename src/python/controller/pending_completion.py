@@ -10,6 +10,7 @@ from model import ModelFile
 
 from .completion_retirement import CompletionEntry
 from .pending_regular import PendingRegular
+from .pending_folder import FolderHandoffs
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +31,7 @@ class PendingCompletions:
 
     def __init__(self, entries: Iterable[CompletionEntry] = ()) -> None:
         self.regular = PendingRegular()
+        self.folders = FolderHandoffs()
         self._by_id: dict[str, frozenset[CompletionEntry]] = {}
         self._cache = _SnapshotCache()
         self._authority_rebuilt: set[str] = set()
@@ -91,11 +93,14 @@ class PendingCompletions:
             self._by_id.update({file_id: frozenset(entries) for file_id, entries in changed.items()})
             self._cache = _SnapshotCache()
         self._authority_rebuilt.difference_update(targets.values())
+        for file_id in targets.values():
+            self.folders.discard(file_id)
 
     def discard(self, file_id: str) -> None:
         if self._by_id.pop(file_id, None) is not None:
             self._cache = _SnapshotCache()
         self.regular.discard(file_id)
+        self.folders.discard(file_id)
         self.invalidate_authority(file_id)
 
     def authority_rebuilt(self, file_id: str) -> bool:

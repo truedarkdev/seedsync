@@ -62,22 +62,28 @@ class CandidateDiff:
     def prepare(self,
             change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile],
     ) -> Optional[PreparedDiff]:
+        pending = self.moves.controller._pending_completions
         folder_missing_from_scan = (
             isinstance(new_file, ModelFile) and new_file.parent is None and new_file.is_dir
             and new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None
             and self.candidate.allows(new_file.file_id)
-            and self.moves.controller._pending_completions.contains_scope(new_file.full_path, new_file.path_pair_id)
+            and pending.contains_scope(new_file.full_path, new_file.path_pair_id)
             and new_file.file_id not in self.moves.recovering
         )
         folder_evidence = (
             FolderEvidence.read(new_file, self.moves.resolve_folder) if folder_missing_from_scan else FolderEvidence.UNKNOWN
         )
-        if retains_activity(
-            old_file, new_file, folder_evidence,
+        staged_partial = (
             new_file is not None and new_file.file_id in self.moves.staged_partial
             and new_file.file_id not in self.moves.parked
-            and self.moves.controller._pending_completions.contains_scope(new_file.full_path, new_file.path_pair_id),
+            and pending.contains_scope(new_file.full_path, new_file.path_pair_id)
+        )
+        if new_file is not None and retains_activity(
+            old_file, new_file, folder_evidence, staged_partial,
             lambda path, pair: self.moves.controller._Controller__is_explicitly_stopped(path, pair),
+            awaiting_scan=staged_partial and pending.folders.awaits_scan(
+                new_file.file_id, self.candidate.source_roots(new_file)[1],
+            ),
         ):
             new_file.state = ModelFile.State.DOWNLOADING
 
