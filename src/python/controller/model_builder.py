@@ -47,7 +47,7 @@ from common.performance_diagnostics import (
 from .active_scan_sources import ActiveScanSources, collect_active_file_ids
 from .archive_trace import ArchiveTrace
 from .child_renderer import ChildArbitration, ChildMarkers, ChildRenderer, ChildTransfers
-from .local_children import LocalChildren
+from .local_folder_rows import LocalFolderRows
 from .effective_local_source import (
     effective_local_covers_completion, has_staging_collision_descendant,
 )
@@ -172,7 +172,7 @@ class ModelBuilder:
         self.logger = logging.getLogger("ModelBuilder")
         # Controller renders are private candidates for its separate live Model.
         self.__publish_rendered_roots = publish_rendered_roots
-        self.__local_children = LocalChildren() if not publish_rendered_roots else None
+        self.__local_folders = LocalFolderRows() if not publish_rendered_roots else None
         self.__archive_trace = ArchiveTrace(self.logger, "model_builder")
         # Scan authority is partitioned by path pair.  The previous flat maps
         # made an authoritative final scan of one pair walk every unrelated
@@ -1760,6 +1760,8 @@ class ModelBuilder:
             return None
         selected_root_ids = next_local.keys() | next_remote.keys()
         partial = self.__new_partial_builder()
+        if self.__local_folders is not None:
+            partial.__local_folders = self.__local_folders.fork()
         partial.__archive_trace = copy(self.__archive_trace)
         partial.__performance_diagnostics = self.__performance_diagnostics
         partial.__local_sources.replace_pair(path_pair_id, next_local)
@@ -2784,8 +2786,8 @@ class ModelBuilder:
 
     def clear(self) -> None:
         self.__stage_placement.clear()
-        if self.__local_children is not None:
-            self.__local_children = LocalChildren()
+        if self.__local_folders is not None:
+            self.__local_folders = LocalFolderRows()
         self.__invalidations.selector_failure = None
         self.__invalidations.missing_status_match = None
         self.__local_sources.clear()
@@ -3159,8 +3161,9 @@ class ModelBuilder:
                     self.__fresh_checkpoint_bytes, self.__lifecycle.downloaded_timestamps,
                     self.__promote_recent_live_pget_snapshot_to_display_floor,
                 ),
-            ), self.__active_sources.roots, self.__transfer_retention, self.__local_children,
+            ), self.__active_sources.roots, self.__transfer_retention,
         )
+        local_rows = self.__local_folders.begin(renderer.children, self.__lifecycle) if self.__local_folders else None
         roots = RenderedRoots([], {}, {})
         self.__cached_staging_collision_coverage = {}
         for selected in plan.roots(local_files, self.__lftp_statuses):
@@ -3178,6 +3181,19 @@ class ModelBuilder:
                 file_id in self.__lifecycle.move_failed or file_id in self.__lifecycle.finalized,
                 self.__lifecycle.downloaded, file_id in self.__active_sources.file_ids,
             )
+            inputs = local_rows.inputs(selected, facts) if local_rows is not None else None
+            if inputs is not None and local_rows is not None:
+                reused = local_rows.restore(file_id, inputs)
+                if reused is not None:
+                    row, children = reused
+                    self.__stage_placement.forget(file_id)
+                    roots.local_source_origins[file_id] = "final"
+                    roots.rows.append(RenderedRoot(
+                        row, self.__visibility.normalized_path(local, row.path_pair_id), True, children,
+                    ))
+                    if witness is not None:
+                        witness.record_root(witness.begin_root(file_id, remote, local), row)
+                    continue
             root_observation = None
 
             def observe_completion(sources, row, completion):
@@ -3223,12 +3239,16 @@ class ModelBuilder:
                 self.__render_trace.publication(file_id, model_file, "suppressed", result.hidden_reason)
             if result.hidden_reason is not None:
                 continue
+            if inputs is not None and local_rows is not None:
+                local_rows.remember(file_id, inputs, result)
             self.__observe_root_arbitration(selected, result)
             roots.rows.append(RenderedRoot(
                 model_file, self.__visibility.normalized_path(local, model_file.path_pair_id),
                 local is not None and not model_file.remote_has_transferable_content and status is None,
                 result.seen_file_ids,
             ))
+        if local_rows is not None and local_rows.reused:
+            self.__render_trace.reused_local_rows(local_rows.reused)
         return roots
 
     def __choose_render_transfer(

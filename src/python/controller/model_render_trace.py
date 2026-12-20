@@ -434,6 +434,18 @@ class ModelRenderTrace:
         except Exception:
             self.logger.debug("Ignoring remote publication breadcrumb failure", exc_info=True)
 
+    def reused_local_rows(self, count: int) -> None:
+        """A reused scan-only folder has no new lifecycle decision to report."""
+        try:
+            if self.emitter is not None and self.publication_enabled():
+                record_render(
+                    self.emitter, "local_folders_reused", {"count": count, "build": self.build_kind},
+                    stage="model_remote_publication", event_type="diagnostic", category="model.publication",
+                    level="info", corr_id="model_build", trace_scope="aggregate",
+                )
+        except Exception:
+            self.logger.debug("Ignoring folder reuse breadcrumb failure", exc_info=True)
+
     def published_root(self, root_file: ModelFile) -> None:
         """Record the root that survived final visibility arbitration."""
         if not self.publication_enabled():

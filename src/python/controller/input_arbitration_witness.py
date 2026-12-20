@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Set
 from dataclasses import dataclass
-from enum import Enum
 import time
-from typing import Protocol
+from typing import TYPE_CHECKING
 
 from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
 from common.root_progress_trace import RootProgressTrace
@@ -16,24 +15,16 @@ from .effective_local_source import RetainedSourceEvidence, SplitSourceEvidence
 from .final_leaf_inventory import matches_portable_final_identity
 
 
+if TYPE_CHECKING:
+    from model import ModelFile
+
+
 _CATEGORY = "scan.authority"
 _SCHEMA = "model_input_arbitration.v1"
 _FILL_STATES = {"queued", "downloading", "default", "downloaded", "move_failed"}
 _LEAF_LIMIT = 8
 _ACTIVE_ROOT_LIMIT = 4
 _EXPLICIT_ROOT_LIMIT = 8
-
-
-class RenderedInput(Protocol):
-    file_id: str
-    state: Enum
-    local_present: bool
-    remote_present: bool
-    local_size: int | None
-    remote_size: int | None
-    transferred_size: int | None
-    remote_has_transferable_content: bool
-    parent: RenderedInput | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,7 +300,7 @@ class InputArbitrationWitness:
         except Exception:
             pass
 
-    def record_root(self, root: RootInputWitness | None, row: RenderedInput) -> None:
+    def record_root(self, root: RootInputWitness | None, row: ModelFile) -> None:
         if root is None or self._root_rows >= self._root_limit:
             self._root_omissions += 1
             return
@@ -338,7 +329,7 @@ class InputArbitrationWitness:
     def omit_leaves(self, count: int) -> None:
         self._leaf_omissions += count
 
-    def record_leaf(self, root: RootInputWitness, remote: SystemFile, row: RenderedInput, *,
+    def record_leaf(self, root: RootInputWitness, remote: SystemFile, row: ModelFile, *,
                     ancestor_bytes: int | None = None) -> None:
         """Record the leaf and its parent's byte counter at this observation."""
         if not self.has_leaf_slots:
@@ -364,11 +355,11 @@ class InputArbitrationWitness:
             pass
 
     @staticmethod
-    def _presence(row: RenderedInput) -> dict[str, object]:
+    def _presence(row: ModelFile) -> dict[str, object]:
         return {"filled_local_present": row.local_present, "filled_remote_present": row.remote_present,
                 "filled_local_size": row.local_size, "filled_remote_size": row.remote_size}
 
-    def _record_numeric(self, root: RootInputWitness, row: RenderedInput, file_id: str, phase: str, *,
+    def _record_numeric(self, root: RootInputWitness, row: ModelFile, file_id: str, phase: str, *,
                         ancestor_bytes: int | None = None) -> None:
         telemetry = self._telemetry
         if telemetry.numeric is None or root.credit is None:
