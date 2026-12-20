@@ -334,7 +334,7 @@ def test_synchronous_poll_started_before_a_settings_change_cannot_publish_its_re
         assert controller._get_lftp_status_snapshot() == (fresh, True)
 
 
-def test_initial_and_steady_progress_do_not_acquire_global_model_or_persistence_locks(tmp_path):
+def test_initial_and_steady_progress_do_not_acquire_reader_or_command_locks(tmp_path):
     with _downloads(tmp_path) as controller:
         pairs = ("one", "two")
         ids = [ModelFile.build_file_id("peer", pair) for pair in pairs]
@@ -355,7 +355,8 @@ def test_initial_and_steady_progress_do_not_acquire_global_model_or_persistence_
                 assert updates["records"][0]["transferred_size"] == count
 
         with ThreadPoolExecutor(max_workers=1) as pool:
-            with controller._Controller__model_lock, controller._Controller__persist.state_transaction():
+            with (controller._Controller__model_lock, controller._Controller__persist.state_transaction(),
+                  controller._Controller__command_flow_lock):
                 for step in (5, 10, 20, 30, 40):
                     pool.submit(advance, step).result(timeout=1)
 

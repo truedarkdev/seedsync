@@ -161,6 +161,8 @@ class CommandDrain(Generic[_FolderLaunch]):
         # A manual deletion keeps the selected physical target until its
         # outcome is joined. Auto-purge is cancelled before Queue can proceed.
         action = Command.Action.DELETE_LOCAL
+        if not self.admissions.pending(file.file_id, action):
+            return None
         with self.lock:
             self.admissions.cancel_auto_purge(file.file_id, action)
             if self.admissions.pending(file.file_id, action):
@@ -266,6 +268,8 @@ class CommandDrain(Generic[_FolderLaunch]):
                 self.admissions.release(command)
 
     def resume_delete_proofs(self) -> None:
+        if not self.admissions.has_waiters():
+            return
         with self.lock:
             for command, proof in self.admissions.take_proofs(resume=True):
                 self.file_ids.add(proof.file_id)
@@ -293,7 +297,14 @@ class CommandDrain(Generic[_FolderLaunch]):
 
     def finish(self) -> None:
         '''Return deferred work even when a later command or callback raised.'''
+        if not (self.file_ids or self.deferred or self._deletes):
+            return
         parked = self.starts.file_ids() | set(self.folder_writes or ())
+        if self.deferred or self._deletes or self.admissions.has_waiters():
+            self._finish_deletes(parked)
+        self.work.dispatching.difference_update(self.file_ids - parked)
+
+    def _finish_deletes(self, parked: set[str]) -> None:
         with self.lock:
             for command in self.deferred:
                 self.admissions.requeue(command)
@@ -302,7 +313,6 @@ class CommandDrain(Generic[_FolderLaunch]):
                           if command.auto_purge is None)
             for command in self._deletes:
                 self.admissions.release(command, dispatch_only=True)
-        self.work.dispatching.difference_update(self.file_ids - parked)
 
 
 def ingress_refusal(command: Command, startup_error: str | None, runtime_error: Callable[[], str | None],

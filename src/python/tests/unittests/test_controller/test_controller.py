@@ -926,7 +926,10 @@ class TestController(unittest.TestCase):
             scanner = ScannerProcess(scanner=SimpleNamespace(), interval_in_ms=0, verbose=False)
             self.addCleanup(scanner.close_queues)
             controller._Controller__local_scan_process = scanner
-            for lock in (controller._Controller__work_state_lock, controller._path_pair_refresh.lock,
+            with controller._Controller__work_state_lock:
+                self.assertEqual(controller._IDLE_HEALTH_INTERVAL_SECONDS,
+                                 pool.submit(controller.next_process_delay_seconds).result(timeout=0.5))
+            for lock in (controller._path_pair_refresh.lock,
                          controller._transfer_settings.lock, controller._Controller__command_queue.mutex,
                          scanner._ScannerProcess__queue.mutex):
                 with self.subTest(lock=lock), lock:

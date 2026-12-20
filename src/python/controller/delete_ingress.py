@@ -183,6 +183,10 @@ class DeleteAdmissions:
         if lease is not None and lease.command is command and lease.phase is _Phase.PARKED:
             lease.phase = _Phase.QUEUED
 
+    def has_waiters(self) -> bool:
+        """Only the controller parks work. Ingress may add a new queued lease."""
+        return bool(self._waiting)
+
     def parked_commands(self) -> tuple[Command, ...]:
         return tuple(lease.command for lease in self._waiting.values() if lease.phase is _Phase.PARKED)
 

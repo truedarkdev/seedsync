@@ -1203,10 +1203,10 @@ class Controller:
         self.process_wake_generation = wake.generation
         self.wait_for_process_wake = wake.wait
         cadence = ProcessCadence((
-            lambda: busy(self.__work_state_lock, lambda: (
-                self._pending_completions or self.__pending_queues or
-                self._pair_work.pending() or self._move_attempts.entries
-            )),
+            # Scheduling only needs a hint. Ownership and dispatch are rechecked
+            # by their writers, and a concurrent arrival wakes the job.
+            lambda: self._pending_completions or self.__pending_queues or
+                    self._pair_work.pending() or self._move_attempts.entries,
             lambda: self.__active_downloading_file_names or self.__active_extracting_file_names
                     or self.__command_processes or queue_busy(self.__command_queue),
             lambda: scanners_pending((self.__active_scan_process, self.__local_scan_process, self.__remote_scan_process)),
