@@ -25,6 +25,7 @@ from model.transfer import TransferKind, TransferStatus
 from model import ModelFile
 from scan_fs import stream_root_fingerprint
 from system import SystemFile
+from system.scanner import is_unlinked_fuse_file
 
 from .placement_commands import retry_paths_overlap
 from .persist_keys import has_persist_marker, marker_paths_for_pair
@@ -193,6 +194,12 @@ def verify_folder_stage(stage: str, source: SystemFile, single_stream_temp: bool
             local = os.lstat(location)
             if not stat.S_ISREG(local.st_mode):
                 return None
+            if is_unlinked_fuse_file(name, local):
+                if relative in remote:
+                    return None
+                # Track the entry for revalidation, but never count it as payload.
+                entries[location] = _stage_entry_identity(local)
+                continue
             identity = _stage_entry_identity(local)
             if entries.setdefault(location, identity) != identity:
                 return None
@@ -692,6 +699,16 @@ class StartupStageReads:
         # wait for another controller cycle just to launch the read.
         if wake is not None and existing.reading is None and self._active_reads() < self._MAX_ACTIVE_READS:
             existing.reading = request, _start_stage_read(request.read, wake)
+
+    def protects_child(
+            self, pair: PairId, root: str, saved: Mapping[str, tuple[str, str]], ingress: Queue[Command],
+    ) -> bool:
+        """Reserve just the saved folder while the initial listing hands off to Queue."""
+        key = ModelFile.build_file_id(root, pair)
+        identity = saved.get(key)
+        return identity is not None and (
+            self.requested(pair) or pending_saved_folder(key, identity, self, ingress)
+        )
 
     def pending_folder(self, file_id: str) -> SavedFolderRequest | None:
         work = self._folders.get(file_id)

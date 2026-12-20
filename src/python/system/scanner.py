@@ -19,6 +19,12 @@ from common.lftp_status import (
 from .file import SystemFile
 
 
+def is_unlinked_fuse_file(name: str, info: os.stat_result) -> bool:
+    """An open, already unlinked file is owned by FUSE until its last reader closes."""
+    return (info.st_nlink == 0 and stat.S_ISREG(info.st_mode)
+            and re.fullmatch(r"\.fuse_hidden[0-9a-f]{16}", name) is not None)
+
+
 class SystemScannerError(AppError):
     """
     Exception indicating a bad config value
@@ -433,6 +439,12 @@ class SystemScanner:
 
     def __excluded(self, entry: os.DirEntry) -> bool:
         name = entry.name
+        if self.__staging and name.startswith(".fuse_hidden"):
+            try:
+                if is_unlinked_fuse_file(name, os.lstat(entry.path)):
+                    return True
+            except FileNotFoundError:
+                return True
         return any(name.startswith(prefix) for prefix in self.exclude_prefixes) or \
             any(name.endswith(suffix) for suffix in self.exclude_suffixes) or \
             (self.__staging and self.__COLLISION_SIDECAR.fullmatch(name) is not None and

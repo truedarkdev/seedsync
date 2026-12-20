@@ -534,3 +534,19 @@ def test_saved_root_protects_only_its_own_staging_during_read_and_queue():
     assert not pending_saved_folder(key, ("replacement", "scope"), reads, queue)
     reads.close()
     assert not pending_saved_folder(key, saved, reads, queue)
+
+
+def test_saved_folder_reserves_staging_while_initial_listing_is_pending():
+    from queue import Queue
+    from controller.startup_resume import StartupStageReads
+
+    reads = StartupStageReads()
+    key = ModelFile.build_file_id("same", "one")
+    peer = ModelFile.build_file_id("same", "two")
+    saved = {key: ("source", "scope"), peer: ("peer", "other")}
+    reads.request("one", Mock())
+    assert reads.protects_child("one", "same", saved, Queue())
+    assert not reads.protects_child("one", "other", saved, Queue())
+    assert not reads.protects_child("two", "same", saved, Queue())
+    reads.close()
+    assert not reads.protects_child("one", "same", saved, Queue())

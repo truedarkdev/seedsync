@@ -699,3 +699,43 @@ def test_mixed_folder_only_adds_completed_files_outside_the_live_counter():
     builder.set_lftp_statuses([job])
     for record, _ in records(builder):
         assert record["transferred_size"] == 600
+
+
+@pytest.mark.parametrize("filename,links,accepted", [
+    (".fuse_hiddenabc0123400000001", 0, True),
+    (".fuse_hiddenabc0123400000001", 1, False),
+    (".fuse_hiddenabc01234", 0, False),
+    ("unrelated", 0, False),
+])
+def test_unlinked_fuse_entry_has_no_stage_credit_or_queue_ownership(tmp_path, monkeypatch, filename, links, accepted):
+    import os
+
+    from controller.startup_resume import verify_folder_stage
+    from system.scanner import SystemScanner
+
+    root = item_folder()
+    stage = tmp_path / "item"
+    stage.mkdir()
+    ghost = stage / filename
+    ghost.write_bytes(b"held-open")
+    (stage / "leaf.lftp").write_bytes(b"a" * 550)
+    real_lstat = os.lstat
+
+    def observe(path, *args, **kwargs):
+        result = real_lstat(path, *args, **kwargs)
+        if path == str(ghost):
+            fields = list(result)
+            fields[3] = links
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr(os, "lstat", observe)
+    proof = verify_folder_stage(str(stage), root, True)
+    assert (proof is not None) is accepted
+    if proof:
+        assert proof.bytes_by_path == (("leaf", 550),)
+        assert proof.is_current()
+    for staging in (True, False):
+        item, = SystemScanner(str(tmp_path), staging=staging).scan()
+        names = {child.name for child in item.iter_children()}
+        assert (filename not in names) == (staging and accepted)
