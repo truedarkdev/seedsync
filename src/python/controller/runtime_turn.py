@@ -80,9 +80,8 @@ class RuntimeModelTurn:
         self.synchronize()
         self.settle_children(publications, deliveries)
         self.project_copies(publications)
-        # Dispatch just released work_state. Give a new native guard its
-        # first opportunity before a full rebuild can reacquire that lock.
-        # The next turn can update peers even if the worker has stalled.
+        # A saved folder may be checking Stage on its worker. Give it a
+        # scheduling opportunity before a wide reconstruction.
         if self.take_guarded_handoff():
             return
         roots = self.recovery.before_render()
@@ -95,8 +94,9 @@ class RuntimeTurn:
     def __init__(
             self, state: ProcessShutdown, commands: CommandPhases, work: RuntimeTurnWork,
             *, context: Callable[[], Context], persist: Callable[[], ControllerPersist], poll_correlation: Callable[[], str | None],
-            logger: Logger,
+            logger: Logger, serve: Callable[[], None] = lambda: None,
     ) -> None:
+        self.serve = serve
         self.state, self.commands, self.work = state, commands, work
         self.context, self.persist, self.poll_correlation = context, persist, poll_correlation
         self.logger = logger
@@ -122,14 +122,17 @@ class RuntimeTurn:
             timer.switch(DURATION_CONTROLLER_PROPAGATE_EXCEPTIONS)
             self.state.require_available("process", running=True)
             self.work.observe_workers()
+            self.serve()
             self.commands.harvest()
             timer.switch(DURATION_CONTROLLER_CLEANUP_COMMANDS)
             self.commands.cleanup(deliveries)
             timer.switch(DURATION_CONTROLLER_PROCESS_COMMANDS)
             self.commands.dispatch(deliveries)
+            self.serve()
             timer.switch(DURATION_CONTROLLER_CONFIGURATION)
             self.work.reconfigure()
             timer.switch(DURATION_MODEL_UPDATE)
             self.work.update_model(publications, deliveries)
+            self.serve()
         finally:
             timer.finish()

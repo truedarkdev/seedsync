@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from system import SystemFile
 
     from .command import Command
+    from .owner_decisions import OwnerDecisions
     from logging import Logger
 
     from .controller_persist import ControllerPersist
@@ -124,8 +125,8 @@ class StagingQueueGuard(QueuePublication):
     target = "folder"
 
     def authorize(
-            self, staging_root: str | None, relative_path: str, acquire: Callable[[float], bool],
-            release: Callable[[], None], wait_limit: float, current: Callable[[], bool],
+            self, staging_root: str | None, relative_path: str, decisions: OwnerDecisions,
+            wait_limit: float, current: Callable[[], bool],
     ) -> QueueStagingAuthority:
         deadline = self.deadline
         if deadline is not None and time.monotonic() >= deadline:
@@ -137,14 +138,13 @@ class StagingQueueGuard(QueuePublication):
         wait = wait_limit if deadline is None else min(wait_limit, deadline - time.monotonic())
         if wait <= 0:
             return QueueStagingAuthority.EXPIRED
-        if not acquire(wait):
-            return QueueStagingAuthority.WORK_LOCK_BUSY
-        try:
+
+        def check() -> QueueStagingAuthority:
             if deadline is not None and time.monotonic() >= deadline:
                 return QueueStagingAuthority.EXPIRED
             return QueueStagingAuthority.CURRENT if current() else QueueStagingAuthority.CHANGED
-        finally:
-            release()
+
+        return decisions.decide(check, QueueStagingAuthority.WORK_LOCK_BUSY, wait)
 
     def selection_is_current(
             self, file_id: str, pending: PendingQueueDispatch, registry: QueueDispatchRegistry, *, generation: int,

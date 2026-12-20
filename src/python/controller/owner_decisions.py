@@ -1,0 +1,93 @@
+"""Short ownership checks requested by transport and administrative threads.
+
+A worker probes storage first, then submits just its in-memory decision. The
+controller serves pending requests between mutations. It never waits for a
+worker and a timed-out request cannot admit a late operation.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures import Future, TimeoutError
+from threading import Thread, current_thread
+from time import monotonic
+from typing import TypeVar
+
+from .observed_lock import HOLD_LIMIT_NS
+
+
+_Result = TypeVar("_Result")
+DECISION_TIMEOUT = HOLD_LIMIT_NS / 1_000_000_000
+
+
+class OwnerDecisions:
+    def __init__(self, wake: Callable[[], None]):
+        self._wake = wake
+        self._owner: Thread | None = None
+        self._pending: deque[Callable[[], None]] = deque()
+        self._closed = False
+
+    def start(self) -> None:
+        """Bind before starting any worker that can request a decision."""
+        if self._closed or self._owner is not None and self._owner is not current_thread():
+            raise RuntimeError("Controller decisions already owned or closed")
+        self._owner = current_thread()
+
+    def decide(self, check: Callable[[], _Result], unavailable: _Result,
+               timeout: float = DECISION_TIMEOUT) -> _Result:
+        if self._closed or timeout <= 0:
+            return unavailable
+        if self._owner is None or self._owner is current_thread():
+            return check()
+
+        deadline = monotonic() + timeout
+        result: Future[_Result] = Future()
+
+        def run() -> None:
+            if not result.set_running_or_notify_cancel():
+                return
+            try:
+                result.set_result(unavailable if self._closed or monotonic() >= deadline else check())
+            except BaseException as error:
+                result.set_exception(error)
+
+        self._pending.append(run)
+        # Close can race the append. Either the owner drains this request or
+        # the caller joins the refusal after the controller has closed.
+        if self._closed:
+            self._drain()
+        elif not result.done():
+            try:
+                self._wake()
+            except Exception:
+                if result.cancel():
+                    return unavailable
+        try:
+            return result.result(timeout=max(0.0, deadline - monotonic()))
+        except TimeoutError:
+            if result.cancel():
+                return unavailable
+            # A started decision owns its result, including a TimeoutError
+            # raised by the check itself. Never abandon an accepted mutation.
+            return result.result()
+
+    def serve(self) -> None:
+        if not self._pending:
+            return
+        if self._owner is not current_thread():
+            raise RuntimeError("Only the controller can resolve pending decisions")
+        self._drain()
+
+    def _drain(self) -> None:
+        # A new arrival wakes the next turn. Do not starve other files.
+        for _ in range(len(self._pending)):
+            try:
+                run = self._pending.popleft()
+            except IndexError:  # Shutdown has already refused this batch.
+                break
+            run()
+
+    def close(self) -> None:
+        self._closed = True
+        self._drain()

@@ -35,8 +35,8 @@ from tests.integration.test_web.test_handler import test_controller as controlle
     "pending-poll", "pending-poll-stop", "pending-poll-final-stop", "pending-poll-source-change",
     "pending-poll-equivalent-scan",
     "placement", "backend-failure", "removed-stage-parent", "wait-floor", "peer-scan", "no-proof", "stopped-leaf", "active-leaf", "collision",
-    "checkpoint", "late-collision", "replaced-stage", "symlink-parent", "late-stop", "retry-work-lock",
-    "retry-work-lock-bulk", "retry-late-stop", "retry-replaced-stage", "retry-source-change", "retry-expired",
+    "checkpoint", "late-collision", "replaced-stage", "symlink-parent", "late-stop", "retry-owner-busy",
+    "retry-owner-busy-bulk", "retry-late-stop", "retry-replaced-stage", "retry-source-change", "retry-expired",
 ])
 def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
     fixture = controller_tests.TestControllerHandler()
@@ -178,7 +178,15 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
         exclusions = Mock(wraps=controller._Controller__transfer_exclude_patterns)
         retry = case.startswith("retry-")
 
+        def await_operation(future):
+            until = time.monotonic() + 15
+            while not future.done() and time.monotonic() < until:
+                controller.decisions.serve()
+                time.sleep(0.005)
+            return future.result(timeout=0)
+
         def drain(command):
+            controller.decisions.start()
             command.add_callback(callback)
             if case.startswith("pending-poll"):
                 # The previous healthy snapshot loses authority at poll submission.
@@ -272,10 +280,12 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             assert isinstance(guard, StagingQueueGuard)
             assert file_id not in controller._Controller__persist.folder_resume_intents
             if retry:
-                with controller._Controller__work_state_lock:
-                    release_verifier.set()
-                    results.append(operation.future.result(timeout=3))
+                # Leave the first decision unserved. A retry must reacquire
+                # all evidence and cannot reuse the timed-out permission.
+                release_verifier.set()
+                results.append(operation.future.result(timeout=3))
                 assert results[-1].result is False
+                assert results[-1].staging_authority.name == "WORK_LOCK_BUSY"
                 assert not native_results
                 assert file_id not in controller._Controller__persist.folder_resume_intents
                 future = operation.future
@@ -283,30 +293,28 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                     command.queue_deadline_monotonic = time.monotonic() - 1
                 status_future = controller._Controller__lftp_owner._executor.submit(lambda: "peer work completed")
                 controller._Controller__lftp_owner._status = LftpStatusPoll(status_future)
-                with controller._Controller__work_state_lock:
+                controller._Controller__drain_lftp_operations()
+                if case == "retry-expired":
                     controller._Controller__drain_lftp_operations()
-                    if case == "retry-expired":
-                        controller._Controller__drain_lftp_operations()
-                        assert operation.pending_dispatch.queue_guard is None
-                        return
-                    assert operation.future is not future
-                    assert controller._Controller__pending_queues._pending[file_id] is operation.pending_dispatch
-                    assert operation.pending_dispatch.queue_guard is guard
-                    assert controller._Controller__lftp_owner.status_future is None
-                results.append(operation.future.result(timeout=15))
+                    assert operation.pending_dispatch.queue_guard is None
+                    return
+                assert operation.future is not future
+                assert controller._Controller__pending_queues._pending[file_id] is operation.pending_dispatch
+                assert operation.pending_dispatch.queue_guard is guard
+                assert controller._Controller__lftp_owner.status_future is None
+                results.append(await_operation(operation.future))
                 assert status_future.result(timeout=1) == "peer work completed"
             else:
                 release_verifier.set()
                 if case == "backend-failure":
                     with pytest.raises(LftpError, match="fixture native Queue failure"):
-                        operation.future.result(timeout=15)
+                        await_operation(operation.future)
                 else:
-                    results.append(operation.future.result(timeout=15))
+                    results.append(await_operation(operation.future))
             assert file_id not in controller._Controller__persist.folder_resume_intents
-            with controller._Controller__work_state_lock:
-                controller._Controller__drain_lftp_operations()
-                controller._Controller__drain_lftp_operations()
-                assert operation.pending_dispatch.queue_guard is None
+            controller._Controller__drain_lftp_operations()
+            controller._Controller__drain_lftp_operations()
+            assert operation.pending_dispatch.queue_guard is None
 
         controller.queue_command = drain
         verify = queue_staging.has_custody
@@ -331,8 +339,11 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
                     os.utime(replacement, ns=(stamp, stamp))
                     replacement.replace(stage_leaf)
                 else:
-                    with controller._Controller__work_state_lock:
+                    def stop():
                         controller._Controller__persist.stopped_file_names.add(child_id)
+                        return True
+
+                    assert controller.decisions.decide(stop, False)
                 return verify(*args)
             boundary = ChildPublicationBoundary(controller.placement_authority.fence(PlacementCommandScope(name, child_name, pair)))
             final_leaf.parent.mkdir(parents=True, exist_ok=True)
@@ -354,7 +365,7 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
         with patch.object(queue_staging, "has_custody", side_effect=publish_before_mirror), \
                 patch.object(controller, "_Controller__transfer_exclude_patterns", exclusions), \
                 patch.object(builder, "get_remote_source_root", side_effect=remote_root):
-            if case == "retry-work-lock-bulk":
+            if case == "retry-owner-busy-bulk":
                 response = app.post_json("/server/command/bulk/queue", {
                     "files": [{"name": name, "file_id": file_id, "path_pair_id": pair}],
                 })

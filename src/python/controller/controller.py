@@ -89,6 +89,7 @@ from .queue_readiness import QueueReadiness, QueueScanState
 from .queue_retry_scheduler import QueueRetryScheduler
 from .queue_collision_admission import COLLISION_CLAIM_SCAN_LIMIT as _COLLISION_CLAIM_SCAN_LIMIT
 from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
+from .owner_decisions import OwnerDecisions
 from .pair_activity import CommandActivity, PairActivityReader, PairRelocations, PlacementActivity
 from .pair_work import PairWork
 from .path_pair_runtime import (
@@ -361,9 +362,8 @@ class Controller:
             self, file_id: str, pending: PendingQueueDispatch, guard: StagingQueueGuard,
             staging_path: str | None, relative_path: str,
     ) -> _QueueStagingAuthority:
-        lock = self.__work_state_lock
         return guard.authorize(
-            staging_path, relative_path, lambda wait: lock.acquire(timeout=wait), lock.release,
+            staging_path, relative_path, self.decisions,
             HOLD_LIMIT_NS / 1_000_000_000,
             lambda: guard.selection_is_current(
                 file_id, pending, self.__pending_queues, generation=self._path_pair_refresh.generation,
@@ -634,10 +634,7 @@ class Controller:
             self, file_id: str, dispatch: PendingQueueDispatch,
             guarded: ChildQueueGuard,
     ) -> bool:
-        # A guard reads live dispatch and scan ownership, not the snapshot
-        # used by background saves. Later commands share the serial executor.
-        # Release the admission check before any transport operation.
-        with self.__work_state_lock:
+        def check() -> bool:
             deadline = guarded.command.queue_deadline_monotonic
             return (
                 self.__pending_queues.owns(file_id, dispatch)
@@ -651,6 +648,8 @@ class Controller:
                 and not self.__lftp_owner.closing
                 and (deadline is None or time.monotonic() < deadline)
             )
+
+        return self.decisions.decide(check, False)
 
     def __child_resume_controls(self, scope: PlacementCommandScope, file_id: str) -> ChildResumeControls:
         return ChildResumeControls(
@@ -1243,8 +1242,13 @@ class Controller:
         return writes is not None and writes.has_admission()
 
 
+    @cached_property
+    def decisions(self) -> OwnerDecisions:
+        return OwnerDecisions(lambda: self.wake_process())
+
     def start(self) -> None:
         def prepare() -> None:
+            self.decisions.start()
             self._stop_samples = stop_trace.BoundarySampler()
             self.__child_resumes.clear()
             self.scan_authority.reconcile(set(), set())
@@ -1318,10 +1322,12 @@ class Controller:
             RuntimeTurnWork(observe_workers, configuration.turn, model.run,
                             lambda: self.__reap_idle_auxiliary_workers(), lambda: self.periodic_memory.sample()),
             context=lambda: self.__context, persist=lambda: self.__persist, poll_correlation=lambda: self._poll_trace.correlation,
-            logger=self.logger,
+            logger=self.logger, serve=self.decisions.serve,
         )
 
     def exit(self) -> None:
+        self.decisions.close()
+
         def stage_reads():
             updater = getattr(self, "_Controller__updater", None)
             return updater if isinstance(updater, ModelUpdater) else None
@@ -1983,7 +1989,7 @@ class Controller:
                     pending=self.__pending_queues, intents=self.__deferred_queue_intents,
                     children=self.__child_resumes, operations=self.__lftp_owner),
             partial(owns_completion_publication, self._pending_completions, self.__pending_completion_progress),
-            self._move_attempts, self._root_retries, self.__lftp_owner, self.__work_state_lock, self.wake_process, self.logger,
+            self._move_attempts, self._root_retries, self.__lftp_owner, self.decisions, self.wake_process, self.logger,
         )
 
     def _queue_transport(self) -> QueueTransport:
@@ -2021,7 +2027,7 @@ class Controller:
             self._folder_write_scheduling(), self.__command_queue, retries, self.__pending_queues, self.logger,
             FolderWriteAuthority(
                 self.__pending_queues, self.__deferred_queue_intents, self._path_pair_refresh, self.__native_children,
-                self._folder_resume, self.__lftp_owner, self.__work_state_lock, self.scans.proof,
+                self._folder_resume, self.__lftp_owner, self.decisions, self.scans.proof,
                 self.__transfer_exclude_patterns, self.__queue_staging_plan,
             ), replies, self.queue_events.trace(),
         )

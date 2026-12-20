@@ -1,0 +1,61 @@
+"""Controller decisions are resolved by the owner at a stable boundary."""
+
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, current_thread
+from unittest.mock import Mock
+
+import pytest
+
+from controller.owner_decisions import OwnerDecisions
+
+
+def test_foreign_request_uses_latest_value_and_the_controller_thread():
+    wake = Event()
+    owner = OwnerDecisions(wake.set)
+    owner.start()
+    value = 2
+    with ThreadPoolExecutor() as pool:
+        answer = pool.submit(owner.decide, lambda: (value, current_thread()), None)
+        assert wake.wait(1) and not answer.done()
+        value = 3
+        owner.serve()
+        assert answer.result(timeout=1) == (3, current_thread())
+        assert owner.decide(lambda: 4, 0) == 4
+
+
+@pytest.mark.parametrize("reason", ["expired", "closed", "wake_failure"])
+def test_unserved_request_never_executes_late(reason):
+    wake, action = Event(), Mock()
+
+    def notify():
+        wake.set()
+        if reason == "wake_failure":
+            raise ValueError("unavailable")
+
+    owner = OwnerDecisions(notify)
+    owner.start()
+    with ThreadPoolExecutor() as pool:
+        answer = pool.submit(owner.decide, action, "refused", 0.05 if reason == "expired" else 10)
+        assert wake.wait(1)
+        if reason == "closed":
+            owner.close()
+            assert owner.decide(action, "closed") == "closed"
+        assert answer.result(timeout=1) == "refused"
+    owner.serve()
+    action.assert_not_called()
+
+
+def test_a_failed_decision_does_not_consume_the_next_answer():
+    wake = Event()
+    owner = OwnerDecisions(wake.set)
+    owner.start()
+    failure = TimeoutError("decision failed")
+    with ThreadPoolExecutor() as pool:
+        bad = pool.submit(owner.decide, Mock(side_effect=failure), None)
+        assert wake.wait(1)
+        wake.clear()
+        good = pool.submit(owner.decide, lambda: "ok", None)
+        assert wake.wait(1)
+        owner.serve()
+        assert bad.exception(timeout=1) is failure
+        assert good.result(timeout=1) == "ok"

@@ -465,7 +465,7 @@ def test_staging_guard_never_probes_scope_for_replaced_dispatch():
     no_read.assert_not_called()
 
 
-def test_staging_guard_rechecks_expiry_inside_lock_and_releases_it():
+def test_staging_guard_rechecks_expiry_at_controller_decision():
     from controller.queue_admission import QueueStagingAuthority
 
     pending = QueueDispatchRegistry()
@@ -473,10 +473,11 @@ def test_staging_guard_rechecks_expiry_inside_lock_and_releases_it():
     plan = Mock()
     guard = StagingQueueGuard(launch.command, launch.file, False, False, plan, 3, 10.0, "/final")
     with patch("controller.queue_admission.time.monotonic", side_effect=[8.0, 9.0, 10.0]),             patch("controller.queue_staging.has_custody", return_value=True) as custody:
-        acquire, release, current = Mock(return_value=True), Mock(), Mock()
-        result = guard.authorize("/stage", "folder", acquire, release, 4.0, current)
+        decisions, current = Mock(), Mock()
+        decisions.decide.side_effect = lambda decide, unavailable, wait: decide()
+        result = guard.authorize("/stage", "folder", decisions, 4.0, current)
     assert result is QueueStagingAuthority.EXPIRED
     custody.assert_called_once_with("/stage", "/final", "folder", plan.leaves)
-    acquire.assert_called_once_with(1.0)
-    release.assert_called_once_with()
+    decisions.decide.assert_called_once()
+    assert decisions.decide.call_args.args[1:] == (QueueStagingAuthority.WORK_LOCK_BUSY, 1.0)
     current.assert_not_called()

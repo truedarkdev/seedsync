@@ -384,3 +384,32 @@ def test_queue_and_stop_share_one_scan_decision_without_reserving_the_model(tmp_
                 assert pool.submit(command, Controller.Command.Action.QUEUE, target).result(timeout=1) == ["ok"]
             assert pool.submit(command, Controller.Command.Action.STOP, key).result(timeout=1) == ["ok"]
         assert controller.transfer_lifecycle.epoch(key) > controller.transfer_lifecycle.epoch(other)
+
+
+def test_foreign_folder_proof_cannot_authorize_a_replaced_queue(tmp_path):
+    from controller.controller_persist import FolderIntentWrite
+    from controller.folder_commands import FolderWriteAuthority
+    from controller.queue_admission import QueueStagingAuthority
+    from controller.queue_dispatch import FolderQueueAuthority
+    from controller.queue_dispatch_registry import PendingQueueDispatch
+
+    with _downloads(tmp_path) as controller:
+        controller.decisions.start()
+        registry = controller._Controller__pending_queues
+        key = ModelFile.build_file_id("peer", "one")
+        launch = PendingQueueDispatch(time.monotonic(), operation_sequence=registry.next_sequence(key))
+        assert registry.reserve(key, launch)
+        launch.folder_queue_authority = FolderQueueAuthority(
+            object(), "one", FolderIntentWrite(key, ("source", "root")), ([], []), False,
+        )
+        owner = controller._folder_command_writes().authority
+        observed = controller.process_wake_generation()
+        with ThreadPoolExecutor() as pool, patch.object(FolderWriteAuthority, "plan_current") as plan:
+            ready = pool.submit(owner.native_current, launch)
+            assert controller.wait_for_process_wake(observed, 1)
+            assert not ready.done()
+            replacement = PendingQueueDispatch(time.monotonic(), operation_sequence=registry.next_sequence(key))
+            assert registry.reserve(key, replacement)
+            controller.runtime_turn.run()
+            assert ready.result(timeout=1) is QueueStagingAuthority.CHANGED
+            plan.assert_not_called()

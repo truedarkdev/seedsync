@@ -11,7 +11,6 @@ from transfer import RcloneTransferError
 
 from . import startup_resume
 from .command import Command
-from .observed_lock import HOLD_LIMIT_NS
 from .persist_keys import marker_paths_for_pair
 from .placement_commands import ScopedOwnerOverlap
 from .queue_admission import QueueStagingAuthority, QueueSubmission
@@ -26,7 +25,7 @@ if TYPE_CHECKING:
     from .child_resume import ChildResumeOwner
     from .lftp_operation_owner import LftpOperationOwner
     from .move_reservations import MoveReservations
-    from .observed_lock import ObservedLock
+    from .owner_decisions import OwnerDecisions
     from .queue_dispatch import QueueLaunch, QueueTransport
     from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
     from .queue_readiness import QueueReadiness
@@ -67,7 +66,7 @@ class QueueStartup:
     moves: MoveReservations
     root_retries: RootMoveRetries
     operations: LftpOperationOwner
-    work_lock: ObservedLock
+    decisions: OwnerDecisions
     wake: Callable[[], None]
     logger: Logger
 
@@ -77,46 +76,48 @@ class QueueStartup:
     ) -> QueueStagingAuthority:
         if not proof.stage_is_current():
             return QueueStagingAuthority.CHANGED
-        lock = self.work_lock
-        if not lock.acquire(timeout=HOLD_LIMIT_NS / 1_000_000_000):
-            return QueueStagingAuthority.WORK_LOCK_BUSY
-        try:
-            file_id, name, pair = file.file_id, file.full_path, file.path_pair_id
-            if (self.operations.closing or not self.pending.owns(file_id, dispatch)
-                    or not self.readiness.staging_scope_clear(name, pair, file_id, (), own_dispatch=True)):
-                return QueueStagingAuthority.CHANGED
-            overlaps = ScopedOwnerOverlap(pair, (name,), include_unscoped=True)
-            with self.moves.lock:
-                moving = any(map(overlaps, self.moves.entries)) or \
-                    any(map(overlaps, self.root_retries.deferred))
-            if moving:
-                return QueueStagingAuthority.CHANGED
-            folders = self.readiness.folders()
-            stopped = marker_paths_for_pair(folders.persist.stopped_file_names, pair)
-            current = folders.request(
-                file, stopped, pending_completion=self.completion_owned(file_id),
-                scanner_authority=self.scan_authority,
-            )
-            if current is not None:
-                if proof.request.matches(current):
-                    # The exact exclusions and progress credit were bound to that
-                    # scan. Replan on replacement without walking the tree here.
-                    if self.readiness.builder.get_local_source_root(file_id) is not expected_local:
-                        return QueueStagingAuthority.SCAN_PENDING
-                    progress = dispatch.startup_folder_progress
-                    if (progress is not None and progress.stage_bytes + progress.final_bytes > 0
-                            and not dispatch.startup_folder_source_changed
-                            and expected_local is progress.local):
-                        dispatch.startup_folder_verified_progress = VerifiedSavedFolderProgress(
-                            current, progress.local, progress.stage_bytes, progress.final_bytes,
-                        )
-                        self.wake()
-                    return QueueStagingAuthority.CURRENT
-                if current.awaiting_scans(proof.request):
-                    return QueueStagingAuthority.SCAN_PENDING
+        return self.decisions.decide(
+            lambda: self._check_dispatch(expected_local, file, dispatch, proof), QueueStagingAuthority.WORK_LOCK_BUSY,
+        )
+
+    def _check_dispatch(
+            self, expected_local: SystemFile | None, file: ModelFile,
+            dispatch: PendingQueueDispatch, proof: SavedFolderProof,
+    ) -> QueueStagingAuthority:
+        file_id, name, pair = file.file_id, file.full_path, file.path_pair_id
+        if (self.operations.closing or not self.pending.owns(file_id, dispatch)
+                or not self.readiness.staging_scope_clear(name, pair, file_id, (), own_dispatch=True)):
             return QueueStagingAuthority.CHANGED
-        finally:
-            lock.release()
+        overlaps = ScopedOwnerOverlap(pair, (name,), include_unscoped=True)
+        with self.moves.lock:
+            moving = any(map(overlaps, self.moves.entries)) or \
+                any(map(overlaps, self.root_retries.deferred))
+        if moving:
+            return QueueStagingAuthority.CHANGED
+        folders = self.readiness.folders()
+        stopped = marker_paths_for_pair(folders.persist.stopped_file_names, pair)
+        current = folders.request(
+            file, stopped, pending_completion=self.completion_owned(file_id),
+            scanner_authority=self.scan_authority,
+        )
+        if current is not None:
+            if proof.request.matches(current):
+                # The exact exclusions and progress credit were bound to that
+                # scan. Replan on replacement without walking the tree here.
+                if self.readiness.builder.get_local_source_root(file_id) is not expected_local:
+                    return QueueStagingAuthority.SCAN_PENDING
+                progress = dispatch.startup_folder_progress
+                if (progress is not None and progress.stage_bytes + progress.final_bytes > 0
+                        and not dispatch.startup_folder_source_changed
+                        and expected_local is progress.local):
+                    dispatch.startup_folder_verified_progress = VerifiedSavedFolderProgress(
+                        current, progress.local, progress.stage_bytes, progress.final_bytes,
+                    )
+                    self.wake()
+                return QueueStagingAuthority.CURRENT
+            if current.awaiting_scans(proof.request):
+                return QueueStagingAuthority.SCAN_PENDING
+        return QueueStagingAuthority.CHANGED
 
     def proof(self, command: Command, file: ModelFile) -> SavedFolderProof | None:
         folders = self.readiness.folders()

@@ -17,7 +17,6 @@ from .command_reply import CommandReject, CommandReply
 from .queue_command import QueueReplies
 from .folder_write_lifecycle import FolderWriteKind, FolderWriteResult
 from .controller_persist import FolderIntentWrite
-from .observed_lock import HOLD_LIMIT_NS
 from .queue_admission import QueueStageRoute, QueueStagingAuthority
 from .queue_dispatch import FOLDER_WRITE_FAILED as _FOLDER_WRITE_FAILED, QueueLaunch as _QueueLaunch
 from .stop_command import StopLaunch, StopRoute
@@ -40,6 +39,7 @@ if TYPE_CHECKING:
     from .pair_work import PairWork
     from .lftp_operation_owner import LftpOperationOwner
     from .observed_lock import ObservedLock
+    from .owner_decisions import OwnerDecisions
     from .queue_admission import StagingPlan
     from .queue_trace import QueueTrace
     from .queue_dispatch import FolderQueueAuthority
@@ -89,7 +89,7 @@ class FolderWriteAuthority:
     attempts: NativeChildRecovery
     folders: Callable[[], FolderResumeStore]
     operations: LftpOperationOwner
-    work_lock: ObservedLock
+    decisions: OwnerDecisions
     local_proof: QueueLocalProof
     exclusions: Callable[..., str | list]
     staging_plan: Callable[[ModelFile], StagingPlan]
@@ -135,21 +135,20 @@ class FolderWriteAuthority:
         authority = dispatch.folder_queue_authority
         if authority is None:
             return QueueStagingAuthority.CURRENT
-        # Recheck filesystem custody on the worker before taking the work
-        # lock. These bytes cannot approve a launch or replace its plan check.
+        # Storage proof stays on the worker. Only the owner may approve its
+        # current source, exact pending dispatch and transfer plan.
         proof, dispatch.resume_proof = dispatch.resume_proof, None
         progress = proof.current(dispatch) if proof is not None else None
-        lock = self.work_lock
-        if not lock.acquire(timeout=HOLD_LIMIT_NS / 1_000_000_000):
-            return QueueStagingAuthority.WORK_LOCK_BUSY
-        try:
-            if self.operations.closing or not self.plan_current(authority):
+
+        def check() -> QueueStagingAuthority:
+            if (self.operations.closing or dispatch.folder_queue_authority is not authority
+                    or not self.pending.owns(authority.edit.file_id, dispatch) or not self.plan_current(authority)):
                 return QueueStagingAuthority.CHANGED
             if progress is not None:
                 dispatch.startup_folder_progress = progress
             return QueueStagingAuthority.CURRENT
-        finally:
-            lock.release()
+
+        return self.decisions.decide(check, QueueStagingAuthority.WORK_LOCK_BUSY)
 
 
 class NativeDirectoryReply(Protocol):

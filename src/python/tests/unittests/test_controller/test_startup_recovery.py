@@ -401,12 +401,16 @@ def test_saved_folder_replans_if_local_source_changes_before_engine_handoff(save
     engine.queue.return_value = True
     current = QueueStartup.native_current
     decisions = []
+    controller.decisions.start()
 
     def authorize(self, local, *args):
         if not decisions:
             assert local is not None
-            with self.work_lock:
+            def replace_source():
                 self.readiness.builder.set_local_files([])
+                return True
+
+            assert self.decisions.decide(replace_source, False)
         result = current(self, local, *args)
         decisions.append(result)
         return result
@@ -431,7 +435,7 @@ def test_saved_folder_replans_if_local_source_changes_before_engine_handoff(save
     assert engine.queue.call_count == 1
 
 
-def test_saved_folder_admission_gets_one_turn_before_render_reclaims_work_lock(saved_pairs, monkeypatch):
+def test_saved_folder_admission_gets_one_turn_before_wide_render(saved_pairs, monkeypatch):
     from threading import Event
     from controller.queue_startup import QueueStartup
 
@@ -443,6 +447,7 @@ def test_saved_folder_admission_gets_one_turn_before_render_reclaims_work_lock(s
     wave = SimpleNamespace(drain=SimpleNamespace(local=None, remote=SimpleNamespace(failed=False)))
     updater._recover_startup(wave, {"first", "second"}, None, controller._Controller__model_builder)
     issued, release = Event(), Event()
+    controller.decisions.start()
     current, render = QueueStartup.native_current, updater._update_once
     overlaps = []
 
