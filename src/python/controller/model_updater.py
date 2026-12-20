@@ -1291,8 +1291,7 @@ class ModelUpdater:
 
     def _capture_poll_scope(self, state: LftpStatusState) -> PollScope:
         controller = self._controller
-        with controller._Controller__model_lock:
-            epoch = getattr(controller, "_Controller__progress_publication_epoch", 0)
+        epoch = getattr(controller, "_Controller__progress_publication_epoch", 0)
         return PollScope.capture(epoch, state.known_rows(epoch),
                                  controller._Controller__active_downloading_file_names,
                                  controller._Controller__prev_downloading_file_names)
@@ -1326,12 +1325,11 @@ class ModelUpdater:
                 observation = observation._replace(finished_at=datetime.now())
 
         # Native status consumption may settle an operation. Bind retry to the epoch after that handoff.
-        with controller._Controller__model_lock if observation.settled else nullcontext():
-            intake = status_state.consume(
-                observation, scope.epoch,
-                current_epoch=getattr(controller, "_Controller__progress_publication_epoch", 0),
-                is_stopped=getattr(controller, "_Controller__is_explicitly_stopped", None),
-            )
+        intake = status_state.consume(
+            observation, scope.epoch,
+            current_epoch=getattr(controller, "_Controller__progress_publication_epoch", 0),
+            is_stopped=getattr(controller, "_Controller__is_explicitly_stopped", None),
+        )
         if intake.observation.kind == "healthy":
             # A Remote replacement changes the admitted source reference even if the rendered root matches.
             self.__healthy_mirror_sources = healthy_mirror_sources(
@@ -1386,7 +1384,9 @@ class ModelUpdater:
             ProgressPoll(intake, state, scope.epoch, membership.index,
                          filtered, scope.prior, self.__healthy_mirror_sources),
             ProgressAuthority(
-                current_model=lambda: controller._Controller__model is model,
+                current_model=lambda: controller._Controller__model is model and getattr(
+                    getattr(controller, "_transfer_settings", None), "awaiting_invalidation", False,
+                ) is not True,
                 read_epoch=lambda default: getattr(controller, "_Controller__progress_publication_epoch", default),
                 root_epoch=lambda file_id: read_lifecycle_epochs(controller).get(file_id, 0),
                 stopped=getattr(controller, "_Controller__is_explicitly_stopped", lambda name, pair: False),

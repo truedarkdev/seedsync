@@ -1321,6 +1321,21 @@ class Model:
         ):
             self.__active.discard(file_id)
 
+    def expire_transfer_rates(self, lifecycle_epoch: Callable[[str], int]) -> None:
+        """Settings invalidate a poll, not the measured bytes of a continuing job."""
+        for key, active in self.__active.snapshot().items():
+            file = self.__files_by_id.get(key)
+            if (file is None or file.explicitly_stopped or file.state != ModelFile.State.DOWNLOADING
+                    or active.job is None or active.job != self.__published_file_job_identities.get(key)
+                    or active.epoch != lifecycle_epoch(key)):
+                self.__active.discard(key)
+            else:
+                value = active.counters
+                if value.downloading_speed is None and value.eta is None:
+                    continue
+                self.__active.refresh(key, ActiveProgressOverlay(value.download_progress, value.transferred_size, None, None))
+            self.__publish_overlay_change(key, file, caller="expire_transfer_rates")
+
     def clear_active_progress_overlays(
             self, *, publication_context: Optional[dict[str, object]] = None,
             publication_file_id: Optional[str] = None,

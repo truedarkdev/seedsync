@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import AbstractContextManager, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
@@ -39,7 +39,7 @@ class StatusPollDiagnostics:
 
 @dataclass(frozen=True)
 class StatusPublicationFence:
-    lock: Callable[[], AbstractContextManager]
+    consume_change: Callable[[], bool]
     epoch: Callable[[], int]
 
 
@@ -86,6 +86,7 @@ class TransferStatusRuntime:
         return statuses, healthy
 
     def poll_snapshot(self) -> tuple[list[TransferStatus], bool] | None:
+        self._publication.consume_change()
         state, trace = self._state(), self._diagnostics.trace()
         asynchronous = self._transport.uses_executor()
         if asynchronous:
@@ -101,9 +102,8 @@ class TransferStatusRuntime:
             trace.correlation = correlation = command_correlation = observe = None
         poll = partial(poll_lftp_status, backend, private_census=asynchronous,
                        command_correlation=command_correlation, observe=observe)
+        epoch = self._publication.epoch()
         if asynchronous:
-            with self._publication.lock():
-                epoch = self._publication.epoch()
             if not self._transport.submit(poll, (epoch, correlation)):
                 trace.correlation = None
             return None
@@ -113,7 +113,9 @@ class TransferStatusRuntime:
         except Exception:
             trace.correlation = None
             raise
-        state.latest = StatusReceipt(result.statuses, self._publication.epoch(), correlation,
+        if self._publication.consume_change() or epoch != self._publication.epoch():
+            return None
+        state.latest = StatusReceipt(result.statuses, epoch, correlation,
                                      complete=result.complete, exits=result.exits if result.complete and result.healthy else ())
         return self._publish(result.statuses, result.healthy, correlation)
 
@@ -121,20 +123,21 @@ class TransferStatusRuntime:
             self, owner: LftpOperationOwner, state: LftpStatusState, trace: PollTrace,
     ) -> tuple[list[TransferStatus], bool] | None:
         completed = owner.completed_status()
-        if completed is None:
+        if self._publication.consume_change() or completed is None:
             return None
         result = completed.read()
+        if self._publication.consume_change():
+            return None
         correlation = completed.correlation
-        with self._publication.lock():
-            epoch = self._publication.epoch()
-            disposition = owner.take_status(completed, epoch)
-            if disposition == "retired":
-                return None
-            if disposition == "accepted" and not isinstance(result, Exception):
-                census = state.accept_native(result, epoch, correlation)
-            else:
-                state.retire()
-                self._listeners.discard_child_receipts()
+        epoch = self._publication.epoch()
+        disposition = owner.take_status(completed, epoch)
+        if disposition == "retired":
+            return None
+        if disposition == "accepted" and not isinstance(result, Exception):
+            census = state.accept_native(result, epoch, correlation)
+        else:
+            state.retire()
+            self._listeners.discard_child_receipts()
         if disposition == "epoch_rejected":
             self._publish([], False, correlation, disposition)
             trace.correlation = None

@@ -269,3 +269,66 @@ def test_stop_blocks_a_late_history_result(tmp_path):
         assert key in controller._Controller__persist.stopped_file_names
         assert key not in controller._Controller__persist.final_move_succeeded_file_names
         assert (tmp_path / "one" / "final" / "placed.bin").read_bytes() == b"already placed"
+
+
+def test_settings_request_revokes_a_pending_poll_without_mutating_the_model_from_the_web_thread(tmp_path):
+    from model import ActiveProgressOverlay
+
+    with _downloads(tmp_path) as controller:
+        model = controller._Controller__model
+        key = ModelFile.build_file_id("peer", "one")
+        file = model.get_file(key)
+        file.state = ModelFile.State.DOWNLOADING
+        file.remote_size = 100
+        file.is_stoppable = True
+        file.download_progress = file.transferred_size = 10
+        model.update_file(file)
+        model.publish_active_lftp_root_counters(
+            {key: ActiveProgressOverlay(45, 45, 5, 11)}, {key: (1, "mirror")},
+            lambda _: True, lambda _: 0,
+        )
+        before = model.downloads
+        assert model.active_progress_overlay(key) is not None
+        with ThreadPoolExecutor(max_workers=1) as pool, controller._Controller__model_lock:
+            pool.submit(controller.request_lftp_reconfigure).result(timeout=1)
+            assert controller._transfer_settings.requested
+            assert model.downloads is before
+            assert not controller._lftp_status.idle_authoritative
+        controller._get_lftp_status_snapshot()
+        assert model.active_progress_overlay(key) == ActiveProgressOverlay(45, 45, None, None)
+        assert model.downloads is not before
+        visible = model.downloads.scope("one").get(key).record()
+        assert (visible["transferred_size"], visible["download_progress"]) == (45, 45)
+        assert (visible["downloading_speed"], visible["eta"]) == (None, None)
+        model.publish_active_lftp_root_counters(
+            {key: ActiveProgressOverlay(27, 27, 8, 9)}, {key: (1, "mirror")},
+            lambda _: True, lambda _: 0,
+        )
+        assert model.active_progress_overlay(key) == ActiveProgressOverlay(45, 45, 8, 9)
+        model.expire_transfer_rates(lambda _: 1)
+        assert model.active_progress_overlay(key) is None
+
+
+def test_synchronous_poll_started_before_a_settings_change_cannot_publish_its_result(tmp_path):
+    with _downloads(tmp_path) as controller:
+        entered, release = Event(), Event()
+
+        def slow():
+            entered.set()
+            assert release.wait(5)
+            return [_status(1, "one", 42)]
+
+        backend = controller._Controller__lftp
+        backend.status.side_effect = slow
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(controller._get_lftp_status_snapshot)
+            try:
+                assert entered.wait(1)
+                controller.request_lftp_reconfigure()
+            finally:
+                release.set()
+            assert result.result(timeout=2) is None
+        assert controller._lftp_status.latest is None
+        backend.status.side_effect = None
+        backend.status.return_value = fresh = [_status(2, "one", 4)]
+        assert controller._get_lftp_status_snapshot() == (fresh, True)

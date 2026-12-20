@@ -22,6 +22,26 @@ class TransferSettings:
         self.lock = Lock()
         self.requested = False
         self.exclude_patterns = exclude_patterns
+        self._revision = self._accepted = 0
+
+    def changed(self) -> None:
+        """Signal a new configuration. Retrying an existing apply is a separate operation."""
+        with self.lock:
+            self._revision += 1
+            self.requested = True
+
+    @property
+    def awaiting_invalidation(self) -> bool:
+        return self._accepted != self._revision
+
+    def take_invalidation(self) -> bool:
+        # Only the controller acknowledges revisions. A request racing this
+        # read remains visible at the next boundary.
+        current = self._revision
+        if current == self._accepted:
+            return False
+        self._accepted = current
+        return True
 
     def request(self) -> None:
         with self.lock:

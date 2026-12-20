@@ -905,7 +905,8 @@ class Controller:
             ),
             lambda: self._lftp_status,
             StatusPublicationFence(
-                lambda: self.__model_lock, lambda: getattr(self, "_Controller__progress_publication_epoch", 0),
+                partial(Controller.__consume_settings_change, self),
+                lambda: getattr(self, "_Controller__progress_publication_epoch", 0),
             ),
             CensusListeners(
                 lambda: self.__child_resumes.clear(), observe_children,
@@ -1176,13 +1177,18 @@ class Controller:
         )
 
     def request_lftp_reconfigure(self):
-        with self.__model_lock:
-            self.__model.clear_active_progress_overlays()
-            self.__invalidate_transfer_status_locked()
-        self._transfer_settings.request()
-        self._poll_trace.correlation = None
+        self._transfer_settings.changed()
         self._lftp_status.refresh_at()
         self.wake_process()
+
+    def __consume_settings_change(self) -> bool:
+        """The runtime thread owns poll retirement and model changes."""
+        if not self._transfer_settings.take_invalidation():
+            return False
+        self.__invalidate_transfer_status_locked()
+        self.__model.expire_transfer_rates(self.transfer_lifecycle.epoch)
+        self._lftp_status.refresh_at()
+        return True
 
     @cached_property
     def placement_continuity(self) -> PlacementContinuity:
@@ -1278,6 +1284,7 @@ class Controller:
             return True
 
         def observe_workers() -> None:
+            self.__consume_settings_change()
             self._shutdown.observe_workers(WorkerHealth(
                 self.__lftp, self.__active_scan_process, self.__local_scan_process,
                 self.__remote_scan_process, self.__mp_logger,
