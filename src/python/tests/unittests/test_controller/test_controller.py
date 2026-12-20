@@ -1131,7 +1131,7 @@ class TestController(unittest.TestCase):
                 builder.reset_mock()
                 builder.get_remote_source_root.return_value = source
                 dispatch = PendingQueueDispatch(0.0, name, pair_id, True, registry.next_sequence(file_id))
-                dispatch.startup_folder_progress = FolderResumeProgress(source, "source", 31, None, 0)
+                dispatch.startup_folder_progress = FolderResumeProgress(source, "source", 31, None, 0, counted_stage_bytes=17)
                 registry.admit(file_id, dispatch)
                 native = Future()
                 if boundary != "incomplete":
@@ -1151,7 +1151,7 @@ class TestController(unittest.TestCase):
                 self.assertIsNone(registry.get(file_id))
                 if boundary == "accepted":
                     builder.set_startup_folder_progress.assert_called_once_with(
-                        file_id, source, "source", 31, queued_final_bytes=0,
+                        file_id, source, "source", 31, counted_stage_bytes=17, queued_final_bytes=0,
                     )
                     builder.confirm_startup_folder_progress.assert_called_once_with(file_id, mirror)
                     self.assertIsNone(dispatch.startup_folder_progress)
@@ -1198,7 +1198,7 @@ class TestController(unittest.TestCase):
                 self.assertNotIn(file_id, registry)
                 if running:
                     builder.set_startup_folder_progress.assert_called_once_with(
-                        file_id, source, "source", 31, queued_final_bytes=0,
+                        file_id, source, "source", 31, counted_stage_bytes=0, queued_final_bytes=0,
                     )
                     builder.confirm_startup_folder_progress.assert_called_once_with(file_id, status)
                     self.assertIsNone(dispatch.startup_folder_progress)
