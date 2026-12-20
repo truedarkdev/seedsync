@@ -10,7 +10,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
-from typing import TYPE_CHECKING, Callable, ContextManager, Optional, Protocol
+from typing import TYPE_CHECKING, Callable, Optional, Protocol
 
 from transfer.observation import requires_census
 from model import ModelFile
@@ -51,18 +51,16 @@ if TYPE_CHECKING:
     from .storage_geometry import MountRoots
 
 
-def clear_owned_floor(progress, model, model_lock, file_id: str, *, invalidate: bool = False) -> None:
+def clear_owned_floor(
+        progress: PendingCompletionProgress, model: Model | None, file_id: str, *, invalidate: bool = False,
+) -> None:
     expected_identity = progress.clear(file_id, invalidate=invalidate)
     if expected_identity is None:
         return
     clear_provenance = getattr(model, "clear_published_file_job_identity_if_matches", None)
     if callable(clear_provenance):
         try:
-            if model_lock is not None and callable(getattr(model_lock, "__enter__", None)):
-                with model_lock:
-                    clear_provenance(file_id, expected_identity)
-            else:
-                clear_provenance(file_id, expected_identity)
+            clear_provenance(file_id, expected_identity)
         except (AttributeError, TypeError):
             pass
 
@@ -96,7 +94,6 @@ class CommandCompletions:
     retries: RootMoveRetries
     builder: ModelBuilder
     model: Model
-    model_lock: ContextManager[object] | None
     paths: PlacementPaths
     starts: DownloadStartLifecycle
     visibility: FinalMoveVisibility
@@ -193,7 +190,7 @@ class CommandCompletions:
         while ancestor_path and ancestor_path != file_path:
             ancestor_id = ModelFile.build_file_id(ancestor_path, path_pair_id)
             if self.progress.record(ancestor_id).has_ancestor_context:
-                clear_owned_floor(self.progress, self.model, self.model_lock, ancestor_id, invalidate=True)
+                clear_owned_floor(self.progress, self.model, ancestor_id, invalidate=True)
                 invalidated += 1
             file_path, ancestor_path = ancestor_path, os.path.dirname(ancestor_path)
         return invalidated
@@ -206,7 +203,7 @@ class CommandCompletions:
         # Floors are generic retired-job lifecycle state.  The updater reads
         # any paired publication identity before clearing Model provenance, so
         # a later job's Model-owned overlay cannot be removed by this reset.
-        clear_owned_floor(self.progress, self.model, self.model_lock, file_id)
+        clear_owned_floor(self.progress, self.model, file_id)
 
     def clear_absent_resume_binding(
             self, file_id: str, file_name: str, path_pair_id: Optional[str],

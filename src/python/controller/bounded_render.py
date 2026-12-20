@@ -162,7 +162,7 @@ class OrdinaryLocalAdditionRender:
             return None
         pair = cut.file.path_pair_id
         file_id = cut.file_id
-        with controller._Controller__model_lock, ExitStack() as scans:
+        with ExitStack() as scans:
             for side in ("local", "remote"):
                 scanner = getattr(controller, f"_Controller__{side}_scan_process")
                 if not isinstance(scanner, ScannerProcess):

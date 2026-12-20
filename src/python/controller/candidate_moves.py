@@ -41,7 +41,7 @@ from .staging_leaf_proof import verified_final_folder
 from .automatic_placement import (
     _AutomaticMoveBoundary, _pending_regular_proof_current, move_publication_binding,
 )
-from .update_timing import _ModelFinalizationBreadcrumbSpan, _ModelUpdateTimedModelLock
+from .update_timing import _ModelFinalizationBreadcrumbSpan
 
 from .candidate_publication import CandidatePublication, clear_floor
 from .pending_observation import PendingObservation
@@ -87,10 +87,6 @@ class CandidateMoves:
             new_model, pending_completions.snapshot().file_ids - retirement_recovery_ids,
             candidate.allows, resolve_folder,
         ) if new_model is not model else set()
-        self.lock = _ModelUpdateTimedModelLock(
-            controller._Controller__model_lock, candidate.diagnostics,
-            controller, candidate.transfer.observations.correlation,
-        )
         self.move_from_staging = move_from_staging = getattr(controller, "_Controller__move_from_staging", None)
         stage = getattr(controller, "stage_execution", None)
         self.automatic_move = stage.move_automatic if isinstance(stage, StageExecution) else None
@@ -310,7 +306,7 @@ class CandidateMoves:
                 except Exception:
                     pass
             boundary = _AutomaticMoveBoundary(
-                self.trace, self.controller, self.lock, file,
+                self.trace, self.controller, None, file,
                 self.candidate.transfer.observations.correlation,
                 require_pending_regular=require_pending_regular,
                 native_only=route is CompletionRoute.PEER,
@@ -387,11 +383,8 @@ class CandidateMoves:
             published = model.published_file(key)
             binding = move_publication_binding(self.controller, key, pair)
 
-            def read(name: str, pair_id: str | None, size: int, mtime: int | None) -> bool | None:
-                return self.lock.run_unlocked(partial(confirm, name, pair_id, size, mtime))
-
             result = self.attempts.existing_final(
-                file, self.candidate.local_source, read, retirement_known=not self.unknown, recovering=True,
+                file, self.candidate.local_source, confirm, retirement_known=not self.unknown, recovering=True,
             )
             return result, (published is model.published_file(key)
                             and binding == move_publication_binding(self.controller, key, pair))

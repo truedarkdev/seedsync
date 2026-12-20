@@ -1,6 +1,5 @@
 """Queue observers are optional and cannot own the request outcome."""
 
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -26,7 +25,7 @@ def test_retained_dispatch_is_not_reported_as_retired():
     pending = {"retained": object()}
     events = QueueTelemetry(lambda: None, None, lambda: pending, Mock())
     with patch.object(events, "lifecycle") as recorder:
-        observer = QueueRecoveryObservation(lambda: True, lambda: pending, lambda: model, nullcontext, recorder)
+        observer = QueueRecoveryObservation(lambda: True, lambda: pending, lambda: model, recorder)
         observer.after_render([("retained", 1), ("released", 2)])
         recorder.assert_called_once_with("released", 2)
         assert recorder.return_value.call_args.args[0] == "root_default"

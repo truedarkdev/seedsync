@@ -149,7 +149,6 @@ class QueueRecoveryObservation:
     enabled: Callable[[], bool]
     pending: Callable[[], Mapping[str, PendingQueueDispatch]]
     model: Callable[[], Model]
-    lock: Callable[[], AbstractContextManager]
     recorder: Callable[[str, int], Callable[[str, dict[str, object]], None] | None]
 
     def before_render(self) -> list[tuple[str, int]]:
@@ -162,10 +161,9 @@ class QueueRecoveryObservation:
             )
             if not candidates:
                 return []
-            with self.lock():
-                model = self.model()
-                return [(file_id, sequence) for file_id, sequence in candidates
-                        if getattr(model.get_file(file_id), "file_id", None) == file_id]
+            model = self.model()
+            return [(file_id, sequence) for file_id, sequence in candidates
+                    if getattr(model.get_file(file_id), "file_id", None) == file_id]
         except Exception:
             return []
 
@@ -175,19 +173,18 @@ class QueueRecoveryObservation:
         incomplete, retired = [], []
         try:
             pending = self.pending()
-            with self.lock():
-                model = self.model()
-                for file_id, sequence in roots:
-                    if file_id in pending:
-                        continue
-                    file = model.get_file(file_id)
-                    state = getattr(getattr(file, "state", None), "name", None)
-                    if state == "DOWNLOADING":
-                        continue
-                    if state == "DEFAULT" and getattr(file, "complete_local_coverage", None) is False:
-                        incomplete.append((file_id, sequence))
-                    else:
-                        retired.append((file_id, sequence))
+            model = self.model()
+            for file_id, sequence in roots:
+                if file_id in pending:
+                    continue
+                file = model.get_file(file_id)
+                state = getattr(getattr(file, "state", None), "name", None)
+                if state == "DOWNLOADING":
+                    continue
+                if state == "DEFAULT" and getattr(file, "complete_local_coverage", None) is False:
+                    incomplete.append((file_id, sequence))
+                else:
+                    retired.append((file_id, sequence))
         except Exception:
             return
         self._emit(incomplete, "root_default", {
@@ -208,7 +205,6 @@ class QueueRecoveryObservation:
 class PeriodicMemoryObservation:
     memory: Callable[[], ControllerMemoryMonitor]
     collector: Callable[[], PerformanceDiagnosticsCollector | None]
-    model_lock: Callable[[], ObservationLock]
     model: Callable[[], Model]
     persist: Callable[[], ControllerPersist]
     path_pairs: Callable[[], Sized]
@@ -219,17 +215,19 @@ class PeriodicMemoryObservation:
     def sample(self) -> None:
         @cache
         def gauges() -> dict[str, int]:
-            def capture() -> dict[str, int]:
-                model = self.model()
-                return {
-                    "model_root_count": model.file_count, "model_tree_file_count": model.tree_file_count,
-                    "model_listener_count": model.listener_count,
-                }
-            return {
-                **(try_observe(self.model_lock(), capture) or {}), "path_pair_count": len(self.path_pairs()),
+            result = {
+                "path_pair_count": len(self.path_pairs()),
                 "active_download_count": len(self.downloads()), "active_extract_count": len(self.extracts()),
                 "active_command_count": len(self.commands()),
             }
+            try:
+                model = self.model()
+                result.update(model_root_count=model.file_count, model_tree_file_count=model.tree_file_count,
+                              model_listener_count=model.listener_count)
+            except Exception:
+                # A failed model probe must not hide independent runtime counts.
+                pass
+            return result
 
         def memory_counts() -> tuple[int, ...] | None:
             current = gauges()

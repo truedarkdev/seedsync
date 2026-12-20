@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Callable, ContextManager, Mapping, Optional, Protocol
+from typing import TYPE_CHECKING, Callable, Mapping, Optional, Protocol
 
 from model import ModelError, ModelFile
 from common.exclude_patterns import partition_transfer_exclusions
@@ -356,7 +356,6 @@ class FolderResumeStore:
     persist: ControllerPersist
     model: Model
     builder: ModelBuilder
-    model_lock: ContextManager[object]
     writes: FolderWrites | None
     paths: PlacementPaths
     config: Config.Lftp
@@ -404,10 +403,8 @@ class FolderResumeStore:
 
     def clear_presentation(self, file_id: str) -> None:
         self.builder.clear_startup_folder_progress(file_id)
-        # Do not acquire another shared lock for ordinary transfers or Stop.
         if self.model.has_startup_folder_queue(file_id) is True:
-            with self.model_lock:
-                self.model.retire_startup_folder_queue(file_id)
+            self.model.retire_startup_folder_queue(file_id)
 
     def cancel(self, file: ModelFile) -> bool:
         prior = self.for_file(file)

@@ -1306,7 +1306,7 @@ class Controller:
                 lambda: _breadcrumb_effectively_enabled(
                     getattr(self.__context, "breadcrumb_trace", None), QUEUE_LIFECYCLE_CATEGORY, "info",
                 ),
-                lambda: self.__pending_queues, lambda: self.__model, lambda: self.__model_lock,
+                lambda: self.__pending_queues, lambda: self.__model,
                 self.queue_events.lifecycle,
             ),
             self.__startup_recovery_owners.take_handoff,
@@ -1391,7 +1391,7 @@ class Controller:
     @cached_property
     def scan_authority(self) -> ScanAuthorityState:
         return ScanAuthorityState(
-            lambda: self.__model_lock, lambda: self.__model,
+            lambda: self.__model,
             intents=lambda: getattr(self, "_Controller__deferred_queue_intents", {}),
             observations=QueueScanObservations(
                 lambda: self.queue_events.handoff_enabled(), lambda: self.queue_http_wait_trace_enabled(),
@@ -1785,7 +1785,7 @@ class Controller:
         updater = getattr(self, "_Controller__updater", None)
         return CommandCompletions(
             self.__persist, self._pending_completions, self.__pending_completion_progress, self._root_retries,
-            self.__model_builder, self.__model, getattr(self, "_Controller__model_lock", None), self._placement_paths,
+            self.__model_builder, self.__model, self._placement_paths,
             self.download_starts, self._final_moves, self.__local_scan_process, updater, isinstance(updater, ModelUpdater),
             getattr(self, "_Controller__progressive_joint_mode", False), self.__MAX_MOVE_FAILURES, self.logger,
             CompletionPublication(
@@ -1868,7 +1868,7 @@ class Controller:
 
     def _folder_resume(self) -> FolderResumeStore:
         return FolderResumeStore(
-            self.__persist, self.__model, self.__model_builder, self.__model_lock,
+            self.__persist, self.__model, self.__model_builder,
             getattr(self, "_Controller__folder_writes", None), self._placement_paths, self.__context.config.lftp,
             requires_census(self.__lftp), self._transfer_settings.exclude_patterns, self._path_pair_refresh,
             self.transfer_lifecycle.epochs,
@@ -2191,7 +2191,7 @@ class Controller:
     def periodic_memory(self) -> PeriodicMemoryObservation:
         return PeriodicMemoryObservation(
             lambda: self.__memory_monitor, lambda: getattr(self.__context, "performance_diagnostics", None),
-            lambda: self.__model_lock, lambda: self.__model, lambda: self.__persist, lambda: self.__path_pairs_by_id,
+            lambda: self.__model, lambda: self.__persist, lambda: self.__path_pairs_by_id,
             lambda: self.__active_downloading_file_names, lambda: self.__active_extracting_file_names,
             lambda: self.__command_processes,
         )

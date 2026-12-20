@@ -31,7 +31,7 @@ from .command_completion import clear_owned_floor
 from .model_builder import ModelBuilder, _AuthoritativePairBuild
 
 from . import update_timing
-from .update_timing import _ModelFinalizationBreadcrumbSpan, _ModelUpdateTimedModelLock
+from .update_timing import _ModelFinalizationBreadcrumbSpan
 
 from .update_scans import FolderPublication, UpdateScans
 from .transfer_update import TransferUpdate
@@ -108,7 +108,7 @@ def clear_floor(
     """Consume the exact floor, optionally fencing later old-model counter seeding."""
     clear_owned_floor(
         controller._Controller__pending_completion_progress, getattr(controller, "_Controller__model", None),
-        getattr(controller, "_Controller__model_lock", None), file_id, invalidate=invalidate,
+        file_id, invalidate=invalidate,
     )
 
 
@@ -217,8 +217,7 @@ class CandidatePublication:
                     )
                     if effective_observation is not None:
                         try:
-                            with controller._Controller__model_lock:
-                                before = effective_observation.live_snapshot(controller._Controller__model)
+                            before = effective_observation.live_snapshot(controller._Controller__model)
                             effective_observation.built(new_model, before, scan_wave.drain.local, scan_wave.drain.remote)
                         except Exception:
                             effective_observation.incomplete("terminal_effective_build")
@@ -313,9 +312,7 @@ class CandidatePublication:
                 fallback = _CandidateLifecycleFallback(
                     self.model_builder, pair_build, self.choice.pair.commit, self.fallback,
                 )
-            with fallback, _ModelUpdateTimedModelLock(
-                    self.folders.controller._Controller__model_lock, self.diagnostics, self.folders.controller, self.transfer.observations.correlation,
-            ), _ModelFinalizationBreadcrumbSpan(
+            with fallback, _ModelFinalizationBreadcrumbSpan(
                     self.folders.controller, phase, self.transfer.observations.correlation,
             ), _ModelUpdateDurationSpan(self.diagnostics, duration):
                 with _ModelUpdateDurationSpan(self.diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_OVERLAY_CLEAR):

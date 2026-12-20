@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -52,13 +52,13 @@ class QueueScanObservations:
 
 class ScanAuthorityState:
     def __init__(
-            self, lock: Callable[[], AbstractContextManager], model: Callable[[], Model], *,
+            self, model: Callable[[], Model], *,
             intents: Callable[[], Mapping], observations: QueueScanObservations,
     ) -> None:
         self._coverage: tuple[set[PairId], set[PairId]] = set(), set()
         self.tokens: dict[str, dict[PairId, ScanToken]] = {"local": {}, "remote": {}}
         self.snapshot: dict[str, object] = dict(_INITIAL_PUBLICATION)
-        self._lock, self._model, self._intents, self._observations = lock, model, intents, observations
+        self._model, self._intents, self._observations = model, intents, observations
 
     @property
     def local(self) -> set[PairId]:
@@ -99,13 +99,12 @@ class ScanAuthorityState:
         return value if type(value) is int else 0
 
     def publish(self, snapshot: dict[str, object]) -> dict[str, object]:
-        with self._lock():
-            prior = self.snapshot
-            self.snapshot = stamp_scan_authority_snapshot(
-                snapshot, self.publication_id, prior, getattr(self._model(), "version", None),
-                retain_model_version=True,
-            )
-            return dict(self.snapshot)
+        prior = self.snapshot
+        self.snapshot = stamp_scan_authority_snapshot(
+            snapshot, self.publication_id, prior, getattr(self._model(), "version", None),
+            retain_model_version=True,
+        )
+        return dict(self.snapshot)
 
     def record_tokens(self, local: object | None, remote: object | None) -> None:
         from .queue_intake import admit_scan

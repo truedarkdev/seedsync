@@ -39,7 +39,7 @@ from .progress_observation import (
 from .scan_drain import (
     _current_scan_session_token,
 )
-from .update_timing import _ModelFinalizationBreadcrumbSpan, _ModelUpdateTimedModelLock
+from .update_timing import _ModelFinalizationBreadcrumbSpan
 
 from dataclasses import dataclass
 from .active_delta import DeltaResult
@@ -115,84 +115,83 @@ class ProgressiveRoots:
             **partial_diagnostic_kwargs,
         )
 
-        with controller._Controller__model_lock:
-            local_evidence, remote_evidence = scan_wave.intake.local.accumulator, scan_wave.intake.remote.accumulator
-            if after_full_build and (
-                    local_evidence is None or local_evidence is not folders.local_scans()
-                    or local_evidence.session_token != _current_scan_session_token(controller, "local")
-                    or remote_evidence is None
-                    or remote_evidence.session_token != _current_scan_session_token(controller, "remote")
-            ):
-                return
-            publication = StructuralRootInstall(model)
-            partial_file_ids = selected_root_membership(partial_model, delta_file_ids)
-            model_file_ids = selected_root_membership(model, delta_file_ids)
+        local_evidence, remote_evidence = scan_wave.intake.local.accumulator, scan_wave.intake.remote.accumulator
+        if after_full_build and (
+                local_evidence is None or local_evidence is not folders.local_scans()
+                or local_evidence.session_token != _current_scan_session_token(controller, "local")
+                or remote_evidence is None
+                or remote_evidence.session_token != _current_scan_session_token(controller, "remote")
+        ):
+            return
+        publication = StructuralRootInstall(model)
+        partial_file_ids = selected_root_membership(partial_model, delta_file_ids)
+        model_file_ids = selected_root_membership(model, delta_file_ids)
 
-            def apply_progressive_delta() -> None:
-                for file_id in delta_file_ids:
-                    # ``Model.get_file`` retains unique bare-name lookup
-                    # compatibility for legacy callers.  A progressive
-                    # delta is canonical path-pair authority, though: it
-                    # may only update the exact root it selected.  Let
-                    # the ordinary full reconciliation own any partial
-                    # candidate that cannot prove that identity.
-                    if file_id not in partial_file_ids:
-                        self.eligible = False
-                        model_builder.request_rebuild()
-                        continue
-                    try:
-                        new_file = partial_model.get_file(file_id)
-                    except ModelError:
-                        # Partial authority may add or update roots, never
-                        # prove their absence. Final reconciliation owns
-                        # removals and marker pruning.
-                        continue
-                    if new_file.file_id != file_id:
-                        self.eligible = False
-                        model_builder.request_rebuild()
-                        continue
-                    # Presence-only updates precede Local adoption. A terminal
-                    # pending row must pass the ordinary placement gate first.
-                    if file_id in pending_completions and (after_full_build or new_file.state in TERMINAL_COMPLETION_STATES):
-                        continue
-                    if after_full_build and (
-                            new_file.explicitly_stopped
-                            or model.active_progress_overlay(file_id) is not None
-                            or controller._Controller__is_explicitly_stopped(new_file.full_path, new_file.path_pair_id)
-                            or local_evidence is None or scan_wave.result.local is None
-                            or not local_evidence.has_authoritative_presence(
-                                scan_wave.result.local.authority.get((new_file.path_pair_id, new_file.name)),
-                            )
-                    ):
-                        continue
-                    if file_id not in model_file_ids:
-                        annotate_folder_move(new_file)
-                        publication.add(new_file, transfer.progress.structural_identity(new_file))
-                    else:
-                        old_file = model.get_file(file_id)
-                        annotate_folder_move(new_file, old_file)
-                        if file_id in folders.holds:
-                            key = (new_file.path_pair_id, new_file.name)
-                            # A presence-only delta can carry a filtered
-                            # clone. Only completed Remote adoption can
-                            # supersede the admitted terminal source.
-                            if folders.retain(
-                                old_file, new_file, model_builder.get_remote_source_root(file_id),
-                                held_local_sources.get(key),
-                            ):
-                                continue
-                        floor_disposition, _ = transfer.progress.apply_floor(new_file)
-                        if old_file != new_file:
-                            structural_identity = transfer.progress.structural_identity(new_file)
-                            publication.update(
-                                old_file, new_file, structural_identity,
-                                transfer.progress.floor_context(
-                                    new_file, "progressive_root", structural_identity,
-                                    floor_disposition,
-                                ),
-                            )
-            transfer.progress.replace_scan_delta(apply_progressive_delta, after_full_build=after_full_build)
-            self.applied = transfer.progress.finish_install(publication)
+        def apply_progressive_delta() -> None:
+            for file_id in delta_file_ids:
+                # ``Model.get_file`` retains unique bare-name lookup
+                # compatibility for legacy callers.  A progressive
+                # delta is canonical path-pair authority, though: it
+                # may only update the exact root it selected.  Let
+                # the ordinary full reconciliation own any partial
+                # candidate that cannot prove that identity.
+                if file_id not in partial_file_ids:
+                    self.eligible = False
+                    model_builder.request_rebuild()
+                    continue
+                try:
+                    new_file = partial_model.get_file(file_id)
+                except ModelError:
+                    # Partial authority may add or update roots, never
+                    # prove their absence. Final reconciliation owns
+                    # removals and marker pruning.
+                    continue
+                if new_file.file_id != file_id:
+                    self.eligible = False
+                    model_builder.request_rebuild()
+                    continue
+                # Presence-only updates precede Local adoption. A terminal
+                # pending row must pass the ordinary placement gate first.
+                if file_id in pending_completions and (after_full_build or new_file.state in TERMINAL_COMPLETION_STATES):
+                    continue
+                if after_full_build and (
+                        new_file.explicitly_stopped
+                        or model.active_progress_overlay(file_id) is not None
+                        or controller._Controller__is_explicitly_stopped(new_file.full_path, new_file.path_pair_id)
+                        or local_evidence is None or scan_wave.result.local is None
+                        or not local_evidence.has_authoritative_presence(
+                            scan_wave.result.local.authority.get((new_file.path_pair_id, new_file.name)),
+                        )
+                ):
+                    continue
+                if file_id not in model_file_ids:
+                    annotate_folder_move(new_file)
+                    publication.add(new_file, transfer.progress.structural_identity(new_file))
+                else:
+                    old_file = model.get_file(file_id)
+                    annotate_folder_move(new_file, old_file)
+                    if file_id in folders.holds:
+                        key = (new_file.path_pair_id, new_file.name)
+                        # A presence-only delta can carry a filtered
+                        # clone. Only completed Remote adoption can
+                        # supersede the admitted terminal source.
+                        if folders.retain(
+                            old_file, new_file, model_builder.get_remote_source_root(file_id),
+                            held_local_sources.get(key),
+                        ):
+                            continue
+                    floor_disposition, _ = transfer.progress.apply_floor(new_file)
+                    if old_file != new_file:
+                        structural_identity = transfer.progress.structural_identity(new_file)
+                        publication.update(
+                            old_file, new_file, structural_identity,
+                            transfer.progress.floor_context(
+                                new_file, "progressive_root", structural_identity,
+                                floor_disposition,
+                            ),
+                        )
+        transfer.progress.replace_scan_delta(apply_progressive_delta, after_full_build=after_full_build)
+        self.applied = transfer.progress.finish_install(publication)
         if diagnostics is not None:
             try:
                 diagnostics.increment("progressive_delta_root_visits", len(delta_file_ids))
@@ -274,13 +273,6 @@ def choose_pair(
     pair_fallback_committer = getattr(
         model_builder, "commit_authoritative_pair_sources_for_full_rebuild", None
     )
-    if callable(pair_fallback_committer):
-        raw_pair_fallback_committer = pair_fallback_committer
-        pair_source_lock = getattr(controller, "_Controller__model_lock", None)
-        if pair_source_lock is not None:
-            def pair_fallback_committer(pair_build: object) -> object:
-                with pair_source_lock:
-                    return raw_pair_fallback_committer(pair_build)
     pair_authorizer = getattr(model_builder, "authorize_authoritative_pair_delta", None)
     pair_adopter = getattr(model_builder, "adopt_authoritative_pair_delta", None)
     selection = PairRender(sources.adopted, sources.fallback, pair_fallback_committer, pair_adopter)
@@ -299,42 +291,38 @@ def choose_pair(
             try:
                 if sources.finish_render is not None:
                     sources.finish_render(pair_build)
-                with _ModelUpdateTimedModelLock(
-                        controller._Controller__model_lock, diagnostics,
-                        controller, transfer.observations.correlation,
-                ):
-                    def root_exists(file_id: str) -> bool:
-                        try:
-                            model.get_file(file_id)
-                            return True
-                        except ModelError:
-                            return False
+                def root_exists(file_id: str) -> bool:
+                    try:
+                        model.get_file(file_id)
+                        return True
+                    except ModelError:
+                        return False
 
-                    if not pair_authorizer(root_exists, pair_build):
-                        pair_safe = False
-                        pair_fallback_reason = CANDIDATE_PAIR_FALLBACK_REASON_AUTHORIZATION_REJECTED
-                    elif pair_build.model is None:
-                        pair_safe = False
-                        pair_fallback_reason = CANDIDATE_PAIR_FALLBACK_REASON_MISSING_MODEL
-                    else:
-                        previous_root_ids = set(pair_build.previous_local_files).union(
-                            pair_build.previous_remote_files
+                if not pair_authorizer(root_exists, pair_build):
+                    pair_safe = False
+                    pair_fallback_reason = CANDIDATE_PAIR_FALLBACK_REASON_AUTHORIZATION_REJECTED
+                elif pair_build.model is None:
+                    pair_safe = False
+                    pair_fallback_reason = CANDIDATE_PAIR_FALLBACK_REASON_MISSING_MODEL
+                else:
+                    previous_root_ids = set(pair_build.previous_local_files).union(
+                        pair_build.previous_remote_files
+                    )
+                    selected_roots = tuple(pair_build.model.iter_files())
+                    next_tree_count = current_tree_file_count(model)
+                    for file_id in previous_root_ids:
+                        next_tree_count -= rendered_node_count(model.get_file(file_id))
+                    next_tree_count += sum(rendered_node_count(file) for file in selected_roots)
+                    with _ModelFinalizationBreadcrumbSpan(
+                            controller, "candidate_composition", transfer.observations.correlation,
+                    ), _ModelUpdateDurationSpan(
+                            diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_PAIR_CANDIDATE_COMPOSITION,
+                    ):
+                        selection.candidate = Model.compose_candidate(
+                            model, previous_root_ids, selected_roots, max(0, next_tree_count),
+                            pair_build.model.downloaded_timestamp_overlay_generation,
                         )
-                        selected_roots = tuple(pair_build.model.iter_files())
-                        next_tree_count = current_tree_file_count(model)
-                        for file_id in previous_root_ids:
-                            next_tree_count -= rendered_node_count(model.get_file(file_id))
-                        next_tree_count += sum(rendered_node_count(file) for file in selected_roots)
-                        with _ModelFinalizationBreadcrumbSpan(
-                                controller, "candidate_composition", transfer.observations.correlation,
-                        ), _ModelUpdateDurationSpan(
-                                diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_PAIR_CANDIDATE_COMPOSITION,
-                        ):
-                            selection.candidate = Model.compose_candidate(
-                                model, previous_root_ids, selected_roots, max(0, next_tree_count),
-                                pair_build.model.downloaded_timestamp_overlay_generation,
-                            )
-                        selection.build = pair_build
+                    selection.build = pair_build
             except Exception:
                 pair_safe = False
                 pair_fallback_reason = CANDIDATE_PAIR_FALLBACK_REASON_EXCEPTION

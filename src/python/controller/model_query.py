@@ -598,10 +598,8 @@ class ModelReads:
         return self._full(listener)
 
     def root_references(self) -> list[ModelFile]:
-        """Borrow a shallow root snapshot for the same-process queue reader."""
-        access = self._sources.access()
-        with _admit(access.lock):
-            return list(access.current().iter_files_by_id())
+        """AutoQueue runs on the controller thread immediately after its model turn."""
+        return list(self._sources.access().current().iter_files_by_id())
 
     def get_model_page(
             self, scope_id: str, limit: int, cursor_file_id: str | None = None, cursor_version: int | None = None,

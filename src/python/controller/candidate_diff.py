@@ -135,7 +135,6 @@ class CandidateDiff:
 
     def read(self, file_id: str):
         read = getattr(self.candidate.folders.model, "published_file", None)
-        # Publication already holds timed_model_lock at both read points.
         if not callable(read):
             raise ModelError("Published root is unavailable")
         return read(file_id), getattr(self.candidate.folders.model, "version", None)
@@ -338,7 +337,7 @@ def publish_candidate(candidate: CandidatePublication, observation: RenderObserv
     with _CandidateLifecycleFallback(
             model_builder, choice.pair.build, choice.pair.commit,
             candidate.fallback,
-    ), moves.lock, _ModelUpdateDurationSpan(
+    ), _ModelUpdateDurationSpan(
             diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF,
     ), closing(moves.attempts):
         release_retired(moves, evict_snapshots)

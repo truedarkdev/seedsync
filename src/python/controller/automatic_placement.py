@@ -90,7 +90,7 @@ class _AutomaticMoveBoundary:
 
     def __init__(
             self, trace: CompletionTrace, controller: object,
-            timed_model_lock: MeasuredLock, file: ModelFile,
+            timed_model_lock: MeasuredLock | None, file: ModelFile,
             poll_correlation: Optional[str], *, require_pending_regular: bool = False,
             native_only: bool = False,
     ) -> None:
@@ -110,7 +110,8 @@ class _AutomaticMoveBoundary:
             attempt = None
         self.copy_placement = AutomaticCopyPlacement(
             file.name, getattr(file, "is_dir", False), self.__publication_binding, attempt,
-            _copy_publication_source(file) if attempt is not None else (), timed_model_lock.run_unlocked, self.__trace,
+            _copy_publication_source(file) if attempt is not None else (),
+            timed_model_lock.run_unlocked if timed_model_lock is not None else None, self.__trace,
         )
         refresh_lock = getattr(getattr(controller, "_path_pair_refresh", None), "lock", None)
         if refresh_lock is None:

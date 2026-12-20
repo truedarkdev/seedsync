@@ -302,7 +302,7 @@ def test_first_proof_fence_preserves_a_real_later_recreation_and_same_name_peer(
     completions = CommandCompletions(
         persist=SimpleNamespace(final_move_succeeded_file_names=set(), move_failure_counts={}),
         pending=PendingCompletions(), progress=PendingCompletionProgress(), retries=RootMoveRetries(),
-        builder=builder, model=None, model_lock=None, paths=None, starts=Mock(), visibility=FinalMoveVisibility(),
+        builder=builder, model=None, paths=None, starts=Mock(), visibility=FinalMoveVisibility(),
         scanner=controller._Controller__local_scan_process, updater=updater, native_updater=True,
         progressive=True, failure_limit=4, logger=Mock(),
         effects=CompletionPublication(Mock(), Mock(), Mock(), Mock(), Mock(), Mock()),

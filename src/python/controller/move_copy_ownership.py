@@ -121,7 +121,7 @@ class AutomaticCopyPlacement:
 
     def __init__(
         self, name: str, directory: bool, binding: MoveBinding, attempt: MoveCopyAttempt | None,
-        publication_source: tuple[object, ...], run_unlocked: Callable[[Callable[[], object]], object],
+        publication_source: tuple[object, ...], run_unlocked: Callable[[Callable[[], object]], object] | None,
         trace: Callable[[str, str, str | None, int | None], None],
     ) -> None:
         self._name = name
@@ -138,7 +138,7 @@ class AutomaticCopyPlacement:
         self._trace("copy_yield", "started", None, None)
         succeeded = False
         try:
-            result = self.cleanup_private(operation)
+            result = operation() if self.cleanup_private is None else self.cleanup_private(operation)
             succeeded = True
             return result
         finally:

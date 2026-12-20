@@ -189,7 +189,7 @@ class _SynchronousStatusController(SimpleNamespace):
         self._path_pair_refresh = PathPairRefreshRequests()
         self.command_targets = CommandTargetPublication(lambda: self._Controller__model)
         self.scan_authority = ScanAuthorityState(
-            lambda: self._Controller__model_lock, lambda: self._Controller__model,
+            lambda: self._Controller__model,
             intents=lambda: getattr(self, "_Controller__deferred_queue_intents", {}),
             observations=QueueScanObservations(lambda: False, lambda: False, MagicMock(), MagicMock(), MagicMock()),
         )
@@ -3743,7 +3743,7 @@ class TestModelUpdater(unittest.TestCase):
         _bind_model_summary(controller)
         controller.events.record = MagicMock()
         controller.scan_authority = ScanAuthorityState(
-            lambda: controller._Controller__model_lock, lambda: controller._Controller__model,
+            lambda: controller._Controller__model,
             intents=lambda: {}, observations=QueueScanObservations(
                 lambda: False, lambda: False, MagicMock(), MagicMock(), MagicMock(),
             ),
@@ -19867,7 +19867,7 @@ class TestModelUpdater(unittest.TestCase):
             controller._path_pair_refresh = PathPairRefreshRequests()
             controller._path_pair_refresh.generation = 1
             controller.scan_authority = ScanAuthorityState(
-                lambda: controller._Controller__model_lock, lambda: controller._Controller__model, intents=dict,
+                lambda: controller._Controller__model, intents=dict,
                 observations=QueueScanObservations(lambda: False, lambda: False, MagicMock(), MagicMock(), MagicMock()),
             )
             controller.scan_authority.reconcile({pair_id}, {pair_id})
