@@ -116,6 +116,7 @@ class PageTiming:
     acquired: int | None = None
     finished: int | None = None
     unavailable: bool = False
+    detached: bool = False
 
     @classmethod
     def begin(cls, trace: object) -> PageTiming | None:
@@ -138,8 +139,8 @@ class PageTiming:
             details = {
                 "scope_version": _counter(captured.get("model_version")),
                 "global_version": _counter(captured.get("_global_model_version")),
-                "lock_wait_ms": _elapsed(self.started, self.acquired),
-                "lock_hold_ms": elapsed, "snapshot_elapsed_ms": elapsed,
+                "lock_wait_ms": 0 if self.detached else _elapsed(self.started, self.acquired),
+                "lock_hold_ms": 0 if self.detached else elapsed, "snapshot_elapsed_ms": elapsed,
                 "outcome": "success" if error is None else "error",
             }
             if error is not None:

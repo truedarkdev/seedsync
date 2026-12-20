@@ -16,6 +16,7 @@ import time
 from common import PathPair
 from model import IModelListener, Model, ModelError, ModelFile
 from model.file_record import capture_model_file_record, render_model_file_record
+from model.download_snapshot import DownloadSnapshot
 from . import private_observation
 from .errors import ModelPageBusyError, ModelPageCursorError
 from .model_read_trace import (
@@ -207,20 +208,28 @@ def capture_model_page(
     after_id = cursor_file_id
     if cursor_sort_key is not None and len(cursor_sort_key) == 1 and isinstance(cursor_sort_key[0], str):
         after_id = cursor_sort_key[0]
-    if parent_file_id is None:
-        total, page_files, has_successor = model.scoped_root_page(pair_id, limit, after_id)
+    snapshot = model.downloads if parent_file_id is None else None
+    if isinstance(snapshot, DownloadSnapshot):
+        scope = snapshot.scope(pair_id)
+        version, global_version, total = scope.version, snapshot.version, len(scope.keys)
+        records, successor = scope.page(after_id, limit)
     else:
-        parent = resolve_scoped_model_file(model, scope_id, parent_file_id)
-        total, page_files, has_successor = _bounded_model_child_page(parent.iter_children(), limit, after_id)
-    successor = page_files[-1][0] if has_successor and page_files else None
+        if parent_file_id is None:
+            total, page_files, has_successor = model.scoped_root_page(pair_id, limit, after_id)
+        else:
+            parent = resolve_scoped_model_file(model, scope_id, parent_file_id)
+            total, page_files, has_successor = _bounded_model_child_page(parent.iter_children(), limit, after_id)
+        global_version = model.version
+        records = [_capture_page_record(file, file_id, model=model) for file_id, file in page_files]
+        successor = page_files[-1][0] if has_successor and page_files else None
     return {
         "model_version": version,
-        "_global_model_version": model.version,
+        "_global_model_version": global_version,
         "path_pair_id": scope_id,
         "parent_file_id": parent_file_id,
         "limit": limit,
         "total": total,
-        "records": [_capture_page_record(file, file_id, model=model) for file_id, file in page_files],
+        "records": records,
         "next_cursor_file_id": successor,
         "next_cursor_sort_key": (successor,) if successor else None,
     }
@@ -232,7 +241,26 @@ def capture_model_root_updates(
     pair_id = model_scope_pair_id(scope_id)
     records: list[dict[str, object]] = []
     removed_ids: list[str] = []
-    diagnostic_source = None
+    diagnostic_source: dict[str, object] | None = None
+    snapshot = model.downloads
+    if isinstance(snapshot, DownloadSnapshot):
+        for root_id in root_ids:
+            row = snapshot.lookup(pair_id, root_id)
+            if row is None:
+                removed_ids.append(root_id)
+                continue
+            records.append(row.record())
+            if root_id == selected_root_id:
+                diagnostic_source = {"source": "omitted"}
+                with suppress(Exception):
+                    detail = model.private_selected_publication(root_id)
+                    if detail and row.corresponds_to(model.published_file(root_id)):
+                        diagnostic_source = detail
+        return {
+            "model_version": snapshot.scope(pair_id).version,
+            "_global_model_version": snapshot.version,
+            "records": records, "removed_file_ids": removed_ids,
+        }, diagnostic_source
     for root_id in root_ids:
         try:
             indexed_id, root = model.get_file_item(root_id)
@@ -408,8 +436,23 @@ class ModelReads:
     def _snapshot(
             self, access: ModelReadAccess, take: Callable[[Model], _Result], *,
             timeout: float | None = None, timing: PageTiming | None = None, listener: IModelListener | None = None,
-            busy: str = "model lock acquisition timed out",
+            busy: str = "model lock acquisition timed out", use_downloads: bool = False,
     ) -> Iterator[tuple[Model, _Result]]:
+        # Listener registration and child traversal still require a structural
+        # snapshot. Ordinary root reads use one committed version.
+        if use_downloads and listener is None:
+            current = access.current()
+            if isinstance(current.downloads, DownloadSnapshot):
+                if timing is not None:
+                    timing.detached = True
+                    timing.entered()
+                try:
+                    value = take(current)
+                finally:
+                    if timing is not None:
+                        timing.released()
+                yield current, value
+                return
         receipt = None
         try:
             with _admit(access.lock, timeout, timing=timing, busy=busy):
@@ -442,7 +485,8 @@ class ModelReads:
             return page, self._sources.scan_authority() if capture_authority else None
 
         try:
-            with self._snapshot(access, take, timeout=timeout, timing=timing, listener=listener) as (_, captured):
+            with self._snapshot(access, take, timeout=timeout, timing=timing, listener=listener,
+                                use_downloads=parent is None) as (_, captured):
                 page, authority = captured
                 if capture_authority:
                     page[SCAN_AUTHORITY_PROJECTION] = scan_authority_projection(authority)
@@ -460,8 +504,10 @@ class ModelReads:
         with suppress(Exception):
             selected = private_observation.terminal_target()
         roots = prepare_model_root_updates(scope_id, file_ids)
-        with _admit(access.lock):
-            result, source = capture_model_root_updates(access.current(), scope_id, roots, selected[0] if selected else None)
+        selected_id = selected[0] if selected else None
+        with self._snapshot(access, lambda model: capture_model_root_updates(model, scope_id, roots, selected_id),
+                            use_downloads=True) as (_, captured):
+            result, source = captured
         render_model_records(result)
         if source is not None and selected is not None:
             with suppress(Exception):
@@ -475,6 +521,10 @@ class ModelReads:
 
     def get_model_scope_version_snapshot(self, scope_id: str) -> dict[str, int]:
         access = self._sources.access()
+        snapshot = access.current().downloads
+        if isinstance(snapshot, DownloadSnapshot):
+            return {"model_version": snapshot.scope(model_scope_pair_id(scope_id)).version,
+                    "_global_model_version": snapshot.version}
         with _admit(access.lock):
             model = access.current()
             return {"model_version": model.scope_version(model_scope_pair_id(scope_id)),

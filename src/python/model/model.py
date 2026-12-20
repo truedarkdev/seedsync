@@ -14,6 +14,7 @@ from threading import Lock
 # my libs
 from common.completion_trace import completion_boolean, completion_counter
 from common import AppError
+from .download_snapshot import DownloadSnapshot
 from .file import ModelFile
 
 
@@ -89,9 +90,9 @@ class _PreparedOwnerAdditions:
     owner: "Model"
     fence: tuple
     shape: "Model"
-    published: dict
-    scope_versions: dict
-    notifications: tuple
+    published: dict[str, ModelFile]
+    scope_versions: dict[str | None, int]
+    notifications: tuple[tuple[ModelFile, ModelFile, int, int], ...]
     committed: bool = False
     dispatched: bool = False
 
@@ -141,6 +142,7 @@ class Model:
         # boundary as its version notification.  These snapshots are runtime
         # publication state only; scans remain authoritative for ModelFiles.
         self.__published_files_by_id: Dict[str, ModelFile] = {}
+        self.__downloads: DownloadSnapshot | None = None
         self.__pending_startup_folders = set(pending_startup_folders)
         self.__startup_folder_generation = 0
         # A materialized root can outlive its live overlay while the updater
@@ -404,6 +406,18 @@ class Model:
             pass
         return None
 
+    def start_download_snapshots(self) -> None:
+        """Attach readers once under writer ownership, never to a private build."""
+        if self.__downloads is None:
+            self.__downloads = DownloadSnapshot.capture(
+                self.__version, self.__scope_versions,
+                ((self.__files_by_id[key], row) for key, row in self.__published_files_by_id.items()),
+            )
+
+    @property
+    def downloads(self) -> DownloadSnapshot | None:
+        return self.__downloads
+
     def published_file(self, file_id: str) -> Optional[ModelFile]:
         """Return the model-owned effective root published at its last revision.
 
@@ -574,6 +588,11 @@ class Model:
         if file.final_move_pending != pending:
             file.final_move_pending = pending
             self.__structure_generation += 1
+            if self.__downloads is not None:
+                # The ordinary replacement failed, but the committed phase
+                # must still have its own revision for readers to agree.
+                version, scope = self.__advance_version(file)
+                self.__notify_versioned_change(file, version, scope, isolated_failures=[0])
 
     def iter_files(self) -> Iterator[ModelFile]:
         """Read-only live root iterator; callers hold the controller model lock."""
@@ -754,15 +773,15 @@ class Model:
         shape.set_tree_file_count(self.__tree_file_count + count)
         roots = copy.deepcopy(roots)
         normalizer = Model(root.file_id for root in roots if self.has_startup_folder_queue(root.file_id))
-        published = {}
-        scope_versions = {}
-        notifications = []
+        published: dict[str, ModelFile] = {}
+        scope_versions: dict[str | None, int] = {}
+        notifications: list[tuple[ModelFile, ModelFile, int, int]] = []
         for name in {root.name for root in roots}:
             shape.__file_ids_by_name[name] = set(self.__file_ids_by_name.get(name, ()))
         for offset, root in enumerate(roots, 1):
             shape.__insert_candidate_file(root)
             normalizer.add_file(root)
-            published[root.file_id] = normalizer.published_file(root.file_id)
+            published[root.file_id] = normalizer.__published_files_by_id[root.file_id]
             scope_version = scope_versions.get(root.path_pair_id, self.scope_version(root.path_pair_id)) + 1
             scope_versions[root.path_pair_id] = scope_version
             notifications.append((root, normalizer.__full_effective_file(root), self.__version + offset, scope_version))
@@ -782,6 +801,11 @@ class Model:
         self.__published_files_by_id.update(prepared.published)
         self.__scope_versions.update(prepared.scope_versions)
         self.__version = prepared.notifications[-1][2]
+        snapshot = self.__downloads
+        if snapshot is not None:
+            for file, _, version, scope_version in prepared.notifications:
+                snapshot = snapshot.apply(file, prepared.published[file.file_id], version, scope_version)
+            self.__downloads = snapshot
         self.__structure_generation += len(prepared.notifications) + 1
         self.__command_revision = None
         prepared.committed = True
@@ -916,6 +940,10 @@ class Model:
         self.__scope_versions[scope_id] = self.scope_version(scope_id) + 1
         global_version = self.__version
         scope_version = self.__scope_versions[scope_id]
+        if self.__downloads is not None:
+            self.__downloads = self.__downloads.apply(
+                file, self.__published_files_by_id.get(file.file_id), global_version, scope_version,
+            )
         callback = self.__version_publication_callback
         if callable(callback):
             try:

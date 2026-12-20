@@ -23,6 +23,7 @@ from tests.unittests.test_controller.test_private_copy_controller_isolation impo
 @contextmanager
 def _downloads(tmp_path):
     controller = _fixture_controller(tmp_path)
+    controller._Controller__model.start_download_snapshots()
     controller._Controller__lftp.status.return_value = []
     pairs, stages, local, sources = {}, {}, [], []
     for pair in ("one", "two"):

@@ -447,6 +447,7 @@ class Controller:
 
         # The model
         self.__model = Model(self.__persist.folder_resume_intents)
+        self.__model.start_download_snapshots()
         self.__model.set_base_logger(self.logger)
         completion_trace = CompletionTrace(getattr(context, "breadcrumb_trace", None))
         self.__model.set_completion_provenance_diagnostics(completion_trace.provenance_enabled, completion_trace.provenance)
