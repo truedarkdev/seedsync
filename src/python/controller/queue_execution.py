@@ -15,7 +15,7 @@ from .child_resume import ChildQueueSource
 from .placement_boundary import ChildPublicationBoundary
 from .queue_admission import ChildQueueGuard, QueueOwnership
 from .queue_command import QueueCommand, QueueDirectoryEvidence, QueueStageEvidence
-from .queue_dispatch import QueueLaunch, source_identity as queue_source_identity
+from .queue_dispatch import QueueLaunch, queue_final_inventory, source_identity as queue_source_identity
 from .startup_resume import FileResumePermission
 
 if TYPE_CHECKING:
@@ -169,10 +169,18 @@ class QueueIssuer:
         operation_sequence = admitted.operation_sequence
         queue_trace_flow_id = self.transport.flow(file.file_id, operation_sequence)
         command_trace.bind_queue_callbacks(command, file.file_id, queue_trace_flow_id)
-        startup_final = readiness.builder.get_trusted_final_leaf_inventory(file.file_id) if saved_proof else None
+        local_proof = readiness.local_proof(file) if transport.local_root_proven else None
+        local = None
+        startup_final = None
+        if saved_proof is not None:
+            local = readiness.builder.get_local_source_root(file.file_id)
+            startup_final = queue_final_inventory(
+                readiness.builder, file.file_id, local_proof,
+                remote_ready=file.path_pair_id in readiness.read().remote_ready,
+            )
         exclude_patterns = self.transport.exclusions(
             file.file_id, file.is_dir, queue_trace_flow_id, path_pair_id=file.path_pair_id,
-            local_root_proof=readiness.local_proof(file) if transport.local_root_proven else None,
+            local_root_proof=local_proof,
             startup_final=startup_final,
         )
         refresh = self.refresh.generation
@@ -203,7 +211,7 @@ class QueueIssuer:
                                           lambda: True, expected_child_stop=stopped_marked),
             )
         check_authority, authority_refusal = admitted.bind_authority(
-            staging_guard, dispatch, saved_folder=self.startup.native_current,
+            staging_guard, dispatch, saved_folder=partial(self.startup.native_current, local),
             staging=self.stage_current, folder=self.writes.authority.native_current,
         )
 

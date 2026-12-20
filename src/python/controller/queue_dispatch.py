@@ -487,6 +487,19 @@ class QueueLaunch:
             retire(submission.retirement_reason)
         return QueueLaunchOutcome(submission, failure=submission.failure_response(error))
 
+def queue_final_inventory(
+        builder: ModelBuilder, file_id: str, proof: tuple[SystemFile, str, int] | None, *, remote_ready: bool,
+) -> FinalLeafInventory:
+    """Use the admitted folder's own scan while other roots are still pending."""
+    if proof is not None and proof[0] is not builder.get_local_source_root(file_id):
+        proof = None
+    _, session, generation = proof or (None, None, None)
+    return builder.get_trusted_final_leaf_inventory(
+        file_id, local_scan_session=session, local_scan_generation=generation,
+        remote_path_pair_ready=remote_ready,
+    )
+
+
 def transfer_exclusions(
         file_id: str, is_dir: bool, configured_patterns: str, *, builder: ModelBuilder, remote_ready: bool,
         trace: QueueTrace, flow_id: str | None = None, local_root_proof: tuple[SystemFile, str, int] | None = None,
@@ -499,15 +512,10 @@ def transfer_exclusions(
         )
         return configured_patterns
     trusted_patterns: list[ExactPathExclusion] = []
-    # A newer scan in another pair does not invalidate this admitted root.
-    # Use the same scoped proof for exclusion that authorizes Queue.
-    _, local_session, local_generation = local_root_proof or (None, None, None)
-    trusted_paths = startup_final.paths if startup_final is not None else builder.get_trusted_final_leaf_paths(
-        file_id,
-        local_scan_session=local_session,
-        local_scan_generation=local_generation,
-        remote_path_pair_ready=remote_ready,
+    inventory = startup_final if startup_final is not None else queue_final_inventory(
+        builder, file_id, local_root_proof, remote_ready=remote_ready,
     )
+    trusted_paths = inventory.paths
     serialization_skipped = False
     for relative_path in trusted_paths:
         try:

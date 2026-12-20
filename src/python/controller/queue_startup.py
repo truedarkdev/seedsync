@@ -21,6 +21,7 @@ from .startup_resume import SavedFolderProofWait, VerifiedSavedFolderProgress, r
 
 if TYPE_CHECKING:
     from logging import Logger
+    from system import SystemFile
 
     from .child_resume import ChildResumeOwner
     from .lftp_operation_owner import LftpOperationOwner
@@ -71,7 +72,8 @@ class QueueStartup:
     logger: Logger
 
     def native_current(
-            self, file: ModelFile, dispatch: PendingQueueDispatch, proof: SavedFolderProof,
+            self, expected_local: SystemFile | None, file: ModelFile,
+            dispatch: PendingQueueDispatch, proof: SavedFolderProof,
     ) -> QueueStagingAuthority:
         if not proof.stage_is_current():
             return QueueStagingAuthority.CHANGED
@@ -97,10 +99,14 @@ class QueueStartup:
             )
             if current is not None:
                 if proof.request.matches(current):
+                    # The exact exclusions and progress credit were bound to that
+                    # scan. Replan on replacement without walking the tree here.
+                    if self.readiness.builder.get_local_source_root(file_id) is not expected_local:
+                        return QueueStagingAuthority.SCAN_PENDING
                     progress = dispatch.startup_folder_progress
                     if (progress is not None and progress.stage_bytes + progress.final_bytes > 0
                             and not dispatch.startup_folder_source_changed
-                            and (pair is not None or self.readiness.builder.get_local_source_root(file_id) is progress.local)):
+                            and expected_local is progress.local):
                         dispatch.startup_folder_verified_progress = VerifiedSavedFolderProgress(
                             current, progress.local, progress.stage_bytes, progress.final_bytes,
                         )

@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from common.exclude_patterns import ExactPathExclusion
 from common.path_pair import PathPair
 from controller.controller_persist import ControllerPersist
 from controller.startup_resume import (
@@ -118,7 +119,7 @@ def test_startup_scope_keeps_saved_folder_stop_and_transfer_ownership_exact(tmp_
 
 
 @pytest.fixture
-def saved_pairs(tmp_path):
+def saved_pairs(tmp_path, request):
     from lftp import Lftp
     from controller.scan.local_scanner import LocalScanner
     from controller.scan.multi_path_scanner import MultiPathLocalScanner
@@ -128,12 +129,18 @@ def saved_pairs(tmp_path):
     controller = _fixture_controller(tmp_path)
     updater = controller._Controller__updater
     builder = controller._Controller__model_builder
+    placed_pair = getattr(request, "param", None)
     pairs, stages, local, remote = {}, {}, [], []
     for key in ("first", "second"):
         final, stage, source = (tmp_path / key / side for side in ("final", "stage", "remote"))
         for directory in (final, stage, source):
             (directory / "same").mkdir(parents=True)
         (source / "same" / "leaf").write_bytes(b"payload")
+        if placed_pair == key:
+            for root in (source, final):
+                established = root / "same" / "placed"
+                established.write_bytes(b"done")
+                os.utime(established, (1700000200, 1700000200))
         (stage / "same" / "leaf.lftp").write_bytes(b"pa")
         pairs[key] = PathPair(str(source), str(final), name=key, id=key)
         stages[key] = str(stage)
@@ -161,7 +168,7 @@ def saved_pairs(tmp_path):
         for key in pairs:
             assert controller.scans.reconciled(key)
             file_id = ModelFile.build_file_id("same", key)
-            assert builder.get_remote_source_root(file_id).size == 7
+            assert builder.get_remote_source_root(file_id).size == (11 if placed_pair == key else 7)
             identity = controller._folder_resume().identity(controller._Controller__model.get_file(file_id))
             assert identity is not None
             controller._Controller__persist.folder_resume_intents[file_id] = identity
@@ -303,6 +310,7 @@ def test_coalesced_final_scan_chunks_do_not_narrow_startup_recovery(saved_pairs,
     assert controller._startup_recovery.complete
 
 
+@pytest.mark.parametrize("saved_pairs", [None, "second"], indirect=True)
 @pytest.mark.parametrize("blocked", ["sibling", "segmented", "damaged", "requested", "stopped", "changed"])
 def test_saved_folder_restart_isolated_from_failed_local_sibling(saved_pairs, monkeypatch, tmp_path, blocked):
     """Use real scanner intake. A bad neighbor cannot authorize or block this folder."""
@@ -338,7 +346,7 @@ def test_saved_folder_restart_isolated_from_failed_local_sibling(saved_pairs, mo
 
     def queue(name, is_dir, remote_base_dir_path, **_):
         if remote_base_dir_path == str(tmp_path / pair / "remote"):
-            calls.append((name, is_dir))
+            calls.append((name, is_dir, _.get("exclude_patterns")))
         return True
 
     backend.queue.side_effect = queue
@@ -355,7 +363,9 @@ def test_saved_folder_restart_isolated_from_failed_local_sibling(saved_pairs, mo
         time.sleep(0.005)
     assert not controller._startup_recovery.recovered(pair)
     valid = blocked in {"sibling", "segmented"}
-    assert calls == ([("same", True)] if valid else [])
+    exclusions = [ExactPathExclusion("placed")] if (final / "same/placed").exists() else None
+    expected = [("same", True, exclusions)]
+    assert calls == (expected if valid else [])
     if valid:
         # A later full scan must retire the pair without replaying this dispatch.
         monkeypatch.setattr(os, "scandir", original)
@@ -365,7 +375,7 @@ def test_saved_folder_restart_isolated_from_failed_local_sibling(saved_pairs, mo
             controller.runtime_turn.run()
             time.sleep(0.005)
         assert controller._startup_recovery.recovered(pair)
-        assert calls == [("same", True)]
+        assert calls == expected
 
 
 def test_retry_reopens_only_the_saved_folder_that_lost_scan_authority():
@@ -379,6 +389,46 @@ def test_retry_reopens_only_the_saved_folder_that_lost_scan_authority():
     recovery.finish({"first"})
     assert not recovery.admitted_early("first", "two")
     assert recovery.admitted_early("other", "one")
+
+
+def test_saved_folder_replans_if_local_source_changes_before_engine_handoff(saved_pairs, monkeypatch):
+    from controller.queue_admission import QueueStagingAuthority
+    from controller.queue_startup import QueueStartup
+
+    controller, (scanner, _) = saved_pairs
+    controller._startup_recovery.finish({"first"})
+    engine = controller._Controller__lftp
+    engine.queue.return_value = True
+    current = QueueStartup.native_current
+    decisions = []
+
+    def authorize(self, local, *args):
+        if not decisions:
+            assert local is not None
+            with self.work_lock:
+                self.readiness.builder.set_local_files([])
+        result = current(self, local, *args)
+        decisions.append(result)
+        return result
+
+    monkeypatch.setattr(QueueStartup, "native_current", authorize)
+    wave = SimpleNamespace(drain=SimpleNamespace(local=None, remote=SimpleNamespace(failed=False)))
+    controller._Controller__updater._recover_startup(
+        wave, {"first", "second"}, None, controller._Controller__model_builder,
+    )
+    until = time.monotonic() + 3
+    refreshed = False
+    while not engine.queue.called and time.monotonic() < until:
+        controller.runtime_turn.run()
+        if decisions and not refreshed and not controller._pending_queue_attempts():
+            assert not engine.queue.called
+            assert ModelFile.build_file_id("same", "second") in controller._Controller__persist.folder_resume_intents
+            scanner.force_scan("second")
+            scanner.run_loop()
+            refreshed = True
+        time.sleep(0.005)
+    assert decisions == [QueueStagingAuthority.SCAN_PENDING, QueueStagingAuthority.CURRENT]
+    assert engine.queue.call_count == 1
 
 
 def test_saved_folder_admission_gets_one_turn_before_render_reclaims_work_lock(saved_pairs, monkeypatch):
