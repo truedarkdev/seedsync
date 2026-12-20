@@ -12,6 +12,7 @@ import logging
 from common import AppError
 from common.redaction import redact_sensitive_text
 from .job_status import LftpJobStatus
+from .mirror_size import MirrorSize
 
 
 class LftpJobStatusParserError(AppError):
@@ -140,23 +141,18 @@ class LftpJobStatusParser:
 
     @staticmethod
     def _mirror_size_to_bytes(size: str) -> int:
-        """Parse MIRROR totals, whose bare units are decimal in LFTP output."""
-        result = re.fullmatch(
-            r"\s*(?P<number>\d+\.?\d*)\s*(?P<units>{})?\s*".format(
-                LftpJobStatusParser.__MIRROR_SIZE_UNITS_REGEX,
-            ), size,
-        )
-        if result is None:
-            raise ValueError("String '{}' does not match the MIRROR size pattern".format(size))
-        number = float(result.group("number"))
-        unit = (result.group("units") or "b").lower()
-        if unit == "b":
-            multiplier = 1
-        else:
-            power = "kmgt".index(unit[0]) + 1
-            base = 1024 if unit.endswith("ib") else 1000
-            multiplier = base ** power
-        return int(number * multiplier)
+        """The literal value of a compact native MIRROR field."""
+        return MirrorSize.parse(size).reported
+
+    @classmethod
+    def __mirror_progress(cls, status: LftpJobStatus, progress: tuple[str, str, str, str | None]) -> None:
+        received, total = MirrorSize.parse(progress[0]), MirrorSize.parse(progress[1])
+        percent = int(progress[2])
+        speed = cls._size_to_bytes(progress[3]) if progress[3] else None
+        raw = LftpJobStatus.TransferState(received.reported, total.reported, percent, speed, None)
+        cls.__set_record_provenance(status, "got", raw)
+        status.total_transfer_state = raw
+        status.received_minimum = received.received_minimum(total, percent)
 
     @staticmethod
     def _eta_to_seconds(eta: str) -> int:
@@ -839,15 +835,7 @@ class LftpJobStatusParser:
                                        local_path=local_path,
                                        mirror_exclusion_patterns=exclusions)
                 if progress is not None:
-                    size_local = LftpJobStatusParser._mirror_size_to_bytes(progress[0])
-                    size_remote = LftpJobStatusParser._mirror_size_to_bytes(progress[1])
-                    percent_local = int(progress[2])
-                    speed = LftpJobStatusParser._size_to_bytes(progress[3]) if progress[3] else None
-                    transfer_state = LftpJobStatus.TransferState(
-                        size_local, size_remote, percent_local, speed, None,
-                    )
-                    LftpJobStatusParser.__set_record_provenance(status, "got", transfer_state)
-                    status.total_transfer_state = transfer_state
+                    LftpJobStatusParser.__mirror_progress(status, progress)
                 else:
                     LftpJobStatusParser.__set_record_provenance(
                         status, "none", LftpJobStatus.TransferState(None, None, None, None, None),
@@ -871,21 +859,9 @@ class LftpJobStatusParser:
                                        flags=flags,
                                        remote_path=result.group("remote"),
                                        local_path=result.group("local"))
-                size_local = LftpJobStatusParser._mirror_size_to_bytes(result.group("szlocal"))
-                size_remote = LftpJobStatusParser._mirror_size_to_bytes(result.group("szremote"))
-                percent_local = int(result.group("pctlocal"))
-                speed = None
-                if result.group("speed"):
-                    speed = LftpJobStatusParser._size_to_bytes(result.group("speed"))
-                transfer_state = LftpJobStatus.TransferState(
-                    size_local,
-                    size_remote,
-                    percent_local,
-                    speed,
-                    None  # eta
-                )
-                LftpJobStatusParser.__set_record_provenance(status, "got", transfer_state)
-                status.total_transfer_state = transfer_state
+                LftpJobStatusParser.__mirror_progress(status, (
+                    result.group("szlocal"), result.group("szremote"), result.group("pctlocal"), result.group("speed"),
+                ))
                 jobs.append(status)
                 prev_job = status
                 # Continue the outer loop

@@ -1,5 +1,6 @@
 # Copyright 2017, Inderpreet Singh, All rights reserved.
 
+from copy import copy
 import re
 
 from model.transfer import TransferKind, TransferStatus
@@ -39,8 +40,18 @@ class LftpJobStatus(TransferStatus):
         self.__flags = flags
         self.mirror_exclusion_patterns = mirror_exclusion_patterns
         self.excluded_paths = _literal_exclusions(mirror_exclusion_patterns)
+        self.received_minimum: int | None = None
         self.__record_shape = "none"
         self.__record_field_presence: dict[str, bool] = dict.fromkeys(("bytes", "percent", "speed", "eta"), False)
+
+    def observation(self) -> "LftpJobStatus":
+        """Keep the original header for diagnostics and expose only credible bytes to SeedSync."""
+        raw = self.total_transfer_state
+        if self.received_minimum is None or self.received_minimum == raw.size_local:
+            return self
+        sample = copy(self)
+        sample.total_transfer_state = raw._replace(size_local=self.received_minimum)
+        return sample
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, LftpJobStatus):

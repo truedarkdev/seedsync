@@ -3660,7 +3660,7 @@ class Lftp:
             "health", status_count=(len(statuses) if statuses is not None else None),
             healthy=self.__last_status_poll_healthy,
         )
-        return statuses
+        return [row.observation() for row in statuses] if statuses else statuses
 
     def __annotate_status_path_pairs(self, statuses: List[LftpJobStatus]):
         if not self.__path_pairs_by_id:
