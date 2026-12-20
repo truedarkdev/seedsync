@@ -181,6 +181,60 @@ class TestControllerCommandIdentities(unittest.TestCase):
         targets.refresh()
         self.assertEqual(model.rendered_command_identities(), targets.identities())
 
+    def test_structural_refresh_does_not_visit_unchanged_folder_children(self):
+        def folder(pair, leaf):
+            root, child = ModelFile("folder", True), ModelFile(leaf, False)
+            root.path_pair_id = child.path_pair_id = pair
+            root.add_child(child)
+            return root
+
+        model = Model()
+        left = folder("a", "old")
+        peer = folder("b", "keep")
+        model.add_file(left)
+        model.add_file(peer)
+        targets = self._controller_for_model(model).command_targets
+        targets.refresh()
+        old_id = next(left.iter_children()).file_id
+        stable_id = next(peer.iter_children()).file_id
+        changed = folder("a", "new")
+        new_id = next(changed.iter_children()).file_id
+        children = ModelFile.iter_children
+
+        def scoped(root):
+            if root is peer:
+                raise AssertionError("unrelated folder traversed")
+            return children(root)
+
+        with patch.object(ModelFile, "iter_children", scoped):
+            model.update_file(changed)
+            targets.refresh()
+            self.assertEqual((), targets.identities(old_id))
+            self.assertEqual(((new_id, "new", "a"),), targets.identities(new_id))
+            self.assertEqual(((stable_id, "keep", "b"),), targets.identities(stable_id))
+            model.remove_file(changed.file_id)
+            model.add_file(folder("a", "again"))
+            targets.refresh()
+            self.assertEqual((), targets.identities(new_id))
+        self.assertIsNone(model.rendered_command_identities(limit=3))
+        self.assertEqual(targets.identities(), model.rendered_command_identities(limit=4))
+
+    def test_batch_and_in_place_replacements_invalidate_each_affected_branch(self):
+        model = Model()
+        roots = [ModelFile(name, True) for name in ("left", "right")]
+        for root in roots:
+            root.add_child(ModelFile("original", False))
+            model.add_file(root)
+        targets = self._controller_for_model(model).command_targets
+        targets.refresh()
+        for root in roots:
+            root.add_child(ModelFile("added", False))
+            model.update_file(root)
+        expected = model.rendered_command_identities()
+        self.assertEqual(6, len(expected))
+        targets.refresh()
+        self.assertEqual(expected, targets.identities())
+
     def test_refresh_replaces_snapshot_after_model_publication(self):
         first = ModelFile("first", False)
         model = Model()

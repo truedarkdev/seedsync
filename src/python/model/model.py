@@ -114,6 +114,8 @@ class Model:
         self.__version = 0
         self.__structure_generation = 0
         self.__command_revision: object | None = None
+        # Share immutable command tuples only. Never retain a replaced file tree.
+        self.__command_branches: dict[str, tuple[ModelFileCommandIdentity, ...]] = {}
         self.__scope_versions: Dict[Optional[str], int] = {}
         self.__tree_file_count = 0
         # Scoped publication may reuse roots only if their render overlay
@@ -607,26 +609,43 @@ class Model:
                 pending.extend(zip(before.iter_children(), after.iter_children()))
         return True
 
-    def rendered_command_identities(self, *, limit: int | None = None) -> tuple[ModelFileCommandIdentity, ...] | None:
+    def rendered_command_identities(
+            self, *, limit: int | None = None, reuse_committed: bool = False,
+    ) -> tuple[ModelFileCommandIdentity, ...] | None:
         """Capture rendered identities in the command layer's established order."""
         if limit is not None and len(self.__ordered_file_ids) > limit:
             return None
-        frontier = list(self.iter_files_by_id())
         identities: list[ModelFileCommandIdentity] = []
         seen: set[str] = set()
-        while frontier:
-            file = frontier.pop()
-            file_id = file.file_id
-            if limit is not None:
-                if (len(identities) + 1 + len(frontier) + file.child_count > limit or file_id in seen
-                        or file_id != ModelFile.build_file_id(file.full_path, file.path_pair_id)):
-                    return None
-                seen.add(file_id)
-            identities.append((file_id, file.name, file.path_pair_id))
-            if type(file) is not ModelFile:
-                frontier.extend(file.get_children())
-            elif file.child_count:
-                frontier.extend(file.iter_children())
+        # Only the command publisher reads committed branches. Ad hoc callers
+        # and bounded additions always validate the exact current tree.
+        reuse = reuse_committed and limit is None
+        for index in reversed(range(len(self.__ordered_file_ids))):
+            key = self.__ordered_file_ids[index]
+            branch = self.__command_branches.get(key) if reuse else None
+            if branch is not None:
+                identities.extend(branch)
+                continue
+            root = self.__files_by_id[key]
+            cacheable = reuse and type(root) is ModelFile and root.child_count > 0
+            start = len(identities)
+            frontier = [root]
+            while frontier:
+                file = frontier.pop()
+                file_id = file.file_id
+                if limit is not None:
+                    if (len(identities) + 1 + index + len(frontier) + file.child_count > limit or file_id in seen
+                            or file_id != ModelFile.build_file_id(file.full_path, file.path_pair_id)):
+                        return None
+                    seen.add(file_id)
+                identities.append((file_id, file.name, file.path_pair_id))
+                if type(file) is not ModelFile:
+                    cacheable = False
+                    frontier.extend(file.get_children())
+                elif file.child_count:
+                    frontier.extend(file.iter_children())
+            if cacheable:
+                self.__command_branches[key] = tuple(identities[start:])
         return tuple(identities)
 
     def scoped_root_page(
@@ -1591,6 +1610,7 @@ class Model:
         legacy_published = self.__full_effective_file(file) if listeners else None
         self.logger.debug("LftpModel: Removing file '{}'".format(self.__format_file_for_log(file)))
         self.__command_revision = None
+        self.__command_branches.pop(file_id, None)
         del self.__files_by_id[file_id]
         self.__pairless_root_count -= file.path_pair_id is None
         self.__structure_generation += 1
@@ -1643,7 +1663,9 @@ class Model:
         listeners = self.__file_listeners()
         legacy_old_published = self.__full_effective_file(old_file) if listeners else None
         new_file = file
-        if self.__command_revision is not None and not self.__same_command_paths(old_file, new_file):
+        if (self.__command_revision is not None or file_id in self.__command_branches) and not self.__same_command_paths(
+                old_file, new_file):
+            self.__command_branches.pop(file_id, None)
             self.__command_revision = None
         self.__files_by_id[file_id] = new_file
         self.__pairless_root_count += (new_file.path_pair_id is None) - (old_file.path_pair_id is None)

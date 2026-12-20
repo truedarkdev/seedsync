@@ -126,7 +126,7 @@ class CommandTargetPublication:
             prior = self._snapshot
             self._snapshot = CommandTargets(model.structure_generation, prior.ordered, prior.by_id)
             return
-        identities = model.rendered_command_identities()
+        identities = model.rendered_command_identities(reuse_committed=True)
         assert identities is not None
         self.install(identities)
 
