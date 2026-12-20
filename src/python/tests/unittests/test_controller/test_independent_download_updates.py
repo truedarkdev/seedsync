@@ -359,3 +359,28 @@ def test_steady_peer_progress_and_readers_do_not_acquire_global_model_or_persist
             with controller._Controller__model_lock, controller._Controller__persist.state_transaction():
                 for step in (10, 20, 30, 40):
                     pool.submit(advance, step).result(timeout=1)
+
+
+def test_queue_and_stop_share_one_scan_decision_without_reserving_the_model(tmp_path):
+    with _downloads(tmp_path) as controller:
+        key = ModelFile.build_file_id("peer", "one")
+        other = ModelFile.build_file_id("peer", "two")
+        owner = controller.scan_authority
+        local, remote = owner.coverage()
+        assert {"one", "two"} <= local & remote
+        owner.invalidate("local", "two")
+        assert "two" in local
+        assert not controller.scans.reconciled("two") and controller.scans.reconciled("one")
+        owner.reconcile(set(local), None)
+        assert controller.scans.reconciled("two")
+
+        def command(action, target):
+            responses = _submit(controller, action, target)
+            controller._Controller__process_commands()
+            return responses
+
+        with ThreadPoolExecutor(max_workers=1) as pool, controller._Controller__model_lock:
+            for target in (key, other):
+                assert pool.submit(command, Controller.Command.Action.QUEUE, target).result(timeout=1) == ["ok"]
+            assert pool.submit(command, Controller.Command.Action.STOP, key).result(timeout=1) == ["ok"]
+        assert controller.transfer_lifecycle.epoch(key) > controller.transfer_lifecycle.epoch(other)

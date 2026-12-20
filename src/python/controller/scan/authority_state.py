@@ -55,17 +55,43 @@ class ScanAuthorityState:
             self, lock: Callable[[], AbstractContextManager], model: Callable[[], Model], *,
             intents: Callable[[], Mapping], observations: QueueScanObservations,
     ) -> None:
-        self.local: set[PairId] = set()
-        self.remote: set[PairId] = set()
+        self._coverage: tuple[set[PairId], set[PairId]] = set(), set()
         self.tokens: dict[str, dict[PairId, ScanToken]] = {"local": {}, "remote": {}}
         self.snapshot: dict[str, object] = dict(_INITIAL_PUBLICATION)
         self._lock, self._model, self._intents, self._observations = lock, model, intents, observations
 
+    @property
+    def local(self) -> set[PairId]:
+        return self._coverage[0]
+
+    @local.setter
+    def local(self, pairs: set[PairId]) -> None:
+        self.reconcile(pairs, None)
+
+    @property
+    def remote(self) -> set[PairId]:
+        return self._coverage[1]
+
+    @remote.setter
+    def remote(self, pairs: set[PairId]) -> None:
+        self.reconcile(None, pairs)
+
+    def coverage(self) -> tuple[frozenset[PairId], frozenset[PairId]]:
+        # Publish the two sides together. A read during a new reconciliation
+        # can retain its previous view without borrowing writable membership.
+        local, remote = self._coverage
+        return frozenset(local), frozenset(remote)
+
     def reconcile(self, local: set[PairId] | None, remote: set[PairId] | None) -> None:
-        if local is not None:
-            self.local = set(local)
-        if remote is not None:
-            self.remote = set(remote)
+        before_local, before_remote = self._coverage
+        self._coverage = (before_local if local is None else set(local),
+                          before_remote if remote is None else set(remote))
+
+    def invalidate(self, side: str, pair_id: PairId) -> None:
+        if side == "local":
+            self.reconcile(self.local - {pair_id}, None)
+        else:
+            self.reconcile(None, self.remote - {pair_id})
 
     @property
     def publication_id(self) -> int:
@@ -121,3 +147,11 @@ def scan_read(controller: object, key: str, legacy: str, default: object = None)
     if isinstance(owner, ScanAuthorityState):
         return getattr(owner, key)
     return getattr(controller, legacy, default)
+
+
+def read_coverage(controller: object) -> tuple[frozenset[PairId], frozenset[PairId]]:
+    owner = getattr(controller, "scan_authority", None)
+    if isinstance(owner, ScanAuthorityState):
+        return owner.coverage()
+    return (frozenset(getattr(controller, "_Controller__reconciled_local_path_pair_ids", ()) or ()),
+            frozenset(getattr(controller, "_Controller__reconciled_remote_path_pair_ids", ()) or ()))

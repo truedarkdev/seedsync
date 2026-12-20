@@ -17,7 +17,7 @@ import time
 # my libs
 from .download_history import DownloadHistory
 from .scan.access import RootEvidence, ScanAccess
-from .scan.authority_state import QueueScanObservations, ScanAuthorityState, scan_read
+from .scan.authority_state import QueueScanObservations, ScanAuthorityState, read_coverage, scan_read
 from .scan.active_demand import ActiveScanDemand
 from .scan.final_visibility import FinalMoveVisibility
 from .scan.intake import scan_session_token
@@ -590,9 +590,8 @@ class Controller:
         return self._auxiliary.validate.process
 
     def __reap_idle_auxiliary_workers(self) -> None:
-        with self.__work_state_lock:
-            extract_pending = bool(self._pair_work.extracting)
-            validate_pending = bool(self._pair_work.validating)
+        extract_pending = bool(self._pair_work.extracting)
+        validate_pending = bool(self._pair_work.validating)
         AuxiliaryRuntime(self._auxiliary.extract, self._auxiliary.validate).reap_idle(
             extracting=extract_pending, validating=validate_pending, grace=self.__AUXILIARY_WORKER_IDLE_GRACE_IN_SECS,
         )
@@ -872,10 +871,9 @@ class Controller:
 
     def __begin_lftp_stop_poll(self, stop: StopSettlement) -> None:
         now = time.monotonic()
-        with self.__model_lock:
-            handoff = self._lftp_status.peers
-            self.__invalidate_transfer_status_locked(set(handoff.jobs) if handoff else None)
-            stop.begin_observing(self.__progress_publication_epoch, now)
+        handoff = self._lftp_status.peers
+        self.__invalidate_transfer_status_locked(set(handoff.jobs) if handoff else None)
+        stop.begin_observing(self.__progress_publication_epoch, now)
         self._lftp_status.refresh_at()
 
     def __rollback_lftp_operation(self, operation: _LftpOperation, completion: LftpCompletion,
@@ -989,13 +987,11 @@ class Controller:
             )
 
         return ScanAccess(
-            lambda: self.__model_lock,
             lambda: RootEvidence(
                 getattr(self, "_Controller__model_builder", None),
                 getattr(self, "_Controller__local_scan_process", None),
                 getattr(self, "_Controller__progressive_local_scan_state", None),
-                self.scan_authority.local,
-                self.scan_authority.remote,
+                *read_coverage(self),
             ),
             lambda: (getattr(self, "_Controller__local_scan_process", None), getattr(self, "_Controller__remote_scan_process", None)),
             lambda: getattr(self, "_Controller__path_pairs_by_id", {}), missing,
@@ -1009,7 +1005,7 @@ class Controller:
             lambda: getattr(getattr(self, "_path_pair_refresh", None), "generation", 0),
             self.transfer_lifecycle.epoch,
             self.__is_explicitly_stopped, lambda: self.__persist.stopped_file_names, lambda: self._pending_completions,
-            lambda: self.__pending_queues, lambda: getattr(self, "_Controller__work_state_lock", None),
+            lambda: self.__pending_queues,
         )
 
     @cached_property
@@ -1097,7 +1093,7 @@ class Controller:
 
         return TransferLifecycle(
             TransferProgressFence(
-                lambda: self.__model_lock, lambda: self.__model, lambda: self.__persist.display_progress_floors, evict,
+                lambda: self.__model, lambda: self.__persist.display_progress_floors, evict,
                 lambda: self.__dict__.get("stop_display"),
                 lambda file, epoch: queue_progress_peers(
                     file, self.__model, self._placement_paths, self.scans.reconciled, epoch,
@@ -1365,10 +1361,7 @@ class Controller:
             lambda: ModelReadAccess(self.__model_lock, lambda: self.__model),
             lambda: getattr(self, "_Controller__model_builder", None),
             lambda: getattr(self, "_Controller__path_pairs_by_id", {}),
-            lambda: (
-                scan_read(self, "local", "_Controller__reconciled_local_path_pair_ids", frozenset()),
-                scan_read(self, "remote", "_Controller__reconciled_remote_path_pair_ids", frozenset()),
-            ),
+            lambda: read_coverage(self),
             lambda: scan_read(self, "snapshot", "_Controller__scan_authority_snapshot", {}),
             lambda: getattr(getattr(self, "_Controller__context", None), "breadcrumb_trace", None),
             lambda: getattr(getattr(self, "_Controller__context", None), "performance_diagnostics", None),
@@ -1952,11 +1945,10 @@ class Controller:
         return MappingProxyType(self.__pending_queues)
 
     def __invalidate_queue_scan(self, side: str, pair_id: str | None) -> None:
+        self.scan_authority.invalidate(side, pair_id)
         if side == "local":
-            self.scan_authority.local.discard(pair_id)
             self._Controller__last_local_reconciliation_healthy = False
         else:
-            self.scan_authority.remote.discard(pair_id)
             self._Controller__last_remote_reconciliation_healthy = False
 
     def _queue_issuer(self, writes: FolderCommandWrites | None = None) -> QueueIssuer:

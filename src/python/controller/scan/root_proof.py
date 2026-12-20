@@ -54,7 +54,7 @@ class RootCheck(NamedTuple):
 
 
 def assess(file: ModelFile, builder: ModelBuilder | None, scanner: ScannerProcess | None,
-            accumulator: _ProgressiveScanAccumulator | None, *, remote_pairs: set[PairId] | None,
+            accumulator: _ProgressiveScanAccumulator | None, *, remote_pairs: set[PairId] | frozenset[PairId] | None,
             local_pairs: Collection[PairId] = (), diagnostic: Diagnostic = None) -> RootCheck:
     """Accept only the builder's exact source from the current run and work interval."""
     def reject(reason: str, result: str = "rejected", *, wait_floor: ScanToken | None = None) -> RootCheck:
@@ -64,7 +64,7 @@ def assess(file: ModelFile, builder: ModelBuilder | None, scanner: ScannerProces
     if not file.is_dir or file.full_path != file.name:
         return reject("root_shape")
     pair = file.path_pair_id
-    ready = isinstance(remote_pairs, set) and pair in remote_pairs
+    ready = isinstance(remote_pairs, (set, frozenset)) and pair in remote_pairs
     _record(diagnostic, remote_ready=ready)
     if not ready:
         return reject("remote_not_ready")

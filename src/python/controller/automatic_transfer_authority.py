@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
-from contextlib import AbstractContextManager
 from dataclasses import dataclass
 import os
 
@@ -23,7 +22,6 @@ class AutomaticTransferAuthority:
     stopped_ids: Callable[[], Collection[str]]
     completion_ids: Callable[[], Collection[str]]
     pending_dispatches: Callable[[], Collection[str]]
-    work_lock: Callable[[], AbstractContextManager | None]
 
     def remote_delete_eligible(self, file: ModelFile) -> bool:
         """Require final publication proof before deleting staged remote data."""
@@ -57,8 +55,4 @@ class AutomaticTransferAuthority:
                 or self.explicitly_stopped(file.full_path, file.path_pair_id)
                 or file.file_id not in self.completion_ids()):
             return False
-        lock = self.work_lock()
-        if lock is None:
-            return True
-        with lock:
-            return file.file_id not in self.pending_dispatches()
+        return file.file_id not in self.pending_dispatches()

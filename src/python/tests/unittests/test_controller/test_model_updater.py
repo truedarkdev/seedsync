@@ -2507,7 +2507,7 @@ class TestModelUpdater(unittest.TestCase):
         persist = SimpleNamespace(display_progress_floors={file_id: (90, 90, 100, 1, 100)})
         lifecycle = TransferLifecycle(
             TransferProgressFence(
-                RLock, MagicMock, lambda: persist.display_progress_floors, MagicMock(),
+                MagicMock, lambda: persist.display_progress_floors, MagicMock(),
                 lambda: None, MagicMock(), MagicMock(),
             ), discard_root_evidence=(), invalidate_child_evidence=(),
         )
@@ -2520,7 +2520,7 @@ class TestModelUpdater(unittest.TestCase):
         persist = SimpleNamespace(display_progress_floors={file_id: (90, 90, 100, 1, 100)})
         lifecycle = TransferLifecycle(
             TransferProgressFence(
-                RLock, MagicMock, lambda: persist.display_progress_floors, builder.evict_transfer_progress_for_lifecycle,
+                MagicMock, lambda: persist.display_progress_floors, builder.evict_transfer_progress_for_lifecycle,
                 lambda: None, MagicMock(), MagicMock(),
             ), discard_root_evidence=(), invalidate_child_evidence=(),
         )

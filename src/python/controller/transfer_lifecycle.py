@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, MutableMapping
-from contextlib import AbstractContextManager
 from dataclasses import dataclass
 import json
 from typing import TYPE_CHECKING
@@ -46,7 +45,6 @@ def lifecycle_members(file_id: str) -> ScopeFilter:
 
 @dataclass(frozen=True)
 class TransferProgressFence:
-    lock: Callable[[], AbstractContextManager]
     model: Callable[[], Model]
     floors: Callable[[], MutableMapping]
     evict: Callable[[set[str]], None]
@@ -84,22 +82,21 @@ class TransferLifecycle:
             progress.transition(file_id, explicit_stop)
         else:
             progress.evict({file_id})
-        with progress.lock():
-            display = progress.stop_display()
-            peers: set[str] = set() if display is None else display.prepare(file_id, explicit_stop=explicit_stop)
-            model = progress.model()
-            target = model.published_file(file_id) if explicit_stop else queued_file
-            if isinstance(target, ModelFile):
-                # Stop and Queue revoke only overlapping ownership. Each
-                # disjoint peer must match its own published job and epoch.
-                peers.update(progress.queue_peers(target, self.epoch))
-            if explicit_stop:
-                model.withdraw_folder_progress_for_stop(file_id, self.epoch(file_id))
-            if peers:
-                model.clear_active_progress_overlays_except(peers)
-            else:
-                model.clear_active_progress_overlays()
-            progress.retire_status(peers)
+        display = progress.stop_display()
+        peers: set[str] = set() if display is None else display.prepare(file_id, explicit_stop=explicit_stop)
+        model = progress.model()
+        target = model.published_file(file_id) if explicit_stop else queued_file
+        if isinstance(target, ModelFile):
+            # Stop and Queue revoke only overlapping ownership. Each
+            # disjoint peer must match its own published job and epoch.
+            peers.update(progress.queue_peers(target, self.epoch))
+        if explicit_stop:
+            model.withdraw_folder_progress_for_stop(file_id, self.epoch(file_id))
+        if peers:
+            model.clear_active_progress_overlays_except(peers)
+        else:
+            model.clear_active_progress_overlays()
+        progress.retire_status(peers)
         self.epochs[file_id] = self.epoch(file_id) + 1
 
         belongs = lifecycle_members(file_id)

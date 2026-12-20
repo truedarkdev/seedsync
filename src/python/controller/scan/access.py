@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -25,27 +24,25 @@ class RootEvidence:
     builder: ModelBuilder | None
     local_scan: ScannerProcess | None
     progressive: _ProgressiveScanAccumulator | None
-    local_pairs: set[PairId]
-    remote_pairs: set[PairId] | None
+    local_pairs: frozenset[PairId]
+    remote_pairs: frozenset[PairId]
 
 
 @dataclass
 class ScanAccess:
     """Resolve scan proofs and direct scanner requests without owning command admission."""
 
-    model_lock: Callable[[], AbstractContextManager]
     evidence: Callable[[], RootEvidence]
     scanners: Callable[[], tuple[ScannerProcess | None, ScannerProcess | None]]
     configured_pairs: Callable[[], Mapping[str, PathPair]]
     missing: Callable[..., ScanToken | None]
 
     def reconciled(self, pair_id: PairId) -> bool:
-        with self.model_lock():
-            current = self.evidence()
-            if pair_id not in current.local_pairs or pair_id not in (current.remote_pairs or ()):
-                return False
-            unknown = getattr(current.builder, "unknown_local_path_pair_ids_snapshot", None)
-            return pair_id not in (unknown() if callable(unknown) else ())
+        current = self.evidence()
+        if pair_id not in current.local_pairs or pair_id not in current.remote_pairs:
+            return False
+        unknown = getattr(current.builder, "unknown_local_path_pair_ids_snapshot", None)
+        return pair_id not in (unknown() if callable(unknown) else ())
 
     def check(
             self, file: ModelFile, diagnostic: root_proof.Diagnostic = None, *, allow_reconciled: bool = False,
