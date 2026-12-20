@@ -718,7 +718,7 @@ class Controller:
         return PlacementAuthority(
             lambda: PlacementCommands(self.__command_queue, self.__command_processes, self.__command_flow_lock,
                                       self.__is_explicitly_stopped),
-            self._path_pair_refresh, self.__persist, self._move_attempts, self.__work_state_lock,
+            self._path_pair_refresh, self.__persist, self._move_attempts,
             lambda: self.transfer_lifecycle.epochs, self.decisions,
         )
 
@@ -1621,7 +1621,7 @@ class Controller:
                 lambda: self.__lftp_owner.operations(),
             ),
             CopyRecoveryModel(
-                lambda: self.__model_lock, self.placement_projection,
+                self.placement_projection, self._pending_completions.discard,
                 lambda file_id: ModelUpdater._clear_pending_completion_progress_floor(self, file_id),
                 lambda file_id: self._folder_resume().clear_presentation(file_id), self.wake_process,
             ),

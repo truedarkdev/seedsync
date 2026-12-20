@@ -19,9 +19,9 @@ from controller.placement_projection import PlacementProjection
 
 def test_placement_permit_does_not_leak_a_partial_lock_acquisition():
     commands = PlacementCommands(Queue(), CommandProcesses(lambda: None, 1), Lock(), lambda *_: False)
-    work, refresh, moves = Lock(), PathPairRefreshRequests(), MoveReservations()
-    authority = PlacementAuthority(lambda: commands, refresh, ControllerPersist(), moves, work, dict, OwnerDecisions(lambda: None))
-    held_in_order = work, refresh.lock, commands.lock, commands.queue.mutex, moves.lock
+    refresh, moves = PathPairRefreshRequests(), MoveReservations()
+    authority = PlacementAuthority(lambda: commands, refresh, ControllerPersist(), moves, dict, OwnerDecisions(lambda: None))
+    held_in_order = refresh.lock, commands.lock, commands.queue.mutex, moves.lock
 
     for blocked in held_in_order:
         with blocked:
@@ -42,7 +42,7 @@ def test_placement_permit_does_not_leak_a_partial_lock_acquisition():
 def test_child_permit_fences_only_the_selected_root_and_leaf():
     epochs = {}
     requests = PathPairRefreshRequests()
-    authority = PlacementAuthority(Mock(), requests, ControllerPersist(), MoveReservations(), Lock(), lambda: epochs, OwnerDecisions(lambda: None))
+    authority = PlacementAuthority(Mock(), requests, ControllerPersist(), MoveReservations(), lambda: epochs, OwnerDecisions(lambda: None))
     scope = PlacementCommandScope("release", "release/leaf", "active")
     fence = authority.fence(scope)
     assert fence.is_current()
@@ -97,11 +97,11 @@ def test_publication_admission_uses_owner_and_frees_the_locks_before_file_work()
 
     wake, reserved, release = Event(), Event(), Event()
     commands = PlacementCommands(Queue(), CommandProcesses(lambda: None, 1), Lock(), lambda *_: False)
-    legacy, refresh, moves = Lock(), PathPairRefreshRequests(), MoveReservations()
+    refresh, moves = PathPairRefreshRequests(), MoveReservations()
     decisions = OwnerDecisions(wake.set)
     decisions.start()
     writer = current_thread()
-    authority = PlacementAuthority(lambda: commands, refresh, ControllerPersist(), moves, legacy, dict, decisions)
+    authority = PlacementAuthority(lambda: commands, refresh, ControllerPersist(), moves, dict, decisions)
 
     def reserve(controls):
         assert current_thread() is writer
@@ -115,7 +115,7 @@ def test_publication_admission_uses_owner_and_frees_the_locks_before_file_work()
         reserved.set()
         assert release.wait(2)
 
-    with ThreadPoolExecutor() as pool, legacy:
+    with ThreadPoolExecutor() as pool, authority.persist.state_transaction():
         result = pool.submit(worker)
         try:
             assert wake.wait(1)

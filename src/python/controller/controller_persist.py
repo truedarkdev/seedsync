@@ -161,6 +161,19 @@ class ControllerPersist(Persist):
             self.__apply_folder_change(folder)
             folder.settled.set()
 
+    def join_revocation(self, folder: FolderIntentWrite, expected: tuple[str, str]) -> bool:
+        """A durable removal must never erase a successor's restart record."""
+        if folder.identity is not None or folder.stop is not None:
+            raise ValueError("Expected a single folder revocation")
+        with self.state_transaction():
+            if folder.settled.is_set():
+                return False
+            matches = self.folder_resume_intents.get(folder.file_id) == expected
+            if matches:
+                self.__apply_folder_change(folder)
+            folder.settled.set()
+            return matches
+
     def correct_folder_intent(
             self, file_id: str, expected: tuple[str, str] | None, replacement: tuple[str, str] | None,
     ) -> bool:

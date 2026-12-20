@@ -6,7 +6,6 @@ from collections.abc import Callable, Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
-import errno
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -18,7 +17,6 @@ if TYPE_CHECKING:
     from .lftp_operation_settlement import LftpOperation
     from .move_copy_ownership import MoveCopyAttempt
     from .native_child_placement import NativeChildRecovery
-    from .observed_lock import ObservedLock
     from .pair_activity import PairActivityReader
     from .placement_authority import PlacementAuthority
     from .placement_boundary import PlacementControls
@@ -53,8 +51,8 @@ class CopyRecoveryResumes:
 
 @dataclass(frozen=True)
 class CopyRecoveryModel:
-    lock: Callable[[], ObservedLock]
     files: PlacementProjection
+    retire_pending: Callable[[str], None]
     clear_pending_floor: Callable[[str], None]
     clear_resume: Callable[[str], None]
     wake_turn: Callable[[], None]
@@ -72,12 +70,13 @@ class CopyRecoveryExecution:
     projection: CopyRecoveryModel
     clock: Callable[[], datetime]
 
-    def _resume_current(self, admission: CopyRecoveryAdmission) -> bool:
+    def _resume_current(self, admission: CopyRecoveryAdmission, retired: bool = False) -> bool:
         fence = admission.fence
         intents = self.authority.persist.folder_resume_intents
         except_saved = fence.child_id if admission.saved_intent is not None else None
-        return (admission.saved_record_is_current(intents, self.resumes.persist_path())
-                and not self.resumes.overlaps(fence.scope, intents, except_saved))
+        current = (fence.child_id not in intents if retired else
+                   admission.saved_record_is_current(intents, self.resumes.persist_path()))
+        return current and not self.resumes.overlaps(fence.scope, intents, except_saved)
 
     def check(
             self, name: str, pair_id: str, source: Callable[[], CopyRecoverySource | None],
@@ -98,56 +97,70 @@ class CopyRecoveryExecution:
             if self.resumes.overlaps(scope, persist.folder_resume_intents, file_id if saved_intent is not None else None):
                 publication_source = saved_intent = None
         admission = CopyRecoveryAdmission(
-            paths, fence, partial(self.observe, pair_id), self.authority.try_commit,
+            paths, fence, partial(self.observe, pair_id), self.authority.decide,
             lambda: retry_root_layout_is_disjoint(name, *paths.roots, peers, linux_mountinfo_roots()),
             source=publication_source, saved_intent=saved_intent,
         )
 
-        def claim(install: Callable[[], None]) -> Callable[[], None]:
-            if admission.saved_intent is not None and not self._resume_current(admission):
-                raise OSError(errno.EAGAIN, "copy recovery authority changed", paths.journal)
-            admission.install_marker(moves.entries, moves.overlaps, install)
-            return partial(moves.release, file_id, scope)
+        def claim(controls: PlacementControls, publishing: bool) -> bool:
+            if publishing:
+                if not self._ready(admission, controls):
+                    return False
+            elif admission.saved_intent is not None and not self._resume_current(admission):
+                return False
+            admission.reserve(moves.entries, moves.overlaps)
+            return True
 
-        return self.owner.check(lane, admission, claim, partial(self.commit, admission), persist)
+        return self.owner.check(
+            lane, admission, claim, partial(moves.release, file_id, scope), partial(self.commit, admission), persist,
+        )
 
-    def commit(
-            self, admission: CopyRecoveryAdmission, controls: PlacementControls, revoke: Callable[[], bool] | None = None,
+    def _ready(
+            self, admission: CopyRecoveryAdmission, controls: PlacementControls, *, retired: bool = False,
     ) -> bool:
         fence, paths = admission.fence, admission.paths
         file_id, scope = fence.child_id, fence.scope
-        moves = self.authority.moves
-        activity = self.activity()
-        if ((admission.saved_intent is None) != (revoke is None)
-                or activity.work.reserved(scope.pair_id)
-                or not self._resume_current(admission)
+        moves, activity = self.authority.moves, self.activity()
+        if (activity.work.reserved(scope.pair_id) or not self._resume_current(admission, retired)
                 or self.native.unresolved_root(scope.pair_id, scope.root)
                 or self.native.overlaps_bound_paths(paths.source, paths.final)
                 or admission.has_reservation_conflict(moves.entries, moves.overlaps)):
             return False
-        projection = self.projection
-        lock = projection.lock()
-        if not lock.acquire(blocking=False):
+        published, job = self.projection.files.model().published_file_with_job_identity(file_id)
+        return admission.matches_publication(published, job) and not any(
+            scope.overlaps_path(value) for value in activity.busy_ids(
+                scope.pair_id, ignored_pending_completion_file_id=file_id,
+                ignored_deferred_move_file_id=file_id, publication_controls=controls,
+            )
+        )
+
+    def commit(
+            self, admission: CopyRecoveryAdmission, controls: PlacementControls, retired: bool = False,
+    ) -> bool:
+        fence = admission.fence
+        if retired != (admission.saved_intent is not None):
             return False
-        try:
-            published, job = projection.files.model().published_file_with_job_identity(file_id)
-            if not admission.matches_publication(published, job):
-                return False
-            if any(scope.overlaps_path(value) for value in activity.busy_ids(
-                    scope.pair_id, ignored_pending_completion_file_id=file_id,
-                    ignored_deferred_move_file_id=file_id, publication_controls=controls,
-            )):
-                return False
-            return self.owner.commit(self.authority.persist, fence, self.clock, revoke)
-        finally:
-            lock.release()
+        # The permit owns the reservation map. Consume just this worker's
+        # claim before checking for competing owners and applying markers.
+        entries = self.authority.moves.entries
+        if entries.get(fence.child_id) is not fence.scope:
+            return False
+        del entries[fence.child_id]
+        if not self._ready(admission, controls, retired=retired):
+            return False
+        if not self.owner.commit(self.authority.persist, fence, self.clock, retired_saved_intent=retired):
+            return False
+        # A scan can already show this folder as downloaded. Retire the
+        # matched job at commit, even if projection occurs on the next turn.
+        self.projection.retire_pending(fence.child_id)
+        return True
 
     def project(self, publications: list[Callable[[], None]]) -> None:
         if not self.owner.projection_due:
             return
         effects, authority = self.projection, self.authority
         persist, files = authority.persist, effects.files
-        with authority.work_lock, effects.lock(), ExitStack() as projection_scope:
+        with ExitStack() as projection_scope:
             with authority.refresh.lock:
                 projection = projection_scope.enter_context(self.owner.project_next(persist))
             if projection is not None:

@@ -42,7 +42,10 @@ def test_copy_recovery_admission_rejoins_exact_held_authority(change, accept, pu
     state = CopyRecoveryState((Mock(spec=ScannerProcess), "local"), (Mock(spec=ScannerProcess), "remote"),
                               [], True, (("local", 1), ("remote", 1)))
     fence = PlacementFence(scope, file_id, 0, (0, 0), lambda: change != "fence", nullcontext)
-    admission = CopyRecoveryAdmission(paths, fence, lambda: state, lambda: nullcontext(controls), lambda: True)
+    def permit(check, busy):
+        return busy if controls is None else check(controls)
+
+    admission = CopyRecoveryAdmission(paths, fence, lambda: state, permit, lambda: True)
     proof = Mock(spec=PreparedCopyRecovery)
     proof.namespace_is_current.return_value = change != "namespace"
     lane = Mock(spec=MoveCopyAttempt)
@@ -66,12 +69,13 @@ def test_copy_recovery_admission_rejoins_exact_held_authority(change, accept, pu
     if change == "busy":
         with pytest.raises(CopyRecoveryPermitUnavailable):
             admission.accept(proof)
-        with pytest.raises(CopyRecoveryPermitUnavailable), admission.authorize(proof, publishing_lane=lane):
-            pytest.fail("busy permit yielded")
+        with pytest.raises(CopyRecoveryPermitUnavailable):
+            admission.authorize(proof, lambda _: pytest.fail("busy permit granted"), publishing_lane=lane)
     else:
         assert admission.accept(proof) is accept
-        with admission.authorize(proof, publishing_lane=lane) as authorized:
-            assert (authorized is not None) is publish
+        apply = Mock(return_value=True)
+        assert admission.authorize(proof, apply, publishing_lane=lane) is publish
+        assert apply.call_count == int(publish)
 
 
 @pytest.mark.parametrize(("outcome", "prior_move", "expected_move", "retain_resume"), [
@@ -162,7 +166,6 @@ def test_copy_recovery_owns_selected_record_and_two_sided_marker_scope():
                               (), True, (None, None))
     admission = CopyRecoveryAdmission(paths, fence, lambda: state, nullcontext, lambda: True,
                                       source=source, saved_intent=saved)
-    install = Mock()
 
     def overlaps(owner, key):
         return isinstance(owner, PlacementCommandScope) and owner.overlaps_path(key)
@@ -178,12 +181,26 @@ def test_copy_recovery_owns_selected_record_and_two_sided_marker_scope():
     reverse = PlacementCommandScope.retry("other", "selected", ("other", "release"))
     for conflicting in ({nested: object()}, {other: reverse}, {selected: object()}):
         with pytest.raises(CopyRecoveryPermitUnavailable):
-            admission.install_marker(conflicting, overlaps, install)
-    install.assert_not_called()
+            admission.reserve(conflicting, overlaps)
 
     peer = ModelFile.build_file_id("alias/release/child", "peer")
     peer_owner = object()
     reservations = {peer: peer_owner}
-    admission.install_marker(reservations, overlaps, install)
-    install.assert_called_once_with()
+    admission.reserve(reservations, overlaps)
     assert reservations == {peer: peer_owner, selected: scope}
+
+
+@pytest.mark.parametrize("replaced", [True, False])
+def test_saved_revocation_only_joins_its_own_receipt(replaced):
+    from controller.controller_persist import FolderIntentWrite
+
+    persist = ControllerPersist()
+    original, next_queue = ("a", "roots"), ("b", "roots")
+    persist.folder_resume_intents["release"] = next_queue if replaced else original
+    edit = FolderIntentWrite("release", None)
+    assert persist.join_revocation(edit, original) is not replaced
+    assert edit.settled.is_set()
+    assert persist.folder_resume_intents == ({"release": next_queue} if replaced else {})
+    persist.folder_resume_intents["release"] = original
+    assert not persist.join_revocation(edit, original)
+    assert persist.folder_resume_intents == {"release": original}

@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 import errno
-from typing import Callable, ContextManager, Iterator, Mapping, MutableMapping, Sized
+from typing import Callable, Iterator, Mapping, MutableMapping, Sized
 
 from model import ModelFile
 
@@ -65,7 +65,8 @@ class CopyRecoveryAdmission:
 
     def __init__(
             self, paths: CopyRecoveryPaths, fence: PlacementFence, observe: Callable[[], CopyRecoveryState],
-            permit: Callable[[], ContextManager[PlacementControls | None]], layout_is_disjoint: Callable[[], bool],
+            permit: Callable[[Callable[[PlacementControls], bool], None], bool | None],
+            layout_is_disjoint: Callable[[], bool],
             *, source: CopyRecoverySource | None = None, saved_intent: CopyRecoverySavedIntent | None = None,
     ) -> None:
         self.paths, self.fence = paths, fence
@@ -96,41 +97,43 @@ class CopyRecoveryAdmission:
                 any(fence.scope.overlaps_path(other) or overlaps(owner, fence.child_id)
                     for other, owner in reservations.items()))
 
-    def install_marker(
+    def reserve(
             self, reservations: MutableMapping[str, object], overlaps: Callable[[object, str], bool],
-            install: Callable[[], None],
     ) -> None:
-        """Bind the marker reservation while the placement permit holds the map."""
+        """Reserve the overlapping paths before the worker touches a marker."""
         if self.has_reservation_conflict(reservations, overlaps):
             raise retirement_journal.CopyRecoveryPermitUnavailable(errno.EAGAIN, "copy recovery path owned", self.paths.journal)
-        install()
         reservations[self.fence.child_id] = self.fence.scope
 
     def sessions_current(self) -> bool:
         state = self._observe()
         return self.fence.is_current() and state.local == self._initial.local and state.remote == self._initial.remote
 
-    @contextmanager
     def authorize(
-            self, proof: PreparedCopyRecovery, *, publishing_lane: MoveCopyAttempt | None = None,
-    ) -> Iterator[PlacementControls | None]:
-        with self._permit() as controls:
-            if controls is None:
-                raise retirement_journal.CopyRecoveryPermitUnavailable(errno.EAGAIN, "copy recovery permit busy")
+            self, proof: PreparedCopyRecovery, apply: Callable[[PlacementControls], bool], *,
+            publishing_lane: MoveCopyAttempt | None = None,
+    ) -> bool:
+        if not proof.namespace_is_current():
+            return False
+
+        def decide(controls: PlacementControls) -> bool:
             state = self._observe()
             scope = self.fence.scope
-            allowed = (isinstance(controls.queued, Sized) and len(controls.queued) <= 64
-                       and self.fence.is_current() and not controls.stopped(scope.child, scope.pair_id)
-                       and not controls.overlaps(scope) and state.idle_authoritative
-                       and state.statuses is self._initial.statuses and state.local == self._initial.local
-                       and (publishing_lane is None or state.remote == self._initial.remote
-                            and state.receipts == self._initial.receipts and publishing_lane.available())
-                       and proof.namespace_is_current())
-            yield controls if allowed else None
+            return (isinstance(controls.queued, Sized) and len(controls.queued) <= 64
+                    and self.fence.is_current() and not controls.stopped(scope.child, scope.pair_id)
+                    and not controls.overlaps(scope) and state.idle_authoritative
+                    and state.statuses is self._initial.statuses and state.local == self._initial.local
+                    and (publishing_lane is None or state.remote == self._initial.remote
+                         and state.receipts == self._initial.receipts and publishing_lane.available())
+                    and apply(controls))
+
+        decision = self._permit(decide, None)
+        if decision is None:
+            raise retirement_journal.CopyRecoveryPermitUnavailable(errno.EAGAIN, "copy recovery permit busy")
+        return decision
 
     def accept(self, proof: PreparedCopyRecovery) -> bool:
-        with self.authorize(proof) as controls:
-            return controls is not None
+        return self.authorize(proof, lambda _: True)
 
 
 class SettledCopyRecovery:
@@ -147,8 +150,8 @@ class SettledCopyRecovery:
 
     def check(
             self, lane: MoveCopyAttempt, admission: CopyRecoveryAdmission,
-            claim: Callable[[Callable[[], None]], Callable[[], None]],
-            publish: Callable[[PlacementControls, Callable[[], bool] | None], bool],
+            claim: Callable[[PlacementControls, bool], bool], release: Callable[[], None],
+            publish: Callable[[PlacementControls, bool], bool],
             persist: ControllerPersist,
     ) -> PreparedCopyRecovery | None:
         paths = admission.paths
@@ -159,11 +162,12 @@ class SettledCopyRecovery:
 
         @contextmanager
         def install(proof: PreparedCopyRecovery, replace_marker: Callable[[], None]) -> Iterator[None]:
-            with admission.authorize(proof) as controls:
-                if controls is None:
-                    raise OSError(errno.EAGAIN, "copy recovery authority changed", paths.journal)
-                release = claim(replace_marker)
+            if not admission.authorize(proof, lambda controls: claim(controls, False)):
+                raise OSError(errno.EAGAIN, "copy recovery authority changed", paths.journal)
             try:
+                if not proof.namespace_is_current():
+                    raise OSError(errno.EAGAIN, "copy recovery namespace changed", paths.journal)
+                replace_marker()
                 yield
             finally:
                 release()
@@ -184,25 +188,32 @@ class SettledCopyRecovery:
             assert source is not None
 
             def finish(revoke: Callable[[], bool] | None = None) -> bool:
-                if not proof.confirm(layout_is_disjoint=admission.layout_is_disjoint, checkpoint=checkpoint):
+                still_current = proof.prepare_confirmation(layout_is_disjoint=admission.layout_is_disjoint, checkpoint=checkpoint)
+                if still_current is None:
                     raise OSError(errno.EAGAIN, "copy recovery Final changed before publication", paths.final)
                 checkpoint()
-                with admission.authorize(proof, publishing_lane=lane) as controls:
-                    return controls is not None and publish(controls, revoke)
+                if not admission.authorize(proof, lambda controls: claim(controls, True), publishing_lane=lane):
+                    return False
+                try:
+                    if not still_current():
+                        raise OSError(errno.EAGAIN, "copy recovery Final changed during admission", paths.final)
+                    if revoke is not None and (not revoke() or not still_current()):
+                        return False
+                    return admission.authorize(
+                        proof, lambda controls: publish(controls, revoke is not None), publishing_lane=lane,
+                    )
+                finally:
+                    release()
 
             if saved_intent is None:
                 published = finish()
             else:
                 edit = FolderIntentWrite(admission.fence.child_id, None)
+                expected = saved_intent.identity
 
-                def permit(replace: Callable[[], bool]) -> bool:
-                    def revoke() -> bool:
-                        if not replace():
-                            return False
-                        persist.join_folder_intent(edit)
-                        return True
-
-                    return finish(revoke)
+                def permit(replace_file: Callable[[], bool]) -> bool:
+                    # Only this path is claimed during the ordered replacement.
+                    return finish(lambda: replace_file() and persist.join_revocation(edit, expected))
 
                 published = persist.try_folder_intent_write(saved_intent.path, edit, permit)
             if not published:
@@ -222,12 +233,10 @@ class SettledCopyRecovery:
 
     def commit(
             self, persist: ControllerPersist, fence: PlacementFence, completed_at: Callable[[], datetime],
-            revoke: Callable[[], bool] | None = None,
+            *, retired_saved_intent: bool = False,
     ) -> bool:
         file_id = fence.child_id
         if self._closed or file_id in persist.final_move_succeeded_file_names:
-            return False
-        if revoke is not None and not revoke():
             return False
         if file_id not in persist.downloaded_timestamps:
             persist.downloaded_timestamps[file_id] = completed_at().timestamp()
@@ -235,7 +244,7 @@ class SettledCopyRecovery:
         persist.extracted_file_names.discard(file_id)
         persist.move_failure_counts.pop(file_id, None)
         PlacementOperation(persist, file_id).commit(DownloadCompletion.PLACED)
-        self._ready[file_id] = CopyRecoveryProjection(fence, retired_saved_intent=revoke is not None)
+        self._ready[file_id] = CopyRecoveryProjection(fence, retired_saved_intent=retired_saved_intent)
         return True
 
     @contextmanager

@@ -47,7 +47,6 @@ class PlacementAuthority:
     refresh: PathPairRefreshRequests
     persist: ControllerPersist
     moves: MoveReservations
-    work_lock: ObservedLock
     file_epochs: Callable[[], Mapping[str, int]]
     decisions: OwnerDecisions
 
@@ -80,25 +79,13 @@ class PlacementAuthority:
     def decide(self, admit: Callable[[PlacementControls], _Result], unavailable: _Result) -> _Result:
         """Check concurrent controls and install just the file's claim on the writer."""
         def check() -> _Result:
-            with self._try_controls() as controls:
+            with self.try_commit() as controls:
                 return unavailable if controls is None else admit(controls)
 
         return self.decisions.decide(check, unavailable)
 
     @contextmanager
     def try_commit(self) -> Generator[PlacementControls | None, None, None]:
-        with defer_lock_observations(), self.persist.try_state_transaction() as acquired:
-            if not acquired or not self.work_lock.acquire(blocking=False):
-                yield None
-                return
-            try:
-                with self._try_controls() as controls:
-                    yield controls
-            finally:
-                self.work_lock.release()
-
-    @contextmanager
-    def _try_controls(self) -> Generator[PlacementControls | None, None, None]:
         with defer_lock_observations(), ExitStack() as held:
             commands = self.commands()
             # Match the blocking preflight order. Release all partial acquisitions before retrying.

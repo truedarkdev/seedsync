@@ -475,18 +475,29 @@ class PreparedCopyRecovery:
                 and roots_proof(self.source, self.destination, self.roots) == self.record["root_authority"]
                 and not path_exists(self.source) and not path_exists(self.record["claim"]))
 
-    def confirm(
-            self, *, layout_is_disjoint: Callable[[], bool] | None = None,
-            checkpoint: Callable[[], None] | None = None,
-    ) -> bool:
-        # Always verify Final in the publishing operation that uses this proof.
+    def confirm(self) -> bool:
+        """Synchronous fallback when a restart record owns the resume."""
         if not self.namespace_is_current():
             return False
+        matches, _ = self._observe_final(None, checkpoint=None)
+        return matches and self.namespace_is_current()
+
+    def prepare_confirmation(
+            self, *, layout_is_disjoint: Callable[[], bool], checkpoint: Callable[[], None],
+    ) -> Callable[[], bool] | None:
+        """Check the manifest and bind its bounded observations to the final claim."""
+        if not self.namespace_is_current():
+            return None
         matches, observed = self._observe_final(None, checkpoint=checkpoint)
-        return (matches
-                and (layout_is_disjoint is None or layout_is_disjoint())
-                and self.namespace_is_current()
-                and (checkpoint is None or self._observations_are_current(observed, checkpoint)))
+        if not matches or not layout_is_disjoint() or not self.namespace_is_current():
+            return None
+
+        def still_current() -> bool:
+            # The worker may have waited for an ownership decision after the
+            # walk. A parent directory stamp cannot witness edited descendants.
+            return self._observations_are_current(observed, checkpoint) and self.namespace_is_current()
+
+        return still_current
 
     def _observe_final(
             self, max_entries: int | None, *, checkpoint: Callable[[], None] | None,

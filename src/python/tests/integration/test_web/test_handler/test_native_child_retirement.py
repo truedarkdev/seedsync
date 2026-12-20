@@ -1662,6 +1662,16 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
     peer_id = ModelFile.build_file_id("peer", PAIR)
     persist = controller._Controller__persist
     committed = boundary in ("after-commit", "after-saved-commit")
+    controller.decisions.start()
+    project = controller.copy_recovery.project
+
+    def observe_projection(publications):
+        if controller._Controller__settled_copies.projection_due:
+            assert file_id in persist.final_move_succeeded_file_names
+            assert file_id not in controller._pending_completions, "retired copy still has an active completion"
+        project(publications)
+
+    controller.copy_recovery.project = observe_projection
     assert (file_id in persist.folder_resume_intents) is (boundary in SAVED_INTENT_BEFORE_REVOCATION)
     if boundary in SAVED_INTENT_BEFORE_REVOCATION:
         controller._Controller__persist_controller_path = str(tmp_path / "controller.persist")
@@ -1730,7 +1740,7 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
     (PAIR, "settling-saved-intent-before-new-intent"), (PAIR, "settling-saved-intent-stage"),
     ("pair-b", "settling-saved-intent-rewrite"), (PAIR, "settling-saved-intent-new-intent"),
     (PAIR, "settling-saved-intent-stop"), (PAIR, "settling-saved-intent-refresh"),
-    ("pair-b", "completion-saved-intent-write"),
+    ("pair-b", "completion-saved-intent-write"), (PAIR, "completion-saved-intent-replace"), (PAIR, "marker-replace"),
     (PAIR, "completion-saved-intent-queue"), (PAIR, "completion-saved-intent-stop"),
     (PAIR, "completion-saved-intent-refresh"), (PAIR, "completion-saved-intent-rewrite"),
     (PAIR, "completion-saved-intent-new-intent"), (PAIR, "completion-saved-intent-parked"), (PAIR, "completion-resume"),
@@ -1757,7 +1767,7 @@ def test_fresh_controller_projects_durable_v2_copy_commit(tmp_path, boundary, st
         "settling-saved-intent-before-new-intent", "settling-saved-intent-stage",
         "settling-saved-intent-rewrite", "settling-saved-intent-new-intent",
         "settling-saved-intent-stop", "settling-saved-intent-refresh",
-        "completion-saved-intent-write",
+        "completion-saved-intent-write", "completion-saved-intent-replace", "marker-replace",
         "completion-saved-intent-queue", "completion-saved-intent-stop", "completion-saved-intent-refresh",
         "completion-saved-intent-rewrite", "completion-saved-intent-new-intent", "completion-saved-intent-parked",
         "completion-resume", "completion-queue", "completion-late-leaf", "completion-permit-queue",
@@ -1813,7 +1823,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     saved_intent = case.startswith(("completion-saved-intent", "settling-saved-intent"))
     before_intent_settle = case.startswith("settling-saved-intent-before-")
     saved_intent_rewrite = saved_intent and case.endswith("-rewrite")
-    saved_intent_write = case == "completion-saved-intent-write"
+    saved_intent_write = case in ("completion-saved-intent-write", "completion-saved-intent-replace")
     saved_parent_sync = case == "settling-saved-intent-parent-sync"
     saved_intent_positive = case in ("completion-saved-intent", "settling-saved-intent")
     saved_intent_conflict = saved_intent and not (
@@ -1892,20 +1902,20 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     def held_final_recovery_read(path):
         if large_proof:
             if (path == str(final / "z-tail") and not entered.is_set() and
-                    any(frame.function in ("confirm", "recover") for frame in inspect.stack(context=0))):
+                    any(frame.function in ("prepare_confirmation", "recover") for frame in inspect.stack(context=0))):
                 hold("oversized_final_proof")
             return scandir(path)
         if case.startswith(("completion-", "settling-")):
-            proof_caller = "prepare_copy_recovery" if before_intent_settle else "confirm"
+            proof_caller = "prepare_copy_recovery" if before_intent_settle else "prepare_confirmation"
             if (path == str(final / "nested") and not saved_intent_write and not entered.is_set() and
                     any(frame.function == proof_caller for frame in inspect.stack(context=0))):
                 hold("before_settle_proof" if before_intent_settle else "completion_proof")
             return scandir(path)
         if (case != "final-changes-after-accept" and path == str(final / "nested") and any(
-                frame.function in ("publication_current", "prepare_copy_recovery", "confirm")
+                frame.function in ("publication_current", "prepare_copy_recovery", "prepare_confirmation", "confirm")
                 for frame in inspect.stack(context=0)
         )):
-            if not (temp_sync or parent_sync) and not entered.is_set():
+            if not (temp_sync or parent_sync or case == "marker-replace") and not entered.is_set():
                 hold("recovery")
             elif parent_sync and entered.is_set() and release.is_set():
                 checked_after_sync.set()
@@ -1914,10 +1924,19 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     @contextmanager
     def held_state_preparation(path, serialize):
         with prepare_state_file(path, serialize) as prepared:
-            if (saved_intent_write and path == persisted_path and not entered.is_set() and
+            if (case == "completion-saved-intent-write" and path == persisted_path and not entered.is_set() and
                     any(frame.function == "try_folder_intent_write" for frame in inspect.stack(context=0))):
                 hold("saved_intent_preparation")
             yield prepared
+
+    replace_file = os.replace
+
+    def held_replacement(source, target, *args, **kwargs):
+        if not entered.is_set() and (
+                case == "completion-saved-intent-replace" and target == persisted_path
+                or case == "marker-replace" and target == os.path.basename(marker)):
+            hold("physical_replace")
+        return replace_file(source, target, *args, **kwargs)
 
     def held_after_accept(*args, **kwargs):
         prepared = prepare_recovery(*args, **kwargs)
@@ -1949,7 +1968,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
         digest = snapshot(path, *args, **kwargs)
         witnessed = kwargs.get("observed") is not None or kwargs.get("max_pending_entries") is not None
         if (late_large_replacement and path == destination and witnessed
-                and not replaced_tail.is_set() and any(frame.function == "confirm" for frame in inspect.stack(context=0))):
+                and not replaced_tail.is_set() and any(frame.function == "prepare_confirmation" for frame in inspect.stack(context=0))):
             tail = final / "z-tail" / "payload"
             before, root = tail.stat(), final.stat()
             replacement = tmp_path / "replacement"
@@ -1959,7 +1978,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
             assert final.stat() == root and not os.path.samestat(before, tail.stat())
             replaced_tail.set()
         late_final_proof = case in ("completion-late-leaf", "settling-late-leaf") and any(
-            frame.function == "confirm" for frame in inspect.stack(context=0)
+            frame.function == "prepare_confirmation" for frame in inspect.stack(context=0)
         )
         if (case == "final-changes-after-read" or late_final_proof) and path == destination and witnessed:
             change_final()
@@ -2050,7 +2069,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                 assert _inode_hash(final / "nested" / "payload") == expected
             return
         if case.startswith(("completion-permit-", "settling-permit-")) or saved_intent_conflict:
-            confirmation = retirement_journal.PreparedCopyRecovery.confirm
+            confirmation = retirement_journal.PreparedCopyRecovery.prepare_confirmation
             permit = controller.placement_authority.try_commit
             observed = {}
             permit_done = Event()
@@ -2086,7 +2105,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                             observed["committed"] = recovery_id in persist.final_move_succeeded_file_names
                             permit_done.set()
 
-            with patch.object(retirement_journal.PreparedCopyRecovery, "confirm", after_descendant_proof), \
+            with patch.object(retirement_journal.PreparedCopyRecovery, "prepare_confirmation", after_descendant_proof), \
                     patch.object(retirement_journal, "source_tree_snapshot", measure_final_walk), \
                     patch.object(controller.placement_authority, "try_commit", observe_permit), \
                     ThreadPoolExecutor(max_workers=1) as processing, ThreadPoolExecutor(max_workers=1) as http:
@@ -2146,7 +2165,9 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                         (stage / "late").write_bytes(b"new staged payload")
                 finally:
                     release.set()
-                if case.endswith("refresh"):
+                if case.endswith(("refresh", "-stage")):
+                    # Refresh is rejected by the session check. A returning
+                    # Stage fails the namespace proof before a permit is asked for.
                     deadline = time.monotonic() + 2
                     while not controller.placement_continuity.take_root_ready(PAIR, recovery_id):
                         assert time.monotonic() < deadline
@@ -2178,6 +2199,15 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                     assert controller._path_pair_refresh.completed == prior_generation + 1
                 elif case.endswith("rewrite"):
                     assert (final / "nested" / "payload").read_bytes() == b"fixture updated content"
+                    deadline = time.monotonic() + 2
+                    while not controller.placement_continuity.take_root_ready(PAIR, recovery_id):
+                        assert time.monotonic() < deadline
+                        time.sleep(0.005)
+                    assert not observed["committed"]
+                    assert recovery_id not in persist.final_move_succeeded_file_names, (
+                        "accepted Final after a witnessed descendant changed"
+                    )
+                    assert not controller._Controller__settled_copies.projection_due
                 elif case.endswith("parked"):
                     assert not stage.exists() and _inode_hash(final / "nested" / "payload") == expected
                 elif not case.endswith("new-intent"):
@@ -2267,6 +2297,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
             monkeypatch.setattr(controller.path_refresh, "replace", lambda: None)
         with patch.object(os, "scandir", held_final_recovery_read), patch.object(os, "fsync", held_marker_sync), \
                 patch.object(persist, "_prepare_file", held_state_preparation), \
+                patch.object(os, "replace", held_replacement), \
                 patch.object(retirement_journal, "source_tree_snapshot", change_after_read), \
                 refresh_guard, \
                 patch.object(ControllerHandler, "_queue_action_timeout", return_value=3), \
@@ -2313,6 +2344,9 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                 current = retirement_journal.read(marker)
                 assert current == (dict(interrupted, phase="settled")
                                    if parent_sync or case.startswith("settling-") else interrupted)
+                if case in ("marker-replace", "completion-saved-intent-replace"):
+                    child = ModelFile.build_file_id(recovery_name + "/nested", PAIR)
+                    assert controller._reserve_move_attempt(child) is None
                 if parent_sync:
                     child = ModelFile.build_file_id(recovery_name + "/nested", PAIR)
                     assert controller._reserve_move_attempt(child) is None
