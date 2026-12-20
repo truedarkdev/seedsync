@@ -36,7 +36,7 @@ from .placement_completion import MoveFromStagingResult
 
 from .stage_execution import StageExecution
 from .automatic_placement import (
-    _AutomaticMoveBoundary, _pending_regular_proof_current,
+    _AutomaticMoveBoundary, _pending_regular_proof_current, move_publication_binding,
 )
 from .update_timing import _ModelFinalizationBreadcrumbSpan, _ModelUpdateTimedModelLock
 
@@ -348,15 +348,38 @@ class CandidateMoves:
                 pass
         return MoveExecution(move_result, boundary is None or boundary.lifecycle_current())
 
+    def _existing_final(self, file: ModelFile, quiet: bool) -> tuple[AutomaticMoveOutcome | None, bool]:
+        key, pair = file.file_id, file.path_pair_id
+        recovering = key in self.recovering
+        confirm = self.confirm_retirement if callable(self.confirm_retirement) else None
+        model = self.candidate.folders.model
+        # Only the post-diff pass has a fully published model. Keep the work
+        # transaction, but allow readers through the read-only filesystem probe.
+        if quiet and recovering and confirm is not None and isinstance(model, Model):
+            published = model.published_file(key)
+            binding = move_publication_binding(self.controller, key, pair)
+
+            def read(name: str, pair_id: str | None, size: int, mtime: int | None) -> bool | None:
+                return self.lock.run_unlocked(partial(confirm, name, pair_id, size, mtime))
+
+            result = self.attempts.existing_final(
+                file, self.candidate.local_source, read, retirement_known=not self.unknown, recovering=True,
+            )
+            return result, (published is model.published_file(key)
+                            and binding == move_publication_binding(self.controller, key, pair))
+        return self.attempts.existing_final(
+            file, self.candidate.local_source, confirm, retirement_known=not self.unknown, recovering=recovering,
+        ), True
+
     def run(self,
             file: ModelFile, route: CompletionRoute, trace_completion_gate: bool = False, *, quiet: bool = False,
     ) -> None:
         if self.pending.join is not None and file.file_id == self.pending.file_id:
             self.pending.join["move_visited"] = True
-        existing_final = self.attempts.existing_final(
-            file, self.candidate.local_source, self.confirm_retirement if callable(self.confirm_retirement) else None,
-            retirement_known=not self.unknown, recovering=file.file_id in self.recovering,
-        )
+        existing_final, current = self._existing_final(file, quiet)
+        if not current:
+            self.candidate.model_builder.request_rebuild()
+            return
         if existing_final is not None:
             self.complete(file, existing_final)
             if existing_final is AutomaticMoveOutcome.LOCAL and file.file_id in self.recovering:

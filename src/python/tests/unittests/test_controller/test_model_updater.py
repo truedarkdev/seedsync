@@ -19399,8 +19399,22 @@ class TestModelUpdater(unittest.TestCase):
             if journal_path is not None:
                 self.assertEqual(prior_journal, journal_path.read_bytes())
             if journal_state in ("settled_legacy", "rebased_inode"):
-                with patch.object(retirement_journal, "settled_regular_final",
-                                  wraps=retirement_journal.settled_regular_final) as check:
+                lock = controller._Controller__model_lock = RLock()
+                ordinary_read = retirement_journal.settled_regular_final
+                observations = []
+
+                def inspect_while_reading(*args):
+                    def read_model():
+                        with lock:
+                            observations.append(model.published_file(file_id))
+
+                    reader = Thread(target=read_model)
+                    reader.start()
+                    reader.join(timeout=1)
+                    self.assertFalse(reader.is_alive(), "journal I/O blocked model readers")
+                    return ordinary_read(*args)
+
+                with patch.object(retirement_journal, "settled_regular_final", side_effect=inspect_while_reading) as check:
                     builder.request_rebuild()
                     updater.update()
                     check.assert_not_called()
@@ -19411,11 +19425,29 @@ class TestModelUpdater(unittest.TestCase):
                     builder.request_rebuild()
                     updater.update()
                     check.assert_called_once()
+                    self.assertIsNotNone(observations[0])
                     self.assertEqual(prior_journal, journal_path.read_bytes())
                     controller._pending_completions.add((name, pair_id, None))
                     builder.request_rebuild()
                     updater.update()
                     self.assertEqual(check.call_count, 2)
+
+                    def supersede(*args):
+                        result = ordinary_read(*args)
+                        controller._Controller__transfer_lifecycle_epochs = {file_id: 123}
+                        return result
+
+                    check.side_effect = supersede
+                    controller._pending_completions.add((name, pair_id, None))
+                    builder.request_rebuild()
+                    updater.update()
+                    self.assertEqual(check.call_count, 3)
+                    self.assertIn(file_id, controller._pending_completions)
+                    controller._Controller__move_from_staging.assert_not_called()
+                    check.side_effect = inspect_while_reading
+                    updater.update()
+                    self.assertEqual(check.call_count, 4)
+                    self.assertNotIn(file_id, controller._pending_completions)
 
     def test_deferred_completion_does_not_repeat_the_same_local_scan_request(self):
         controller = self._make_v092_pending_completion_controller()

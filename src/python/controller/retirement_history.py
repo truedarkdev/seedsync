@@ -46,32 +46,45 @@ class RetirementHistory:
             return keys
         retained: dict[str, _Observation] = {}
         for key in keys:
-            if key in pending or key in failed or not candidate.allows(key):
+            if key in pending or key in failed:
+                continue
+            selected = candidate.allows(key)
+            prior = self._checked.get(key) if key in downloaded else None
+            if not selected and prior is None:
                 continue
             row = candidate.new_model.get_file(key)
-            observation = self._observe(journals, candidate, row)
+            observation = self._observe(journals, candidate, row, selected=selected)
             if observation is None:
                 continue
-            prior = self._checked.get(key)
-            if prior is not None and key in downloaded and prior.matches(observation):
+            if prior is not None and prior.matches(observation):
                 retained[key] = prior
-            else:
+            elif selected:
                 self._offered[key] = observation
         self._checked = retained
         return keys - retained.keys()
 
     @staticmethod
-    def _observe(journals: RetirementJournals, candidate: CandidatePublication, row: ModelFile) -> _Observation | None:
+    def _observe(
+            journals: RetirementJournals, candidate: CandidatePublication, row: ModelFile, *, selected: bool,
+    ) -> _Observation | None:
         size = regular_final_size(row, recovering=True)
         if size is None or row.explicitly_stopped:
             return None
         key = row.file_id
-        origin, mtime = candidate.local_source(key, row)
-        if origin != "final" or mtime is None:
-            return None
         remote, local = candidate.source_roots(row)
         if local is None or local.is_staging or local.is_dir or (remote is not None and remote.is_dir):
             return None
+        if selected:
+            origin, mtime = candidate.local_source(key, row)
+            if origin != "final" or mtime is None:
+                return None
+        else:
+            # Peer renders lack a fresh origin. They can only retain a check
+            # against the same admitted sources, binding and journal below.
+            pair = row.path_pair_id
+            if pair not in candidate.evidence.local_pairs or pair not in candidate.evidence.remote_pairs:
+                return None
+            mtime = local.mtime_ns
         path = marker_path(journals.paths.config, key, "")
         try:
             entry = os.lstat(path)
