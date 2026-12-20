@@ -12,6 +12,7 @@ import stat
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import cache
 from heapq import nsmallest
 from typing import Callable, ContextManager, Iterator, Literal, Optional, Protocol, TypedDict, cast
 
@@ -200,18 +201,24 @@ def cleanup_empty_legacy_claims(
         yield LegacyCleanupResult(source_parent, "bounded", "scan_bound", candidate_count=len(claims))
         return
     config_directory = _config_directory(config_path)
-    owned = _journal_claims(markers, None if config_directory == source_parent else config_directory, scan_limit)
-    if owned is None:
-        return
+
+    @cache
+    def owned_claims() -> set[str] | None:
+        # Only an empty tree can reach removal. Read the journals once for
+        # this inventory, and only if a candidate reaches that boundary.
+        return _journal_claims(markers, None if config_directory == source_parent else config_directory, scan_limit)
+
     for claim in claims:
-        if os.path.normcase(os.path.abspath(claim)) not in owned:
-            yield _cleanup_legacy_claim(claim, source_parent, tree_limit, contains_mount, sync_parent)
+        result = _cleanup_legacy_claim(claim, source_parent, tree_limit, contains_mount, sync_parent, owned_claims)
+        if result is not None:
+            yield result
 
 
 def _cleanup_legacy_claim(
         claim: str, source_parent: str, limit: int,
         contains_mount: Callable[[str], bool], sync_parent: Callable[[str], None],
-) -> LegacyCleanupResult:
+        owned_claims: Callable[[], set[str] | None],
+) -> LegacyCleanupResult | None:
     sidecar = claim + ".json"
     directories: list[tuple[str, os.stat_result]] = []
     try:
@@ -227,6 +234,9 @@ def _cleanup_legacy_claim(
         if reason is not None:
             outcome = "bounded" if reason == "tree_bound" else "retained"
             return LegacyCleanupResult(claim, outcome, reason, directory_count=len(directories))
+        owned = owned_claims()
+        if owned is None or os.path.normcase(os.path.abspath(claim)) in owned:
+            return None
         for directory, expected in reversed(directories):
             if contains_mount(claim):
                 raise OSError(errno.EXDEV, "Linux mount appeared during retired-source cleanup", claim)

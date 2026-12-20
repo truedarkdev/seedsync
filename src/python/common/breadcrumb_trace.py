@@ -64,10 +64,11 @@ def _bounded_redaction_text(value: str, limit: int = 4096) -> str:
     return value[:half] + "...<omitted>..." + value[-half:]
 
 
-def _bounded_keyword_match(value: str, keywords: Iterable[str], limit: int = 4096) -> bool:
-    bounded = _bounded_redaction_text(value, limit)
-    lowered = bounded.lower()
-    return any(keyword in lowered for keyword in keywords)
+def _sensitive_ingress_key(key: str) -> bool:
+    """Classify a bounded, exact string once, before looking at its value."""
+    value = key.lower()
+    return ("password" in value or "secret" in value or "token" in value or "auth" in value
+            or "cookie" in value or "session" in value or "api_key" in value)
 
 
 def _bounded_mapping_copy(value: object, max_items: int = _INGRESS_MAPPING_MAX_ITEMS) -> Dict[Any, Any]:
@@ -2082,7 +2083,7 @@ def _bounded_ingress_record(source: object, message: object, details: object,
     ]
 
     def charge(characters: int, structural: int = 16) -> bool:
-        cost = max(0, int(characters)) * 6 + max(0, int(structural))
+        cost = characters * 6 + structural
         if output_budget[0] >= cost:
             output_budget[0] -= cost
             return True
@@ -2096,13 +2097,11 @@ def _bounded_ingress_record(source: object, message: object, details: object,
         # deliberately tiny; the reserved tail covers all final scalars.
         return "<truncated>" if charge(len("<truncated>"), 24) else ""
 
-    def sanitize(value: object, key: Optional[str] = None, depth: int = 0) -> object:
+    def sanitize(value: object, sensitive: bool = False, depth: int = 0) -> object:
         if node_budget[0] <= 0 or output_budget[0] <= 16:
             return truncated()
         node_budget[0] -= 1
-        if key and _bounded_keyword_match(
-                key, ("password", "secret", "token", "auth", "cookie", "session", "api_key"),
-        ):
+        if sensitive:
             return "**REDACTED**" if charge(len("**REDACTED**"), 24) else ""
         if depth >= 3:
             return truncated()
@@ -2142,38 +2141,14 @@ def _bounded_ingress_record(source: object, message: object, details: object,
                     # prefix/suffix truncation or keyword scan, and never
                     # allow an unbounded/custom key conversion to decide
                     # whether the value is safe.
-                    value_pre_sanitized = False
-                    if type(item_key) is str:
-                        oversized_key = len(item_key) > 64
-                        if oversized_key:
-                            sanitized_value = sanitize(
-                                item_value, "<oversized_key_secret>", depth + 1,
-                            )
-                            value_pre_sanitized = True
-                        item_key_str = item_key[:64]
-                        key_is_sensitive = oversized_key or _bounded_keyword_match(
-                            item_key,
-                            (
-                                "password", "secret", "token", "auth", "cookie",
-                                "session", "api_key",
-                            ),
-                        )
+                    if type(item_key) is str and len(item_key) <= 64:
+                        item_key_str = item_key
+                        charge(len(item_key_str), 24)
+                        sanitized_value = sanitize(item_value, _sensitive_ingress_key(item_key), depth + 1)
                     else:
-                        sanitized_value = sanitize(
-                            item_value, "<unclassifiable_key_secret>", depth + 1,
-                        )
-                        value_pre_sanitized = True
-                        item_key_str = "<{}>".format(type(item_key).__name__[:48])
-                        key_is_sensitive = True
-                    # Mapping keys are JSON strings too; include UTF-8 and
-                    # escaping bounds, not only Python character length.
-                    charge(len(item_key_str), 24)
-                    if not value_pre_sanitized:
-                        sanitized_value = sanitize(
-                            item_value,
-                            item_key_str + ("_secret" if key_is_sensitive else ""),
-                            depth + 1,
-                        )
+                        sanitized_value = sanitize(item_value, True, depth + 1)
+                        item_key_str = item_key[:64] if type(item_key) is str else "<{}>".format(type(item_key).__name__[:48])
+                        charge(len(item_key_str), 24)
                     sanitized[item_key_str] = sanitized_value
             except Exception:
                 return truncated()
@@ -2191,7 +2166,7 @@ def _bounded_ingress_record(source: object, message: object, details: object,
                         item = next(items)
                     except StopIteration:
                         break
-                    sanitized_list.append(sanitize(item, None, depth + 1))
+                    sanitized_list.append(sanitize(item, False, depth + 1))
             except Exception:
                 return truncated()
             return sanitized_list

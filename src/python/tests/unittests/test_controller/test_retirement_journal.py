@@ -487,6 +487,35 @@ def test_legacy_cleanup_inventories_stage_once_and_reads_config_only_for_candida
     assert (nonempty / "payload").read_bytes() == b"complete"
 
 
+def test_nonempty_retired_tree_never_opens_unrelated_journals(tmp_path, monkeypatch):
+    stage, config = tmp_path / "stage", tmp_path / "config"
+    config.mkdir()
+    claim = stage / (".seedsync-retire-" + "a" * 48)
+    claim.mkdir(parents=True)
+    (claim / "payload").write_bytes(b"keep")
+    calls = []
+
+    def unknown(*args):
+        calls.append(args)
+        return None
+
+    monkeypatch.setattr(journal, "_journal_claims", unknown)
+
+    def cleanup():
+        return list(journal.cleanup_empty_legacy_claims(
+            str(config / "settings.cfg"), str(stage), scan_limit=128, tree_limit=1024,
+            contains_mount=lambda _: False, sync_parent=lambda _: pytest.fail("unexpected removal"),
+        ))
+
+    result, = cleanup()
+    assert result.reason == "nonempty" and calls == []
+    assert (claim / "payload").read_bytes() == b"keep"
+    empty = stage / (".seedsync-retire-" + "b" * 48)
+    empty.mkdir()
+    assert [row.reason for row in cleanup()] == ["nonempty"]
+    assert len(calls) == 1 and empty.is_dir()
+
+
 def test_legacy_cleanup_retains_replaced_empty_directory(tmp_path):
     claim = tmp_path / (".seedsync-retire-" + "a" * 48)
     member = claim / "member"
