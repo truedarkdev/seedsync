@@ -85,8 +85,8 @@ def test_render_diagnostics_leave_state_before_ingress(mode):
 
     turn = RuntimeTurn(
         Mock(), CommandPhases(Mock(), Mock(), Mock()), RuntimeTurnWork(Mock(), Mock(), render, Mock(), Mock()),
-        context=SimpleNamespace, persist=lambda: SimpleNamespace(state_transaction=transaction),
-        poll_correlation=lambda: None, breadcrumb=Mock(), logger=getLogger(__name__),
+        context=SimpleNamespace, persist=lambda: SimpleNamespace(controller_update=transaction),
+        poll_correlation=lambda: None, logger=getLogger(__name__),
     )
     try:
         with patch.object(emitter, "record_observation", side_effect=observe), \

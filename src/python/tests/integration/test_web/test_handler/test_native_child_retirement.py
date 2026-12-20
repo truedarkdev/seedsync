@@ -326,7 +326,7 @@ def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer
                               f"queue_done={queue.done()} bytes={peer_bytes() if 'model' not in held else None} "
                               f"stage={peer_payload.stat().st_size}", flush=True)
                         if control in ("alias", "hardlink"):
-                            assert held == ["work_state", "persist", "refresh", "command_flow", "command_queue"]
+                            assert held == ["work_state", "refresh", "command_flow", "command_queue"]
                             assert not queue.done() and _inode_hash(staged_child) == expected
                             release.set()
                             turn.result(timeout=2)

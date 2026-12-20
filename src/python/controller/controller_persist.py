@@ -8,13 +8,14 @@ import re
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 import itertools
-from threading import Event, Lock
-from typing import Callable, Iterator, cast
+from threading import Event, Lock, get_ident
+from typing import Callable, Generator, cast
 
 from common import Constants, Persist, PersistError, overrides
 from model import ModelFile
 
 from .observed_lock import ObservedLock, lock_caller_site
+from .persist_snapshot import MarkerSnapshot, MarkerViews
 from .persist_keys import KEY_SEP, canonical_scoped_parts, legacy_scoped_parts
 
 
@@ -24,6 +25,18 @@ class FolderIntentWrite:
     identity: tuple[str, str] | None
     stop: tuple[str, bool] | None = None
     settled: Event = field(default_factory=Event)
+
+    def apply(self, intents: dict[str, tuple[str, str]], stopped: set[str]) -> None:
+        if self.identity is None:
+            intents.pop(self.file_id, None)
+        else:
+            intents[self.file_id] = self.identity
+        if self.stop is not None:
+            stopped_id, marked = self.stop
+            if marked:
+                stopped.add(stopped_id)
+            else:
+                stopped.discard(stopped_id)
 
 
 @dataclass(frozen=True)
@@ -53,6 +66,7 @@ class ControllerPersist(Persist):
 
     def __init__(self):
         self.__lock = ObservedLock("persist_state", logging.getLogger(__name__), reentrant=True)
+        self.__views = MarkerViews()
         self.__write_order = itertools.count(1)
         self.__replace_lock = Lock()
         self.__replacements: dict[str, _PersistReplacement] = {}
@@ -76,6 +90,9 @@ class ControllerPersist(Persist):
         self.display_progress_floors: dict[str, tuple[int, int, int, int, int]] = {}
         self.__marker_identity_migration = 0
 
+    def controller_update(self) -> AbstractContextManager[None]:
+        return self.__views.update(self)
+
     def state_lock_for_monitor(self, logger: logging.Logger) -> ObservedLock:
         self.__lock.set_logger(logger)
         return self.__lock
@@ -84,10 +101,11 @@ class ControllerPersist(Persist):
         return self.__state_transaction(lock_caller_site())
 
     @contextmanager
-    def __state_transaction(self, site: str) -> Iterator[None]:
+    def __state_transaction(self, site: str) -> Generator[None, None, None]:
         self.__lock.acquire(site=site)
         try:
-            yield
+            with self.__views.edit(self):
+                yield
         finally:
             self.__lock.release()
 
@@ -95,13 +113,15 @@ class ControllerPersist(Persist):
         return self.__try_state_transaction(lock_caller_site())
 
     @contextmanager
-    def __try_state_transaction(self, site: str) -> Iterator[bool]:
-        acquired = self.__lock.acquire(blocking=False, site=site)
+    def __try_state_transaction(self, site: str) -> Generator[bool, None, None]:
+        if not self.__lock.acquire(blocking=False, site=site):
+            yield False
+            return
         try:
-            yield acquired
+            with self.__views.edit(self):
+                yield True
         finally:
-            if acquired:
-                self.__lock.release()
+            self.__lock.release()
 
     @overrides(Persist)
     def to_file(self, file_path: str) -> None:
@@ -125,25 +145,25 @@ class ControllerPersist(Persist):
         """Prepare ordered bytes before the caller checks and commits its scoped authority."""
         return self.__write_file(file_path, folder, permit)
 
+    def __apply_folder_change(self, folder: FolderIntentWrite) -> None:
+        folder.apply(self.folder_resume_intents, self.stopped_file_names)
+        # Preserve this exact change after the disk receipt leaves the
+        # outstanding list, including any correction before the turn ends.
+        self.__views.include(folder)
+
     def join_folder_intent(self, folder: FolderIntentWrite) -> None:
         with self.state_transaction():
-            self.__apply_folder_write(folder, self.folder_resume_intents, self.stopped_file_names)
+            self.__apply_folder_change(folder)
             folder.settled.set()
 
-    @staticmethod
-    def __apply_folder_write(
-            folder: FolderIntentWrite, intents: dict[str, tuple[str, str]], stopped: set[str],
-    ) -> None:
-        if folder.identity is None:
-            intents.pop(folder.file_id, None)
-        else:
-            intents[folder.file_id] = folder.identity
-        if folder.stop is not None:
-            stopped_id, marked = folder.stop
-            if marked:
-                stopped.add(stopped_id)
-            else:
-                stopped.discard(stopped_id)
+    def correct_folder_intent(
+            self, file_id: str, expected: tuple[str, str] | None, replacement: tuple[str, str] | None,
+    ) -> bool:
+        with self.state_transaction():
+            if self.folder_resume_intents.get(file_id) != expected:
+                return False
+            self.__apply_folder_change(FolderIntentWrite(file_id, replacement))
+            return True
 
     def discard_folder_intent(self, folder: FolderIntentWrite) -> None:
         # A later ordered replacement excludes this unjoined receipt. The
@@ -161,12 +181,15 @@ class ControllerPersist(Persist):
         while True:
             if current is not None and not current():
                 return False
-            with self.state_transaction():
+            with self.__lock:
                 order = next(self.__write_order)
-                published = self.__replacements.get(destination, _NO_REPLACEMENT).unjoined_folders
-                carried = tuple(receipt for receipt in published if not receipt.settled.is_set())
+                baseline = self.__replacements.get(destination, _NO_REPLACEMENT)
+                carried = tuple(receipt for receipt in baseline.unjoined_folders if not receipt.settled.is_set())
                 pending = carried + (folder,) if folder is not None else carried
-                snapshot = self.__snapshot(pending)
+                cut = self.__views.turn
+                explicit = folder is None and cut.writer == get_ident()
+                markers = self.__views.read(self)
+            snapshot = self.__snapshot(markers.with_receipts(pending))
             # The Controller joins successful writes on a later tick. Carry
             # that exact record across periodic saves until the join, and
             # rebuild if a different writer committed a folder since capture.
@@ -174,9 +197,11 @@ class ControllerPersist(Persist):
                 while True:
                     with self.__replace_lock:
                         previous = self.__replacements.get(destination, _NO_REPLACEMENT)
-                        if folder is None and order <= previous.order:
+                        if not explicit and folder is None and order <= previous.order:
                             return True
-                        if order <= previous.order or published != previous.unjoined_folders:
+                        # A concurrent explicit save can advance the committed
+                        # view even when no folder receipt changed.
+                        if previous is not baseline:
                             break
                     self._backup_before_replace(file_path)
                     superseded = False
@@ -194,6 +219,8 @@ class ControllerPersist(Persist):
                                 superseded = True
                                 return False
                             os.replace(prepared, file_path)
+                            if explicit:
+                                cut.committed = markers
                             self.__replacements[destination] = _PersistReplacement(order, pending)
                             return True
                         finally:
@@ -405,46 +432,42 @@ class ControllerPersist(Persist):
 
     @overrides(Persist)
     def to_str(self) -> str:
-        with self.state_transaction():
-            snapshot = self.__snapshot()
-        return self.__encode(snapshot)
+        with self.__lock:
+            markers = self.__views.read(self)
+        return self.__encode(self.__snapshot(markers))
 
     @staticmethod
     def __encode(snapshot: dict[str, object]) -> str:
         return json.dumps(snapshot, indent=Constants.JSON_PRETTY_PRINT_INDENT)
 
-    def __snapshot(self, unjoined_folders: tuple[FolderIntentWrite, ...] = ()) -> dict[str, object]:
-        intents, stopped = self.folder_resume_intents, self.stopped_file_names
-        if unjoined_folders:
-            intents, stopped = dict(intents), set(stopped)
-            for folder in unjoined_folders:
-                self.__apply_folder_write(folder, intents, stopped)
+    def __snapshot(self, state: MarkerSnapshot) -> dict[str, object]:
+        intents, stopped = state.intents, state.stopped
         snapshot: dict[str, object] = {
-            self.__KEY_DOWNLOADED_FILE_NAMES: list(self.downloaded_file_names),
-            self.__KEY_EXTRACTED_FILE_NAMES: list(self.extracted_file_names),
+            self.__KEY_DOWNLOADED_FILE_NAMES: list(state.downloaded),
+            self.__KEY_EXTRACTED_FILE_NAMES: list(state.extracted),
             self.__KEY_STOPPED_FILE_NAMES: list(stopped),
-            self.__KEY_MOVE_FAILURE_COUNTS: dict(self.move_failure_counts),
-            self.__KEY_FINAL_MOVE_SUCCEEDED: list(self.final_move_succeeded_file_names),
+            self.__KEY_MOVE_FAILURE_COUNTS: dict(state.failures),
+            self.__KEY_FINAL_MOVE_SUCCEEDED: list(state.placed),
             self.__KEY_MARKER_IDENTITY_MIGRATION: self.__marker_identity_migration,
         }
-        if self.resume_source_identities:
+        if state.resume:
             snapshot[self.__KEY_RESUME_SOURCES] = {
                 key: {"size": identity[0], "mtime": identity[1]}
-                for key, identity in self.resume_source_identities.items()
+                for key, identity in state.resume.items()
             }
         if intents:
             snapshot[self.__KEY_FOLDER_RESUME_INTENTS] = {
                 key: {"source": identity[0], "scope": identity[1]}
                 for key, identity in intents.items()
             }
-        if self.display_progress_floors:
+        if state.floors:
             snapshot[self.__KEY_DISPLAY_PROGRESS_FLOORS] = {
                 key: {"bytes": value[0], "percent": value[1], "size": value[2],
                       "mtime": value[3], "subset": value[4]}
-                for key, value in self.display_progress_floors.items()
+                for key, value in state.floors.items()
             }
         # Keep old/v0.8.6 files byte-compatible when no completion times
         # have ever been recorded; the field remains optional on disk.
-        if self.downloaded_timestamps:
-            snapshot[self.__KEY_DOWNLOADED_TIMESTAMPS] = dict(self.downloaded_timestamps)
+        if state.timestamps:
+            snapshot[self.__KEY_DOWNLOADED_TIMESTAMPS] = dict(state.timestamps)
         return snapshot

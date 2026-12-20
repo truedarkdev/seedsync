@@ -159,15 +159,8 @@ class FolderWrites(Generic[Launch, Waiter]):
             return False
 
     def discard_joined(self, target: str, receipt: FolderIntentWrite, previous: tuple[str, str] | None) -> None:
-        with self._persist.state_transaction():
-            intents = self._persist.folder_resume_intents
-            if intents.get(receipt.file_id) != receipt.identity:
-                return
-            if previous is None:
-                intents.pop(receipt.file_id, None)
-            else:
-                intents[receipt.file_id] = previous
-        self._save_correction(target).add_done_callback(self._report_correction)
+        if self._persist.correct_folder_intent(receipt.file_id, receipt.identity, previous):
+            self._save_correction(target).add_done_callback(self._report_correction)
 
     def begin_shutdown(self) -> None:
         self._closing = True
@@ -233,8 +226,9 @@ class FolderWrites(Generic[Launch, Waiter]):
             if not write.retire_previous or write.kind is not FolderWriteKind.STOP:
                 return FolderWriteResult.UNWRITTEN, None, None
             # The prior saved identity can no longer be replayed, even if Stop failed.
-            with self._persist.state_transaction():
-                previous = self._persist.folder_resume_intents.pop(file_id, None)
+            previous = self._persist.folder_resume_intents.get(file_id)
+            if not self._persist.correct_folder_intent(file_id, previous, None):
+                return FolderWriteResult.SUPERSEDED, None, None
         elif receipt is not None:
             previous = None
             self._persist.discard_folder_intent(receipt)
@@ -249,8 +243,7 @@ class FolderWrites(Generic[Launch, Waiter]):
                 except Exception:
                     self._warn("Could not retire saved folder presentation")
             elif previous is not None:
-                with self._persist.state_transaction():
-                    self._persist.folder_resume_intents.setdefault(file_id, previous)
+                self._persist.correct_folder_intent(file_id, None, previous)
         if not closing:
             return None, None, None
         return (FolderWriteResult.FAILED if receipt is None else FolderWriteResult.SUPERSEDED), None, None

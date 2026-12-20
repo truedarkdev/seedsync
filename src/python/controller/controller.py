@@ -635,12 +635,10 @@ class Controller:
             self, file_id: str, dispatch: PendingQueueDispatch,
             guarded: ChildQueueGuard,
     ) -> bool:
-        # The controller owns source and lifecycle mutations under this lock.
-        # Keep the check short and release it before the backend can block.
-        # This is the dispatch boundary: no other operation can introduce
-        # a job between this worker's complete census and its dispatch.
-        # Later controls queue behind this operation on the same executor.
-        with self.__persist.state_transaction():
+        # A guard reads live dispatch and scan ownership, not the snapshot
+        # used by background saves. Later commands share the serial executor.
+        # Release the admission check before any transport operation.
+        with self.__work_state_lock:
             deadline = guarded.command.queue_deadline_monotonic
             return (
                 self.__pending_queues.owns(file_id, dispatch)
@@ -1317,7 +1315,7 @@ class Controller:
             RuntimeTurnWork(observe_workers, configuration.turn, model.run,
                             lambda: self.__reap_idle_auxiliary_workers(), lambda: self.periodic_memory.sample()),
             context=lambda: self.__context, persist=lambda: self.__persist, poll_correlation=lambda: self._poll_trace.correlation,
-            breadcrumb=lambda *args, **kwargs: self.events.record(*args, **kwargs), logger=self.logger,
+            logger=self.logger,
         )
 
     def exit(self) -> None:

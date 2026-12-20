@@ -5457,11 +5457,12 @@ class TestController(unittest.TestCase):
             self.controller.runtime_turn.run()
         trace.record_progress_lineage.assert_not_called()
 
-    def test_process_holds_persist_transaction_across_controller_tick(self):
+    def test_process_publishes_one_complete_marker_view_without_blocking_readers(self):
         persist = ControllerPersist()
         self.controller._Controller__persist = persist
         process_started = threading.Event()
         continue_process = threading.Event()
+        observations = []
         serialization_started = threading.Event()
         serialization_finished = threading.Event()
         submission_after_transaction = []
@@ -5472,12 +5473,14 @@ class TestController(unittest.TestCase):
 
         def process_tick(native_publications, _delete_deliveries):
             native_publications.append(submit_native_publication)
+            persist.downloaded_file_names.add("active")
             process_started.set()
             self.assertTrue(continue_process.wait(2))
+            persist.final_move_succeeded_file_names.add("active")
 
         def serialize():
             serialization_started.set()
-            persist.to_str()
+            observations.append(ControllerPersist.from_str(persist.to_str()))
             serialization_finished.set()
 
         self.controller.runtime_turn.tick = process_tick
@@ -5488,11 +5491,17 @@ class TestController(unittest.TestCase):
         serialization_thread = threading.Thread(target=serialize)
         serialization_thread.start()
         self.assertTrue(serialization_started.wait(2))
-        self.assertFalse(serialization_finished.wait(0.05))
+        self.assertTrue(serialization_finished.wait(1))
+        self.assertFalse(observations[0].downloaded_file_names)
+        self.assertFalse(observations[0].final_move_succeeded_file_names)
+        self.assertIsNone(persist._ControllerPersist__lock._hold)
         continue_process.set()
 
         process_thread.join(2)
         serialization_thread.join(2)
+        current = ControllerPersist.from_str(persist.to_str())
+        self.assertEqual({"active"}, current.downloaded_file_names)
+        self.assertEqual({"active"}, current.final_move_succeeded_file_names)
         self.assertEqual(submission_after_transaction, [True])
         self.assertFalse(process_thread.is_alive())
         self.assertFalse(serialization_thread.is_alive())

@@ -2092,7 +2092,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             if same_mount:
                 assert (final.stat().st_ino == original_inode) is not fallback_to_copy
                 if not fallback_to_copy:
-                    assert native_reads == ([(True, True)] if same_mount_limit else [])
+                    assert native_reads == ([(True, False)] if same_mount_limit else [])
         elif retirement_granted and retirement_stop:
             assert not stage.exists() and (final / "volume/one.bin").read_bytes() == b"one.bin"
             assert file_id not in persist.final_move_succeeded_file_names

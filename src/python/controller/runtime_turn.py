@@ -1,11 +1,10 @@
-"""Run one controller turn and deliver effects after releasing Persist."""
+"""Run the controller writer and deliver effects after publishing its marker state."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
 from logging import Logger
-import time
 from typing import TYPE_CHECKING
 
 from common.performance_diagnostics import (
@@ -96,27 +95,19 @@ class RuntimeTurn:
     def __init__(
             self, state: ProcessShutdown, commands: CommandPhases, work: RuntimeTurnWork,
             *, context: Callable[[], Context], persist: Callable[[], ControllerPersist], poll_correlation: Callable[[], str | None],
-            breadcrumb: Callable[..., None], logger: Logger,
+            logger: Logger,
     ) -> None:
         self.state, self.commands, self.work = state, commands, work
         self.context, self.persist, self.poll_correlation = context, persist, poll_correlation
-        self.breadcrumb, self.logger = breadcrumb, logger
+        self.logger = logger
 
     def run(self) -> None:
         with observe_cycle(self.context(), self.poll_correlation()) as timer, render_observations():
             publications: Effects = []
             with terminal_replies(self.logger) as deliveries:
-                started = time.monotonic()
-                with self.persist().state_transaction():
-                    waited = int((time.monotonic() - started) * 1000)
-                    if waited >= 100:
-                        self.breadcrumb(
-                            stage="persist_transaction", message="persist_transaction_lock_acquired",
-                            details={"wait_ms": waited}, event_type="diagnostic", corr_id="controller-persist",
-                        )
+                with self.persist().controller_update():
                     self.tick(publications, deliveries)
-                # Reaping can join a worker. Sampling and replies also run
-                # outside the Persist transaction.
+                # Reaping, diagnostics and replies can now observe this turn.
                 timer.switch(DURATION_CONTROLLER_AUXILIARY_REAP)
                 self.work.reap_idle()
                 timer.switch(DURATION_CONTROLLER_DIAGNOSTICS)
