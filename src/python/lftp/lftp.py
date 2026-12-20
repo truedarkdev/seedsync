@@ -1855,8 +1855,9 @@ class Lftp:
             self.__setup_ftps()
         else:
             self.__setup_sftp()
-        # Keep pget status snapshots fresher to reduce valid stop/resume rollback.
-        self.__set(Lftp.__SET_PGET_SAVE_STATUS, "2")
+        # LFTP resumes segmented files from its last saved offsets. Killing a
+        # running job does not flush them, so set the interval before it starts.
+        self.__set(Lftp.__SET_PGET_SAVE_STATUS, "0.25")
 
     def __setup_sftp(self):
         # Auto-add server to known host file

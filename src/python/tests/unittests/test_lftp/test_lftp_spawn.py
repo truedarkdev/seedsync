@@ -198,7 +198,7 @@ class TestLftpSpawn(unittest.TestCase):
 
         settings = sent_settings(fake)
         self.assertEqual("1", settings.get("sftp:auto-confirm"))
-        self.assertEqual("2", settings.get("pget:save-status"))
+        self.assertEqual("0.25", settings.get("pget:save-status"))
         self.assertEqual("false", settings.get("cmd:save-rl-history"))
         self.assertEqual("false", settings.get("cmd:save-cwd-history"))
         self.assertNotIn("ftp:ssl-force", settings)
@@ -228,7 +228,7 @@ class TestLftpSpawn(unittest.TestCase):
         self.assertEqual("false", settings.get("ssl:verify-certificate"))
         self.assertEqual("TLS", settings.get("ftp:ssl-auth"))
         self.assertEqual("true", settings.get("ftp:passive-mode"))
-        self.assertEqual("2", settings.get("pget:save-status"))
+        self.assertEqual("0.25", settings.get("pget:save-status"))
         self.assertNotIn("sftp:auto-confirm", settings)
         self.assertLess(
             fake.sendlines.index("set ftp:ssl-force true"),

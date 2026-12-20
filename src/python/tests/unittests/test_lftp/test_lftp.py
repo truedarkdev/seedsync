@@ -3990,7 +3990,7 @@ class TestLftpPromptClassification(unittest.TestCase):
                 call("set cmd:save-rl-history false"),
                 call("set cmd:save-cwd-history false"),
                 call("set sftp:auto-confirm 1"),
-                call("set pget:save-status 2"),
+                call("set pget:save-status 0.25"),
             ],
             process.sendline.call_args_list
         )
@@ -4043,7 +4043,7 @@ class TestLftpPromptClassification(unittest.TestCase):
                 call("set cmd:save-cwd-history false"),
                 call("set sftp:auto-confirm 1"),
                 call("set sftp:set-permissions false"),
-                call("set pget:save-status 2"),
+                call("set pget:save-status 0.25"),
             ],
             process.sendline.call_args_list
         )
@@ -4067,7 +4067,7 @@ class TestLftpPromptClassification(unittest.TestCase):
                         call("set cmd:save-rl-history false"),
                         call("set cmd:save-cwd-history false"),
                         call("set sftp:auto-confirm 1"),
-                        call("set pget:save-status 2"),
+                        call("set pget:save-status 0.25"),
                     ],
                     process.sendline.call_args_list
                 )
