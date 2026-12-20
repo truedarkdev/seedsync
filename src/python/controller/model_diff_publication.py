@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 
 class ApplyReplacement(Protocol):
-    def __call__(self, operation: Callable[[], object], *, reservation_file: ModelFile | None = None) -> object: ...
+    def __call__(self, operation: Callable[[], object], *, target: str, reservation_file: ModelFile | None = None) -> object: ...
 
 
 class ApplyFloor(Protocol):
@@ -200,16 +200,16 @@ class ModelDiffPublisher:
         if change == ModelDiff.Change.ADDED:
             assert new is not None
             self._replace(lambda: model.add_file(new, structural_job_identity=self._metadata(change, new, floor)[0]),
-                          reservation_file=new)
+                          target=new.file_id, reservation_file=new)
         elif change == ModelDiff.Change.REMOVED:
             assert old is not None
-            self._replace(lambda: model.remove_file(old.file_id))
+            self._replace(lambda: model.remove_file(old.file_id), target=old.file_id)
         elif change == ModelDiff.Change.UPDATED:
             assert new is not None and metadata is not None
             identity, context = metadata
             self._replace(lambda: model.update_file(
                 new, structural_job_identity=identity, publication_context=context,
-            ), reservation_file=new)
+            ), target=new.file_id, reservation_file=new)
 
 
 class ModelDiffCompletion:

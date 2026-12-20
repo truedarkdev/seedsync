@@ -125,7 +125,7 @@ def replacement_status_evidence(
     return accepted
 
 
-def older_counterless_overlay_ids(
+def superseded_overlay_reports(
         owners: Mapping[str, tuple[int, str]], overlay_ids: AbstractSet[str],
         raw: Mapping[str, Sequence[TransferStatus]], displayed: Sequence[TransferStatus],
         *, raw_observed: bool, excluded_ids: AbstractSet[str],
@@ -143,9 +143,7 @@ def older_counterless_overlay_ids(
         job_id = getattr(row, "id", None)
         if (getattr(row, "state", None) == TransferStatus.State.RUNNING and type(job_id) is int
                 and (not raw_observed or job_id >= 0) and job_id < prior_job
-                and getattr(getattr(row, "type", None), "value", None) == prior_type
-                and getattr(row.total_transfer_state, "size_local", None) is None
-                and getattr(row.total_transfer_state, "percent_local", None) is None):
+                and getattr(getattr(row, "type", None), "value", None) == prior_type):
             retained.add(file_id)
     return retained
 

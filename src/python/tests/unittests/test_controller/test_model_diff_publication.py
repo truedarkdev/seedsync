@@ -35,7 +35,8 @@ def test_model_diff_publisher_orders_candidate_prepare_mutation_and_finish():
         assert receipt is prepared
         order.append(("finish", change))
 
-    def replace(operation, *, reservation_file=None):
+    def replace(operation, *, target, reservation_file=None):
+        assert target == (reservation_file or updated).file_id
         order.append(("write", reservation_file))
         operation()
 

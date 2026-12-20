@@ -12095,10 +12095,15 @@ class TestController(unittest.TestCase):
         seed_completion_progress(self.controller, counters={root_id: (100, 4100)})
         seed_completion_progress(self.controller, floor_identities={root_id: old_identity})
         model = Model()
-        model._Model__published_file_job_identities[root_id] = fresh_identity
+        root = ModelFile("ExampleRoot", True)
+        root.path_pair_id = pair_id
+        root.state = ModelFile.State.DOWNLOADING
+        root.is_stoppable = True
+        model.add_file(root)
         fresh_overlay = ActiveProgressOverlay(100, 4100, None, None)
-        model._Model__active_progress_overlays[root_id] = fresh_overlay
-        model._Model__active_progress_overlay_job_identities[root_id] = fresh_identity
+        self.assertEqual(({root_id}, "accepted"), model.publish_active_lftp_root_counters(
+            {root_id: fresh_overlay}, {root_id: fresh_identity}, lambda _: True,
+        ))
         self.controller._Controller__model = model
 
         count = self.controller._command_completions().invalidate_ancestors(
@@ -12107,8 +12112,8 @@ class TestController(unittest.TestCase):
 
         self.assertEqual(1, count)
         self.assertEqual(fresh_identity, model.published_file_job_identity(root_id))
-        self.assertIs(fresh_overlay, model._Model__active_progress_overlays[root_id])
-        self.assertEqual(fresh_identity, model._Model__active_progress_overlay_job_identities[root_id])
+        self.assertIs(fresh_overlay, model.active_progress_overlay(root_id))
+        self.assertEqual(fresh_identity, model.active_progress_overlay_job_identities_snapshot()[root_id])
 
     def test_confirmed_delete_with_no_pending_ancestor_context_reports_zero(self):
         file_path = os.path.join("ExampleRoot", "target.bin")

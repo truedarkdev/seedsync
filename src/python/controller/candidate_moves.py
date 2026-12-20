@@ -116,8 +116,8 @@ class CandidateMoves:
             lambda path, pair: controller._Controller__is_explicitly_stopped(path, pair),
         )
 
-    def replace(self, operation: Callable[[], object], *, reservation_file: ModelFile | None = None) -> object:
-        return self.candidate.replace(operation, reservation_file=reservation_file,
+    def replace(self, operation: Callable[[], object], *, target: str, reservation_file: ModelFile | None = None) -> object:
+        return self.candidate.replace(operation, target=target, reservation_file=reservation_file,
                                       cancel=self.attempts.cancel_pre_admission)
 
     def route(self,

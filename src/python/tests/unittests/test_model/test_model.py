@@ -226,7 +226,7 @@ class TestStructuralMirrorPublication(unittest.TestCase):
         self.assertEqual((51, "mirror"), observed[0][1])
         self.assertEqual(1124, observed[0][0].display_size_total)
         self.assertEqual(500, observed[0][0].display_transferred_size)
-        self.assertFalse(model._Model__active_progress_overlays)
+        self.assertFalse(model.active_progress_overlays_snapshot())
 
     def test_structural_binding_survives_controller_durable_envelope(self):
         import json

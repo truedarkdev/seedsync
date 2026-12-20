@@ -281,13 +281,14 @@ class ProgressPublication:
     def _cached_mirrors(self) -> dict[str, JobIdentity]:
         return self.healthy_cached_mirrors() | self._refreshing_mirrors()
 
-    def replace(self, operation: Callable[[], object]) -> object:
+    def replace(self, operation: Callable[[], object], *, target: str | None = None) -> object:
         protected, peer_ids = self._protected()
         return self._model.apply_authoritative_root_replacement(
             operation, self.statuses, self._authority.root_epoch,
             protected_overlays=protected, counterless_base_file_ids=peer_ids,
             cached_mirror_owners=self._cached_mirrors(),
             pending_completion_matches=self._pending_matches if self._poll.intake.fresh_healthy else None,
+            target=target,
         )
 
     def replace_scan_delta(self, operation: Callable[[], object], *, after_full_build: bool) -> object:

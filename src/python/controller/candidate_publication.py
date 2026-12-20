@@ -257,12 +257,12 @@ class CandidatePublication:
         )
 
     def replace(self,
-            operation: Callable[[], object], *, reservation_file: Optional[ModelFile] = None,
+            operation: Callable[[], object], *, target: str | None = None, reservation_file: Optional[ModelFile] = None,
             cancel: Callable[[ModelFile], None] | None = None,
     ) -> object:
         """Use the Model's one progress-provenance publication boundary."""
         try:
-            return self.transfer.progress.replace(operation)
+            return self.transfer.progress.replace(operation, target=target)
         except Exception:
             self.retry.rearm(self.model_builder)
             if reservation_file is not None and cancel is not None:
@@ -291,7 +291,7 @@ class CandidatePublication:
             replacement = copy.deepcopy(phase_source)
             replacement.final_move_pending = pending
             self.annotate_move(replacement)
-            self.replace(lambda: self.folders.model.update_file(replacement))
+            self.replace(lambda: self.folders.model.update_file(replacement), target=file.file_id)
         except Exception:
             # Presentation must not change move authorization or its
             # result. Keep the in-memory phase truthful if publication fails.

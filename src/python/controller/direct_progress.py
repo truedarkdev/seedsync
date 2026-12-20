@@ -11,7 +11,7 @@ from model.transfer import TransferStatus
 from model import ActiveProgressOverlay, Model, ModelError
 
 from .active_progress_publication import (
-    admit_direct_root_counters, direct_root_status_rejection, older_counterless_overlay_ids,
+    admit_direct_root_counters, direct_root_status_rejection, superseded_overlay_reports,
     other_roots_need_reconciliation,
 )
 
@@ -69,7 +69,7 @@ class DirectProgress:
     def _preserve_older(self, model: Model, poll: CounterPoll, stopped: Callable[[str, str | None], bool]) -> None:
         if self.outcome == "status_identity" or not self.prior or not poll.rows:
             return
-        eligible = older_counterless_overlay_ids(
+        eligible = superseded_overlay_reports(
             self.prior_jobs, self.prior.keys(), poll.raw, poll.rows,
             raw_observed=bool(poll.raw_count), excluded_ids=poll.malformed,
         )
@@ -137,8 +137,7 @@ class DirectProgress:
                 # A failed calculation can also return after a newer publication.
                 admission = None
             with lock:
-                # The model swaps its complete overlay map. Do not clear or
-                # overwrite a newer publication when this attempt returns.
+                # Never replace a newer publication when this attempt returns.
                 if not current() or model.version != version:
                     stale = True
                     self.outcome = "lifecycle_epoch"
@@ -153,6 +152,12 @@ class DirectProgress:
                     return
                 if len(self.jobs) == 1:
                     self.target = next(iter(self.jobs))
+                if any(key in self.prior_jobs and self.prior_jobs[key] != job for key, job in self.jobs.items()):
+                    # Replace ownership and reconcile the other current rows
+                    # together. Dropping every overlay here exposes stale bases.
+                    self.outcome = "job_identity"
+                    self.reconcile = len(self.jobs) > 1
+                    return
                 for key in overlays:
                     file = model.get_file(key)
                     if (key not in eligible or lifecycle(key) != eligible[key]

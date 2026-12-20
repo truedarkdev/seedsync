@@ -131,3 +131,42 @@ def test_cached_mirror_confirms_owned_root_only_while_lease_matches():
     state.healthy_lease = (expiry, 3)
     publication.replace(lambda: model.update_file(copy(file)))
     assert model.active_progress_overlay(file.file_id) is None
+
+
+def test_out_of_order_job_with_bytes_never_rewinds_the_peer_during_reconciliation():
+    from unittest.mock import MagicMock
+
+    from controller.model_updater import ModelUpdater
+    from tests.unittests.test_controller.test_model_updater import TestModelUpdater
+
+    for job, sent, expected in ((1, 25, 60), (3, 6, 6)):
+        fixtures = TestModelUpdater()
+        controller, _, model = fixtures._make_late_older_multi_root_fixture()
+        model.start_download_snapshots()
+        first, peer = "active-a.bin", "active-b.bin"
+        row = fixtures._multi_root_status
+        controller._Controller__lftp.status.side_effect = [
+            [row(first, 2, 60, 60), row(peer, 2, 60, 60)],
+            [row(first, job, sent, sent), row(peer, 2, 85, 85)],
+        ]
+        updater = ModelUpdater(controller)
+        seen = []
+
+        def observe(*_):
+            snapshot = model.downloads.scope(None)
+            seen.append(tuple(snapshot.get(key).record()["transferred_size"] for key in (first, peer)))
+
+        try:
+            updater.update()
+            observe()
+            listener = MagicMock()
+            listener.model_version_published.side_effect = observe
+            model.add_listener(listener)
+            controller._lftp_status.next_poll_at = None
+            controller._lftp_status.idle_authoritative = False
+            updater.update()
+            assert seen[0] == (60, 60) and seen[-1] == (expected, 85)
+            assert all(a in (60, expected) and b in (60, 85) for a, b in seen)
+            assert [b for _, b in seen] == sorted(b for _, b in seen)
+        finally:
+            updater.close()

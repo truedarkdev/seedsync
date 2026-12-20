@@ -14,6 +14,7 @@ from threading import Lock
 # my libs
 from common.completion_trace import completion_boolean, completion_counter
 from common import AppError
+from .active_downloads import ActiveDownload, ActiveDownloads, ActiveProgressOverlay as ActiveProgressOverlay
 from .download_snapshot import DownloadSnapshot
 from .file import ModelFile
 
@@ -26,15 +27,6 @@ class ModelError(AppError):
     Exception indicating a model error
     """
     pass
-
-
-@dataclass(frozen=True)
-class ActiveProgressOverlay:
-    """Immutable, live-only presentation facts for one canonical root."""
-    download_progress: Optional[int]
-    transferred_size: Optional[int]
-    downloading_speed: Optional[int]
-    eta: Optional[int]
 
 
 @dataclass(frozen=True)
@@ -123,16 +115,7 @@ class Model:
         # matches the replacement roots' persisted timestamp snapshot.
         self.__downloaded_timestamp_overlay_generation = 0
         self.__version_publication_callback: Optional[Callable[[int, int], None]] = None
-        # Authoritative scans own ModelFile topology and lifecycle state.  This
-        # copy-on-write map owns only fresh LFTP presentation values.
-        self.__active_progress_overlays: Dict[str, ActiveProgressOverlay] = {}
-        # Kept with the live-only values so a later status can never be
-        # mistaken for a continuation of a cleared LFTP job.
-        self.__active_progress_overlay_job_identities: Dict[str, tuple[int, str]] = {}
-        # The controller owns lifecycle advancement, but the Model owns the
-        # browser-facing projection.  Bind each admitted counter to both so a
-        # root replacement can retain only the exact still-live transfer.
-        self.__active_progress_overlay_lifecycle_epochs: Dict[str, int] = {}
+        self.__active = ActiveDownloads()
         self.__authoritative_root_replacement: Optional[_AuthoritativeRootReplacement] = None
         self.__suppress_active_progress_clear = 0
         self.__pending_legacy_overlay_corrections: Dict[str, ModelFile] = {}
@@ -212,7 +195,7 @@ class Model:
         # events, never for per-pulse overlay publication.
         previous_published = self.__published_files_by_id.get(file.file_id)
         previous_identity = self.__published_file_job_identities.get(file.file_id)
-        identity = self.__active_progress_overlay_job_identities.get(file.file_id)
+        identity = self.__active.job(file.file_id)
         identity_source = "active"
         if identity is None:
             if isinstance(structural_job_identity, tuple) and len(structural_job_identity) == 2 and \
@@ -265,7 +248,7 @@ class Model:
         published.final_move_active = file.final_move_active
         published.path_pair_id = file.path_pair_id
         published.path_pair_name = file.path_pair_name
-        overlay = self.__active_progress_overlays.get(file.file_id)
+        overlay = self.__active.counters(file.file_id)
         progress = overlay or completion_progress
         if progress is not None:
             published.download_progress = progress.download_progress
@@ -301,7 +284,7 @@ class Model:
                     "source": publication_source,
                     "job": job_ref,
                     "job_source": identity_source if job_ref is not None else "unavailable",
-                    "lifecycle_epoch": self.__active_progress_overlay_lifecycle_epochs.get(file.file_id),
+                    "lifecycle_epoch": self.__active.epoch(file.file_id),
                     "base_state": getattr(file.state, "name", None),
                     "effective_state": getattr(published.state, "name", None),
                     "base_progress": file.download_progress,
@@ -494,7 +477,7 @@ class Model:
     def __full_effective_file(self, file: ModelFile) -> ModelFile:
         """Freeze a recursive legacy callback record outside the hot path."""
         published = file.detached_snapshot()
-        overlay = self.__active_progress_overlays.get(file.file_id)
+        overlay = self.__active.counters(file.file_id)
         if overlay is not None:
             published.download_progress = overlay.download_progress
             published.transferred_size = overlay.transferred_size
@@ -728,9 +711,7 @@ class Model:
     def __owner_addition_fence(self) -> tuple:
         return (self.__version, self.__structure_generation, self.__downloaded_timestamp_overlay_generation,
                 self.__startup_folder_generation,
-                tuple(self.__active_progress_overlays.items()),
-                tuple(self.__active_progress_overlay_lifecycle_epochs.items()),
-                tuple(self.__active_progress_overlay_job_identities.items()),
+                tuple(self.__active.snapshot().items()),
                 self.__authoritative_root_replacement is not None, self.__suppress_active_progress_clear,
                 bool(self.__retiring_progress_overlay_job_identities))
 
@@ -738,7 +719,7 @@ class Model:
             self, rendered: "Model", selected: frozenset[str], expected_timestamp_generation: int,
     ) -> Optional[_PreparedOwnerAdditions]:
         """Prepare bounded, independently covered new local roots without notification."""
-        if (not selected or len(selected) > 8 or len(self.__active_progress_overlays) > 16
+        if (not selected or len(selected) > 8 or len(self.__active) > 16
                 or self.__retiring_progress_overlay_job_identities or self.__authoritative_root_replacement is not None
                 or self.__suppress_active_progress_clear or
                 self.__downloaded_timestamp_overlay_generation != expected_timestamp_generation
@@ -789,7 +770,7 @@ class Model:
                                        scope_versions, tuple(notifications))
 
     def owner_additions_current(self, prepared: _PreparedOwnerAdditions) -> bool:
-        return (prepared.owner is self and not prepared.committed and len(self.__active_progress_overlays) <= 16
+        return (prepared.owner is self and not prepared.committed and len(self.__active) <= 16
                 and prepared.fence == self.__owner_addition_fence())
 
     def install_prevalidated_owner_additions(self, prepared: _PreparedOwnerAdditions) -> None:
@@ -901,7 +882,7 @@ class Model:
         # A later healthy status can replace the live overlay before the
         # replacement lifecycle settles.  That is still active progress, not
         # the terminal/base correction the queued legacy record requires.
-        if file_id in self.__active_progress_overlays:
+        if file_id in self.__active:
             return
         old_file = self.__pending_legacy_overlay_corrections.pop(file_id, None)
         if old_file is not None and file is not None:
@@ -960,23 +941,24 @@ class Model:
 
 
     def active_progress_overlay(self, file_id: str) -> Optional[ActiveProgressOverlay]:
-        return self.__active_progress_overlays.get(file_id)
+        return self.__active.counters(file_id)
 
     def single_active_progress_owner(self) -> Optional[tuple[str, ActiveProgressOverlay]]:
         """Return the sole owned counter when an empty poll has no row to identify it."""
-        if len(self.__active_progress_overlay_job_identities) != 1:
+        jobs = self.__active.jobs()
+        if len(jobs) != 1:
             return None
-        key = next(iter(self.__active_progress_overlay_job_identities))
-        overlay = self.__active_progress_overlays.get(key)
+        key = next(iter(jobs))
+        overlay = self.__active.counters(key)
         return None if overlay is None else (key, overlay)
 
     def active_progress_overlays_snapshot(self) -> Dict[str, ActiveProgressOverlay]:
         """Return a value snapshot for an atomic replacement transaction."""
-        return dict(self.__active_progress_overlays)
+        return {key: row.counters for key, row in self.__active.snapshot().items()}
 
     def active_progress_overlay_job_identities_snapshot(self) -> dict[str, tuple[int, str]]:
         """Return the live overlay job identities for one updater transaction."""
-        return dict(self.__active_progress_overlay_job_identities)
+        return self.__active.jobs()
 
     def matching_active_progress_overlays(
             self, snapshots: Dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]],
@@ -988,15 +970,15 @@ class Model:
         matched: Set[str] = set()
         for file_id, (overlay, identity) in snapshots.items():
             file = self.__files_by_id.get(file_id)
-            epoch = self.__active_progress_overlay_lifecycle_epochs.get(file_id)
+            epoch = self.__active.epoch(file_id)
             continuing_mirror = file_id in continuing_mirror_file_ids and identity[1] == "mirror"
             try:
                 current_epoch = lifecycle_epoch_for(file_id)
             except Exception:
                 continue
             if file is not None and type(epoch) is int and type(current_epoch) is int and epoch == current_epoch and \
-                    self.__active_progress_overlays.get(file_id) == overlay and \
-                    self.__active_progress_overlay_job_identities.get(file_id) == identity and \
+                    self.__active.counters(file_id) == overlay and \
+                    self.__active.job(file_id) == identity and \
                     self.__published_file_job_identities.get(file_id) == identity and \
                     self.__candidate_can_retain_active_projection(
                         file, allow_empty_local=True, max_progress=100,
@@ -1030,21 +1012,19 @@ class Model:
         }
         retained_before = {
             file_id: self.__full_effective_file(file)
-            for file_id in self.__active_progress_overlays
+            for file_id in self.__active
             if (file := self.__files_by_id.get(file_id)) is not None
-        } if self.__active_progress_overlays and self.__file_listeners() else {}
+        } if self.__active and self.__file_listeners() else {}
         pending_before = {
             file_id: (self.__files_by_id.get(file_id), overlay)
             for file_id in pending_completion_ids
-            if (overlay := self.__active_progress_overlays.get(file_id)) is not None
+            if (overlay := self.__active.counters(file_id)) is not None
         }
         for file_id in retired_file_ids:
-            identity = self.__active_progress_overlay_job_identities.get(file_id)
+            identity = self.__active.job(file_id)
             if identity is not None:
                 self.__retiring_progress_overlay_job_identities[file_id] = identity
-            self.__active_progress_overlays.pop(file_id, None)
-            self.__active_progress_overlay_job_identities.pop(file_id, None)
-            self.__active_progress_overlay_lifecycle_epochs.pop(file_id, None)
+            self.__active.discard(file_id)
             self.__pending_legacy_overlay_corrections.pop(file_id, None)
         self.__suppress_active_progress_clear += 1
         try:
@@ -1073,7 +1053,7 @@ class Model:
                 global_version, scope_version = self.__advance_version(file)
                 self.__notify_versioned_change(file, global_version, scope_version)
             for file_id, old_file in retained_before.items():
-                if file_id in self.__active_progress_overlays and file_id in self.__files_by_id:
+                if file_id in self.__active and file_id in self.__files_by_id:
                     self.__pending_legacy_overlay_corrections[file_id] = old_file
             for file_id in retired_file_ids:
                 self.__retiring_progress_overlay_job_identities.pop(file_id, None)
@@ -1088,6 +1068,7 @@ class Model:
             counterless_base_file_ids: AbstractSet[str] = frozenset(),
             cached_mirror_owners: Optional[Dict[str, tuple[int, str]]] = None,
             pending_completion_matches: Optional[Callable[[str, tuple[int, str]], bool]] = None,
+            target: Optional[str] = None,
     ) -> object:
         """Apply reconciliation without letting a same-job root regress.
 
@@ -1103,7 +1084,9 @@ class Model:
         retire: Set[str] = set()
         pending_retirements: Set[str] = set()
         continuing_mirrors: Dict[str, tuple[int, str]] = {}
-        for file_id, identity in self.__active_progress_overlay_job_identities.items():
+        # A sibling may still be awaiting its own replacement. Revoking
+        # its overlay here would briefly expose its earlier scan counters.
+        for file_id, identity in self.__active.jobs(target).items():
             status = statuses_by_file_id.get(file_id)
             status_id = getattr(status, "id", None)
             status_type = getattr(getattr(status, "type", None), "value", None)
@@ -1118,11 +1101,11 @@ class Model:
             state = getattr(status, "state", None)
             running = getattr(state, "name", None) == "RUNNING"
             if file_id in protected:
-                # Only a missing filtered row or the independently admitted
-                # older counterless owner may fall back to the current overlay.
+                # A uniquely identified older job has no authority over the
+                # newer owner, even if its late report includes byte counts.
                 if status is None or (
                     running and type(status_id) is int and 0 <= status_id < identity[0]
-                    and status_type == identity[1] and byte_count is None and percent is None
+                    and status_type == identity[1]
                 ):
                     continue
                 protected.discard(file_id)
@@ -1130,7 +1113,7 @@ class Model:
                 epoch = lifecycle_epoch_for(file_id)
             except Exception:
                 epoch = None
-            stored_epoch = self.__active_progress_overlay_lifecycle_epochs.get(file_id)
+            stored_epoch = self.__active.epoch(file_id)
             # A bounded cached row can confirm the existing overlay's owner
             # while a poll is pending. It cannot establish a new projection.
             if (status is None and cached_mirror_owners is not None and identity[1] == "mirror"
@@ -1169,14 +1152,15 @@ class Model:
         # Counters are continuity state; rate metadata is an observation of
         # the current status/candidate.  Keep the former monotonic while
         # publishing the latter from this replacement atomically.
-        for file_id, overlay in tuple(self.__active_progress_overlays.items()):
+        for file_id, record in self.__active.snapshot(target).items():
+            overlay = record.counters
             if file_id in retire or file_id in protected:
                 continue
             status = statuses_by_file_id.get(file_id)
             file = self.__files_by_id.get(file_id)
             if status is None or file is None:
                 continue
-            identity = self.__active_progress_overlay_job_identities.get(file_id)
+            identity = self.__active.job(file_id)
             continuing_mirror = identity is not None and identity == continuing_mirrors.get(file_id)
             previous = roots_before_replacement.get(file_id)
             if previous is not file and not self.__replacement_can_retain_active_projection(
@@ -1206,7 +1190,7 @@ class Model:
             refreshed = ActiveProgressOverlay(progress, transferred, speed, eta)
             if refreshed == overlay:
                 continue
-            self.__active_progress_overlays[file_id] = refreshed
+            self.__active.refresh(file_id, refreshed)
             self.__publish_overlay_change(file_id, file, caller="apply_authoritative_root_replacement")
         return result
 
@@ -1267,7 +1251,7 @@ class Model:
         )
         return self.__candidate_can_retain_active_projection(
             file, allow_empty_local=same_empty_local, max_progress=100 if protected else 99,
-            bound_counters=self.__active_progress_overlays.get(file.file_id) if continuing_mirror else None,
+            bound_counters=self.__active.counters(file.file_id) if continuing_mirror else None,
             allow_zero_base_counters=continuing_mirror,
         )
 
@@ -1280,18 +1264,16 @@ class Model:
         fallback = replacement.physical_base_fallbacks.get(file_id)
         if file.transferred_size is None and fallback is not None and type(file.local_size) is int and file.local_size >= fallback:
             file.transferred_size = fallback
-        if file_id not in self.__active_progress_overlays:
+        if file_id not in self.__active:
             return
         confirmed_job = replacement.continuing_mirrors.get(file_id)
         continuing_mirror = confirmed_job is not None and \
-            self.__active_progress_overlay_job_identities.get(file_id) == confirmed_job
+            self.__active.job(file_id) == confirmed_job
         if not self.__replacement_can_retain_active_projection(
                 self.__files_by_id.get(file_id), file, protected=file_id in replacement.protected,
                 continuing_mirror=continuing_mirror,
         ):
-            self.__active_progress_overlays.pop(file_id, None)
-            self.__active_progress_overlay_job_identities.pop(file_id, None)
-            self.__active_progress_overlay_lifecycle_epochs.pop(file_id, None)
+            self.__active.discard(file_id)
 
     def clear_active_progress_overlays(
             self, *, publication_context: Optional[dict[str, object]] = None,
@@ -1300,10 +1282,7 @@ class Model:
         """Discard live-only values and publish each affected root's base state."""
         if self.__suppress_active_progress_clear:
             return
-        removed_file_ids = set(self.__active_progress_overlays)
-        self.__active_progress_overlays = {}
-        self.__active_progress_overlay_job_identities = {}
-        self.__active_progress_overlay_lifecycle_epochs = {}
+        removed_file_ids = self.__active.replace({})
         for file_id in sorted(removed_file_ids):
             self.__publish_overlay_change(
                 file_id, self.__files_by_id.get(file_id), caller="clear_active_progress_overlays",
@@ -1313,18 +1292,16 @@ class Model:
     def withdraw_folder_progress_for_stop(self, file_id: str, lifecycle_epoch: int) -> None:
         """Revoke a running folder's overlay without republishing its old base."""
         published, owner = self.published_file_with_job_identity(file_id)
-        overlay = self.__active_progress_overlays.get(file_id)
+        overlay = self.__active.counters(file_id)
         if (published is None or published.state != ModelFile.State.DOWNLOADING or
                 not published.is_dir or not published.is_stoppable or published.explicitly_stopped or
                 owner is None or owner[1] != "mirror" or
-                self.__active_progress_overlay_job_identities.get(file_id) != owner or
-                self.__active_progress_overlay_lifecycle_epochs.get(file_id) != lifecycle_epoch or
+                self.__active.job(file_id) != owner or
+                self.__active.epoch(file_id) != lifecycle_epoch or
                 overlay is None or type(overlay.transferred_size) is not int or overlay.transferred_size <= 0 or
                 published.transferred_size != overlay.transferred_size):
             return
-        self.__active_progress_overlays.pop(file_id)
-        self.__active_progress_overlay_job_identities.pop(file_id)
-        self.__active_progress_overlay_lifecycle_epochs.pop(file_id)
+        self.__active.discard(file_id)
         self.clear_published_file_job_identity_if_matches(file_id, owner)
         # Scoped readers can still read the last committed projection. The
         # normal stopped-row mutation will replace it with current scan evidence.
@@ -1341,11 +1318,9 @@ class Model:
             file_id for file_id in preserved_file_ids
             if isinstance(file_id, str)
         }
-        removed_file_ids = set(self.__active_progress_overlays).difference(preserved)
+        removed_file_ids = set(self.__active).difference(preserved)
         for file_id in removed_file_ids:
-            self.__active_progress_overlays.pop(file_id, None)
-            self.__active_progress_overlay_job_identities.pop(file_id, None)
-            self.__active_progress_overlay_lifecycle_epochs.pop(file_id, None)
+            self.__active.discard(file_id)
         for file_id in sorted(removed_file_ids):
             self.__publish_overlay_change(
                 file_id, self.__files_by_id.get(file_id), caller="clear_active_progress_overlays_except",
@@ -1362,33 +1337,7 @@ class Model:
         Only roots that still satisfy the direct-projection authority fence are
         restored.  The updater holds the Model lock while calling this method.
         """
-        normalized: dict[str, ActiveProgressOverlay] = {}
-        normalized_identities: dict[str, tuple[int, str]] = {}
-        for file_id, overlay in overlays.items():
-            identity = job_identities.get(file_id)
-            file = self.__files_by_id.get(file_id)
-            if not isinstance(file_id, str) or not isinstance(overlay, ActiveProgressOverlay) or \
-                    not isinstance(identity, tuple) or len(identity) != 2 or \
-                    type(identity[0]) is not int or identity[0] < 0 or \
-                    not isinstance(identity[1], str) or not identity[1] or \
-                    file is None or file.state != ModelFile.State.DOWNLOADING or \
-                    not file.is_stoppable or file.explicitly_stopped or \
-                    file.display_size_total is not None or file.display_transferred_size is not None:
-                continue
-            normalized[file_id] = overlay
-            normalized_identities[file_id] = identity
-        changed_root_ids = set(self.__active_progress_overlays).union(normalized)
-        changed = {
-            file_id for file_id in changed_root_ids
-            if self.__active_progress_overlays.get(file_id) != normalized.get(file_id) or
-            self.__active_progress_overlay_job_identities.get(file_id) != normalized_identities.get(file_id)
-        }
-        self.__active_progress_overlays = normalized
-        self.__active_progress_overlay_job_identities = normalized_identities
-        self.__active_progress_overlay_lifecycle_epochs = {
-            file_id: self.__active_progress_overlay_lifecycle_epochs[file_id]
-            for file_id in normalized if file_id in self.__active_progress_overlay_lifecycle_epochs
-        }
+        changed = self.__active.restore(self.__files_by_id, overlays, job_identities)
         for file_id in sorted(changed):
             self.__publish_overlay_change(
                 file_id, self.__files_by_id.get(file_id), caller="restore_active_progress_overlays",
@@ -1404,13 +1353,11 @@ class Model:
         identity fence makes replacement-job cleanup safe if a later
         publication has already installed a different root projection.
         """
-        if self.__active_progress_overlay_job_identities.get(file_id) != job_identity:
+        if self.__active.job(file_id) != job_identity:
             return False
-        if file_id not in self.__active_progress_overlays:
+        if file_id not in self.__active:
             return False
-        self.__active_progress_overlays.pop(file_id, None)
-        self.__active_progress_overlay_job_identities.pop(file_id, None)
-        self.__active_progress_overlay_lifecycle_epochs.pop(file_id, None)
+        self.__active.discard(file_id)
         self.__publish_overlay_change(
             file_id, self.__files_by_id.get(file_id), caller="clear_active_progress_overlay_if_job_identity_matches",
         )
@@ -1427,17 +1374,14 @@ class Model:
         and emits one corrective full-tree update through the clear path.
         """
         normalized = {
-            file_id: overlay for file_id, overlay in overlays.items()
-            if isinstance(file_id, str) and isinstance(overlay, ActiveProgressOverlay)
+            key: ActiveDownload(row, None, None) for key, row in overlays.items()
+            if isinstance(key, str) and isinstance(row, ActiveProgressOverlay)
         }
         changed = {
-            file_id for file_id in changed_root_ids
-            if file_id in self.__files_by_id and
-            self.__active_progress_overlays.get(file_id) != normalized.get(file_id)
+            key for key in changed_root_ids if key in self.__files_by_id
+            and self.__active.counters(key) != (normalized[key].counters if key in normalized else None)
         }
-        self.__active_progress_overlays = normalized
-        self.__active_progress_overlay_job_identities = {}
-        self.__active_progress_overlay_lifecycle_epochs = {}
+        self.__active.replace(normalized)
         for file_id in sorted(changed):
             self.__publish_overlay_change(
                 file_id, self.__files_by_id[file_id], caller="replace_active_progress_overlays",
@@ -1450,104 +1394,15 @@ class Model:
             lifecycle_epoch_matches: Callable[[str], bool],
             lifecycle_epoch_for: Optional[Callable[[str], object]] = None,
     ) -> tuple[set[str], str]:
-        """Publish fresh LFTP counters only onto already-authoritative roots.
-
-        This is intentionally narrower than general overlay replacement.  It
-        cannot establish download state, actions, topology, or display-union
-        values; a failed admission clears the projection and leaves those
-        concerns to the normal model reconciliation path.
-        """
-        normalized: dict[str, ActiveProgressOverlay] = {}
-        normalized_identities: dict[str, tuple[int, str]] = {}
-        identity_mismatches: dict[str, tuple[int, str]] = {}
-        identity_rejected = False
-        for file_id, overlay in overlays.items():
-            identity = job_identities.get(file_id)
-            file = self.__files_by_id.get(file_id)
-            if not isinstance(file_id, str) or not isinstance(overlay, ActiveProgressOverlay) or \
-                    not isinstance(identity, tuple) or len(identity) != 2 or \
-                    type(identity[0]) is not int or not isinstance(identity[1], str) or \
-                    identity[0] < 0 or not identity[1] or file is None:
-                self.clear_active_progress_overlays()
-                return set(), "job_identity"
-            if not callable(lifecycle_epoch_matches) or not lifecycle_epoch_matches(file_id):
-                self.clear_active_progress_overlays()
-                return set(), "lifecycle_epoch"
-            try:
-                lifecycle_epoch = lifecycle_epoch_for(file_id) if callable(lifecycle_epoch_for) else None
-            except Exception:
-                lifecycle_epoch = None
-            if callable(lifecycle_epoch_for) and type(lifecycle_epoch) is not int:
-                self.clear_active_progress_overlays()
-                return set(), "lifecycle_epoch"
-            previous_epoch = self.__active_progress_overlay_lifecycle_epochs.get(file_id)
-            if previous_epoch is not None and lifecycle_epoch is not None and previous_epoch != lifecycle_epoch:
-                self.clear_active_progress_overlays()
-                return set(), "lifecycle_epoch"
-            previous_identity = self.__active_progress_overlay_job_identities.get(file_id)
-            if previous_identity is not None and previous_identity != identity:
-                identity_rejected = True
-                # LFTP job ids are monotonic within the controller lifecycle.
-                # A newer replacement must retire the old projection; an
-                # older late row must leave the newer projection untouched.
-                if identity[0] > previous_identity[0]:
-                    identity_mismatches[file_id] = previous_identity
-                continue
-            if file.state != ModelFile.State.DOWNLOADING or not file.is_stoppable or \
-                    file.explicitly_stopped or file.display_size_total is not None or \
-                    file.display_transferred_size is not None:
-                self.clear_active_progress_overlays()
-                return set(), "root_authority"
-            prior_overlay = self.__active_progress_overlays.get(file_id)
-            if previous_identity == identity and prior_overlay is not None:
-                # A delayed positive counter from the same live job must not
-                # repaint an already-published root backwards.  Zero and
-                # None remain explicit reset/unknown values; rate metadata is
-                # intentionally always taken from the incoming status.
-                progress = overlay.download_progress
-                if type(progress) is int and progress > 0 and \
-                        type(prior_overlay.download_progress) is int:
-                    progress = max(progress, prior_overlay.download_progress)
-                transferred_size = overlay.transferred_size
-                if type(transferred_size) is int and transferred_size > 0 and \
-                        type(prior_overlay.transferred_size) is int:
-                    transferred_size = max(transferred_size, prior_overlay.transferred_size)
-                overlay = ActiveProgressOverlay(
-                    progress, transferred_size, overlay.downloading_speed, overlay.eta,
-                )
-            normalized[file_id] = overlay
-            normalized_identities[file_id] = identity
-
-        if identity_rejected:
-            for file_id, previous_identity in sorted(identity_mismatches.items()):
-                self.clear_active_progress_overlay_if_job_identity_matches(
-                    file_id, previous_identity,
-                )
-            return set(), "job_identity"
-
-        changed_root_ids = set(self.__active_progress_overlays).union(normalized)
-        changed = {
-            file_id for file_id in changed_root_ids
-            if self.__active_progress_overlays.get(file_id) != normalized.get(file_id) or
-            self.__active_progress_overlay_job_identities.get(file_id) != normalized_identities.get(file_id)
-        }
-        self.__active_progress_overlays = normalized
-        self.__active_progress_overlay_job_identities = normalized_identities
-        next_epochs: Dict[str, int] = {}
-        if callable(lifecycle_epoch_for):
-            for file_id in normalized:
-                try:
-                    epoch = lifecycle_epoch_for(file_id)
-                except Exception:
-                    continue
-                if type(epoch) is int:
-                    next_epochs[file_id] = epoch
-        self.__active_progress_overlay_lifecycle_epochs = next_epochs
+        """Publish counters independently. Structural reconciliation resolves rejected owners."""
+        changed, outcome = self.__active.observe(
+            self.__files_by_id, overlays, job_identities, lifecycle_epoch_matches, lifecycle_epoch_for,
+        )
         for file_id in sorted(changed):
             self.__publish_overlay_change(
                 file_id, self.__files_by_id.get(file_id), caller="publish_active_lftp_root_counters",
             )
-        return changed, "accepted"
+        return (changed if outcome == "accepted" else set()), outcome
 
     def set_base_logger(self, base_logger: logging.Logger) -> None:
         self.logger = base_logger.getChild("Model")
@@ -1655,9 +1510,7 @@ class Model:
         # A suppressed replacement can remove the root before its retained
         # overlay reaches a clear path.  It must never attach to a later root
         # that reuses the same canonical identity.
-        self.__active_progress_overlays.pop(file_id, None)
-        self.__active_progress_overlay_job_identities.pop(file_id, None)
-        self.__active_progress_overlay_lifecycle_epochs.pop(file_id, None)
+        self.__active.discard(file_id)
         self.__pending_legacy_overlay_corrections.pop(file_id, None)
         global_version, scope_version = self.__advance_version(file)
         if legacy_published is not None:

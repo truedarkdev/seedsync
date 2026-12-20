@@ -25,7 +25,7 @@ def test_update_entry_is_a_single_orchestration_layer():
 def _candidate():
     return CandidatePublication(
         folders=None, model_builder=Mock(), choice=SimpleNamespace(pair=SimpleNamespace(build=None)),
-        transfer=SimpleNamespace(progress=SimpleNamespace(replace=lambda operation: operation())),
+        transfer=SimpleNamespace(progress=SimpleNamespace(replace=lambda operation, *, target: operation())),
         scan_wave=None, evidence=SimpleNamespace(local_pairs={"a"}, remote_pairs={"a"}),
         retry=PublicationRetry(None), diagnostics=None, new_model=Mock(), kind="full_build", observation=None,
     )
