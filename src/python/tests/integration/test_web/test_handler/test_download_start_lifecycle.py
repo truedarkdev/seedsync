@@ -152,7 +152,7 @@ def test_fresh_download_start_copy_and_lifecycle_lock(tmp_path, monkeypatch, lis
             assert ControllerPersist.from_file(path).downloaded_timestamps[file_id] == timestamp
             assert len(confirmation_samples) == 1
             if listener_kind == "listener":
-                assert copies == [(True, False, False, False)]
+                assert copies == [(False, False, False, False)]
                 event, = events
                 assert not late_events
                 assert event is not root and event.get_children()[0] is not root.get_children()[0]

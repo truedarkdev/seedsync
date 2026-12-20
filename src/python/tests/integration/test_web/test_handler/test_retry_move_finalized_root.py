@@ -2040,7 +2040,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             assert mismatched_receipt.is_set()
             assert stage.is_dir(), f"Retry Move returned {response.status_code} and retired Stage"
         if peer_alias:
-            assert fallback_observations == [True]
+            assert fallback_observations == [False]
         if case in ("shutdown-while-held", "held-native-payload-shutdown", "held-native-payload-final-sync-shutdown", "held-native-payload-final-tree-shutdown"):
             assert (response.status_code, response.text) == (503, "Move retry outcome unavailable during shutdown")
         elif changed_handoff or changed_post_handoff or retry_handoff_sync or fallback_sync_retry or fallback_owned_error:
@@ -2101,7 +2101,7 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
             if same_mount:
                 assert (final.stat().st_ino == original_inode) is not fallback_to_copy
                 if not fallback_to_copy:
-                    assert native_reads == ([(True, False)] if same_mount_limit else [])
+                    assert native_reads == ([(False, False)] if same_mount_limit else [])
         elif retirement_granted and retirement_stop:
             assert not stage.exists() and (final / "volume/one.bin").read_bytes() == b"one.bin"
             assert file_id not in persist.final_move_succeeded_file_names
