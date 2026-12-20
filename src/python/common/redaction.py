@@ -26,12 +26,16 @@ _CREDENTIAL_URL_REGEX = re.compile(
     r"(?P<port>:\d+)?",
     re.IGNORECASE
 )
-_USER_AT_HOST_REGEX = re.compile(
-    r"(^|[\s\'\"\[])([a-zA-Z0-9_][\w.\-]*)@("
+_USER_AT_HOST = (
+    r"([a-zA-Z0-9_][\w.\-]*)@("
     r"(?:\d{1,3}(?:\.\d{1,3}){3})|"
     r"(?:[a-zA-Z0-9_][a-zA-Z0-9_-]*)|"
     r"(?:[a-zA-Z0-9][a-zA-Z0-9-]*(?:\.[a-zA-Z0-9-]+)+)"
-    r")(?=[\s\'\"\],:/>]|\Z)",
+    r")"
+)
+_ACCOUNT_FIELD_REGEX = re.compile(_USER_AT_HOST)
+_USER_AT_HOST_REGEX = re.compile(
+    r"(^|[\s\'\"\[])" + _USER_AT_HOST + r"(?=[\s\'\"\],:/>])",
     re.MULTILINE
 )
 
@@ -54,5 +58,9 @@ def redact_sensitive_text(text: Any) -> Optional[str]:
     redacted = _CREDENTIAL_URL_REGEX.sub(_redact_credential_url, redacted)
     redacted = _PASSWORD_VALUE_REGEX.sub(r"\1**REDACTED**", redacted)
     redacted = _SECRET_VALUE_REGEX.sub(r"\1**REDACTED**", redacted)
+    # A standalone account field has no closing delimiter. In prose the
+    # trailing token can instead be an ordinary filename containing @.
+    if "@" in redacted and _ACCOUNT_FIELD_REGEX.fullmatch(redacted):
+        return "**REDACTED**@**REDACTED**"
     redacted = _USER_AT_HOST_REGEX.sub(r"\1**REDACTED**@**REDACTED**", redacted)
     return redacted
