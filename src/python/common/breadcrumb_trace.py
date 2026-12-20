@@ -5701,7 +5701,6 @@ class BreadcrumbTraceCollector:
             force=True,
         )
         with self.__lock:
-            enabled = self.is_enabled()
             entries = self.__filter_entries(
                 self.__entries,
                 since_version=since_version,
@@ -5725,23 +5724,8 @@ class BreadcrumbTraceCollector:
             window_reset_reason = self.__last_reset_reason if window_reset else None
             if window_reset and window_reset_reason is None:
                 window_reset_reason = "reset"
-            if not enabled:
-                payload = self.__build_snapshot_payload(
-                    entries=copy.deepcopy(entries),
-                    all_entries=self.__entries,
-                    query=query,
-                    window_reset=window_reset,
-                    window_reset_reason=window_reset_reason,
-                    window_truncated=self.__window_truncated_pending,
-                    external_queue_drain_count=self.__external_queue_last_drain_count,
-                    external_queue_drain_limit=self.__external_queue_last_drain_limit,
-                    external_queue_drain_limited=self.__external_queue_drain_limited,
-                )
-                self.__window_truncated_pending = False
-                return payload
-
             payload = self.__build_snapshot_payload(
-                entries=copy.deepcopy(entries),
+                entries=entries,
                 all_entries=self.__entries,
                 query=query,
                 window_reset=window_reset,
@@ -5752,7 +5736,11 @@ class BreadcrumbTraceCollector:
                 external_queue_drain_limited=self.__external_queue_drain_limited,
             )
             self.__window_truncated_pending = False
-            return payload
+        # Counters were frozen with the window. Sanitized details are owned
+        # by the collector and never edited after insertion. Isolate the
+        # caller's nested values without blocking concurrent publishers.
+        payload["entries"] = copy.deepcopy(entries)
+        return payload
 
     def __filter_entries(
         self,
@@ -5794,7 +5782,8 @@ class BreadcrumbTraceCollector:
             if start_time_ms is not None and int(entry.get("created_ms", 0)) < start_time_ms: continue
             if end_time_ms is not None and int(entry.get("created_ms", 0)) > end_time_ms: continue
             if not self.__entry_matches(entry, filters): continue
-            result.append(entry)
+            # Coalescing mutates top-level counters and timestamps in place.
+            result.append(dict(entry))
             if limit is not None and len(result) >= limit: break
         return result
 
@@ -5843,33 +5832,33 @@ class BreadcrumbTraceCollector:
         })
         payload = self.snapshot(**snapshot_filters)
         since_version = payload.get("since_version")
-        with self.__lock:
-            gaps: List[Dict[str, Any]] = []
-            if isinstance(since_version, int):
-                if since_version < self.__gap_watermark_to:
-                    gaps.append({"from_version": since_version + 1, "to_version": self.__gap_watermark_to,
-                                 "reason": "gap_watermark"})
-                for gap in self.__lost_ranges:
-                    start = max(int(gap["from_version"]), since_version + 1)
-                    end = min(int(gap["to_version"]), self.__version)
-                    if start <= end:
-                        gaps.append({"from_version": start, "to_version": end, "reason": gap["reason"]})
-                if payload.get("window_reset") and since_version < self.__last_reset_version:
-                    reset_start = since_version + 1
-                    reset_end = self.__last_reset_version
-                    if reset_start <= reset_end:
-                        gaps.append({
-                            "from_version": reset_start,
-                            "to_version": reset_end,
-                            "reason": payload.get("window_reset_reason") or "reset",
-                        })
-            payload["events"] = copy.deepcopy(payload.get("entries", []))
-            payload["query"].update({key: value for key, value in requested_filters.items() if key not in {"follow", "interval_ms", "heartbeat_ms", "format"}})
-            payload["gaps"] = gaps
-            payload["gap_count"] = len(gaps)
-            payload["gap"] = bool(gaps)
-            payload["gap_detected"] = bool(gaps)
-            payload["query_bounded"] = True
+        # A concurrent reset or eviction belongs to the next query.
+        gaps: List[Dict[str, Any]] = []
+        if isinstance(since_version, int):
+            if since_version < payload["gap_watermark_to_version"]:
+                gaps.append({"from_version": since_version + 1, "to_version": payload["gap_watermark_to_version"],
+                             "reason": "gap_watermark"})
+            for gap in payload["gaps"]:
+                start = max(int(gap["from_version"]), since_version + 1)
+                end = min(int(gap["to_version"]), payload["version"])
+                if start <= end:
+                    gaps.append({"from_version": start, "to_version": end, "reason": gap["reason"]})
+            if payload.get("window_reset") and since_version < payload["last_reset_version"]:
+                reset_start = since_version + 1
+                reset_end = payload["last_reset_version"]
+                if reset_start <= reset_end:
+                    gaps.append({
+                        "from_version": reset_start,
+                        "to_version": reset_end,
+                        "reason": payload.get("window_reset_reason") or "reset",
+                    })
+        payload["events"] = copy.deepcopy(payload.get("entries", []))
+        payload["query"].update({key: value for key, value in requested_filters.items() if key not in {"follow", "interval_ms", "heartbeat_ms", "format"}})
+        payload["gaps"] = gaps
+        payload["gap_count"] = len(gaps)
+        payload["gap"] = bool(gaps)
+        payload["gap_detected"] = bool(gaps)
+        payload["query_bounded"] = True
         return payload
 
     def export_events(self, **filters: Any) -> Dict[str, Any]:
