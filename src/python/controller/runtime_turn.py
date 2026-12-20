@@ -74,11 +74,17 @@ class RuntimeModelTurn:
     update: Callable[[], None]
     retire_final_resumes: Callable[[], None]
     recovery: QueueRecoveryObservation
+    take_guarded_handoff: Callable[[], bool]
 
     def run(self, publications: Effects, deliveries: Effects) -> None:
         self.synchronize()
         self.settle_children(publications, deliveries)
         self.project_copies(publications)
+        # Dispatch just released work_state. Give a new native guard its
+        # first opportunity before a full rebuild can reacquire that lock.
+        # The next turn can update peers even if the worker has stalled.
+        if self.take_guarded_handoff():
+            return
         roots = self.recovery.before_render()
         self.update()
         self.retire_final_resumes()

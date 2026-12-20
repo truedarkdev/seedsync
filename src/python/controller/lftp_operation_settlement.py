@@ -246,7 +246,6 @@ class LftpCommandRollback:
                     file_id, dispatch, revoke_resume=completion.outcome == "rejected" and not stale_folder,
                 )
             if file_id in self.recovery_owners:
-                retire_startup(file_id)
                 receipt = completion.queue_result
                 if dispatch is not None and receipt is not None and receipt.staging_authority in (
                         QueueStagingAuthority.WORK_LOCK_BUSY, QueueStagingAuthority.SCAN_PENDING,
@@ -255,6 +254,8 @@ class LftpCommandRollback:
                     # A new current scan can retry without reusing the old proof.
                     self.recovery_owners.release(file_id)
                     self.recovery.retry(dispatch.path_pair_id, dispatch.name)
+                else:
+                    retire_startup(file_id)
         elif operation.action == "stop" and file_id is not None and stop is not None:
             admission = stop.admission.completed_rollback(
                 getattr(self.persist, "folder_resume_intents", {}), backend_outcome=completion.outcome,

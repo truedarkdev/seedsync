@@ -10,7 +10,7 @@ import pytest
 from common.path_pair import PathPair
 from controller.controller_persist import ControllerPersist
 from controller.startup_resume import (
-    StartupCheckpointDecision, StartupRecovery, StartupRecoveryScope, StartupStageListing,
+    StartupCheckpointDecision, StartupRecovery, StartupRecoveryOwners, StartupRecoveryScope, StartupStageListing,
     recover_startup_scope, safe_recovery_staging_entry,
 )
 from model import ModelFile
@@ -379,3 +379,73 @@ def test_retry_reopens_only_the_saved_folder_that_lost_scan_authority():
     recovery.finish({"first"})
     assert not recovery.admitted_early("first", "two")
     assert recovery.admitted_early("other", "one")
+
+
+def test_saved_folder_admission_gets_one_turn_before_render_reclaims_work_lock(saved_pairs, monkeypatch):
+    from threading import Event
+    from controller.queue_startup import QueueStartup
+
+    controller, _ = saved_pairs
+    updater = controller._Controller__updater
+    backend = controller._Controller__lftp
+    backend.queue.return_value = True
+    controller._startup_recovery.finish({"first"})
+    wave = SimpleNamespace(drain=SimpleNamespace(local=None, remote=SimpleNamespace(failed=False)))
+    updater._recover_startup(wave, {"first", "second"}, None, controller._Controller__model_builder)
+    issued, release = Event(), Event()
+    current, render = QueueStartup.native_current, updater._update_once
+    overlaps = []
+
+    def authorize(self, *args):
+        issued.set()
+        assert release.wait(3)
+        return current(self, *args)
+
+    def expensive_render(**kwargs):
+        if any(d.startup_folder_recovery for d in controller._pending_queue_attempts().values()):
+            overlaps.append(not release.is_set())
+        return render(**kwargs)
+
+    monkeypatch.setattr(QueueStartup, "native_current", authorize)
+    monkeypatch.setattr(updater, "_update_once", expensive_render)
+    try:
+        until = time.monotonic() + 2
+        while not issued.is_set() and time.monotonic() < until:
+            controller.runtime_turn.run()
+            issued.wait(0.01)
+        assert issued.is_set()
+        assert not overlaps, "same-turn rebuild preempted the worker's admission"
+        # A slow filesystem read must not hold subsequent controller turns.
+        controller.runtime_turn.run()
+        assert overlaps == [True]
+    finally:
+        release.set()
+    until = time.monotonic() + 2
+    while not backend.queue.called and time.monotonic() < until:
+        controller.runtime_turn.run()
+        time.sleep(0.005)
+    assert backend.queue.call_count == 1
+
+
+@pytest.mark.parametrize("reason,keep", [("WORK_LOCK_BUSY", True), ("SCAN_PENDING", True), ("CHANGED", False)])
+def test_retryable_startup_guard_does_not_clear_saved_queue(reason, keep):
+    from controller.lftp_operation_settlement import LftpCommandRollback, LftpCompletion
+    from controller.queue_admission import LftpQueueResult, QueueStagingAuthority
+    from controller.queue_dispatch_registry import PendingQueueDispatch
+
+    pair, name = "second", "same"
+    key = ModelFile.build_file_id(name, pair)
+    owners = StartupRecoveryOwners()
+    owners.admit(key, name, pair)
+    recovery = StartupRecovery()
+    recovery.admit_early(pair, name)
+    receipt = LftpQueueResult(False, False, staging_authority=QueueStagingAuthority[reason])
+    dispatch = PendingQueueDispatch(0, name, pair, is_dir=True, startup_folder_recovery=True)
+    retire = Mock()
+    rollback = LftpCommandRollback(ControllerPersist(), None, Mock(), owners, recovery, Mock(), Mock(), Mock())
+    rollback.apply(SimpleNamespace(file_id=key, action="queue"), LftpCompletion("rejected", receipt),
+                   False, dispatch, queue_rollback=Mock(), park_stop_restore=Mock(),
+                   stop_rollback=Mock(), settle_stop=Mock(), retire_startup=retire)
+    assert retire.called is not keep
+    assert recovery.admitted_early(pair, name) is not keep
+    assert (key not in owners) is keep

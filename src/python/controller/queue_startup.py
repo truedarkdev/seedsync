@@ -138,7 +138,7 @@ class QueueStartup:
         if launch.admission.folder_resume_progress is None:
             return
         file, dispatch = launch.file, launch.dispatch
-        self.owners.admit(file.file_id, file.full_path, file.path_pair_id)
+        self.owners.admit(file.file_id, file.full_path, file.path_pair_id, guarded=launch.transfer.asynchronous)
         if not launch.transfer.asynchronous and (progress := dispatch.startup_folder_progress) is not None:
             self.readiness.builder.set_startup_folder_progress(
                 file.file_id, progress.source, progress.fingerprint, progress.stage_bytes,

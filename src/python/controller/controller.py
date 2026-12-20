@@ -1303,6 +1303,7 @@ class Controller:
                 lambda: self.__pending_queues, lambda: self.__model, lambda: self.__model_lock,
                 self.queue_events.lifecycle,
             ),
+            self.__startup_recovery_owners.take_handoff,
         )
         return RuntimeTurn(
             self._shutdown,

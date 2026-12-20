@@ -361,6 +361,7 @@ class StartupRecoveryOwners:
 
     def __init__(self) -> None:
         self._claims: dict[str, tuple[str, PairId]] = {}
+        self._handoff = False
 
     def __contains__(self, file_id: str) -> bool:
         return file_id in self._claims
@@ -371,8 +372,14 @@ class StartupRecoveryOwners:
     def __bool__(self) -> bool:
         return bool(self._claims)
 
-    def admit(self, file_id: str, name: str, pair_id: PairId) -> None:
+    def admit(self, file_id: str, name: str, pair_id: PairId, *, guarded: bool = False) -> None:
         self._claims[file_id] = (name, pair_id)
+        self._handoff |= guarded
+
+    def take_handoff(self) -> bool:
+        """Yield one render opportunity per dispatch batch, never wait on the worker."""
+        pending, self._handoff = self._handoff, False
+        return pending
 
     def release(self, file_id: str) -> None:
         self._claims.pop(file_id, None)
