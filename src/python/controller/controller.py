@@ -1287,6 +1287,10 @@ class Controller:
                         self.events.record),
             ))
 
+        def retire_completed() -> None:
+            self.__startup_recovery_owners.settle(self._pending_completions)
+            self._folder_resume().retire_completed(self.scans.reconciled)
+
         configuration = RuntimeConfiguration(
             lambda: self.__has_pending_folder_write_admission(), lambda: self.path_refresh, admit_refresh,
             self._transfer_settings, apply_settings, submit_settings, self.logger,
@@ -1295,7 +1299,7 @@ class Controller:
             self.placement_continuity.synchronize,
             lambda publications, deliveries: self.native_recovery.recover(publications, deliveries),
             lambda publications: self.copy_recovery.project(publications),
-            lambda: self.__updater.update(), lambda: self._folder_resume().retire_completed(self.scans.reconciled),
+            lambda: self.__updater.update(), retire_completed,
             QueueRecoveryObservation(
                 lambda: _breadcrumb_effectively_enabled(
                     getattr(self.__context, "breadcrumb_trace", None), QUEUE_LIFECYCLE_CATEGORY, "info",

@@ -29186,6 +29186,32 @@ class TestController(unittest.TestCase):
             1, 0, 1, 2, 0,
         )
 
+    def test_idle_recovered_folder_releases_queue_after_completion_without_another_poll(self):
+        controller = self.controller
+        pair, name = "pair-a", "release"
+        key = ModelFile.build_file_id(name, pair)
+        owners = controller._Controller__startup_recovery_owners
+        owners.admit(key, name, pair)
+        controller._Controller__active_downloading_file_names = [(name, pair, None)]
+        controller._has_current_complete_lftp_membership = MagicMock(return_value=True)
+        controller._reconcile_pending_queue_dispatches_from_fresh_status([], diagnostic_statuses=[])
+        self.assertIn(key, owners)
+        controller._pending_completions.add((name, pair, None))
+        controller._Controller__active_downloading_file_names = []
+        turn = controller.runtime_turn.work
+        turn.update_model([], [])
+        self.assertIn(key, owners)
+        controller._pending_completions.discard(key)
+        turn.update_model([], [])
+        self.assertNotIn(key, owners)
+        root = ModelFile(name, True)
+        root.path_pair_id = pair
+        root.remote_size = 100
+        owned = controller._Controller__pending_queues.ownership(
+            root, [], recovering=key in owners, stop_boundary=False, pending_completion=False, pending_timeout=3,
+        )
+        self.assertFalse(owned.already_dispatched)
+
     def test_scoped_startup_recovery_fences_a_late_ancestor_queue_through_status_handoff(self):
         controller = self.controller
         pair_id, leaf_path = "pair-a", "release/episode.bin"

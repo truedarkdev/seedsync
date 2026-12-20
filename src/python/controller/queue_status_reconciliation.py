@@ -239,8 +239,9 @@ class QueueStatusReconciler:
             # last tick's active names through that retirement handoff.
             recovery_owners.retain(chain(
                 pending, poll.membership, filtered_status_file_ids or (),
-                self.completions.snapshot().file_ids,
                 (file_id for file_id in self.operations.non_status_file_ids() if file_id is not None),
+            ), chain(
+                self.completions.snapshot().file_ids,
                 (ModelFile.build_file_id(name, pair_id) for name, pair_id, _ in chain(
                     self.downloading, retired_without_running,
                 )),

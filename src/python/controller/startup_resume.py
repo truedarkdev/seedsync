@@ -16,7 +16,7 @@ import math
 import os
 import stat
 from threading import Thread
-from typing import TYPE_CHECKING, AbstractSet, Callable, Iterable, Iterator, Mapping, TypeVar
+from typing import TYPE_CHECKING, AbstractSet, Callable, Container, Iterable, Iterator, Mapping, TypeVar
 
 from common import Constants
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
@@ -401,6 +401,7 @@ class StartupRecoveryOwners:
 
     def __init__(self) -> None:
         self._claims: dict[str, tuple[str, PairId]] = {}
+        self._completing: set[str] = set()
         self._handoff = False
 
     def __contains__(self, file_id: str) -> bool:
@@ -413,6 +414,7 @@ class StartupRecoveryOwners:
         return bool(self._claims)
 
     def admit(self, file_id: str, name: str, pair_id: PairId, *, guarded: bool = False) -> None:
+        self._completing.discard(file_id)
         self._claims[file_id] = (name, pair_id)
         self._handoff |= guarded
 
@@ -422,11 +424,22 @@ class StartupRecoveryOwners:
         return pending
 
     def release(self, file_id: str) -> None:
+        self._completing.discard(file_id)
         self._claims.pop(file_id, None)
 
-    def retain(self, observed: Iterable[str]) -> None:
-        for file_id in self._claims.keys() - observed:
-            del self._claims[file_id]
+    def retain(self, observed: Iterable[str], completing: Iterable[str] = ()) -> None:
+        """Only a complete poll can transfer a missing writer to completion."""
+        missing = self._claims.keys() - observed
+        self._completing = missing.intersection(completing)
+        for file_id in missing - self._completing:
+            self.release(file_id)
+
+    def settle(self, pending: Container[str]) -> None:
+        # A healthy empty poll can be the last one until the next Queue.
+        # Wait until the model turn has registered or finished the handoff.
+        for file_id in tuple(self._completing):
+            if file_id not in pending:
+                self.release(file_id)
 
     def conflicts(self, file_id: str, name: str, pair_id: PairId) -> bool:
         return any(scope == pair_id and claimed_id != file_id and retry_paths_overlap(claimed_name, name)

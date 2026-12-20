@@ -477,6 +477,24 @@ def test_saved_folder_admission_gets_one_turn_before_render_reclaims_work_lock(s
     assert backend.queue.call_count == 1
 
 
+def test_only_handed_off_claims_retire_when_completion_finishes():
+    owners = StartupRecoveryOwners()
+    for key in ("active", "completed", "new", "pending", "resumed", "unowned"):
+        owners.admit(key, key, None)
+    owners.retain(["active", "pending"], ["new", "completed", "resumed", "pending"])
+    assert "unowned" not in owners
+    owners.admit("new", "new", None)
+    owners.retain(["active", "pending", "resumed", "new"], ["completed"])
+    owners.settle({"completed"})
+    assert "completed" in owners
+    owners.settle(set())
+    assert set(owners) == {"active", "pending", "resumed", "new"}
+    owners.retain(["active", "pending", "resumed"], ["new"])
+    owners.admit("new", "new", None)
+    owners.settle(set())
+    assert "new" in owners
+
+
 @pytest.mark.parametrize("reason,keep", [("WORK_LOCK_BUSY", True), ("SCAN_PENDING", True), ("CHANGED", False)])
 def test_retryable_startup_guard_does_not_clear_saved_queue(reason, keep):
     from controller.lftp_operation_settlement import LftpCommandRollback, LftpCompletion
