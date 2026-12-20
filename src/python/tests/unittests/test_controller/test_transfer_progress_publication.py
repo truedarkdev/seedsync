@@ -170,3 +170,46 @@ def test_out_of_order_job_with_bytes_never_rewinds_the_peer_during_reconciliatio
             assert [b for _, b in seen] == sorted(b for _, b in seen)
         finally:
             updater.close()
+
+
+def test_quiet_mirror_retirement_does_not_publish_an_old_base_when_only_its_peer_changes():
+    from controller.pending_completion_floor import CapturedCompletionFloor
+
+    for case in ("pending", "no_receipt", "other_job", "new_epoch", "stopped", "not_pending", "current_job"):
+        model, file, peer = Model(), _file(folder=True), _file(folder=True)
+        peer.path_pair_id = "other"
+        file.download_progress = file.transferred_size = 33
+        file.downloading_speed, file.eta = 3, 27
+        model.add_file(file)
+        model.add_file(peer)
+        model.start_download_snapshots()
+        active = _status(4, 6, LftpJobStatus.Type.MIRROR)
+        model.publish_active_lftp_root_counters(
+            {file.file_id: ActiveProgressOverlay(99, 99, 5, 1)}, {file.file_id: (2, "mirror")},
+            lambda _: True, lambda _: 8 if case == "new_epoch" else 7,
+        )
+        other = _status(3, 75, LftpJobStatus.Type.MIRROR)
+        other.path_pair_id = peer.path_pair_id
+        row = active if case == "current_job" else other
+        publication = _turn(model, row, stopped=lambda *_: case == "stopped")
+        if case != "not_pending":
+            publication._pending.add((file.name, file.path_pair_id, file.path_pair_name))
+        if case != "no_receipt":
+            publication._floors.register(
+                file.file_id, CapturedCompletionFloor((99, 99), (1 if case == "other_job" else 2, "mirror")),
+            )
+        # The transfer engine no longer supplies a direct projection. The
+        # scan has only a peer mutation, so this root has no diff of its own.
+        builder = _project(row)
+        builder.build_read_only_lftp_root_counter_overlays.side_effect = lambda *_: {}
+        publication.publish_direct(builder, [row], 1, set())
+        assert publication.direct.clear_pending
+        publication.replace(lambda: model.update_file(copy(peer)), target=peer.file_id)
+        publication.clear_before_adoption(publication.replace)
+        assert model.active_progress_overlay(file.file_id) is None
+        published = model.published_file(file.file_id)
+        expected = 99 if case == "pending" else 33
+        assert (published.download_progress, published.transferred_size) == (expected, expected), case
+        assert model.downloads.scope(file.path_pair_id).get(file.file_id).record()["transferred_size"] == expected
+        if case == "pending":
+            assert (published.downloading_speed, published.eta) == (None, None)

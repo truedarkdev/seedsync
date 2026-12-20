@@ -298,7 +298,22 @@ class ProgressPublication:
             operation, self.statuses, self._authority.root_epoch, cached_mirror_owners=self._cached_mirrors(),
         )
 
+    def _retire_quiet_mirrors(self) -> None:
+        # A completed folder can have no scan diff while its peer changes.
+        # Apply the same job and lifecycle checks as a structural replacement
+        # before retiring its live counters, so no observer sees the old base.
+        if not self._pending or not self._poll.intake.fresh_healthy or not self._current():
+            return
+        for key, job in self.direct.prior_jobs.items():
+            if (job[1] != "mirror" or key in self._poll.raw or key not in self._pending
+                    or not self._pending_matches(key, job) or self._model.active_progress_overlay(key) is None):
+                continue
+            root = self._model.get_file(key)
+            if not self._authority.stopped(root.full_path, root.path_pair_id):
+                self.replace(lambda: None, target=key)
+
     def _clear_rejected(self, refresh: dict[str, JobIdentity] | None = None) -> None:
+        self._retire_quiet_mirrors()
         protected, ordinary_peer_ids = self._protected()
         if refresh is None:
             refresh = self._refreshing_mirrors()
