@@ -776,7 +776,7 @@ class TestModelUpdater(unittest.TestCase):
                 self.assertEqual(status.job_correlation, intake[0]["raw"][0]["job"])
                 self.assertEqual("running", intake[0]["filtered"][0]["state"])
                 self.assertEqual("timeout", intake[1]["failure_reason"])
-                self.assertEqual(5000, intake[1]["scheduled_retry_ms"])
+                self.assertEqual(250, intake[1]["scheduled_retry_ms"])
                 self.assertTrue(intake[1]["retry_active"])
                 self.assertIsNone(intake[-1]["scheduled_retry_ms"])
                 self.assertFalse(intake[-1]["retry_active"])
@@ -7453,6 +7453,36 @@ class TestModelUpdater(unittest.TestCase):
         local.force_scan.assert_called_once_with(None)
         self.assertIn(file_id, controller._Controller__pending_queues)
         controller._Controller__move_from_staging.assert_not_called()
+
+    def test_fast_completion_does_not_clear_a_sibling_queue_before_engine_acknowledgement(self):
+        controller, model, key = self._make_v092_fast_get_controller()
+        builder = controller._Controller__model_builder
+        peer = SystemFile("next.bin", 50, False, mtime_ns=1700000000000000000)
+        files = [builder.get_remote_source_root(key), peer]
+        builder.set_remote_files(files)
+        controller._Controller__remote_scan_process.pop_latest_result.return_value = ScannerResult(
+            datetime.now(), files, scanned_path_pair_ids={None}, is_scan_final=True,
+        )
+        model.add_file(ModelFile(peer.name, False))
+        registry = controller._Controller__pending_queues
+        other = PendingQueueDispatch(0.0, peer.name, None, False, 8)
+        registry.admit(peer.name, other)
+        updater = ModelUpdater(controller)
+        for _ in range(3):
+            controller._lftp_status.refresh_at()
+            updater.update()
+            self.assertIs(registry.get(peer.name), other)
+            self.assertEqual(ModelFile.State.QUEUED, model.get_file(peer.name).state)
+        self.assertNotIn(key, registry)
+        # A legacy unscoped transfer still needs idle authority to move.
+        # Its accepted sibling must stay visible until its own retirement.
+        self.assertIn(key, controller._pending_completions)
+        controller._Controller__move_from_staging.assert_not_called()
+        registry.retire(peer.name, other)
+        controller._lftp_status.refresh_at()
+        updater.update()
+        controller._Controller__move_from_staging.assert_called_once_with(key, None)
+        self.assertEqual(ModelFile.State.DOWNLOADED, model.get_file(key).state)
 
     def test_v092_fast_get_idle_exact_staging_finalizes_optimistic_queue(self):
         """A fast GET can finish between Queue acknowledgement and first status."""

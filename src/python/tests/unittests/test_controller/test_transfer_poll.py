@@ -65,6 +65,17 @@ def test_queue_handoff_only_changes_the_render_on_a_final_scan(final, handoff):
     assert result.consumed == ([visible] if final and handoff else result.displayed)
 
 
+def test_fast_completion_keeps_other_pending_queues_visible_on_the_same_scan():
+    completed, sibling = running("folder"), running("sibling")
+    peer = running("folder", pair="other")
+    pending = [completed, sibling, peer]
+    for row in pending:
+        row.state = TransferStatus.State.QUEUED
+    result = QueueProjection.select([], pending, {("folder", "one", None)}, set(), (), final_scan=True)
+    assert result.displayed == pending
+    assert result.consumed == [sibling, peer]
+
+
 def test_only_idle_complete_observation_and_verified_pair_can_settle_an_unseen_dispatch():
     pending = {key: PendingQueueDispatch(0, key, key) for key in ("valid", "stale", "partial", "wrong", "error")}
 

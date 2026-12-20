@@ -88,9 +88,13 @@ class QueueProjection(NamedTuple):
                handoffs: set[CompletionEntry], folders: set[str], exits: tuple[TransferExit, ...],
                *, final_scan: bool) -> QueueProjection:
         shown = [row for row in augmented if row.file_id not in folders] if folders else augmented
-        # A final scan and a proved handoff can replace a synthetic Queue in
-        # this publication. Otherwise the intent stays visible for this tick.
-        consumed = filtered if handoffs and final_scan else shown
+        # A fast completion retires only its own synthetic Queue. Keep the
+        # engine rows and other accepted attempts in the same publication.
+        consumed = shown
+        if handoffs and final_scan:
+            finished = {ModelFile.build_file_id(name, pair) for name, pair, _ in handoffs}
+            finished.difference_update(row.file_id for row in filtered)
+            consumed = [row for row in shown if row.file_id not in finished]
         return cls(shown, consumed, handoffs, folders, exits)
 
 
