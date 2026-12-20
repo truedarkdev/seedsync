@@ -81,7 +81,7 @@ class CandidateMoves:
         self.unknown = retirement_discovery_unknown
         self.recovering = retirement_recovery_ids
         self.resolve_folder = resolve_folder = getattr(controller, "_Controller__resolve_safe_final_move_paths", None)
-        self.staged_partial = staged_partial_folders(
+        self.staged_partial: set[str] = staged_partial_folders(
             new_model, pending_completions.snapshot().file_ids - retirement_recovery_ids,
             candidate.allows, resolve_folder,
         ) if new_model is not model else set()

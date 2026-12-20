@@ -67,7 +67,7 @@ class CompletionDiffProbe:
 
     def __init__(
             self, read: Callable[[str], _Publication], trace: CompletionTrace, pending: PendingCompletions,
-            progress: PendingCompletionProgress, direct: DirectProgress, details: Callable[[], dict[str, object]],
+            progress: PendingCompletionProgress, direct: DirectProgress, details: Callable[[ModelFile | None, ModelFile], dict[str, object]],
             poll_correlation: str | None,
     ) -> None:
         self._read, self._trace = read, trace
@@ -88,7 +88,8 @@ class CompletionDiffProbe:
         except Exception:
             return None
 
-    def record(self, before: _BeforeDiff, file: ModelFile, prepared: PreparedDiff) -> None:
+    def record(self, before: _BeforeDiff, file: ModelFile, prepared: PreparedDiff,
+               old: ModelFile | None) -> None:
         try:
             previous, version_before = before.publication
             current, version_after = self._read(file.file_id)
@@ -125,7 +126,7 @@ class CompletionDiffProbe:
                     "presentation_eligible": pending and (record.overlay_sourced or provenance.committed),
                     "overlay_present": isinstance(overlay, ActiveProgressOverlay),
                     "overlay_job_identity_present": completion_job_identity(identity) is not None,
-                    **self._details(),
+                    **self._details(old, file),
                     "complete_local_coverage": file.complete_local_coverage,
                     "transferred_positive": type(file.transferred_size) is int and file.transferred_size > 0,
                     "explicit_stop": file.explicitly_stopped,
@@ -180,7 +181,7 @@ class ModelDiffPublisher:
             self._write(change, old, new, metadata, prepared.floor_disposition)
             if before is not None and new is not None:
                 assert self._probe is not None
-                self._probe.record(before, new, prepared)
+                self._probe.record(before, new, prepared, old)
             finish(change, old, new, prepared)
 
     def _current(self, change: ModelDiff.Change, file_id: str, old: ModelFile | None, new: ModelFile | None) -> bool:

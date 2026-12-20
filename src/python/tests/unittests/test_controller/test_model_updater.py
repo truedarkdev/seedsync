@@ -25,7 +25,7 @@ import shutil
 import sys
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from copy import copy
 from concurrent.futures import Future
 from datetime import datetime, timedelta
@@ -17542,8 +17542,10 @@ class TestModelUpdater(unittest.TestCase):
             with self.subTest(change=change):
                 self._check_mirror_handoff(change)
 
-    def _check_mirror_handoff(self, change):
+    def _check_mirror_handoff(self, change, trace=None):
         controller = self._make_v092_pending_completion_controller(directory_root=True)
+        if trace is not None:
+            controller._Controller__context.breadcrumb_trace = trace
         file_id = ModelFile.build_file_id("pending.bin", None)
         builder = ModelBuilder()
         remote = SystemFile("pending.bin", 10, True)
@@ -17644,6 +17646,28 @@ class TestModelUpdater(unittest.TestCase):
             self.assertNotIn(file_id, controller._pending_completions.folders)
             self.assertEqual(live.get_file(file_id).state, ModelFile.State.DEFAULT)
             controller._Controller__move_from_staging.assert_not_called()
+
+    def test_folder_handoff_observation_is_optional_and_sanitized(self):
+        for mode in ("enabled", "disabled", "failed"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as path:
+                trace = BreadcrumbTraceCollector(lambda: mode != "disabled", durable_enabled=True, durable_path=path)
+                try:
+                    with patch("controller.candidate_diff.CandidateDiff.details", side_effect=ValueError) \
+                            if mode == "failed" else nullcontext():
+                        self._check_mirror_handoff("partial", trace=trace)
+                    if mode == "enabled":
+                        self.assertTrue(trace.flush_durable(2.0))
+                finally:
+                    trace.close()
+                if mode == "enabled":
+                    lines = (Path(path) / "breadcrumbs.jsonl").read_text(encoding="utf-8").splitlines()
+                    event = next(json.loads(line) for line in lines if "completion_gate_presentation_transition" in line)
+                    facts = event["details"]["folder_handoff"]
+                    self.assertTrue(facts["staged_partial"])
+                    self.assertTrue(facts["accepted_scan_wait"])
+                    self.assertFalse(facts["local_staged"])
+                    self.assertTrue(all(type(value) is bool for value in facts.values()))
+                    self.assertNotIn("pending.bin", json.dumps(event))
 
     def test_pending_folder_completion_does_not_discard_an_unscanned_staged_folder(self):
         controller = self._make_v092_pending_completion_controller(directory_root=True)

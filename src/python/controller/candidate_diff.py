@@ -58,11 +58,12 @@ class CandidateDiff:
         self.moves = moves
         self.candidate = moves.candidate
         self.rebuild_requested = False
+        self.pending = moves.controller._pending_completions
 
     def prepare(self,
             change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile],
     ) -> Optional[PreparedDiff]:
-        pending = self.moves.controller._pending_completions
+        pending = self.pending
         folder_missing_from_scan = (
             isinstance(new_file, ModelFile) and new_file.parent is None and new_file.is_dir
             and new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None
@@ -136,10 +137,10 @@ class CandidateDiff:
             raise ModelError("Published root is unavailable")
         return read(file_id), getattr(self.candidate.folders.model, "version", None)
 
-    def details(self) -> dict[str, object]:
+    def details(self, old: ModelFile | None, file: ModelFile) -> dict[str, object]:
         local_failed = getattr(self.candidate.scan_wave.drain.local, "failed", None)
         remote_failed = getattr(self.candidate.scan_wave.drain.remote, "failed", None)
-        return {
+        details: dict[str, object] = {
             "status_snapshot_fresh": self.candidate.transfer.rows.intake.fresh,
             "status_healthy": self.candidate.transfer.rows.intake.healthy,
             "local_scan_present": self.candidate.scan_wave.drain.local is not None,
@@ -150,6 +151,22 @@ class CandidateDiff:
             "remote_scan_final_relevant": self.candidate.scan_wave.intake.remote.final,
             "joint_reconciliation_final": self.candidate.scan_wave.result.plan.final,
         }
+        if file.is_dir and old is not None and file.state == ModelFile.State.DEFAULT:
+            key = file.file_id
+            local = self.candidate.source_roots(file)[1]
+            details["folder_handoff"] = {
+                "accepted_scan_wait": key in self.pending.folders,
+                "retired_job_known": key in self.candidate.transfer.retired.identities,
+                "staged_partial": key in self.moves.staged_partial,
+                "recovering": key in self.moves.recovering,
+                "parked": key in self.moves.parked,
+                "local_source_known": local is not None,
+                "local_staged": local is not None and (local.is_staging or local.has_staging_origin is True),
+                "same_size": old.remote_size == file.remote_size,
+                "same_modified": old.remote_modified_timestamp == file.remote_modified_timestamp,
+                "prior_bytes_positive": type(old.transferred_size) is int and old.transferred_size > 0,
+            }
+        return details
 
     def retain(self, change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile]) -> bool:
         # Preserve the committed terminal row until Local catches up.
