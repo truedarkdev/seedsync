@@ -48,7 +48,7 @@ from .candidate_moves import CandidateMoves
 from .render_observation import RenderObservation, trace_candidates
 
 if TYPE_CHECKING:
-    pass
+    from .pending_completion import PendingCompletions
 
 
 class CandidateDiff:
@@ -58,7 +58,10 @@ class CandidateDiff:
         self.moves = moves
         self.candidate = moves.candidate
         self.rebuild_requested = False
-        self.pending = moves.controller._pending_completions
+
+    @property
+    def pending(self) -> PendingCompletions:
+        return self.moves.controller._pending_completions
 
     def prepare(self,
             change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile],
