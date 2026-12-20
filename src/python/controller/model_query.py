@@ -343,16 +343,7 @@ def _admit(lock: ModelReadLock, timeout: float | None = None, *, timing: PageTim
 def _summary_roots(model: Model) -> Iterator[ModelSummaryRoot]:
     for file_id, file in model.iter_file_items():
         published = model.published_file(file_id)
-        counters = published if published is not None else file
-        yield ModelSummaryRoot(
-            file.path_pair_id, file.path_pair_name, file.state, file.is_dir,
-            file.final_move_active, file.final_move_pending, file.final_move_succeeded,
-            file.complete_local_coverage, file.explicitly_stopped, file.local_present,
-            file.remote_has_transferable_content, file.display_size_total, file.display_transferred_size,
-            file.remote_size, counters.transferred_size, counters.download_progress, file.current_child_active,
-            file.local_size, published is not None and startup_folder_is_published_queued(model, file, published, file_id),
-            counters.transferred_size, counters.downloading_speed, counters.eta,
-        )
+        yield ModelSummaryRoot.capture(file, published if published is not None else file)
 
 
 def _full_snapshot(model: Model) -> list[ModelFile]:
@@ -406,8 +397,16 @@ class ModelReads:
     def __init__(self, sources: ModelReadSources) -> None:
         self._sources = sources
         self._subscriptions: dict[int, _Subscription] = {}
-        self._summary = ModelSummary(MODEL_LEGACY_SCOPE_ID)
-        self._summary_binding: tuple[ReferenceType[Model], int] | None = None
+        self._summary_binding: tuple[ReferenceType[Model], int, ModelSummary] | None = None
+
+    def _summary_for(self, model: Model, generation: int) -> ModelSummary:
+        # Keep the cache and its identity together. An in-flight request for
+        # a previous model must never reuse the replacement's cache.
+        binding = self._summary_binding
+        if binding is None or binding[0]() is not model or binding[1] != generation:
+            binding = ref(model), generation, ModelSummary(MODEL_LEGACY_SCOPE_ID)
+            self._summary_binding = binding
+        return binding[2]
 
     def _register(self, model: Model, listener: IModelListener) -> _Subscription:
         receipt = _Subscription(model, listener)
@@ -543,37 +542,31 @@ class ModelReads:
     ) -> dict[str, object]:
         access = self._sources.access()
 
-        def take(model: Model) -> tuple[int, ModelSummary, ModelSummaryInputs | ModelSummarySnapshot]:
-            generation = model.structure_generation
-            binding = self._summary_binding
-            if binding is None or binding[0]() is not model or binding[1] != generation:
-                self._summary_binding = ref(model), generation
-                self._summary = ModelSummary(MODEL_LEGACY_SCOPE_ID)
+        def take(model: Model) -> tuple[ModelSummary, ModelSummaryInputs | ModelSummarySnapshot]:
             sources = self._sources.summary_sources()
-            inputs = self._summary.capture(
-                model_version=model.version, now=time.monotonic(), max_age_seconds=max_age_seconds,
+            committed = model.downloads
+            summary = self._summary_for(model, model.structure_generation)
+            if isinstance(committed, DownloadSnapshot):
+                version, roots = committed.version, committed.summaries
+            else:
+                version, roots = model.version, lambda: _summary_roots(model)
+            inputs = summary.capture(
+                model_version=version, now=time.monotonic(), max_age_seconds=max_age_seconds,
                 inventory_revision=sources.inventory_revision, inventory=sources.inventory,
                 configured_pairs=sources.configured_pairs, reconciled_local=sources.reconciled_local,
                 reconciled_remote=sources.reconciled_remote, unknown_local=sources.unknown_local,
-                scan_authority=sources.scan_authority, roots=lambda: _summary_roots(model),
+                scan_authority=sources.scan_authority, roots=roots,
             )
-            return generation, self._summary, inputs
+            return summary, inputs
 
-        with self._snapshot(access, take, timeout=timeout, listener=listener,
-                            busy="model summary lock acquisition timed out") as (model, captured):
-            generation, summary, inputs = captured
+        with self._snapshot(access, take, timeout=timeout, listener=listener, use_downloads=True,
+                            busy="model summary lock acquisition timed out") as (_, captured):
+            summary, inputs = captured
             if isinstance(inputs, ModelSummarySnapshot):
                 return inputs.payload()
             snapshot = summary.aggregate(inputs)
-            if access.lock.acquire(blocking=False):
-                try:
-                    if access.current() is model and model.version == snapshot.model_version and \
-                            model.structure_generation == generation:
-                        summary.remember(inputs, snapshot)
-                finally:
-                    access.lock.release()
+            summary.remember(inputs, snapshot)
             return snapshot.payload()
-
 
     def get_model_files(self) -> list[ModelFile]:
         return self._full()

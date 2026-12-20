@@ -5,8 +5,9 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Iterable, Mapping
+from typing import Iterable, Iterator, Mapping
 
+from .download_summary import ModelSummaryRoot
 from .file import ModelFile
 from .file_record import capture_model_file_record
 
@@ -17,20 +18,18 @@ class DownloadRow:
 
     _published: ModelFile
     child_count: int
-    display_size_total: int | None
-    display_transferred_size: int | None
-    pending: bool
+    summary: ModelSummaryRoot
 
     @classmethod
     def capture(cls, source: ModelFile, published: ModelFile) -> DownloadRow:
-        return cls(published, source.child_count, source.display_size_total, source.display_transferred_size,
-                   source.final_move_pending)
+        return cls(published, source.child_count, ModelSummaryRoot.capture(source, published))
 
     def record(self) -> dict[str, object]:
         row = capture_model_file_record(self._published)
         # Startup Queue replaces the job counters, not the structural display fields.
-        row.update(display_size_total=self.display_size_total, display_transferred_size=self.display_transferred_size,
-                   final_move_pending=self.pending, children=[], child_count=self.child_count,
+        row.update(display_size_total=self.summary.display_size_total,
+                   display_transferred_size=self.summary.display_transferred_size,
+                   final_move_pending=self.summary.final_move_pending, children=[], child_count=self.child_count,
                    has_children=self.child_count > 0)
         return row
 
@@ -59,6 +58,10 @@ class DownloadScope:
 
     def get(self, key: str) -> DownloadRow | None:
         return self._rows[hash(key) % _BUCKETS].get(key)
+
+    def summaries(self) -> Iterator[ModelSummaryRoot]:
+        for key in self.keys:
+            yield self._rows[hash(key) % _BUCKETS][key].summary
 
     def page(self, after: str | None, limit: int) -> tuple[list[dict[str, object]], str | None]:
         start = bisect_right(self.keys, after) if after is not None else 0
@@ -102,6 +105,10 @@ class DownloadSnapshot:
 
     def scope(self, pair: str | None) -> DownloadScope:
         return self._scopes.get(pair, _EMPTY_SCOPE)
+
+    def summaries(self) -> Iterator[ModelSummaryRoot]:
+        for scope in self._scopes.values():
+            yield from scope.summaries()
 
     def lookup(self, pair: str | None, key: str) -> DownloadRow | None:
         if (row := self.scope(pair).get(key)) is not None:

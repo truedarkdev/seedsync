@@ -182,3 +182,94 @@ def test_fallback_phase_change_preserves_counters_and_advances_its_own_version()
         row = snapshot.lookup("one", file.file_id).record()
         assert row["final_move_pending"] == (n == 2)
         assert row["transferred_size"] == 7
+
+
+def test_summary_and_rows_are_readable_from_the_same_committed_revision_under_contention(tmp_path):
+    with _downloads(tmp_path) as controller:
+        model = controller._Controller__model
+        model.start_download_snapshots()
+        root = _running("test", "one")
+        model.add_file(root)
+        key = root.file_id
+        prior = controller.get_model_summary()
+
+        def read():
+            summary = controller.get_model_summary(lock_timeout=0.1)
+            patch_view = controller.get_model_root_updates("one", [key])
+            assert patch_view["_global_model_version"] == summary["model_version"]
+            return summary, patch_view["records"][0]
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with controller._Controller__persist.state_transaction(), controller._Controller__work_state_lock, \
+                    controller._Controller__model_lock:
+                summary, record = pool.submit(read).result(timeout=1)
+                assert summary == prior and record["transferred_size"] == 7
+                model.publish_active_lftp_root_counters(
+                    {key: ActiveProgressOverlay(27, 27, 33, 2)}, {key: (1, "mirror")},
+                    lambda _: True, lambda _: 0,
+                )
+                after, record = pool.submit(read).result(timeout=1)
+        assert after["model_version"] > prior["model_version"]
+        before_scope, after_scope = [
+            next(row for row in view["path_pairs"] if row["path_pair_id"] == "one")
+            for view in (prior, after)
+        ]
+        assert record["transferred_size"] == 27 and record["downloading_speed"] == 33
+        assert after_scope["transferred_size"] - before_scope["transferred_size"] == 20
+        assert after_scope["downloading_speed"] - before_scope["downloading_speed"] == 33
+
+
+def test_summary_aggregation_can_pause_while_a_new_progress_revision_is_published(tmp_path):
+    from controller.model_summary import ModelSummary
+
+    with _downloads(tmp_path) as controller:
+        model = controller._Controller__model
+        model.start_download_snapshots()
+        root = _running("work", "one")
+        model.add_file(root)
+        before = controller.get_model_summary()
+        entered, release = Event(), Event()
+        aggregate = ModelSummary.aggregate
+
+        def pause(request, inputs):
+            if inputs.key.model_version == before["model_version"]:
+                entered.set()
+                assert release.wait(5)
+            return aggregate(request, inputs)
+
+        with patch.object(ModelSummary, "aggregate", pause), ThreadPoolExecutor(max_workers=1) as pool:
+            delayed = pool.submit(controller.get_model_summary)
+            try:
+                assert entered.wait(1)
+                model.publish_active_lftp_root_counters(
+                    {root.file_id: ActiveProgressOverlay(48, 48, 3, 10)},
+                    {root.file_id: (7, "mirror")}, lambda _: True, lambda _: 0,
+                )
+                after = controller.get_model_summary(max_age_seconds=10)
+                assert after["model_version"] > before["model_version"]
+            finally:
+                release.set()
+            assert delayed.result(timeout=2) == before
+        with patch.object(ModelSummary, "aggregate", side_effect=AssertionError("cache was lost")):
+            assert controller.get_model_summary(max_age_seconds=10) == after
+
+
+def test_summary_input_matches_the_committed_startup_queue_and_move_phase():
+    from controller.model_query import _summary_roots
+
+    pair = "one"
+    key = ModelFile.build_file_id("folder", pair)
+    model = Model([key])
+    root = _running("folder", pair)
+    root.state = ModelFile.State.DEFAULT
+    root.display_size_total = 233
+    root.display_transferred_size = 61
+    model.add_file(root)
+    model.start_download_snapshots()
+    before = model.downloads
+    assert list(before.summaries()) == list(_summary_roots(model))
+    model.retire_startup_folder_queue(key)
+    model.retain_unpublished_move_pending(key, True)
+    assert list(model.downloads.summaries()) == list(_summary_roots(model))
+    assert next(before.summaries()).startup_queued
+    assert next(model.downloads.summaries()).final_move_pending
