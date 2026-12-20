@@ -6,6 +6,8 @@ import sys
 from threading import Event, Lock, RLock, Thread, get_ident, local
 from time import monotonic_ns
 
+from .lock_diagnostics import owner_location
+
 
 HOLD_LIMIT_NS = 1_000_000_000
 _deferred_observations = local()
@@ -110,9 +112,10 @@ class ObservedLock:
         elapsed = observed_ns - owner.started_ns
         if elapsed >= HOLD_LIMIT_NS and self._reported is not owner:
             self._reported = owner
+            location = owner_location(owner.thread_id) if self._hold is owner else "released"
             self._log("error",
-                "Controller lock exceeded hold limit lock=%s owner_site=%s owner=%d hold_ms=%d limit_ms=%d",
-                self.name, owner.site, owner.thread_id, elapsed // 1_000_000, HOLD_LIMIT_NS // 1_000_000,
+                "Controller lock exceeded hold limit lock=%s owner_site=%s owner=%d hold_ms=%d limit_ms=%d at=%s",
+                self.name, owner.site, owner.thread_id, elapsed // 1_000_000, HOLD_LIMIT_NS // 1_000_000, location,
             )
 
     def _log(self, level, format_string, *values):
