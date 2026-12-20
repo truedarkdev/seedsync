@@ -509,7 +509,7 @@ def _exercise_expired_idle_retry(
                 def slow_build(**kwargs):
                     if not accepted:
                         hold = controller._Controller__work_state_lock._hold
-                        assert hold is not None and hold.thread_id == get_ident()
+                        assert hold is None or hold.thread_id != get_ident()
                         assert controller._lftp_status.rows is not statuses_before
                         accepted.append(controller._lftp_status.expires_at)
                         time.sleep(5.1)
