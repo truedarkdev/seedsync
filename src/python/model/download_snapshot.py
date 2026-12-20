@@ -14,15 +14,36 @@ from .file_record import capture_model_file_record
 
 @dataclass(frozen=True, slots=True)
 class DownloadRow:
-    """Reference one already detached publication. Never retain the live file tree."""
+    """One detached tree per structural change. Counters share it between revisions."""
 
     _published: ModelFile
+    _tree: ModelFile = field(repr=False)
     child_count: int
     summary: ModelSummaryRoot
 
     @classmethod
-    def capture(cls, source: ModelFile, published: ModelFile) -> DownloadRow:
-        return cls(published, source.child_count, ModelSummaryRoot.capture(source, published))
+    def capture(cls, source: ModelFile, published: ModelFile, previous: DownloadRow | None = None) -> DownloadRow:
+        tree = previous._tree if previous is not None else source.detached_snapshot()
+        return cls(published, tree, tree.child_count, ModelSummaryRoot.capture(source, published))
+
+    def detached_file(self) -> ModelFile:
+        file = self._tree.detached_snapshot()
+        file.state = self._published.state
+        file.final_move_pending = self.summary.final_move_pending
+        file.download_progress = self._published.download_progress
+        file.transferred_size = self._published.transferred_size
+        file.downloading_speed = self._published.downloading_speed
+        file.eta = self._published.eta
+        return file
+
+    def children(self, segments: list[str], parent_id: str) -> Iterator[ModelFile] | None:
+        parent = self._tree
+        for segment in segments:
+            child = next((node for node in parent.iter_children() if node.name == segment), None)
+            if child is None:
+                return None
+            parent = child
+        return parent.iter_children() if parent.file_id == parent_id else None
 
     def record(self) -> dict[str, object]:
         row = capture_model_file_record(self._published)
@@ -59,9 +80,9 @@ class DownloadScope:
     def get(self, key: str) -> DownloadRow | None:
         return self._rows[hash(key) % _BUCKETS].get(key)
 
-    def summaries(self) -> Iterator[ModelSummaryRoot]:
+    def rows(self) -> Iterator[DownloadRow]:
         for key in self.keys:
-            yield self._rows[hash(key) % _BUCKETS][key].summary
+            yield self._rows[hash(key) % _BUCKETS][key]
 
     def page(self, after: str | None, limit: int) -> tuple[list[dict[str, object]], str | None]:
         start = bisect_right(self.keys, after) if after is not None else 0
@@ -106,9 +127,12 @@ class DownloadSnapshot:
     def scope(self, pair: str | None) -> DownloadScope:
         return self._scopes.get(pair, _EMPTY_SCOPE)
 
-    def summaries(self) -> Iterator[ModelSummaryRoot]:
+    def rows(self) -> Iterator[DownloadRow]:
         for scope in self._scopes.values():
-            yield from scope.summaries()
+            yield from scope.rows()
+
+    def summaries(self) -> Iterator[ModelSummaryRoot]:
+        return (row.summary for row in self.rows())
 
     def lookup(self, pair: str | None, key: str) -> DownloadRow | None:
         if (row := self.scope(pair).get(key)) is not None:
@@ -125,9 +149,11 @@ class DownloadSnapshot:
                 found = other_row
         return found
 
-    def apply(self, file: ModelFile, published: ModelFile | None, version: int, scope_version: int) -> DownloadSnapshot:
+    def apply(self, file: ModelFile, published: ModelFile | None, version: int, scope_version: int, *,
+              structural: bool = True) -> DownloadSnapshot:
         pair = file.path_pair_id
-        row = DownloadRow.capture(file, published) if published is not None else None
+        previous = None if structural else self.scope(pair).get(file.file_id)
+        row = DownloadRow.capture(file, published, previous) if published is not None else None
         scopes = dict(self._scopes)
         scopes[pair] = self.scope(pair).apply(file.file_id, row, scope_version)
         return DownloadSnapshot(version, MappingProxyType(scopes))

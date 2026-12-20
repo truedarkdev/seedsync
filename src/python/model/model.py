@@ -87,6 +87,7 @@ class _PreparedOwnerAdditions:
     notifications: tuple[tuple[ModelFile, ModelFile, int, int], ...]
     committed: bool = False
     dispatched: bool = False
+    recipients: tuple[IModelListener, ...] | None = None
 
 
 class Model:
@@ -786,7 +787,9 @@ class Model:
         if snapshot is not None:
             for file, _, version, scope_version in prepared.notifications:
                 snapshot = snapshot.apply(file, prepared.published[file.file_id], version, scope_version)
-            self.__downloads = snapshot
+            with self.__listeners_lock:
+                self.__downloads = snapshot
+                prepared.recipients = tuple(self.__listeners)
         self.__structure_generation += len(prepared.notifications) + 1
         self.__command_revision = None
         prepared.committed = True
@@ -805,8 +808,10 @@ class Model:
                     callback(global_version, scope_version)
                 except Exception:
                     version_failures += 1
-            with self.__listeners_lock:
-                listeners = tuple(self.__listeners)
+            listeners = prepared.recipients
+            if listeners is None:
+                with self.__listeners_lock:
+                    listeners = tuple(self.__listeners)
             for listener in listeners:
                 try:
                     listener.file_added(legacy)
@@ -916,22 +921,63 @@ class Model:
                 callback()
 
     def __advance_version(self, file: ModelFile) -> tuple[int, int]:
+        version = self.__commit_revision(file)
+        self.__report_version(*version)
+        return version
+
+    def __publish_root_change(self, file: ModelFile, previous: ModelFile | None) -> None:
+        """Freeze both sides of a structural change before calling any observer."""
+        before = self.__downloads
+        listeners: list[IModelListener] = []
+        version = self.__commit_revision(file, recipients=listeners)
+        old = new = None
+        if listeners:
+            if previous is not None:
+                row = before.scope(previous.path_pair_id).get(previous.file_id) if before is not None else None
+                old = row.detached_file() if row is not None else self.__full_effective_file(previous)
+            if file.file_id in self.__files_by_id:
+                new = self.__full_effective_file(file)
+        self.__report_version(*version)
+        for listener in listeners:
+            if new is None:
+                assert old is not None
+                listener.file_removed(old)
+            elif old is None:
+                listener.file_added(new)
+            else:
+                listener.file_updated(old, new)
+        self.__notify_versioned_change(file, *version)
+
+    def __commit_revision(self, file: ModelFile, *,
+                          recipients: list[IModelListener] | None = None) -> tuple[int, int]:
         self.__version += 1
         scope_id = file.path_pair_id
         self.__scope_versions[scope_id] = self.scope_version(scope_id) + 1
         global_version = self.__version
         scope_version = self.__scope_versions[scope_id]
-        if self.__downloads is not None:
-            self.__downloads = self.__downloads.apply(
+        snapshot = self.__downloads
+        if snapshot is not None:
+            snapshot = snapshot.apply(
                 file, self.__published_files_by_id.get(file.file_id), global_version, scope_version,
+                structural=recipients is not None,
             )
+        if recipients is None:
+            self.__downloads = snapshot
+        else:
+            # Attach legacy subscribers to exactly one side of this change.
+            # Tree materialization and all delivery stay outside the registry.
+            with self.__listeners_lock:
+                self.__downloads = snapshot
+                recipients.extend(row for row in self.__listeners if not isinstance(row, VersionOnlyModelListener))
+        return global_version, scope_version
+
+    def __report_version(self, global_version: int, scope_version: int) -> None:
         callback = self.__version_publication_callback
         if callable(callback):
             try:
                 callback(global_version, scope_version)
             except Exception:
                 pass
-        return global_version, scope_version
 
     def set_version_publication_callback(
             self, callback: Optional[Callable[[int, int], None]],
@@ -1419,9 +1465,14 @@ class Model:
             return tuple(item for item in self.__listeners if not isinstance(item, VersionOnlyModelListener))
 
     def add_listener(self, listener: IModelListener) -> None:
+        self.subscribe(listener)
+
+    def subscribe(self, listener: IModelListener) -> DownloadSnapshot | None:
+        """Attach before reading. Changes after this revision reach the listener."""
         with self.__listeners_lock:
             if listener not in self.__listeners:
                 self.__listeners.append(listener)
+            return self.__downloads
 
     def discard_listener(self, listener: IModelListener) -> bool:
         with self.__listeners_lock:
@@ -1459,13 +1510,7 @@ class Model:
         self.__refresh_published_file(
             self.__files_by_id[file_id], structural_job_identity, caller="add_file",
         )
-        listeners = self.__file_listeners()
-        legacy_published = self.__full_effective_file(self.__files_by_id[file_id]) if listeners else None
-        global_version, scope_version = self.__advance_version(file)
-        if legacy_published is not None:
-            for listener in listeners:
-                listener.file_added(legacy_published)
-        self.__notify_versioned_change(self.__files_by_id[file_id], global_version, scope_version)
+        self.__publish_root_change(file, None)
 
     def __resolve_file_id(self, identifier: str) -> str:
         if identifier in self.__files_by_id:
@@ -1489,8 +1534,6 @@ class Model:
         published = self.__published_files_by_id.get(file_id) or self.__refresh_published_file(
             file, caller="remove_file",
         )
-        listeners = self.__file_listeners()
-        legacy_published = self.__full_effective_file(file) if listeners else None
         self.logger.debug("LftpModel: Removing file '{}'".format(self.__format_file_for_log(file)))
         self.__command_revision = None
         self.__command_branches.pop(file_id, None)
@@ -1512,11 +1555,7 @@ class Model:
         # that reuses the same canonical identity.
         self.__active.discard(file_id)
         self.__pending_legacy_overlay_corrections.pop(file_id, None)
-        global_version, scope_version = self.__advance_version(file)
-        if legacy_published is not None:
-            for listener in listeners:
-                listener.file_removed(legacy_published)
-        self.__notify_versioned_change(file, global_version, scope_version)
+        self.__publish_root_change(file, file)
 
     def update_file(
             self, file: ModelFile,
@@ -1541,8 +1580,6 @@ class Model:
         old_published = self.__published_files_by_id.get(file_id) or self.__refresh_published_file(
             old_file, caller="update_file_previous", publication_context=publication_context,
         )
-        listeners = self.__file_listeners()
-        legacy_old_published = self.__full_effective_file(old_file) if listeners else None
         new_file = file
         if (self.__command_revision is not None or file_id in self.__command_branches) and not self.__same_command_paths(
                 old_file, new_file):
@@ -1555,12 +1592,7 @@ class Model:
             new_file, structural_job_identity, caller="update_file_candidate",
             publication_context=publication_context,
         )
-        legacy_new_published = self.__full_effective_file(new_file) if listeners else None
-        global_version, scope_version = self.__advance_version(new_file)
-        if legacy_old_published is not None and legacy_new_published is not None:
-            for listener in listeners:
-                listener.file_updated(legacy_old_published, legacy_new_published)
-        self.__notify_versioned_change(new_file, global_version, scope_version)
+        self.__publish_root_change(new_file, old_file)
 
     def get_file(self, name: str) -> ModelFile:
         """

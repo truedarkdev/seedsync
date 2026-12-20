@@ -273,3 +273,108 @@ def test_summary_input_matches_the_committed_startup_queue_and_move_phase():
     assert list(model.downloads.summaries()) == list(_summary_roots(model))
     assert next(before.summaries()).startup_queued
     assert next(model.downloads.summaries()).final_move_pending
+
+
+def test_full_tree_and_children_keep_one_structural_snapshot_across_progress_updates(tmp_path):
+    with _downloads(tmp_path) as controller:
+        model = controller._Controller__model
+        root = _running("folder", "one")
+        branch = _running("subdir", "one")
+        leaf = _running("leaf", "one")
+        branch.add_child(leaf)
+        root.add_child(branch)
+        model.add_file(root)
+        original = model.downloads
+        leaf.remote_size = 900
+        # A writer can prepare changes in its own tree. Neither a stale
+        # observer nor an unrelated progress update can publish those edits.
+        with patch.object(ModelFile, "detached_snapshot", side_effect=AssertionError("copied tree on counter update")):
+            model.publish_active_lftp_root_counters(
+                {root.file_id: ActiveProgressOverlay(45, 45, 8, 7)},
+                {root.file_id: (2, "mirror")}, lambda _: True, lambda _: 0,
+            )
+
+        def read():
+            page = controller.get_model_page("one", 10, parent_file_id=branch.file_id)
+            assert page["records"][0]["remote_size"] == 100
+            assert page["_global_model_version"] == model.downloads.version
+            return next(row for row in controller.get_model_files() if row.file_id == root.file_id)
+
+        with ThreadPoolExecutor(max_workers=1) as pool, controller._Controller__model_lock:
+            received = pool.submit(read).result(timeout=1)
+        assert received.transferred_size == 45
+        received.get_children()[0].get_children()[0].remote_size = 400
+        assert read().get_children()[0].get_children()[0].remote_size == 100
+        assert original.scope("one").get(root.file_id).detached_file().transferred_size == 7
+        model.update_file(root)
+        children = controller.get_model_page("one", 10, parent_file_id=branch.file_id)
+        assert children["records"][0]["remote_size"] == 900
+
+
+def test_full_listener_attaching_during_tree_construction_gets_exactly_one_change(tmp_path):
+    from unittest.mock import Mock
+    from model import IModelListener
+
+    with _downloads(tmp_path) as controller:
+        model = controller._Controller__model
+        root = _running("join", "one")
+        model.add_file(root)
+        replacement = _running("join", "one")
+        replacement.remote_size = 750
+        entered, release = Event(), Event()
+        materialize = ModelFile.detached_snapshot
+
+        def pause(file):
+            if file is replacement and not entered.is_set():
+                entered.set()
+                assert release.wait(5)
+            return materialize(file)
+
+        listener = Mock(spec=IModelListener)
+        with patch.object(ModelFile, "detached_snapshot", pause), ThreadPoolExecutor(max_workers=2) as pool:
+            writer = pool.submit(model.update_file, replacement)
+            try:
+                assert entered.wait(1)
+                with controller._Controller__model_lock:
+                    before = pool.submit(controller.get_model_files_and_add_listener, listener).result(timeout=1)
+                assert next(row for row in before if row.file_id == root.file_id).remote_size == 100
+            finally:
+                release.set()
+            writer.result(timeout=2)
+        listener.file_updated.assert_called_once()
+        old, new = listener.file_updated.call_args.args
+        assert (old.remote_size, new.remote_size) == (100, 750)
+        controller.remove_model_listener(listener)
+        model.remove_file(root.file_id)
+        listener.file_removed.assert_not_called()
+
+
+def test_listener_registered_after_a_commit_does_not_repeat_the_initial_row(tmp_path):
+    from unittest.mock import Mock
+    from model import IModelListener
+
+    with _downloads(tmp_path) as controller:
+        model = controller._Controller__model
+        root = _running("joined", "one")
+        entered, release = Event(), Event()
+
+        def pause(*_):
+            entered.set()
+            assert release.wait(5)
+
+        listener = Mock(spec=IModelListener)
+        model.set_version_publication_callback(pause)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            writer = pool.submit(model.add_file, root)
+            try:
+                assert entered.wait(1)
+                files = controller.get_model_files_and_add_listener(listener)
+                assert sum(row.file_id == root.file_id for row in files) == 1
+            finally:
+                release.set()
+            writer.result(timeout=2)
+        model.set_version_publication_callback(None)
+        listener.file_added.assert_not_called()
+        model.remove_file(root.file_id)
+        listener.file_removed.assert_called_once()
+        controller.remove_model_listener(listener)

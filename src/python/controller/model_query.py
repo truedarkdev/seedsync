@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Set
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import Protocol, TypeVar, cast
+from threading import Lock
 from weakref import ReferenceType, ref
 import heapq
 import json
@@ -199,20 +200,38 @@ def _bounded_model_child_page(
     return total, selected, has_successor
 
 
+def _committed_child_page(snapshot: DownloadSnapshot, scope_id: str, parent_id: str,
+                          limit: int, after_id: str | None) -> tuple[int, list[dict[str, object]], str | None]:
+    pair = model_scope_pair_id(scope_id)
+    parts = scoped_file_path(scope_id, parent_id).split(os.sep)
+    if not all(parts):
+        raise ModelPageCursorError("File identity is malformed")
+    row = snapshot.scope(pair).get(ModelFile.build_file_id(parts[0], pair))
+    children = row.children(parts[1:], parent_id) if row is not None else None
+    if children is None:
+        raise ModelPageCursorError("File does not exist in this path-pair scope")
+    total, page, more = _bounded_model_child_page(children, limit, after_id)
+    return total, [_capture_page_record(file, key) for key, file in page], page[-1][0] if more and page else None
+
+
 def capture_model_page(
         model: Model, scope_id: str, limit: int, cursor_file_id: str | None,
         cursor_sort_key: tuple[object, ...] | None, parent_file_id: str | None,
+        committed: DownloadSnapshot | None = None,
 ) -> dict[str, object]:
     pair_id = model_scope_pair_id(scope_id)
     version = model.scope_version(pair_id)
     after_id = cursor_file_id
     if cursor_sort_key is not None and len(cursor_sort_key) == 1 and isinstance(cursor_sort_key[0], str):
         after_id = cursor_sort_key[0]
-    snapshot = model.downloads if parent_file_id is None else None
+    snapshot = committed if committed is not None else model.downloads
     if isinstance(snapshot, DownloadSnapshot):
         scope = snapshot.scope(pair_id)
         version, global_version, total = scope.version, snapshot.version, len(scope.keys)
-        records, successor = scope.page(after_id, limit)
+        if parent_file_id is None:
+            records, successor = scope.page(after_id, limit)
+        else:
+            total, records, successor = _committed_child_page(snapshot, scope_id, parent_file_id, limit, after_id)
     else:
         if parent_file_id is None:
             total, page_files, has_successor = model.scoped_root_page(pair_id, limit, after_id)
@@ -237,12 +256,13 @@ def capture_model_page(
 
 def capture_model_root_updates(
         model: Model, scope_id: str, root_ids: Iterable[str], selected_root_id: str | None,
+        committed: DownloadSnapshot | None = None,
 ) -> tuple[dict[str, object], dict[str, object] | None]:
     pair_id = model_scope_pair_id(scope_id)
     records: list[dict[str, object]] = []
     removed_ids: list[str] = []
     diagnostic_source: dict[str, object] | None = None
-    snapshot = model.downloads
+    snapshot = committed if committed is not None else model.downloads
     if isinstance(snapshot, DownloadSnapshot):
         for root_id in root_ids:
             row = snapshot.lookup(pair_id, root_id)
@@ -346,7 +366,9 @@ def _summary_roots(model: Model) -> Iterator[ModelSummaryRoot]:
         yield ModelSummaryRoot.capture(file, published if published is not None else file)
 
 
-def _full_snapshot(model: Model) -> list[ModelFile]:
+def _full_snapshot(model: Model, committed: DownloadSnapshot | None = None) -> list[ModelFile]:
+    if committed is not None:
+        return [row.detached_file() for row in committed.rows()]
     snapshots = []
     for file_id in model.get_file_ids():
         published = model.published_file(file_id)
@@ -396,6 +418,7 @@ class ModelReads:
 
     def __init__(self, sources: ModelReadSources) -> None:
         self._sources = sources
+        self._registrations = Lock()
         self._subscriptions: dict[int, _Subscription] = {}
         self._summary_binding: tuple[ReferenceType[Model], int, ModelSummary] | None = None
 
@@ -408,61 +431,62 @@ class ModelReads:
             self._summary_binding = binding
         return binding[2]
 
-    def _register(self, model: Model, listener: IModelListener) -> _Subscription:
+    def _register(self, model: Model, listener: IModelListener) -> tuple[_Subscription, DownloadSnapshot | None]:
         receipt = _Subscription(model, listener)
-        previous = self._subscriptions.get(id(listener))
-        model.add_listener(listener)
-        if previous is not None and previous.model is not model:
-            previous.model.discard_listener(listener)
-        self._subscriptions[id(listener)] = receipt
-        return receipt
+        with self._registrations:
+            previous = self._subscriptions.get(id(listener))
+            if isinstance(model.downloads, DownloadSnapshot):
+                committed = model.subscribe(listener)
+            else:
+                model.add_listener(listener)
+                committed = None
+            if previous is not None and previous.model is not model:
+                previous.model.discard_listener(listener)
+            self._subscriptions[id(listener)] = receipt
+        return receipt, committed
 
     def add_model_listener(self, listener: IModelListener) -> None:
-        access = self._sources.access()
-        with _admit(access.lock):
-            self._register(access.current(), listener)
+        self._register(self._sources.access().current(), listener)
 
     def remove_model_listener(self, listener: IModelListener) -> None:
-        access = self._sources.access()
-        with _admit(access.lock):
+        with self._registrations:
             receipt = self._subscriptions.pop(id(listener), None)
-            model = receipt.model if receipt is not None else access.current()
+            model = receipt.model if receipt is not None else self._sources.access().current()
             removed = model.discard_listener(listener)
         if not removed:
             model.logger.error("LftpModel: listener does not exist!")
 
     @contextmanager
     def _snapshot(
-            self, access: ModelReadAccess, take: Callable[[Model], _Result], *,
+            self, access: ModelReadAccess, take: Callable[[Model, DownloadSnapshot | None], _Result], *,
             timeout: float | None = None, timing: PageTiming | None = None, listener: IModelListener | None = None,
-            busy: str = "model lock acquisition timed out", use_downloads: bool = False,
+            busy: str = "model lock acquisition timed out",
     ) -> Iterator[tuple[Model, _Result]]:
-        # Listener registration and child traversal still require a structural
-        # snapshot. Ordinary root reads use one committed version.
-        if use_downloads and listener is None:
-            current = access.current()
-            if isinstance(current.downloads, DownloadSnapshot):
+        receipt = None
+        try:
+            model = access.current()
+            committed = model.downloads
+            if isinstance(committed, DownloadSnapshot):
+                if listener is not None:
+                    receipt, committed = self._register(model, listener)
                 if timing is not None:
                     timing.detached = True
                     timing.entered()
                 try:
-                    value = take(current)
+                    snapshot = take(model, committed)
                 finally:
                     if timing is not None:
                         timing.released()
-                yield current, value
-                return
-        receipt = None
-        try:
-            with _admit(access.lock, timeout, timing=timing, busy=busy):
-                model = access.current()
-                snapshot = take(model)
-                if listener is not None:
-                    receipt = self._register(model, listener)
+            else:
+                with _admit(access.lock, timeout, timing=timing, busy=busy):
+                    model = access.current()
+                    snapshot = take(model, None)
+                    if listener is not None:
+                        receipt, _ = self._register(model, listener)
             yield model, snapshot
         except BaseException:
             if receipt is not None:
-                with suppress(Exception), _admit(access.lock):
+                with suppress(Exception), self._registrations:
                     identity = id(receipt.listener)
                     if self._subscriptions.get(identity) is receipt:
                         self._subscriptions.pop(identity)
@@ -479,13 +503,12 @@ class ModelReads:
         page = None
         error = None
 
-        def take(model: Model) -> tuple[dict[str, object], object]:
-            page = capture_model_page(model, scope, limit, cursor, sort_key, parent)
+        def take(model: Model, committed: DownloadSnapshot | None) -> tuple[dict[str, object], object]:
+            page = capture_model_page(model, scope, limit, cursor, sort_key, parent, committed)
             return page, self._sources.scan_authority() if capture_authority else None
 
         try:
-            with self._snapshot(access, take, timeout=timeout, timing=timing, listener=listener,
-                                use_downloads=parent is None) as (_, captured):
+            with self._snapshot(access, take, timeout=timeout, timing=timing, listener=listener) as (_, captured):
                 page, authority = captured
                 if capture_authority:
                     page[SCAN_AUTHORITY_PROJECTION] = scan_authority_projection(authority)
@@ -504,8 +527,8 @@ class ModelReads:
             selected = private_observation.terminal_target()
         roots = prepare_model_root_updates(scope_id, file_ids)
         selected_id = selected[0] if selected else None
-        with self._snapshot(access, lambda model: capture_model_root_updates(model, scope_id, roots, selected_id),
-                            use_downloads=True) as (_, captured):
+        with self._snapshot(access, lambda model, snapshot: capture_model_root_updates(
+                model, scope_id, roots, selected_id, snapshot)) as (_, captured):
             result, source = captured
         render_model_records(result)
         if source is not None and selected is not None:
@@ -542,9 +565,9 @@ class ModelReads:
     ) -> dict[str, object]:
         access = self._sources.access()
 
-        def take(model: Model) -> tuple[ModelSummary, ModelSummaryInputs | ModelSummarySnapshot]:
+        def take(model: Model, committed: DownloadSnapshot | None) -> tuple[
+                ModelSummary, ModelSummaryInputs | ModelSummarySnapshot]:
             sources = self._sources.summary_sources()
-            committed = model.downloads
             summary = self._summary_for(model, model.structure_generation)
             if isinstance(committed, DownloadSnapshot):
                 version, roots = committed.version, committed.summaries
@@ -559,7 +582,7 @@ class ModelReads:
             )
             return summary, inputs
 
-        with self._snapshot(access, take, timeout=timeout, listener=listener, use_downloads=True,
+        with self._snapshot(access, take, timeout=timeout, listener=listener,
                             busy="model summary lock acquisition timed out") as (_, captured):
             summary, inputs = captured
             if isinstance(inputs, ModelSummarySnapshot):
@@ -607,8 +630,7 @@ class ModelReads:
 
     def notify_model_summary_changed(self) -> None:
         access = self._sources.access()
-        with _admit(access.lock):
-            access.current().notify_summary_changed()
+        access.current().notify_summary_changed()
 
     def is_scoped_model_stream_breadcrumb_enabled(self) -> bool:
         return scoped_stream_trace_enabled(self._sources.trace())
