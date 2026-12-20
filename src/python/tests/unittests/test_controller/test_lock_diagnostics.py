@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from controller.model_query import ModelPageBusyError, _admit
 from controller.observed_lock import ObservedLock
 
 
@@ -27,6 +28,18 @@ def test_deadline_captures_owner_code_before_release_without_exposing_values(una
             assert ready.wait(2)
             assert not lock.acquire(False)
             log.info.assert_called_once()
+            log.warning.assert_not_called()
+            # A timed roots read can fail well before the hold alarm.
+            with pytest.raises(ModelPageBusyError):
+                with _admit(lock, 0.01):
+                    pytest.fail("busy read admitted")
+            log.warning.assert_called_once()
+            fmt, *values = log.warning.call_args.args
+            timeout = fmt % tuple(values)
+            assert "wait_site=_admit:" in timeout and "limit_ms=10" in timeout
+            assert "at=controller.lock_fixture:blocked:4" in timeout
+            assert "private" not in timeout
+            assert log.info.call_count == 2
             clock.return_value = 999_999_999
             lock.check_hold()
             log.error.assert_not_called()

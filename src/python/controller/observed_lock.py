@@ -73,7 +73,11 @@ class ObservedLock:
                 "Controller lock contention lock=%s wait_site=%s waiter=%d owner_site=%s owner=%s",
                 self.name, site, get_ident(), owner.site if owner else "unknown", owner.thread_id if owner else "unknown",
             )
-            if not blocking or not self._lock.acquire(timeout=timeout):
+            if not blocking:
+                return False
+            if not self._lock.acquire(timeout=timeout):
+                if timeout > 0:
+                    self._report_timeout(site, timeout, owner)
                 return False
         if self._depth == 0:
             self._hold = _Hold(get_ident(), site, monotonic_ns())
@@ -107,6 +111,20 @@ class ObservedLock:
         owner = self._hold
         if owner is not None:
             self._report_slow_hold(owner, monotonic_ns())
+
+    def _report_timeout(self, site: str, timeout: float, initial: _Hold | None) -> None:
+        """A reader can time out before the hold alarm. Sample the current owner only."""
+        owner = self._hold
+        location = owner_location(owner.thread_id) if owner is not None else "unknown"
+        if self._hold is not owner:
+            location = "released"
+        self._log("warning",
+            "Controller lock wait timed out lock=%s wait_site=%s waiter=%d limit_ms=%d "
+            "owner_site=%s owner=%s owner_changed=%s at=%s",
+            self.name, site, get_ident(), round(timeout * 1000),
+            owner.site if owner else "unknown", owner.thread_id if owner else "unknown",
+            owner is not initial, location,
+        )
 
     def _report_slow_hold(self, owner: _Hold, observed_ns: int) -> None:
         elapsed = observed_ns - owner.started_ns
