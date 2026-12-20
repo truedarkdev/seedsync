@@ -20853,8 +20853,8 @@ class TestModelUpdater(unittest.TestCase):
         before = datetime.now()
         updater.update()
         first_due = controller._lftp_status.next_poll_at
-        self.assertGreaterEqual(first_due, before + timedelta(seconds=5))
-        self.assertLessEqual(first_due, datetime.now() + timedelta(seconds=5))
+        self.assertGreaterEqual(first_due, before + timedelta(milliseconds=250))
+        self.assertLessEqual(first_due, datetime.now() + timedelta(milliseconds=250))
         self.assertTrue(controller._lftp_status.retry_active)
         self.assertFalse(controller._lftp_status.idle_authoritative)
         self.assertEqual([running], controller._lftp_status.rows)
@@ -20865,8 +20865,8 @@ class TestModelUpdater(unittest.TestCase):
         before = datetime.now()
         updater.update()
         second_due = controller._lftp_status.next_poll_at
-        self.assertGreaterEqual(second_due, before + timedelta(seconds=10))
-        self.assertLessEqual(second_due, datetime.now() + timedelta(seconds=10))
+        self.assertGreaterEqual(second_due, before + timedelta(seconds=1))
+        self.assertLessEqual(second_due, datetime.now() + timedelta(seconds=1))
         self.assertEqual(cache_expiry, controller._lftp_status.expires_at)
         self.assertTrue(controller._lftp_status.retry_active)
         updater.update()

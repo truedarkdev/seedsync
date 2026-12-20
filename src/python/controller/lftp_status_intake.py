@@ -23,8 +23,9 @@ _ObservationKind = Literal[
 
 # Running owners use a fixed-rate cadence anchored at the adopted poll.
 _ACTIVE_POLL_INTERVAL = timedelta(milliseconds=100)
-_FIRST_ACTIVE_RETRY = timedelta(seconds=5)
-_REPEATED_ACTIVE_RETRY = timedelta(seconds=10)
+_FIRST_ACTIVE_RETRY = timedelta(milliseconds=250)
+_REPEATED_ACTIVE_RETRY = timedelta(seconds=1)
+_UNCONFIRMED_RETRY = timedelta(seconds=5)
 
 
 class PendingMeasurement(TransferStatus):
@@ -331,10 +332,10 @@ class LftpStatusState:
         else:
             source = "cached_unhealthy" if cached else "fresh_unhealthy" if rows else "unhealthy_empty"
             rows = cached or rows
+        current_lease = self.healthy_lease == (self.expires_at, current_epoch)
         retry = status_retry_delay(
-            finished_at, self.retry_seconds, alive_until=self.expires_at if kind != "error" else None,
-            cached=cached or (), retry_active=self.retry_active,
-            repeat_from_healthy_cache=self.healthy_lease == (self.expires_at, current_epoch),
+            finished_at, self.retry_seconds, alive_until=self.expires_at if current_lease or kind != "error" else None,
+            cached=cached or (), retry_active=self.retry_active, current_lease=current_lease,
         )
         if source == "fresh_unhealthy":
             self.rows, self.expires_at = rows, expiry
@@ -361,7 +362,7 @@ def positive_running_mirror_identity(status: object) -> tuple[int, str] | None:
 
 def status_retry_delay(
         finished_at: datetime, configured_seconds: int, *, alive_until: datetime | None,
-        cached: Sequence[TransferStatus], retry_active: bool, repeat_from_healthy_cache: bool,
+        cached: Sequence[TransferStatus], retry_active: bool, current_lease: bool,
 ) -> timedelta:
     # Retry fast while a previously observed running owner is still current.
     # Repeated fast retries require healthy cache provenance through the next attempt.
@@ -369,8 +370,7 @@ def status_retry_delay(
     if alive_until is None or alive_until <= finished_at or not any(
             row.state == TransferStatus.State.RUNNING for row in cached):
         return delay
-    if not retry_active:
-        return min(delay, _FIRST_ACTIVE_RETRY)
-    if repeat_from_healthy_cache and alive_until > finished_at + _REPEATED_ACTIVE_RETRY:
-        return min(delay, _REPEATED_ACTIVE_RETRY)
-    return delay
+    if not current_lease:
+        return delay if retry_active else min(delay, _UNCONFIRMED_RETRY)
+    interval = _REPEATED_ACTIVE_RETRY if retry_active else _FIRST_ACTIVE_RETRY
+    return min(delay, interval) if alive_until > finished_at + interval else delay

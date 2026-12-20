@@ -98,6 +98,38 @@ def test_status_owner_keeps_healthy_rows_and_renews_only_current_poll_authority(
     assert state.idle_authoritative and not state.retry_active
 
 
+@pytest.mark.parametrize("kind", ["unhealthy", "error", "incomplete_membership"])
+def test_current_running_poll_retries_promptly_without_extending_authority(kind):
+    state = LftpOperationOwner(lambda: None).status
+    state.configure(60_000)
+    start = datetime(2026, 1, 1)
+    rows = [LftpJobStatus(1, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "folder", "")]
+    state.consume(LftpStatusObservation("healthy", rows, True, start), 4, current_epoch=4)
+    expiry = state.expires_at
+    assert expiry == start + timedelta(seconds=180)
+
+    def fail(at, epoch=4):
+        error = RuntimeError("poll failed") if kind == "error" else None
+        observation = LftpStatusObservation(kind, [], error is None, at, error)
+        return state.consume(observation, epoch, current_epoch=epoch)
+
+    for offset, delay in [(100, 250), (350, 1000), (1350, 1000)]:
+        now = start + timedelta(milliseconds=offset)
+        result = fail(now)
+        assert not result.accepted_snapshot and not state.idle_authoritative
+        assert state.rows is rows and state.expires_at == expiry
+        assert result.retry_delay == timedelta(milliseconds=delay)
+        due = now + result.retry_delay
+        options = dict(manual_refresh=False, scan_wake=False, backend_healthy=False)
+        assert not state.request(due - timedelta(microseconds=1), **options).due
+        assert state.request(due, **options).due
+
+    assert fail(start + timedelta(seconds=4), epoch=5).retry_delay == timedelta(seconds=60)
+    assert fail(expiry - timedelta(milliseconds=100)).retry_delay == timedelta(seconds=60)
+    assert fail(expiry).retry_delay == timedelta(seconds=60)
+    assert state.expires_at == expiry and not state.idle_authoritative
+
+
 def test_native_owner_ids_ignore_only_the_requested_scope_queue():
     owner = LftpOperationOwner(lambda: None)
     trace = LftpExecutionTrace()
