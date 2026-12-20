@@ -11,6 +11,7 @@ from queue import SimpleQueue
 from threading import Event, Thread
 
 from .placement_paths import RegularFinalCheck
+from .retirement_directory import ChangedMarker
 
 
 class Checking(Enum):
@@ -20,7 +21,7 @@ class Checking(Enum):
 @dataclass(frozen=True)
 class _Request:
     check: RegularFinalCheck
-    result: Future[bool | None]
+    result: Future[bool | None | Checking]
 
 
 def _serve(queue: SimpleQueue[_Request | None], ready: Event, closed: Event, wake: Callable[[], None]) -> None:
@@ -29,6 +30,10 @@ def _serve(queue: SimpleQueue[_Request | None], ready: Event, closed: Event, wak
             continue
         try:
             result = request.check.read()
+        except ChangedMarker:
+            # The next inventory pass rebinds the request. This is neither
+            # authority to complete nor a failed move to fall back from.
+            result = Checking.PENDING
         except Exception:
             # Unknown proof must take the ordinary guarded recovery path.
             result = None

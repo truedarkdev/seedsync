@@ -1246,6 +1246,7 @@ class Controller:
 
     def start(self) -> None:
         def prepare() -> None:
+            self.__updater.start_history(self._placement_paths.config)
             self.decisions.start()
             self._stop_samples = stop_trace.BoundarySampler()
             self.__child_resumes.clear()

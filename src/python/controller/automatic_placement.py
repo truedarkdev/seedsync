@@ -92,7 +92,7 @@ class _AutomaticMoveBoundary:
             self, trace: CompletionTrace, controller: object,
             timed_model_lock: MeasuredLock | None, file: ModelFile,
             poll_correlation: Optional[str], *, require_pending_regular: bool = False,
-            native_only: bool = False,
+            native_only: bool = False, recovery_only: bool = False,
     ) -> None:
         self.__controller = controller
         self.__file = file
@@ -100,6 +100,7 @@ class _AutomaticMoveBoundary:
         self.__requires_pending_regular = require_pending_regular
         self.__merge_namespace: Callable[[], bool] | None = None
         self.native_only = native_only
+        self.recovery_only = recovery_only
         self.publication_scope: Optional[MovePublicationScope] = None
         self.final_publication: Optional[FinalPublicationReceipt] = None
         pair_id = file.path_pair_id

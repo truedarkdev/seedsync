@@ -24,6 +24,7 @@ from tests.unittests.test_controller.test_private_copy_controller_isolation impo
 def _downloads(tmp_path):
     controller = _fixture_controller(tmp_path)
     controller._Controller__model.start_download_snapshots()
+    controller._Controller__updater.start_history(controller._placement_paths.config)
     controller._Controller__lftp.status.return_value = []
     pairs, stages, local, sources = {}, {}, [], []
     for pair in ("one", "two"):
@@ -109,7 +110,7 @@ def test_slow_history_does_not_block_another_download(tmp_path, pair):
         old = _add_history(controller, tmp_path)
         peer = ModelFile.build_file_id("peer", pair)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            turn = pool.submit(controller.runtime_turn.run)
+            turn = pool.submit(_drive, controller, entered.is_set)
             try:
                 assert entered.wait(2), turn.exception(0)
                 turn.result(timeout=1)
@@ -159,8 +160,7 @@ def test_stale_history_needs_an_independent_fresh_read(tmp_path, change):
     with _downloads(tmp_path) as controller, patch.object(retirement_journal, "settled_regular_final", hold):
         key = _add_history(controller, tmp_path)
         try:
-            controller.runtime_turn.run()
-            assert captured.wait(1)
+            _drive(controller, captured.is_set)
             assert key not in controller._Controller__persist.final_move_succeeded_file_names
             if change == "lifecycle":
                 controller.transfer_lifecycle.advance(key)
@@ -251,8 +251,7 @@ def test_stop_blocks_a_late_history_result(tmp_path):
     with _downloads(tmp_path) as controller, patch.object(retirement_journal, "settled_regular_final", hold):
         key = _add_history(controller, tmp_path)
         try:
-            controller.runtime_turn.run()
-            assert captured.wait(1)
+            _drive(controller, captured.is_set)
             stopped = _submit(controller, Controller.Command.Action.STOP, key)
             _drive(controller, lambda: bool(stopped))
             # A historical check alone is not an active transfer. The
@@ -451,3 +450,84 @@ def test_foreign_relocation_rechecks_live_dispatch_after_directory_probe(tmp_pat
             assert responses == ["ok"]
             pool.submit(relocations.release, pair.id).result(timeout=1)
             assert not controller._pair_work.reserved(pair.id)
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+def test_slow_journal_listing_does_not_consume_a_download_turn(tmp_path, pair):
+    entered, release = Event(), Event()
+    calls = []
+    original = retirement_journal.names
+
+    def hold(config):
+        calls.append(config)
+        entered.set()
+        assert release.wait(8)
+        return original(config)
+
+    with _downloads(tmp_path) as controller, patch.object(retirement_journal, "names", hold):
+        peer = ModelFile.build_file_id("peer", pair)
+        controller._Controller__model_builder.request_rebuild()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            turn = pool.submit(_drive, controller, entered.is_set)
+            try:
+                assert entered.wait(2)
+                turn.result(timeout=1)
+                queued = _submit(controller, Controller.Command.Action.QUEUE, peer)
+                _drive(controller, lambda: bool(queued))
+                assert queued == ["ok"]
+                for count in (12, 48, 73):
+                    controller._Controller__lftp.status.return_value = [_status(5, pair, count)]
+                    _drive(controller, lambda: controller.get_model_root_updates(pair, [peer])["records"][0][
+                        "transferred_size"] == count)
+                stopped = _submit(controller, Controller.Command.Action.STOP, peer)
+                _drive(controller, lambda: bool(stopped))
+                assert stopped == ["ok"] and not release.is_set()
+                assert calls == [str(tmp_path / "settings.cfg")]
+            finally:
+                release.set()
+
+
+@pytest.mark.parametrize("reason", ["missing-journal", "scan-only", "pending"])
+def test_stale_journal_hint_never_authorizes_a_new_transfer(tmp_path, reason):
+    """Simulate a marker removed between discovery and the guarded physical read."""
+    from controller.placement_paths import RetirementJournals
+
+    key = ModelFile.build_file_id("peer", "one")
+    staged = tmp_path / "one" / "stage" / "peer"
+    final = tmp_path / "one" / "final" / "peer"
+    marker = retirement_journal.marker_name(key)
+    discovered = []
+    unsettled = RetirementJournals.unsettled
+
+    def stale(journals, model, names):
+        stale_hint = reason == "missing-journal"
+        keys = unsettled(journals, model, {marker} if stale_hint else set())
+        assert keys == ({key} if stale_hint else set())
+        discovered.append(key)
+        return keys
+
+    with _downloads(tmp_path) as controller:
+        staged.mkdir()
+        payload = staged / "payload.bin"
+        payload.write_bytes(b"y" * 100)
+        os.utime(payload, ns=(1_600_000_000_000_000_000,) * 2)
+        assert not (tmp_path / marker).exists()
+        if reason != "scan-only":
+            controller._pending_completions.add(("peer", "one", "one"))
+        controller._Controller__local_scan_process.run_loop()
+        with patch.object(RetirementJournals, "unsettled", stale):
+            for _ in range(3):
+                controller._Controller__model_builder.request_rebuild()
+                controller.runtime_turn.run()
+                if final.exists():
+                    break
+        assert discovered
+        assert not final.exists() and payload.read_bytes() == b"y" * 100
+        assert key not in controller._Controller__persist.final_move_succeeded_file_names
+        assert key not in controller._Controller__persist.downloaded_file_names
+        remote = tmp_path / "one" / "remote" / "peer" / "payload.bin"
+        payload.write_bytes(remote.read_bytes())
+        os.utime(payload, ns=(remote.stat().st_mtime_ns,) * 2)
+        controller._Controller__local_scan_process.run_loop()
+        _drive(controller, lambda: key in controller._Controller__persist.final_move_succeeded_file_names)
+        assert not staged.exists() and (final / "payload.bin").read_bytes() == remote.read_bytes()

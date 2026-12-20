@@ -1127,10 +1127,13 @@ class ModelUpdater:
             lambda: controller._Controller__active_scan_process.force_scan(), now or datetime.now(),
         )
 
+    def start_history(self, config: str | None) -> None:
+        """Discover pre-existing attempts before starting the runtime workers."""
+        self.__retirement_history.start(config, self._controller.wake_process)
+
     def close(self) -> None:
         self.startup_stage_reads.close()
-        if self.__retirement_history.reads is not None:
-            self.__retirement_history.reads.close()
+        self.__retirement_history.close()
 
     def update(self) -> None:
         """Run one model refresh bracketed by the optional trace cycle."""
@@ -1823,8 +1826,7 @@ class ModelUpdater:
             local_scan_session, local_scan_generation, getattr(controller, "_Controller__progressive_local_scan_state", None),
             lambda key: model_builder.get_local_source_root(key),
         )
-        history = self.__retirement_history.reads
-        if history is not None and history.take_ready():
+        if self.__retirement_history.take_ready():
             _request_model_rebuild(model_builder, diagnostics, MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING)
         if completion_gate.needs_rebuild(
                 pending_completions, model, scan_wave.result.selected_pairs,

@@ -8,7 +8,7 @@ from contextlib import suppress
 
 import time
 from functools import partial
-from typing import Callable, Optional, TYPE_CHECKING, cast
+from typing import Callable, Optional, TYPE_CHECKING
 
 from common.performance_diagnostics import (
     DURATION_MODEL_UPDATE_FINALIZATION_COMPLETION_GATE_PHYSICAL_PROOF,
@@ -70,11 +70,10 @@ class CandidateMoves:
             candidate.model_builder, candidate.choice.pair.build, candidate.evidence.local_scope,
         )
         self.journals = journals = getattr(controller, "_retirement_journals", None)
-        retirement_reader = getattr(journals, "recovering", None)
-        retirement_recovery_ids = retirement_reader(new_model) if callable(retirement_reader) else set()
+        retirement_recovery_ids = candidate.history.recovering(journals, new_model)
         retirement_discovery_unknown = retirement_recovery_ids is None
         retirement_recovery_ids = candidate.history.discover(
-            journals, candidate, cast(set[str], retirement_recovery_ids) if isinstance(retirement_recovery_ids, set) else set(),
+            journals, candidate, retirement_recovery_ids or set(),
             pending=pending_completions.snapshot().file_ids, failed=persist.move_failure_counts.keys(),
             downloaded=persist.downloaded_file_names,
         )
@@ -309,7 +308,7 @@ class CandidateMoves:
                 self.trace, self.controller, None, file,
                 self.candidate.transfer.observations.correlation,
                 require_pending_regular=require_pending_regular,
-                native_only=route is CompletionRoute.PEER,
+                native_only=route is CompletionRoute.PEER, recovery_only=route is CompletionRoute.JOURNAL,
             )
             move_result = self.automatic_move(file.name, file.path_pair_id, boundary)
         else:

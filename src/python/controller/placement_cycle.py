@@ -66,11 +66,20 @@ class PlacementCycle:
         if (change not in (ModelDiff.Change.ADDED, ModelDiff.Change.UPDATED)
                 or not isinstance(file, ModelFile) or file.parent is not None
                 or not self.selected(file.file_id)
-                or not self.markers.pending.contains_scope(file.full_path, file.path_pair_id)
                 or file.explicitly_stopped or file.final_move_succeeded
-                or file.file_id in self.markers.persist.final_move_succeeded_file_names
-                or origin(file.file_id, file)[0] == "final"):
+                or file.file_id in self.markers.persist.final_move_succeeded_file_names):
             return None
+        source, _ = origin(file.file_id, file)
+        if source == "final":
+            return None
+        discovered = not self.markers.pending.contains_scope(file.full_path, file.path_pair_id)
+        if discovered:
+            # A scan can discover complete-looking staging after the original
+            # job was lost. An active counter alone is never a placement request.
+            if (source != "staging" or not file.remote_present or file.state != ModelFile.State.DOWNLOADED
+                    or file.complete_local_coverage is not True):
+                return None
+            self.markers.pending.add((file.full_path, file.path_pair_id, file.path_pair_name))
         terminal = file.state in TERMINAL_COMPLETION_STATES or (
             file.state == ModelFile.State.DEFAULT and file.complete_local_coverage is True
         )
@@ -81,6 +90,10 @@ class PlacementCycle:
             reason = "completion_authority_missing"
         elif self._blockers(file.file_id) is not None:
             reason = "retry_or_failure_limit"
+        elif discovered:
+            # A cold discovery must publish the moving row first. Pending
+            # settlement rechecks its evidence after listener callbacks.
+            return None
         else:
             denial = self.attempts.pre_admit(file, proof)
             if denial is None:

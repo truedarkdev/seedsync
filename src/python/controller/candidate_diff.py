@@ -178,6 +178,10 @@ class CandidateDiff:
 
     def after(self, new_file: ModelFile, route: CompletionRoute, pending: bool) -> None:
         if not pending:
+            # Publication can supersede an admission. Only a verified pending
+            # attempt may move a remote-backed Stage entry.
+            if new_file.remote_present and self.candidate.local_source(new_file.file_id, new_file)[0] == "staging":
+                return
             self.moves.run(new_file, route)
             return
         retry_blockers = self.moves.placements.after_publication(new_file)

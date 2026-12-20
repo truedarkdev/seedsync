@@ -15,6 +15,7 @@ from common import (
 from model import Model, ModelFile
 
 from . import placement_publication, retirement_journal
+from .retirement_directory import ChangedMarker, MarkerStamp, marker_stamp
 from .path_pair_runtime import (
     staging_path,
 )
@@ -104,6 +105,7 @@ class RegularFinalCheck:
     pair: str | None
     size: int
     mtime: int | None
+    marker: MarkerStamp | None = None
 
     def read(self) -> bool | None:
         try:
@@ -113,9 +115,14 @@ class RegularFinalCheck:
                 path, context = retirement_journal.placement_journal(
                     self.config, ModelFile.build_file_id(self.name, self.pair), self.remote, source, final, resolved[:2],
                 )
-                return retirement_journal.settled_regular_final(
+                if self.marker is not None and marker_stamp(path) != self.marker:
+                    raise ChangedMarker()
+                result = retirement_journal.settled_regular_final(
                     source, final, path, context, resolved[:2], self.size, self.mtime,
                 )
+                if self.marker is not None and marker_stamp(path) != self.marker:
+                    raise ChangedMarker()
+                return result
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
         return None
@@ -129,7 +136,9 @@ class RetirementJournals:
     finalized: Collection[str]
 
     def recovering(self, model: Model) -> set[str] | None:
-        keys = retirement_journal.names(self.paths.config)
+        return self.unsettled(model, retirement_journal.names(self.paths.config))
+
+    def unsettled(self, model: Model, keys: Collection[str] | None) -> set[str] | None:
         if not keys:
             return None if keys is None else set()
         return {key for key in model.get_file_ids()

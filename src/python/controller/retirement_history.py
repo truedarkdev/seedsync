@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
-import stat
-from typing import AbstractSet, Callable, TYPE_CHECKING
+from typing import AbstractSet, Callable, TYPE_CHECKING, cast
 
-from model import ModelFile
+from model import Model, ModelFile
 from system import SystemFile
 
 from .automatic_move import regular_final_size
 from .automatic_placement import move_publication_binding
 from .placement_paths import RetirementJournals
+from .retirement_directory import MarkerIndex, MarkerStamp, RetirementDirectory, marker_stamp
 from .retirement_journal import marker_path
 from .retirement_reads import Checking, RetirementReads
 
@@ -25,9 +25,11 @@ class _Observation:
     remote: SystemFile | None
     local: SystemFile
     binding: tuple[object, ...]
+    marker: MarkerStamp
 
     def matches(self, other: _Observation) -> bool:
-        return self.local is other.local and self.remote is other.remote and self.binding == other.binding
+        return (self.local is other.local and self.remote is other.remote
+                and self.binding == other.binding and self.marker == other.marker)
 
 
 class RetirementHistory:
@@ -35,9 +37,37 @@ class RetirementHistory:
 
     def __init__(self, wake: Callable[[], None] | None = None) -> None:
         self.reads = RetirementReads(wake) if wake is not None else None
+        self._directory: RetirementDirectory | None = None
+        self._index: MarkerIndex | None = None
         self._reading: dict[str, _Observation] = {}
         self._checked: dict[str, _Observation] = {}
         self._offered: dict[str, _Observation] = {}
+
+    def start(self, config: str | None, wake: Callable[[], None]) -> None:
+        if isinstance(config, str) and config and self._directory is None:
+            self._directory = RetirementDirectory(config, wake)
+
+    def close(self) -> None:
+        if self._directory is not None:
+            self._directory.close()
+        if self.reads is not None:
+            self.reads.close()
+
+    def take_ready(self) -> bool:
+        changed = self._directory is not None and self._directory.take_changed()
+        return (self.reads is not None and self.reads.take_ready()) or changed
+
+    def recovering(self, journals: object, model: Model) -> set[str] | None:
+        self._index = None
+        if isinstance(journals, RetirementJournals) and journals.paths.config and self._directory is not None:
+            self._index = self._directory.refresh(journals.paths.config)
+            return journals.unsettled(model, self._index.markers)
+        # One-shot callers have no subsequent controller turn to consume a scan.
+        read = getattr(journals, "recovering", None)
+        keys: object = read(model) if callable(read) else set[str]()
+        if keys is None:
+            return None
+        return cast(set[str], keys) if isinstance(keys, set) else set()
 
     def discover(
             self, journals: object, candidate: CandidatePublication, keys: set[str], *,
@@ -68,9 +98,8 @@ class RetirementHistory:
         self._checked = retained
         return keys - retained.keys()
 
-    @staticmethod
     def _observe(
-            journals: RetirementJournals, candidate: CandidatePublication, row: ModelFile, *, selected: bool,
+            self, journals: RetirementJournals, candidate: CandidatePublication, row: ModelFile, *, selected: bool,
             for_read: bool = False,
     ) -> _Observation | None:
         size = regular_final_size(row, recovering=True)
@@ -94,17 +123,16 @@ class RetirementHistory:
                 return None
             mtime = local.mtime_ns
         path = marker_path(journals.paths.config, key, "")
-        try:
-            entry = os.lstat(path)
-        except OSError:
-            return None
-        if not stat.S_ISREG(entry.st_mode):
+        if self._index is None:
+            marker = marker_stamp(path)
+        else:
+            marker = self._index.markers.get(os.path.basename(path)) if self._index.markers is not None else None
+        if marker is None:
             return None
         binding = move_publication_binding(candidate.folders.controller, key, row.path_pair_id)
         return _Observation(remote, local, (
             binding, journals.paths.remote(row.path_pair_id), size, mtime, path,
-            entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns,
-        ))
+        ), marker)
 
     def confirm(
             self, journals: RetirementJournals, candidate: CandidatePublication, file: ModelFile,
@@ -123,7 +151,7 @@ class RetirementHistory:
         prior = self._reading.get(key)
         if prior is not None and not prior.matches(observation):
             self.discard(key)
-        result = self.reads.resolve(key, check)
+        result = self.reads.resolve(key, replace(check, marker=observation.marker))
         if result is Checking.PENDING:
             self._reading[key] = observation
         else:

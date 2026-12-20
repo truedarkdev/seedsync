@@ -211,7 +211,9 @@ class StagePublication:
                 return MoveFromStagingResult.COMPLETED
         except (OSError, ValueError, TypeError, KeyError, publication.MovePublicationDeferred):
             return MoveFromStagingResult.DEFERRED
-        if result is False:
+        # A discovery hint can authorize replay only. A retired or replaced
+        # marker must never turn recovery into a fresh move without Stage proof.
+        if result is False or getattr(self.boundary, "recovery_only", False) is True:
             return MoveFromStagingResult.DEFERRED
         if not self.native_only:
             cleanup_empty_retired_claims(configuration, os.path.dirname(self.source), self.report.logger, self.breadcrumb_trace)
