@@ -64,3 +64,36 @@ def test_unproven_continuity_falls_back_to_the_current_header(boundary):
     elif boundary == "changed_path":
         row.remote_path = "/replacement/example"
     assert window.observe([row], True)[0].total_transfer_state.size_local == 3101
+
+
+def test_rebased_minimum_counts_only_the_changes_of_continuous_rows():
+    window = MirrorWindow()
+
+    def measure(*children, **kwargs):
+        return window.observe([report(*children, **kwargs)], True)[0].total_transfer_state.size_local
+
+    assert measure(("a", 220, 1000), ("b", 50, 900)) == 3101
+    assert measure(("a", 227, 1000), ("b", 58, 900)) == 3116
+    assert measure(("b", 58, 900)) == 3116
+    assert measure(("b", 69, 900)) == 3127
+    # A returning row or a backward count cannot reuse the old baseline.
+    assert measure(("b", 70, 900), ("a", 255, 1000)) == 3101
+    assert measure(("a", 254, 1000)) == 3101
+    assert measure(("a", 259, 1000)) == 3106
+    assert measure(("a", 360, 1000)) == 3101  # Exceeds the current header.
+    assert measure(("a", 361, 1000), pair="another") == 3101
+
+
+def test_rebased_measurements_cannot_declare_completion_or_cross_an_ambiguous_poll():
+    window = MirrorWindow()
+
+    def sample(size, healthy=True):
+        row = report(("a", size, 500), total=3200)
+        return window.observe([row], healthy)[0].total_transfer_state.size_local
+
+    assert sample(40) == 3101
+    assert sample(45) == 3106
+    assert sample(48, healthy=False) == 3101
+    assert sample(50) == 3101
+    assert sample(148) == 3199
+    assert sample(149) == 3101

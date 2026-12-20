@@ -28,7 +28,13 @@ def _measure(row: LftpJobStatus, previous: _Sample | None) -> tuple[_Sample | No
     measured = sum(size for size, _ in active.values())
     if not active or measured > raw.size_local:
         return None, "inconsistent" if active else "header_only"
-    fresh = _Sample(scope, active, 0)
+    # MIRROR reports a cumulative count which includes each "got" child.
+    # Even on the first exact poll after an interruption, its lower bound
+    # minus these counts is a proven minimum for the rest of the job.
+    # The first poll gains nothing. Only subsequent measured deltas can
+    # improve on the header while the same children remain identifiable.
+    remainder = max(0, row.received_minimum - measured)
+    fresh = _Sample(scope, active, remainder)
     if previous is None or previous.scope != scope:
         return fresh, "new_window"
     for name, (size, total) in active.items():
@@ -37,12 +43,12 @@ def _measure(row: LftpJobStatus, previous: _Sample | None) -> tuple[_Sample | No
             return fresh, "membership"
         if size < prior[0]:
             return fresh, "regression"
-    # Count only bytes measured before a row disappeared. Never assume
-    # it finished. A new or returning child breaks this disjoint set.
+    # The last measured bytes of a departing child are disjoint from
+    # that remainder. A new or returning child starts a fresh window.
     carried = previous.omitted + sum(size for name, (size, _) in previous.active.items() if name not in active)
     if measured + carried > raw.size_local or measured + carried >= raw.size_remote:
         return fresh, "outside_header"
-    return _Sample(scope, active, carried), "continuous"
+    return _Sample(scope, active, max(carried, remainder)), "continuous"
 
 
 class MirrorWindow:
