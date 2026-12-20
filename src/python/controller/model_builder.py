@@ -57,7 +57,7 @@ from .staging_leaf_proof import (
     finalizable_staging_paths, has_staging_ambiguity_descendant,
     queue_staging_leaves, remote_resume_identity, resolve_scan_path,
     staging_collision_child, staging_collision_paths, staging_leaf_reason, verified_complete_transfer_tree,
-    verified_staging_collision_identity,
+    verified_final_folder, verified_staging_collision_identity,
 )
 from .final_leaf_inventory import (
     FinalLeafInventory, QueueExclusionObservations,
@@ -319,10 +319,7 @@ class ModelBuilder:
 
     def has_verified_final_folder_identity(self, file_id: str) -> bool:
         """Prove all remote leaves are in Final using the authoritative local scan."""
-        remote, local = self.__remote_file(file_id), self.__local_file(file_id)
-        return remote is not None and remote.is_dir and local is not None and \
-            not self.__has_staging_ambiguity_descendant(local, candidate_final_provenance=True) and \
-            self.__trees_have_verified_complete_remote_identity(remote, local, require_staging=False)
+        return verified_final_folder(self.__remote_file(file_id), self.__local_file(file_id))
 
     def get_remote_resume_source_identity(
             self, full_path: str, path_pair_id: Optional[str],

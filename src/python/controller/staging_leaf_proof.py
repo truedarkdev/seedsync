@@ -160,6 +160,13 @@ def has_staging_ambiguity_descendant(
     )
 
 
+def verified_final_folder(remote: SystemFile | None, local: SystemFile | None) -> bool:
+    """Require every remote leaf in Final and no competing staging artifacts."""
+    return (remote is not None and remote.is_dir and local is not None
+            and not has_staging_ambiguity_descendant(local, candidate_final_provenance=True)
+            and verified_complete_transfer_tree(remote, local, require_staging=False) is not None)
+
+
 def verified_complete_transfer_tree(
         remote: SystemFile | None, local: SystemFile | None, *, require_staging: bool = True,
         allow_final_scaffolding: bool = False, collect_staging_paths: bool = False,

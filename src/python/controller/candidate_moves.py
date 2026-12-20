@@ -35,6 +35,7 @@ from .automatic_move import AutomaticMoveAttempts, AutomaticMoveMarkers, Automat
 from .placement_completion import MoveFromStagingResult
 
 from .stage_execution import StageExecution
+from .staging_leaf_proof import verified_final_folder
 from .automatic_placement import (
     _AutomaticMoveBoundary, _pending_regular_proof_current, move_publication_binding,
 )
@@ -93,7 +94,9 @@ class CandidateMoves:
         self.automatic_move = stage.move_automatic if isinstance(stage, StageExecution) else None
         reserve_move = getattr(controller, "_reserve_move_attempt", None)
         release_move = getattr(controller, "_release_move_attempt", None)
-        self.confirm_retirement = getattr(journals, "settled", None)
+        self.confirm_retirement: Callable[[str, str | None, int, int | None], bool | None] | None = getattr(
+            journals, "settled", None,
+        )
         self.attempts = moves = AutomaticMoveAttempts(
             reserve_move if callable(reserve_move) and callable(move_from_staging) else None,
             release_move if callable(release_move) else None,
@@ -348,14 +351,29 @@ class CandidateMoves:
                 pass
         return MoveExecution(move_result, boundary is None or boundary.lifecycle_current())
 
+    def _rediscovered_folder(self, file: ModelFile) -> bool:
+        """A later Local scan can confirm a folder without starting a new move."""
+        key = file.file_id
+        if (self.unknown or key in self.recovering or key in self.markers.pending
+                or key in self.markers.persist.move_failure_counts or self.attempts.pre_admitted(key)
+                or file.parent is not None or file.final_move_pending or file.final_move_active
+                or file.state != ModelFile.State.DOWNLOADED or not file.complete_local_coverage
+                or self.candidate.local_source(key, file)[0] != "final"):
+            return False
+        return verified_final_folder(*self.candidate.source_roots(file))
+
     def _existing_final(self, file: ModelFile, quiet: bool) -> tuple[AutomaticMoveOutcome | None, bool]:
         key, pair = file.file_id, file.path_pair_id
         recovering = key in self.recovering
+        if file.is_dir and self._rediscovered_folder(file):
+            if key in self.markers.persist.final_move_succeeded_file_names:
+                return AutomaticMoveOutcome.EXISTING_FINAL, True
+            return AutomaticMoveOutcome.LOCAL, True
         confirm = self.confirm_retirement if callable(self.confirm_retirement) else None
         model = self.candidate.folders.model
         # Only the post-diff pass has a fully published model. Keep the work
         # transaction, but allow readers through the read-only filesystem probe.
-        if quiet and recovering and confirm is not None and isinstance(model, Model):
+        if quiet and recovering and confirm is not None:
             published = model.published_file(key)
             binding = move_publication_binding(self.controller, key, pair)
 

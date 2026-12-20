@@ -19113,6 +19113,40 @@ class TestModelUpdater(unittest.TestCase):
         self.assertEqual({file_id}, controller._Controller__persist.downloaded_file_names)
         self.assertFalse(controller._Controller__model.get_file(file_id).final_move_pending)
 
+    def test_scanned_final_folder_does_not_start_placement_when_local_scan_follows_remote(self):
+        pair = "fixture-pair"
+        key = ModelFile.build_file_id("folder", pair)
+        controller = self._make_v092_pending_completion_controller(path_pair_id=pair)
+        builder = controller._Controller__model_builder
+        model = controller._Controller__model = Model()
+        controller._Controller__prev_downloading_file_names.clear()
+        controller._Controller__persist.downloaded_file_names.add(key)
+
+        def scanned_folder():
+            root = SystemFile("folder", 10, True, has_staging_origin=False)
+            root.path_pair_id = pair
+            child = SystemFile("payload", 10, mtime_ns=1_000_000_000, has_staging_origin=False)
+            child.path_pair_id = pair
+            root.add_child(child)
+            return root
+
+        builder.set_remote_files([scanned_folder()])
+        builder.set_local_files([])
+        builder.set_lftp_statuses([])
+        updater = ModelUpdater(controller)
+        updater.update()
+        self.assertIsNone(model.get_file(key).local_size)
+        listener = MagicMock()
+        visible = []
+        listener.file_updated.side_effect = lambda _, row: visible.append(Controller._model_record_visible_state(row))
+        model.add_listener(listener)
+        builder.set_local_files([scanned_folder()])
+        updater.update()
+        self.assertTrue(builder.has_verified_final_folder_identity(key))
+        self.assertEqual(["downloaded"], visible)
+        controller._reserve_move_attempt.assert_not_called()
+        controller._Controller__move_from_staging.assert_not_called()
+
     def test_cold_staged_directory_is_moving_before_the_first_placement_attempt(self):
         pair_id = "fixture-pair"
         file_id = ModelFile.build_file_id("fixture-folder", pair_id)
