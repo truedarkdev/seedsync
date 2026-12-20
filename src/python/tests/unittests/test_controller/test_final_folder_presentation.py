@@ -271,7 +271,7 @@ def test_child_scan_wait_follows_only_its_committed_fence(release):
     token = scans.begin_root_invalidation(PAIR_ID, ROOT_NAME, 4)
     current = True
     child = ROOT_NAME + "/payload"
-    holds.await_child_scan(PAIR_ID, ROOT_NAME, ChildScanWait("original", token, child, lambda: current))
+    holds.await_child_scan(PAIR_ID, ROOT_NAME, ChildScanWait("original", token, child, lambda: current), scans)
 
     def moving(pair=PAIR_ID, root_name=ROOT_NAME, stopped=None):
         return holds.keep_moving(pair, root_name, scans, lambda name, key: (name, key) == stopped)
@@ -316,7 +316,8 @@ def test_committed_folder_does_not_reenter_moving_while_final_scan_is_being_adop
 
 
 @pytest.mark.parametrize("release", ["final", "failure", "session", "superseded", "stopped", "competing"])
-def test_child_move_remains_visible_until_its_root_observation_is_adopted(release):
+@pytest.mark.parametrize("scan_before_next_render", [False, True])
+def test_child_move_remains_visible_until_its_root_observation_is_adopted(release, scan_before_next_render):
     from controller.scan.scanner_process import ScannerResult
 
     holds, scans = FinalFolderPresentationHolds(), _ProgressiveScanAccumulator(retain_remote_fingerprints=False)
@@ -325,7 +326,7 @@ def test_child_move_remains_visible_until_its_root_observation_is_adopted(releas
     scans.finish_root_invalidation(PAIR_ID, ROOT_NAME, token, True, STAMP)
     current = True
     child = ROOT_NAME + "/payload"
-    holds.await_child_scan(PAIR_ID, ROOT_NAME, ChildScanWait("original", token, child, lambda: current))
+    holds.await_child_scan(PAIR_ID, ROOT_NAME, ChildScanWait("original", token, child, lambda: current), scans)
 
     def observe(generation, *, done=False, failed=False):
         folder = SystemFile(ROOT_NAME, 100, True)
@@ -345,7 +346,8 @@ def test_child_move_remains_visible_until_its_root_observation_is_adopted(releas
     def moving():
         return holds.keep_moving(PAIR_ID, ROOT_NAME, scans, lambda *_: False)
 
-    assert moving()
+    if not scan_before_next_render:
+        assert moving()
     observe(5)
     assert not scans.has_root_move_invalidation(PAIR_ID, ROOT_NAME)
     assert scans.completed_pair_token(PAIR_ID) is None

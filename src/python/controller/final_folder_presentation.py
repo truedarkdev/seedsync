@@ -283,8 +283,8 @@ class ChildScanWait:
             self.committed = receipt
             return True
         # The root can release the move fence before the pair's scan is
-        # adopted. Only that scan can carry the already visible move.
-        if self.committed is None or not self.displayed:
+        # adopted. Only that scan can carry the confirmed move.
+        if self.committed is None:
             return False
         generation = scans.partial_move_generation(pair_id, root, self.committed)
         if self.adopting is None:
@@ -302,7 +302,11 @@ class FinalFolderPresentationHolds:
     def __bool__(self) -> bool:
         return bool(self.__held or self.__children)
 
-    def await_child_scan(self, pair_id: str, root: str, wait: ChildScanWait) -> None:
+    def await_child_scan(self, pair_id: str, root: str, wait: ChildScanWait, scans: LocalMoveScans) -> None:
+        # A scan can release the fence before the next render. Capture the
+        # exact receipt at handoff, independently of whether a row was drawn.
+        if scans.session_token == wait.session:
+            wait.committed = scans.committed_root_move(pair_id, root, wait.token)
         self.__children[pair_id, root] = wait
 
     def keep_moving(self, pair_id: str, root: str, scans: Optional[LocalMoveScans],

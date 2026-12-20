@@ -648,7 +648,8 @@ class ModelUpdater:
     def await_native_child_scan(
             self, pair_id: str, root: str, child: str, session: str, token: int, current: Callable[[], bool],
     ) -> None:
-        self.__final_folder_presentations.await_child_scan(pair_id, root, ChildScanWait(session, token, child, current))
+        scans = _ensure_progressive_scan_state(self._controller, "local")
+        self.__final_folder_presentations.await_child_scan(pair_id, root, ChildScanWait(session, token, child, current), scans)
 
     def confirm_local_delete(self, file_id: str, path_pair_id: Optional[str]) -> bool:
         """Fence one confirmed delete against the scanner's current session/work."""
