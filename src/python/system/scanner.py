@@ -437,7 +437,7 @@ class SystemScanner:
         finally:
             self.__active_stat_witness_remaining = previous_budget
 
-    def __excluded(self, entry: os.DirEntry) -> bool:
+    def __excluded(self, entry: os.DirEntry[str]) -> bool:
         name = entry.name
         if self.__staging and name.startswith(".fuse_hidden"):
             try:

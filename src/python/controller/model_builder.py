@@ -47,6 +47,7 @@ from common.performance_diagnostics import (
 from .active_scan_sources import ActiveScanSources, collect_active_file_ids
 from .archive_trace import ArchiveTrace
 from .child_renderer import ChildArbitration, ChildMarkers, ChildRenderer, ChildTransfers
+from .local_children import LocalChildren
 from .effective_local_source import (
     effective_local_covers_completion, has_staging_collision_descendant,
 )
@@ -171,6 +172,7 @@ class ModelBuilder:
         self.logger = logging.getLogger("ModelBuilder")
         # Controller renders are private candidates for its separate live Model.
         self.__publish_rendered_roots = publish_rendered_roots
+        self.__local_children = LocalChildren() if not publish_rendered_roots else None
         self.__archive_trace = ArchiveTrace(self.logger, "model_builder")
         # Scan authority is partitioned by path pair.  The previous flat maps
         # made an authoritative final scan of one pair walk every unrelated
@@ -2785,6 +2787,8 @@ class ModelBuilder:
 
     def clear(self) -> None:
         self.__stage_placement.clear()
+        if self.__local_children is not None:
+            self.__local_children = LocalChildren()
         self.__invalidations.selector_failure = None
         self.__invalidations.missing_status_match = None
         self.__local_sources.clear()
@@ -3158,7 +3162,7 @@ class ModelBuilder:
                     self.__fresh_checkpoint_bytes, self.__lifecycle.downloaded_timestamps,
                     self.__promote_recent_live_pget_snapshot_to_display_floor,
                 ),
-            ), self.__active_sources.roots, self.__transfer_retention,
+            ), self.__active_sources.roots, self.__transfer_retention, self.__local_children,
         )
         roots = RenderedRoots([], {}, {})
         self.__cached_staging_collision_coverage = {}

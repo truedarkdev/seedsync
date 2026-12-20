@@ -1902,6 +1902,11 @@ class Controller:
         staging_roots = self.__path_pair_staging_paths or {None: self.__staging_path}
         return staging_roots.get(pair_id)
 
+    def startup_owns_child(self, pair_id: Optional[str], root: str) -> bool:
+        return self.__updater.startup_stage_reads.protects_child(
+            pair_id, root, self.__persist.folder_resume_intents, self.__command_queue,
+        )
+
     def _startup_recovery_saved_folders(self, pair_id: Optional[str]) -> frozenset[str]:
         return frozenset(marker_paths_for_pair(
             getattr(self.__persist, "folder_resume_intents", {}), pair_id,

@@ -10,6 +10,7 @@ from system import SystemFile
 
 from .child_renderer import ChildObserver, ChildRenderer
 from .child_source_plan import ChildSourcePlan
+from .local_children import LocalChildren
 from .effective_local_source import effective_local_covers_completion
 from .file_state_policy import (
     RootCompletionProjection, credit_independent_stage_placement, settle_root_completion, stage_completion_eligible,
@@ -58,7 +59,8 @@ class RootRenderResult(NamedTuple):
 
 class RootRenderer:
     def __init__(self, children: ChildRenderer, active_sources: Mapping[str, SystemFile],
-                 retention: TransferRetention) -> None:
+                 retention: TransferRetention, local_children: LocalChildren | None = None) -> None:
+        self._local = local_children.begin(children) if local_children is not None else None
         self.children = children
         self.active_sources = active_sources
         self.retention = retention
@@ -107,13 +109,25 @@ class RootRenderer:
         if root_witness is not None and root_witness.credit is not None:
             root_witness.credit.live = root_credit.owns_counter
             root_witness.credit.root_bytes = row.transferred_size if root_credit.owns_counter else None
-        children = self.children.render(
-            row, sources, status, root_credit.owns_counter, root_file_id=file_id,
-            input_witness=witness, root_witness=root_witness, observer=observe_child,
-            check_stage_bytes=stage_completion_eligible(
-                remote, local, has_status=status is not None, explicitly_stopped=facts.stopped,
-            ),
-        )
+        stable = local if (
+            remote is None and local is not None and local.has_children and origin == "final"
+            and not collided and local.path_pair_id is not None and status is None
+            and not (facts.stopped or facts.active or facts.child_owned or facts.move_pending)
+            and row.state == ModelFile.State.DEFAULT and not root_credit.owns_counter
+        ) else None
+        children = None
+        if self._local is not None and stable is not None:
+            children = self._local.restore(file_id, stable, row, observe_child is not None)
+        if children is None:
+            children = self.children.render(
+                row, sources, status, root_credit.owns_counter, root_file_id=file_id,
+                input_witness=witness, root_witness=root_witness, observer=observe_child,
+                check_stage_bytes=stage_completion_eligible(
+                    remote, local, has_status=status is not None, explicitly_stopped=facts.stopped,
+                ),
+            )
+            if self._local is not None and stable is not None:
+                self._local.remember(file_id, stable, row, children)
         estimate_eta(row)
         completion = settle_root_completion(
             row, remote, local, children.completion,

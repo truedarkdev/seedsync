@@ -108,8 +108,11 @@ class ModelFile:
         #   children: check these manually for easier debugging
         if self.__comparison_attributes() != other.__comparison_attributes():
             return False
+        if self.__runtime != other.__runtime and self.__runtime_attributes() != other.__runtime_attributes():
+            return False
+        if not self.__children:
+            return not other.__children
 
-        # Check children's properties
         my_children = self.__children or ()
         other_children = other.__children or ()
         if len(my_children) != len(other_children):
@@ -183,44 +186,23 @@ class ModelFile:
         return snapshot
 
     def __comparison_attributes(self) -> tuple[object, ...]:
-        """Fields historically compared through ``__dict__``.
-
-        Update time, parent linkage, children, and explicit-presence bookkeeping
-        intentionally remain outside ModelFile equality.
-        """
+        """Compare packed visible fields, excluding timestamps of updates and presence bookkeeping."""
+        visible = self.__DIR | self.__REMOTE_PRESENT | self.__LOCAL_PRESENT | self.__REMOTE_CONTENT
         return (
-            self.__name,
-            self.is_dir,
-            self.__state,
-            self.__remote_size,
-            self.__local_size,
-            self.remote_present,
-            self.local_present,
-            self.remote_has_transferable_content,
-            self.transferred_size,
-            self.display_size_total,
-            self.display_transferred_size,
-            self.download_progress,
-            self.downloading_speed,
-            self.eta,
-            self.is_extractable,
-            self.is_stoppable,
-            self.current_child_active,
-            self.explicitly_stopped,
-            self.complete_local_coverage,
-            self.__local_created_timestamp,
-            self.__local_modified_timestamp,
-            self.__remote_created_timestamp,
-            self.__remote_modified_timestamp,
-            self.downloaded_timestamp,
-            self.validation_progress,
-            self.validation_error,
-            self.corrupt_chunks,
-            self.final_move_succeeded,
-            self.final_move_pending,
-            self.final_move_active,
-            self.__path_pair_id,
-            self.__path_pair_name,
+            self.__name, self.__flags & visible, self.__state, self.__remote_size, self.__local_size,
+            self.__local_created_timestamp, self.__local_modified_timestamp,
+            self.__remote_created_timestamp, self.__remote_modified_timestamp,
+            self.__path_pair_id, self.__path_pair_name,
+        )
+
+    def __runtime_attributes(self) -> tuple[object, ...]:
+        # Preserve default-value semantics and exclude checkpoint bookkeeping.
+        return (
+            self.transferred_size, self.display_size_total, self.display_transferred_size,
+            self.download_progress, self.downloading_speed, self.eta, self.is_extractable, self.is_stoppable,
+            self.current_child_active, self.explicitly_stopped, self.complete_local_coverage,
+            self.downloaded_timestamp, self.validation_progress, self.validation_error, self.corrupt_chunks,
+            self.final_move_succeeded, self.final_move_pending, self.final_move_active,
         )
 
     def __diagnostic_attributes(self) -> dict[str, object]:

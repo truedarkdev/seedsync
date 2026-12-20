@@ -18,6 +18,22 @@ def _send_model_file(connection, file: ModelFile) -> None:
 
 
 class TestModelFile(unittest.TestCase):
+    def test_comparison_ignores_only_bookkeeping_across_packed_and_sparse_fields(self):
+        left, right = ModelFile("name", False), ModelFile("name", False)
+        left.local_size = right.local_size = 0
+        right.local_present = True
+        right.resume_checkpoint_present = True
+        self.assertEqual(left, right)
+        right.download_progress = 0
+        self.assertNotEqual(left, right)
+        left.download_progress = 0
+        self.assertEqual(left, right)
+        right.local_present = False
+        self.assertNotEqual(left, right)
+        right.local_present = True
+        right.final_move_pending = True
+        self.assertNotEqual(left, right)
+
     def test_detached_snapshot_preserves_tree_links_and_runtime_in_isolation(self):
         root = ModelFile("folder", True)
         root.download_progress = 60

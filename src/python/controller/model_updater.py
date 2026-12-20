@@ -2080,11 +2080,10 @@ class ModelUpdater:
             candidates = ChildCandidates.read(leaf_candidates, active_leaf_transfers)
             # Do not let a new leaf move invalidate a saved folder's proof
             # while the Queue is being verified. Other roots remain eligible.
-            saved = getattr(controller._Controller__persist, "folder_resume_intents", {})
-            if saved:
+            owns = getattr(controller, "startup_owns_child", None)
+            if callable(owns):
                 for child in candidates.rows:
-                    if self.startup_stage_reads.protects_child(
-                            child.path_pair_id, child.root_name, saved, controller._Controller__command_queue):
+                    if owns(child.path_pair_id, child.root_name) is True:
                         candidates.active.add(child.file_id)
             child_trace.discovery(candidates.reason, candidates.observed, len(candidates.file_ids), omitted)
             proof = getattr(controller, "_child_placement_source_proof", None)
