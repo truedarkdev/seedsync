@@ -1,4 +1,4 @@
-"""Collect the owners of one path pair using an existing controller transaction."""
+"""Collect the owners of one path pair at a controller decision boundary."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from itertools import chain
 from queue import Queue
 from typing import TYPE_CHECKING
 
+from common import PathPairError
 from model.transfer import TransferStatus
 from model import ModelFile
 
@@ -19,6 +20,7 @@ from .placement_commands import retry_paths_overlap
 
 if TYPE_CHECKING:
     from .command import Command
+    from .owner_decisions import OwnerDecisions
     from common import PathPair
     from .command_cleanup import CommandProcess, CommandProcesses
     from .move_reservations import MoveReservations
@@ -145,25 +147,33 @@ class PairActivityReader:
 @dataclass(frozen=True)
 class PairRelocations:
     work: PairWork
-    lock: Callable[[], AbstractContextManager]
+    decisions: OwnerDecisions
     activity: Callable[[], PairActivityReader]
     current: Callable[[], Mapping[str, PathPair]]
 
+    def _check(self, existing: PathPair, updated: PathPair, *, reserve: bool) -> None:
+        # Keep directory identity checks on the caller. Re-read active work
+        # and the selected configuration after that potentially slow probe.
+        proof = PathPairRelocation.prove(existing, updated)
+        if proof is None:
+            return
+
+        def admit() -> bool:
+            busy = self.activity().busy_ids(existing.id)
+            if reserve:
+                self.work.reserve(existing, self.current().get(existing.id), proof, busy)
+            else:
+                self.work.require_idle(existing, busy)
+            return True
+
+        if not self.decisions.decide(admit, False):
+            raise PathPairError(f"Path pair '{existing.name}' is busy; wait for active work to finish before relocating")
+
     def validate(self, existing: PathPair, updated: PathPair) -> None:
-        if PathPairRelocation.prove(existing, updated) is not None:
-            with self.lock():
-                self.work.require_idle(existing, self.activity().busy_ids(existing.id))
+        self._check(existing, updated, reserve=False)
 
     def reserve(self, existing: PathPair, updated: PathPair) -> None:
-        proof = PathPairRelocation.prove(existing, updated)
-        if proof is not None:
-            with self.lock():
-                self.work.reserve(existing, self.current().get(existing.id), proof, self.activity().busy_ids(existing.id))
+        self._check(existing, updated, reserve=True)
 
     def release(self, pair_id: str) -> None:
-        with self.lock():
-            self.work.release(pair_id)
-
-    def finish_workers(self, extract_ids: set[str], validation_ids: set[str]) -> None:
-        with self.lock():
-            self.work.finish_workers(extract_ids, validation_ids)
+        self.work.release(pair_id)

@@ -1116,7 +1116,7 @@ class Controller:
     @cached_property
     def pair_relocations(self) -> PairRelocations:
         return PairRelocations(
-            self._pair_work, lambda: self.__work_state_lock, lambda: self.pair_activity, lambda: self.__path_pairs_by_id,
+            self._pair_work, self.decisions, lambda: self.pair_activity, lambda: self.__path_pairs_by_id,
         )
 
     @cached_property
@@ -1144,12 +1144,11 @@ class Controller:
             self._final_moves = FinalMoveVisibility()
 
         def active_files() -> list[tuple[str, str | None, str | None]]:
-            with self.__work_state_lock:
-                return list(
-                    getattr(self, "_Controller__active_downloading_file_names", []) +
-                    getattr(self, "_Controller__active_extracting_file_names", []) +
-                    list(self._pending_completions.snapshot().entries)
-                )
+            return list(
+                getattr(self, "_Controller__active_downloading_file_names", []) +
+                getattr(self, "_Controller__active_extracting_file_names", []) +
+                list(self._pending_completions.snapshot().entries)
+            )
 
         return PathPairRefresh(
             self._path_pair_refresh, self.path_runtime, self._shutdown,
@@ -2257,7 +2256,7 @@ class Controller:
             )
 
         return MemoryCensus(
-            lambda: getattr(self.__context, "config", None), lambda: self.__work_state_lock, lambda: self.__model_lock,
+            lambda: getattr(self.__context, "config", None), self.decisions,
             lambda: self.__model, lambda: self.__model_builder, runtime_containers,
         )
 

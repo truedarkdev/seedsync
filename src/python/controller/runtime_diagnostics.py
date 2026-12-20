@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from collections.abc import Callable, Iterator, Mapping, Sized
 from dataclasses import dataclass
 from datetime import datetime
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from .lftp_operation_owner import LftpOperationOwner
     from .lftp_status_intake import LftpStatusState
     from .model_builder import ModelBuilder
+    from .owner_decisions import OwnerDecisions
     from .pair_work import PairWork
     from .queue_dispatch_registry import PendingQueueDispatch
     from .transfer_settings import TransferSettings
@@ -123,10 +124,13 @@ def runtime_counts(
         lftp_operations: Callable[[], tuple[int, ...] | str],
 ) -> dict[str, object]:
     queued, = _sample(queue.mutex, "queue_busy", (("queued",), lambda: (len(queue.queue),)))
+    # The control locks no longer cover the controller's single-writer
+    # updates. Discard a sample that straddled one, without waking the job.
+    token = persist.idle_revision() if isinstance(persist, ControllerPersist) else None
+    dispatch_fields = ("pending_queue_dispatches", "deferred_queue_intents", "pending_command_dispatches")
+    status_fields = ("queued", "running")
     dispatch, status = _sample(
-        work_lock, "work_state_busy",
-        (("pending_queue_dispatches", "deferred_queue_intents", "pending_command_dispatches"), read_dispatch),
-        (("queued", "running"), read_status),
+        work_lock, "work_state_busy", (dispatch_fields, read_dispatch), (status_fields, read_status),
     )
     commands, = _sample(command_lock, "command_state_busy", (("count",), active_commands))
     operations: Probe = (("count",), lftp_operations)
@@ -139,6 +143,10 @@ def runtime_counts(
                 )
         except Exception:
             lftp = _observation(operations[0], "read_failed")
+        if token is None or token is not persist.idle_revision():
+            dispatch = _observation(dispatch_fields, "work_state_busy")
+            status = _observation(status_fields, "work_state_busy")
+            lftp = _observation(operations[0], "lftp_registry_busy")
     else:
         lftp = _observation(operations[0], "lftp_registry_unavailable")
     return dict(command_queue=queued, dispatch=dispatch, active_commands=commands, lftp_status=status, lftp_operations=lftp)
@@ -338,18 +346,21 @@ def _builder_memory_roots(live: Model, builder: ModelBuilder) -> tuple[Ownership
 @dataclass(frozen=True)
 class MemoryCensus:
     config: Callable[[], object]
-    work_lock: Callable[[], AbstractContextManager]
-    model_lock: Callable[[], AbstractContextManager]
+    decisions: OwnerDecisions
     live_model: Callable[[], Model]
     builder: Callable[[], ModelBuilder]
     runtime_containers: Callable[[], tuple[tuple[str, object], ...]]
 
     def capture_roots(self) -> tuple[OwnershipRoot, ...]:
-        """Retain shallow references in the same Work → Model order as the updater."""
-        with self.work_lock():
-            with self.model_lock():
-                return (*_builder_memory_roots(self.live_model(), self.builder()),
-                        *(snapshot_container(key, value) for key, value in self.runtime_containers()))
+        """Capture shallow references on the writer. Walk them on the caller."""
+        def capture() -> tuple[OwnershipRoot, ...]:
+            return (*_builder_memory_roots(self.live_model(), self.builder()),
+                    *(snapshot_container(key, value) for key, value in self.runtime_containers()))
+
+        roots = self.decisions.decide(capture, None)
+        if roots is None:
+            raise TimeoutError("Controller observation unavailable")
+        return roots
 
     def snapshot(self) -> dict[str, object]:
         general = getattr(self.config(), "general", None)

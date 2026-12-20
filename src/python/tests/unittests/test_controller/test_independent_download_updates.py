@@ -413,3 +413,40 @@ def test_foreign_folder_proof_cannot_authorize_a_replaced_queue(tmp_path):
             controller.runtime_turn.run()
             assert ready.result(timeout=1) is QueueStagingAuthority.CHANGED
             plan.assert_not_called()
+
+
+def test_foreign_relocation_rechecks_live_dispatch_after_directory_probe(tmp_path):
+    from dataclasses import replace
+    from common import PathPairError
+
+    with _downloads(tmp_path) as controller:
+        controller.decisions.start()
+        pair = controller._Controller__path_pairs_by_id["one"]
+        other = controller._Controller__path_pairs_by_id["two"]
+        selected = replace(pair, local_path=pair.local_path + "/.")
+        relocations = controller.pair_relocations
+        key = ModelFile.build_file_id("peer", pair.id)
+        with ThreadPoolExecutor() as pool:
+            observed = controller.process_wake_generation()
+            answer = pool.submit(relocations.reserve, pair, selected)
+            assert controller.wait_for_process_wake(observed, 1)
+            assert not answer.done()
+            assert controller._pair_work.begin_dispatch(key, pair.id, set())
+            controller.decisions.serve()
+            with pytest.raises(PathPairError, match="busy"):
+                answer.result(timeout=1)
+            controller._pair_work.dispatching.discard(key)
+            assert not controller._pair_work.reserved(pair.id)
+
+            observed = controller.process_wake_generation()
+            idle = pool.submit(relocations.reserve, pair, selected)
+            assert controller.wait_for_process_wake(observed, 1)
+            controller.runtime_turn.run()
+            idle.result(timeout=1)
+            assert controller._pair_work.reserved(pair.id)
+            assert not controller._pair_work.reserved(other.id)
+            responses = _submit(controller, Controller.Command.Action.QUEUE, ModelFile.build_file_id("peer", other.id))
+            _drive(controller, lambda: responses)
+            assert responses == ["ok"]
+            pool.submit(relocations.release, pair.id).result(timeout=1)
+            assert not controller._pair_work.reserved(pair.id)

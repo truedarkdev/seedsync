@@ -1,9 +1,10 @@
-"""Path-pair relocation and command claims. Writers hold the caller's work lock."""
+"""Controller-owned dispatch claims and published relocation reservations."""
 
 from __future__ import annotations
 
 from itertools import chain
 import json
+from threading import Lock
 from typing import TYPE_CHECKING, Iterable, Mapping
 
 from common import PathPairError
@@ -35,8 +36,8 @@ def pair_path(file_id: object, pair_id: str | None) -> str | None:
 class PairWork:
     """Reserve an idle pair or register its work, never both.
 
-    Readers outside the lock only observe published reservation snapshots.
-    Dispatch repeats that check under the work lock before claiming an ID.
+    Only the controller may accept a reservation or begin a dispatch.
+    A configuration writer may release its reservation after activation.
     """
 
     def __init__(self) -> None:
@@ -44,6 +45,7 @@ class PairWork:
         self.extracting: set[str] = set()
         self.validating: set[str] = set()
         self._moves: dict[str, PathPairRelocation] = {}
+        self._reservations = Lock()
 
     def pending(self) -> bool:
         return bool(self.dispatching or self.extracting or self.validating)
@@ -71,14 +73,16 @@ class PairWork:
 
     def reserve(self, pair: PathPair, current: PathPair | None, proof: PathPairRelocation, busy: set[str]) -> None:
         self.require_idle(pair, busy)
-        if self.reserved(pair.id):
-            raise PathPairError(f"Path pair '{pair.name}' is already being relocated")
         if current is None or not current.enabled or current.local_path != proof.old_path:
             raise PathPairError("Enabled path pair relocation directory identity changed during preflight")
-        self._moves = {**self._moves, pair.id: proof}
+        with self._reservations:
+            if self.reserved(pair.id):
+                raise PathPairError(f"Path pair '{pair.name}' is already being relocated")
+            self._moves = {**self._moves, pair.id: proof}
 
     def release(self, pair_id: str) -> None:
-        self._moves = {key: proof for key, proof in self._moves.items() if key != pair_id}
+        with self._reservations:
+            self._moves = {key: proof for key, proof in self._moves.items() if key != pair_id}
 
     def verify(self, pairs: Mapping[str, PathPair]) -> None:
         for key, proof in self._moves.items():

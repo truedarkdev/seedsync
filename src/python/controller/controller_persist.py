@@ -93,6 +93,11 @@ class ControllerPersist(Persist):
     def controller_update(self) -> AbstractContextManager[None]:
         return self.__views.update(self)
 
+    def idle_revision(self) -> object | None:
+        """Opaque observation token, replaced even when a turn makes no edits."""
+        turn = self.__views.turn
+        return turn if turn.writer is None else None
+
     def state_lock_for_monitor(self, logger: logging.Logger) -> ObservedLock:
         self.__lock.set_logger(logger)
         return self.__lock

@@ -114,6 +114,24 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
             controller._pair_work.dispatching.difference_update(drain_ids)
         self.assertEqual(0, controller.runtime_counters.snapshot()["dispatch"]["pending_command_dispatches"])
 
+    def test_status_observation_rejects_an_intervening_writer_without_blocking(self):
+        controller = _controller()
+        persist = controller._Controller__persist
+
+        def observe_status(*args):
+            with persist.controller_update():
+                pass
+            return 0, 0
+
+        with patch("controller.runtime_diagnostics.status_counts", side_effect=observe_status):
+            counts = controller.runtime_counters.snapshot()
+        for field in ("dispatch", "lftp_status", "lftp_operations"):
+            self.assertFalse(counts[field]["known"])
+        self.assertTrue(counts["command_queue"]["known"])
+        self.assertTrue(controller.runtime_counters.snapshot()["dispatch"]["known"])
+        with persist.controller_update():
+            self.assertFalse(controller.runtime_counters.snapshot()["dispatch"]["known"])
+
     def test_busy_component_locks_return_unknown_without_waiting(self):
         controller = _controller()
         locks = [
