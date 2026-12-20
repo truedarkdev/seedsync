@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Callable, ContextManager
 from model.transfer import TransferStatus
 
 from . import stop_trace
+from .startup_resume import pending_saved_folder
 from .command import Command
 from .command_reply import CommandReject, CommandReply
 from .command_completion import owns_completion_publication
@@ -85,16 +86,7 @@ class StopExecution:
     def pending_saved(self, file_id: str, folder: tuple[str, tuple[str, str]] | None) -> bool:
         if folder is None or folder[0] != file_id:
             return False
-        saved = folder[1]
-        request = self.startup_reads.pending_folder(file_id) if self.startup_reads is not None else None
-        pending = request is not None and request.saved_identity == saved
-        if not pending:
-            with self.ingress.mutex:
-                pending = any(command.filename == file_id and command.origin == "startup_recovery"
-                              and command.action is Command.Action.QUEUE
-                              and (command.saved_folder_result is None or
-                                   command.saved_folder_result.request.saved_identity == saved)
-                              for command in self.ingress.queue)
+        pending = pending_saved_folder(file_id, folder[1], self.startup_reads, self.ingress)
         return pending and not any(
             status.file_id == file_id and status.state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING)
             for status in self.status.rows or ()

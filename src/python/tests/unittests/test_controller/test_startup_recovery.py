@@ -511,3 +511,26 @@ def test_finish_folder_uses_only_scans_covering_its_pair(saved_pairs, monkeypatc
         })
         proof = sources.placement(pending, key, authority, regular, None, recovering=False)
         assert proof.route is CompletionRoute.ORDINARY
+
+
+def test_saved_root_protects_only_its_own_staging_during_read_and_queue():
+    from queue import Queue
+    from controller.command import Command
+    from controller.startup_resume import StartupStageReads, pending_saved_folder
+
+    reads = StartupStageReads()
+    key, peer = (ModelFile.build_file_id("same", pair) for pair in ("first", "second"))
+    queue = Queue()
+    saved = ("source", "scope")
+    command = Command(Command.Action.QUEUE, key, origin="startup_recovery")
+    queue.put(command)
+    assert pending_saved_folder(key, saved, reads, queue)
+    assert not pending_saved_folder(peer, saved, reads, queue)
+    queue.get_nowait()
+    assert not pending_saved_folder(key, saved, reads, queue)
+    request = SimpleNamespace(source=SimpleNamespace(file_id=key), saved_identity=saved)
+    reads.request_folder(command, request)
+    assert pending_saved_folder(key, saved, reads, queue)
+    assert not pending_saved_folder(key, ("replacement", "scope"), reads, queue)
+    reads.close()
+    assert not pending_saved_folder(key, saved, reads, queue)

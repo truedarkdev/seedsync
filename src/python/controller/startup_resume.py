@@ -8,6 +8,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from logging import Logger
+from queue import Queue
 import errno
 import hashlib
 import json
@@ -35,6 +36,23 @@ if TYPE_CHECKING:
 
     from .command import Command
     from .controller_persist import ControllerPersist
+
+
+def pending_saved_folder(
+        file_id: str, saved: tuple[str, str], reads: StartupStageReads | None, ingress: Queue[Command],
+) -> bool:
+    """A saved Queue owns its root across both command and proof handoffs."""
+    from .command import Command
+
+    request = reads.pending_folder(file_id) if reads is not None else None
+    if request is not None and request.saved_identity == saved:
+        return True
+    with ingress.mutex:
+        return any(command.filename == file_id and command.origin == "startup_recovery"
+                   and command.action is Command.Action.QUEUE
+                   and (command.saved_folder_result is None or
+                        command.saved_folder_result.request.saved_identity == saved)
+                   for command in ingress.queue)
 
 
 class FileResumePermission(Enum):

@@ -291,3 +291,28 @@ def test_selected_admission_relocation_checks_placement_before_reserving_only_th
     assert selected_peer.command is peer_queue and selected_peer.file is peer
     assert drain.work.dispatching == {peer.file_id}
     overlap.assert_not_called()
+
+
+def test_saved_folder_waits_for_child_settlement_and_discards_obsolete_proof():
+    root, peer = ModelFile("same", True), ModelFile("same", True)
+    root.path_pair_id, peer.path_pair_id = "one", "two"
+    inbox = Queue()
+    busy = {root.file_id}
+    reject = Mock()
+    drain = _drain(inbox, Lock(), DeleteAdmissions(), PendingAuxiliaryStarts(),
+                   {root.file_id: root, peer.file_id: peer}.get,
+                   placement=lambda command, file: file.file_id in busy)
+    saved = Command(Command.Action.QUEUE, root.file_id, origin="startup_recovery")
+    saved.saved_folder_result = Mock()
+    inbox.put(saved)
+    inbox.put(Command(Command.Action.QUEUE, peer.file_id))
+    peer_selection, = _selections(drain, reject=reject)
+    assert peer_selection.file is peer
+    drain.finish()
+    reject.assert_not_called()
+    assert inbox.qsize() == 1 and saved.saved_folder_result is None
+    busy.clear()
+    fresh = _drain(inbox, Lock(), DeleteAdmissions(), PendingAuxiliaryStarts(), lambda _: root)
+    recovered, = _selections(fresh, reject=reject)
+    assert recovered.command is saved and recovered.file is root
+    reject.assert_not_called()

@@ -107,7 +107,7 @@ from .scan.source_settlement import (
 )
 from .persist_keys import model_marker_ids, model_marker_parts
 from .collision_admission import CollisionAdmission
-from .startup_resume import StartupStageBinding, StartupStageReads
+from .startup_resume import StartupStageBinding, StartupStageReads, pending_saved_folder
 from .placement_completion import MoveBinding
 
 from . import update_timing
@@ -2078,6 +2078,15 @@ class ModelUpdater:
                 fresh=bool(transfer.rows.intake.fresh), healthy=bool(transfer.rows.intake.healthy),
             )
             candidates = ChildCandidates.read(leaf_candidates, active_leaf_transfers)
+            # Do not let a new leaf move invalidate a saved folder's proof
+            # while the Queue is being verified. Other roots remain eligible.
+            if candidates.rows:
+                saved = getattr(controller._Controller__persist, "folder_resume_intents", {})
+                for child in candidates.rows:
+                    key = ModelFile.build_file_id(child.root_name, child.path_pair_id)
+                    if key in saved and pending_saved_folder(
+                            key, saved[key], self.startup_stage_reads, controller._Controller__command_queue):
+                        candidates.active.add(child.file_id)
             child_trace.discovery(candidates.reason, candidates.observed, len(candidates.file_ids), omitted)
             proof = getattr(controller, "_child_placement_source_proof", None)
             self.__children.dispatch(

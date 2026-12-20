@@ -217,6 +217,12 @@ class CommandDrain(Generic[_FolderLaunch]):
             file_id, pair_id = file.file_id, file.path_pair_id
             stop = action is Command.Action.STOP
             if not stop and self.placement_busy(command, file):
+                if action is Command.Action.QUEUE and command.origin == "startup_recovery" and file.is_dir:
+                    # An internal Queue has no caller to retry a 409. Join the
+                    # next drain and read Stage and Final again after settlement.
+                    command.saved_folder_result = None
+                    self.deferred.append(command)
+                    continue
                 reject(command, "A child move is awaiting durable settlement", 409, file)
                 continue
             if not self.work.begin_dispatch(file_id, pair_id, self.file_ids):
