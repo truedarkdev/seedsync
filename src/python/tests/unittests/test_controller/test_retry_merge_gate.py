@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
-from threading import Event, Lock
+from threading import Event, Lock, current_thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -8,11 +8,15 @@ import pytest
 
 from controller.collision_settlement import RetryMergeGate
 from controller.move_reservations import MoveReservations
+from controller.owner_decisions import OwnerDecisions
 
 
 @pytest.mark.parametrize("change", ["none", "replacement", "stop", "scan", "refresh"])
 def test_io_leaves_work_and_persistence_free_and_rechecks_at_removal(change):
-    work, persist = Lock(), Lock()
+    writer = current_thread()
+    wake = Event()
+    decisions = OwnerDecisions(wake.set)
+    decisions.start()
     checking, resume = Event(), Event()
     reservations = MoveReservations()
     authority = SimpleNamespace(target=SimpleNamespace(file_id="key", selected_scan=("s", 1)))
@@ -22,8 +26,8 @@ def test_io_leaves_work_and_persistence_free_and_rechecks_at_removal(change):
     scanner.root_scan_authority_snapshot = lambda _: ("s", 1, scanner.generation)
     gates = {"current": True, "refresh": False}
     gate = RetryMergeGate(
-        SimpleNamespace(current=lambda _: True), reservations, Queue(), lambda: persist, work, Lock(),
-        lambda: gates["refresh"], lambda: scanner, lambda _: object(), lambda *_: gates["current"], lambda: (),
+        SimpleNamespace(current=lambda _: True), reservations, Queue(), decisions, Lock(),
+        lambda: gates["refresh"], lambda: scanner, lambda _: object(), lambda *_: current_thread() is writer and gates["current"], lambda: (),
     )
     removed = []
 
@@ -32,7 +36,7 @@ def test_io_leaves_work_and_persistence_free_and_rechecks_at_removal(change):
         assert resume.wait(5)
         if not permit():
             return False
-        assert not work.locked() and not persist.locked()
+        assert current_thread() is not writer
         removed.append("key")
         return True
 
@@ -46,17 +50,19 @@ def test_io_leaves_work_and_persistence_free_and_rechecks_at_removal(change):
         future = pool.submit(gate.merge, settlement, scope)
         try:
             assert checking.wait(3)
-            assert not work.locked() and not persist.locked()
-            with persist, work:
-                if change == "replacement":
-                    reservations.entries["key"] = object()
-                elif change == "stop":
-                    gates["current"] = False
-                elif change == "scan":
-                    scanner.generation += 1
-                elif change == "refresh":
-                    gates["refresh"] = True
+            assert decisions.decide(lambda: True, False)
+            if change == "replacement":
+                reservations.entries["key"] = object()
+            elif change == "stop":
+                gates["current"] = False
+            elif change == "scan":
+                scanner.generation += 1
+            elif change == "refresh":
+                gates["refresh"] = True
         finally:
             resume.set()
+        assert wake.wait(1)
+        wake.clear()
+        decisions.serve()
         assert future.result(timeout=3) is (change == "none")
         assert removed == (["key"] if change == "none" else [])

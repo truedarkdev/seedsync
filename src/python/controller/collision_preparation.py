@@ -22,6 +22,7 @@ from .collision_work import (
     RetryFirstClaim,
 )
 from .command import Command as ControllerCommand
+from .owner_decisions import OwnerDecisions
 from .placement_commands import (
     PlacementCommand,
     PlacementCommandScope,
@@ -81,8 +82,7 @@ class CollisionPreparationGate:
 
     work: CollisionWork
     commands: Queue
-    transaction: Callable
-    work_lock: object
+    decisions: OwnerDecisions
     refresh_lock: object
     refreshing: Callable
     controls: Callable
@@ -109,19 +109,21 @@ class CollisionPreparationGate:
                         target.name, target.staging_root, target.final_root, target.peer_roots, linux_mountinfo_roots(),
                     ):
                 return False
-            with self.transaction(), self.work_lock:
-                if self.work.preparation is not owner or owner.cancelled.is_set() or \
-                        owner.epoch != self.work.epoch or \
-                        self.membership(intent) is not True:
-                    return False
-                with intent.scanner.root_scan_admission_lock, self.controls() as controls:
-                    if controls.overlaps(scope):
-                        owner.cancelled.set()
-                    return (not owner.cancelled.is_set() and
-                            self.retry_current(intent, before_rename=True) and
-                            self.invalidate(owner))
+            return self.decisions.decide(admit, False)
 
-        # Only the permit holds Controller state. The descriptor operation and
+        def admit() -> bool:
+            if self.work.preparation is not owner or owner.cancelled.is_set() or \
+                    owner.epoch != self.work.epoch or \
+                    self.membership(intent) is not True:
+                return False
+            with intent.scanner.root_scan_admission_lock, self.controls() as controls:
+                if controls.overlaps(scope):
+                    owner.cancelled.set()
+                return (not owner.cancelled.is_set() and
+                        self.retry_current(intent, before_rename=True) and
+                        self.invalidate(owner))
+
+        # Only the decision reads controller state. The descriptor operation and
         # its durability sync remain on the existing collision worker.
         result = preceding.remove_and_sync(tracker, lambda remove: remove(permit), descend=False)
         if not isinstance(result, placement_publication.MergedDirectorySync):

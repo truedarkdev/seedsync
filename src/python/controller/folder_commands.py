@@ -38,7 +38,6 @@ if TYPE_CHECKING:
     from .native_child_placement import NativeChildAttempt, NativeChildRecovery
     from .pair_work import PairWork
     from .lftp_operation_owner import LftpOperationOwner
-    from .observed_lock import ObservedLock
     from .owner_decisions import OwnerDecisions
     from .queue_admission import StagingPlan
     from .queue_trace import QueueTrace
@@ -160,7 +159,6 @@ class NativeDirectoryReply(Protocol):
 class FolderWriteScheduling:
     writes: FolderWrites[_FolderWriteCommand, Command]
     work: PairWork
-    work_lock: ObservedLock
     target: str | None
 
     def schedule(
@@ -204,8 +202,7 @@ class FolderWriteScheduling:
     def park_stop_restore(self, restore: StopRestore) -> bool:
         target = self.target
         assert target is not None
-        with self.work_lock:
-            return self.schedule(restore, target, restore.edit)
+        return self.schedule(restore, target, restore.edit)
 
 
 @dataclass(frozen=True)
@@ -222,11 +219,9 @@ class FolderCommandWrites:
 
     def close(self) -> None:
         writes = self.scheduling.writes
-        with self.scheduling.work_lock:
-            writes.begin_shutdown()
+        writes.begin_shutdown()
         completed_writes = writes.shutdown(self.authority.current, self.authority.folders().clear_presentation)
-        with self.scheduling.work_lock:
-            self.scheduling.work.dispatching.difference_update(write.file_id for write in completed_writes)
+        self.scheduling.work.dispatching.difference_update(write.file_id for write in completed_writes)
         reply = CommandReply("Command outcome unavailable during shutdown", 503)
         for completed in completed_writes:
             launch, commands = completed.launch, completed.waiters

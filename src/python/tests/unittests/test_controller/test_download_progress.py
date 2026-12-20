@@ -455,14 +455,15 @@ def test_explicit_folder_stop_freezes_published_bytes_then_rebinds_only_verified
 @pytest.mark.parametrize("change", ["none", "sparse", "replacement", "source", "sequence"])
 def test_folder_resume_worker_credits_only_a_current_verified_prefix(tmp_path, change):
     from types import SimpleNamespace
-    from threading import Event, Lock
+    from threading import Event
     from unittest.mock import Mock
     from controller.controller_persist import FolderIntentWrite
     from controller.folder_commands import FolderWriteAuthority, FolderWriteScheduling
     from controller.folder_write_lifecycle import FolderWrites
     from controller.queue_admission import QueueStagingAuthority
     from controller.queue_dispatch import FolderQueueAuthority, QueueLaunch
-    from controller.queue_dispatch_registry import PendingQueueDispatch
+    from controller.queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
+    from controller.owner_decisions import OwnerDecisions
     from controller.startup_resume import SavedFolderSource
 
     final, stage = tmp_path / "final", tmp_path / "stage"
@@ -480,30 +481,34 @@ def test_folder_resume_worker_credits_only_a_current_verified_prefix(tmp_path, c
     binding = SavedFolderSource(key, "item", root, "/source", str(stage), str(final), ("test", True), "", True)
     identity = binding.identity_for_current_roots()
     edit = FolderIntentWrite(key, identity)
-    dispatch = PendingQueueDispatch(0, "item", "one", True, 6)
+    pending = QueueDispatchRegistry()
+    dispatch = PendingQueueDispatch(0, "item", "one", True, pending.next_sequence(key))
+    assert pending.reserve(key, dispatch)
     dispatch.folder_queue_authority = FolderQueueAuthority(binding, "one", edit, ([], []), False)
     dispatch.stopped_source = root if change != "source" else item_folder(stamp=2)
     launch = QueueLaunch(Mock(), Mock(), dispatch, Mock(), Mock(), True, Mock(), "")
     observed = Event()
-    lock = Lock()
+    decisions = OwnerDecisions(lambda: None)
+    decisions.start()
     persist = Mock()
     persist.write_folder_intent.return_value = None
     writes = FolderWrites(persist, observed.set, Mock())
-    schedule = FolderWriteScheduling(writes, SimpleNamespace(dispatching=set()), lock, "settings")
+    schedule = FolderWriteScheduling(writes, SimpleNamespace(dispatching=set()), "settings")
     try:
-        # The filesystem read must not require the work-state lock.
-        with lock:
-            assert schedule.schedule(launch, "settings", edit)
-            assert observed.wait(3)
+        # Storage observation must finish before the owner processes any decisions.
+        assert schedule.schedule(launch, "settings", edit)
+        assert observed.wait(3)
         if change == "replacement":
             replacement = folder / "new"
             replacement.write_bytes(b"y" * 570)
             replacement.replace(file)
         if change == "sequence":
             dispatch.operation_sequence += 1
-        authority = SimpleNamespace(work_lock=lock, operations=SimpleNamespace(closing=False),
+        authority = SimpleNamespace(decisions=decisions, pending=pending,
+                                    operations=SimpleNamespace(closing=False),
                                     plan_current=lambda candidate: candidate is dispatch.folder_queue_authority)
-        assert FolderWriteAuthority.native_current(authority, dispatch) == QueueStagingAuthority.CURRENT
+        expected = QueueStagingAuthority.CHANGED if change == "sequence" else QueueStagingAuthority.CURRENT
+        assert FolderWriteAuthority.native_current(authority, dispatch) == expected
         if change == "none":
             assert dispatch.startup_folder_progress.stage_bytes == 570
             assert dispatch.startup_folder_progress.source is root

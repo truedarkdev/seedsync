@@ -842,12 +842,11 @@ class Controller:
                 source = dispatch.folder_restart_source
                 if source is not None and self._folder_resume().source_current(source, dispatch.path_pair_id, identity[0]) is not None:
                     accepted = _AcceptedGuardedFolderQueue(guarded.command, guarded.file, dispatch.path_pair_id, source, identity[0])
-                    with self.__work_state_lock:
-                        saving = self._folder_write_scheduling().schedule(
-                            accepted, target, FolderIntentWrite(file_id, identity),
-                            custody=partial(queue_staging.has_custody, source.stage_root, source.final_root,
-                                            source.name, guarded.plan.leaves),
-                        )
+                    saving = self._folder_write_scheduling().schedule(
+                        accepted, target, FolderIntentWrite(file_id, identity),
+                        custody=partial(queue_staging.has_custody, source.stage_root, source.final_root,
+                                        source.name, guarded.plan.leaves),
+                    )
                 dispatch.folder_resume_intent = None
         self.__publish_accepted_queue(guarded, operation.operation_sequence)
         if isinstance(guarded, ChildQueueGuard):
@@ -1686,7 +1685,7 @@ class Controller:
 
     def _collision_gate(self) -> CollisionPreparationGate:
         return CollisionPreparationGate(
-            self._collisions, self.__command_queue, self.__persist.state_transaction, self.__work_state_lock,
+            self._collisions, self.__command_queue, self.decisions,
             self._path_pair_refresh.lock, lambda: self._path_pair_refresh.requested, self.placement_authority.controls,
             self.__retry_first_claim_membership, self.retry_collision.current, self.queue_collision.current,
             lambda owner: owner.begin_invalidation(
@@ -1708,8 +1707,8 @@ class Controller:
 
     def __start_collision_terminal(self, claim: CollisionClaim, scope: collision_claim.CollisionTerminalFence) -> bool:
         gate = RetryMergeGate(
-            self._collisions, self._move_attempts, self.__command_queue, self.__persist.state_transaction,
-            self.__work_state_lock, self._path_pair_refresh.lock, lambda: self._path_pair_refresh.requested,
+            self._collisions, self._move_attempts, self.__command_queue, self.decisions,
+            self._path_pair_refresh.lock, lambda: self._path_pair_refresh.requested,
             lambda: self.__local_scan_process, lambda file_id: self.__model.get_file(file_id),
             self._retry_execution().target_is_current, linux_mountinfo_roots,
         )
@@ -2015,7 +2014,7 @@ class Controller:
 
     def _folder_write_scheduling(self) -> FolderWriteScheduling:
         return FolderWriteScheduling(
-            self.__folder_writes, self._pair_work, self.__work_state_lock,
+            self.__folder_writes, self._pair_work,
             getattr(self, "_Controller__persist_controller_path", None),
         )
 

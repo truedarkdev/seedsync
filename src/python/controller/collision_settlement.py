@@ -19,6 +19,7 @@ from .collision_work import (
 )
 from .command import Command as ControllerCommand
 from .move_reservations import MoveReservations
+from .owner_decisions import OwnerDecisions
 from .placement_artifacts import StagingArtifactBlocked
 from .retry_move import (
     RetryCollisionSettlement,
@@ -38,8 +39,7 @@ class RetryMergeGate:
     work: CollisionWork
     reservations: MoveReservations
     commands: Queue
-    transaction: Callable
-    work_lock: object
+    decisions: OwnerDecisions
     refresh_lock: object
     refreshing: Callable[[], bool]
     scanner: Callable
@@ -74,28 +74,26 @@ class RetryMergeGate:
         selected = authority.target.selected_scan
         if selected is None:
             return False
-        with self.transaction(), self.work_lock:
-            with self.commands.mutex:
-                if self._overlap(authority):
-                    settlement.cancelled.set()
-            return (time.monotonic() < authority.deadline and self._owner_current(settlement, scope)
-                    and self._scan_current(scope, selected[1]))
+        with self.commands.mutex:
+            if self._overlap(authority):
+                settlement.cancelled.set()
+        return (time.monotonic() < authority.deadline and self._owner_current(settlement, scope)
+                and self._scan_current(scope, selected[1]))
 
     def _permit_removal(self, settlement: PendingSettlement, scope: RetryCollisionSettlement) -> bool:
         """Recheck the claim after filesystem validation, immediately before rmdir."""
         authority = scope.retired.authority
         # The retired continuation passed the deadline at admission. Keep checking
         # exact ownership through the durable merge, even after that deadline.
-        with self.transaction(), self.work_lock:
-            if not self._owner_current(settlement, scope):
+        if not self._owner_current(settlement, scope):
+            return False
+        with self.reservations.lock:
+            if self.reservations.entries.get(authority.target.file_id) is not authority:
                 return False
-            with self.reservations.lock:
-                if self.reservations.entries.get(authority.target.file_id) is not authority:
-                    return False
-            with scope.scanner.root_scan_admission_lock, self.refresh_lock, self.commands.mutex:
-                if self.refreshing() or self._overlap(authority):
-                    settlement.cancelled.set()
-                return not settlement.cancelled.is_set() and self._scan_current(scope, scope.empty_merge_floor)
+        with scope.scanner.root_scan_admission_lock, self.refresh_lock, self.commands.mutex:
+            if self.refreshing() or self._overlap(authority):
+                settlement.cancelled.set()
+            return not settlement.cancelled.is_set() and self._scan_current(scope, scope.empty_merge_floor)
 
     def merge(self, settlement: PendingSettlement, scope: RetryCollisionSettlement
               ) -> bool | placement_publication.EmptyMergeDisposition | placement_publication.MergedDirectorySync:
@@ -108,7 +106,7 @@ class RetryMergeGate:
             prior = scope.retired.merge_receipt
             return ((prior is None or prior.is_current())
                     and collision_claim.retired_collision_is_current(settlement.claim)
-                    and remove(partial(self._permit_removal, settlement, scope)))
+                    and remove(lambda: self.decisions.decide(partial(self._permit_removal, settlement, scope), False)))
 
         try:
             return scope.empty_merge.remove_and_sync(scope.tracker, commit)
@@ -130,7 +128,7 @@ class RetryMergeGate:
         admission = scope.admission
         if admission is not None:
             witness = admission.inspect_retry_collision_admission(settlement.claim)
-            if witness is None or not self._live(settlement, scope) or \
+            if witness is None or not self.decisions.decide(partial(self._live, settlement, scope), False) or \
                     not witness.is_current(admission.paths):
                 return collision_claim.CollisionSettlement("proof_refused")
         return None
