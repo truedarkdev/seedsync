@@ -234,7 +234,9 @@ class LocalMoveScans(Protocol):
     @property
     def session_token(self) -> Optional[str]: ...
 
-    def has_committed_root_move(self, pair_id: str, root_name: str, token: int) -> bool: ...
+    def committed_root_move(self, pair_id: str, root_name: str, token: int) -> tuple[int, datetime] | None: ...
+
+    def partial_move_generation(self, pair_id: str, root_name: str, move: tuple[int, datetime]) -> int | None: ...
 
     def awaits_post_move_scan(self, pair_id: Optional[str], root_name: str, generation: int, token: int) -> bool: ...
 
@@ -270,6 +272,24 @@ class ChildScanWait:
     child: str
     current: Callable[[], bool]
     displayed: bool = False
+    committed: tuple[int, datetime] | None = None
+    adopting: int | None = None
+
+    def pending(self, pair_id: str, root: str, scans: LocalMoveScans) -> bool:
+        if scans.session_token != self.session or not self.current():
+            return False
+        receipt = scans.committed_root_move(pair_id, root, self.token)
+        if receipt is not None:
+            self.committed = receipt
+            return True
+        # The root can release the move fence before the pair's scan is
+        # adopted. Only that scan can carry the already visible move.
+        if self.committed is None or not self.displayed:
+            return False
+        generation = scans.partial_move_generation(pair_id, root, self.committed)
+        if self.adopting is None:
+            self.adopting = generation
+        return generation is not None and self.adopting == generation
 
 
 class FinalFolderPresentationHolds:
@@ -295,10 +315,7 @@ class FinalFolderPresentationHolds:
 
     def __pending_child(self, pair_id: str, root: str, scans: Optional[LocalMoveScans]) -> Optional[ChildScanWait]:
         wait = self.__children.get((pair_id, root))
-        if (wait is not None and scans is not None and scans.session_token == wait.session and wait.current()
-                and scans.has_committed_root_move(pair_id, root, wait.token)):
-            return wait
-        return None
+        return wait if wait is not None and scans is not None and wait.pending(pair_id, root, scans) else None
 
     def __contains__(self, file_id: str) -> bool:
         return file_id in self.__held

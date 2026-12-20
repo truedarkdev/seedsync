@@ -349,10 +349,25 @@ class _ProgressiveScanAccumulator:
         entry = self.__move_invalidations_by_root.get((pair_id, root_name), {}).get(token)
         return entry is not None and entry[1] == "pending"
 
-    def has_committed_root_move(self, pair_id: str, root_name: str, token: int) -> bool:
+    def committed_root_move(self, pair_id: str, root_name: str, token: int) -> tuple[int, datetime] | None:
         entries = self.__move_invalidations_by_root.get((pair_id, root_name), {})
         entry = entries.get(token)
-        return len(entries) == 1 and entry is not None and entry[1] == "committed" and entry[2] is not None
+        if len(entries) == 1 and entry is not None and entry[1] == "committed" and entry[2] is not None:
+            return entry[0], entry[2]
+        return None
+
+    def partial_move_generation(self, pair_id: str, root_name: str, move: tuple[int, datetime]) -> int | None:
+        """A newer, fully observed Final root may precede the rest of the pair."""
+        if self.has_root_move_invalidation(pair_id, root_name) or self._source(pair_id).coverage != "partial":
+            return None
+        generation, session = self.__generation(pair_id), self.__session_token
+        if session is None or generation is None or generation <= move[0]:
+            return None
+        observed = self.current_root_scan_source_with_started_at(pair_id, root_name, session, generation)
+        if observed is None or datetime_strictly_after(observed[1], move[1]) is not True:
+            return None
+        root = observed[0]
+        return generation if root.is_dir and not root.is_staging else None
 
     def awaits_post_move_scan(
         self, pair_id: Optional[str], root_name: str, generation: int, token: int,

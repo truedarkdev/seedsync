@@ -313,3 +313,59 @@ def test_committed_folder_does_not_reenter_moving_while_final_scan_is_being_adop
     assert not holds.should_keep(published, candidate, published, remote, local, **check)
     scans.completed_generation += 1
     assert holds.retire(scans, same_move)
+
+
+@pytest.mark.parametrize("release", ["final", "failure", "session", "superseded", "stopped", "competing"])
+def test_child_move_remains_visible_until_its_root_observation_is_adopted(release):
+    from controller.scan.scanner_process import ScannerResult
+
+    holds, scans = FinalFolderPresentationHolds(), _ProgressiveScanAccumulator(retain_remote_fingerprints=False)
+    scans.set_session_token("original")
+    token = scans.begin_root_invalidation(PAIR_ID, ROOT_NAME, 4)
+    scans.finish_root_invalidation(PAIR_ID, ROOT_NAME, token, True, STAMP)
+    current = True
+    child = ROOT_NAME + "/payload"
+    holds.await_child_scan(PAIR_ID, ROOT_NAME, ChildScanWait("original", token, child, lambda: current))
+
+    def observe(generation, *, done=False, failed=False):
+        folder = SystemFile(ROOT_NAME, 100, True)
+        folder.path_pair_id = PAIR_ID
+        folder.add_child(SystemFile("payload", 100, False))
+        scans.apply([ScannerResult(
+            STAMP + timedelta(seconds=2), [] if failed else [folder], generation=generation,
+            session_token="original", scanned_path_pair_ids={PAIR_ID}, is_progress=True,
+            is_scan_final=done or failed, failed=failed, is_full_snapshot=done,
+            completed_path_pair_ids={PAIR_ID} if done else set(),
+            full_snapshot_path_pair_ids={PAIR_ID} if done else set(),
+            unknown_path_pair_ids={PAIR_ID} if failed else set(),
+            scan_started_at=STAMP + timedelta(seconds=1),
+            root_scan_outcomes_by_pair={} if failed else {PAIR_ID: {ROOT_NAME: (True, True)}},
+        )], {PAIR_ID})
+
+    def moving():
+        return holds.keep_moving(PAIR_ID, ROOT_NAME, scans, lambda *_: False)
+
+    assert moving()
+    observe(5)
+    assert not scans.has_root_move_invalidation(PAIR_ID, ROOT_NAME)
+    assert scans.completed_pair_token(PAIR_ID) is None
+    assert scans.current_root_scan_source_with_proof(PAIR_ID, ROOT_NAME) is not None
+    assert not holds.retire(scans, same_move)
+    assert moving()
+    if release == "final":
+        observe(5, done=True)
+        assert scans.completed_pair_token(PAIR_ID) == ("original", 5)
+    elif release == "failure":
+        observe(5, failed=True)
+    elif release == "session":
+        scans.set_session_token("next")
+    elif release == "superseded":
+        observe(6)
+    elif release == "stopped":
+        assert not holds.keep_moving(PAIR_ID, ROOT_NAME, scans, lambda name, *_: name == child)
+        current = False
+    else:
+        scans.begin_root_invalidation(PAIR_ID, ROOT_NAME, 5)
+    assert not moving()
+    assert holds.retire(scans, same_move)
+    assert not holds
