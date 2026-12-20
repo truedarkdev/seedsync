@@ -122,7 +122,7 @@ def test_updater_refuses_a_replaced_root_after_capturing_its_diff():
     controller._Controller__move_from_staging.assert_not_called()
 
 
-def test_actual_transition_probe_reads_before_and_after_without_reacquiring_model_lock():
+def test_actual_transition_probe_reads_before_and_after_without_the_shared_model_lock():
     harness = fixtures.TestModelUpdater()
     make_controller = harness._make_progressive_update_controller
     depths = []
@@ -147,4 +147,4 @@ def test_actual_transition_probe_reads_before_and_after_without_reacquiring_mode
             patch("controller.candidate_diff.CompletionDiffProbe", side_effect=observe_probe):
         harness.test_model_update_records_completion_gate_presentation_transition_before_pending_clear()
 
-    assert depths == [1, 1]
+    assert depths == [0, 0]

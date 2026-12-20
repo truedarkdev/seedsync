@@ -1416,8 +1416,12 @@ def _publish_prepared_native(
             raise OSError(errno.EAGAIN, "native retirement source changed before rename", src)
         return rename_staging_no_replace(src, dst, attempt.tracker)
 
-    if attempt.submit_rename is not None and expected.st_nlink == attempt.identity.st_nlink == 1:
-        step = attempt.submit_rename(partial(_publish_detached, attempt, partial(rename, require_single_link=True)))
+    if expected.st_nlink != attempt.identity.st_nlink:
+        raise NativeChildMoveDeferred(NativeChildPublishStep.REJECTED)
+    if attempt.submit_rename is not None:
+        step = attempt.submit_rename(partial(
+            _publish_detached, attempt, partial(rename, require_single_link=expected.st_nlink == 1),
+        ))
         if step is not None:
             raise NativeChildMoveDeferred(step)
     try:

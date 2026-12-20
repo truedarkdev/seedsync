@@ -294,6 +294,8 @@ class ChildPublicationBoundary:
         with self._fence.controls() as controls:
             if not self._controls_allow_publication(controls, False, additional_scope):
                 return False
+            if self._prepared_source_current is not None and not self._prepared_source_current():
+                return False
             if operation is not None:
                 operation()
             return True
@@ -306,8 +308,12 @@ class ChildPublicationBoundary:
         return (self._prepared_source_current is None
                 and self._controls_allow_publication(controls, native_already_renamed=True, additional_scope=aliases))
 
-    def prepared_retirement_is_current(self, controls: PlacementControls) -> bool:
-        return (self._prepared_source_current is not None
+    def verify_retirement_source(self) -> Callable[[], bool] | None:
+        verify = self._prepared_source_current
+        return verify if verify is not None and verify() else None
+
+    def prepared_retirement_is_current(self, controls: PlacementControls, verified: Callable[[], bool] | None) -> bool:
+        return (verified is not None and self._prepared_source_current is verified
                 and self._controls_allow_publication(controls, native_already_renamed=False))
 
     def _controls_allow_publication(
@@ -323,8 +329,7 @@ class ChildPublicationBoundary:
                 and controls.stopped(scope.child, scope.pair_id) == self._expected_child_stop
                 and not any(controls.stopped(alias, scope.pair_id) for alias in self._inline_stop_aliases)
                 and not controls.overlaps(scope)
-                and (additional_scope is None or not controls.overlaps(additional_scope))
-                and (self._prepared_source_current is None or self._prepared_source_current()))
+                and (additional_scope is None or not controls.overlaps(additional_scope)))
 
 
 @dataclass
@@ -358,6 +363,7 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
         self.copy_started = False
         self.pending_final_verification: _PendingFinalVerification | None = None
         self.retirement_admitted = False
+        self.publishing = False
         self.directory_settlement_pending = False
         self._copy_identity: Optional[tuple[bytes, int, int, int, int]] = None
         self._prepared_copy_receipt: PreparedMoveCopy | None = None
@@ -368,6 +374,10 @@ class ManualRetryMove(ChildPublicationBoundary, Generic[_RetryCommand]):
             fence, self._scope_epoch_current, authority.target.explicitly_stopped,
             copy_preparation=attempt, copy_paths=copy_paths,
         )
+
+    @property
+    def committing(self) -> bool:
+        return self.publishing or self.retirement_admitted
 
     def _scope_epoch_current(self) -> bool:
         return not self.authority.invalidated.is_set() and super()._scope_epoch_current()

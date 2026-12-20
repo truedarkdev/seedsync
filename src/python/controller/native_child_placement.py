@@ -68,8 +68,10 @@ class NativeChildPlacement:
     never waits for filesystem I/O on the caller's thread.
     """
 
-    def __init__(self, binding: NativeRenameBinding) -> None:
+    def __init__(self, binding: NativeRenameBinding, source: os.stat_result | None = None) -> None:
         self.binding = binding
+        self.linked_identity = ((source.st_dev, source.st_ino)
+                                if source is not None and source.st_nlink > 1 else None)
         self._directory_renamed = False
         self._awaiting_verification = False
         self.directory_admitting = False
@@ -215,7 +217,13 @@ class NativeChildPlacement:
 
         def publish() -> _RenameWorkResult:
             try:
-                proven = retry_root_layout_is_disjoint(root, *self.binding.roots, peer_roots, linux_mountinfo_roots())
+                # Every pair supplies Stage then Final. An identical Final is
+                # already covered by the registered canonical target path.
+                # Other views, nested roots and Stage aliases still need proof.
+                final = self.binding.roots[1]
+                distinct = tuple(path for index, path in enumerate(peer_roots)
+                                 if not (index % 2 and path == final))
+                proven = retry_root_layout_is_disjoint(root, *self.binding.roots, distinct, linux_mountinfo_roots())
             except (OSError, ValueError):
                 proven = False
             return operation() if proven else False
@@ -823,7 +831,21 @@ class NativeChildRecovery(Generic[_Authority]):
     def overlaps(self, source: str, final: str, ignore: NativeChildPlacement | None = None) -> bool:
         if not self._attempts:
             return False
-        return self.overlaps_bound_paths(os.path.realpath(source), os.path.realpath(final), ignore)
+        if self.overlaps_bound_paths(os.path.realpath(source), os.path.realpath(final), ignore):
+            return True
+        linked = {entry.placement.linked_identity for entry in self._attempts.values()
+                  if entry.placement is not ignore and entry.placement.linked_identity is not None}
+        if linked:
+            for path in (source, final):
+                try:
+                    info = os.lstat(path)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return True
+                if (info.st_dev, info.st_ino) in linked:
+                    return True
+        return False
 
     def overlaps_bound_paths(self, source: str, final: str, ignore: NativeChildPlacement | None = None) -> bool:
         paths = source, final

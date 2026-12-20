@@ -12,6 +12,7 @@ from controller.copy_recovery_execution import CopyRecoveryResumes
 from controller.move_reservations import MoveReservations
 from controller.path_pair_refresh import PathPairRefreshRequests
 from controller.placement_authority import PlacementAuthority, PlacementCommands
+from controller.owner_decisions import OwnerDecisions
 from controller.placement_commands import PlacementCommandScope
 from controller.placement_projection import PlacementProjection
 
@@ -19,7 +20,7 @@ from controller.placement_projection import PlacementProjection
 def test_placement_permit_does_not_leak_a_partial_lock_acquisition():
     commands = PlacementCommands(Queue(), CommandProcesses(lambda: None, 1), Lock(), lambda *_: False)
     work, refresh, moves = Lock(), PathPairRefreshRequests(), MoveReservations()
-    authority = PlacementAuthority(lambda: commands, refresh, ControllerPersist(), moves, work, dict)
+    authority = PlacementAuthority(lambda: commands, refresh, ControllerPersist(), moves, work, dict, OwnerDecisions(lambda: None))
     held_in_order = work, refresh.lock, commands.lock, commands.queue.mutex, moves.lock
 
     for blocked in held_in_order:
@@ -41,7 +42,7 @@ def test_placement_permit_does_not_leak_a_partial_lock_acquisition():
 def test_child_permit_fences_only_the_selected_root_and_leaf():
     epochs = {}
     requests = PathPairRefreshRequests()
-    authority = PlacementAuthority(Mock(), requests, ControllerPersist(), MoveReservations(), Lock(), lambda: epochs)
+    authority = PlacementAuthority(Mock(), requests, ControllerPersist(), MoveReservations(), Lock(), lambda: epochs, OwnerDecisions(lambda: None))
     scope = PlacementCommandScope("release", "release/leaf", "active")
     fence = authority.fence(scope)
     assert fence.is_current()
@@ -88,3 +89,41 @@ def test_post_publication_wake_cannot_target_a_replacement_scanner():
 
     projection.wake_effect()()
     replacement.force_scan.assert_called_once_with()
+
+
+def test_publication_admission_uses_owner_and_frees_the_locks_before_file_work():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, current_thread
+
+    wake, reserved, release = Event(), Event(), Event()
+    commands = PlacementCommands(Queue(), CommandProcesses(lambda: None, 1), Lock(), lambda *_: False)
+    legacy, refresh, moves = Lock(), PathPairRefreshRequests(), MoveReservations()
+    decisions = OwnerDecisions(wake.set)
+    decisions.start()
+    writer = current_thread()
+    authority = PlacementAuthority(lambda: commands, refresh, ControllerPersist(), moves, legacy, dict, decisions)
+
+    def reserve(controls):
+        assert current_thread() is writer
+        assert controls.queued is commands.queue.queue
+        assert all(lock.locked() for lock in (refresh.lock, commands.lock, commands.queue.mutex, moves.lock))
+        moves.entries["root"] = object()
+        return True
+
+    def worker():
+        assert authority.decide(reserve, False)
+        reserved.set()
+        assert release.wait(2)
+
+    with ThreadPoolExecutor() as pool, legacy:
+        result = pool.submit(worker)
+        try:
+            assert wake.wait(1)
+            decisions.serve()
+            assert reserved.wait(1)
+            assert all(not lock.locked() for lock in (refresh.lock, commands.lock, commands.queue.mutex, moves.lock))
+            assert moves.reserve("root") is None
+            assert moves.reserve("other") is not None
+        finally:
+            release.set()
+        result.result(timeout=1)

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from itertools import chain
-from typing import TYPE_CHECKING, Callable, ContextManager, Optional, Protocol
+from typing import TYPE_CHECKING, Callable, Optional, Protocol
 
 from model import ModelError, ModelFile
 
@@ -91,7 +91,7 @@ class RetryPlacementEffects:
     reconciled: Callable[[str | None], bool]
     resolve_paths: Callable[..., tuple[str, str, str, str] | None]
     fence: Callable[[PlacementCommandScope], PlacementFence]
-    try_commit: Callable[[], ContextManager[PlacementControls | None]]
+    decide: Callable[[Callable[[PlacementControls], bool], bool], bool]
     collision_paths: Callable[[str], tuple[str, ...] | None]
     prepare_claim: Callable[[CollisionPreparation, str, str], bool]
     settle_collision: Callable[[CollisionClaim, RetryCollisionSettlement], bool]
@@ -226,8 +226,15 @@ class RetryMoveExecution:
             operation: Callable[[], None],
     ) -> bool:
         target = move.authority.target
-        with self.effects.try_commit() as controls:
-            if controls is None or len(self.ingress.queue) > 64:
+        if receipt is None or receipt[1] is None:
+            return False
+        proof = receipt[1]
+        verified = move.verify_retirement_source() if retiring else None
+        if retiring and verified is None:
+            return False
+
+        def claim(controls: PlacementControls) -> bool:
+            if len(self.ingress.queue) > 64 or move.committing:
                 return False
             paths, scan = self.paths(), self.scans()
             pair = paths.pairs.get(target.pair_id)
@@ -236,7 +243,7 @@ class RetryMoveExecution:
                     or paths.config != target.config_path
                     or target.pair_id not in scan.remote_ready
                     or self.reservations.entries.get(target.file_id) is not move
-                    or not (move.prepared_retirement_is_current(controls) if retiring else
+                    or not (move.prepared_retirement_is_current(controls, verified) if retiring else
                             move.native_completion_is_current(controls))
                     or move.command.retry_root_result is not receipt
                     or remote is None or self.builder.get_remote_source_root(target.file_id) is not remote
@@ -246,11 +253,28 @@ class RetryMoveExecution:
                 file = self.model.get_file(target.file_id)
             except ModelError:
                 return False
-            if (file is None or self.has_live_owner(file, target.logical_scopes, move, controls)
-                    or receipt is None or receipt[1] is None or (not retiring and not receipt[1].is_current())):
+            if file is None or self.has_live_owner(file, target.logical_scopes, move, controls):
+                return False
+            if retiring:
+                # The retirement callback only records durable-work admission.
+                operation()
+            else:
+                move.publishing = True
+            return True
+
+        if not self.effects.decide(claim, False):
+            return False
+        if retiring:
+            return True
+        try:
+            # The worker owns this exact move through the no-replace rename.
+            # Disjoint commands and updates can proceed during storage I/O.
+            if not proof.is_current() or not move.continuation_is_current():
                 return False
             operation()
             return True
+        finally:
+            move.publishing = False
 
     def has_failure(self, file: ModelFile) -> bool:
         return (file.state == ModelFile.State.MOVE_FAILED and

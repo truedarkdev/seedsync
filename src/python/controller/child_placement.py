@@ -623,7 +623,7 @@ class ChildPlacement:
                 if continuation is not None and continuation.step is NativeChildPublishStep.PREPARE:
                     assert retirement is not None and native_scope is not None and copies is not None and self.native is not None
                     binding, expected = retirement
-                    child = NativeChildPlacement(binding)
+                    child = NativeChildPlacement(binding, expected)
                     lane = copies.child_attempt(scope.pair_id, scope.root, self.fence.child_id, native=True,
                                                 retained_preparations=recovery.retained_preparations(native_scope.pair_id))
                     if lane is not None and child.prepare(lane, partial(binding.prepare, expected),

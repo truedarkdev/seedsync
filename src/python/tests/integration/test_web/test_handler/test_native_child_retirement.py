@@ -228,7 +228,7 @@ def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer
             assert retirement_journal.read(str(_native_marker(tmp_path)))["phase"] == "intent"
             if control == "late-hardlink":
                 assert late_link_refused.is_set()
-                assert current_thread().name != "SeedSyncNativeChild"
+                assert current_thread().name == "SeedSyncNativeChild"
                 assert controller._Controller__child_retries.failures(CHILD_ID) == 0
                 assert _inode_hash(linked_source) == expected
                 assert staged_child.stat().st_nlink == linked_source.stat().st_nlink == 2
@@ -325,24 +325,20 @@ def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer
                               f"ingress_ms={(time.monotonic()-timestamps['queue_ingress'])*1000:.1f} "
                               f"queue_done={queue.done()} bytes={peer_bytes() if 'model' not in held else None} "
                               f"stage={peer_payload.stat().st_size}", flush=True)
-                        if control in ("alias", "hardlink"):
-                            assert held == ["work_state", "refresh", "command_flow", "command_queue"]
-                            assert not queue.done() and _inode_hash(staged_child) == expected
-                            release.set()
-                            turn.result(timeout=2)
-                            assert _settle_request(queue, controller.process).status_code == 200
-                            deadline = time.monotonic() + 2
-                            while CHILD_ID not in persist.downloaded_file_names and time.monotonic() < deadline:
-                                controller.process()
-                                time.sleep(0.005)
-                            assert CHILD_ID in persist.downloaded_file_names
-                            assert not staged_child.exists() and _inode_hash(final_child) == expected
-                            if control == "hardlink":
-                                assert _inode_hash(linked_source) == expected
-                                assert final_child.stat().st_nlink == linked_source.stat().st_nlink == 2
-                            return
                         pytest.fail("The prepared native Final rename pinned ControllerJob")
-                    assert control not in ("alias", "hardlink"), "a physical cross-pair alias entered the detached rename route"
+                    if control in ("alias", "hardlink"):
+                        conflicting = ModelFile(ROOT if control == "alias" else linked_source.name, control == "alias")
+                        conflicting.path_pair_id = peer_pair
+                        assert controller.native_recovery.blocks_file(conflicting)
+                    if control == "alias":
+                        assert controller._Controller__native_children.overlaps(
+                            str(peer_stage / ROOT / CHILD), str(peer_final / ROOT / CHILD),
+                        )
+                    if control == "hardlink":
+                        assert controller._Controller__native_children.overlaps(
+                            str(linked_source), str(peer_final / linked_source.name),
+                        )
+                        assert _inode_hash(linked_source) == _inode_hash(staged_child) == expected
                     assert _settle_request(queue, controller.process).status_code == 200
                     queue_elapsed = time.monotonic() - timestamps["queue_ingress"]
                     for mutex in (controller._Controller__work_state_lock, controller._Controller__model_lock,
@@ -427,9 +423,10 @@ def test_held_prepared_native_child_rename_releases_disjoint_work(tmp_path, peer
                 assert _inode_hash(staged_child) == expected and not final_child.exists()
             else:
                 assert not staged_child.exists() and _inode_hash(final_child) == expected
-            assert (CHILD_ID in persist.downloaded_file_names) is (control in ("normal", "late-hardlink"))
+            assert (CHILD_ID in persist.downloaded_file_names) is (control in ("normal", "alias", "hardlink", "late-hardlink"))
             if control == "late-hardlink":
                 assert late_link_refused.is_set() and renamed.is_set()
+            if control in ("hardlink", "late-hardlink"):
                 assert _inode_hash(linked_source) == expected
                 assert final_child.stat().st_nlink == linked_source.stat().st_nlink == 2
             if control == "refresh":

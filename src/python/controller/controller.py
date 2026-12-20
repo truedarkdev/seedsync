@@ -719,7 +719,7 @@ class Controller:
             lambda: PlacementCommands(self.__command_queue, self.__command_processes, self.__command_flow_lock,
                                       self.__is_explicitly_stopped),
             self._path_pair_refresh, self.__persist, self._move_attempts, self.__work_state_lock,
-            lambda: self.transfer_lifecycle.epochs,
+            lambda: self.transfer_lifecycle.epochs, self.decisions,
         )
 
     def _has_retired_child_resume_route(self, root: str, child: str, pair_id: str | None) -> bool:
@@ -1155,7 +1155,7 @@ class Controller:
                 lambda: not getattr(getattr(self, "_Controller__native_children", None), "has_rename_permits", lambda: False)(),
                 lambda: not self.__settled_copies.projection_due,
                 lambda: not self._move_attempts.copy_markers(),
-                lambda: not any(move.retirement_admitted for move in self._move_attempts.manual()),
+                lambda: not any(move.committing for move in self._move_attempts.manual()),
             ), lambda: self._collisions.cancel_for_refresh(), lambda: self._queue_retries().retire_for_refresh(),
                 reset_authority, active_files,
             ),
@@ -1822,7 +1822,7 @@ class Controller:
                 self.pair_activity.busy_ids,
                 self.scans.proof, self.scans.has_proof,
                 self.scans.reconciled, self.__resolve_safe_final_move_paths,
-                self.placement_authority.fence, self.placement_authority.try_commit,
+                self.placement_authority.fence, self.placement_authority.decide,
                 self.stage_execution.collision_paths,
                 self.__prepare_collision_claim, self.__start_collision_terminal, self.__move_from_staging,
                 self.retry_collision.confirmed, self.download_history.completed, self.__uses_async_lftp_owner,

@@ -894,7 +894,8 @@ class NativeRenameBinding:
         def leaf_current(opened: os.stat_result) -> bool:
             if require_single_link and opened.st_nlink != 1:
                 raise NativeRenameHasMultipleLinks()
-            return (descriptor_identity_matches(expected_source, opened)
+            return (opened.st_nlink == expected_source.st_nlink
+                    and descriptor_identity_matches(expected_source, opened)
                     and file_metadata(opened) == file_metadata(expected_source))
 
         opened = os.lstat(source)
@@ -906,7 +907,7 @@ class NativeRenameBinding:
                 and not path_exists(self.final)
                 and (final == self.final or (self._anchored_parent_current(record, final, "final")
                                              and not path_exists(final)))
-                and (not require_single_link or leaf_current(os.lstat(source))))
+                and leaf_current(os.lstat(source)))
 
     def _can_abandon_unmoved(self, record: RetirementRecord) -> bool:
         """Cancel only an untouched file intent after intermediate Final inode churn."""

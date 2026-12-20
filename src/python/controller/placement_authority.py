@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from queue import Queue
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 from model import ModelFile
 
 from .observed_lock import ObservedLock, defer_lock_observations
 from .placement_boundary import PlacementControls, PlacementFence
+from .owner_decisions import OwnerDecisions
+
+_Result = TypeVar("_Result")
 
 if TYPE_CHECKING:
     from .child_placement import ChildPlacementSource
@@ -33,7 +36,7 @@ class PlacementCommands:
         return PlacementControls(self.queue.queue, self.processes, self.processes.admissions.parked_commands(), self.stopped)
 
     @contextmanager
-    def controls(self) -> Iterator[PlacementControls]:
+    def controls(self) -> Generator[PlacementControls, None, None]:
         with self.lock, self.queue.mutex:
             yield self._snapshot()
 
@@ -46,6 +49,7 @@ class PlacementAuthority:
     moves: MoveReservations
     work_lock: ObservedLock
     file_epochs: Callable[[], Mapping[str, int]]
+    decisions: OwnerDecisions
 
     def epochs(self, root_id: str, child_id: str) -> tuple[int, int]:
         current = self.file_epochs()
@@ -55,7 +59,7 @@ class PlacementAuthority:
         return self.commands().controls()
 
     @contextmanager
-    def controls(self) -> Iterator[PlacementControls]:
+    def controls(self) -> Generator[PlacementControls, None, None]:
         with self.refresh.lock, self.commands_only() as controls:
             yield controls
 
@@ -73,15 +77,32 @@ class PlacementAuthority:
 
         return PlacementFence(scope, child_id, generation, epochs, is_current, self.controls)
 
+    def decide(self, admit: Callable[[PlacementControls], _Result], unavailable: _Result) -> _Result:
+        """Check concurrent controls and install just the file's claim on the writer."""
+        def check() -> _Result:
+            with self._try_controls() as controls:
+                return unavailable if controls is None else admit(controls)
+
+        return self.decisions.decide(check, unavailable)
+
     @contextmanager
-    def try_commit(self) -> Iterator[PlacementControls | None]:
-        with defer_lock_observations(), self.persist.try_state_transaction() as acquired, ExitStack() as held:
-            if not acquired:
+    def try_commit(self) -> Generator[PlacementControls | None, None, None]:
+        with defer_lock_observations(), self.persist.try_state_transaction() as acquired:
+            if not acquired or not self.work_lock.acquire(blocking=False):
                 yield None
                 return
+            try:
+                with self._try_controls() as controls:
+                    yield controls
+            finally:
+                self.work_lock.release()
+
+    @contextmanager
+    def _try_controls(self) -> Generator[PlacementControls | None, None, None]:
+        with defer_lock_observations(), ExitStack() as held:
             commands = self.commands()
             # Match the blocking preflight order. Release all partial acquisitions before retrying.
-            for lock in (self.work_lock, self.refresh.lock, commands.lock, commands.queue.mutex, self.moves.lock):
+            for lock in (self.refresh.lock, commands.lock, commands.queue.mutex, self.moves.lock):
                 if not lock.acquire(blocking=False):
                     yield None
                     return

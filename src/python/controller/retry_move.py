@@ -616,6 +616,8 @@ class RetryMoveCoordinator:
             authority = attempt.authority
             target = authority.target
             pending = attempt.pending_final_verification
+            if attempt.publishing:
+                continue
             if attempt.retirement_admitted:
                 # The grant already proved membership, and overlapping
                 # mutation stays fenced until this receipt is harvested.

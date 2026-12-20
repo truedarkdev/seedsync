@@ -563,6 +563,13 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
 
             def observe_busy_commit(attempt, remote, token, receipt, retiring, operation):
                 def after_grant():
+                    if not retiring:
+                        assert attempt.publishing
+                        assert not controller._Controller__model_lock._is_owned()
+                        for mutex in (controller._Controller__work_state_lock, controller._Controller__command_flow_lock,
+                                      persist._ControllerPersist__lock):
+                            hold = mutex._hold
+                            assert hold is None or hold.thread_id != get_ident()
                     if stage_digest_changed_after and not retiring and not stage_digest_update.is_set():
                         # The first real permit was busy. Change Stage after
                         # the replacement proof, inside the granted rename.
@@ -1654,7 +1661,9 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                             assert _settle_request(retry, controller.process).status_code == 409
                             assert stage.is_dir() and not final.exists() and not release.is_set()
                         if stage_digest_busy or stage_digest_changed_after:
-                            with controller._Controller__work_state_lock:
+                            # Hold the reservation map at the real nonblocking
+                            # decision, after the worker inspected the payload.
+                            with controller._move_attempts.lock:
                                 if stage_digest_busy:
                                     rewrite_staged_leaf()
                                 release.set()
@@ -1765,14 +1774,14 @@ def test_normal_retry_move_clears_only_proven_stale_folder_marker(case, crash_pe
                                 os.utime(leaf, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
                             before = tuple(map(topology, observed_roots))
                         if native_commit_busy:
-                            with persist.state_transaction():
+                            with controller._Controller__command_flow_lock:
                                 release.set()
-                                assert busy_commit.wait(1), "native commit waited for the held persistence state"
+                                assert busy_commit.wait(1), "native commit waited for command admission"
                                 assert file_id not in persist.final_move_succeeded_file_names and not retry.done()
                         if native_commit_busy_stale:
-                            with controller._Controller__work_state_lock:
+                            with controller._move_attempts.lock:
                                 release.set()
-                                assert busy_commit.wait(1), "native commit waited for the held work state"
+                                assert busy_commit.wait(1), "native commit waited for the held reservation map"
                                 assert file_id not in persist.final_move_succeeded_file_names and not retry.done()
                                 leaf = final / "volume/one.bin"
                                 replacement = leaf.with_suffix(".replacement")

@@ -31,6 +31,7 @@ from .scan import ScannerProcess, ScannerResult
 if TYPE_CHECKING:
     from common import PathPair
     from .placement_authority import PlacementAuthority
+    from .placement_boundary import PlacementControls
     from .placement_paths import PlacementPaths
     from .placement_projection import PlacementProjection
     from .stage_execution import StageExecution
@@ -113,7 +114,7 @@ class NativeRecovery:
         own = retry.native_placement if retry is not None and moves.entries.get(file_id) is retry else None
         return (self.blocks_file(file, own)
                 or any(scope.overlaps_path(file_id) for scope in moves.copy_markers())
-                or any(move is not retry and move.retirement_admitted and moves.root_overlaps(move.authority, file_id)
+                or any(move is not retry and move.committing and moves.root_overlaps(move.authority, file_id)
                        for move in moves.manual()))
 
     def guard_scan(self, scanner: ScannerProcess, events: list[ScannerResult]) -> list[ScannerResult]:
@@ -141,7 +142,7 @@ class NativeRecovery:
         if not owner.has_attempts():
             return
         scan = child_placement.NativeChildScanPublication(scanner, scanner.session_token, stage.scans.updater())
-        with terminal_replies(logger, terminal_deliveries) as deliveries, authority.work_lock:
+        with terminal_replies(logger, terminal_deliveries) as deliveries:
             reply = partial(self.effects.defer, deliveries)
             for attempt in owner.recoverable_attempts():
                 scope = attempt.scope
@@ -169,9 +170,8 @@ class NativeRecovery:
             self, attempt: NativeChildAttempt[_NativeChildAuthority], expected: child_placement.NativePlacementPublication,
     ) -> NativeChildStep:
         stage, authority = self.stage, self.authority
-        with authority.try_commit() as controls:
-            if controls is None:
-                return NativeChildStep.WAITING
+
+        def publish(controls: PlacementControls) -> NativeChildStep:
             scope = attempt.scope
             paths = stage.paths()
             pair = paths.pairs.get(scope.pair_id)
@@ -180,6 +180,8 @@ class NativeRecovery:
                 bool(getattr(pair, "enabled", False)), self.markers.pending_write(scope.file_id),
             )
             return expected.commit(attempt, stage.native, authority.persist, current, controls, self.markers.backfill)
+
+        return authority.decide(publish, NativeChildStep.WAITING)
 
     def advance(
             self, attempt: NativeChildAttempt[_NativeChildAuthority], runtime: NativeChildRuntime,

@@ -11,7 +11,7 @@ import queue
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import sys
 import tempfile
 import time
@@ -2549,7 +2549,12 @@ class TestScannerProcess(unittest.TestCase):
         process = ScannerProcess(scanner=scanner, interval_in_ms=100, verbose=False)
         wake_event = MagicMock()
         process._ScannerProcess__wake_event = wake_event
-        process.run_loop()
+        # Include the time spent reporting the failure without depending
+        # on how long an active test host takes to flush its log handlers.
+        started = datetime.now()
+        with patch("controller.scan.scanner_process.datetime", wraps=datetime) as clock:
+            clock.now.side_effect = [started, started + timedelta(milliseconds=30)]
+            process.run_loop()
         result = process.pop_latest_result()
 
         self.assertIsNotNone(result)
@@ -2560,9 +2565,7 @@ class TestScannerProcess(unittest.TestCase):
         )
         self.assertEqual({None}, result.unknown_path_pair_ids)
         self.assertEqual({None}, result.recoverable_failure_path_pair_ids)
-        wake_event.wait.assert_called_once()
-        self.assertGreater(wake_event.wait.call_args.kwargs["timeout"], 0)
-        self.assertLessEqual(wake_event.wait.call_args.kwargs["timeout"], 0.1)
+        wake_event.wait.assert_called_once_with(timeout=0.07)
 
     def test_scanner_result_preserves_legacy_positional_error_message_binding(self):
         result = ScannerResult(
