@@ -112,8 +112,27 @@ def test_authoritative_idle_intake_keeps_exclusions_lazy_and_resets_session_cred
     )
     assert not replaced.authoritative and not replaced.first_published
     assert replaced.reconciler is standing.reconciler
-    assert not replaced.reconcile({"peer"}, excludes, pair_delta=True).plan.allowed
+    idle = replaced.reconcile({"peer"}, excludes, pair_delta=True)
+    assert not idle.plan.allowed and idle.unknown == {"peer"}
+    excludes.assert_not_called()
+
+    # Credit expires immediately. The next actual observation, rather than
+    # a progress-only tick, must use the current exclusion rules.
+    excludes.return_value = "root"
+    source = ScannerResult(
+        datetime.now(), [_file("peer", 7)], generation=1, session_token="new",
+        scanned_path_pair_ids={"peer"}, completed_path_pair_ids={"peer"},
+        is_progress=True, is_scan_final=True,
+    )
+    resumed = ReconciliationIntake.observe(
+        ScannerDrain(source, None, None), None, None, prior_reconciler=replaced.reconciler,
+        progressive=True, authoritative=False, first_published=False, session_replaced=False,
+    )
+    observed = resumed.reconcile({"peer"}, excludes, pair_delta=True)
     excludes.assert_called_once_with()
+    assert ("peer", "root") in observed.remote_before_exclusions
+    assert not observed.remote.snapshot and not observed.remote_files
+    assert observed.unknown == {"peer"}
 
 
 def test_failed_active_result_keeps_final_fence_and_peer_even_when_observer_raises():
