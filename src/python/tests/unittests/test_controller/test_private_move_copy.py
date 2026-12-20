@@ -237,7 +237,9 @@ def test_anchored_child_preparations_reserve_the_physical_leaf_across_pairs(layo
 
 
 @pytest.mark.parametrize("crash_state", ["ready", "empty_without_marker", "populated_without_marker", "substituted",
-                                         "reconfigured", "before_ticket", "published_pending_sync", "published_verifying"])
+                                         "reconfigured", "before_ticket", "published_pending_sync", "published_verifying",
+                                         "reservation", "reservation_data", "reservation_link", "reservation_peer",
+                                         "reservation_permissions", "reservation_other"])
 def test_restart_removes_only_the_durable_owned_directory(layout, crash_state):
     source, final, config, user = layout
     child = r'''
@@ -311,6 +313,20 @@ raise RuntimeError("crash fixture never prepared its payload")
         assert list(retained.iterdir()) == []
         if crash_state == "populated_without_marker":
             (retained / "new-user-data").write_bytes(b"not owned by the copy")
+        elif crash_state.startswith("reservation"):
+            reservation = retained / ".seedsync-publish-a1_23456"
+            if crash_state == "reservation_link":
+                reservation.symlink_to(user, target_is_directory=True)
+            elif crash_state == "reservation_other":
+                (retained / "other").mkdir(mode=0o700)
+            else:
+                reservation.mkdir(mode=0o700)
+                if crash_state == "reservation_data":
+                    (reservation / "data").write_bytes(b"keep")
+                elif crash_state == "reservation_peer":
+                    (retained / "another").mkdir()
+                elif crash_state == "reservation_permissions":
+                    reservation.chmod(0o755)
         elif crash_state == "substituted":
             retained.rename(final / "other-private-directory.lftp-pget-status")
             retained.mkdir()
@@ -327,7 +343,7 @@ raise RuntimeError("crash fixture never prepared its payload")
             return
         owner.recover({str(final)})
         assert finished.wait(2)
-        if published or crash_state in {"ready", "empty_without_marker"}:
+        if published or crash_state in {"ready", "empty_without_marker", "reservation"}:
             assert owner.available()
             assert not ticket_file.exists() and not retained.exists()
             assert sorted(path.name for path in final.iterdir()) == visible
@@ -336,12 +352,44 @@ raise RuntimeError("crash fixture never prepared its payload")
         else:
             assert not owner.available()
             assert ticket_file.exists() and retained.exists()
-            if crash_state == "populated_without_marker":
+            if crash_state.startswith("reservation"):
+                if crash_state == "reservation_other":
+                    assert (retained / "other").is_dir()
+                else:
+                    assert reservation.exists()
+                if crash_state == "reservation_data":
+                    assert (reservation / "data").read_bytes() == b"keep"
+                if crash_state == "reservation_link":
+                    assert reservation.is_symlink()
+            elif crash_state == "populated_without_marker":
                 assert (retained / "new-user-data").read_bytes() == b"not owned by the copy"
             else:
                 assert (final / "other-private-directory.lftp-pget-status").exists()
         assert (source / "payload").read_bytes() == b"complete source"
         assert (user / "data").read_bytes() == b"existing user data"
+    finally:
+        owner.close()
+
+
+def test_live_cleanup_finishes_empty_reservation_and_accepts_next_copy(layout):
+    source, final, config, user = layout
+    owner = PrivateMoveCopy(str(config), lambda: None, lambda _: False)
+
+    def request(name):
+        return owner.request(name, (name,), str(source), source.stat(), str(final), shutil.copy2)
+
+    try:
+        prepared = wait_for(lambda: request("first"))
+        private = Path(prepared.path).parent
+        (private / ".seedsync-publish-qw12_345").mkdir(mode=0o700)
+        owner.discard("first")
+        wait_for(owner.idle)
+        assert not private.exists()
+        assert wait_for(lambda: request("second"))
+        owner.discard("second")
+        wait_for(owner.idle)
+        assert list(final.iterdir()) == [user]
+        assert (source / "payload").read_bytes() == b"complete source"
     finally:
         owner.close()
 

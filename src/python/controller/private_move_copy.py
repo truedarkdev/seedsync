@@ -30,6 +30,7 @@ _PREFIX = ".seedsync-publish-"
 # SystemScanner already excludes this suffix in both the manifest and tree.
 _SUFFIX = ".lftp-pget-status"
 _TEMPORARY = re.compile(r"\.seedsync-publish-[a-z0-9_]{8}\.lftp-pget-status")
+_RESERVATION = re.compile(r"\.seedsync-publish-[a-z0-9_]{8}")
 _TOKEN = re.compile(r"[0-9a-f]{32}")
 _DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -41,6 +42,35 @@ _ChildResult = TypeVar("_ChildResult")
 def _identity(fd: int) -> list[int]:
     result = os.fstat(fd)
     return [result.st_dev, result.st_ino]
+
+
+def _remove_empty_reservation(directory: int, owner: os.stat_result, *, leased: bool) -> None:
+    """Finish the one empty fallback reservation inside a ticket-bound workspace."""
+    with os.scandir(directory) as entries:
+        children = (entry.name for entry in entries if not leased or entry.name != "lease")
+        name = next(children, None)
+        if name is None:
+            return
+        if next(children, None) is not None or not _RESERVATION.fullmatch(name):
+            raise OSError(errno.EAGAIN, "unexpected private copy entries")
+    if stat.S_IMODE(owner.st_mode) != 0o700:
+        raise OSError(errno.EAGAIN, "private copy permissions changed")
+    # ScratchEntry._claim may be interrupted after publishing its payload.
+    # An empty reservation is the only supported nested entry. Never recurse.
+    fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=directory)
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_uid != owner.st_uid or opened.st_dev != owner.st_dev
+                or stat.S_IMODE(opened.st_mode) != 0o700):
+            raise OSError(errno.EAGAIN, "private reservation identity changed")
+        with os.scandir(fd) as entries:
+            if next(entries, None) is not None:
+                raise OSError(errno.EAGAIN, "private reservation is populated")
+        if not os.path.samestat(opened, os.stat(name, dir_fd=directory, follow_symlinks=False)):
+            raise OSError(errno.EAGAIN, "private reservation replaced")
+        os.rmdir(name, dir_fd=directory)
+    finally:
+        os.close(fd)
 
 
 class ChildCopyReservations:
@@ -334,6 +364,7 @@ class PrivateMoveCopy:
                 named = os.stat(job.ticket["name"], dir_fd=parent, follow_symlinks=False)
                 if not stat.S_ISREG(marker.st_mode) or not os.path.samestat(named, os.fstat(child)):
                     raise OSError(errno.EAGAIN, "private copy identity changed during cleanup")
+                _remove_empty_reservation(child, os.fstat(child), leased=True)
                 os.unlink("lease", dir_fd=child)
                 os.rmdir(job.ticket["name"], dir_fd=parent)
             finally:
@@ -357,8 +388,8 @@ class PrivateMoveCopy:
 
     def _finish_markerless_cleanup(self, job: _Copy) -> None:
         # A previous process may have removed the payload and marker but
-        # died before rmdir or ticket removal. Never remove any contents
-        # without the marker. Only unlink the ticket-owned empty directory.
+        # died before rmdir or ticket removal. Only empty directories can
+        # be retired here. Never unlink a file without the marker.
         ticket = job.ticket
         assert ticket is not None
         parent = os.open(ticket["parent"], _DIRECTORY_FLAGS)
@@ -373,9 +404,9 @@ class PrivateMoveCopy:
                 opened = os.fstat(child)
                 if [opened.st_dev, opened.st_ino] != ticket["directory_id"] or opened.st_uid != os.geteuid():
                     raise OSError(errno.EAGAIN, "private copy directory changed")
-                with os.scandir(child) as entries:
-                    if next(entries, None) is not None:
-                        raise OSError(errno.EAGAIN, "private copy marker missing from populated directory")
+                if self._read_ticket() != ticket:
+                    raise OSError(errno.EAGAIN, "private copy ticket changed during recovery")
+                _remove_empty_reservation(child, opened, leased=False)
                 named = os.stat(ticket["name"], dir_fd=parent, follow_symlinks=False)
                 if not os.path.samestat(named, opened):
                     raise OSError(errno.EAGAIN, "private copy directory changed during cleanup")
