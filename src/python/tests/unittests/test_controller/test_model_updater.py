@@ -7436,6 +7436,47 @@ class TestModelUpdater(unittest.TestCase):
                     if partial and outcome != "short":
                         self.assertIn(entry, controller._Controller__prev_downloading_file_names)
 
+    def test_fast_queue_handoff_uses_complete_pair_membership_while_a_peer_is_running(self):
+        from controller.lftp_status_intake import LftpStatusIntake, LftpStatusObservation
+        from controller.transfer_poll import PollMembership
+
+        for case in ("complete", "waiting", "incomplete", "unknown", "unscoped", "same", "filtered", "parked",
+                     "duplicates", "unverified", "stale"):
+            with self.subTest(case=case):
+                controller, _, _ = self._make_v092_fast_get_controller(pending_dispatch=False)
+                controller._Controller__path_pairs_by_id = {p: SimpleNamespace(name=p) for p in ("one", "two")}
+                controller.scan_authority.local = {"two"} if case == "stale" else {"one", "two"}
+                controller.scan_authority.remote = {"one", "two"}
+                builder = controller._Controller__model_builder
+                remote = SystemFile("file", 100, mtime_ns=1_000_000_000 if case != "unverified" else 3_000_000_000)
+                local = SystemFile("file", 100, is_staging=True, mtime_ns=1_000_000_000)
+                remote.path_pair_id = local.path_pair_id = "one"
+                builder.set_remote_files([remote])
+                builder.set_local_files([] if case == "waiting" else [local])
+                key = ModelFile.build_file_id("file", "one")
+                registry = controller._Controller__pending_queues
+                dispatch = PendingQueueDispatch(0, "file", "one", operation_sequence=registry.next_sequence(key))
+                registry.admit(key, dispatch)
+                if case != "parked":
+                    self.assertTrue(registry.begin_submission(key, dispatch))
+                peer = LftpJobStatus(1, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING,
+                                     "sibling" if case == "same" else "file", "")
+                peer.path_pair_id = {"unknown": "missing", "unscoped": None, "same": "one"}.get(case, "two")
+                rows = [peer, peer] if case == "duplicates" else [peer]
+                observed = LftpStatusObservation("healthy", rows, True, datetime.now())
+                membership = PollMembership.capture(LftpStatusIntake("fresh_healthy", rows, observed), case != "incomplete")
+                updater = ModelUpdater(controller)
+                state = controller._lftp_status
+                deadline = state.next_poll_at = datetime.now() + timedelta(milliseconds=100)
+                result = updater._settle_queues(membership, [] if case == "filtered" else rows, None, set(), builder, state)
+                self.assertEqual({("file", "one", "one")} if case == "complete" else set(), result)
+                self.assertEqual(case != "complete", key in registry)
+                if case == "waiting":
+                    controller._Controller__local_scan_process.force_scan.assert_called_once_with("one")
+                if case != "filtered":
+                    self.assertEqual(deadline, state.next_poll_at)
+                controller._Controller__move_from_staging.assert_not_called()
+
     def test_idle_accepted_queue_requests_scoped_evidence_before_slow_background_scan(self):
         controller, _, file_id = self._make_v092_fast_get_controller(local_scan=False)
         controller._lftp_status.configure(60_000)

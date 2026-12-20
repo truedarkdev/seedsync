@@ -1420,24 +1420,25 @@ class ModelUpdater:
         reconcile = getattr(controller, "_reconcile_pending_queue_dispatches_from_fresh_status", None)
         if not callable(reconcile):
             return set()
-        pending: Mapping[str, PendingQueueDispatch] = {}
-        if not filtered:
-            pending = cast(Mapping[str, PendingQueueDispatch], _pending_queue_attempts(controller))
-        proven = None if filtered else idle_completions(
+        pending = cast(Mapping[str, PendingQueueDispatch], _pending_queue_attempts(controller))
+        configured = getattr(controller, "_Controller__path_pairs_by_id", {})
+        idle_pairs = membership.idle_peers(filtered, configured) if pending and filtered else frozenset[str]()
+        proven = None if filtered and not idle_pairs else idle_completions(
             membership, pending, getattr(getattr(controller, "scans", None), "reconciled", None),
             getattr(builder, "has_complete_local_coverage", None),
-            getattr(builder, "has_verified_complete_staging_remote_identity", None),
+            getattr(builder, "has_verified_complete_staging_remote_identity", None), idle_pairs=idle_pairs,
         )
         result = reconcile(
             filtered, proven, diagnostic_statuses=membership.intake.rows,
             filtered_status_file_ids=getattr(controller, "_Controller__malformed_status_only_file_ids", set()),
             poll_correlation=correlation, retired_final_folder_file_ids=folders,
         )
-        if pending:
+        if pending and (not filtered or idle_pairs):
             delay, pairs = pending_queue_observation(
-                pending.values(), transport_empty=not membership.intake.rows, now=time.monotonic(),
+                pending.values(), transport_empty=not membership.intake.rows, now=time.monotonic(), idle_pairs=idle_pairs,
             )
-            state.refresh_at(datetime.now() + timedelta(seconds=delay))
+            if not filtered:
+                state.refresh_at(datetime.now() + timedelta(seconds=delay))
             for pair in pairs:
                 force_scan_with_caller(controller._Controller__local_scan_process, pair, caller="queue_rescan")
         if not isinstance(result, set):

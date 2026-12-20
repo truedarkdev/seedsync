@@ -82,6 +82,7 @@ class PendingQueueDispatch:
 
 def pending_queue_observation(
         pending: Iterable[PendingQueueDispatch], *, transport_empty: bool, now: float,
+        idle_pairs: frozenset[str] = frozenset(),
 ) -> tuple[float, set[str | None]]:
     """Schedule evidence for a pending Queue without granting completion.
 
@@ -97,7 +98,7 @@ def pending_queue_observation(
         age = now - dispatch.accepted_at_monotonic
         if age < 10:
             delay = 0.1
-        if transport_empty and age >= 2 and now >= dispatch.next_evidence_scan:
+        if (transport_empty or dispatch.path_pair_id in idle_pairs) and age >= 2 and now >= dispatch.next_evidence_scan:
             pairs.add(dispatch.path_pair_id)
             dispatch.next_evidence_scan = now + min(30.0, max(5.0, age))
     return delay, pairs
@@ -327,7 +328,7 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
 
     def reconcile_status(
             self, poll: QueueStatusPoll, operations: Iterable[LftpOperation], proven: set[str] | None, *,
-            recovering: Container[str] = (),
+            recovering: Container[str] = (), idle_pairs: frozenset[str] = frozenset(),
             final_folder_proven: Callable[[str, PendingQueueDispatch, PendingFinalFolderQueue], bool] | None = None,
             record_membership: Callable[[str, int, TransferStatus | None, int], None] | None = None,
     ) -> Iterator[QueueStatusSettlement]:
@@ -355,14 +356,17 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
             member_status = status if members is rows else members[-1] if members else None
             key = file_id, dispatch.operation_sequence
             operation = None
-            if not statuses:
+            peer_idle = (dispatch.path_pair_id in idle_pairs and dispatch.submission_started and not members
+                         and proven is not None and file_id in proven
+                         and file_id == ModelFile.build_file_id(dispatch.name, dispatch.path_pair_id))
+            if not statuses or peer_idle:
                 # Legacy operations may be unbound. An explicitly bound receipt never belongs to a different attempt.
                 operation = next((entry for entry in reversed(native_receipts().get(key, ()))
                                   if (bound := getattr(entry, "pending_dispatch", None)) is None or bound is dispatch), None)
             disposition, future = acknowledge_queue_status(
                 status,
                 target_present=rows is not None,
-                any_active_work=bool(statuses),
+                any_active_work=bool(statuses) and not peer_idle,
                 resume_binding_required=dispatch.resume_source_identity is not None,
                 operation=operation,
                 completion_proven=proven is None or file_id in proven,

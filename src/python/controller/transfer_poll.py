@@ -13,6 +13,7 @@ from .active_progress_publication import status_rows_by_file_id
 from .completion_retirement import CompletionEntry
 from .lftp_status_intake import LftpStatusIntake, StatusReceipt
 from .queue_dispatch_registry import PendingQueueDispatch
+from .queue_status_reconciliation import idle_named_pairs
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +52,12 @@ class PollMembership:
     def filter(self, malformed: set[str], owners: Mapping[str, TransferStatus]) -> list[TransferStatus]:
         return [owners.get(row.file_id, row) for row in self.intake.rows
                 if row.file_id not in malformed or row.file_id in owners]
+
+    def idle_peers(self, shown: list[TransferStatus], configured: Mapping[str, object]) -> frozenset[str]:
+        """Scope absence only to other named pairs in an intact, complete poll."""
+        if not self.complete or not self.intake.fresh_healthy or self.duplicates:
+            return frozenset()
+        return idle_named_pairs(self.intake.rows, shown, configured)
 
     def exits(self, receipt: StatusReceipt | None) -> tuple[TransferExit, ...]:
         if (not self.intake.accepted_snapshot or not self.complete or receipt is None
@@ -101,14 +108,16 @@ class QueueProjection(NamedTuple):
 def idle_completions(
         poll: PollMembership, pending: Mapping[str, PendingQueueDispatch],
         reconciled: Callable[[str | None], bool] | None, covered: Callable[[str], bool] | None,
-        verified: Callable[[str], bool] | None,
+        verified: Callable[[str], bool] | None, *, idle_pairs: frozenset[str] = frozenset(),
 ) -> set[str]:
-    """Only a physically proved, completely idle poll can hand off an unseen job."""
+    """Hand off an unseen job only on proved absence and verified staged content."""
     proven: set[str] = set()
-    if (poll.intake.rows or not poll.complete or not poll.intake.fresh_healthy
+    if (not poll.complete or not poll.intake.fresh_healthy
             or not callable(reconciled) or not callable(covered) or not callable(verified)):
         return proven
     for key, dispatch in pending.items():
+        if poll.intake.rows and (dispatch.path_pair_id not in idle_pairs or not dispatch.submission_started):
+            continue
         try:
             if reconciled(dispatch.path_pair_id) and covered(key) is True and verified(key) is True:
                 proven.add(key)

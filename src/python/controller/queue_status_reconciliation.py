@@ -55,6 +55,18 @@ class QueueStatusPoll(NamedTuple):
         return cls(operational, membership)
 
 
+def idle_named_pairs(
+        raw: Sequence[TransferStatus], shown: Sequence[TransferStatus], configured: Mapping[str, object],
+) -> frozenset[str]:
+    """Only an intact listing of known pairs can establish a disjoint scope."""
+    if not raw or len(raw) != len(shown) or any(a is not b for a, b in zip(raw, shown)):
+        return frozenset()
+    busy = {row.path_pair_id for row in raw}
+    if not all(pair and pair in configured for pair in busy):
+        return frozenset()
+    return frozenset(pair for pair in configured if pair and pair not in busy)
+
+
 class QueueDisposition(Enum):
     QUEUED = ("queued", "pending", None)
     RUNNING_UNPROVEN = ("ambiguous", "pending", "running_identity_unproven")
@@ -184,8 +196,13 @@ class QueueStatusReconciler:
                     filtered=isinstance(filtered_status_file_ids, set) and file_id in filtered_status_file_ids,
                 ))
 
+        idle_pairs = frozenset[str]()
+        if (idle_completion_proven_file_ids and isinstance(statuses, list) and statuses and diagnostic_statuses
+                and not filtered_status_file_ids and self.operations.status_future is None and complete_membership()):
+            idle_pairs = idle_named_pairs(diagnostic_statuses, statuses, self.path_pairs)
         for settled in pending.reconcile_status(
                 poll, self.operations.operations(), idle_completion_proven_file_ids, recovering=recovery_owners,
+                idle_pairs=idle_pairs,
                 final_folder_proven=verify_final_folder if retired_final_folder_file_ids is not None else None,
                 record_membership=record_membership,
         ):
