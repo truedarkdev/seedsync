@@ -108,7 +108,6 @@ class CommandDrain(Generic[_FolderLaunch]):
     def bind_target(
         self, command: Command, children: ChildResumeOwner,
         pending: QueueDispatchRegistry, *, logger: Logger | None = None,
-        work_lock: tuple[int | None, int | None] = (None, None),
     ) -> tuple[ModelFile | None, _Failure | None]:
         """Bind the current target before revoking any overlapping resume custody."""
         startup_queue = command.action is Command.Action.QUEUE and command.origin == "startup_recovery"
@@ -118,7 +117,7 @@ class CommandDrain(Generic[_FolderLaunch]):
         try:
             timing = None
             with suppress(Exception):
-                timing = command_trace.dequeue(command, *work_lock)
+                timing = command_trace.dequeue(command, None, None)
             if logger is not None:
                 with suppress(Exception):
                     logger.info("Received command {} for file {}".format(str(command.action), command.filename))
@@ -174,7 +173,6 @@ class CommandDrain(Generic[_FolderLaunch]):
             reject: Callable[[Command, str, int, ModelFile | None], None], retry_ready: Callable[[Command], bool],
             refreshing: bool, read_runtime_error: Callable[[], str | None],
             record: CommandRecorder, record_ingress: Callable[[object, str], None], logger: Logger | None = None,
-            work_lock: tuple[int | None, int | None] = (None, None),
     ) -> Iterator[SelectedCommand]:
         """Claim and reserve each current selection before yielding its action to dispatch."""
         def reject_start(command: Command) -> None:
@@ -195,7 +193,7 @@ class CommandDrain(Generic[_FolderLaunch]):
                 # Optional ingress tracing must not interfere with target binding.
                 with suppress(BaseException):
                     record_ingress(getattr(command, "queue_ingress_token", None), "dequeued")
-            file, failure = self.bind_target(command, children, pending, logger=logger, work_lock=work_lock)
+            file, failure = self.bind_target(command, children, pending, logger=logger)
             if failure is not None:
                 reject(command, *failure, file)
                 continue
@@ -466,7 +464,7 @@ class CommandTurn(Generic[_FolderLaunch]):
     record: CommandRecorder
 
     def execute(
-            self, deliveries: list[Callable[[], None]], work_lock: tuple[int | None, int | None], *,
+            self, deliveries: list[Callable[[], None]], *,
             runtime_error: Callable[[], str | None], retire_startup: Callable[[str], None],
             resume_folders: ResumeFolderWrites, reconcile_pending: Callable[[], None],
             retry_ready: Callable[[Command], bool], resume_retries: Callable[[], Iterable[Command]],
@@ -499,7 +497,7 @@ class CommandTurn(Generic[_FolderLaunch]):
             for selected in drain.selections(
                     self.children, self.pending, retries, reject=reject, retry_ready=retry_ready,
                     refreshing=refreshing, read_runtime_error=runtime_error, record=self.record,
-                    record_ingress=record_ingress, logger=queues.logger, work_lock=work_lock,
+                    record_ingress=record_ingress, logger=queues.logger,
             ):
                 drain.cancel_selected_retry(selected, supersede_copy)
                 dispatch(selected, drain, retries, reject)

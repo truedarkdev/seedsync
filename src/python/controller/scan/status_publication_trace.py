@@ -114,8 +114,8 @@ class _StatusRow:
         self.rel = "s" if model_id == self.file_id else "f" if model_id == fallback_id else "d"
 
 
-def _published_status_rows(controller, authority, builder, rows):
-    """Keep immutable model snapshots and release the lock before tracing."""
+def _published_status_rows(controller: object, authority: Mapping[str, object], builder, rows):
+    """Collect immutable model references before emitting optional observations."""
     local_reader = getattr(builder, "get_local_source_root", None)
     remote_reader = getattr(builder, "get_remote_source_root", None)
     published = []
@@ -123,18 +123,18 @@ def _published_status_rows(controller, authority, builder, rows):
     if not (rows and callable(local_reader) and callable(remote_reader)):
         return published, epoch
     try:
-        with matching_scan_publication(controller, authority, require_publication_id=True) as model:
-            model_reader = getattr(model, "published_file", None)
-            if callable(model_reader):
-                for row in rows:
-                    try:
-                        model_file, fallback_id = row.read_model(local_reader, remote_reader, model_reader)
-                        if model_file is not None:
-                            published.append((row, model_file, fallback_id))
-                    except Exception:
-                        continue
-                if published:
-                    epoch = getattr(controller, "_Controller__progress_publication_epoch", None)
+        model = matching_scan_publication(controller, authority, require_publication_id=True)
+        model_reader = getattr(model, "published_file", None)
+        if callable(model_reader):
+            for row in rows:
+                try:
+                    model_file, fallback_id = row.read_model(local_reader, remote_reader, model_reader)
+                    if model_file is not None:
+                        published.append((row, model_file, fallback_id))
+                except Exception:
+                    continue
+            if published:
+                epoch = getattr(controller, "_Controller__progress_publication_epoch", None)
     except Exception:
         pass
     return published, epoch
@@ -165,7 +165,7 @@ class StatusPublication:
     status_healthy: bool | None = None
     poll_correlation: str | None = None
 
-    def record(self, emitter, controller, authority: Mapping[str, object], builder) -> None:
+    def record(self, emitter, controller: object, authority: Mapping[str, object], builder) -> None:
         """Observe two raw and two consumed rows from a settled publication."""
         if self.raw_statuses is None and self.filtered_statuses is None and self.consumed_statuses is None:
             return

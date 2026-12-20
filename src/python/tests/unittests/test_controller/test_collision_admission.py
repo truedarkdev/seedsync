@@ -1,4 +1,3 @@
-from threading import RLock
 from unittest.mock import Mock
 
 import pytest
@@ -24,7 +23,7 @@ def test_cached_rebuild_and_candidate_placement_check_their_own_authority(trace_
                             LftpStatusObservation("healthy", []))
     decision = CollisionAdmission({key} if held == "busy" else set(), {key: 3 if held == "limit" else 0},
                                   3, lambda *_: held == "stopped", poll, True, True, trace)
-    assert decision.needs_rebuild(lambda: {key}, model, RLock()) == (held in {"eligible", "comparison", "peer"})
+    assert decision.needs_rebuild(lambda: {key}, model) == (held in {"eligible", "comparison", "peer"})
     parked = []
     decision.park(model, {key}, {key, "unknown"}, selected=lambda _: held != "peer",
                   comparing=lambda *_: held == "comparison", apply=parked.append)

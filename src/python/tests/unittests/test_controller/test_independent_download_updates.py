@@ -334,7 +334,7 @@ def test_synchronous_poll_started_before_a_settings_change_cannot_publish_its_re
         assert controller._get_lftp_status_snapshot() == (fresh, True)
 
 
-def test_initial_and_steady_progress_do_not_acquire_reader_or_command_locks(tmp_path):
+def test_initial_and_steady_progress_avoid_all_shared_data_locks(tmp_path):
     with _downloads(tmp_path) as controller:
         pairs = ("one", "two")
         ids = [ModelFile.build_file_id("peer", pair) for pair in pairs]
@@ -356,7 +356,7 @@ def test_initial_and_steady_progress_do_not_acquire_reader_or_command_locks(tmp_
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             with (controller._Controller__model_lock, controller._Controller__persist.state_transaction(),
-                  controller._Controller__command_flow_lock):
+                  controller._Controller__command_flow_lock, controller._Controller__work_state_lock):
                 for step in (5, 10, 20, 30, 40):
                     pool.submit(advance, step).result(timeout=1)
 
@@ -379,7 +379,8 @@ def test_queue_and_stop_share_one_scan_decision_without_reserving_the_model(tmp_
             controller._Controller__process_commands()
             return responses
 
-        with ThreadPoolExecutor(max_workers=1) as pool, controller._Controller__model_lock:
+        with (ThreadPoolExecutor(max_workers=1) as pool, controller._Controller__model_lock,
+              controller._Controller__work_state_lock, controller._Controller__persist.state_transaction()):
             for target in (key, other):
                 assert pool.submit(command, Controller.Command.Action.QUEUE, target).result(timeout=1) == ["ok"]
             assert pool.submit(command, Controller.Command.Action.STOP, key).result(timeout=1) == ["ok"]

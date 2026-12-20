@@ -15091,10 +15091,13 @@ class TestController(unittest.TestCase):
             self.assertTrue(work_lock_held.wait(timeout=1))
             drain_thread = threading.Thread(target=self.controller._Controller__process_commands)
             drain_thread.start()
-            time.sleep(0.02)
-            work_lock_release.set()
-            holder_thread.join(timeout=2)
-            drain_thread.join(timeout=2)
+            try:
+                drain_thread.join(timeout=1)
+                self.assertFalse(drain_thread.is_alive())
+                self.assertTrue(holder_thread.is_alive())
+            finally:
+                work_lock_release.set()
+                holder_thread.join(timeout=2)
             self._run_command_cleanup()
             handler_thread.join(timeout=2)
             self.assertFalse(holder_thread.is_alive())
@@ -15125,10 +15128,8 @@ class TestController(unittest.TestCase):
         self.assertLessEqual(timing[0]["flow_lock_attempt_ns"], timing[0]["flow_lock_acquired_ns"])
         self.assertLessEqual(timing[0]["flow_lock_acquired_ns"], timing[0]["queue_put_ns"])
         self.assertLessEqual(timing[0]["queue_put_ns"], timing[0]["admission_complete_ns"])
-        self.assertLessEqual(timing[1]["work_lock_attempt_ns"], timing[1]["work_lock_acquired_ns"])
-        self.assertGreaterEqual(
-            timing[1]["work_lock_acquired_ns"] - timing[1]["work_lock_attempt_ns"], 10_000_000,
-        )
+        self.assertIsNone(timing[1]["work_lock_attempt_ns"])
+        self.assertIsNone(timing[1]["work_lock_acquired_ns"])
         self.assertLessEqual(timing[1]["queue_get_ns"], timing[1]["model_resolved_ns"])
         previous_record = timing[1]["previous_record_timing"]
         self.assertEqual("command_queued", previous_record[0])

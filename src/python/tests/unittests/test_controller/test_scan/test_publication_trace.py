@@ -1,6 +1,5 @@
 """Scan publication diagnostics use bounded reads of the settled state."""
 
-from contextlib import contextmanager
 from datetime import datetime
 from threading import Lock
 from types import SimpleNamespace
@@ -62,7 +61,7 @@ class _StatusPrefix(list):
             yield item
 
 
-def test_status_publication_keeps_model_reads_and_numeric_emission_in_distinct_lock_scopes(monkeypatch):
+def test_status_publication_reads_and_emits_without_the_model_lock(monkeypatch):
     model_lock = Lock()
     publication = {"publication_id": 2, "model_version": 7}
     file_id = ModelFile.build_file_id("root", "pair")
@@ -77,7 +76,7 @@ def test_status_publication_keeps_model_reads_and_numeric_emission_in_distinct_l
     numeric = []
 
     def read_model(key):
-        assert model_lock.locked()
+        assert not model_lock.locked()
         assert key == file_id
         return model_file
 
@@ -122,18 +121,20 @@ def test_status_publication_keeps_model_reads_and_numeric_emission_in_distinct_l
     assert details["sz"] == "p" * 12
 
 
-def test_status_publication_rechecks_authority_identity_under_model_lock():
+def test_status_publication_rechecks_authority_identity_across_a_version_read():
     publication = {"publication_id": 2, "model_version": 7}
-    model = SimpleNamespace(version=7, published_file=Mock())
-    controller = SimpleNamespace(_Controller__model=model, _Controller__scan_authority_snapshot=dict(publication))
+    controller = SimpleNamespace(_Controller__scan_authority_snapshot=dict(publication))
 
-    @contextmanager
-    def overlapping_publication():
-        # A newer identity can be published without changing the model version.
-        controller.scan_authority.snapshot = dict(publication, publication_id=3)
-        yield
+    class OverlappingPublication:
+        published_file = Mock()
 
-    controller._Controller__model_lock = overlapping_publication()
+        @property
+        def version(self):
+            # A newer identity can arrive without a model version change.
+            controller._Controller__scan_authority_snapshot = dict(publication, publication_id=3)
+            return 7
+
+    model = controller._Controller__model = OverlappingPublication()
     emitter = SimpleNamespace(record=Mock())
     builder = SimpleNamespace(get_local_source_root=Mock(), get_remote_source_root=Mock())
     status = SimpleNamespace(name="root", path_pair_id=None, file_id=ModelFile.build_file_id("root", None))

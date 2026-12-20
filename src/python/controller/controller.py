@@ -2102,12 +2102,8 @@ class Controller:
         )
 
     def __process_commands(self, terminal_deliveries: list[Callable[[], None]] | None = None):
-        """Fence every dequeued command until this drain has finished."""
-        work_lock_attempt_ns = command_trace.now_ns()
-        # The relocation barrier sees either a parked owner or the completed
-        # drain, including its reservation cleanup.
-        with terminal_replies(self.logger, terminal_deliveries) as deliveries, self.__work_state_lock:
-            work_lock_acquired_ns = command_trace.now_ns()
+        """Complete the current drain before resolving foreign ownership requests."""
+        with terminal_replies(self.logger, terminal_deliveries) as deliveries:
             drain = CommandDrain(self.__command_queue, self.__command_flow_lock,
                                  self.__command_processes.admissions, self._auxiliary.starts,
                                  self.command_targets.resolve, lambda: self.__model.structure_generation,
@@ -2119,7 +2115,7 @@ class Controller:
             census_current = self._retry_execution().census_current
             CommandTurn(drain, writes.retries, self.__pending_queues, self.__child_resumes,
                         retry, self.events.command).execute(
-                deliveries, (work_lock_attempt_ns, work_lock_acquired_ns),
+                deliveries,
                 runtime_error=lambda: self.path_runtime.error, retire_startup=self._folder_resume().clear_presentation,
                 resume_folders=partial(
                     writes.resume,

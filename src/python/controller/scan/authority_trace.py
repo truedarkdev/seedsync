@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import math
 import time
 from itertools import islice
 from logging import Logger
-from typing import TYPE_CHECKING, Callable, Iterator, Mapping, NamedTuple
+from typing import TYPE_CHECKING, Callable, Mapping, NamedTuple
 
 from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
 from model import ModelFile
@@ -96,13 +95,11 @@ def record_scan_join(emitter: object, message: str, details: dict[str, object], 
     )
 
 
-@contextmanager
 def matching_scan_publication(
         controller: object, authority: Mapping[str, object], *, require_publication_id: bool = False,
-) -> Iterator[object | None]:
-    """Lease the model for bounded reads of the specified settled publication."""
+) -> object | None:
+    """Join a controller-thread observation only to its exact committed revision."""
     model = getattr(controller, "_Controller__model", None)
-    lock = getattr(controller, "_Controller__model_lock", None)
     publication_id = authority.get("publication_id")
     expected_version = authority.get("model_version")
 
@@ -113,15 +110,14 @@ def matching_scan_publication(
         current_id = snapshot.get("publication_id")
         return (not require_publication_id or type(current_id) is int) and current_id == publication_id
 
-    if model is None or lock is None or type(expected_version) is not int or (
+    if model is None or type(expected_version) is not int or (
             require_publication_id and (type(publication_id) is not int or publication_id < 0)
     ) or not snapshot_matches():
-        yield None
-        return
-    with lock:
-        matches = (snapshot_matches() and getattr(controller, "_Controller__model", None) is model
-                   and getattr(model, "version", None) == expected_version)
-        yield model if matches else None
+        return None
+    if (getattr(model, "version", None) != expected_version or not snapshot_matches()
+            or getattr(controller, "_Controller__model", None) is not model):
+        return None
+    return model
 
 
 class RemoteRootJoin(NamedTuple):

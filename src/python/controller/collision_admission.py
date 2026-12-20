@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Set
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import ContextManager
 
 from model import Model, ModelError, ModelFile
 
@@ -66,7 +65,7 @@ class CollisionAdmission:
             return True
         return False
 
-    def needs_rebuild(self, discover: Callable[[], Iterable[str]], model: Model, lock: ContextManager) -> bool:
+    def needs_rebuild(self, discover: Callable[[], Iterable[str]], model: Model) -> bool:
         if not self.poll.fresh_healthy:
             if self._observing():
                 with suppress(Exception):
@@ -79,8 +78,7 @@ class CollisionAdmission:
             if not self._eligible(key, candidate=False):
                 continue
             try:
-                with lock:
-                    file = model.get_file(key)
+                file = model.get_file(key)
             except ModelError:
                 self._record(key, False, "skip_model_missing")
                 continue

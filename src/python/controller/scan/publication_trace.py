@@ -146,21 +146,21 @@ def _record_pairs(emitter, controller, local_scan, remote_scan, authority, effec
     return correlations
 
 
-def _model_root_codes(controller, authority, roots):
+def _model_root_codes(controller: object, authority: Mapping[str, object], roots):
     codes = {}
     try:
-        with matching_scan_publication(controller, authority) as model:
-            if model is not None:
-                for row in roots:
-                    try:
-                        root = model.get_file(row.model_file_id)
-                        remote_present = getattr(root, "remote_present", None)
-                        if type(remote_present) is bool:
-                            codes[row.key] = "r" if remote_present else "l"
-                    except (KeyError, ModelError):
-                        codes[row.key] = "m"
-                    except Exception:
-                        continue
+        model = matching_scan_publication(controller, authority)
+        if model is not None:
+            for row in roots:
+                try:
+                    root = model.get_file(row.model_file_id)
+                    remote_present = getattr(root, "remote_present", None)
+                    if type(remote_present) is bool:
+                        codes[row.key] = "r" if remote_present else "l"
+                except (KeyError, ModelError):
+                    codes[row.key] = "m"
+                except Exception:
+                    continue
     except Exception:
         pass
     return codes
@@ -182,7 +182,7 @@ class ScanPublicationTrace:
         self._emitter = emitter
 
     def record(
-            self, controller, local_scan, remote_scan, authority: Mapping[str, object], *,
+            self, controller: object, local_scan, remote_scan, authority: Mapping[str, object], *,
             effective_local_reconciled_ids=None, builder_unknown_local_ids=None,
             remote_scoped_snapshot=None, remote_filtered_snapshot=None,
             progressive_delta_keys=None, reconciled_remote_roots=None, model_builder=None,

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, nullcontext, suppress
+from contextlib import ExitStack, suppress
 
 import json
 import time
@@ -57,7 +57,7 @@ from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry
 from .pending_completion import PendingCompletions
 from .stage_publication import request_final_move_scan
 from .active_progress_trace import ActiveProgressTrace
-from .measured_lock import DurationSpan as _ModelUpdateDurationSpan, MeasuredLock
+from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .transfer_progress_publication import (
     ProgressAuthority, ProgressPoll, ProgressPublication, healthy_mirror_sources,
 )
@@ -1156,23 +1156,16 @@ class ModelUpdater:
         set_publication_callback = getattr(controller._Controller__model, "set_version_publication_callback", None)
         if callable(set_publication_callback):
             set_publication_callback(None)
-        work_state_lock = getattr(controller, "_Controller__work_state_lock", None)
-        # Relocation must observe a consistent scan/status transition.
-        guard = None if work_state_lock is None else MeasuredLock(
-            work_state_lock, diagnostics,
-            partial(_ModelFinalizationBreadcrumbSpan, controller, correlation=lineage_cycle_correlation),
-            work=True, correlation_at_release=lambda: getattr(getattr(controller, "_poll_trace", None), "correlation", None),
-        )
+        # The controller is the sole writer. Storage workers request decisions
+        # at turn boundaries and readers retain complete published snapshots.
         try:
-            with guard if guard is not None else nullcontext():
-                build_triggered = self._update_once(child_trace=child_trace)
-                update_succeeded = True
+            build_triggered = self._update_once(child_trace=child_trace)
+            update_succeeded = True
         finally:
             self._checkpoint_ownership.finish(update_succeeded)
-            if guard is None or guard.released:
-                with suppress(Exception):
-                    self.__active_progress_trace.flush()
-                child_trace.flush()
+            with suppress(Exception):
+                self.__active_progress_trace.flush()
+            child_trace.flush()
             # Keep the no-rebuild case observable and finish only after all
             # model listeners have seen the applied diff.
             try:
@@ -1864,7 +1857,7 @@ class ModelUpdater:
         )
         if collisions.needs_rebuild(
             lambda: model_builder.get_terminalizable_staging_collision_file_ids(),
-            model, controller._Controller__model_lock,
+            model,
         ):
             _request_model_rebuild(model_builder, diagnostics, MODEL_REBUILD_REASON_TERMINALIZABLE_COLLISION)
 
