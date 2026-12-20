@@ -20,6 +20,7 @@ from common.redaction import redact_sensitive_text
 from model.transfer import TransferExit, TransferJob, TransferKind, TransferPoll, TransferStatus
 
 from .destination_progress import DestinationProgress, Measurement, measure
+from .rclone_output import TransferOutput
 
 
 class RcloneTransferError(AppError):
@@ -52,7 +53,8 @@ class _RcloneJob:
     exclude_patterns: Iterable[str]
     exact_exclude_paths: Iterable[ExactPathExclusion]
     excluded_paths: frozenset[str]
-    process: Optional[subprocess.Popen[str]] = None
+    process: Optional[subprocess.Popen[bytes]] = None
+    output: TransferOutput = field(default_factory=TransferOutput)
     cancel_requested: bool = False
     progress: DestinationProgress = field(default_factory=DestinationProgress)
 
@@ -385,9 +387,9 @@ class RcloneTransferBackend:
                     job.process = subprocess.Popen(
                         self.__build_command(job),
                         stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
+                        stderr=subprocess.STDOUT,
                     )
+                    job.output.start(job.process)
                 except (OSError, ValueError) as exc:
                     message = (self._MISSING_EXECUTABLE_MESSAGE if isinstance(exc, FileNotFoundError)
                                else "rclone could not start the transfer")
@@ -405,14 +407,13 @@ class RcloneTransferBackend:
         if process is None:
             return job.terminal("failed")
         try:
-            stdout, stderr = process.communicate()
             if job.cancel_requested:
                 return job.terminal("cancelled")
             if process.returncode == 0:
                 if job.destination_path != job.final_destination_path:
                     os.replace(job.destination_path, job.final_destination_path)
                 return job.terminal("succeeded")
-            self.__pending_error = self.__sanitize_error_output(stderr.strip() or stdout.strip() or "rclone transfer failed")
+            self.__pending_error = self.__sanitize_error_output(job.output.error())
         except (OSError, ValueError):
             self.__pending_error = "rclone could not finalize the transfer"
         return job.terminal("failed")
@@ -423,7 +424,8 @@ class RcloneTransferBackend:
             if process is not None:
                 if force and process.poll() is None:
                     process.kill()
-                if process.poll() is None:
+                    process.wait()
+                if process.poll() is None or (not job.cancel_requested and not job.output.finished):
                     continue
             self.__exits.append(self.__finished(job))
             self.__running_jobs.pop(job.job_id)

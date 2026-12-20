@@ -2,6 +2,7 @@
 
 import os
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
 from threading import Event
 import tempfile
@@ -11,17 +12,16 @@ from unittest.mock import patch
 from model.transfer import TransferJob, TransferKind
 from transfer.destination_progress import measure
 from transfer.rclone_backend import RcloneTransferBackend, RcloneTransferError
+from transfer.rclone_output import TransferOutput
 from common.exclude_patterns import ExactPathExclusion
 
 
 class _FakePopen:
     instances = []
 
-    def __init__(self, command, stdout=None, stderr=None, text=None):
+    def __init__(self, command, stdout=None, stderr=None, *, output=b""):
         self.command = command
-        self.stdout = stdout
-        self.stderr = stderr
-        self.text = text
+        self.stdout = BytesIO(output)
         self._returncode = None
         self.terminated = False
         self.killed = False
@@ -33,9 +33,6 @@ class _FakePopen:
     @property
     def returncode(self):
         return self._returncode
-
-    def communicate(self):
-        return ("", "")
 
     def terminate(self):
         self.terminated = True
@@ -173,6 +170,9 @@ class TestRcloneTransferBackend(unittest.TestCase):
 
     def setUp(self):
         _FakePopen.instances = []
+        # These process doubles have all output ready before the first poll.
+        # The subprocess tests exercise asynchronous pipe ownership.
+        self.enterContext(patch.object(TransferOutput, "start", lambda reader, process: reader._drain(process.stdout)))
 
     @patch("transfer.rclone_backend.shutil.which", return_value="rclone")
     @patch("transfer.rclone_backend.subprocess.run", return_value=_CompletedProcess())
@@ -401,11 +401,10 @@ class TestRcloneTransferBackend(unittest.TestCase):
             )
             backend.set_base_remote_dir_path("/remote")
             backend.set_base_local_dir_path(temp_dir)
+            output = f"config file {backend._RcloneTransferBackend__config_path} failed".encode()
+            _mock_popen.side_effect = lambda *a, **kw: _FakePopen(*a, **kw, output=output)
             backend.queue("movie.mkv", False)
-
-            process = _FakePopen.instances[0]
-            process._returncode = 1
-            process.communicate = lambda: ("", "config file {} failed".format(backend._RcloneTransferBackend__config_path))
+            _FakePopen.instances[0]._returncode = 1
 
             backend.status()
             with self.assertRaises(RcloneTransferError) as error:
