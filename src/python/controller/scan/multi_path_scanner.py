@@ -80,6 +80,10 @@ class MultiPathLocalScanner(IScanner):
     def bind_schedule(self, schedule: ScanSchedule) -> None:
         self.__schedule = schedule
         self.__standalone = False
+        for scanner in self.__scanners:
+            bind = getattr(scanner, "bind_schedule", None)
+            if callable(bind):
+                bind(schedule)
 
     @overrides(IScanner)
     def scanned_path_pair_ids(self) -> set[str | None]:

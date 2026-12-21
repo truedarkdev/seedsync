@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import List, Optional
 
 from .contract import IScanner, ScannerError, ScanProgressCallback
+from .schedule import ScanSchedule
 from common import overrides, Localization, Constants
 from common.breadcrumb_trace import opaque_trace_correlation
 from common.performance_diagnostics import (
@@ -70,6 +71,7 @@ class LocalScanner(IScanner):
         self.__path_pair_id = path_pair_id
         self.__path_pair_name = path_pair_name
         self.__progress_callback: Optional[ScanProgressCallback] = None
+        self.__schedule: ScanSchedule | None = None
         self.__performance_diagnostics = performance_diagnostics
         self.__breadcrumb_trace: object = None
         self.__terminal_manifest: dict[str, dict[str, object]] = {}
@@ -178,6 +180,9 @@ class LocalScanner(IScanner):
                 else {"state": "not_visited"}
         except Exception:
             return {"state": "lineage_unavailable"}
+
+    def bind_schedule(self, schedule: ScanSchedule) -> None:
+        self.__schedule = schedule
 
     def set_breadcrumb_trace(self, breadcrumb_trace: object) -> None:
         """Forward the worker-local emitter to all owned system scanners."""
@@ -431,6 +436,15 @@ class LocalScanner(IScanner):
         finally:
             finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
 
+    @staticmethod
+    def __manifest_order(names: list[str], results: dict[str, SystemFile]) -> list[SystemFile]:
+        return [results[name] for name in names if name in results]
+
+    def __visit_order(self, names: list[str]) -> list[str]:
+        if self.__schedule is None:
+            return names
+        return self.__schedule.visit_order(self.__path_pair_id, names)
+
     def __scan_progressively(self) -> List[SystemFile]:
         """Publish a manifest and bounded top-level root batches.
 
@@ -504,7 +518,7 @@ class LocalScanner(IScanner):
                             lossy_root_names.add(decoded_name)
             finally:
                 finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
-            aggregate_results: List[SystemFile] = []
+            aggregate_results: dict[str, SystemFile] = {}
             progress_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION)
             try:
                 self.__progress_callback([], self.__path_pair_id, self.__path_pair_name, set(all_names), False)
@@ -525,7 +539,7 @@ class LocalScanner(IScanner):
                     pass
                 return outcome == "absent"
 
-            for root_name in all_names:
+            for root_name in self.__visit_order(all_names):
                 diagnostic_root_active = bool(capture_manifest and root_name == parts[1])
                 # Root-specific freshness precedes both Final and Staging reads.
                 root_observed_at = datetime.now()
@@ -683,7 +697,7 @@ class LocalScanner(IScanner):
                         result.name_lossy = True
                     aggregation_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION)
                     try:
-                        aggregate_results.append(result)
+                        aggregate_results[root_name] = result
                     finally:
                         finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
                     regular_observation = None
@@ -741,7 +755,10 @@ class LocalScanner(IScanner):
                 self.__progress_callback([], self.__path_pair_id, self.__path_pair_name, None, True)
             finally:
                 finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION, progress_started)
-            return aggregate_results
+            # The progressive stream can deliver a completion early. Retain
+            # original raw-name ordering for the complete scan, including
+            # distinct spellings that decode to the same display name.
+            return self.__manifest_order(all_names, aggregate_results)
         except SystemScannerError as error:
             finish_selected_failure("system_scanner_error")
             self.logger.exception("Caught SystemScannerError")

@@ -141,3 +141,45 @@ def test_terminal_observation_cannot_delay_result_handoff(fail):
         worker.join(2)
         process.close_queues()
     assert not worker.is_alive()
+
+
+def test_retired_root_hints_follow_the_scan_covering_their_pair():
+    schedule = ScanSchedule()
+    names = ["a", "b", "c"]
+    assert schedule.request("one", first=("c", "../outside")) == "queued"
+    assert schedule.request("two", first=("b",)) == "queued"
+    assert schedule.request(None) == "full_replaced"
+    assert schedule.prioritize("one", None, successor=True) == "queued"
+    assert schedule.take() == ({"one"}, True)
+    assert schedule.visit_order("one", names) == ["c", "a", "b"]
+    assert schedule.visit_order("two", names) == names
+
+    # Later requests cannot rewrite a visit already in progress.
+    assert schedule.request("one", first=("b",)) == "coalesced_full"
+    assert schedule.visit_order("one", names) == ["c", "a", "b"]
+    assert schedule.take() == (None, False)
+    assert schedule.visit_order("one", names) == ["b", "a", "c"]
+    assert schedule.visit_order("two", names) == ["b", "a", "c"]
+    assert schedule.visit_order("other", names) == names
+    assert schedule.take() == (None, False)
+    assert schedule.visit_order("one", names) == ["a", "b", "c"]
+
+
+def test_completion_preference_preserves_manifest_membership_and_final_order(tmp_path):
+    from controller.scan.local_scanner import LocalScanner
+
+    for name in ("a", "b", "c", "d"):
+        (tmp_path / name).write_bytes(b"data")
+    schedule = ScanSchedule()
+    schedule.request(None, first=("d", "c/absent", "missing"))
+    schedule.request(None, first=("b",))
+    schedule.take()
+    scanner = LocalScanner(str(tmp_path), use_temp_file=False)
+    scanner.bind_schedule(schedule)
+    progress = []
+    scanner.set_progress_callback(lambda files, *args: progress.append(([f.name for f in files], *args[:4])))
+    result = scanner.scan()
+    assert progress[0][3] == {"a", "b", "c", "d"}
+    assert [names for names, *_ in progress[1:-1]] == [["b"], ["d"], ["a"], ["c"]]
+    assert progress[-1][4] is True
+    assert [file.name for file in result] == ["a", "b", "c", "d"]

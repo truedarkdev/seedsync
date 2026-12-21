@@ -1017,7 +1017,8 @@ class ScannerProcess:
                 break
         return results
 
-    def force_scan(self, path_pair_id: Optional[str] = None, *, caller: str = "unspecified") -> None:
+    def force_scan(self, path_pair_id: Optional[str] = None, *, caller: str = "unspecified",
+                   first: tuple[str, ...] = ()) -> None:
         """Force process to wake and do an immediate scan"""
         target_queue = self.__scan_target_queue
         assert target_queue is not None
@@ -1032,7 +1033,7 @@ class ScannerProcess:
                 requested_generation = self.__scan_generation
             except Exception:
                 trace_enabled = False
-        decision = target_queue.request(path_pair_id)
+        decision = target_queue.request(path_pair_id, first=first)
         assert self.__wake_event is not None
         self.__wake_event.set()
         if trace_enabled:

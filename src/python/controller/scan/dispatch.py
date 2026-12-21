@@ -1,4 +1,4 @@
-"""Paired scanner dispatch for operator and browser requests."""
+"""Scanner dispatch for transfer retirement, operator and browser requests."""
 
 from __future__ import annotations
 
@@ -6,7 +6,26 @@ import os
 from collections.abc import Collection
 from contextlib import suppress
 
-from .scanner_process import bind_force_scan, force_scan_with_caller
+from .scanner_process import ScannerProcess, bind_force_scan, force_scan_with_caller
+
+
+def scan_retired_roots(local: object, retired: Collection[tuple[str, str | None, str | None]]) -> None:
+    """Refresh each affected pair, visiting just-finished roots first."""
+    by_pair: dict[str | None, list[str]] = {}
+    for path, pair, _ in retired:
+        by_pair.setdefault(pair, []).append(path.partition("/")[0])
+    if None in by_pair:
+        # A legacy, unscoped request always retains full scan coverage.
+        targets = [None]
+    else:
+        targets = sorted(pair for pair in by_pair if pair is not None)
+    for pair in targets:
+        if type(local) is ScannerProcess:
+            local.force_scan(pair, caller="transfer_retirement", first=tuple(by_pair[pair]))
+        elif pair is None:
+            force_scan_with_caller(local, caller="transfer_retirement")
+        else:
+            force_scan_with_caller(local, pair, caller="transfer_retirement")
 
 
 def _generation(scanner: object) -> int | None:

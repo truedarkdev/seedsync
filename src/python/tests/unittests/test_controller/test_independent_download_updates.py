@@ -584,3 +584,56 @@ def test_active_scanner_keeps_a_retired_mirror_visible_until_its_local_scan(tmp_
         assert key not in controller._pending_completions
         assert (final / "peer" / "payload.bin").read_bytes() == remote.read_bytes()
         assert not payload.exists()
+
+
+@pytest.mark.parametrize("location", ["stage", "final"])
+def test_verify_finished_folder_before_a_slow_sibling_in_the_same_pair(tmp_path, location):
+    from system import SystemScanner
+
+    with _downloads(tmp_path) as controller:
+        key = ModelFile.build_file_id("peer", "one")
+        queued = _submit(controller, Controller.Command.Action.QUEUE, key)
+        _drive(controller, lambda: queued)
+        assert queued == ["ok"]
+        model = controller._Controller__model
+
+        def poll(rows):
+            controller._lftp_status.next_poll_at = None
+            controller._Controller__lftp.status.return_value = rows
+            controller.runtime_turn.run()
+
+        poll([_status(1, "one", 90)])
+        assert model.get_file(key).state == ModelFile.State.DOWNLOADING
+        (tmp_path / "one" / location / "a-large-folder").mkdir()
+        stage = tmp_path / "one" / "stage" / "peer"
+        stage.mkdir()
+        source = tmp_path / "one" / "remote" / "peer" / "payload.bin"
+        payload = stage / "payload.bin"
+        payload.write_bytes(source.read_bytes())
+        os.utime(payload, ns=(source.stat().st_mtime_ns,) * 2)
+        poll([])
+        assert key in controller._pending_completions
+
+        entered, release = Event(), Event()
+        scan_one = SystemScanner.scan_single_if_present
+
+        def hold(scanner, name):
+            if name == "a-large-folder":
+                entered.set()
+                assert release.wait(5)
+            return scan_one(scanner, name)
+
+        with patch.object(SystemScanner, "scan_single_if_present", hold), ThreadPoolExecutor(1) as pool:
+            worker = pool.submit(controller._Controller__local_scan_process.run_loop)
+            try:
+                assert entered.wait(1), worker.exception(0)
+                _drive(controller, lambda: model.get_file(key).state == ModelFile.State.DOWNLOADED)
+                assert not worker.done()
+                assert key not in controller._pending_completions
+                assert (tmp_path / "one" / "final" / "peer" / "payload.bin").read_bytes() == source.read_bytes()
+                assert not payload.exists()
+            finally:
+                release.set()
+            worker.result(timeout=2)
+        controller.runtime_turn.run()
+        assert model.get_file(key).state == ModelFile.State.DOWNLOADED

@@ -33,9 +33,13 @@ class ScanSchedule:
         self.mutex = Lock()
         self.queue: dict[str | None, None] = {}
         self._priority: set[str] = set()
+        self._waiting_roots: dict[str | None, set[str]] = {}
+        self._first_roots: dict[str | None, set[str]] = {}
 
-    def request(self, pair: str | None) -> str:
+    def request(self, pair: str | None, *, first: tuple[str, ...] = ()) -> str:
         with self.mutex:
+            if first:
+                self._waiting_roots.setdefault(pair, set()).update(first)
             if None in self.queue:
                 return "coalesced_full"
             if pair in self.queue:
@@ -62,8 +66,18 @@ class ScanSchedule:
             if priority:
                 for pair in priority:
                     self.queue.pop(pair, None)
-                return priority, True
-            return self._take_ordinary(), False
+            targets = priority or self._take_ordinary()
+            # Detach each preference with the scan that actually covers it.
+            # A request arriving mid-scan belongs to the next generation.
+            pairs = targets if targets is not None else set(self._waiting_roots)
+            self._first_roots = {pair: self._waiting_roots.pop(pair) for pair in pairs
+                                 if pair in self._waiting_roots}
+            return targets, bool(priority)
+
+    def visit_order(self, pair: str | None, names: list[str]) -> list[str]:
+        """Only reorder names in the manifest. A hint can never supply a path."""
+        first = self._first_roots.get(pair)
+        return sorted(names, key=lambda name: name not in first) if first else names
 
     def _take_priority(self) -> set[str]:
         pairs, self._priority = self._priority, set()

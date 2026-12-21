@@ -85,6 +85,7 @@ from .completion_gate import CompletionGate, CompletionPoll
 from .checkpoint_ownership import CheckpointOwnership, CheckpointScope
 from .scan import ScannerProcess, ScannerResult
 from .scan.authority import ScanToken
+from .scan.dispatch import scan_retired_roots
 from .scan.intake import (
     ActiveScanAdmission, adopt_active_scan,
     current_pair_scan_cohort, scan_session_token,
@@ -1024,7 +1025,6 @@ class ModelUpdater:
             record_decision(entry, RetirementOutcome.STOPPED)
         deferred_snapshot_eviction = None
         if pending:
-            completed_path_pair_ids = {pair for _, pair, _ in pending}
             completed_file_ids = set(pending.values())
             retired_jobs = retired_job_identities or {}
             for entry in sorted(pending, key=_completion_entry_sort_key):
@@ -1037,13 +1037,13 @@ class ModelUpdater:
                 record_decision(entry, RetirementOutcome.PENDING, file_id)
             completions = controller._pending_completions
             completions.register_retirements(pending)
+            local_process = getattr(controller, "_Controller__local_scan_process", None)
             # Exact retired job authority is independent of whether a UI floor
             # or overlay happened to be available at this transition.
             if poll_authoritative and poll_snapshot_fresh and poll_healthy and poll_source == "fresh_healthy":
                 for (name, pair_id, _), file_id in pending.items():
                     completions.folders.retire(
-                        file_id, name, pair_id, retired_jobs.get(file_id),
-                        getattr(controller, "_Controller__local_scan_process", None),
+                        file_id, name, pair_id, retired_jobs.get(file_id), local_process,
                     )
                     completions.regular.retire(
                         file_id, name, pair_id, retired_jobs.get(file_id),
@@ -1101,13 +1101,7 @@ class ModelUpdater:
                     retired_identity_sources=retired_identity_sources,
                     checkpoint_scan=latest_active_scan if completion_trace_enabled else None,
                 )
-            if None in completed_path_pair_ids:
-                force_scan_with_caller(controller._Controller__local_scan_process, caller="transfer_retirement")
-            else:
-                for path_pair_id in sorted(
-                        completed_path_pair_ids, key=_completion_optional_sort_key,
-                ):
-                    force_scan_with_caller(controller._Controller__local_scan_process, path_pair_id, caller="transfer_retirement")
+            scan_retired_roots(local_process, pending)
         controller._Controller__prev_downloading_file_names = retirement.current
         return deferred_snapshot_eviction
 
