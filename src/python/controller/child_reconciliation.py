@@ -8,7 +8,8 @@ from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from functools import partial
 
-from model.transfer import TransferStatus
+from model import ModelFile
+from model.transfer import FOLDER_KINDS, TransferStatus
 
 from .child_finalization import (
     ChildFinalizationAuthority, ChildFinalizationCandidate, child_batch_candidates, child_finalization_authority,
@@ -55,6 +56,24 @@ class ChildCandidates:
     @property
     def file_ids(self) -> set[str]:
         return {candidate.file_id for candidate in self.rows}
+
+    def reserve_complete_folders(
+            self, statuses: Iterable[TransferStatus], pending: Collection[str], verified: Callable[[str], bool],
+    ) -> None:
+        """Keep a proved whole tree with its active or retiring folder owner."""
+        owned = set(pending)
+        owned.update(row.file_id for row in statuses if row.type in FOLDER_KINDS)
+        if not owned:
+            return
+        selected: set[str] = set()
+        for child in self.rows:
+            root = ModelFile.build_file_id(child.root_name, child.path_pair_id)
+            if root in owned:
+                owned.remove(root)
+                if verified(root) is True:
+                    selected.add(root)
+            if root in selected:
+                self.active.add(child.file_id)
 
     @classmethod
     def read(cls, discover: Callable[[], object], active: Iterable[TransferStatus]) -> ChildCandidates:

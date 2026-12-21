@@ -2067,14 +2067,20 @@ class ModelUpdater:
                 scan_generation(scan_wave.drain.local), scan_generation(scan_wave.drain.remote),
                 getattr(controller, "_Controller__progress_publication_epoch", None),
             )
+            completions = controller._pending_completions
             active_leaf_transfers = active_child_transfers(transfer.rows.intake.rows)
             omitted = child_trace.gates(
                 getattr(model_builder, "get_finalizable_staging_leaf_candidate_reason", None),
-                active_leaf_transfers, lambda: controller._pending_completions.snapshot().entries,
+                active_leaf_transfers, lambda: completions.snapshot().entries,
                 source=transfer.rows.intake.source if transfer.rows.intake.source in _COMPLETION_GATE_LFTP_SOURCES else "unknown",
                 fresh=bool(transfer.rows.intake.fresh), healthy=bool(transfer.rows.intake.healthy),
             )
             candidates = ChildCandidates.read(leaf_candidates, active_leaf_transfers)
+            if candidates.rows:
+                candidates.reserve_complete_folders(
+                    transfer.rows.consumed, completions.snapshot().file_ids,
+                    model_builder.has_verified_complete_staging_remote_identity,
+                )
             # Do not let a new leaf move invalidate a saved folder's proof
             # while the Queue is being verified. Other roots remain eligible.
             owns = getattr(controller, "startup_owns_child", None)

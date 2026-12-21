@@ -76,6 +76,14 @@ class RootRenderer:
             observe_child: ChildObserver | None = None,
     ) -> RootRenderResult:
         file_id, remote, local, status = selected
+        # Child placement can leave only empty Stage directories. After a
+        # verified download these cannot stand in for a removed Final payload.
+        if (remote is not None and remote.is_dir and remote.size > 0
+                and local is not None and local is facts.scanned and status is None
+                and not (facts.stopped or facts.active or facts.child_owned or facts.unknown)
+                and file_id in (facts.downloaded or ()) and empty_staging_directory_tree(local)):
+            local = None
+            selected = selected._replace(local=None)
         shape = selected.shape()
         row = ModelFile(shape.name, shape.is_dir)
         row.explicitly_stopped = facts.stopped

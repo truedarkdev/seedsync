@@ -137,6 +137,7 @@ class CandidateMoves:
                     receipt = regular.receipt if regular is not None else _pending_regular_proof_current(self.controller, file_id)
                 placement = self.sources.placement(
                     self.controller._pending_completions, file_id, authority, regular, receipt, recovering=recovering,
+                    final_folder=authority.blocker is None and file.is_dir and self._rediscovered_folder(file),
                 )
             route, reason, proof, receipt = placement
             if route is None:
@@ -352,7 +353,7 @@ class CandidateMoves:
     def _rediscovered_folder(self, file: ModelFile) -> bool:
         """A later Local scan can confirm a folder without starting a new move."""
         key = file.file_id
-        if (self.unknown or key in self.recovering or key in self.markers.pending
+        if (self.unknown or key in self.recovering
                 or key in self.markers.persist.move_failure_counts or self.attempts.pre_admitted(key)
                 or file.parent is not None or file.final_move_pending or file.final_move_active
                 or file.state != ModelFile.State.DOWNLOADED or not file.complete_local_coverage
@@ -407,6 +408,10 @@ class CandidateMoves:
             if existing_final is AutomaticMoveOutcome.LOCAL and file.file_id in self.recovering:
                 self.candidate.history.checked_local(file.file_id)
             self.candidate.set_moving(file, False)
+            return
+        if route is CompletionRoute.FINAL_FOLDER:
+            # The last child reached Final before its parent retired. If
+            # that evidence changed, it cannot authorize a physical move.
             return
         place = partial(self.execute, file, route, trace_completion_gate, quiet)
         with self.attempts.execute(file, place, quiet=quiet) as outcome:

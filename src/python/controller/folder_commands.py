@@ -516,7 +516,7 @@ class FolderResumeStore:
             *, reconciled: Callable[[str | None], bool], local_proof: QueueLocalProof, stopped: Callable[[str, str | None], bool],
     ) -> bool:
         pair_id = dispatch.path_pair_id
-        if (pair_id is None or self.refresh.requested
+        if ((pair_id is None and self.paths.pairs) or self.refresh.requested
                 or receipt.refresh_generation != self.refresh.generation
                 or stopped(dispatch.name, pair_id)
                 or not reconciled(pair_id)):

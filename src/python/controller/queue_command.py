@@ -158,7 +158,7 @@ class AdmittedQueueLaunch:
                                  target.stage, source_identity, permission, target.asynchronous)
         dispatch = transfer.pending(file.path_pair_id, self.operation_sequence, name=file.full_path,
                                     download_start=download_start, staging_guard=guard)
-        if target.native and file.is_dir and file.full_path == file.name and file.path_pair_id is not None:
+        if target.native and file.is_dir and file.full_path == file.name:
             source, digest = (stage_plan.source, stage_plan.fingerprint) if stage_plan is not None else selected_source()
             if isinstance(source, SystemFile):
                 dispatch.final_folder = PendingFinalFolderQueue(source, digest, refresh)

@@ -42,6 +42,7 @@ class CompletionRoute(Enum):
     REGULAR = "independent"
     PEER = "peer"
     JOURNAL = "journal"
+    FINAL_FOLDER = "final_folder"
 
 
 class CompletionPlacement(NamedTuple):
@@ -85,6 +86,7 @@ class CompletionCandidateSources:
     def placement(
             self, pending: PendingCompletions, file_id: str, authority: CompletionAuthority,
             regular: RegularSourceProof | None, receipt: dict[str, object] | None, *, recovering: bool,
+            final_folder: bool = False,
     ) -> CompletionPlacement:
         if authority.blocker is not None:
             pending.invalidate_authority(file_id)
@@ -95,6 +97,8 @@ class CompletionCandidateSources:
         pending.acknowledge_authority(file_id)
         if recovering:
             return CompletionPlacement(CompletionRoute.JOURNAL, "retirement_journal", "retirement_recovery")
+        if final_folder:
+            return CompletionPlacement(CompletionRoute.FINAL_FOLDER, "final_verified", "final_folder")
         if authority.peer_proof is not None:
             route = CompletionRoute.PEER
         elif self.pair_build is None and (

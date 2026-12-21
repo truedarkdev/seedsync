@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import List, Optional
 
 from .contract import IScanner, ScannerError, ScanProgressCallback
+from .local_manifest import LocalRootManifest, confirm_final_folder
 from .schedule import ScanSchedule
 from common import overrides, Localization, Constants
 from common.breadcrumb_trace import opaque_trace_correlation
@@ -406,6 +407,9 @@ class LocalScanner(IScanner):
             finally:
                 finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
 
+            staged_names = {entry.name for entry in staging_result}
+            for entry in result:
+                confirm_final_folder(entry, staged_names)
             if self.__managed_extract_folders_enabled and self.__staging_path is not None:
                 managed_extract_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_MANAGED_EXTRACT)
                 try:
@@ -435,15 +439,6 @@ class LocalScanner(IScanner):
             return result
         finally:
             finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
-
-    @staticmethod
-    def __manifest_order(names: list[str], results: dict[str, SystemFile]) -> list[SystemFile]:
-        return [results[name] for name in names if name in results]
-
-    def __visit_order(self, names: list[str]) -> list[str]:
-        if self.__schedule is None:
-            return names
-        return self.__schedule.visit_order(self.__path_pair_id, names)
 
     def __scan_progressively(self) -> List[SystemFile]:
         """Publish a manifest and bounded top-level root batches.
@@ -507,21 +502,12 @@ class LocalScanner(IScanner):
                 staging_names.discard(exclude_name)
             aggregation_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION)
             try:
-                all_names = sorted(root_names.union(staging_names))
-                # The accumulator uses decoded root names. A later literal
-                # spelling must not hide an earlier lossy root in this manifest.
-                lossy_root_names = set()
-                for raw_name in all_names:
-                    if not raw_name.isascii():
-                        decoded_name = raw_name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
-                        if decoded_name != raw_name:
-                            lossy_root_names.add(decoded_name)
+                manifest = LocalRootManifest(root_names, staging_names, self.__path_pair_id, self.__schedule)
             finally:
                 finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
-            aggregate_results: dict[str, SystemFile] = {}
             progress_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION)
             try:
-                self.__progress_callback([], self.__path_pair_id, self.__path_pair_name, set(all_names), False)
+                self.__progress_callback([], self.__path_pair_id, self.__path_pair_name, set(manifest.names), False)
             finally:
                 finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION, progress_started)
             def absent(path: str, field: str) -> bool:
@@ -539,7 +525,7 @@ class LocalScanner(IScanner):
                     pass
                 return outcome == "absent"
 
-            for root_name in self.__visit_order(all_names):
+            for root_name in manifest.visits:
                 diagnostic_root_active = bool(capture_manifest and root_name == parts[1])
                 # Root-specific freshness precedes both Final and Staging reads.
                 root_observed_at = datetime.now()
@@ -693,11 +679,10 @@ class LocalScanner(IScanner):
                         self.__private_terminal_merge = {"state": "observation_failed",
                             "builder_source_identity": "not_established"}
                 if result is not None:
-                    if result.name in lossy_root_names:
-                        result.name_lossy = True
                     aggregation_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION)
                     try:
-                        aggregate_results[root_name] = result
+                        manifest.remember(root_name, result, paired=self.__staging_scanner is not None
+                                          and final_root_complete and staging_root_complete)
                     finally:
                         finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
                     regular_observation = None
@@ -746,7 +731,7 @@ class LocalScanner(IScanner):
             if self.__scanner.scan_had_errors or (
                     self.__staging_scanner is not None and self.__staging_scanner.scan_had_errors):
                 source_scanner = self.__scanner if self.__scanner.scan_had_errors else self.__staging_scanner
-                namespace = self.__completed_failed_scan_namespace(all_names)
+                namespace = self.__completed_failed_scan_namespace(manifest.names)
                 raise self.__recoverable_scan_error(
                     "scan_had_errors", scanner=source_scanner, namespace=namespace,
                 )
@@ -755,10 +740,7 @@ class LocalScanner(IScanner):
                 self.__progress_callback([], self.__path_pair_id, self.__path_pair_name, None, True)
             finally:
                 finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION, progress_started)
-            # The progressive stream can deliver a completion early. Retain
-            # original raw-name ordering for the complete scan, including
-            # distinct spellings that decode to the same display name.
-            return self.__manifest_order(all_names, aggregate_results)
+            return manifest.complete()
         except SystemScannerError as error:
             finish_selected_failure("system_scanner_error")
             self.logger.exception("Caught SystemScannerError")
