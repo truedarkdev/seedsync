@@ -36,10 +36,10 @@ class FolderHandoffs:
     def discard(self, file_id: str) -> None:
         self._waiting.pop(file_id, None)
 
-    def awaits_scan(self, file_id: str, local: SystemFile | None) -> bool:
-        # A partial Final tree alone says nothing about the retired writer.
-        return (file_id in self and local is not None and local.is_dir
-                and (local.is_staging or local.has_staging_origin is True))
+    def awaits_scan(self, file_id: str, origin: str) -> bool:
+        # Active can supply the displayed Stage tree before Local sees it.
+        # Neither an unrelated partial Final nor an unknown origin suffices.
+        return file_id in self and origin == "staging"
 
     def retire(self, file_id: str, name: str, pair: str | None, job: object, scanner: object) -> None:
         identity = completion_job_identity(job)

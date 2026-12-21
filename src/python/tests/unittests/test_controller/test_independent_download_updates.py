@@ -531,3 +531,56 @@ def test_stale_journal_hint_never_authorizes_a_new_transfer(tmp_path, reason):
         controller._Controller__local_scan_process.run_loop()
         _drive(controller, lambda: key in controller._Controller__persist.final_move_succeeded_file_names)
         assert not staged.exists() and (final / "payload.bin").read_bytes() == remote.read_bytes()
+
+
+def test_active_scanner_keeps_a_retired_mirror_visible_until_its_local_scan(tmp_path):
+    """The last live row was rebuilt at 99% while Local was still missing this folder."""
+    with _downloads(tmp_path) as controller:
+        key = ModelFile.build_file_id("peer", "one")
+        engine = controller._Controller__lftp
+        model = controller._Controller__model
+
+        def update(amount):
+            controller._lftp_status.next_poll_at = None
+            engine.status.return_value = [] if amount is None else [_status(1, "one", amount)]
+            controller.runtime_turn.run()
+            return model.get_file(key)
+
+        queued = _submit(controller, Controller.Command.Action.QUEUE, key)
+        _drive(controller, lambda: queued)
+        assert queued == ["ok"]
+        assert update(30).state == ModelFile.State.DOWNLOADING
+
+        # A concurrent local result covering another root forces a structural
+        # publication, so there is no separate progress overlay to hide a gap.
+        final = tmp_path / "one" / "final"
+        (final / "other.bin").write_bytes(b"z")
+        controller._Controller__local_scan_process.run_loop()
+        stage = tmp_path / "one" / "stage" / "peer"
+        stage.mkdir()
+        payload = stage / "payload.bin"
+        payload.write_bytes(b"x" * 60)
+        controller._Controller__active_scanner.set_active_files([("peer", "one", "one")])
+        controller._Controller__active_scan_process.run_loop()
+        row = update(99)
+        assert row.state == ModelFile.State.DOWNLOADING
+        assert (row.local_size, row.transferred_size) == (60, 99)
+        assert controller._Controller__model_builder.get_local_source_root(key) is None
+        assert model.active_progress_overlay(key) is None
+
+        payload.write_bytes(b"x" * 100)
+        remote = tmp_path / "one" / "remote" / "peer" / "payload.bin"
+        os.utime(payload, ns=(remote.stat().st_mtime_ns,) * 2)
+        for _ in range(2):
+            row = update(None)
+            assert key in controller._pending_completions.folders
+            assert row.state == ModelFile.State.DOWNLOADING
+            assert (row.download_progress, row.transferred_size) == (99, 99)
+            assert row.downloading_speed is None and not row.complete_local_coverage
+            assert payload.exists() and not (final / "peer").exists()
+
+        controller._Controller__local_scan_process.run_loop()
+        _drive(controller, lambda: model.get_file(key).state == ModelFile.State.DOWNLOADED)
+        assert key not in controller._pending_completions
+        assert (final / "peer" / "payload.bin").read_bytes() == remote.read_bytes()
+        assert not payload.exists()
