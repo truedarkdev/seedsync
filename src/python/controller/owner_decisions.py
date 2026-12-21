@@ -8,13 +8,15 @@ worker and a timed-out request cannot admit a late operation.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from concurrent.futures import Future, TimeoutError
+from logging import getLogger
 from threading import Thread, current_thread
 from time import monotonic
 from typing import TypeVar
 
-from .observed_lock import HOLD_LIMIT_NS
+from .observed_lock import HOLD_LIMIT_NS, ObservedLock
 
 
 _Result = TypeVar("_Result")
@@ -25,20 +27,43 @@ class OwnerDecisions:
     def __init__(self, wake: Callable[[], None]):
         self._wake = wake
         self._owner: Thread | None = None
+        self._scheduled = False
+        self.admission = ObservedLock("turn_admission", getLogger(__name__))
         self._pending: deque[Callable[[], None]] = deque()
         self._closed = False
 
-    def start(self) -> None:
-        """Bind before starting any worker that can request a decision."""
-        if self._closed or self._owner is not None and self._owner is not current_thread():
+    def start(self, *, scheduled: bool = False) -> None:
+        """A scheduled controller can be driven by a different thread after startup."""
+        if self._closed or self._scheduled or self._owner is not None and self._owner is not current_thread():
             raise RuntimeError("Controller decisions already owned or closed")
-        self._owner = current_thread()
+        self._scheduled = scheduled
+        self._owner = None if scheduled else current_thread()
+
+    @contextmanager
+    def turn(self) -> Generator[None, None, None]:
+        if not self._scheduled:
+            yield
+            return
+        # The scheduler only reserves a writer. Nothing here covers the
+        # work itself, and no reader or worker ever takes this mutex.
+        if not self.admission.acquire(blocking=False):
+            raise RuntimeError("Concurrent controller updates")
+        try:
+            if self._owner is not None:
+                raise RuntimeError("Concurrent controller updates")
+            self._owner = current_thread()
+        finally:
+            self.admission.release()
+        try:
+            yield
+        finally:
+            self._owner = None
 
     def decide(self, check: Callable[[], _Result], unavailable: _Result,
                timeout: float = DECISION_TIMEOUT) -> _Result:
         if self._closed or timeout <= 0:
             return unavailable
-        if self._owner is None or self._owner is current_thread():
+        if (self._owner is None and not self._scheduled) or self._owner is current_thread():
             return check()
 
         deadline = monotonic() + timeout

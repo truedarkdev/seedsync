@@ -457,7 +457,7 @@ class Controller:
         self.__bind_model_reads()
         self.__persist_state_lock = persist.state_lock_for_monitor(self.logger)
         self.__lock_monitor = ControllerLockMonitor((self.__work_state_lock, self.__model_lock,
-                                                      self.__command_flow_lock, self.__persist_state_lock))
+                                                      self.__command_flow_lock, self.__persist_state_lock, self.decisions.admission))
         self.__progress_publication_epoch = 0
         self.download_starts = DownloadStartLifecycle()
         self._path_pair_refresh = PathPairRefreshRequests()
@@ -1247,7 +1247,7 @@ class Controller:
     def start(self) -> None:
         def prepare() -> None:
             self.__updater.start_history(self._placement_paths.config)
-            self.decisions.start()
+            self.decisions.start(scheduled=True)
             self._stop_samples = stop_trace.BoundarySampler()
             self.__child_resumes.clear()
             self.scan_authority.reconcile(set(), set())
@@ -1321,7 +1321,7 @@ class Controller:
             RuntimeTurnWork(observe_workers, configuration.turn, model.run,
                             lambda: self.__reap_idle_auxiliary_workers(), lambda: self.periodic_memory.sample()),
             context=lambda: self.__context, persist=lambda: self.__persist, poll_correlation=lambda: self._poll_trace.correlation,
-            logger=self.logger, serve=self.decisions.serve,
+            logger=self.logger, decisions=self.decisions,
         )
 
     def exit(self) -> None:

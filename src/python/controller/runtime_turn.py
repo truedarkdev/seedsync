@@ -13,6 +13,7 @@ from common.performance_diagnostics import (
     DURATION_MODEL_UPDATE, StageTimer,
 )
 from .command_reply import terminal_replies
+from .owner_decisions import OwnerDecisions
 from .render_diagnostics import render_observations
 from .runtime_diagnostics import QueueRecoveryObservation, observe_cycle
 
@@ -94,15 +95,15 @@ class RuntimeTurn:
     def __init__(
             self, state: ProcessShutdown, commands: CommandPhases, work: RuntimeTurnWork,
             *, context: Callable[[], Context], persist: Callable[[], ControllerPersist], poll_correlation: Callable[[], str | None],
-            logger: Logger, serve: Callable[[], None] = lambda: None,
+            logger: Logger, decisions: OwnerDecisions | None = None,
     ) -> None:
-        self.serve = serve
+        self.decisions = decisions if decisions is not None else OwnerDecisions(lambda: None)
         self.state, self.commands, self.work = state, commands, work
         self.context, self.persist, self.poll_correlation = context, persist, poll_correlation
         self.logger = logger
 
     def run(self) -> None:
-        with observe_cycle(self.context(), self.poll_correlation()) as timer, render_observations():
+        with self.decisions.turn(), observe_cycle(self.context(), self.poll_correlation()) as timer, render_observations():
             publications: Effects = []
             with terminal_replies(self.logger) as deliveries:
                 with self.persist().controller_update():
@@ -122,17 +123,17 @@ class RuntimeTurn:
             timer.switch(DURATION_CONTROLLER_PROPAGATE_EXCEPTIONS)
             self.state.require_available("process", running=True)
             self.work.observe_workers()
-            self.serve()
+            self.decisions.serve()
             self.commands.harvest()
             timer.switch(DURATION_CONTROLLER_CLEANUP_COMMANDS)
             self.commands.cleanup(deliveries)
             timer.switch(DURATION_CONTROLLER_PROCESS_COMMANDS)
             self.commands.dispatch(deliveries)
-            self.serve()
+            self.decisions.serve()
             timer.switch(DURATION_CONTROLLER_CONFIGURATION)
             self.work.reconfigure()
             timer.switch(DURATION_MODEL_UPDATE)
             self.work.update_model(publications, deliveries)
-            self.serve()
+            self.decisions.serve()
         finally:
             timer.finish()

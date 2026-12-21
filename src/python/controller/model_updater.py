@@ -1709,16 +1709,15 @@ class ModelUpdater:
             if self.__archive_trace is not None and self.__archive_trace.enabled():
                 for status in auxiliary.extraction.statuses:
                     self.__archive_trace.extraction(controller._Controller__model, status.name, status.is_dir, state=status.state)
+        work = getattr(controller, "_pair_work", None)
         if auxiliary.validation is not None:
             model_builder.set_validation_statuses(auxiliary.validation.statuses)
             terminal_validation_ids = {
                 status.file_id for status in auxiliary.validation.statuses
                 if status.state in (ModelFile.State.VALIDATED, ModelFile.State.CORRUPT)
             }
-            recorder = (getattr(getattr(controller, "pair_relocations", None), "finish_workers", None)
-                        or getattr(controller, "_record_worker_terminal_ids", None))
-            if callable(recorder) and terminal_validation_ids:
-                recorder(set(), terminal_validation_ids)
+            if work is not None and terminal_validation_ids:
+                work.finish_workers(set(), terminal_validation_ids)
         if auxiliary.extraction.completed or auxiliary.extraction.failed:
             completed, failed = auxiliary.extraction.apply_results(
                 persist.extracted_file_names, lambda pair: controller._Controller__get_path_pair(pair),
@@ -1731,10 +1730,8 @@ class ModelUpdater:
                             controller._Controller__model, result.name, result.is_dir, file_id=result.file_id,
                         )
                 model_builder.set_extracted_files(persist.extracted_file_names)
-            recorder = (getattr(getattr(controller, "pair_relocations", None), "finish_workers", None)
-                        or getattr(controller, "_record_worker_terminal_ids", None))
-            if callable(recorder):
-                recorder(auxiliary.extraction.terminal_ids(), set())
+            if work is not None:
+                work.finish_workers(auxiliary.extraction.terminal_ids(), set())
             if (completed or failed) and update_timing._controller_breadcrumb_effectively_enabled(controller, "extract.result", "info"):
                 trace_results(completed, failed, controller.events.record,
                               controller.events.correlation)

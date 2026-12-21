@@ -1811,11 +1811,13 @@ class TestControllerMultiPath(unittest.TestCase):
                 held_since = time.monotonic()
                 request = pool.submit(action, first)
                 self.assertTrue(first_enqueued.wait(1))
-                process = pool.submit(controller.process)
+                process = pool.submit(self._process_until, request.done, "Queue waited for the administrative edit")
                 self.assertFalse(pool.submit(probe_transaction).result(timeout=1))
+                # An admitted transfer no longer takes the persistent state
+                # lock. Keep the deliberate timeout for new commands below.
+                process.result(timeout=2)
+                self.assertEqual(200, request.result(timeout=1).status_int)
                 time.sleep(max(0, held_since + 1.15 - time.monotonic()))
-                self.assertFalse(process.done())
-                self.assertFalse(request.done())
                 self.assertFalse(controller._Controller__work_state_lock.overdue_for_caller())
                 rejected = pool.submit(action, peer)
                 try:
@@ -1823,16 +1825,13 @@ class TestControllerMultiPath(unittest.TestCase):
                 except TimeoutError:
                     busy = None
                 held_logs = [row.getMessage() for row in logs.records if "lock=persist_state " in row.getMessage()]
-            process.result(timeout=5)
-            self._process_until(lambda: request.done() and rejected.done(), "Commands did not settle after release")
-            self.assertEqual(200, request.result().status_int)
             self.assertIsNotNone(busy, "Disjoint authenticated Queue waited for the held persistent state lock")
             self.assertEqual((503, "Controller is busy"), (busy.status_int, busy.text))
             self.assertEqual(1, sum("exceeded hold limit" in row for row in held_logs))
-            self.assertTrue(any("contention" in row and "wait_site=RuntimeTurn.run:" in row and
+            self.assertFalse(any("wait_site=RuntimeTurn.run:" in row for row in held_logs), held_logs)
+            self.assertTrue(any("contention" in row and "probe_transaction:" in row and
                                 "owner_site=TestControllerMultiPath.test_authenticated_queue_reports_overdue_" in row
                                 for row in held_logs), held_logs)
-            self.assertTrue(any("contention" in row and "probe_transaction:" in row for row in held_logs), held_logs)
             retry = pool.submit(action, peer)
             self._process_until(retry.done, "Peer retry did not settle")
             self.assertEqual(200, retry.result().status_int)

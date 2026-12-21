@@ -21848,7 +21848,7 @@ class TestModelUpdater(unittest.TestCase):
             _Controller__last_remote_reconciliation_healthy=True,
             _Controller__last_local_reconciliation_healthy=True,
             _Controller__path_pairs_by_id={},
-            _record_worker_terminal_ids=record_terminal_ids,
+            _pair_work=SimpleNamespace(finish_workers=record_terminal_ids),
         )
         controller._Controller__remote_scan_process.pop_latest_result.return_value = remote_scan
         controller._Controller__local_scan_process.pop_latest_result.return_value = None
