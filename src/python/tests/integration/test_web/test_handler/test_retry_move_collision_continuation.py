@@ -43,6 +43,7 @@ def _advance_retry_collision_settlement(controller, scanner):
     'renew-guard-held-late-sibling-scan', 'renew-guard-held-late-target-scan',
     'renew-guard-held-late-stale-scan', 'renew-guard-held-late-overlap-scan',
     'renew-guard-held-late-ordinary-scan', 'renew-guard-held-late-incomplete-census',
+    'renew-guard-initial-sibling-scan',
 ])
 def test_nested_collision_retries_through_authenticated_handler_and_scans(scenario, caplog):
     fixture = controller_tests.TestControllerHandler()
@@ -171,7 +172,8 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
             assert published.file_id == file_id and published.remote_present and published.local_present
             return published
 
-        late_scan = scenario.startswith('renew-guard-held-late-')
+        initial_sibling = scenario == 'renew-guard-initial-sibling-scan'
+        late_scan = scenario.startswith('renew-guard-held-late-') or initial_sibling
         late_target_failure = scenario == 'renew-guard-held-late-target-scan'
         if late_scan:
             late_fault = final / 'season/pack' if late_target_failure else final.parent / 'Sibling' / 'blocked'
@@ -191,6 +193,11 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
             file = controller._Controller__model.get_file(file_id)
             proof = controller.scans.proof(file)
             assert (proof is not None) is not late_target_failure
+            if initial_sibling:
+                assert controller.scans.ready(file)
+                assert controller._collisions.claim is None
+                assert builder.has_verified_staging_collision_remote_identity(file_id)
+                return
             paths = controller._retry_execution().inspect_collision(file, fallback=True).paths
             claimed_paths = paths.claimed if paths is not None else None
             assert claimed_paths is not None
@@ -222,6 +229,8 @@ def test_nested_collision_retries_through_authenticated_handler_and_scans(scenar
                                                               quote(file_id, safe=''))
 
         if renew:
+            if initial_sibling:
+                late_local_transition()
             if scenario == 'renew-guard-selected-scan-failure':
                 local_scan.force_scan(pair, caller='fixture_selected_pair_failure')
                 local_tick(final)
@@ -610,7 +619,7 @@ def _exercise_expired_idle_retry(
                 'renew-ui', 'renew-guard', 'renew-guard-delayed', 'renew-guard-unrelated-scan-failure',
                 'renew-guard-no-idle-authority', 'renew-guard-reuse-inflight', 'renew-ui-no-idle-authority',
                 'renew-ui-reuse-inflight', 'renew-guard-three-pending-siblings', 'renew-ui-three-pending-siblings',
-                'renew-guard-claim-scan-unavailable'):
+                'renew-guard-claim-scan-unavailable', 'renew-guard-initial-sibling-scan'):
             assert (response.status_code, response.text) == (409, 'Final move requires current collision-free coverage')
             assert callback_counts == [1]
             assert stage.exists() and controller._collisions.claim is None

@@ -324,7 +324,7 @@ class RetryCollisionSettlement(CollisionTerminalFence):
 
 @dataclass(frozen=True)
 class RetryMoveCollisionEvidence:
-    held_scan: bool
+    selected_scan: bool
     refusal: str | None
     active_file_ids: set[str]
     statuses: list[TransferStatus] | None
@@ -341,7 +341,7 @@ class RetryMoveCollisionEvidence:
     @classmethod
     def capture(
             cls, file: ModelFile, collision: RetryMoveCollision, guard: str | None, builder: ModelBuilder,
-            *, reconciled: bool, legacy_healthy: bool, read_local_proof: Callable[[], bool],
+            *, reconciled: bool, selected: bool, legacy_healthy: bool, read_local_proof: Callable[[], bool],
             observe_claim: Callable[[str], Mapping[str, object]], owners: Iterable[str],
             status: LftpStatusState, poll_pending: bool, backend_healthy: bool, async_poll: bool,
             lifecycle: tuple[int, int], publication_epoch: int, stopped: Callable[[], bool],
@@ -353,18 +353,19 @@ class RetryMoveCollisionEvidence:
             verify(file.file_id, claimed_paths=paths) is True if paths is not None else
             file.file_id in terminalizable and verify(file.file_id) is True
         )
-        held = (not reconciled and file.path_pair_id is not None and paths is not None
-                and collision.owned_claim is collision.prior_claim and verified and read_local_proof())
-        if held and guard is None:
+        held = paths is not None and collision.owned_claim is collision.prior_claim
+        selected_scan = (not reconciled and file.path_pair_id is not None and (held or selected)
+                         and verified and read_local_proof())
+        if selected_scan and held and guard is None:
             subject = hashlib.sha256(file.file_id.encode("utf-8")).hexdigest()
-            held = observe_claim(subject)["state"] == "equal"
+            selected_scan = observe_claim(subject)["state"] == "equal"
         statuses = status.rows
         active = set(owners)
         active.update(row.file_id for row in statuses or () if getattr(row, "state", None) in (
             TransferStatus.State.QUEUED, TransferStatus.State.RUNNING,
         ))
         refusal = None
-        if not reconciled and not held:
+        if not reconciled and not selected_scan:
             refusal = "selected_scan_unreconciled"
         elif file.path_pair_id is None and not legacy_healthy:
             refusal = "legacy_scan_unhealthy"
@@ -375,7 +376,7 @@ class RetryMoveCollisionEvidence:
         elif stopped():
             refusal = "target_stopped"
         expires = status.expires_at
-        return cls(held, refusal, active, statuses, poll_pending, backend_healthy and not status.retry_active,
+        return cls(selected_scan, refusal, active, statuses, poll_pending, backend_healthy and not status.retry_active,
                    not isinstance(expires, datetime) or datetime.now() > expires, status.idle_authoritative is True,
                    async_poll, lifecycle, publication_epoch, status.latest)
 
@@ -736,7 +737,7 @@ class RetryMoveCoordinator:
             census_refusal = "native_poll_unhealthy"
         elif evidence.status_expired:
             census_refusal = "native_census_expired"
-        elif command.retry_move_guard is not None or renewal is not None or evidence.held_scan:
+        elif command.retry_move_guard is not None or renewal is not None or evidence.selected_scan:
             if evidence.poll_pending:
                 census_refusal = "native_poll_pending"
             elif not operations.complete_membership(evidence.statuses):
@@ -744,7 +745,7 @@ class RetryMoveCoordinator:
             elif any(status.state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING)
                      for status in evidence.statuses or []):
                 census_refusal = "native_membership_active"
-            elif evidence.held_scan and evidence.statuses:
+            elif evidence.selected_scan and evidence.statuses:
                 census_refusal = "native_membership_nonempty"
         cached_idle = evidence.status_expired and not evidence.poll_pending and isinstance(evidence.statuses, list) and \
             not evidence.statuses and evidence.idle_authoritative
@@ -756,14 +757,14 @@ class RetryMoveCoordinator:
         )
         renewal_due = (cached_idle or current_census) and evidence.async_poll and \
             time.monotonic() < command.retry_move_census_deadline
-        requires_idle = renewal is not None or initial or renewal_due or evidence.held_scan
+        requires_idle = renewal is not None or initial or renewal_due or evidence.selected_scan
         claim_can_renew = requires_idle and (collision.prior_claim is None or (
             collision.owned_claim is collision.prior_claim and
             (command.retry_move_guard is not None or owned_named_claim)
         ))
         idle = (
             requires_idle and
-            evidence.refusal is None and (claim_can_renew or evidence.held_scan) and not evidence.active_file_ids and
+            evidence.refusal is None and (claim_can_renew or evidence.selected_scan) and not evidence.active_file_ids and
             evidence.status_healthy and operations.idle_for_collision(file)
         )
         if renewal is not None:
@@ -779,10 +780,10 @@ class RetryMoveCoordinator:
                 operations.request_poll(now)
                 return self._defer_census(command, deferred)
             authorized = evidence.refusal is None and census_refusal is None and (
-                not (initial or evidence.held_scan) or idle
+                not (initial or evidence.selected_scan) or idle
             )
         if authorized:
-            return _PlacementAdmission.CURRENT_SCAN if evidence.held_scan else _PlacementAdmission.ORDINARY
+            return _PlacementAdmission.CURRENT_SCAN if evidence.selected_scan else _PlacementAdmission.ORDINARY
         if evidence.refusal is not None:
             return RetryMoveFailure.coverage(evidence.refusal)
         try:

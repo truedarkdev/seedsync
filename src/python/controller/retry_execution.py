@@ -335,9 +335,13 @@ class RetryMoveExecution:
             (proc.file_id for proc in self.processes if isinstance(getattr(proc, "file_id", None), str)),
             self.work.owners(file.file_id), self.pending, intents if isinstance(intents, Mapping) else (),
         )
-        ready = scans.coverage.ready(file) if scans.coverage is not None else self.effects.reconciled(file.path_pair_id)
+        # A partial traversal can authorize a selected root. It cannot
+        # discharge the census and reservation checks for a held claim.
+        reconciled = self.effects.reconciled(file.path_pair_id)
+        selected = (not reconciled and collision.prior_claim is None and scans.coverage is not None
+                    and scans.coverage.ready(file))
         return RetryMoveCollisionEvidence.capture(
-            file, collision, guard, self.builder, reconciled=ready,
+            file, collision, guard, self.builder, reconciled=reconciled, selected=selected,
             legacy_healthy=scans.legacy_local and scans.legacy_remote,
             read_local_proof=partial(self.effects.has_local_proof, file),
             observe_claim=self.effects.observe_claim, owners=owners, status=self.status,
