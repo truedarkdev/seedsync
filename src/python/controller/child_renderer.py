@@ -13,12 +13,23 @@ from .child_transfer_projection import (
 )
 from .directory_transfer_credit import DirectoryTransferRollup
 from .file_state_policy import LeafCompletion, has_authoritative_root_bytes, is_authoritative_local_file
+from .final_leaf_inventory import exact_scan_name, final_mtime_category
 from .input_arbitration_witness import InputArbitrationWitness, RootInputWitness
 from .model_row_projection import _RenderedTransfer, apply_path_pair_metadata, fill_model_file, is_stoppable_model_file
 from .recent_transfer_evidence import RecentTransferReuse, snapshot_root_aliases
 from .retained_transfer_progress import LiveTransferObservation, SourceVersion, _RecentLiveTransferSnapshot, _TransferState
 from .split_root_progress import project_transfer
 from .transfer_retention import StopSource, TransferRetention, read_transfer_state, resolve_transfer_root_id
+
+
+def _contradicts_final_marker(remote: SystemFile | None, local: SystemFile | None) -> bool:
+    """Only opposing metadata from two observed regular leaves refutes a move."""
+    if (remote is None or local is None or remote.is_dir or local.is_dir
+            or remote.scan_incomplete or local.scan_incomplete or local.status_sidecar_ready
+            or not is_authoritative_local_file(local) or not exact_scan_name(remote) or not exact_scan_name(local)):
+        return False
+    return (remote.size != local.size
+            or final_mtime_category(remote.mtime_ns, local.mtime_ns) == "raw_mismatch")
 
 
 class ChildMarkers(NamedTuple):
@@ -145,7 +156,17 @@ class ChildRenderer:
             seen_file_ids.add(_child_file_id)
             _child_is_stopped = _child_file_id in self.markers.stopped
             _child_model_file.explicitly_stopped = _child_is_stopped
-            _child_model_file.complete_local_coverage = not _ancestor_has_staging_collision and \
+            finalized = _child_file_id in self.markers.finalized
+            replaced = finalized and not _ancestor_has_staging_collision and _contradicts_final_marker(
+                _remote_child, _local_child,
+            )
+            if replaced:
+                # The earlier size-only coverage walk includes this leaf.
+                ancestor: ModelFile | None = parent
+                while ancestor is not None:
+                    ancestor.complete_local_coverage = False
+                    ancestor = ancestor.parent
+            _child_model_file.complete_local_coverage = not replaced and not _ancestor_has_staging_collision and \
                 sources.covers_remote(_remote_child, _local_child)
 
             _child_status = self.transfers.statuses.get(_child_file_id)
@@ -181,7 +202,7 @@ class ChildRenderer:
             rendering = select_child_rendering(
                 live, recent=_child_recent_transfer_state is not None, is_dir=_is_dir,
                 local_complete=(
-                    _remote_child is not None and _local_child is not None and
+                    not replaced and _remote_child is not None and _local_child is not None and
                     is_authoritative_local_file(_local_child) and _local_child.size >= _remote_child.size
                 ),
                 remote_present=_remote_child is not None, root_active=root_active,
@@ -219,10 +240,8 @@ class ChildRenderer:
             # child view can subsequently contain only the active
             # sibling tree, so preserve that completed leaf's lifecycle
             # presentation without promoting its parent directory.
-            _child_model_file.final_move_succeeded = (
-                _child_file_id in self.markers.finalized
-            )
-            if not _child_model_file.is_dir and \
+            _child_model_file.final_move_succeeded = finalized and not replaced
+            if not replaced and not _child_model_file.is_dir and \
                     _child_model_file.state == ModelFile.State.DEFAULT and \
                     downloaded_files is not None and _child_file_id in downloaded_files and \
                     (_child_model_file.final_move_succeeded or

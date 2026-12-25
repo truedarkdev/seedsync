@@ -8,6 +8,7 @@ import time
 import pytest
 
 from controller import Controller
+from controller.model_builder import ModelBuilder
 from controller.model_query import render_model_records
 from controller.staging_leaf_proof import verified_child_handoff
 from lftp import LftpJobStatus
@@ -87,7 +88,7 @@ def _drive(owner, predicate):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
-@pytest.mark.parametrize("event", ["unchanged", "missing", "short", "remote_replaced"])
+@pytest.mark.parametrize("event", ["unchanged", "missing", "short", "remote_replaced", "final_replaced"])
 def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
     with _controller(tmp_path, tmp_path / "final") as (owner, scan):
         final = tmp_path / "final" / "one"
@@ -134,14 +135,15 @@ def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
                 (final / relative).unlink()
             elif event == "short":
                 (final / relative).write_bytes(b"short")
-            elif event == "remote_replaced":
-                with payload.open("r+b") as stream:
+            elif event in ("remote_replaced", "final_replaced"):
+                changed = payload if event == "remote_replaced" else final / relative
+                with changed.open("r+b") as stream:
                     stream.write(b"new")
-                os.utime(payload, ns=(1_750_000_000_000_000_000,) * 2)
-                owner._Controller__remote_scan_process.run_loop()
-                _drive(owner, lambda: not _record(owner, key)["complete_local_coverage"])
-                assert not _record(owner, key)["final_move_pending"]
-                return
+                os.utime(changed, ns=(1_750_000_000_000_000_000,) * 2)
+                if event == "remote_replaced":
+                    owner._Controller__remote_scan_process.run_loop()
+                    _drive(owner, lambda: not _record(owner, key)["complete_local_coverage"])
+                    assert not _record(owner, key)["final_move_pending"]
             for _ in range(4):
                 scan()
                 time.sleep(0.01)
@@ -152,6 +154,11 @@ def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
                 assert row["state"] == "default" and not row["complete_local_coverage"]
                 assert not row["final_move_pending"] and not row["final_move_active"]
                 assert "queue" in row["view"]["actions"]
+                if event != "missing":
+                    child_row = next(file for file in owner._Controller__model.get_file(key).iter_children()
+                                     if file.file_id == child)
+                    assert child_row.state == ModelFile.State.DEFAULT and not child_row.final_move_succeeded
+                    assert not child_row.complete_local_coverage
                 return
             _assert_terminal_versions(versions, 86, 134217846, 2380)
 
@@ -220,3 +227,30 @@ def test_handoff_requires_exact_stage_remainder(risk):
         active.children[0].has_staging_collision = True
     child = "folder/b" if risk == "wrong_move" else "folder/a"
     assert verified_child_handoff(remote, local, active, child) == (risk == "match")
+
+
+@pytest.mark.parametrize("case", ["match", "portable", "unknown", "changed", "larger", "unmarked"])
+def test_only_contradictory_final_leaf_evidence_disproves_a_marker(case):
+    stamp = 1_700_000_000_000_000_000
+    remote = SystemFile("folder", 3, True)
+    local = SystemFile("folder", 4 if case == "larger" else 3, True)
+    remote.path_pair_id = local.path_pair_id = "one"
+    remote.add_child(SystemFile("item", 3, False, mtime_ns=stamp + 123))
+    local_time = {"portable": stamp, "unknown": None, "changed": stamp + 10_000_000_000,
+                  "unmarked": stamp + 10_000_000_000}.get(case, stamp + 123)
+    local.add_child(SystemFile("item", local.size, False, mtime_ns=local_time))
+    key = ModelFile.build_file_id("folder", "one")
+    child = ModelFile.build_file_id("folder/item", "one")
+    builder = ModelBuilder()
+    builder.set_remote_files([remote])
+    builder.set_local_files([local])
+    builder.set_downloaded_files({child})
+    if case != "unmarked":
+        builder.set_final_move_succeeded_files({child})
+    root = builder.build_model().get_file(key)
+    leaf, = root.iter_children()
+    valid = case not in ("larger", "changed")
+    assert root.complete_local_coverage is valid and leaf.complete_local_coverage is valid
+    expected = ModelFile.State.DOWNLOADED if valid else ModelFile.State.DEFAULT
+    assert root.state == leaf.state == expected
+    assert leaf.final_move_succeeded is (valid and case != "unmarked")
