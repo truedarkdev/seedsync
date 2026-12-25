@@ -20,6 +20,11 @@ class FolderWriteKind(Enum):
     STOP = auto()
     RESTORE = auto()
     RETIRE = auto()
+    COMPLETE = auto()
+
+    @property
+    def admission(self) -> bool:
+        return self not in (FolderWriteKind.RETIRE, FolderWriteKind.COMPLETE)
 
 
 class FolderWriteResult(Enum):
@@ -88,7 +93,7 @@ class FolderWrites(Generic[Launch, Waiter]):
         write = self._pending.get(file_id)
         if write is None or write.kind is FolderWriteKind.QUEUE:
             return False
-        if write.kind is not FolderWriteKind.RETIRE:
+        if write.kind.admission:
             write.retire_previous = True
         return True
 
@@ -124,7 +129,7 @@ class FolderWrites(Generic[Launch, Waiter]):
             self._warn("Could not schedule folder restart intent")
             return False
         self._pending[edit.file_id] = _FolderWrite(launch, kind, command, target, future)
-        self._admissions += kind is not FolderWriteKind.RETIRE
+        self._admissions += kind.admission
         future.add_done_callback(lambda _: self._wake())
         return True
 
@@ -165,8 +170,8 @@ class FolderWrites(Generic[Launch, Waiter]):
     def begin_shutdown(self) -> None:
         self._closing = True
         for write in self._pending.values():
-            # A Stop restore repairs a record already changed on disk.
-            if write.kind is not FolderWriteKind.RESTORE or write.retire_previous:
+            # Finish completed-folder removal and any still-owned Stop repair.
+            if write.kind not in (FolderWriteKind.RESTORE, FolderWriteKind.COMPLETE) or write.retire_previous:
                 write.future.cancel()
 
     def shutdown(self, current: Callable[[Launch], bool], retire: Callable[[str], None]
@@ -194,7 +199,7 @@ class FolderWrites(Generic[Launch, Waiter]):
             result, receipt, previous = self._settle(file_id, write, current, retire, closing)
             if result is not None:
                 del self._pending[file_id]
-                self._admissions -= write.kind is not FolderWriteKind.RETIRE
+                self._admissions -= write.kind.admission
                 yield FolderWriteCompletion(file_id, write.launch, result, write.waiters, write.retire_previous,
                                             receipt, previous)
 

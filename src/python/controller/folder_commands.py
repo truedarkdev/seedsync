@@ -65,7 +65,20 @@ class _NativeFolderRetirement:
     endpoint: tuple[object, ...]
 
 
-_FolderWriteCommand = _QueueLaunch | _AcceptedGuardedFolderQueue | StopLaunch | StopRestore | _NativeFolderRetirement
+@dataclass(frozen=True)
+class _CompletedFolderRetirement:
+    file_id: str
+    identity: tuple[str, str]
+    epoch: int
+
+    def current(self, persist: ControllerPersist, epochs: Mapping[str, int]) -> bool:
+        # A re-Queue of the same contents can have an equal restart digest.
+        return (epochs.get(self.file_id, 0) == self.epoch
+                and persist.folder_resume_intents.get(self.file_id) is self.identity)
+
+
+_FolderWriteCommand = (_QueueLaunch | _AcceptedGuardedFolderQueue | StopLaunch | StopRestore
+                       | _NativeFolderRetirement | _CompletedFolderRetirement)
 
 
 def _folder_write_failure(result: FolderWriteResult, launch: _FolderWriteCommand) -> tuple[str, int] | None:
@@ -96,6 +109,8 @@ class FolderWriteAuthority:
     def current(self, launch: _FolderWriteCommand) -> bool:
         folders = self.folders()
         persist = folders.persist
+        if isinstance(launch, _CompletedFolderRetirement):
+            return launch.current(persist, folders.epochs)
         if isinstance(launch, _NativeFolderRetirement):
             file_id = launch.attempt.scope.file_id
             return (not self.refresh.requested and self.refresh.generation == launch.refresh_generation and folders.endpoint() == launch.endpoint
@@ -168,6 +183,7 @@ class FolderWriteScheduling:
         kind = {
             StopLaunch: FolderWriteKind.STOP, StopRestore: FolderWriteKind.RESTORE,
             _NativeFolderRetirement: FolderWriteKind.RETIRE,
+            _CompletedFolderRetirement: FolderWriteKind.COMPLETE,
         }.get(type(launch), FolderWriteKind.QUEUE)
         observer = launch.measure_stopped_folder if (isinstance(launch, _QueueLaunch)
                                                        and launch.dispatch.stopped_source is not None) else None
@@ -229,7 +245,7 @@ class FolderCommandWrites:
                 launch.stop.settle(self.logger, False, "Stop outcome unavailable during shutdown", 503)
             elif isinstance(launch, _AcceptedGuardedFolderQueue):
                 self.replies.accepted(launch.command, launch.file)
-            elif not isinstance(launch, _NativeFolderRetirement):
+            elif not isinstance(launch, (_NativeFolderRetirement, _CompletedFolderRetirement)):
                 commands = [launch.command, *commands]
             for command in commands:
                 self.replies.deliver(reply, command)
@@ -251,6 +267,12 @@ class FolderCommandWrites:
                 file_id, launch, result = completed.file_id, completed.launch, completed.result
                 drain_file_ids.add(file_id)
                 waiters.extend(completed.waiters)
+                if isinstance(launch, _CompletedFolderRetirement):
+                    if result is FolderWriteResult.JOINED:
+                        retire_presentation(file_id)
+                    # A failed write leaves the old restart record for the
+                    # next verified Final scan, including after a restart.
+                    continue
                 if isinstance(launch, _QueueLaunch):
                     failure = launch.settle_restart_write(self.pending, result, completed.receipt, completed.previous)
                     if failure is None:
@@ -360,6 +382,7 @@ class FolderResumeStore:
     remote_scans: _ProgressiveScanAccumulator | None
     writer: Callable[[], None] | None
     logger: Logger
+    scheduling: FolderWriteScheduling | None = None
 
     def write(
             self, file_id: str, identity: Optional[tuple[str, str]], *, stopped_id: Optional[str] = None,
@@ -415,8 +438,19 @@ class FolderResumeStore:
 
     def retire(self, folder_id: str) -> None:
         writes = self.writes
-        if writes is None or not writes.retire_prior(folder_id):
+        if writes is not None and writes.retire_prior(folder_id):
+            return
+        scheduling = self.scheduling
+        if scheduling is None or scheduling.target is None:
             self.write(folder_id, None)
+            return
+        identity = self.persist.folder_resume_intents.get(folder_id)
+        if identity is None:
+            return
+        launch = _CompletedFolderRetirement(folder_id, identity, self.epochs.get(folder_id, 0))
+        if not scheduling.schedule(launch, scheduling.target, FolderIntentWrite(folder_id, None),
+                                   can_publish=partial(launch.current, self.persist, self.epochs)):
+            self.logger.warning("Could not schedule completed folder restart removal")
 
     def identity(
             self, file: ModelFile, source: Optional[SystemFile] = None,
@@ -459,7 +493,7 @@ class FolderResumeStore:
                         ready(file) and \
                         self.builder.has_verified_final_folder_identity(file_id) and \
                         self.identity(file) == identity:
-                    self.write(file_id, None)
+                    self.retire(file_id)
             except (ModelError, OSError):
                 continue
 

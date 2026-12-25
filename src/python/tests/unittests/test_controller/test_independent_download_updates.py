@@ -360,7 +360,7 @@ def test_initial_and_steady_progress_avoid_all_shared_data_locks(tmp_path):
                 assert updates["records"][0]["transferred_size"] == count
 
         with ThreadPoolExecutor(max_workers=1) as pool:
-            with (controller._Controller__model_lock, controller._Controller__persist.state_transaction(),
+            with (controller.download_starts._lock, controller._Controller__model_lock, controller._Controller__persist.state_transaction(),
                   controller._Controller__command_flow_lock, controller._Controller__work_state_lock):
                 for step in (5, 10, 20, 30, 40):
                     pool.submit(advance, step).result(timeout=1)
@@ -384,12 +384,77 @@ def test_queue_and_stop_share_one_scan_decision_without_reserving_the_model(tmp_
             controller._Controller__process_commands()
             return responses
 
-        with (ThreadPoolExecutor(max_workers=1) as pool, controller._Controller__model_lock,
+        with (ThreadPoolExecutor(max_workers=1) as pool, controller.download_starts._lock, controller._Controller__model_lock,
               controller._Controller__work_state_lock, controller._Controller__persist.state_transaction()):
             for target in (key, other):
                 assert pool.submit(command, Controller.Command.Action.QUEUE, target).result(timeout=1) == ["ok"]
             assert pool.submit(command, Controller.Command.Action.STOP, key).result(timeout=1) == ["ok"]
         assert controller.transfer_lifecycle.epoch(key) > controller.transfer_lifecycle.epoch(other)
+
+
+@pytest.mark.parametrize("change", ["failure", "closing", "new_queue", "new_stop", "late_queue", "late_stop"])
+def test_completed_folder_write_cannot_erase_a_successor(tmp_path, change):
+    from controller.controller_persist import ControllerPersist, FolderIntentWrite
+    from controller.folder_write_lifecycle import FolderWrites
+
+    with _downloads(tmp_path) as controller:
+        key = ModelFile.build_file_id("peer", "one")
+        path = str(tmp_path / "controller.json")
+        persist = controller._Controller__persist
+        controller._Controller__persist_controller_path = path
+        controller._Controller__folder_writes = FolderWrites(persist, controller.wake_process, controller.logger)
+        prior = ("a" * 64, "b" * 64)
+        persist.folder_resume_intents[key] = prior
+        persist.to_file(path)
+        folders = controller._folder_resume()
+        writes = controller._Controller__folder_writes
+        entered, release = Event(), Event()
+        prepare = persist._prepare_file
+
+        @contextmanager
+        def held(filename, serialize):
+            with prepare(filename, serialize) as staged:
+                if not entered.is_set():
+                    assert not ControllerPersist.from_file(staged).folder_resume_intents
+                    entered.set()
+                    assert release.wait(5)
+                    if change == "failure":
+                        raise OSError("replacement unavailable")
+                yield staged
+
+        def settle():
+            _drive(controller, lambda: key not in writes)
+
+        with patch.object(persist, "_prepare_file", held):
+            try:
+                folders.retire(key)
+                assert entered.wait(1) and key in writes and not writes.has_admission()
+                assert ControllerPersist.from_file(path).folder_resume_intents[key] == prior
+                if change.startswith("late"):
+                    release.set()
+                    writes._pending[key].future.result(timeout=2)
+                    assert not ControllerPersist.from_file(path).folder_resume_intents
+                if change.endswith(("stop", "queue")):
+                    controller.transfer_lifecycle.advance(key)
+                    stop = change.endswith("stop")
+                    successor = None if stop else tuple(list(prior))
+                    edit = FolderIntentWrite(key, successor, (key, stop))
+                    persist.join_folder_intent(persist.write_folder_intent(path, edit))
+            finally:
+                release.set()
+        if change == "closing":
+            controller._folder_command_writes().close()
+        else:
+            settle()
+        if change == "failure":
+            assert persist.folder_resume_intents[key] is prior
+            assert ControllerPersist.from_file(path).folder_resume_intents[key] == prior
+            folders.retire(key)
+            settle()
+        saved = ControllerPersist.from_file(path)
+        assert saved.folder_resume_intents == persist.folder_resume_intents == (
+            {key: prior} if change.endswith("queue") else {})
+        assert saved.stopped_file_names == persist.stopped_file_names == ({key} if change.endswith("stop") else set())
 
 
 def test_foreign_folder_proof_cannot_authorize_a_replaced_queue(tmp_path):

@@ -1890,6 +1890,7 @@ class Controller:
             self.transfer_lifecycle.epochs,
             getattr(self, "_Controller__progressive_remote_scan_state", None),
             getattr(self, "_Controller__persist_controller_state", None), self.logger,
+            self._folder_write_scheduling() if getattr(self, "_Controller__persist_controller_path", None) else None,
         )
 
     def _delete_execution(self) -> DeleteExecution:
