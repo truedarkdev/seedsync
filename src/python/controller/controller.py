@@ -1260,6 +1260,11 @@ class Controller:
             self._active_demand = ActiveScanDemand()
             self._final_moves = FinalMoveVisibility()
             self.path_runtime.begin_inventory(self.__path_pairs_by_id)
+            # Only reorder entries the first Local manifest actually contains.
+            # Saved intents still need current scanner proof and normal Queue admission.
+            for pair_id in self.__path_pairs_by_id:
+                if saved := self._startup_recovery_saved_folders(pair_id):
+                    self.__local_scan_process.prefer_roots(pair_id, saved)
 
         def start_workers() -> None:
             self._shutdown.start_runtime(

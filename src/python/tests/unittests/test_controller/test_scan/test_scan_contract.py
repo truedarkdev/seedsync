@@ -198,6 +198,18 @@ def test_terminal_observation_cannot_delay_result_handoff(fail):
     assert not worker.is_alive()
 
 
+def test_saved_roots_only_reorder_the_first_covering_manifest():
+    schedule = ScanSchedule()
+    names = ["a", "b", "c"]
+    schedule.prefer_roots("one", frozenset({"c", "../outside", "missing"}))
+    assert schedule.empty()
+    assert schedule.take() == (None, False)
+    assert schedule.visit_order("one", names) == ["c", "a", "b"]
+    assert schedule.visit_order("two", names) == names
+    assert schedule.take() == (None, False)
+    assert schedule.visit_order("one", names) == names
+
+
 def test_retired_root_hints_follow_the_scan_covering_their_pair():
     schedule = ScanSchedule()
     names = ["a", "b", "c"]

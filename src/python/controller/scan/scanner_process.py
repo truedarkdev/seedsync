@@ -1024,6 +1024,11 @@ class ScannerProcess:
         if schedule is not None and self.__configured_path_pair_ids and pair in self.__configured_path_pair_ids:
             schedule.allow_completion(pair)
 
+    def prefer_roots(self, pair: str, names: frozenset[str]) -> None:
+        """Set visit order without scheduling a targeted scan or waking the coordinator."""
+        assert self.__scan_target_queue is not None
+        self.__scan_target_queue.prefer_roots(pair, names)
+
     def force_scan(self, path_pair_id: Optional[str] = None, *, caller: str = "unspecified",
                    first: tuple[str, ...] = ()) -> None:
         """Force process to wake and do an immediate scan"""

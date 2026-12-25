@@ -48,6 +48,11 @@ class ScanSchedule:
             # scan of this pair can begin another handoff interval.
             self._completion_until.setdefault(pair, monotonic() + self.COMPLETION_WINDOW_MS / 1000)
 
+    def prefer_roots(self, pair: str, names: frozenset[str]) -> None:
+        """Attach hints to the next covering scan without changing its scope."""
+        with self.mutex:
+            self._waiting_roots.setdefault(pair, set()).update(names)
+
     def request(self, pair: str | None, *, first: tuple[str, ...] = ()) -> str:
         with self.mutex:
             if first:

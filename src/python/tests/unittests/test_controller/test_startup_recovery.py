@@ -378,6 +378,84 @@ def test_saved_folder_restart_isolated_from_failed_local_sibling(saved_pairs, mo
         assert calls == expected
 
 
+def test_saved_folder_restarts_before_an_earlier_sibling_finishes_scanning(saved_pairs, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from controller.scan.local_scanner import LocalScanner
+    from controller.scan.multi_path_scanner import MultiPathLocalScanner
+    from controller.scan.scanner_process import ScannerProcess
+    from model import Model
+    from .test_private_copy_controller_isolation import _fixture_controller
+
+    previous, _ = saved_pairs
+    controller = _fixture_controller(tmp_path)
+    controller._Controller__context.config = previous._Controller__context.config
+    controller._Controller__path_pairs_by_id = pairs = previous._Controller__path_pairs_by_id
+    controller._Controller__path_pair_staging_paths = stages = previous._Controller__path_pair_staging_paths
+    controller._Controller__explicit_staging_path_configured = True
+    persist = controller._Controller__persist
+    persist.folder_resume_intents.update(previous._Controller__persist.folder_resume_intents)
+    controller._Controller__model = Model(persist.folder_resume_intents)
+    controller._startup_recovery = StartupRecovery()
+    controller._Controller__lftp = backend = previous._Controller__lftp
+    backend.queue.return_value = True
+    calls = []
+    backend.queue.side_effect = lambda name, is_dir, remote_base_dir_path, **_: calls.append(
+        (name, remote_base_dir_path)) or True
+    local = controller._Controller__local_scan_process = ScannerProcess(MultiPathLocalScanner([
+        LocalScanner(pair.local_path, False, staging_path=stages[key], path_pair_id=key) for key, pair in pairs.items()
+    ]), 0, False)
+    remote = controller._Controller__remote_scan_process = ScannerProcess(MultiPathLocalScanner([
+        LocalScanner(str(tmp_path / key / "remote"), False, path_pair_id=key) for key in pairs
+    ]), 0, False)
+    # Drive the actual first generation explicitly, keeping the sibling blocked
+    # while the controller consumes the target's partial scan proof.
+    monkeypatch.setattr(controller._shutdown, "start_runtime", lambda *args: None)
+    other = tmp_path / "first/final/aaa"
+    other.mkdir()
+    (other / "leaf").write_bytes(b"other")
+    entered, release = Event(), Event()
+    scan = os.scandir
+
+    def held(path):
+        if not isinstance(path, int) and os.fsdecode(path) == str(other):
+            entered.set()
+            assert release.wait(5)
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", held)
+    expected = [("same", str(tmp_path / key / "remote")) for key in sorted(pairs)]
+    try:
+        controller.start()
+        remote.run_loop()
+        controller.runtime_turn.run()
+        assert not calls
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(local.run_loop)
+            try:
+                assert entered.wait(1)
+                deadline = time.monotonic() + 2
+                while len(calls) < 2 and time.monotonic() < deadline:
+                    controller.runtime_turn.run()
+                    time.sleep(0.005)
+                assert sorted(calls) == expected
+                assert not controller.scans.reconciled("first")
+                assert controller._startup_recovery.admitted_early("first", "same")
+            finally:
+                release.set()
+                worker.result(2)
+        for _ in range(24):
+            controller.runtime_turn.run()
+            time.sleep(0.005)
+        assert controller.scans.reconciled("first")
+        assert controller._Controller__model.has_root_file(ModelFile.build_file_id("aaa", "first"))
+        assert sorted(calls) == expected
+    finally:
+        controller.exit()
+        local.close_queues()
+        remote.close_queues()
+
+
 def test_retry_reopens_only_the_saved_folder_that_lost_scan_authority():
     recovery = StartupRecovery()
     recovery.admit_early("first", "one")
