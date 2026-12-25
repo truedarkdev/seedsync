@@ -336,8 +336,14 @@ class _DurableShortWrite(OSError):
 
 _TRACE_INGRESS_DEFAULTS = {"pending_known": False, **dict.fromkeys((
     "critical_pending", "normal_pending", "critical_rejected", "normal_rejected", "unresolved",
+    "critical_queue_full", "normal_queue_full", "critical_capacity", "normal_capacity",
 ))}
-_TRACE_DURABLE_DEFAULTS = dict.fromkeys(("accepted", "written", "lost", "critical_lost", "normal_lost", "unknown"))
+_TRACE_DURABLE_COUNTERS = (
+    "accepted", "written", "lost", "critical_lost", "normal_lost", "unknown",
+    "critical_queue_full", "normal_queue_full", "critical_capacity", "normal_capacity",
+    "writer_failures", "flush_failures",
+)
+_TRACE_DURABLE_DEFAULTS = dict.fromkeys((*_TRACE_DURABLE_COUNTERS, "writer_generation"))
 
 
 def unavailable_trace_health(reason: str) -> dict[str, object]:
@@ -348,8 +354,8 @@ def unavailable_trace_health(reason: str) -> dict[str, object]:
 
 
 def _durable_performance_values(source: object) -> dict[str, int] | None:
-    if isinstance(source, dict) and all(type(source.get(key)) is int and source[key] >= 0 for key in _TRACE_DURABLE_DEFAULTS):
-        return {key: source[key] for key in _TRACE_DURABLE_DEFAULTS}
+    if isinstance(source, dict) and all(type(source.get(key)) is int and source[key] >= 0 for key in _TRACE_DURABLE_COUNTERS):
+        return {key: source[key] for key in _TRACE_DURABLE_COUNTERS}
     return None
 
 
@@ -463,6 +469,8 @@ class BreadcrumbDurableSpool:
             "lost": 0,
             "critical_lost": 0,
             "normal_lost": 0,
+            "critical_queue_full": 0,
+            "normal_queue_full": 0,
             "writer_failures": 0,
             "flush_count": 0,
             "rotation_count": 0,
@@ -553,15 +561,17 @@ class BreadcrumbDurableSpool:
                 target.put_nowait((snapshot, critical, estimated_bytes))
                 self.__queued_bytes += estimated_bytes
                 self.__health["accepted"] += 1
-        except (queue.Full, OSError, ValueError):
-            self.__record_loss(critical)
+        except (queue.Full, OSError, ValueError) as error:
+            self.__record_loss(critical, full=isinstance(error, queue.Full))
             return False
         self.__wake.set()
         return True
 
-    def __record_loss(self, critical: bool) -> None:
+    def __record_loss(self, critical: bool, *, full: bool = False) -> None:
         with self.__lock:
             self.__record_loss_locked(critical)
+            if full:
+                self.__health["critical_queue_full" if critical else "normal_queue_full"] += 1
 
     def __record_loss_locked(self, critical: bool) -> None:
         self.__health["lost"] += 1
@@ -1699,6 +1709,8 @@ class BreadcrumbTraceEmitter:
         critical_reservation_unknown_count: Optional[multiprocessing.Value] = None,
         normal_reservation_unknown_count: Optional[multiprocessing.Value] = None,
         durable_reconcile_gate: Optional[_EnabledGate] = None,
+        critical_full_count: Optional[multiprocessing.RawValue] = None,
+        normal_full_count: Optional[multiprocessing.RawValue] = None,
     ):
         # ``record_queue`` remains the positional normal-lane compatibility
         # argument for old child constructors. New collectors pass a distinct
@@ -1719,6 +1731,8 @@ class BreadcrumbTraceEmitter:
         self.__root_progress_summary_count = root_progress_summary_count
         self.__critical_rejected_count = critical_rejected_count
         self.__normal_rejected_count = normal_rejected_count
+        self.__critical_full_count = critical_full_count
+        self.__normal_full_count = normal_full_count
         self.__critical_enqueued_count = critical_enqueued_count
         self.__normal_enqueued_count = normal_enqueued_count
         self.__closed_gate = closed_gate
@@ -1882,8 +1896,8 @@ class BreadcrumbTraceEmitter:
             # This only acknowledges process-queue admission. The collector
             # remains authoritative for retention, policy, and deduplication.
             return "enqueued"
-        except (queue.Full, OSError, ValueError):
-            self.__reject(critical)
+        except (queue.Full, OSError, ValueError) as error:
+            self.__reject(critical, full=isinstance(error, queue.Full))
             self.__root_progress_reject_if_applicable(
                 metadata.get("category", source), metadata.get("_root_progress"),
             )
@@ -2058,7 +2072,7 @@ class BreadcrumbTraceEmitter:
         except (TypeError, ValueError, UnicodeError, json.JSONDecodeError):
             return None
 
-    def __reject(self, critical: bool = False) -> None:
+    def __reject(self, critical: bool = False, *, full: bool = False) -> None:
         try:
             with self.__rejected_count.get_lock():
                 self.__rejected_count.value += 1
@@ -2069,6 +2083,10 @@ class BreadcrumbTraceEmitter:
             try:
                 with counter.get_lock():
                     counter.value += 1
+                    if full:
+                        reason = self.__critical_full_count if critical else self.__normal_full_count
+                        if reason is not None:
+                            reason.value += 1
             except Exception:
                 pass
 
@@ -2744,6 +2762,10 @@ class BreadcrumbTraceCollector:
         self.__critical_ingress_rejected_seen = 0
         self.__critical_ingress_rejected_total = 0
         self.__normal_ingress_rejected_count = multiprocessing.Value("L", 0)
+        # Each subset shares its lane's existing rejection lock and lifetime.
+        self.__critical_ingress_full_count = multiprocessing.RawValue("L", 0)
+        self.__normal_ingress_full_count = multiprocessing.RawValue("L", 0)
+        self.__writer_generation = 0
         self.__normal_ingress_rejected_seen = 0
         self.__normal_ingress_rejected_total = 0
         self.__critical_ingress_enqueued_count = multiprocessing.Value("L", 0)
@@ -2869,6 +2891,8 @@ class BreadcrumbTraceCollector:
                     critical_record_queue=self.__critical_external_records,
                     critical_rejected_count=self.__critical_ingress_rejected_count,
                     normal_rejected_count=self.__normal_ingress_rejected_count,
+                    critical_full_count=self.__critical_ingress_full_count,
+                    normal_full_count=self.__normal_ingress_full_count,
                     critical_enqueued_count=self.__critical_ingress_enqueued_count,
                     normal_enqueued_count=self.__normal_ingress_enqueued_count,
                     closed_gate=self.__ingress_closed_gate,
@@ -3032,17 +3056,23 @@ class BreadcrumbTraceCollector:
         """Return fixed trace counters without waiting for collector locks."""
         def ingress_values() -> dict[str, object] | str:
             try:
-                rejected = []
-                for counter in (self.__critical_ingress_rejected_count, self.__normal_ingress_rejected_count):
+                counts = {}
+                for lane, counter, full, records in (
+                    ("critical", self.__critical_ingress_rejected_count, self.__critical_ingress_full_count,
+                     self.__critical_external_records),
+                    ("normal", self.__normal_ingress_rejected_count, self.__normal_ingress_full_count,
+                     self.__normal_external_records),
+                ):
                     lock = counter.get_lock()
                     if not lock.acquire(False):
                         return "shared_counter_busy"
                     try:
-                        rejected.append(max(0, int(counter.value)))
+                        counts[lane + "_rejected"] = max(0, int(counter.value))
+                        counts[lane + "_queue_full"] = int(full.value)
+                        counts[lane + "_capacity"] = getattr(records, "_maxsize", 0)
                     finally:
                         lock.release()
-                return dict(critical_rejected=rejected[0], normal_rejected=rejected[1],
-                            unresolved=max(0, int(self.__ingress_unresolved)))
+                return dict(counts, unresolved=max(0, int(self.__ingress_unresolved)))
             except BlockingIOError:
                 return "shared_counter_busy"
             except Exception:
@@ -3051,10 +3081,14 @@ class BreadcrumbTraceCollector:
         def durable_values() -> dict[str, int] | str:
             try:
                 if self.__durable_spool is not None:
-                    return self.__durable_spool.performance_health_values()
-                return try_observe(self.__lock, lambda: (
-                    _durable_performance_values(self.__durable_last_snapshot) or "durable_cache_incomplete"
-                )) or "collector_busy"
+                    values = self.__durable_spool.performance_health_values()
+                else:
+                    values = try_observe(self.__lock, lambda: (
+                        _durable_performance_values(self.__durable_last_snapshot) or "durable_cache_incomplete"
+                    )) or "collector_busy"
+                if isinstance(values, dict):
+                    values["writer_generation"] = self.__writer_generation
+                return values
             except Exception:
                 return "durable_read_failed"
 
@@ -3796,6 +3830,7 @@ class BreadcrumbTraceCollector:
             with self.__lock:
                 if self.__durable_spool is None:
                     self.__durable_spool = new_spool
+                    self.__writer_generation += 1
                 else:
                     # The lifecycle lock normally makes this impossible, but
                     # never leave a second writer owner running if a legacy

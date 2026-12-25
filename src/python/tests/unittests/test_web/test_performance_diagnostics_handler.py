@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from concurrent.futures import Future
 from datetime import datetime, timedelta
-from queue import Queue
+from queue import Full, Queue
 from threading import Event, Lock, RLock, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
@@ -301,6 +301,64 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
 
 
 class TestPerformanceDiagnosticsHandler(unittest.TestCase):
+    def test_trace_health_separates_full_queues_from_other_failures_and_writer_restarts(self):
+        context = MagicMock()
+        context.args.html_path = "/tmp"
+        context.config = Config()
+        context.performance_diagnostics = PerformanceDiagnosticsCollector(lambda: True)
+        enabled = False
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        trace = BreadcrumbTraceCollector(
+            lambda: enabled, max_entries=8, durable_enabled=True, durable_path=directory.name,
+        )
+        self.addCleanup(trace.close)
+        context.breadcrumb_trace = trace
+        controller = _controller()
+        auth = ApiKeyStore()
+        token = auth.create_api_key("test", ["admin"])["secret"]
+        app = WebApp(context, controller, auth_store=auth)
+        PerformanceDiagnosticsHandler(context, controller).add_routes(app)
+        client = TestApp(app, extra_environ={"HTTP_AUTHORIZATION": "Bearer " + token})
+
+        def health():
+            return client.get("/server/admin/performance-diagnostics/v1").json["trace_health"]
+
+        emitter = trace.create_emitter()
+        self.assertEqual("disabled", emitter.record("test", "inactive"))
+        self.assertEqual(0, health()["ingress"]["normal_queue_full"])
+        self.assertFalse(health()["durable"]["known"])
+        enabled = True
+        trace.sync_enabled_state()
+        spool = trace._BreadcrumbTraceCollector__durable_spool
+        for lane, category, ingress, durable in (
+            ("normal", "model.progress", trace._BreadcrumbTraceCollector__normal_external_records, spool.normal_queue),
+            ("critical", "queue.lifecycle", trace._BreadcrumbTraceCollector__critical_external_records, spool.critical_queue),
+        ):
+            for error in (Full, OSError):
+                with patch.object(ingress, "put_nowait", side_effect=error):
+                    self.assertEqual("dropped", emitter.record("test", "event", category=category))
+                with patch.object(durable, "put_nowait", side_effect=error):
+                    self.assertEqual("retained", trace.record("test", error.__name__, category=category))
+            report = health()
+            self.assertEqual(2, report["ingress"][lane + "_rejected"])
+            self.assertEqual(2, report["durable"][lane + "_lost"])
+            for stage in ("ingress", "durable"):
+                self.assertEqual(1, report[stage][lane + "_queue_full"])
+
+        self.assertEqual(8, report["ingress"]["normal_capacity"])
+        self.assertEqual(192, report["durable"]["normal_capacity"])
+        self.assertEqual(0, report["durable"]["writer_failures"])
+        self.assertEqual("enqueued", emitter.record("test", "recovered"))
+        enabled = False
+        trace.sync_enabled_state()
+        enabled = True
+        trace.sync_enabled_state()
+        restarted = health()
+        self.assertGreater(restarted["durable"]["writer_generation"], report["durable"]["writer_generation"])
+        self.assertEqual(0, restarted["durable"]["normal_queue_full"])
+        self.assertEqual(1, restarted["ingress"]["normal_queue_full"])
+
     def test_authenticated_endpoint_composes_fixed_counts_and_trace_health(self):
         controller = _controller()
         controller._Controller__command_queue.put(

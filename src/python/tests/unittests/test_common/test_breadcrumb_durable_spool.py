@@ -198,6 +198,10 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
             ),
         )
         self.assertGreater(collector.ingress_snapshot()["critical_pending"], 0)
+        health = collector.performance_diagnostic_health_snapshot()["ingress"]
+        self.assertEqual(400, health["normal_queue_full"])
+        self.assertEqual(health["normal_rejected"], health["normal_queue_full"])
+        self.assertEqual(0, health["critical_queue_full"])
         collector.close()
 
     def test_health_sidecar_is_atomic_and_permissions_are_private(self):
@@ -1885,6 +1889,8 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
         self.assertLess(sum(durations), 1.0)
         self.assertEqual(attempts, health["accepted"] + health["lost"])
         self.assertGreater(health["normal_lost"], 0)
+        self.assertEqual(health["normal_lost"], health["normal_queue_full"])
+        self.assertEqual(0, health["critical_queue_full"])
 
     def test_steady_burst_coalesces_write_and_fsync_batches_before_terminal_close(self):
         if os.name == "nt":
