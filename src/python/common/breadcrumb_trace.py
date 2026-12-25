@@ -2232,6 +2232,9 @@ def _bounded_ingress_record(source: object, message: object, details: object,
         }
     except Exception:
         return None
+    finally:
+        # Release the recursive closure and its per-observation budgets now.
+        del sanitize
     if not isinstance(record["source"], str) or not isinstance(record["message"], str):
         return None
     return record
