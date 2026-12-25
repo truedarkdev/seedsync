@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 from collections.abc import Mapping
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from common import ServiceExit
 from common.breadcrumb_trace import (
@@ -568,42 +568,50 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
             self.assertTrue(collector.flush_durable(2.0))
             collector.close()
 
-    def test_short_batch_write_counts_completed_records_and_loss(self):
-        class ShortWriter:
-            def __init__(self):
-                self.calls = 0
+    def test_batch_write_retains_only_complete_json_lines_and_counts_each_lane(self):
+        for mode, completed in (("normal", 3), ("short", 1), ("boundary", 1), ("raise", 0), ("flush", 0)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as path:
+                spool = BreadcrumbDurableSpool(path, batch_size=3, flush_interval_seconds=0.01)
+                spool.close(timeout=2.0)
+                active = os.path.join(path, "breadcrumbs.jsonl")
+                messages = ["one\nline", "twø", "three"]
+                with open(active, "r+b", buffering=0) as raw:
+                    start = raw.seek(0, os.SEEK_END)
+                    handle = Mock(wraps=raw)
 
-            def write(self, value):
-                self.calls += 1
-                return len(value) if self.calls == 1 else len(value) - 1
+                    def write(data):
+                        if mode == "normal":
+                            return raw.write(data)
+                        prefix = data.index(b"\n") + 1
+                        cutoff = prefix if mode == "boundary" else data.index("ø".encode()) + 1
+                        written = raw.write(data[:cutoff])
+                        if mode == "raise":
+                            raise OSError("unknown write offset")
+                        return written
 
-            def seek(self, *_args):
-                return None
-
-            def truncate(self):
-                return None
-
-            def flush(self):
-                return None
-
-            def close(self):
-                return None
-
-        with tempfile.TemporaryDirectory() as path:
-            spool = BreadcrumbDurableSpool(path, batch_size=2, flush_interval_seconds=0.01)
-            spool.close(timeout=2.0)
-            fake = ShortWriter()
-            spool._BreadcrumbDurableSpool__file_handle = fake
-            spool._BreadcrumbDurableSpool__file_path = os.path.join(path, "breadcrumbs.jsonl")
-            spool._BreadcrumbDurableSpool__file_size = 0
-            spool._BreadcrumbDurableSpool__write_batch([
-                ({"message": "one"}, True, 32),
-                ({"message": "two"}, False, 32),
-            ])
-            health = spool.snapshot()
-            self.assertEqual(1, health["written"])
-            self.assertEqual(1, health["lost"])
-            self.assertEqual(1, health["partial_write_failures"])
+                    handle.write.side_effect = write
+                    if mode == "flush":
+                        handle.flush.side_effect = OSError("prefix flush failed")
+                    spool._BreadcrumbDurableSpool__file_handle = handle
+                    spool._BreadcrumbDurableSpool__file_path = active
+                    spool._BreadcrumbDurableSpool__file_size = start
+                    spool._BreadcrumbDurableSpool__write_batch([
+                        ({"message": message}, index != 1, 32) for index, message in enumerate(messages)
+                    ])
+                    handle.write.assert_called_once()
+                health = spool.snapshot()
+                self.assertEqual(completed, health["written"])
+                self.assertEqual(3 - completed, health["lost"])
+                self.assertEqual(int(completed != 3), health["normal_lost"])
+                self.assertEqual(2 - completed if completed < 3 else 0, health["critical_lost"])
+                self.assertEqual(int(mode != "normal"), health["partial_write_failures"])
+                self.assertEqual(int(mode == "flush"), health["flush_failures"])
+                self.assertEqual(int(completed > 0), health["flush_count"])
+                with open(active, "rb") as result:
+                    result.seek(start)
+                    rows = [json.loads(line) for line in result]
+                self.assertEqual(messages[:completed], [row["message"] for row in rows])
+                self.assertTrue(all(row["session_id"] == health["session_id"] for row in rows))
 
     def test_short_second_record_cannot_make_uncommitted_session_offline_valid(self):
         if os.name == "nt":

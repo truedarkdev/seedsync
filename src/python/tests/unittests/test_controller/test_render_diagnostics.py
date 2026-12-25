@@ -1,6 +1,7 @@
 """Exercise render observation delivery through a controller turn and the real collector."""
 
 from contextlib import contextmanager
+import json
 from logging import getLogger
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -21,7 +22,6 @@ def test_publication_signature_work_leaves_the_turn_and_preserves_coalescing():
     emitter = collector.create_emitter()
     trace = ModelRenderTrace(getLogger(__name__))
     trace.set_emitter(emitter)
-    import json
     from threading import get_ident
     producer = get_ident()
     calls = []
@@ -134,3 +134,52 @@ def test_nested_turns_flush_in_order_at_the_bound_without_dropping_records():
         assert [row["details"]["index"] for row in collector.snapshot()["entries"]] == [0, 1, 2]
     finally:
         collector.close(timeout=2)
+
+
+@pytest.mark.parametrize("mode", ["disabled", "enabled", "write_failure"])
+def test_durable_writer_cannot_change_peer_queue_or_progress(tmp_path, mode):
+    from controller import Controller
+    from model import ModelFile
+    from tests.unittests.test_controller.test_independent_download_updates import _downloads, _drive, _status, _submit
+
+    path = tmp_path / "trace"
+    path.mkdir(mode=0o700)
+    collector = BreadcrumbTraceCollector(lambda: mode != "disabled", durable_enabled=True, durable_path=str(path))
+    try:
+        if mode != "disabled":
+            collector.record("controller", "ready")
+            assert collector.flush_durable(timeout=2)
+            if mode == "write_failure":
+                spool = collector._BreadcrumbTraceCollector__durable_spool
+                handle = spool._BreadcrumbDurableSpool__file_handle
+                spool._BreadcrumbDurableSpool__file_handle = Mock(wraps=handle)
+                spool._BreadcrumbDurableSpool__file_handle.write.side_effect = OSError("writer unavailable")
+        with _downloads(tmp_path) as controller:
+            controller._Controller__context.breadcrumb_trace = collector
+            controller._Controller__model_builder.set_stop_resume_trace_breadcrumb(collector.create_emitter())
+            controller._Controller__persist.downloaded_file_names.add(ModelFile.build_file_id("previous", "one"))
+            controller._Controller__updater.sync_persist_to_all_builders()
+            controller._Controller__model_builder.request_rebuild()
+            controller.runtime_turn.run()
+            key = ModelFile.build_file_id("peer", "one")
+            queued = _submit(controller, Controller.Command.Action.QUEUE, key)
+            _drive(controller, lambda: queued)
+            assert queued == ["ok"]
+            for progress in (10, 40):
+                controller._lftp_status.refresh_at()
+                controller._Controller__lftp.status.return_value = [_status(1, "one", progress)]
+                controller.runtime_turn.run()
+                assert controller._Controller__model.get_file(key).state == ModelFile.State.DOWNLOADING
+                assert controller.get_model_root_updates("one", [key])["records"][0]["transferred_size"] == progress
+    finally:
+        collector.close(timeout=3)
+    health = collector.durable_snapshot()
+    if mode == "write_failure":
+        assert health["writer_failures"] and health["partial_write_failures"] and health["lost"]
+    elif mode == "enabled":
+        assert health["written"] == health["accepted"] and not health["lost"]
+        rows = [json.loads(line) for line in (path / "breadcrumbs.jsonl").read_bytes().splitlines()]
+        messages = {row.get("message") for row in rows}
+        assert {"model_candidate", "model_live_publication"} <= messages
+    else:
+        assert not health["accepted"]

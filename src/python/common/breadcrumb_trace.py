@@ -1142,49 +1142,47 @@ class BreadcrumbDurableSpool:
                     raise _DurableRetentionFailure(
                         "durable session boundary is not committed",
                     )
-            encoded = []
+            encoded = bytearray()
             for record, _critical, _estimated_bytes in batch:
                 # Bind every durable record to this writer session. The
                 # independent boundary is committed by ``__run`` before this
                 # method can write any ordinary record.
                 payload_record = dict(record)
                 payload_record["session_id"] = self.__session_id
-                encoded.append((json.dumps(
+                encoded.extend((json.dumps(
                     payload_record, separators=(",", ":"), ensure_ascii=False,
                     allow_nan=False,
                 ) + "\n").encode("utf-8"))
-            self.__open_file(sum(len(item) for item in encoded))
+            self.__open_file(len(encoded))
             if self.__file_handle is None:
                 raise OSError("durable breadcrumb file is not open")
             batch_start_size = self.__file_size
-            for item in encoded:
-                item_start = self.__file_size
-                try:
-                    written = self.__file_handle.write(item)
-                    if written is None:
-                        written = len(item)
-                    if written != len(item):
-                        with self.__lock:
-                            self.__health["partial_write_failures"] += 1
-                        raise _DurableShortWrite("short durable breadcrumb write")
-                except Exception as write_error:
-                    # A write may have raised after writing a prefix. Always
-                    # return to this item's boundary before closing the file;
-                    # otherwise the next writer could create malformed JSONL.
-                    if not isinstance(write_error, _DurableShortWrite):
-                        with self.__lock:
-                            self.__health["partial_write_failures"] += 1
-                    if not self.__rollback_file(item_start):
-                        if not self.__quarantine_active_file():
-                            raise _DurableQuarantineFailure(
-                                "durable active file quarantine failed"
-                            )
-                        raise _DurableRollbackFailure(
-                            "durable write rollback failed"
-                        )
-                    raise
-                self.__file_size += int(written)
-                written_count += 1
+            # One unbuffered write per existing batch. Only a returned byte
+            # count can establish a complete prefix after a short write.
+            write_error: Exception | None = None
+            try:
+                written = self.__file_handle.write(encoded)
+                if written != len(encoded):
+                    write_error = _DurableShortWrite("short durable breadcrumb write")
+            except Exception as error:
+                written = 0
+                write_error = error
+            if write_error is not None:
+                with self.__lock:
+                    self.__health["partial_write_failures"] += 1
+                # Embedded newlines are escaped by the compact JSON encoder.
+                prefix = 0
+                if type(written) is int and 0 < written < len(encoded):
+                    prefix = encoded.rfind(b"\n", 0, written) + 1
+                if not self.__rollback_file(batch_start_size + prefix):
+                    if not self.__quarantine_active_file():
+                        raise _DurableQuarantineFailure("durable active file quarantine failed")
+                    raise _DurableRollbackFailure("durable write rollback failed")
+                if not prefix:
+                    raise write_error
+                written_count = encoded.count(b"\n", 0, prefix)
+            else:
+                self.__file_size += len(encoded)
             try:
                 self.__file_handle.flush()
                 # A successful durable acknowledgement includes both the
@@ -1207,6 +1205,11 @@ class BreadcrumbDurableSpool:
                         "durable flush rollback failed"
                     )
                 raise
+            if write_error is not None:
+                # Only a successfully flushed prefix counts as written.
+                with self.__lock:
+                    self.__health["flush_count"] += 1
+                raise write_error
             # The bytes and flush have succeeded. Account them before the
             # retention check so a later prune failure cannot rewrite a true
             # successful flush as data loss.
