@@ -81,8 +81,8 @@ class CompletionGate:
                     self.builder.has_verified_pending_regular_source(file_id, receipt["root"]) is True)
             return regular
 
-        def peer() -> dict[str, object] | None:
-            if file.is_dir or pair is None:
+        def regular_peer() -> dict[str, object] | None:
+            if pair is None:
                 return None
             proof = witness()
             if proof.verified and callable(self.ownership_clear) and self.ownership_clear(file) is True:
@@ -90,12 +90,21 @@ class CompletionGate:
             return None
 
         remote = pair in self.remote or (self.remote_covered is not None and self.remote_covered(file) is True)
+
+        def folder_peer() -> bool:
+            # Even a reconciled pair may have a newer request for this root.
+            # A partial pair already went through this check in authorize().
+            return (pair is not None and callable(self.ownership_clear)
+                    and (pair not in self.local or self._local_root(file, file_id, witness))
+                    and self.ownership_clear(file) is True)
+
         scope = CompletionScope(
             pair in self.local, remote, self.poll.healthy, self.idle(),
             file_id in self.poll.active, pair is not None and file.name in self.poll.unscoped,
         )
-        decision = scope.authorize(lambda: self._local_root(file, file_id, witness), peer,
-                                   journal_recovery=journal_recovery)
+        decision = scope.authorize(lambda: self._local_root(file, file_id, witness), regular_peer,
+                                   journal_recovery=journal_recovery,
+                                   read_folder_peer=folder_peer if file.is_dir else None)
         return decision, regular
 
     def _local_root(self, file: ModelFile, file_id: str, witness: Callable[[], RegularSourceProof]) -> bool:
@@ -110,7 +119,7 @@ class CompletionGate:
                 if file.path_pair_id not in remote and self.remote_covered is not None and self.remote_covered(file):
                     remote.add(file.path_pair_id)
                 return root_proof.assess(
-                    file, self.builder, process, accumulator, remote_pairs=remote,
+                    file, self.builder, process, accumulator, remote_pairs=remote, local_pairs=self.local,
                 ).proof is not None
             cohort = LocalScanCohort.bind(getattr(process, "session_token", None), getattr(process, "generation", None))
             if cohort is None:

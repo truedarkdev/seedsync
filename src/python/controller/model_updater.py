@@ -1810,7 +1810,7 @@ class ModelUpdater:
                            getattr(controller, "_Controller__progressive_local_scan_state", None)),
             provenance=partial(self._pending_completion_provenance, controller),
             receipt=partial(_pending_regular_proof_current, controller),
-            ownership_clear=(lambda file: controller._completion_custody().regular_ownership_clear(file))
+            ownership_clear=(lambda file: controller._completion_custody().root_ownership_clear(file))
             if hasattr(controller, "_completion_custody") else None,
             idle=lambda: bool(getattr(getattr(controller, "_lftp_status", None), "idle_authoritative", False)),
             trace=self.completion_trace, correlation=transfer.observations.correlation,
@@ -2086,7 +2086,7 @@ class ModelUpdater:
                         root = model_builder.get_remote_source_root(key)
                         if root is not None and scans.unresolved(root.path_pair_id, root.name):
                             return False
-                    return model_builder.has_verified_complete_staging_remote_identity(key)
+                    return model_builder.has_complete_staging_folder_scan(key)
 
                 candidates.reserve_complete_folders(
                     transfer.rows.consumed, completions.snapshot().file_ids, verified_folder,

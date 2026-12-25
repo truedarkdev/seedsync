@@ -22,13 +22,18 @@ from .pair_work import pair_path
 from .placement_artifacts import staging_artifacts_present
 from .placement_commands import retry_paths_overlap
 from .placement_completion import PlacementHistory
-from .storage_geometry import backing_directory, path_contains, safe_local_candidate
+from .queue_staging import folder_leaves_current
+from .staging_leaf_proof import verified_complete_transfer_tree
+from .storage_geometry import (
+    backing_directory, path_contains, retry_root_layout_is_disjoint, retry_root_logical_scopes, safe_local_candidate,
+)
 
 if TYPE_CHECKING:
     from logging import Logger
 
     from model.transfer import TransferStatus
     from model import Model
+    from system import SystemFile
 
     from .child_resume import CensusRoots, ChildResumeOwner
     from .controller_persist import ControllerPersist
@@ -73,7 +78,8 @@ def owns_completion_publication(
 
 
 class CompletionBusy(Protocol):
-    def __call__(self, pair_id: str | None, *, ignored_pending_completion_file_id: str | None = None) -> set[str]: ...
+    def __call__(self, pair_id: str | None, *, ignored_pending_completion_file_id: str | None = None,
+                 ignored_deferred_move_file_id: str | None = None) -> set[str]: ...
 
 
 @dataclass(frozen=True)
@@ -252,13 +258,21 @@ class CompletionCustody:
                 (not requires_census(self.backend) or self.complete_membership(statuses)) and
                 all(status.path_pair_id in self.paths.pairs for status in statuses))
 
-    def regular_ownership_clear(self, file: ModelFile) -> bool:
-        """Use the updater's work-state transaction to disprove overlapping work."""
+    def root_ownership_clear(self, file: ModelFile) -> bool:
+        """Disprove overlapping work on the controller's single writer."""
         pair_id = file.path_pair_id
-        if (file.is_dir or file.full_path != file.name or pair_id is None or pair_id not in self.paths.pairs or
+        if (file.parent is not None or file.full_path != file.name or pair_id is None or pair_id not in self.paths.pairs or
                 self.refresh.requested or self.work.reserved(pair_id) or
                 not requires_census(self.backend) or not self.census_current()):
             return False
+        scopes = (file.name,)
+        if file.is_dir:
+            if not self._folder_census_current() or not (roots := self.paths.roots(file.name, pair_id)):
+                return False
+            scopes = retry_root_logical_scopes(file.name, *roots)
+
+        def overlaps(path: str) -> bool:
+            return any(retry_paths_overlap(path, scope) for scope in scopes)
 
         def overlaps_or_unknown(file_id: object) -> bool:
             try:
@@ -268,24 +282,73 @@ class CompletionCustody:
             if not isinstance(scoped, list) or len(scoped) != 2 or not isinstance(scoped[0], str) or \
                     scoped[0] not in self.paths.pairs or not isinstance(scoped[1], str):
                 return True
-            return scoped[0] == pair_id and retry_paths_overlap(scoped[1], file.name)
+            return scoped[0] == pair_id and overlaps(scoped[1])
 
+        # A deferred root retries its own pending placement. Keep real
+        # reservations, commands and every descendant in the conflict set.
         busy = self.busy_ids(
             pair_id, ignored_pending_completion_file_id=file.file_id,
+            ignored_deferred_move_file_id=file.file_id if file.is_dir else None,
         )
         # A queued command may still carry a relative alias instead of a
         # canonical ID. The pair-specific busy snapshot resolved its scope.
-        if any(retry_paths_overlap(
-                path if (path := pair_path(file_id, pair_id)) is not None else file_id,
-                file.name,
-        ) for file_id in busy):
+        if any(overlaps(path if (path := pair_path(file_id, pair_id)) is not None else file_id) for file_id in busy):
             return False
         if any(overlaps_or_unknown(file_id) for file_id in self.intents) or \
                 any(overlaps_or_unknown(file_id) for file_id in self.children):
             return False
         if any(map(overlaps_or_unknown, self.lftp.non_status_file_ids())):
             return False
-        return self.regular_scope_disjoint(pair_id)
+        # A folder wake only establishes logical authority. A rendered
+        # candidate must also prove the complete Local tree and backing paths.
+        return file.is_dir or self.regular_scope_disjoint(pair_id)
+
+    def _folder_census_current(self) -> bool:
+        receipt = self.status.latest
+        rows = self.status.rows
+        if (not rows or receipt is None or receipt is not self.status.adopted or not receipt.complete
+                or receipt.unobserved or receipt.census is None):
+            return False
+        # Membership alone compares IDs and states. Placement also depends
+        # on the precise paths and transfer types from that same worker poll.
+        return all(raw[:6] == (row.file_id, row.path_pair_id, row.remote_path, row.local_path, row.type, row.state)
+                   for raw, row in zip(receipt.census[0], rows))
+
+    def folder_storage_clear(
+            self, file: ModelFile, remote: SystemFile | None, local: SystemFile | None, *, final: bool,
+    ) -> bool:
+        """Check only the selected directory after full candidate verification."""
+        pair, name = file.path_pair_id, file.name
+        if (not sys.platform.startswith("linux") or pair is None or not file.is_dir
+                or remote is None or local is None or not local.is_dir
+                or (local.path_pair_id, local.name) != (pair, name)
+                or (remote.path_pair_id, remote.name) != (pair, name)
+                or verified_complete_transfer_tree(remote, local, require_staging=not final) is None):
+            return False
+        receipt = self.status.latest
+        try:
+            roots = self.census_roots()
+            inventory = child_census_inventory(self.status.rows, roots)
+            stage, destination = roots[pair][1], self.paths.pairs[pair].local_path
+            if not inventory or not retry_root_layout_is_disjoint(
+                    name, stage, destination, self.paths.peers(pair), self.mounts()):
+                return False
+            for (key, relative), statuses in inventory.items():
+                expected = safe_local_candidate(roots[key][1], relative)
+                if expected is None or len(statuses) != 1:
+                    return False
+                target = statuses[0].local_path
+                if target is None:
+                    return False
+                if target.endswith("/"):
+                    target = os.path.join(target, os.path.basename(relative))
+                if os.path.normpath(target) != expected:
+                    return False
+            if not folder_leaves_current(stage, destination, local):
+                return False
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return False
+        return receipt is self.status.latest and self.root_ownership_clear(file)
 
     def regular_scope_disjoint(self, pair_id: str) -> bool:
         """Prove staging and Final separation, including Linux bind aliases."""

@@ -9,6 +9,7 @@ from .placement_commands import ScopedOwnerOverlap
 from . import retirement_journal
 from .scan import root_proof
 from model import ModelFile
+from system import SystemFile
 from typing import Callable
 from .persist_keys import has_persist_marker
 
@@ -61,6 +62,22 @@ def _stable_leaf(directory: str, parts: tuple[str, ...], *, checkpoints: bool) -
                 raise OSError("Queue plan parent changed")
         finally:
             os.close(parent)
+
+
+def folder_leaves_current(staging: str, final: str, root: SystemFile) -> bool:
+    """Reject changed scan entries and hard links into another active tree."""
+    def matches(node: SystemFile, parts: tuple[str, ...]) -> bool:
+        if node.is_dir:
+            return all(matches(child, (*parts, child.name)) for child in node.iter_children())
+        current = _stable_leaf(staging if node.is_staging else final, parts, checkpoints=node.is_staging)
+        return (current is not None and stat.S_ISREG(current.st_mode) and current.st_nlink == 1
+                and current.st_size == node.size and current.st_mtime_ns == node.mtime_ns
+                and datetime.fromtimestamp(current.st_ctime) == node.timestamp_created)
+
+    try:
+        return matches(root, (root.name,))
+    except (OSError, ValueError, OverflowError):
+        return False
 
 
 def roots_absent(staging: str, final: str, name: str) -> bool:

@@ -30,6 +30,7 @@ class CompletionBlocker(Enum):
 class CompletionAuthority(NamedTuple):
     blocker: CompletionBlocker | None
     peer_proof: dict[str, object] | None = None
+    folder_peer: bool = False
 
 
 class RegularSourceProof(NamedTuple):
@@ -166,7 +167,7 @@ class CompletionScope(NamedTuple):
     def authorize(
             self, read_local_root: Callable[[], bool],
             read_regular_peer: Callable[[], dict[str, object] | None],
-            *, journal_recovery: bool,
+            *, journal_recovery: bool, read_folder_peer: Callable[[], bool] | None = None,
     ) -> CompletionAuthority:
         # A current root can stand in for Local pair coverage only after
         # Remote reconciled the exact same pair, including the legacy scope.
@@ -178,13 +179,20 @@ class CompletionScope(NamedTuple):
             return CompletionAuthority(CompletionBlocker.POLL)
         peer_proof = None
         if not self.globally_idle:
-            if journal_recovery or (peer_proof := read_regular_peer()) is None:
+            if journal_recovery:
+                return CompletionAuthority(CompletionBlocker.IDLE)
+            # A folder still needs the ordinary full-tree or rediscovered
+            # Final proof. Only a regular file can use the receipt shortcut.
+            if read_folder_peer is not None:
+                if not read_folder_peer():
+                    return CompletionAuthority(CompletionBlocker.IDLE)
+            elif (peer_proof := read_regular_peer()) is None:
                 return CompletionAuthority(CompletionBlocker.IDLE)
         if self.exact_active_owner:
             return CompletionAuthority(CompletionBlocker.EXACT_OWNER)
         if self.unscoped_active_owner:
             return CompletionAuthority(CompletionBlocker.UNSCOPED_OWNER)
-        return CompletionAuthority(None, peer_proof)
+        return CompletionAuthority(None, peer_proof, not self.globally_idle and read_folder_peer is not None)
 
 
 class LocalScanCohort(NamedTuple):

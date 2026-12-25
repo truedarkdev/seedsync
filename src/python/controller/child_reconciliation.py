@@ -63,7 +63,10 @@ class ChildCandidates:
     ) -> None:
         """Keep a proved whole tree with its active or retiring folder owner."""
         owned = set(pending)
-        owned.update(row.file_id for row in statuses if row.type in FOLDER_KINDS)
+        # A queued mirror may finish between polls. Until RUNNING or a
+        # retirement handoff, its verified leaves can settle independently.
+        owned.update(row.file_id for row in statuses
+                     if row.type in FOLDER_KINDS and row.state == TransferStatus.State.RUNNING)
         if not owned:
             return
         selected: set[str] = set()

@@ -1943,6 +1943,102 @@ class TestControllerMultiPath(unittest.TestCase):
             self.assertEqual(1, len(sent_at))
             self.assertFalse(deferred)
 
+    def test_folder_reaches_final_during_a_same_pair_mirror(self):
+        self._exercise_independent_folder_completion(same_pair=True)
+
+    def test_split_folder_reaches_final_during_a_same_named_peer_mirror(self):
+        self._exercise_independent_folder_completion(same_pair=False)
+
+    def test_auto_queue_reaches_final_during_a_same_pair_mirror(self):
+        self._exercise_independent_folder_completion(same_pair=True, automatic=True)
+
+    def test_deferred_folder_retries_during_a_same_pair_mirror(self):
+        self._exercise_independent_folder_completion(same_pair=True, defer_once=True)
+
+    def _exercise_independent_folder_completion(self, *, same_pair, automatic=False, defer_once=False):
+        selected, name = self.movies_pair_id, "folder"
+        other, sibling, root = ((selected, "sibling", self.remote_movies) if same_pair
+                                else (self.tv_pair_id, name, self.remote_tv))
+        target = ModelFile.build_file_id(name, selected)
+        peer = ModelFile.build_file_id(sibling, other)
+        remote, final = Path(self.remote_movies, name), Path(self.local_movies, name)
+        remote.mkdir()
+        Path(root, sibling).mkdir()
+        size = 1024 * 1024
+        (remote / "payload.bin").write_bytes(b"a" * size)
+        Path(root, sibling, "payload.bin").write_bytes(b"b" * (12 * size))
+        if not same_pair:
+            final.mkdir()
+            (remote / "established.bin").write_bytes(b"preserved")
+            shutil.copy2(remote / "established.bin", final)
+        for source in {root, self.remote_movies}:
+            self._allow_group_access(source)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.lftp.num_max_parallel_downloads = 2
+        if automatic:
+            self.context.path_pair_manager.get_pair_by_id(selected).auto_queue = True
+        self._start_controller()
+        owner = self.controller
+        published = owner._Controller__model.published_file
+        attempts = []
+        if defer_once:
+            execution = type(owner.stage_execution)
+            move = execution.move_automatic
+
+            def defer_first(stage, root_name, pair, boundary):
+                if (root_name, pair) == (name, selected):
+                    attempts.append(time.monotonic())
+                    if len(attempts) == 1:
+                        return Controller.MoveFromStagingResult.DEFERRED
+                return move(stage, root_name, pair, boundary)
+
+            override = patch.object(execution, "move_automatic", defer_first)
+            override.start()
+            self.addCleanup(override.stop)
+        self._process_until(lambda: all(owner.scans.reconciled(pair) for pair in {selected, other}),
+                            "Both Queue scopes must have current source and local scans")
+        for key in peer, target:
+            if automatic and key == target:
+                from controller import AutoQueue, AutoQueuePattern
+
+                self._process_until(lambda: published(peer).state == ModelFile.State.DOWNLOADING,
+                                    "Manual peer did not start before AutoQueue")
+                patterns = AutoQueuePersist()
+                patterns.add_pattern(AutoQueuePattern(pattern=name))
+                AutoQueue(self.context, patterns, owner).process()
+                break
+            command = Controller.Command(Controller.Command.Action.QUEUE, key)
+            callback = MagicMock()
+            command.add_callback(callback)
+            owner.queue_command(command)
+            self._process_until(lambda: callback.on_success.called or callback.on_failure.called,
+                                "Folder Queue did not respond")
+            callback.on_success.assert_called_once_with()
+            callback.on_failure.assert_not_called()
+        self._process_until(lambda: all(published(key).state == ModelFile.State.DOWNLOADING
+                                        for key in (target, peer)), "Both mirrors must run together")
+        self._process_until(lambda: target in owner._pending_completions or (final / "payload.bin").exists(),
+                            "Selected mirror did not retire")
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline and (
+                published(target).state != ModelFile.State.DOWNLOADED or target in owner._pending_completions
+                or not (final / "payload.bin").is_file()):
+            owner.process()
+            time.sleep(0.03)
+        self.assertEqual(ModelFile.State.DOWNLOADING, published(peer).state)
+        self.assertTrue(any(row.file_id == peer and row.state == LftpJobStatus.State.RUNNING
+                            for row in owner._lftp_status.rows))
+        if defer_once:
+            self.assertGreaterEqual(len(attempts), 2, "Deferred placement blocked its own retry")
+        self.assertTrue((final / "payload.bin").exists(), "Final waited for the other mirror")
+        self.assertEqual(ModelFile.State.DOWNLOADED, published(target).state)
+        self.assertNotIn(target, owner._pending_completions)
+        self.assertEqual(b"a" * size, (final / "payload.bin").read_bytes())
+        self.assertFalse(Path(owner._placement_paths.stage(selected), name, "payload.bin").exists())
+        if not same_pair:
+            self.assertEqual(b"preserved", (final / "established.bin").read_bytes())
+
     def test_fast_folder_queue_settles_after_children_reach_final(self):
         name, leaf = "fast-folder", "part.bin"
         targets = (

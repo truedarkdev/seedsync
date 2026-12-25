@@ -11985,7 +11985,7 @@ class TestController(unittest.TestCase):
                         (dev, "/backing/selected/peer", str(peer_root)),
                     ])
                 with controller._Controller__work_state_lock, mount_scope:
-                    self.assertIs(controller._completion_custody().regular_ownership_clear(file), case == "clear")
+                    self.assertIs(controller._completion_custody().root_ownership_clear(file), case == "clear")
 
     def test_pending_completion_row_stop_consumes_without_lftp_kill(self):
         file = ModelFile("pending-recovery", False)

@@ -946,6 +946,12 @@ class ModelBuilder:
         return local is None or (not effective_local_covers_completion(self.__remote_file(file_id), local)
                                  and not has_staging_collision_descendant(local))
 
+    def has_complete_staging_folder_scan(self, file_id: str) -> bool:
+        """Reserve the same Local tree used by child discovery, without Active overlays."""
+        remote = self.__remote_file(file_id)
+        return (remote is not None and remote.is_dir
+                and verified_complete_transfer_tree(remote, self.__local_file(file_id)) is not None)
+
     def get_finalizable_staging_leaf_candidates(self) -> tuple[tuple[str, str], ...]:
         """Return exact-identity staging leaves safe to publish independently."""
         candidates: list[tuple[str, str]] = []

@@ -136,18 +136,44 @@ def test_whole_folder_owner_reserves_only_its_verified_children():
     from controller.child_reconciliation import ChildCandidates
     from model.transfer import TransferKind, TransferStatus
 
-    active, retiring, partial, unrelated = (
-        ModelFile.build_file_id("folder", pair) for pair in ("one", "two", "three", "four")
+    active, retiring, partial, unrelated, queued = (
+        ModelFile.build_file_id("folder", pair) for pair in ("one", "two", "three", "four", "five")
     )
     candidates = ChildCandidates.read(lambda: (
-        (active, "a"), (active, "b"), (retiring, "a"), (partial, "a"), (unrelated, "a"),
+        (active, "a"), (active, "b"), (retiring, "a"), (partial, "a"), (unrelated, "a"), (queued, "a"),
     ), [])
     running = TransferStatus(2, TransferKind.FOLDER_WORK, TransferStatus.State.RUNNING, "folder")
     running.path_pair_id = "one"
-    verified = Mock(side_effect=lambda key: key in {active, retiring, unrelated})
+    waiting = TransferStatus(3, TransferKind.FOLDER_WORK, TransferStatus.State.QUEUED, "folder")
+    waiting.path_pair_id = "five"
+    verified = Mock(side_effect=lambda key: key in {active, retiring, unrelated, queued})
 
-    candidates.reserve_complete_folders([running], {retiring, partial}, verified)
+    candidates.reserve_complete_folders([running, waiting], {retiring, partial}, verified)
     assert candidates.active == {ModelFile.build_file_id("folder/" + leaf, pair)
                                  for pair, leaf in (("one", "a"), ("one", "b"), ("two", "a"))}
     assert sorted(call.args[0] for call in verified.call_args_list) == sorted((active, retiring, partial))
-    assert len(candidates.file_ids) == 5
+    assert len(candidates.file_ids) == 6
+
+
+def test_complete_scanned_folder_keeps_last_leaf_despite_an_older_active_sample():
+    from controller.child_reconciliation import ChildCandidates
+    from controller.staging_leaf_proof import verified_complete_transfer_tree
+
+    stamp = 1_700_000_000_000_000_000
+    remote = SystemFile("folder", 8, True)
+    remote.add_child(SystemFile("a", 3, mtime_ns=stamp + 1))
+    remote.add_child(SystemFile("b", 5, mtime_ns=stamp + 2))
+    local = SystemFile("folder", 8, True, has_staging_origin=True)
+    local.add_child(SystemFile("a", 3, mtime_ns=stamp, has_staging_origin=False))
+    local.add_child(SystemFile("b", 5, mtime_ns=stamp, is_staging=True))
+    active = SystemFile("folder", 0, True, is_staging=True)
+    builder = ModelBuilder()
+    builder.set_remote_files([remote])
+    builder.set_local_files([local])
+    builder.set_active_files([active])
+    assert verified_complete_transfer_tree(remote, local) == ()
+    assert not builder.has_verified_complete_staging_remote_identity("folder")
+    candidates = ChildCandidates.read(builder.get_finalizable_staging_leaf_candidates, [])
+    assert candidates.file_ids == {"folder/b"}
+    candidates.reserve_complete_folders([], {"folder"}, builder.has_complete_staging_folder_scan)
+    assert candidates.active == {"folder/b"}
