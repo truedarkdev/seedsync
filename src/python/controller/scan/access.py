@@ -129,6 +129,29 @@ class ScanAccess:
             return False  # Both scans arrived but the publication overlay is still unknown.
         return all(self.covered(pair, path))
 
+    def local_directory_receipt(self, file: ModelFile) -> ScanToken | None:
+        """Observe a complete Local directory independently of a pending Remote refresh."""
+        if not file.is_dir or file.name != file.full_path:
+            return None
+        pair, name = file.path_pair_id, file.name
+        state = self.evidence()
+        progress, scanner, builder = state.progressive, state.local_scan, state.builder
+        if progress is None or scanner is None or builder is None:
+            return None
+        source = progress.progressing_local_root(pair, name)
+        if source is not None:
+            root, token = source[0], source[1:]
+        else:
+            observed = self.observation("local", pair, name)
+            if observed is None or observed.state != "present" or observed.root is None:
+                return None
+            root, token = observed.root, observed.token
+        if (root.is_dir and not root.scan_incomplete
+                and builder.has_current_local_root_scan_proof(file.file_id, *token, expected_source=root) is True
+                and current_pair_scan_cohort(scanner, pair, token) is not None):
+            return token
+        return None
+
     def remote_receipt(self, pair: PairId, path: str, tokens: Mapping[PairId, ScanToken]) -> ScanToken | None:
         if pair in self.evidence().remote_pairs:
             return tokens.get(pair)

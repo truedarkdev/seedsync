@@ -102,6 +102,9 @@ class QueueReadiness:
             remote, self.local_proof,
             partial(self.fresh_root, file, intent) if prove else None,
             (lambda: self.missing_root(file, probe=False) is not None) if initial and prove else None,
+            self.coverage.local_directory_receipt(file) if (
+                prove and not ready and intent.phase == "initial_rescan" and self.coverage is not None
+                and isinstance(file, ModelFile) and file.path_pair_id == pair and file.file_id == intent.file_id) else None,
         )
 
     def scope(self, pair_id: str | None) -> ScopedQueueScan:

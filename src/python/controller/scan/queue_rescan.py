@@ -134,6 +134,7 @@ class QueueScanEvidence:
     current_root: Callable[..., Proof | None]
     fresh_root: Callable[[], bool] | None = None
     absent_candidate: Callable[[], bool] | None = None
+    local_directory: ScanToken | None = None
 
 
 @dataclass(frozen=True)
@@ -210,11 +211,20 @@ class ScopedQueueScan:
             read_fresh = evidence.fresh_root
             if initial_timeout is not None:
                 failure = intent.initial_rescan_failure(process_token(self.local), process_token(self.remote))
+                local, _ = read_rescan_baselines(intent.rescan_generations)
+                visited = (read_fresh is not None and local is not None and evidence.local_directory is not None
+                           and classify_rescan_ack(evidence.local_directory, local)[0] == "newer")
                 if failure is not None:
-                    selected = read_fresh is not None and is_recoverable_initial_local_failure(failure) and read_fresh()
-                    if not selected:
-                        return QueueScanFailed(failure, intent.retry_failed_joined_scan(failure, initial_timeout))
-                elif evidence.absent_candidate is None or not evidence.absent_candidate():
+                    recoverable = is_recoverable_initial_local_failure(failure)
+                    if recoverable and visited and not evidence.remote_ready:
+                        # Keep waiting on the original Remote successor. The joint
+                        # proof cannot be read yet, even though Local finished.
+                        read_fresh = None
+                    else:
+                        selected = recoverable and read_fresh is not None and read_fresh()
+                        if not selected:
+                            return QueueScanFailed(failure, intent.retry_failed_joined_scan(failure, initial_timeout))
+                elif not visited and (evidence.absent_candidate is None or not evidence.absent_candidate()):
                     read_fresh = None
             fallback = initial_timeout is not None and read_fresh is not None and not joined and reserve is None
             result = self._handoff(intent, evidence, read_fresh, selected, fallback, reserve)
@@ -278,7 +288,10 @@ class ScopedQueueScan:
                         return QueueScanBlocked(refusal.reason, refusal, proof)
                 if "local" in intent.joined_rescan_tokens and file.local_present:
                     root = root if root is not None else evidence.current_root(file, allow_reconciled=True)
-                    if root is None or root[1:] != receipts[0]:
+                    # A partially readable pair has no whole-pair receipt. Recheck
+                    # the selected directory's exact receipt under both scan locks.
+                    if root is None or (root[1:] != receipts[0] and not (
+                            selected and root[1:] == evidence.local_directory)):
                         return QueueScanBlocked("joined_local_root_unproven", proof=proof, pair_ready=True)
                 if reserve is not None:
                     deadline = intent.joined_waiter_deadline
