@@ -6,7 +6,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Lock, Thread
-from typing import AbstractSet, Any, Callable, Optional, TypeVar, cast
+from typing import AbstractSet, Any, Callable, Literal, Optional, TypeVar, cast
 import errno
 import hashlib
 import json
@@ -19,6 +19,7 @@ import stat
 import tempfile
 
 from .placement_manifest import TreeManifest, publication_tree_identity, publication_tree_manifest
+from .storage_geometry import backing_directory, linux_mountinfo_roots, path_contains
 
 try:
     import fcntl
@@ -149,13 +150,22 @@ class _PlacementRead:
     notified: bool = False
 
 
+class _ChangedWorkspace(OSError):
+    """The recorded path still exists but its owner cannot be confirmed."""
+
+    def __init__(self, part: Literal["parent", "directory"]) -> None:
+        super().__init__(errno.EAGAIN, f"private copy {part} changed")
+        self.reason = part + "_changed"
+
+
 class PrivateMoveCopy:
     """Prepare private bytes only. The caller retains publication authority."""
 
     def __init__(self, config_dir: str, wake: Callable[[], None],
                  contains_mount: Callable[[str], bool], *,
                  scope_key: Optional[str] = None,
-                 may_prepare: Optional[Callable[[], bool]] = None,
+                 role: Literal["legacy", "primary", "additional"] = "legacy",
+                 may_prepare: Optional[Callable[[str, str], bool]] = None,
                  child_reservations: Optional[ChildCopyReservations] = None) -> None:
         basename = ".seedsync-prepared-copy"
         if scope_key is not None:
@@ -173,6 +183,8 @@ class PrivateMoveCopy:
         self._failures: dict[str, _FailedCopy] = {}
         self._closing = False
         self._cleanup_blocked = False
+        self._role = role
+        self._stale_ticket: dict[str, Any] | None = None
 
     @staticmethod
     def supported() -> bool:
@@ -316,11 +328,13 @@ class PrivateMoveCopy:
         parent = os.open(ticket["parent"], _DIRECTORY_FLAGS)
         try:
             if _identity(parent) != ticket["parent_id"]:
-                raise OSError(errno.EAGAIN, "private copy parent changed")
+                raise _ChangedWorkspace("parent")
             child = os.open(ticket["name"], _DIRECTORY_FLAGS, dir_fd=parent)
             try:
-                if _identity(child) != ticket["directory_id"] or os.fstat(child).st_uid != os.geteuid():
+                if os.fstat(child).st_uid != os.geteuid():
                     raise OSError(errno.EAGAIN, "private copy directory changed")
+                if _identity(child) != ticket["directory_id"]:
+                    raise _ChangedWorkspace("directory")
                 marker = os.open("lease", _READ_FLAGS, dir_fd=child)
                 with os.fdopen(marker, "rb") as stream:
                     if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode) or stream.read(33) != ticket["token"].encode():
@@ -336,6 +350,7 @@ class PrivateMoveCopy:
     def _cleanup(self, job: _Copy) -> None:
         assert job.ticket is not None and job.lease is not None
         failed = False
+        stale_ticket = None
         try:
             path = os.path.join(job.ticket["parent"], job.ticket["name"])
             if self._contains_mount(path):
@@ -371,11 +386,15 @@ class PrivateMoveCopy:
                 os.close(child)
                 os.close(parent)
             self._remove_ticket(job)
-        except OSError:
-            # Keep uncertain residue and its ticket; no subsequent copy can
-            # reuse the bytes or allocate a second directory over it.
-            _LOGGER.warning("Private move copy cleanup deferred")
+        except OSError as error:
+            # Never reuse the lane or its bytes. Only an attributed identity
+            # refusal can be isolated from unrelated legacy work.
             failed = True
+            if isinstance(error, _ChangedWorkspace):
+                stale_ticket = job.ticket
+            reason = error.reason if isinstance(error, _ChangedWorkspace) else "cleanup_refused"
+            _LOGGER.warning("Private move copy cleanup deferred (lane=%s reason=%s errno=%s)",
+                            self._role, reason, error.errno)
         finally:
             os.close(job.lease)
             self._release_reservation(job)
@@ -383,6 +402,7 @@ class PrivateMoveCopy:
                 if job.error is not None and job.target is not None and not job.discard:
                     self._failures[job.target] = _FailedCopy(job.key, job.error.with_traceback(None))
                 self._cleanup_blocked = failed
+                self._stale_ticket = stale_ticket
                 self._copy = None
             self._wake()
 
@@ -395,15 +415,17 @@ class PrivateMoveCopy:
         parent = os.open(ticket["parent"], _DIRECTORY_FLAGS)
         try:
             if _identity(parent) != ticket["parent_id"]:
-                raise OSError(errno.EAGAIN, "private copy parent changed")
+                raise _ChangedWorkspace("parent")
             try:
                 child = os.open(ticket["name"], _DIRECTORY_FLAGS, dir_fd=parent)
             except FileNotFoundError:
                 return
             try:
                 opened = os.fstat(child)
-                if [opened.st_dev, opened.st_ino] != ticket["directory_id"] or opened.st_uid != os.geteuid():
+                if opened.st_uid != os.geteuid():
                     raise OSError(errno.EAGAIN, "private copy directory changed")
+                if [opened.st_dev, opened.st_ino] != ticket["directory_id"]:
+                    raise _ChangedWorkspace("directory")
                 if self._read_ticket() != ticket:
                     raise OSError(errno.EAGAIN, "private copy ticket changed during recovery")
                 _remove_empty_reservation(child, opened, leased=False)
@@ -465,6 +487,48 @@ class PrivateMoveCopy:
     def recovery_pending(self) -> bool:
         with self._lock:
             return self._copy is not None or self._record.exists()
+
+    def permits_disjoint_preparation(self, roots: AbstractSet[str], source: str, destination: str) -> bool:
+        """Check separation on the preparing worker, without acquiring cleanup authority."""
+        with self._lock:
+            ticket = self._stale_ticket
+            if self._closing or self._copy is not None or not self._cleanup_blocked or ticket is None:
+                return False
+        lease = None
+        try:
+            lease = self._lease()
+            if lease is None or self._read_ticket() != ticket:
+                return False
+            self._require_recovery_parent(ticket, roots)
+            parent = ticket["parent"]
+            # Fence the entire affected top-level folder, including when
+            # the workspace itself is a direct child of the configured root.
+            root, = (r for r in roots if path_contains(r, parent))
+            if not path_contains(root, destination):
+                return False
+            workspace = os.path.join(parent, ticket["name"])
+            folder = os.path.join(root, os.path.relpath(workspace, root).split(os.sep)[0])
+            if self._contains_mount(folder) or os.stat(parent).st_dev != ticket["parent_id"][0]:
+                return False
+            mounts = linux_mountinfo_roots()
+            canonical, device, blocked = backing_directory(folder, mounts)
+            if canonical != folder:
+                return False
+            blocked = blocked.casefold()
+            for path in (os.path.realpath(source, strict=True), destination):
+                directory, name = os.path.split(path)
+                canonical, dev, backing = backing_directory(directory, mounts)
+                if canonical != directory or (path == destination and dev != device):
+                    return False
+                candidate = os.path.join(backing, name).casefold()
+                if os.path.commonpath((blocked, candidate)) in (blocked, candidate):
+                    return False
+            return True
+        except (OSError, ValueError):
+            return False
+        finally:
+            if lease is not None:
+                os.close(lease)
 
     def _recover_locked(self, allowed_parents: AbstractSet[str]) -> bool:
         lease = None
@@ -566,9 +630,6 @@ class PrivateMoveCopy:
         source_parent, parent_fd = anchors if anchors is not None else (None, None)
         name = None
         try:
-            if self._may_prepare is not None and not self._may_prepare():
-                stale = True
-                return
             with self._lock:
                 if job.discard:
                     return
@@ -603,14 +664,17 @@ class PrivateMoveCopy:
             if not os.path.samestat(parent_stat, os.stat(parent, follow_symlinks=False)) or (
                     destination_parent is not None and not os.path.samestat(parent_stat, destination_parent)):
                 raise OSError(errno.EAGAIN, "private copy parent changed before preparation")
+            source_path = os.path.realpath(f"/proc/self/fd/{source_fd}")
+            paths = (source_path, os.path.join(parent, os.path.basename(leaf)))
+            if self._may_prepare is not None and not self._may_prepare(*paths):
+                stale = True
+                return
             if self._child_reservations is not None:
                 leaves: frozenset[PhysicalLeaf] = frozenset()
                 if source_parent is not None:
                     source_root = os.fstat(source_parent)
                     leaves = frozenset({(source_root.st_dev, source_root.st_ino, leaf),
                                         (parent_stat.st_dev, parent_stat.st_ino, leaf)})
-                source_path = os.path.realpath(f"/proc/self/fd/{source_fd}")
-                paths = (source_path, os.path.join(parent, os.path.basename(leaf)))
                 if not self._child_reservations.acquire(leaves, paths, is_directory):
                     stale = True
                     return

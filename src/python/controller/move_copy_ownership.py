@@ -216,6 +216,13 @@ class _PairCopies:
     def lanes(self) -> tuple[PrivateMoveCopy, PrivateMoveCopy]:
         return self.primary, self.additional
 
+    def for_root(self, target: str) -> PrivateMoveCopy:
+        # Prefer the primary even when busy. Keep its failure with its
+        # original target until consumed or discarded.
+        if self.primary.available() or target in self.primary.attempted_targets():
+            return self.primary
+        return self.additional
+
     def for_child(self, pair_id: Optional[str], folder: str, *, native: bool = False) -> PrivateMoveCopy:
         folder = folder.rstrip("/\\")
         for lane in self.lanes:
@@ -227,7 +234,8 @@ class _PairCopies:
         # A native child doesn't need scratch. Keep the primary available for a
         # different root's private copy when both lanes are idle.
         preferred = (self.additional, self.primary) if native else self.lanes
-        return next((lane for lane in preferred if lane.idle()), preferred[0])
+        return next((lane for lane in preferred if lane.idle()),
+                    preferred[0] if preferred[0].available() else preferred[1])
 
 
 @dataclass(frozen=True)
@@ -292,7 +300,8 @@ class MoveCopyOwnership:
         return PrivateMoveCopy(
             config_dir, self._wake, self._contains_mount,
             scope_key=json.dumps(scope, separators=(",", ":")),
-            may_prepare=lambda: self._legacy_allows(pair_id),
+            role="primary" if len(scope) == 1 else "additional",
+            may_prepare=lambda source, destination: self._legacy_allows(pair_id, source, destination),
             child_reservations=self._physical_reservations,
         )
 
@@ -321,13 +330,15 @@ class MoveCopyOwnership:
         except OSError:
             self._logger.warning("Previous private move copy could not be recovered")
 
-    def _legacy_allows(self, pair_id: Optional[str]) -> bool:
+    def _legacy_allows(self, pair_id: Optional[str], source: str, destination: str) -> bool:
         recovery = self._legacy_recovery
         if pair_id not in recovery.blocked_pairs:
             return True
         assert self._legacy is not None
         self._recover(self._legacy, recovery.allowed_parents)
-        return not self._legacy.recovery_pending()
+        return not self._legacy.recovery_pending() or self._legacy.permits_disjoint_preparation(
+            recovery.allowed_parents, source, destination,
+        )
 
     def _configured_pair(self, pair_id: Optional[str]) -> Optional[_PairCopies]:
         pair = self._pairs.get(pair_id)
@@ -337,7 +348,7 @@ class MoveCopyOwnership:
         pair = self._configured_pair(pair_id)
         if pair is None:
             return None
-        return MoveCopyAttempt(pair.primary, target, lambda: self._pairs.get(pair_id) is pair)
+        return MoveCopyAttempt(pair.for_root(target), target, lambda: self._pairs.get(pair_id) is pair)
 
     def child_attempt(self, pair_id: Optional[str], folder: str, target: str, *,
                       native: bool = False, retained_preparations: int = 0) -> Optional[MoveCopyAttempt]:
@@ -349,16 +360,16 @@ class MoveCopyOwnership:
 
     def owns_regular(self, pair_id: str | None, target: str) -> bool:
         pair = self._pairs.get(pair_id)
-        return pair is not None and pair.primary.owns_target(target)
+        return pair is not None and pair.for_root(target).owns_target(target)
 
     def has_current_root(self, pair_id: str, target: str,
                          binding: tuple[object, ...], source: tuple[object, ...]) -> bool:
         pair = self._configured_pair(pair_id)
-        return pair is not None and pair.primary.has_current_target(target, binding, source)
+        return pair is not None and pair.for_root(target).has_current_target(target, binding, source)
 
     def take_root_ready_signal(self, pair_id: Optional[str], target: str) -> bool:
         pair = self._configured_pair(pair_id)
-        return pair is not None and pair.primary.take_ready_signal(target)
+        return pair is not None and pair.for_root(target).take_ready_signal(target)
 
     def discard(self, target: str) -> None:
         pair_ids: tuple[Optional[str], ...] = (None,)

@@ -1,12 +1,15 @@
 """Exercise copy ownership through real Linux leases and preparation workers."""
 
+import errno
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import shutil
 import stat
 from threading import Event
+import tempfile
 import time
 
 import pytest
@@ -14,6 +17,8 @@ import pytest
 from controller import retirement_journal
 from controller.move_copy_ownership import AutomaticCopyPlacement, MoveCopyAdmission, MoveCopyOwnership
 from controller.placement_completion import MoveBinding
+from controller.placement_publication import publish_staging_no_replace
+from controller.placement_strategy import MovePublicationDeferred
 from controller.private_move_copy import PrivateMoveCopy
 from model import ModelFile
 
@@ -272,3 +277,237 @@ def test_path_refresh_revokes_only_changed_pair_attempts(tmp_path):
     finally:
         release.set()
         ownership.close()
+
+
+def _substitute_workspace(config, parent, scope):
+    # Recreate the same names, marker and contents on the same filesystem.
+    # Both original directory identities are still allocated elsewhere.
+    scratch = _write_old_ticket(config, parent, scope)
+    saved = parent.with_name(parent.name + "-original")
+    parent.rename(saved)
+    shutil.copytree(saved, parent)
+    ticket = _ticket_path(config, scope)
+    state = json.loads(ticket.read_bytes())
+    assert state["parent_id"] != [parent.stat().st_dev, parent.stat().st_ino]
+    assert state["directory_id"] != [scratch.stat().st_dev, scratch.stat().st_ino]
+    assert (scratch / "lease").read_text() == state["token"]
+    return ticket, scratch, saved / scratch.name
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires distinct filesystems")
+@pytest.mark.parametrize("role,direct", [
+    ("legacy", False), ("legacy", True), ("primary", False), ("additional", False),
+])
+def test_failed_recovery_does_not_strand_disjoint_cross_device_root(tmp_path, role, direct, caplog):
+    config, final = tmp_path / "config", tmp_path / "final"
+    previous = final if direct else final / "existing"
+    previous.mkdir(parents=True)
+    config.mkdir()
+    scope = {"legacy": None, "primary": ["pair"], "additional": ["pair", "child"]}[role]
+    ticket, scratch, original = _substitute_workspace(config, previous, scope)
+    retained = {file: file.read_bytes() for file in (
+        ticket, scratch / "payload", scratch / "lease", original / "payload", original / "lease",
+    )}
+    recovered = Event()
+    ownership = MoveCopyOwnership(recovered.set, lambda _: False, logging.getLogger(__name__))
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as directory:
+        stage = Path(directory)
+        assert stage.stat().st_dev != final.stat().st_dev
+        try:
+            ownership.configure(str(config / "settings.cfg"), {"pair": (str(final), str(stage))})
+            assert recovered.wait(3)
+            for name in ("next.bin", "next-folder"):
+                source, destination = stage / name, final / name
+                folder = name == "next-folder"
+                if folder:
+                    source.mkdir()
+                (source / "leaf" if folder else source).write_bytes(b"other download")
+                key = ModelFile.build_file_id(name, "pair")
+                binding = MoveBinding(2, 4, str(final), str(stage))
+                receipt = (source.stat().st_size, source.stat().st_mtime_ns)
+
+                def placement():
+                    attempt = ownership.root_attempt("pair", key)
+                    assert attempt is not None and attempt.available()
+                    return AutomaticCopyPlacement(name, folder, binding, attempt, receipt, None, lambda *_: None)
+
+                with pytest.raises(MovePublicationDeferred):
+                    publish_staging_no_replace(str(source), str(destination), copy_placement=placement())
+                _wait(lambda: ownership.take_root_ready_signal("pair", key))
+                assert ownership.has_current_root("pair", key, binding, receipt)
+                assert ownership.owns_regular("pair", key)
+                assert placement().verify_prepared_copy()
+                publish_staging_no_replace(str(source), str(destination), copy_placement=placement())
+                _wait(lambda: not ownership.owns_regular("pair", key))
+                assert (destination / "leaf" if folder else destination).read_bytes() == b"other download"
+                assert not source.exists()
+                assert list(config.glob("*.json")) == [ticket]
+        finally:
+            ownership.close()
+    assert {file: file.read_bytes() for file in retained} == retained
+    assert "parent_changed" in caplog.text and role in caplog.text
+    assert str(previous) not in caplog.text and scratch.name not in caplog.text
+    assert "a" * 32 not in caplog.text
+
+
+@pytest.mark.parametrize("risk", [
+    "held_lease", "unreadable_ticket", "replaced_ticket", "mount", "alias", "overlap", "case_alias",
+    "source_inside", "unknown_layout", "marker_changed", "symlink_parent", "changed_device", "ambiguous_root",
+])
+def test_unresolved_legacy_copy_never_admits_unproved_separation(tmp_path, risk, monkeypatch):
+    from controller import private_move_copy
+
+    config, final, stage = (tmp_path / name for name in ("config", "final", "stage"))
+    for root in (config, final, stage):
+        root.mkdir()
+    folder = final / "existing"
+    folder.mkdir()
+    ticket = _ticket_path(config)
+    if risk == "marker_changed":
+        scratch = _write_old_ticket(config, folder)
+        (scratch / "lease").write_bytes(b"wrong marker")
+    else:
+        ticket, scratch, _ = _substitute_workspace(config, folder, None)
+    if risk == "unreadable_ticket":
+        ticket.write_bytes(b"{}")
+    if risk == "changed_device":
+        content = json.loads(ticket.read_bytes())
+        content["parent_id"][0] += 1
+        ticket.write_text(json.dumps(content))
+    ready, copied = Event(), Event()
+    ownership = MoveCopyOwnership(ready.set, lambda path: risk == "mount" and path == str(folder),
+                                  logging.getLogger(__name__))
+    lease = None
+    try:
+        pairs = {"pair": (str(final), str(stage))}
+        if risk == "ambiguous_root":
+            pairs["nested"] = str(folder), str(stage)
+        ownership.configure(str(config / "settings.cfg"), pairs)
+        if risk != "unreadable_ticket":
+            assert ready.wait(3)
+        if risk == "held_lease":
+            lease = PrivateMoveCopy(str(config), lambda: None, lambda _: False)._lease()
+            assert lease is not None
+        if risk == "replaced_ticket":
+            content = json.loads(ticket.read_bytes())
+            content["token"] = "b" * 32
+            ticket.write_text(json.dumps(content))
+        if risk == "unknown_layout":
+            monkeypatch.setattr(private_move_copy, "linux_mountinfo_roots", lambda: [])
+        if risk in ("alias", "symlink_parent"):
+            (final / "alias").symlink_to(folder, target_is_directory=True)
+            final = final / "alias"
+            if risk == "alias":
+                (folder / "sub").mkdir()
+                final = final / "sub"
+        name = {"overlap": "existing", "case_alias": "Existing"}.get(risk, "other")
+        source = scratch / "payload" if risk == "source_inside" else stage / name
+        if risk != "source_inside":
+            source.write_bytes(b"disjoint source")
+        before = {path: path.read_bytes() for path in (ticket, scratch / "lease", scratch / "payload", source)}
+        target = ModelFile.build_file_id(name, "pair")
+        attempt = ownership.root_attempt("pair", target)
+        _start(attempt, source, final, lambda *args: copied.set())
+        _wait(lambda: not attempt.owns(()))
+        assert not copied.is_set() and not attempt.verify_ready()
+        if risk == "symlink_parent":
+            assert ownership.take_root_ready_signal("pair", target)
+            with pytest.raises(OSError) as failure:
+                _start(attempt, source, final)
+            assert failure.value.errno in (errno.ENOTDIR, errno.ELOOP)
+        else:
+            assert not ownership.take_root_ready_signal("pair", target)
+        assert not _ticket_path(config, ["pair"]).exists()
+        assert {path: path.read_bytes() for path in before} == before
+    finally:
+        if lease is not None:
+            os.close(lease)
+        ownership.close()
+
+
+def test_failed_copy_reports_its_original_error_before_routing_new_attempts(tmp_path):
+    config, final, stage = (tmp_path / name for name in ("config", "final", "stage"))
+    for root in (config, final, stage):
+        root.mkdir()
+    source = stage / "selected"
+    source.write_bytes(b"selected source")
+    key = ModelFile.build_file_id(source.name, "pair")
+    owner = MoveCopyOwnership(lambda: None, lambda _: False, logging.getLogger(__name__))
+
+    def fail_copy(src, dst):
+        private = Path(dst).parent.resolve()
+        private.rename(final / "saved")
+        private.mkdir()
+        raise OSError("copy failed before publication")
+
+    try:
+        owner.configure(str(config / "settings.cfg"), {"pair": (str(final), str(stage))})
+        _start(owner.root_attempt("pair", key), source, final, fail_copy)
+        _wait(lambda: owner.take_root_ready_signal("pair", key))
+        with pytest.raises(OSError, match="copy failed before publication"):
+            _start(owner.root_attempt("pair", key), source, final)
+        assert owner.root_attempt("pair", key).available()
+        assert _ticket_path(config, ["pair"]).exists()
+        assert source.read_bytes() == b"selected source"
+        assert not (final / source.name).exists()
+    finally:
+        owner.close()
+
+
+def test_live_failed_child_cleanup_retains_ticket_and_bounds_remaining_lane(tmp_path, caplog):
+    config, final, stage = (tmp_path / name for name in ("config", "final", "stage"))
+    for root in (config, final, stage):
+        root.mkdir()
+    payload = stage / "selected"
+    payload.write_bytes(b"selected source")
+    parent = final / "folder"
+    parent.mkdir()
+    child = ModelFile.build_file_id("folder/selected", "pair")
+    owner = MoveCopyOwnership(lambda: None, lambda _: False, logging.getLogger(__name__))
+    entered, release = Event(), Event()
+
+    def hold(src, dst):
+        entered.set()
+        assert release.wait(5)
+        return shutil.copy2(src, dst)
+
+    try:
+        owner.configure(str(config / "settings.cfg"), {"pair": (str(final), str(stage))})
+        first = owner.child_attempt("pair", "folder", child)
+        _start(first, payload, parent)
+        _wait(first.verify_ready)
+        ticket = _ticket_path(config, ["pair"])
+        private = Path(first.scratch_directory())
+        saved = private.with_name("saved")
+        private.rename(saved)
+        shutil.copytree(saved, private)
+        retained = {file: file.read_bytes() for file in (
+            ticket, private / "lease", private / "payload", saved / "payload", payload,
+        )}
+        first.discard()
+        _wait(lambda: not first.owns(()))
+        assert not first.available()
+        assert "directory_changed" in caplog.text
+        other, waiting = stage / "other", stage / "waiting"
+        other.write_bytes(b"next root")
+        waiting.write_bytes(b"another root")
+        other_id, waiting_id = (ModelFile.build_file_id(file.name, "pair") for file in (other, waiting))
+        peer = owner.root_attempt("pair", other_id)
+        _start(peer, other, final, hold)
+        assert entered.wait(3)
+        deferred = owner.root_attempt("pair", waiting_id)
+        _start(deferred, waiting, final)
+        assert not deferred.owns(())
+        assert set(config.glob("*.json")) == {ticket, _ticket_path(config, ["pair", "child"])}
+        release.set()
+        _wait(lambda: owner.take_root_ready_signal("pair", other_id))
+        assert peer.verify_ready()
+        peer.discard()
+        _wait(lambda: not peer.owns(()))
+        _start(deferred, waiting, final)
+        _wait(lambda: owner.take_root_ready_signal("pair", waiting_id))
+        assert deferred.verify_ready()
+        assert {file: file.read_bytes() for file in retained} == retained
+    finally:
+        release.set()
+        owner.close()
