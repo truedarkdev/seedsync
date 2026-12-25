@@ -17,7 +17,7 @@ from .command_reply import CommandReject, CommandReply
 from .queue_command import QueueReplies
 from .folder_write_lifecycle import FolderWriteKind, FolderWriteResult
 from .controller_persist import FolderIntentWrite
-from .queue_admission import QueueStageRoute, QueueStagingAuthority
+from .queue_admission import QueuePublication, QueueStageRoute, QueueStagingAuthority, StagingQueueGuard
 from .queue_dispatch import FOLDER_WRITE_FAILED as _FOLDER_WRITE_FAILED, QueueLaunch as _QueueLaunch
 from .stop_command import StopLaunch, StopRoute
 from .stop_settlement import StopRestore
@@ -77,8 +77,32 @@ class _CompletedFolderRetirement:
                 and persist.folder_resume_intents.get(self.file_id) is self.identity)
 
 
+@dataclass(frozen=True)
+class _AcceptedRestart:
+    publication: QueuePublication
+    file_id: str
+    identity: tuple[str, str]
+    epoch: int
+
+    @property
+    def command(self) -> Command:
+        return self.publication.command
+
+    def current(self, persist: ControllerPersist, epochs: Mapping[str, int]) -> bool:
+        key = self.file_id
+        return (epochs.get(key, 0) == self.epoch and persist.folder_resume_intents.get(key) is self.identity
+                and key not in persist.stopped_file_names)
+
+    def acknowledge(self, replies: QueueReplies) -> None:
+        # This save follows native submission. A failed save must not cause
+        # a second submission or report that a running job was refused.
+        publication = self.publication
+        mode = None if isinstance(publication, StagingQueueGuard) else "lftp_queue"
+        replies.accepted(self.command, publication.file, mode, stopped_marked=publication.stopped_marked)
+
+
 _FolderWriteCommand = (_QueueLaunch | _AcceptedGuardedFolderQueue | StopLaunch | StopRestore
-                       | _NativeFolderRetirement | _CompletedFolderRetirement)
+                       | _NativeFolderRetirement | _CompletedFolderRetirement | _AcceptedRestart)
 
 
 def _folder_write_failure(result: FolderWriteResult, launch: _FolderWriteCommand) -> tuple[str, int] | None:
@@ -109,7 +133,7 @@ class FolderWriteAuthority:
     def current(self, launch: _FolderWriteCommand) -> bool:
         folders = self.folders()
         persist = folders.persist
-        if isinstance(launch, _CompletedFolderRetirement):
+        if isinstance(launch, (_CompletedFolderRetirement, _AcceptedRestart)):
             return launch.current(persist, folders.epochs)
         if isinstance(launch, _NativeFolderRetirement):
             file_id = launch.attempt.scope.file_id
@@ -184,6 +208,7 @@ class FolderWriteScheduling:
             StopLaunch: FolderWriteKind.STOP, StopRestore: FolderWriteKind.RESTORE,
             _NativeFolderRetirement: FolderWriteKind.RETIRE,
             _CompletedFolderRetirement: FolderWriteKind.COMPLETE,
+            _AcceptedRestart: FolderWriteKind.RESUME,
         }.get(type(launch), FolderWriteKind.QUEUE)
         observer = launch.measure_stopped_folder if (isinstance(launch, _QueueLaunch)
                                                        and launch.dispatch.stopped_source is not None) else None
@@ -194,6 +219,17 @@ class FolderWriteScheduling:
             return False
         self.work.dispatching.add(edit.file_id)
         return True
+
+    def save_restart(self, publication: QueuePublication, persist: ControllerPersist,
+                     epochs: Mapping[str, int]) -> bool:
+        file = publication.file
+        key = file.file_id
+        identity = persist.folder_resume_intents.get(key)
+        if identity is None or self.target is None:
+            return False
+        launch = _AcceptedRestart(publication, key, identity, epochs.get(key, 0))
+        edit = FolderIntentWrite(key, identity, resumed_root=(file.full_path, file.path_pair_id))
+        return self.schedule(launch, self.target, edit, can_publish=partial(launch.current, persist, epochs))
 
     def park_native_retirement(
             self, attempt: NativeChildAttempt, prior: tuple[str, str], *,
@@ -243,6 +279,8 @@ class FolderCommandWrites:
             launch, commands = completed.launch, completed.waiters
             if isinstance(launch, StopRestore):
                 launch.stop.settle(self.logger, False, "Stop outcome unavailable during shutdown", 503)
+            elif isinstance(launch, _AcceptedRestart):
+                launch.acknowledge(self.replies)
             elif isinstance(launch, _AcceptedGuardedFolderQueue):
                 self.replies.accepted(launch.command, launch.file)
             elif not isinstance(launch, (_NativeFolderRetirement, _CompletedFolderRetirement)):
@@ -267,6 +305,11 @@ class FolderCommandWrites:
                 file_id, launch, result = completed.file_id, completed.launch, completed.result
                 drain_file_ids.add(file_id)
                 waiters.extend(completed.waiters)
+                if isinstance(launch, _AcceptedRestart):
+                    if completed.retire_previous and self.authority.current(launch):
+                        self.authority.folders().retire(file_id)
+                    launch.acknowledge(self.replies)
+                    continue
                 if isinstance(launch, _CompletedFolderRetirement):
                     if result is FolderWriteResult.JOINED:
                         retire_presentation(file_id)

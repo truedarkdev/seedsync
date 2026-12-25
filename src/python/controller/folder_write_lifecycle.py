@@ -21,6 +21,7 @@ class FolderWriteKind(Enum):
     RESTORE = auto()
     RETIRE = auto()
     COMPLETE = auto()
+    RESUME = auto()
 
     @property
     def admission(self) -> bool:
@@ -170,8 +171,8 @@ class FolderWrites(Generic[Launch, Waiter]):
     def begin_shutdown(self) -> None:
         self._closing = True
         for write in self._pending.values():
-            # Finish completed-folder removal and any still-owned Stop repair.
-            if write.kind not in (FolderWriteKind.RESTORE, FolderWriteKind.COMPLETE) or write.retire_previous:
+            # Finish completed-folder removal, submitted restarts and Stop repairs.
+            if write.kind in (FolderWriteKind.QUEUE, FolderWriteKind.STOP, FolderWriteKind.RETIRE) or write.retire_previous:
                 write.future.cancel()
 
     def shutdown(self, current: Callable[[Launch], bool], retire: Callable[[str], None]

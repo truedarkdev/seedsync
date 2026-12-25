@@ -734,17 +734,24 @@ class Controller:
 
     def __publish_accepted_queue(
             self, publication: QueuePublication, operation_sequence: int | None = None,
-    ) -> None:
-        publication.publish(
+    ) -> bool:
+        target = getattr(self, "_Controller__persist_controller_path", None)
+        save_restart = publication.publish(
             operation_sequence, persist=self.__persist, builder=self.__model_builder, epochs=self.transfer_lifecycle.epochs,
             starts=self.download_starts, status=self._lftp_status, visibility=self._final_moves,
             max_failures=self.__MAX_MOVE_FAILURES, asynchronous=self.__uses_async_lftp_owner, context=self.__context,
             logger=self.logger, trace=self.queue_events.trace(), flow=self.events.flow,
-            writer=getattr(self, "_Controller__persist_controller_state", None), clear_move_retry=self._clear_move_retry_state,
+            writer=None if target else getattr(self, "_Controller__persist_controller_state", None),
+            clear_move_retry=self._clear_move_retry_state,
             consume_completion=self._command_completions().consume, reset_retirement=lambda name, pair: self._retirement_journals.reset(name, pair),
             advance=lambda file: self.transfer_lifecycle.advance(file.file_id, queued_file=file),
             publish_visibility=self.final_publication.sync_markers,
         )
+        if target and save_restart:
+            if self._folder_write_scheduling().save_restart(publication, self.__persist, self.transfer_lifecycle.epochs):
+                return True
+            self.logger.warning("Could not save folder restart after clearing Stop markers")
+        return False
 
     def __rollback_queue_dispatch(
             self, file_id: str, attempt: PendingQueueDispatch, *,
@@ -853,7 +860,7 @@ class Controller:
                                         source.name, guarded.plan.leaves),
                     )
                 dispatch.folder_resume_intent = None
-        self.__publish_accepted_queue(guarded, operation.operation_sequence)
+        saving = self.__publish_accepted_queue(guarded, operation.operation_sequence) or saving
         if isinstance(guarded, ChildQueueGuard):
             Controller.__retain_lftp_child_resume(self, file_id, dispatch)
         if not saving:

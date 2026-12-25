@@ -63,7 +63,8 @@ class QueuePublication:
             writer: Callable[[], None] | None, clear_move_retry: Callable[[str], None],
             consume_completion: Callable[[str], object], reset_retirement: Callable[[str, str | None], None],
             advance: Callable[[ModelFile], None], publish_visibility: Callable[[], None],
-    ) -> None:
+    ) -> bool:
+        """Return whether the submitted Queue cleared persisted Stop markers."""
         file, stopped_marked = self.file, self.stopped_marked
         file_id = file.file_id
         dispatched = operation_sequence is not None
@@ -94,7 +95,7 @@ class QueuePublication:
             descendant_stop_markers_cleared=cleared, message="transfer_stop_queue_marker_clear",
         )
         if not self.new_lifecycle:
-            return
+            return save_restart
         reset_retirement(file.full_path, file.path_pair_id)
         final_moves = persist.final_move_succeeded_file_names
         epochs = epochs
@@ -108,6 +109,7 @@ class QueuePublication:
         )
         visibility.revoke(file_id)
         publish_visibility()
+        return save_restart
 
 
 @dataclass(frozen=True)

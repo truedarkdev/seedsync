@@ -2274,6 +2274,87 @@ class TestControllerMultiPath(unittest.TestCase):
         self._process_until(lambda: final.is_file() and final.stat().st_size == size, "Rclone payload did not reach Final")
         self.assertEqual(bytes([255]) * size, final.read_bytes())
 
+    def test_manual_restart_save_keeps_peer_progress_and_ordered_stop(self):
+        self._exercise_manual_restart_save(fail=False)
+
+    def test_failed_manual_restart_save_preserves_the_submitted_job_and_later_stop(self):
+        self._exercise_manual_restart_save(fail=True)
+
+    def _exercise_manual_restart_save(self, *, fail):
+        pair, name = self.movies_pair_id, "restart"
+        selected, other = (ModelFile.build_file_id(item, pair) for item in (name, "peer"))
+        for folder in (name, "peer"):
+            directory = Path(self.remote_movies, folder)
+            directory.mkdir()
+            (directory / "payload.bin").write_bytes(b"x" * (6 * 1024 * 1024))
+        self._allow_group_access(self.remote_movies)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.lftp.num_max_parallel_downloads = 2
+        path = str(Path(self.work_dir, "controller.json"))
+        persist = self.controller_persist
+        persist.stopped_file_names.add(selected)
+        persist.to_file(path)
+        self.controller = owner = Controller(self.context, persist, controller_persist_path=path)
+        owner.start()
+        self._process_until(lambda: owner.scans.reconciled(pair), "Queue sources did not reconcile")
+        app = self._authenticated_delete_app()
+        entered, release = Event(), Event()
+        prepare = persist._prepare_file
+        submit = owner._Controller__submit_lftp_operation
+        submissions = []
+
+        def action(verb, item):
+            query = urlencode({"file_id": ModelFile.build_file_id(item, pair), "path_pair_id": pair})
+            return app.post(f"/server/command/{verb}/{item}?{query}", expect_errors=True)
+
+        def observe(operation, run, file_id=None, *args, **kwargs):
+            if file_id == selected:
+                submissions.append(operation)
+            return submit(operation, run, file_id, *args, **kwargs)
+
+        @contextmanager
+        def hold(filename, serialize):
+            with prepare(filename, serialize) as staged:
+                saved = ControllerPersist.from_file(staged)
+                if (not entered.is_set() and selected in saved.folder_resume_intents
+                        and selected not in saved.stopped_file_names):
+                    entered.set()
+                    self.assertTrue(release.wait(9), "The controller blocked on clearing a Stop marker")
+                    if fail:
+                        raise OSError("injected restart save failure")
+                yield staged
+
+        with patch.object(persist, "_prepare_file", hold), \
+                patch.object(owner, "_Controller__submit_lftp_operation", observe), ThreadPoolExecutor(4) as pool:
+            queued = pool.submit(action, "queue", name)
+            try:
+                self._process_until(entered.is_set, "No manual restart save")
+                self.assertEqual(["queue"], submissions)
+                self.assertFalse(queued.done())
+                peer = pool.submit(action, "queue", "peer")
+                self._process_until(peer.done, "Peer Queue blocked behind restart save")
+                self.assertEqual(200, peer.result().status_int)
+                self._process_until(lambda: all((owner._Controller__model.published_file(key).transferred_size or 0) > 0
+                                                for key in (selected, other)), "Both transfers must progress during the save")
+                duplicate = pool.submit(action, "queue", name)
+                self._process_until(lambda: len(owner._Controller__folder_writes._pending[selected].waiters) == 1,
+                                    "Duplicate Queue did not join the selected write")
+                stopped = pool.submit(action, "stop", name)
+                self._process_until(lambda: len(owner._Controller__folder_writes._pending[selected].waiters) == 2,
+                                    "Stop did not join the selected write")
+                self.assertFalse(stopped.done())
+            finally:
+                release.set()
+            requests = (queued, duplicate, stopped)
+            self._process_until(lambda: all(request.done() for request in requests), "Restart and Stop did not settle")
+            self.assertEqual([200, 200, 200], [request.result().status_int for request in requests])
+        self.assertEqual(["queue", "stop"], submissions)
+        saved = ControllerPersist.from_file(path)
+        self.assertIn(selected, saved.stopped_file_names)
+        self.assertNotIn(selected, saved.folder_resume_intents)
+        self.assertIn(other, saved.folder_resume_intents)
+
     def test_authenticated_manual_folder_queue_clears_only_its_persisted_stop_scope(self):
         name, leaf, size = "selected-folder", "payload.bin", 96 * 1024
         selected, peer = self.movies_pair_id, self.tv_pair_id

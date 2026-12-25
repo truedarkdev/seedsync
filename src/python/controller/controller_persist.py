@@ -16,7 +16,7 @@ from model import ModelFile
 
 from .observed_lock import ObservedLock, lock_caller_site
 from .persist_snapshot import MarkerSnapshot, MarkerViews
-from .persist_keys import KEY_SEP, canonical_scoped_parts, legacy_scoped_parts
+from .persist_keys import KEY_SEP, canonical_scoped_parts, discard_stopped_subtree, legacy_scoped_parts
 
 
 @dataclass(eq=False, frozen=True)
@@ -25,12 +25,15 @@ class FolderIntentWrite:
     identity: tuple[str, str] | None
     stop: tuple[str, bool] | None = None
     settled: Event = field(default_factory=Event)
+    resumed_root: tuple[str, str | None] | None = None
 
     def apply(self, intents: dict[str, tuple[str, str]], stopped: set[str]) -> None:
         if self.identity is None:
             intents.pop(self.file_id, None)
         else:
             intents[self.file_id] = self.identity
+        if self.resumed_root is not None:
+            discard_stopped_subtree(stopped, *self.resumed_root)
         if self.stop is not None:
             stopped_id, marked = self.stop
             if marked:
@@ -158,7 +161,12 @@ class ControllerPersist(Persist):
 
     def join_folder_intent(self, folder: FolderIntentWrite) -> None:
         with self.state_transaction():
-            self.__apply_folder_change(folder)
+            if folder.resumed_root is None:
+                self.__apply_folder_change(folder)
+            else:
+                # The submitting turn already changed the live markers. Do not
+                # clear another Stop that arrived while its save was in flight.
+                self.__views.include(folder)
             folder.settled.set()
 
     def join_revocation(self, folder: FolderIntentWrite, expected: tuple[str, str]) -> bool:

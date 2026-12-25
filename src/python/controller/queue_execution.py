@@ -64,7 +64,7 @@ class QueueIssuer:
     staging_plan: Callable[[ModelFile], StagingPlan]
     stage_current: StageDispatchCurrent
     placement_fence: Callable[[PlacementCommandScope], PlacementFence]
-    publish_accepted: Callable[[QueuePublication, int | None], None]
+    publish_accepted: Callable[[QueuePublication, int | None], bool | None]
     rollback: RollbackQueue
 
     def finish(
@@ -76,14 +76,18 @@ class QueueIssuer:
         waits = self.writes.retries
         intent = waits.intents.for_command(command, file.file_id)
         self.transport.trace.record(file.file_id, "queue_dispatch_boundary", launch.dispatch_trace)
+        saving = False
+
         def publish(publication: QueuePublication) -> None:
+            nonlocal saving
             stopped_queue_ids.discard(file.file_id)
             self.startup.record_accepted_folder(launch)
-            self.publish_accepted(publication, sequence)
+            saving = self.publish_accepted(publication, sequence) is True
 
         def acknowledge() -> None:
             self.transport.trace.decision(file.file_id, launch.trace_origin, "dispatched", "preflight_clear", dispatch_attempted=True)
-            self.writes.replies.accepted(command, file, "lftp_queue", stopped_marked=launch.stopped_marked)
+            if not saving:
+                self.writes.replies.accepted(command, file, "lftp_queue", stopped_marked=launch.stopped_marked)
 
         launch.settle(
             self.writes.pending, partial(waits.readiness.builder.get_local_source_root, file.file_id),
