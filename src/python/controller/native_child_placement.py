@@ -743,6 +743,11 @@ class NativeChildRecovery(Generic[_Authority]):
         attempt = self.find(file_id)
         return attempt is not None and attempt.reservation is token
 
+    def has_reserved_child(self, pair: str, root: str) -> bool:
+        return any(attempt.reservation is not None and not attempt.scope.directory
+                   and attempt.scope.pair_id == pair and attempt.scope.root == root
+                   for attempt in self._attempts.values())
+
     def merge_plan(self, pair: str, root: str) -> NativeMergePlan | None:
         plan = self._merge_plans.get((pair, root))
         if plan is not None and not plan.is_current():

@@ -66,6 +66,7 @@ class FolderPublication:
         row = self.model.published_file(file_id)
         if (row is None or not row.is_dir or row.path_pair_id is None or row.parent is not None
                 or not (row.state == ModelFile.State.DOWNLOADING
+                        or (row.state == ModelFile.State.DEFAULT and row.final_move_active)
                         or (row.state == ModelFile.State.DOWNLOADED and row.complete_local_coverage))
                 or row.explicitly_stopped or not row.remote_present
                 or getattr(getattr(self.controller, "_path_pair_refresh", None), "requested", False)):

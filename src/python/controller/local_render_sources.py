@@ -228,7 +228,8 @@ class LocalRenderSources:
             if (retain_final_for_model and moving and existing is not None and remote is not None
                     and file_id not in self.statuses and file_id not in self.child_owned
                     and not self.is_stopped(file_id, remote, existing, None)
-                    and verified_child_handoff(remote, existing, active_file, moving)):
+                    and (handoff := verified_child_handoff(remote, existing, active_file, moving)) is not None):
+                effective_local_files[file_id] = handoff
                 choice = EffectiveLocalSelection("local", "child_move_handoff", True)
             if private_selection is not None and file_id == private_selection.get("root_id"):
                 private_selection["reason"] = choice.reason

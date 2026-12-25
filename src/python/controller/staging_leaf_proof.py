@@ -169,20 +169,22 @@ def verified_final_folder(remote: SystemFile | None, local: SystemFile | None) -
 
 def verified_complete_transfer_tree(
         remote: SystemFile | None, local: SystemFile | None, *, require_staging: bool = True,
-        allow_final_scaffolding: bool = False, collect_staging_paths: bool = False,
+        allow_final_scaffolding: bool = False, collect_staging_paths: bool = False, require_final_leaf: bool = False,
 ) -> tuple[str, ...] | None:
     """Prove full identity and optionally return the Stage paths in that same walk."""
     eligible_paths = []
     saw_staging = False
+    saw_final = False
 
     def visit(source: SystemFile, candidate: SystemFile, relative: str) -> bool:
-        nonlocal saw_staging
+        nonlocal saw_staging, saw_final
         if (source.is_dir != candidate.is_dir or candidate.has_staging_collision
                 or source.scan_incomplete or candidate.scan_incomplete
                 or not _same_exact_name(source, candidate)):
             return False
         if not source.is_dir:
             if not candidate.is_staging:
+                saw_final = True
                 return not candidate.status_sidecar_ready and matches_portable_final_identity(source, candidate)
             if not require_staging or _staging_reason(source, candidate) != "match":
                 return False
@@ -213,40 +215,54 @@ def verified_complete_transfer_tree(
                 return False
         return True
 
-    if remote is None or local is None or not visit(remote, local, "") or saw_staging != require_staging:
+    if (remote is None or local is None or not visit(remote, local, "") or saw_staging != require_staging
+            or (require_final_leaf and not saw_final)):
         return None
     return tuple(eligible_paths)
 
 
-def verified_child_handoff(remote: SystemFile, local: SystemFile, active: SystemFile, child: str) -> bool:
-    """Active must contain precisely the remaining Stage leaves of a proven Local union."""
+def verified_child_handoff(
+        remote: SystemFile, local: SystemFile, active: SystemFile, child: str,
+) -> SystemFile | None:
+    """Join the one moved leaf with Final and the still-present Stage leaves."""
     if not child.startswith(remote.name + "/") or not active.is_dir:
-        return False
+        return None
     moving = child[len(remote.name) + 1:]
-    paths = verified_complete_transfer_tree(remote, local, collect_staging_paths=True)
-    if paths is None or moving not in paths:
-        return False
-    remaining = set(paths)
-    remaining.remove(moving)
+    if staging_leaf_reason(remote, local, moving) != "match":
+        return None
 
-    def visit(source: SystemFile, stage: SystemFile, path: str) -> bool:
-        if (not _same_exact_name(source, stage) or source.is_dir != stage.is_dir
-                or stage.scan_incomplete or not stage.is_staging or stage.has_staging_collision
-                or stage.status_sidecar_ready):
-            return False
-        if not source.is_dir:
-            if path not in remaining or not matches_staging_leaf_metadata(source, stage):
-                return False
-            remaining.remove(path)
-            return True
-        children = children_by_identity(source)
-        for name, leaf in children_by_identity(stage).items():
-            match = children.get(name)
-            if leaf is None or match is None or not visit(match, leaf, f"{path}/{name}" if path else name):
-                return False
-        return True
+    def join(existing: SystemFile, stage: SystemFile | None, path: str) -> SystemFile | None:
+        if existing.scan_incomplete or existing.has_staging_collision or not exact_scan_name(existing):
+            return None
+        if stage is not None and (not _same_exact_name(existing, stage) or existing.is_dir != stage.is_dir
+                or stage.scan_incomplete or not stage.is_staging or stage.has_staging_collision or stage.status_sidecar_ready):
+            return None
+        if not existing.is_dir:
+            if not existing.is_staging or path == moving:
+                return existing if stage is None else None
+            # A sibling may have finished since Local captured its checkpoint.
+            # Active must supply the entire named leaf and match Remote below.
+            if stage is None or existing.size > stage.size:
+                return None
+            return stage
+        observed = children_by_identity(stage) if stage is not None else {}
+        children = []
+        changed = False
+        for leaf in existing.iter_children():
+            name = leaf.name
+            if name in observed and observed[name] is None:
+                return None
+            chosen = join(leaf, observed.pop(name, None), f"{path}/{name}" if path else name)
+            if chosen is None:
+                return None
+            children.append(chosen)
+            changed |= chosen is not leaf
+        if observed:
+            return None
+        return existing.copy(children) if changed else existing
 
-    return visit(remote, active, "") and not remaining
+    selected = join(local, active, "")
+    return selected if verified_complete_transfer_tree(remote, selected) is not None else None
 
 
 def verified_staging_collision_identity(

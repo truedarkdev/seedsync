@@ -603,6 +603,12 @@ class ChildPlacement:
                         and anchor.source_stat.st_dev == os.fstat(anchor.parents[1]).st_dev):
                     if copies is None or scanner is None:
                         return MoveFromStagingResult.DEFERRED
+                    # A partial scan can adopt only one exact rename at a time
+                    # for this root. An ineligible leaf owns no reservation.
+                    if (self.merge is None and isinstance(self.local_scans, _ProgressiveScanAccumulator)
+                            and recovery.has_reserved_child(scope.pair_id, scope.root)
+                            and self.local_scans.completed_pair_token(scope.pair_id) is None):
+                        return MoveFromStagingResult.DEFERRED
                     native_scope = NativeChildScope(scope.pair_id, scope.child)
                     binding = native_scope.bind(self.native.config_path, self.native.remote_path, (*roots, source, final))
                     retirement = binding, anchor.source_stat

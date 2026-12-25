@@ -53,6 +53,7 @@ class PreparedDiff:
     floor_disposition: str
     floor_reset: bool
     folder_waiting: bool
+    moving_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,7 +183,8 @@ class ModelDiffPublisher:
             if before is not None and new is not None:
                 assert self._probe is not None
                 self._probe.record(before, new, prepared, old)
-            finish(change, old, new, prepared)
+            if not prepared.moving_only:
+                finish(change, old, new, prepared)
 
     def _current(self, change: ModelDiff.Change, file_id: str, old: ModelFile | None, new: ModelFile | None) -> bool:
         if new is not None and new.file_id != file_id:

@@ -643,10 +643,27 @@ class ModelUpdater:
     def finish_final_move_local_root_invalidation(
             self, root_name: str, path_pair_id: Optional[str], token: int, mutated: bool,
             completed_at: Optional[datetime] = None, *, child_path: str | None = None,
+            child_current: Callable[[], bool] | None = None,
     ) -> None:
         """Commit or cancel exactly one local-root physical move attempt."""
         accumulator = _ensure_progressive_scan_state(self._controller, "local")
         accumulator.finish_root_invalidation(path_pair_id, root_name, token, mutated, completed_at, child_path=child_path)
+        # A private copy can settle directly in dispatch without a native
+        # rename worker. Its exact epoch and published receipt own the same
+        # scan handoff, but an uncertain mutation must never supply one.
+        session = accumulator.session_token
+        if (mutated and completed_at is not None and child_path and child_current is not None and path_pair_id
+                and session and accumulator.committed_root_move(path_pair_id, root_name, token) is not None):
+            builder = self._controller._Controller__model_builder
+            root_id = ModelFile.build_file_id(root_name, path_pair_id)
+            child_id = ModelFile.build_file_id(child_path, path_pair_id)
+            remote = builder.get_remote_source_root(root_id)
+
+            def current() -> bool:
+                return (child_current() and remote is not None and builder.get_remote_source_root(root_id) is remote
+                        and self._completed_folder_move_binding(child_id, path_pair_id) is not None)
+
+            self.await_native_child_scan(path_pair_id, root_name, child_path, session, token, current)
 
     def await_native_child_scan(
             self, pair_id: str, root: str, child: str, session: str, token: int, current: Callable[[], bool],
@@ -2112,6 +2129,9 @@ class ModelUpdater:
                 def verified_folder(key: str) -> bool:
                     if isinstance(scans, ScanAccess):
                         root = model_builder.get_remote_source_root(key)
+                        if (root is not None and root.path_pair_id not in scans.evidence().local_pairs
+                                and model_builder.has_split_staging_leaves(key) is True):
+                            return False
                         if root is not None and scans.unresolved(root.path_pair_id, root.name):
                             return False
                     return model_builder.has_complete_staging_folder_scan(key)

@@ -118,6 +118,12 @@ class CompletionGate:
                 return False
             process, accumulator = self.scans()
             if file.is_dir and file.path_pair_id is not None and isinstance(process, ScannerProcess):
+                # Without a pair census, a partially applied directory merge
+                # cannot be recovered from a leaf receipt. Let each verified
+                # child retain its own fence until the folder is all in Final.
+                split = getattr(self.builder, "has_split_staging_leaves", None)
+                if file.path_pair_id not in self.local and callable(split) and split(file_id) is True:
+                    return False
                 # A completed child changed the folder. Its old scan cannot
                 # start a competing whole-folder move while the recheck runs.
                 awaiting = getattr(accumulator, "awaits_child_refresh", None)

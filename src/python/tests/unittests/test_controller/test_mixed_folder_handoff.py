@@ -1,13 +1,17 @@
 """Observe every published revision across mixed-folder and split-file placement."""
 
+import copy
 import os
 import shutil
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 import pytest
 
 from controller import Controller
+from controller.startup_resume import StartupRecovery
 from controller.model_builder import ModelBuilder
 from controller.model_query import render_model_records
 from controller.staging_leaf_proof import verified_child_handoff
@@ -196,7 +200,8 @@ def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
-def test_split_folder_keeps_renamed_child_during_active_stage_scan(tmp_path):
+@pytest.mark.parametrize("remaining", [("a", "c", "d"), ("d",)])
+def test_split_folder_keeps_renamed_child_during_active_stage_scan(tmp_path, remaining):
     with _controller(tmp_path, tmp_path / "final") as (owner, scan):
         owner._Controller__explicit_staging_path_configured = True
         final = tmp_path / "final" / "one" / "split"
@@ -212,17 +217,18 @@ def test_split_folder_keeps_renamed_child_during_active_stage_scan(tmp_path):
         for leaf, size in sizes.items():
             (remote / leaf).write_bytes(leaf.encode() * (size * unit))
             os.utime(remote / leaf, ns=(1_700_000_000_000_000_000,) * 2)
-        shutil.copy2(remote / "b", final / "b")
+            if leaf not in remaining:
+                shutil.copy2(remote / leaf, final / leaf)
         key = ModelFile.build_file_id("split", "one")
         versions = _observe(owner, key)
         with _denied(final.parent / "unrelated"):
             _queue(owner, scan, key, "split", total, total * 63 // 64)
             assert _record(owner, key)["view"]["percent"] == 98
-            for name in ("a", "c", "d"):
+            for name in remaining:
                 shutil.copy2(remote / name, stage / name)
             _retire(owner)
             scan()
-            for name in ("a", "c", "d"):
+            for name in remaining:
                 _drive(owner, lambda: not (stage / name).exists())
                 assert (final / name).read_bytes() == (remote / name).read_bytes()
                 owner._Controller__active_scan_process.run_loop()
@@ -258,7 +264,7 @@ def test_handoff_requires_exact_stage_remainder(risk):
     if risk == "collision":
         active.children[0].has_staging_collision = True
     child = "folder/b" if risk == "wrong_move" else "folder/a"
-    assert verified_child_handoff(remote, local, active, child) == (risk == "match")
+    assert (verified_child_handoff(remote, local, active, child) is not None) == (risk == "match")
 
 
 @pytest.mark.parametrize("case", ["match", "portable", "unknown", "changed", "larger", "unmarked"])
@@ -286,3 +292,76 @@ def test_only_contradictory_final_leaf_evidence_disproves_a_marker(case):
     expected = ModelFile.State.DOWNLOADED if valid else ModelFile.State.DEFAULT
     assert root.state == leaf.state == expected
     assert leaf.final_move_succeeded is (valid and case != "unmarked")
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
+def test_copied_folder_reconciles_a_newer_stage_leaf_after_partial_scan(tmp_path):
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as output, _controller(tmp_path, Path(output)) as (owner, scan):
+        owner._Controller__explicit_staging_path_configured = True
+        owner._startup_recovery = StartupRecovery()
+        final = Path(output) / "one" / "split"
+        stage = tmp_path / "one" / "stage" / "split"
+        remote = tmp_path / "one" / "remote" / "split"
+        assert final.parent.stat().st_dev != stage.parent.stat().st_dev
+        stage.mkdir()
+        remote.mkdir()
+        unit = 64 * 1024
+        sizes = {"a": 5, "b": 1, "c": 3, "d": 7}
+        total = sum(sizes.values()) * unit
+        for leaf, size in sizes.items():
+            (remote / leaf).write_bytes(leaf.encode() * (size * unit))
+            os.utime(remote / leaf, ns=(1_700_000_000_000_000_000,) * 2)
+        key = ModelFile.build_file_id("split", "one")
+        versions = _observe(owner, key)
+        with _denied(final.parent / "unrelated"):
+            # First Local scan lacks 48 KiB. The last job poll reports a
+            # 9,024-byte deficit before Active sees the remaining part complete.
+            _queue(owner, scan, key, "split", total, total - 48 * 1024)
+            for name in sizes:
+                shutil.copy2(remote / name, stage / name)
+            with (stage / "c").open("r+b") as stream:
+                stream.truncate(3 * unit - 48 * 1024)
+            scan()
+            owner.process()
+            running = copy.deepcopy(owner._Controller__lftp.status.return_value[0])
+            running.total_transfer_state = LftpJobStatus.TransferState(total - 9024, total, 99, 1, 1)
+            owner._Controller__lftp.status.return_value = [running]
+            owner._lftp_status.next_poll_at = None
+            owner.process()
+            assert _record(owner, key)["view"]["percent"] == 99
+            _retire(owner)
+            for name in ("a", "b"):
+                _drive(owner, lambda: not (stage / name).exists())
+                assert (final / name).read_bytes() == (remote / name).read_bytes()
+                if name == "b":
+                    shutil.copy2(remote / "c", stage / "c")
+                    versions.clear()
+                owner._Controller__active_scan_process.run_loop()
+                owner.process()
+                child = ModelFile.build_file_id("split/" + name, "one")
+                _drive(owner, lambda: child in owner._final_moves.published)
+                for _ in range(3):
+                    owner.process()
+                if name == "b":
+                    assert not owner.scans.reconciled("one")
+                    assert not (final / "c").exists() and not (final / "d").exists()
+                    record = _record(owner, key)
+                    assert record["view"]["status"] == "moving"
+                    assert record["local_size"] == record["transferred_size"] == total
+                    assert record["view"]["percent"] == 100
+                scan()
+                for _ in range(3):
+                    owner.process()
+            # Either the verified whole folder or individual children can
+            # finish the remaining split once Local reads the new bytes.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and _record(owner, key)["view"]["status"] != "downloaded":
+                scan()
+                for _ in range(5):
+                    owner.process()
+                    time.sleep(0.005)
+            for leaf in sizes:
+                assert (final / leaf).read_bytes() == (remote / leaf).read_bytes()
+                assert not (stage / leaf).exists()
+            assert owner._Controller__lftp.queue.call_count == 1
+            _assert_terminal_versions(versions, 4, total)

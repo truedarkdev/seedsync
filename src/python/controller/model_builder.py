@@ -953,6 +953,14 @@ class ModelBuilder:
         return (remote is not None and remote.is_dir
                 and verified_complete_transfer_tree(remote, self.__local_file(file_id)) is not None)
 
+    def has_split_staging_leaves(self, file_id: str) -> bool:
+        """Only remote leaves split between Final and Stage require child handoffs."""
+        local = self.__local_file(file_id)
+        if local is None or not local.is_dir or local.is_staging or local.has_staging_origin is not True:
+            return False
+        remote = self.__remote_file(file_id)
+        return verified_complete_transfer_tree(remote, local, require_final_leaf=True) is not None
+
     def get_finalizable_staging_leaf_candidates(
             self, *, reserved: AbstractSet[str] = frozenset(),
     ) -> tuple[tuple[str, str], ...]:

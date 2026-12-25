@@ -62,7 +62,7 @@ class StageScans:
         updater, scans = self.updater(), self.local()
         finish = updater.finish_final_move_local_root_invalidation if updater is not None else None
         if finish is not None and isinstance(boundary, ChildPublicationBoundary) and "/" in name:
-            finish = partial(finish, child_path=name)
+            finish = partial(finish, child_path=name, child_current=boundary.child_scan_guard())
         return LocalMovePublication(
             name, pair_id, begin=getattr(updater, "begin_final_move_local_root_invalidation", None),
             finish=finish,
