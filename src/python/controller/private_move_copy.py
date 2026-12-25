@@ -877,15 +877,26 @@ class PrivateMoveCopy:
             return not preparing or (not self._closing and not job.discard and not job.ready
                                      and job.thread is not None and job.error is None and job.final_verification is None)
 
+    def _publishing_copy_locked(self) -> _Copy | None:
+        job = self._copy
+        if (self._closing or job is None or job.ticket is None or job.discard or job.error is not None
+                or job.final_verification is not None):
+            return None
+        return job
+
     def has_current_target(self, target: str, binding: tuple[object, ...],
                            publication_source: tuple[object, ...]) -> bool:
         """Return the live preparation identity without opening or creating any files."""
         with self._lock:
-            job = self._copy
-            return (not self._closing and job is not None and job.ticket is not None and not job.discard and job.error is None
-                    and job.final_verification is None
-                    and job.target == target and job.key[:len(binding)] == binding
+            job = self._publishing_copy_locked()
+            return (job is not None and job.target == target and job.key[:len(binding)] == binding
                     and job.publication_source == publication_source)
+
+    def current_publication_source(self) -> tuple[object, ...] | None:
+        """Snapshot only. Never check controller ownership while holding the lane lock."""
+        with self._lock:
+            job = self._publishing_copy_locked()
+            return job.publication_source if job is not None else None
 
     def active_scratch_directory(self, target: str) -> Optional[str]:
         with self._lock:

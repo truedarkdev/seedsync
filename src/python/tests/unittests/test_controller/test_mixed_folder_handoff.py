@@ -247,6 +247,82 @@ def test_split_folder_keeps_renamed_child_during_active_stage_scan(tmp_path, rem
             _assert_terminal_versions(versions, 4, total)
 
 
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
+def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch):
+    from threading import Event
+    from controller import placement_publication
+
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as output, _controller(tmp_path, Path(output)) as (owner, scan):
+        owner._Controller__explicit_staging_path_configured = True
+        final = Path(output) / "one" / "series"
+        stage = tmp_path / "one" / "stage" / "series"
+        remote = tmp_path / "one" / "remote" / "series"
+        for root in (remote, final, stage):
+            root.mkdir()
+        for name in ("in-final", "copying", "last"):
+            (remote / name).write_bytes(name.encode().ljust(4096, b"x"))
+        shutil.copy2(remote / "in-final", final / "in-final")
+        key = ModelFile.build_file_id("series", "one")
+        versions = _observe(owner, key)
+        entered, release = Event(), Event()
+        native = placement_publication.copy_regular_file_to_temporary
+
+        def hold(*args, **kwargs):
+            entered.set()
+            assert release.wait(8)
+            return native(*args, **kwargs)
+
+        monkeypatch.setattr(placement_publication, "copy_regular_file_to_temporary", hold)
+        with _denied(final.parent / "unrelated"):
+            _queue(owner, scan, key, "series", 12288, 12160)
+            shutil.copy2(remote / "copying", stage / "copying")
+            (stage / "last").write_bytes(b"x" * 2048)
+            try:
+                _retire(owner)
+                scan()
+                _drive(owner, entered.is_set)
+                versions.clear()
+                # Rescanning can end the retirement wait while a private
+                # worker still owns the other file in the same folder.
+                for _ in range(3):
+                    owner._lftp_status.next_poll_at = None
+                    owner._Controller__local_scan_process.run_loop()
+                    owner._Controller__active_scan_process.run_loop()
+                    owner.process()
+                row = _record(owner, key)
+                assert row["view"]["status"] == "moving"
+                assert not row["complete_local_coverage"]
+                assert all(entry.record()["state"] != "downloaded" for _, _, entry in versions)
+                assert not (final / "copying").exists()
+                root = owner._Controller__model.published_file(key)
+                activity = owner.placement_continuity
+                assert activity.child_active(root)
+                assert activity.copies.copying_child("two", "series") is None
+                assert activity.copies.copying_child("one", "another") is None
+                for identity in (key, ModelFile.build_file_id("series/copying", "one")):
+                    with monkeypatch.context() as change:
+                        epochs = owner.transfer_lifecycle.epochs
+                        change.setitem(epochs, identity, epochs.get(identity, 0) + 1)
+                        assert not activity.child_active(root)
+                with monkeypatch.context() as change:
+                    change.setattr(activity, "_stopped", lambda path, pair: path == "series/copying")
+                    assert not activity.child_active(root)
+                shutil.copy2(remote / "last", stage / "last")
+            finally:
+                release.set()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and _record(owner, key)["view"]["status"] != "downloaded":
+                scan()
+                for _ in range(4):
+                    owner.process()
+                    time.sleep(0.005)
+            assert _record(owner, key)["view"]["status"] == "downloaded"
+            assert not activity.child_active(root)
+            assert owner._Controller__lftp.queue.call_count == 1
+            for name in ("in-final", "copying", "last"):
+                assert (final / name).read_bytes() == (remote / name).read_bytes()
+
+
 @pytest.mark.parametrize("risk", ["match", "wrong_move", "short", "sidecar", "extra", "missing", "collision"])
 def test_handoff_requires_exact_stage_remainder(risk):
     def tree(names, staged, size=3):

@@ -58,6 +58,14 @@ class PlacementContinuity:
     def native_current(self, file: ModelFile) -> bool:
         return self.native_child(file) is not None
 
+    def child_active(self, file: ModelFile) -> bool:
+        if self.native_current(file):
+            return True
+        if self.copies is None or file.path_pair_id is None:
+            return False
+        child = self.copies.copying_child(file.path_pair_id, file.name)
+        return child is not None and not self._stopped(child, file.path_pair_id)
+
     def native_child(self, file: ModelFile) -> str | None:
         pair_id = file.path_pair_id
         owner = self._native_children()

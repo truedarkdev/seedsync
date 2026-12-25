@@ -109,10 +109,10 @@ class FolderPublication:
                 or (file.path_pair_id, file.name) in scans.result.remote_touched
                 or self.controller._Controller__is_explicitly_stopped(file.full_path, file.path_pair_id)):
             return
-        settling = (getattr(getattr(self.controller, "placement_continuity", None), "native_current", None) or getattr(self.controller, "_has_current_native_child_settlement", None))
+        settling = (getattr(getattr(self.controller, "placement_continuity", None), "child_active", None)
+                    or getattr(self.controller, "_has_current_native_child_settlement", None))
         if callable(settling):
-            # A matching journal and scan fence own this handoff. A prior
-            # rendered label cannot grant or revoke placement authority.
+            # Only a current worker or a bound journal can own this phase.
             file.final_move_active = settling(file) is True
         if not file.final_move_active:
             file.final_move_active = self.holds.keep_moving(

@@ -14,7 +14,7 @@ from common import Constants
 from model import Model, ModelFile
 
 from . import retirement_journal
-from .move_copy_ownership import MoveCopyAdmission, MoveCopyAttempt
+from .move_copy_ownership import ChildCopyActivity, MoveCopyAdmission, MoveCopyAttempt
 from .native_child_placement import NativeChildPlacement
 from .placement_commands import AutomaticPlacementScope, PlacementCommand, PlacementCommandScope
 from .placement_observation import _MoveMutationTracker
@@ -177,6 +177,7 @@ class ChildPublicationBoundary:
                  copy_preparation: Optional[MoveCopyAttempt] = None,
                  copy_paths: Optional[tuple[str, str]] = None,
                  copy_parents: Optional[tuple[int, int]] = None,
+                 copy_activity: ChildCopyActivity | None = None,
                  defer_completed_scan: Optional[Callable[[], bool]] = None,
                  batch_authority_current: Optional[Callable[[], bool]] = None,
                  native_retirement: tuple[retirement_journal.NativeRenameBinding, os.stat_result] | None = None,
@@ -189,6 +190,7 @@ class ChildPublicationBoundary:
         self._copy = copy_preparation
         self._copy_paths = copy_paths
         self._copy_parents = copy_parents
+        self._copy_activity = copy_activity
         self._copy_key = fence.child_copy_key(copy_paths)
         self._prepared_source_current: Optional[Callable[[], bool]] = None
         self._defer_completed_scan = defer_completed_scan
@@ -242,7 +244,8 @@ class ChildPublicationBoundary:
         def current() -> bool:
             return self._scope_epoch_current() and (self._copy_parents is not None or admission.stage_is_current())
 
-        return self._copy.prepare(self._copy_key, admission, copy_file, current, child_parents=self._copy_parents)
+        return self._copy.prepare(self._copy_key, admission, copy_file, current,
+                                  publication_source=self._copy_activity, child_parents=self._copy_parents)
 
     def _scope_epoch_current(self) -> bool:
         return self._fence.is_current()

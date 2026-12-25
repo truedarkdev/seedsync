@@ -21,7 +21,7 @@ from .child_placement_retries import ChildPlacementRetries
 from .child_resume import ChildResume, ChildResumeGrant
 from .command_reply import CallbackObservation, CommandRecorder, CommandReply
 from .directory_merge import NativeMergePlan, PlannedNativeLeaf
-from .move_copy_ownership import MoveCopyAttempt, MoveCopyOwnership
+from .move_copy_ownership import ChildCopyActivity, MoveCopyAttempt, MoveCopyOwnership
 from .native_child_placement import (
     NativeChildAttempt, NativeChildPlacement, NativeChildRecovery, NativeChildRuntime, NativeChildScanFence,
     NativeChildScope, NativeChildStep,
@@ -614,10 +614,13 @@ class ChildPlacement:
                     retirement = binding, anchor.source_stat
                 if self.merge is not None and retirement is None:
                     return MoveFromStagingResult.DEFERRED
+                activity = None
+                if retirement is None and self.native is not None and scope.pair_id is not None:
+                    activity = ChildCopyActivity(scope.pair_id, scope.root, scope.child, self.native.handoff_current)
                 boundary = ChildPublicationBoundary(
                     self.fence,
                     stopped_parent_authorized=partial(self.resume.allows, anchor.still_matches) if self.resume is not None else None,
-                    copy_preparation=copy,
+                    copy_preparation=copy, copy_activity=activity,
                     copy_paths=(source, final), copy_parents=anchor.parents,
                     defer_completed_scan=defer_completed_scan, batch_authority_current=batch_current,
                     native_retirement=retirement,

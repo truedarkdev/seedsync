@@ -5,7 +5,7 @@ from __future__ import annotations
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from logging import Logger
-from typing import Callable, Optional, TypeVar
+from typing import Callable, NamedTuple, Optional, TypeVar
 import json
 import os
 import stat
@@ -18,6 +18,15 @@ from . import retirement_journal
 
 _PairPaths = tuple[str, Optional[str]]
 _ChildResult = TypeVar("_ChildResult")
+
+
+class ChildCopyActivity(NamedTuple):
+    """A read-only report of one child worker, never a placement permit."""
+
+    pair: str
+    root: str
+    child: str
+    current: Callable[[], bool]
 
 
 @dataclass(frozen=True)
@@ -366,6 +375,16 @@ class MoveCopyOwnership:
                          binding: tuple[object, ...], source: tuple[object, ...]) -> bool:
         pair = self._configured_pair(pair_id)
         return pair is not None and pair.for_root(target).has_current_target(target, binding, source)
+
+    def copying_child(self, pair_id: str, root: str) -> str | None:
+        pair = self._configured_pair(pair_id)
+        if pair is not None:
+            for lane in pair.lanes:
+                work = lane.current_publication_source()
+                if (isinstance(work, ChildCopyActivity) and work.pair == pair_id and work.root == root
+                        and work.current()):
+                    return work.child
+        return None
 
     def take_root_ready_signal(self, pair_id: Optional[str], target: str) -> bool:
         pair = self._configured_pair(pair_id)
