@@ -205,12 +205,13 @@ class CompletionGate:
                         process.allow_completion(file.path_pair_id)
                 authority, _ = self.read(file, file_id)
                 reason = authority.blocker.value[0] if authority.blocker is not None else None
-                # Starting a peer poll blocks placement but doesn't change an
-                # incomplete folder's last lifecycle evaluation. A candidate
-                # still rereads every proof and invalidates on denial.
+                # Polling a peer cannot fill missing bytes or prove a staged
+                # source's identity. Placement stays blocked and a candidate
+                # still rereads all proofs, including after a scan change.
                 if refreshing and authority.blocker is CompletionBlocker.POLL:
                     keep_acknowledgement = (
-                        file.is_dir and file.path_pair_id is not None and not file.complete_local_coverage
+                        file.is_dir and file.path_pair_id is not None
+                        and (not file.complete_local_coverage or pending.awaiting_source(file_id))
                         and bool(self.poll.active) and file_id not in self.poll.active
                         and file.name not in self.poll.unscoped and not stopped(file.full_path, file.path_pair_id)
                     )

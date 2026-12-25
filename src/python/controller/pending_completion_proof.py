@@ -108,6 +108,7 @@ class CompletionCandidateSources:
             route = CompletionRoute.REGULAR
         else:
             if not self._verified_staging(file_id):
+                pending.await_source(file_id)
                 return CompletionPlacement(None, "staging_identity_unverified", "staging_remote_identity")
             if not self.complete_coverage(file_id):
                 return CompletionPlacement(None, "local_coverage_incomplete", "complete_local_coverage")

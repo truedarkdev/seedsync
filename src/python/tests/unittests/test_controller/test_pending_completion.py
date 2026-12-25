@@ -53,10 +53,18 @@ def test_registering_a_new_retirement_reuses_exact_ids_and_rearms_only_its_autho
         selected_id, peer_id = targets[selected], targets[peer]
         pending.acknowledge_authority(selected_id)
         pending.acknowledge_authority(peer_id)
+        pending.await_source(selected_id)
+        pending.await_source(peer_id)
         pending.register_retirements({selected: selected_id})
         assert pending.snapshot() is first
         assert selected_id in pending and peer_id in pending
         assert pending.authority_snapshot() == {peer_id}
+        assert not pending.awaiting_source(selected_id) and pending.awaiting_source(peer_id)
+        pending.acknowledge_authority(peer_id)
+        assert not pending.awaiting_source(peer_id)
+        pending.await_source(peer_id)
+        pending.discard(peer_id)
+        assert not pending.awaiting_source(peer_id)
         assert dict(first.targets) == targets
 
 

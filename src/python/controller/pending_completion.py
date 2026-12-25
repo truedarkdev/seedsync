@@ -34,7 +34,9 @@ class PendingCompletions:
         self.folders = FolderHandoffs()
         self._by_id: dict[str, frozenset[CompletionEntry]] = {}
         self._cache = _SnapshotCache()
-        self._authority_rebuilt: set[str] = set()
+        # Presence acknowledges a lifecycle pass. The flag distinguishes a
+        # missing source proof from a move that may have work in progress.
+        self._authority_rebuilt: dict[str, bool] = {}
         self.register_retirements({entry: ModelFile.build_file_id(entry[0], entry[1]) for entry in entries})
 
     def __bool__(self) -> bool:
@@ -92,8 +94,8 @@ class PendingCompletions:
         if changed:
             self._by_id.update({file_id: frozenset(entries) for file_id, entries in changed.items()})
             self._cache = _SnapshotCache()
-        self._authority_rebuilt.difference_update(targets.values())
         for file_id in targets.values():
+            self.invalidate_authority(file_id)
             self.folders.discard(file_id)
 
     def discard(self, file_id: str) -> None:
@@ -108,10 +110,17 @@ class PendingCompletions:
 
     def acknowledge_authority(self, file_id: str) -> None:
         if file_id in self._by_id:
-            self._authority_rebuilt.add(file_id)
+            self._authority_rebuilt[file_id] = False
+
+    def await_source(self, file_id: str) -> None:
+        if file_id in self._authority_rebuilt:
+            self._authority_rebuilt[file_id] = True
+
+    def awaiting_source(self, file_id: str) -> bool:
+        return self._authority_rebuilt.get(file_id, False)
 
     def invalidate_authority(self, file_id: str) -> None:
-        self._authority_rebuilt.discard(file_id)
+        self._authority_rebuilt.pop(file_id, None)
 
     def authority_snapshot(self) -> frozenset[str]:
         return frozenset(self._authority_rebuilt)

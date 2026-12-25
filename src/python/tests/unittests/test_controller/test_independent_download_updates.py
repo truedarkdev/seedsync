@@ -712,23 +712,29 @@ def test_verify_finished_folder_before_a_slow_sibling_in_the_same_pair(tmp_path,
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux mount identity")
 @pytest.mark.parametrize("pair", ["one", "two"])
-def test_refreshing_peer_progress_does_not_rebuild_an_unchanged_pending_folder(tmp_path, pair):
+@pytest.mark.parametrize("unverified", [False, True])
+def test_refreshing_peer_progress_does_not_rebuild_an_unchanged_pending_folder(tmp_path, pair, unverified):
     with _downloads(tmp_path) as owner:
         diagnostics = PerformanceDiagnosticsCollector(lambda: True)
         owner._Controller__context.performance_diagnostics = diagnostics
         root = tmp_path / "one"
         remote, stage, final = (root / side / "pending" for side in ("remote", "stage", "final"))
         remote.mkdir()
-        stage.mkdir()
+        (final if unverified else stage).mkdir()
         (remote / "leaf").write_bytes(b"data")
-        (stage / "leaf").write_bytes(b"da")
+        if unverified:
+            # Size coverage alone cannot prove this Final tree's identity.
+            (final / "leaf").write_bytes(b"data")
+            os.utime(final / "leaf", (1_700_000_000,) * 2)
+        else:
+            (stage / "leaf").write_bytes(b"da")
         owner._Controller__local_scan_process.run_loop()
         owner._Controller__remote_scan_process.run_loop()
         owner.runtime_turn.run()
         target = ModelFile.build_file_id("pending", "one")
         peer = ModelFile.build_file_id("peer", pair)
         assert owner.scans.reconciled("one")
-        assert not owner._Controller__model.get_file(target).complete_local_coverage
+        assert owner._Controller__model.get_file(target).complete_local_coverage is unverified
         queued = _submit(owner, Controller.Command.Action.QUEUE, peer)
         _drive(owner, lambda: queued)
         assert queued == ["ok"]
@@ -755,11 +761,16 @@ def test_refreshing_peer_progress_does_not_rebuild_an_unchanged_pending_folder(t
 
         progress = 10
         first = turn(healthy)
+        builder = owner._Controller__model_builder
+        assert builder.has_complete_local_coverage(target) is unverified
+        assert not builder.has_verified_complete_staging_remote_identity(target)
+        assert owner._Controller__model.get_file(target).complete_local_coverage is unverified
         assert pending.authority_rebuilt(target)
+        assert pending.awaiting_source(target)
         assert first["model_rebuild_deferred_move_pending"] == 1
         for progress in (20, 30, 40):
             turn(lambda: state.begin_poll(asynchronous=True))
-            assert state.latest is None and target in pending and not final.exists()
+            assert state.latest is None and target in pending and final.exists() is unverified
             current = turn(healthy)
             assert owner.get_model_root_updates(pair, [peer])["records"][0]["transferred_size"] == progress
             assert current["model_rebuild_deferred_move_pending"] == 1
@@ -775,7 +786,11 @@ def test_refreshing_peer_progress_does_not_rebuild_an_unchanged_pending_folder(t
         assert not pending.authority_rebuilt(target)
         assert turn(healthy)["model_rebuild_deferred_move_pending"] == 3
 
-        shutil.copy2(remote / "leaf", stage / "leaf")
+        if unverified:
+            # A metadata-only scan change must still permit rediscovery.
+            os.utime(final / "leaf", ns=((remote / "leaf").stat().st_mtime_ns,) * 2)
+        else:
+            shutil.copy2(remote / "leaf", stage / "leaf")
         scanner = owner._Controller__local_scan_process
         generation = scanner.root_scan_authority_snapshot("one")[2]
         # A periodic pass may yield this pair briefly while an earlier
@@ -788,7 +803,7 @@ def test_refreshing_peer_progress_does_not_rebuild_an_unchanged_pending_folder(t
             time.sleep(0.02)
         assert scanner.root_scan_authority_snapshot("one")[2] > generation
         turn(lambda: state.begin_poll(asynchronous=True))
-        assert target in pending and not final.exists()
+        assert target in pending and final.exists() is unverified
         turn(healthy)
         _drive(owner, lambda: target not in pending and (final / "leaf").exists())
         assert (final / "leaf").read_bytes() == b"data"
