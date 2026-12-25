@@ -191,6 +191,46 @@ def test_periodic_cadence_uses_the_first_due_pair_and_never_renews_a_deadline(mo
     assert schedule.take(both) == (None, False)
 
 
+def test_delivery_cannot_extend_another_pairs_window(monkeypatch):
+    now = [100.]
+    monkeypatch.setattr("controller.scan.schedule.monotonic", lambda: now[0])
+    schedule = ScanSchedule()
+    both = frozenset({"one", "two"})
+    schedule.allow_completion("one")
+    schedule.allow_completion("two")
+    now[0] += .7
+    schedule.delivered({"one"})
+    assert schedule.take(both) == ({"two"}, False)
+    schedule.request("one")
+    assert schedule.next_delay(both, .1) == 0
+    assert schedule.take(both) == ({"one"}, False)
+
+
+def test_slow_traversal_does_not_consume_the_completion_window(tmp_path, monkeypatch):
+    from controller.scan.local_scanner import LocalScanner
+    from controller.scan.multi_path_scanner import MultiPathLocalScanner
+
+    (tmp_path / "leaf").write_bytes(b"old")
+    now = [100.]
+    monkeypatch.setattr("controller.scan.schedule.monotonic", lambda: now[0])
+    scanner = MultiPathLocalScanner([LocalScanner(str(tmp_path), False, path_pair_id="one")])
+    observed = []
+
+    def result():
+        process.allow_completion("one")
+        now[0] += 1
+
+    process = ScannerProcess(scanner, 0, verbose=False, result_available_callback=result)
+    monkeypatch.setattr(process._ScannerProcess__wake_event, "wait", lambda timeout: observed.append(timeout))
+    try:
+        process.run_init()
+        process.run_loop()
+        assert process.pop_latest_result().is_scan_final
+        assert observed == [pytest.approx(ScanSchedule.COMPLETION_WINDOW_MS / 1000)]
+    finally:
+        process.close_queues()
+
+
 @pytest.mark.parametrize("priority", [False, True])
 def test_single_pair_completion_cadence_wakes_for_an_explicit_successor(tmp_path, monkeypatch, priority):
     from controller.scan.local_scanner import LocalScanner

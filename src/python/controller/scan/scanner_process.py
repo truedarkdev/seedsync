@@ -731,6 +731,7 @@ class ScannerProcess:
     def __finish_scan(self, started_at: datetime | None, targets: set[str] | None) -> None:
         schedule = self.__scan_target_queue
         assert schedule is not None
+        schedule.delivered(targets)
         if self.__priority_requires_full_followup and targets is not None and not self.__has_pending_priority_targets():
             self.__priority_requires_full_followup = False
             schedule.request(None)

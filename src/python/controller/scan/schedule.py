@@ -44,9 +44,17 @@ class ScanSchedule:
     def allow_completion(self, pair: str) -> None:
         """Coalesce redundant periodic scans until the next admission or a short deadline."""
         with self.mutex:
-            # Repeated progress turns cannot renew a deadline. Only a new
-            # scan of this pair can begin another handoff interval.
+            # Repeated progress turns cannot renew a deadline.
             self._completion_until.setdefault(pair, monotonic() + self.COMPLETION_WINDOW_MS / 1000)
+
+    def delivered(self, targets: set[str] | None) -> None:
+        """A scan can outlast the handoff window. Count it from delivery once."""
+        with self.mutex:
+            if self._completion_until:
+                until = monotonic() + self.COMPLETION_WINDOW_MS / 1000
+                for pair in self._completion_until:
+                    if targets is None or pair in targets:
+                        self._completion_until[pair] = until
 
     def prefer_roots(self, pair: str, names: frozenset[str]) -> None:
         """Attach hints to the next covering scan without changing its scope."""
