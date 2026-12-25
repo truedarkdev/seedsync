@@ -112,6 +112,8 @@ def settle_root_completion(
     """Settle completion against selected scan inputs and the already rendered children."""
     initial = row.state
     completion = RootCompletion.NONE
+    if (remote is not None and remote.scan_incomplete) or (local is not None and local.scan_incomplete):
+        return RootCompletionProjection(initial, completion, None, False)
     if initial == _State.DOWNLOADING:
         completion = running_completion(remote, local, leaves.stage, has_recent_transfer)
     elif initial == _State.DEFAULT:

@@ -105,13 +105,20 @@ def read_active_root(
         scanner: SystemScanner, name: str, *, use_temp_file: bool, trace: object, role: str, logger: logging.Logger,
 ) -> tuple[SystemFile | None, bool]:
     """Report one staging root and whether it has only an invalid status file."""
+    scanner.reset_scan_errors()
     try:
-        return scanner.scan_single(name), False
-    except SystemScannerError as error:
-        status = _status_only_partial(scanner, name, use_temp_file, trace, role)
-        if status is not True:
-            logger.warning(str(error))
-        return None, status is None
+        try:
+            root = scanner.scan_single(name)
+        except SystemScannerError as error:
+            status = _status_only_partial(scanner, name, use_temp_file, trace, role)
+            if status is not True:
+                logger.warning(str(error))
+            return None, status is None
+    except PermissionError:
+        # Active observations never authorize absence or malformed status.
+        logger.warning("Permission denied while reading active transfer metadata")
+        return None, False
+    return (root.copy(incomplete=True) if scanner.scan_had_errors else root), False
 
 
 class ActiveScanner(IScanner):

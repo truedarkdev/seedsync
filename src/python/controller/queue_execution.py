@@ -145,16 +145,17 @@ class QueueIssuer:
 
         # Manual directories already recheck current root or descriptor-backed
         # absence at reservation. Keep that independent physical proof.
-        coverage = readiness.coverage if not file.is_dir or command.origin == "auto_queue" else None
+        coverage = readiness.coverage
+        side = "remote" if file.is_dir and command.origin != "auto_queue" else None
         admitted = turn.admit(
             readiness.builder, QueueDirectoryEvidence(
                 partial(readiness.has_local_proof, file), partial(readiness.reconciled, file.path_pair_id),
                 lambda: readiness.missing_root(file, probe=True) is not None,
                 partial(waits.request_scan, phase="initial_rescan"),
                 partial(readiness.defer_details, file, False),
-                partial(coverage.blocked, file) if coverage else None,
-                awaiting_scan=(intent is None and file.is_dir and readiness.coverage is not None
-                               and readiness.coverage.awaiting_local_scan(file)),
+                partial(coverage.blocked, file, side) if coverage else None,
+                awaiting_scan=(intent is None and file.is_dir and coverage is not None
+                               and coverage.awaiting_local_scan(file)),
             ), QueueStageEvidence(
                 lambda current: self.read_target(turn, current, fail),
                 partial(self.staging_plan, file), waits.timeout,
@@ -224,7 +225,7 @@ class QueueIssuer:
         previous_check = check_authority
         if coverage is not None:
             def check_authority() -> QueueStagingAuthority:
-                if coverage.blocked(file):
+                if coverage.blocked(file, side):
                     return QueueStagingAuthority.CHANGED
                 return previous_check() if previous_check is not None else QueueStagingAuthority.CURRENT
 

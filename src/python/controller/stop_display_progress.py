@@ -289,7 +289,7 @@ class StopDisplayProgress:
 
 
 def queue_progress_peers(
-        file: ModelFile, model: Model, roots: PlacementPaths, reconciled: Callable[[str | None], bool],
+        file: ModelFile, model: Model, roots: PlacementPaths, ready: Callable[[ModelFile], bool],
         epoch: Callable[[str], int],
         witnessed: Callable[[str, tuple[int, str], ActiveProgressOverlay], bool] | None = None,
 ) -> set[str]:
@@ -319,7 +319,7 @@ def queue_progress_peers(
     snapshots: dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]] = {}
     for file_id, overlay in overlays.items():
         peer = model.published_file(file_id)
-        if peer is None or file_id not in jobs or not reconciled(peer.path_pair_id):
+        if peer is None or file_id not in jobs or not ready(peer):
             continue
         source = paths(peer)
         if source is not None and not configured_transfers_overlap(target, source):

@@ -87,22 +87,33 @@ class ScanAccess:
 
     def covered(self, pair: PairId, path: str) -> tuple[bool, bool]:
         current = self.evidence()
-        return (pair in current.local_pairs or self.observation("local", pair, path) is not None,
-                pair in current.remote_pairs or self.observation("remote", pair, path) is not None)
+        local = pair in current.local_pairs or self.observation("local", pair, path) is not None
+        return local, pair in current.remote_pairs or self.remote_present(pair, path)
 
     def ready(self, file: ModelFile) -> bool:
         return self.path_ready(file.path_pair_id, file.full_path)
 
     def path_ready(self, pair: PairId, path: str) -> bool:
+        if self.reconciled(pair):
+            return True
         current = self.evidence()
         if pair in current.local_pairs and pair in current.remote_pairs:
-            return self.reconciled(pair)
+            return False  # Both scans arrived but the publication overlay is still unknown.
         return all(self.covered(pair, path))
 
+    def remote_receipt(self, pair: PairId, path: str, tokens: Mapping[PairId, ScanToken]) -> ScanToken | None:
+        if pair in self.evidence().remote_pairs:
+            return tokens.get(pair)
+        observation = self.observation("remote", pair, path)
+        return observation.token if observation is not None and observation.state == "present" else None
+
     def remote_covered(self, file: ModelFile) -> bool:
-        if file.path_pair_id in self.evidence().remote_pairs:
+        return self.remote_present(file.path_pair_id, file.full_path)
+
+    def remote_present(self, pair: PairId, path: str) -> bool:
+        if pair in self.evidence().remote_pairs:
             return True
-        proof = self.observation("remote", file.path_pair_id, file.full_path)
+        proof = self.observation("remote", pair, path)
         return proof is not None and proof.state == "present"
 
     def resume_blocked(self, pair: PairId, path: str) -> bool:
@@ -110,7 +121,7 @@ class ScanAccess:
         # denial on the dependency still vetoes that alternative route.
         progress = self.evidence().progressive
         denied = getattr(progress, "access_denied", None)
-        return callable(denied) and denied(pair) is True and (
+        return callable(denied) and denied(pair, path) is True and (
             self.observation("local", pair, path) is None)
 
     def blocked(self, file: ModelFile, side: ScanSide | None = None) -> bool:
@@ -123,7 +134,7 @@ class ScanAccess:
         for source in sources:
             progress = current.progressive if source == "local" else current.remote_progressive
             failed = getattr(progress, "failure_pending", None)
-            if (callable(failed) and failed(pair) is True
+            if (callable(failed) and failed(pair, path) is True
                     and self.observation(source, pair, path) is None):
                 return True
         return False
@@ -135,6 +146,7 @@ class ScanAccess:
         remote = current.remote_pairs
         if file.path_pair_id not in remote and self.remote_covered(file):
             remote = remote | {file.path_pair_id}
+            allow_reconciled = True
         return root_proof.assess(
             file, current.builder, current.local_scan, current.progressive, remote_pairs=remote,
             local_pairs=current.local_pairs if allow_reconciled else (), diagnostic=diagnostic,

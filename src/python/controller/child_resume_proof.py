@@ -22,6 +22,7 @@ from .child_resume import (
     ScanToken,
 )
 from .model_builder import ModelBuilder
+from .scan.access import ScanAccess
 from .placement_commands import (
     PlacementCommandScope,
 )
@@ -44,6 +45,7 @@ class ChildResumeProof:
     controls: Callable[[PlacementCommandScope, str], ChildResumeControls]
     evidence: Callable[[PlacementCommandScope, str], ChildResumeEvidence]
     trace: Callable[[], object]
+    coverage: ScanAccess | None = None
 
     def origin(self, scope: PlacementCommandScope) -> tuple[SystemFile, str, int] | None:
         try:
@@ -62,6 +64,14 @@ class ChildResumeProof:
         token: ScanToken,
         root_mode: bool,
     ) -> tuple[object, datetime] | None:
+        if root_mode and self.coverage is not None:
+            current = self.coverage.observation("local", scope.pair_id, scope.child)
+            surveys = self.coverage.evidence().partial
+            survey = surveys.get(("local", scope.pair_id)) if surveys else None
+            if (current is not None and current.token == token and current.root is not None
+                    and current.entry is not None and current.entry.is_staging and survey is not None
+                    and survey.token == token and survey.started_at is not None):
+                return current.root, survey.started_at
         proof = self.origin(scope) if root_mode else None
         if root_mode and (proof is None or proof[1:] != token):
             return None
@@ -86,19 +96,26 @@ class ChildResumeProof:
             else None
         )
 
-    def retain(self, file_id: str, dispatch: PendingQueueDispatch, tokens: Mapping, logger: Logger) -> None:
+    def retain(self, file_id: str, dispatch: PendingQueueDispatch, tokens: Mapping[str, Mapping[str | None, ScanToken]], logger: Logger) -> None:
         if dispatch.child_source is None:
             return
         scope = dispatch.child_source.scope
         try:
+            local, remote = tokens["local"].get(scope.pair_id), tokens["remote"].get(scope.pair_id)
+            if self.coverage is not None:
+                selected = self.coverage.observation("local", scope.pair_id, scope.child)
+                if selected is not None:
+                    local = selected.token
+                if scope.pair_id not in self.coverage.evidence().remote_pairs:
+                    remote = self.coverage.remote_receipt(scope.pair_id, scope.child, tokens["remote"])
             self.resumes.accept(
                 file_id,
                 scope,
                 dispatch,
                 self.pending,
                 self.controls(scope, file_id),
-                tokens["local"].get(scope.pair_id),
-                tokens["remote"].get(scope.pair_id),
+                local,
+                remote,
                 partial(self.baseline, scope),
             )
         except Exception:

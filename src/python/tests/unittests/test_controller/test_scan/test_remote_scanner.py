@@ -87,6 +87,46 @@ class TestRemoteScanner(unittest.TestCase):
             escape_remote_path_for_shell(remote_path, allow_tilde_expansion=True)
         )
 
+    def test_terminal_partial_requires_complete_manifest_and_successful_transport(self):
+        manifest = [
+            {"type": "manifest_begin", "count": 1},
+            {"type": "manifest_names", "names": ["blocked"]},
+            {"type": "manifest_end"},
+        ]
+        denied = {"type": "denied", "path": ["blocked"]}
+        partial = {"type": "partial", "count": 1}
+        for records, failure, expected in (
+                ([denied, partial], False, True),
+                ([denied, partial], True, False),
+                ([denied], False, False),
+                ([denied, {"type": "complete"}], False, False),
+                ([denied, partial, denied], False, False),
+                ([denied, denied, partial], False, False),
+                ([denied, {"type": "partial", "count": 2}], False, False),
+                ([{"type": "denied", "path": ["foreign"]}, partial], False, False),
+                ([{"type": "denied", "path": ["blocked", ".."]}, partial], False, False),
+                ([{"type": "denied", "path": ["blocked", "child"]}, partial], False, False)):
+            with self.subTest(records=records, transport_failure=failure):
+                scanner = RemoteScanner("host", "user", None, 22, "/remote", self.temp_scan_script,
+                                        "/remote/helper", path_pair_id="pair")
+                scanner.apply_recycled_state((False, "/remote/helper"))
+                events = []
+                scanner.set_progress_callback(lambda *args: events.append(args))
+
+                def stream(command, on_chunk):
+                    for row in manifest + records:
+                        on_chunk(("SEEDSYNC_SCAN_V2\t" + json.dumps(row) + "\n").encode())
+                    if failure:
+                        raise SshcpError("transport disconnected")
+                    return b""
+
+                self.mock_ssh.shell_stream = MagicMock(side_effect=stream)
+                with self.assertRaises(ScannerError) as error:
+                    scanner.scan()
+                self.assertTrue(error.exception.recoverable)
+                self.assertEqual(expected, "pair" in error.exception.partial)
+                self.assertFalse(any(row[4] for row in events))
+
     def test_remote_scan_lease_uses_runtime_temp_storage(self):
         config_dir = tempfile.mkdtemp(prefix="test-remote-scan-config-", dir=TestRemoteScanner.temp_dir)
         self.addCleanup(shutil.rmtree, config_dir)

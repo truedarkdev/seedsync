@@ -107,7 +107,8 @@ class ChildSourcePlan:
 
     def covers_remote(self, remote: SystemFile | None, local: SystemFile | None) -> bool:
         """Check presentation coverage, independently of lifecycle completion."""
-        if remote is None or local is None or remote.is_dir != local.is_dir or local.has_staging_collision:
+        if (remote is None or local is None or remote.is_dir != local.is_dir or local.has_staging_collision
+                or remote.scan_incomplete or local.scan_incomplete):
             return False
         if not remote.is_dir:
             return local.size >= remote.size

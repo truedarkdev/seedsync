@@ -6,6 +6,8 @@ from collections.abc import Callable, Iterable, Mapping
 from itertools import islice
 
 from ..queue_retry import DeferredQueueIntent
+from ..persist_keys import canonical_scoped_parts
+from .contract import ScannerResult
 from .authority import PairId, ScanAuthorityIntake, ScanSide, ScanToken
 from .authority_trace import record_scan_handoff, record_scan_readiness
 
@@ -39,6 +41,14 @@ def admit_scan(
                 raise
             continue
         if decision.failure_reason is not None:
+            # The pair failed, but the selected remote root can still have a
+            # terminal receipt. Its identity and freshness are checked at handoff.
+            survey = result.admitted_partial.get(pair) if side == "remote" and isinstance(result, ScannerResult) else None
+            parts = canonical_scoped_parts(intent.file_id)
+            path = parts[1] if parts and parts[0] == pair else intent.file_id if pair is None else None
+            if (survey is not None and survey.side == side and survey.pair == pair and path
+                    and (proof := survey.observe(path)) is not None and proof.state == "present"):
+                continue
             intent.rescan_failure_reason = decision.failure_reason
         if readiness is not None and (decision.failure_reason or decision.ignored_failure):
             record_scan_readiness(intake, intent, decision, readiness, warning)

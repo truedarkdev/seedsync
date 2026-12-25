@@ -183,6 +183,13 @@ class LocalScanner(IScanner):
         except Exception:
             return {"state": "lineage_unavailable"}
 
+    def __getstate__(self) -> dict[str, object]:
+        # A spawned worker owns one already selected generation. Pending work
+        # and the coordinator's thread lock must stay with the coordinator.
+        state = vars(self).copy()
+        state["_LocalScanner__schedule"] = None
+        return state
+
     def bind_schedule(self, schedule: ScanSchedule) -> None:
         self.__schedule = schedule
 

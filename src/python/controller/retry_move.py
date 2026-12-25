@@ -606,7 +606,7 @@ class RetryMoveCoordinator:
             owner.lock.release()
 
     def continuations(
-            self, attempts: Iterable[ManualRetryMove[Command]], census_current: Callable[[str], bool],
+            self, attempts: Iterable[ManualRetryMove[Command]], census_current: Callable[[str, str], bool],
             take_copy_ready: Callable[[str, str], bool], *, status_pending: bool,
     ) -> Iterable[Command]:
         for command, authority, proof in self._proofs.ready(status_pending=status_pending):
@@ -625,7 +625,7 @@ class RetryMoveCoordinator:
                     yield attempt.command
                 continue
             if attempt.continuation_is_current():
-                if not census_current(target.pair_id):
+                if not census_current(target.pair_id, target.name):
                     continue
                 if attempt.pending_final_verification is not None:
                     if not attempt.pending_final_verification.future.done():
@@ -643,13 +643,13 @@ class RetryMoveCoordinator:
                             continue
             yield attempt.command
 
-    def dequeued(self, command: Command, census_current: Callable[[str], bool]) -> bool:
+    def dequeued(self, command: Command, census_current: Callable[[str, str], bool]) -> bool:
         attempt = command.retry_move_copy
         if attempt is None and command.retry_root_result is not None:
             authority, _ = command.retry_root_result
             self._operations.release(authority.target.file_id, authority)
         if (attempt is not None and not attempt.retirement_admitted and attempt.continuation_is_current() and
-                not census_current(attempt.authority.target.pair_id)):
+                not census_current(attempt.authority.target.pair_id, attempt.authority.target.name)):
             # A disjoint command earlier in the drain may have invalidated membership.
             return False
         if self.census_owner is command:

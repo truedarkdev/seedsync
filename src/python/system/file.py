@@ -45,6 +45,7 @@ class SystemFile:
     __DIR, __STAGING, __STATUS_READY, __STAGING_COLLISION = 1, 2, 4, 8
     __STAGING_ORIGIN_KNOWN, __HAS_STAGING_ORIGIN = 16, 32
     __NAME_LOSS_KNOWN, __NAME_LOSSY = 64, 128
+    __SCAN_INCOMPLETE = 256
 
     def __init__(self,
                  name: str,
@@ -95,6 +96,7 @@ class SystemFile:
                 and self.is_staging == other.is_staging
                 and self.has_staging_origin == other.has_staging_origin
                 and self.has_staging_collision == other.has_staging_collision
+                and self.scan_incomplete == other.scan_incomplete
                 and self.status_sidecar_ready == other.status_sidecar_ready
             )
         return (
@@ -157,6 +159,11 @@ class SystemFile:
         if left is True or right is True:
             return True
         return False if left is False and right is False else None
+
+    @property
+    def scan_incomplete(self) -> bool:
+        """This projection contains a gap and cannot establish whole-tree coverage."""
+        return bool(self.__flags & self.__SCAN_INCOMPLETE)
 
     @property
     def size(self) -> int: return self.__size
@@ -276,7 +283,7 @@ class SystemFile:
 
     def copy(
             self, children: Sequence["SystemFile"] | None = None,
-            is_staging: bool | None = None, aggregate_size: int | None = None,
+            is_staging: bool | None = None, aggregate_size: int | None = None, *, incomplete: bool = False,
     ) -> "SystemFile":
         """Copy the entry and optionally replace its direct children."""
         if aggregate_size is None:
@@ -288,6 +295,8 @@ class SystemFile:
             mtime_ns=self.mtime_ns, has_staging_origin=self.has_staging_origin,
             name_lossy=self.name_lossy,
         )
+        if incomplete or self.scan_incomplete:
+            cloned.__flags |= self.__SCAN_INCOMPLETE
         cloned.path_pair_id = self.path_pair_id
         cloned.path_pair_name = self.path_pair_name
         cloned.status_sidecar_ready = self.status_sidecar_ready

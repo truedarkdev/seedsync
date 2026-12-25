@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from os.path import normcase
 from typing import Literal
 
@@ -43,6 +44,7 @@ class PathObservation:
     token: ScanToken
     state: Literal["present", "absent"]
     root: SystemFile | None
+    entry: SystemFile | None = None
 
 
 class _Gaps:
@@ -78,7 +80,7 @@ class _Gaps:
     def project(self, current: SystemFile | None, previous: SystemFile | None) -> SystemFile | None:
         """Only borrow old observations under denied paths. Never replace them with a fake empty directory."""
         if self.denied:
-            return previous
+            return previous.copy(incomplete=True) if previous is not None else None
         if current is None or not current.is_dir:
             return current
         retained = {_key(row.name): row for row in previous.iter_children()} if previous is not None else {}
@@ -90,8 +92,9 @@ class _Gaps:
                 child = gap.project(child, retained.pop(name, None))
             if child is not None:
                 children.append(child)
-        children.extend(row for name, row in retained.items() if name in self.children and self.children[name].denied)
-        return current.copy(children=sorted(children, key=lambda row: row.name))
+        children.extend(row.copy(incomplete=True) for name, row in retained.items()
+                        if name in self.children and self.children[name].denied)
+        return current.copy(children=sorted(children, key=lambda row: row.name), incomplete=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,11 +105,12 @@ class PartialInventory:
     gaps: _Gaps
     roots: dict[str, SystemFile]
     namespace: frozenset[str]
+    started_at: datetime | None
 
     @classmethod
     def admit(cls, pair: PairId, side: ScanSide, token: ScanToken,
               unreadable: TraversalGaps, files: list[SystemFile], namespace: frozenset[str],
-              previous: dict[str, SystemFile], protected: set[str]) -> PartialInventory | None:
+              previous: dict[str, SystemFile], protected: set[str], started_at: datetime | None = None) -> PartialInventory | None:
         paths = unreadable.paths(side)
         if not paths or () in paths or any(file.path_pair_id != pair for file in files):
             return None
@@ -129,7 +133,7 @@ class PartialInventory:
                 roots.pop(name, None)
             else:
                 roots[name] = row
-        return cls(pair, side, token, index, roots, namespace)
+        return cls(pair, side, token, index, roots, namespace, started_at)
 
     def observe(self, path: str) -> PathObservation | None:
         parts = tuple(path.split("/"))
@@ -152,4 +156,4 @@ class PartialInventory:
             current = matches[0]
         if current.name_lossy:
             return None
-        return PathObservation(self.token, "present", root)
+        return PathObservation(self.token, "present", root, current)

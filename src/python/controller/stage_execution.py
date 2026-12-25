@@ -14,6 +14,7 @@ from model import ModelFile
 from . import child_placement, private_observation, stage_publication
 from .archive_trace import MoveReport
 from .automatic_placement import _AutomaticMoveBoundary
+from .placement_boundary import ChildPublicationBoundary
 from .placement_observation import LocalMovePublication
 from .placement_completion import MoveFromStagingResult
 from .scan import ScannerProcess
@@ -28,7 +29,6 @@ if TYPE_CHECKING:
     from .model_updater import ModelUpdater
     from .move_copy_ownership import MoveCopyOwnership
     from .native_child_placement import NativeChildRecovery, NativeChildScope
-    from .placement_boundary import ChildPublicationBoundary
     from .placement_commands import PlacementCommandScope
     from .placement_paths import PlacementPaths
     from .placement_publication import PublicationFence
@@ -60,9 +60,12 @@ class StageScans:
 
     def publication(self, name: str, pair_id: str | None, boundary: PublicationFence | None) -> LocalMovePublication:
         updater, scans = self.updater(), self.local()
+        finish = updater.finish_final_move_local_root_invalidation if updater is not None else None
+        if finish is not None and isinstance(boundary, ChildPublicationBoundary) and "/" in name:
+            finish = partial(finish, child_path=name)
         return LocalMovePublication(
             name, pair_id, begin=getattr(updater, "begin_final_move_local_root_invalidation", None),
-            finish=getattr(updater, "finish_final_move_local_root_invalidation", None),
+            finish=finish,
             pending=getattr(scans, "has_pending_root_move", None),
             bind=getattr(boundary, "bind_move_invalidation", None), record=getattr(boundary, "record_final_publication", None),
         )

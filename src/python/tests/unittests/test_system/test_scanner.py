@@ -697,11 +697,11 @@ class TestSystemScanner(unittest.TestCase):
                     handle.write("size=100\n0.pos=100\n")
                 scanner = SystemScanner(directory)
                 scanner.set_lftp_temp_suffix(".lftp")
-                original_isfile = os.path.isfile
-                def during_sidecar(path):
+                original_stat = os.stat
+                def during_sidecar(path, *args, **kwargs):
                     if path != sidecar:
-                        return original_isfile(path)
-                    before = os.stat(temp_path)
+                        return original_stat(path, *args, **kwargs)
+                    before = original_stat(temp_path)
                     os.unlink(sidecar)
                     if case == "missing":
                         os.unlink(temp_path)
@@ -729,8 +729,8 @@ class TestSystemScanner(unittest.TestCase):
                         elif case == "sibling_checkpoint":
                             with open(sibling + ".lftp-pget-status", "w", encoding="utf-8") as handle:
                                 handle.write("size=100\n0.pos=0\n")
-                    return False
-                with patch("system.scanner.os.path.isfile", side_effect=during_sidecar):
+                    return original_stat(path, *args, **kwargs)
+                with patch("system.scanner.os.stat", side_effect=during_sidecar):
                     item = scanner.scan_single("item")
                 self.assertEqual(100 if case in ("rename", "mtime_change") else 0, item.size)
                 if case == "mtime_change":

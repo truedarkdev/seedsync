@@ -161,13 +161,14 @@ class TestScanFsScript(unittest.TestCase):
         with patch.object(os, "scandir", side_effect=guarded_scandir):
             with patch.object(sys, "argv", argv):
                 with redirect_stdout(stdout):
-                    with self.assertRaises(SystemExit) as context:
-                        runpy.run_path(str(self.script_path), run_name="__main__")
+                    runpy.run_path(str(self.script_path), run_name="__main__")
 
-        self.assertNotEqual(0, context.exception.code)
-        self.assertIn('"type":"manifest_begin"', stdout.getvalue())
-        self.assertIn("SystemScannerError: Permission denied while scanning", str(context.exception.code))
-        self.assertNotIn('"type": "complete"', stdout.getvalue())
+        rows = [json.loads(line.split("\t", 1)[1]) for line in stdout.getvalue().splitlines()]
+        self.assertEqual("manifest_begin", rows[0]["type"])
+        self.assertEqual({"type": "denied", "path": ["nested"]}, rows[-2])
+        self.assertEqual({"type": "partial", "count": 1}, rows[-1])
+        self.assertNotIn("complete", {row["type"] for row in rows})
+        self.assertNotIn("secret.bin", stdout.getvalue())
 
     def test_stream_flattens_a_large_recursive_root_into_bounded_node_batches(self):
         for index in range(800):

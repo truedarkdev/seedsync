@@ -111,7 +111,7 @@ from .startup_config import (
     missing_startup_fields, require_runtime_int, require_runtime_path,
     startup_passwords,
 )
-from .persist_keys import has_persist_marker, marker_paths_for_pair
+from .persist_keys import canonical_scoped_parts, has_persist_marker, marker_paths_for_pair
 from . import startup_resume
 from .startup_resume import (
     FileResumePermission, StartupRecovery,
@@ -319,9 +319,13 @@ class Controller:
             startup_final: FinalLeafInventory | None = None,
     ) -> str | list[str | ExactPathExclusion]:
         remote = self.scan_authority.remote
+        selected = canonical_scoped_parts(file_id)
+        ready = path_pair_id in remote
+        if not ready and selected is not None and selected[0] == path_pair_id:
+            ready = self.scans.remote_present(*selected)
         return transfer_exclusions(
             file_id, is_dir, self._transfer_settings.exclude_patterns, builder=self.__model_builder,
-            remote_ready=isinstance(remote, set) and path_pair_id in remote, trace=self.queue_events.trace(),
+            remote_ready=ready, trace=self.queue_events.trace(),
             flow_id=flow_id, local_root_proof=local_root_proof, startup_final=startup_final,
         )
 
@@ -368,7 +372,7 @@ class Controller:
             lambda: guard.selection_is_current(
                 file_id, pending, self.__pending_queues, generation=self._path_pair_refresh.generation,
                 refreshing=self._path_pair_refresh.requested, closing=self.__lftp_owner.closing,
-                reconciled=self.scan_authority.remote,
+                reconciled={pending.path_pair_id} if self.scans.remote_covered(guard.file) else set[str | None](),
                 source=partial(self._folder_resume().selected_remote, guard.file),
                 scope_clear=partial(self.__queue_staging_scope_clear, pending.name, pending.path_pair_id,
                                     file_id, guard.plan.leaves, own_dispatch=True),
@@ -670,8 +674,9 @@ class Controller:
             self.__child_resume_controls(scope, file_id), self._lftp_status.rows, self._lftp_status.census,
             self._lftp_status.expires_at, self.__progress_publication_epoch,
             getattr(self.__lftp, "last_status_poll_healthy", False) is True and not self._lftp_status.retry_active,
-            pair in self.scan_authority.local, pair in self.scan_authority.remote,
-            tokens["local"].get(pair), tokens["remote"].get(pair), (scanner.session_token, scanner.generation),
+            pair in self.scan_authority.local, self.scans.remote_present(pair, scope.child),
+            tokens["local"].get(pair), self.scans.remote_receipt(pair, scope.child, tokens["remote"]),
+            (scanner.session_token, scanner.generation),
         )
 
     def _resume_proof(self) -> ChildResumeProof:
@@ -680,7 +685,7 @@ class Controller:
             self.scans.proof,
             lambda *args: self.__progressive_local_scan_state.current_root_scan_source_with_started_at(*args),
             self.__child_resume_controls, self.__child_resume_evidence,
-            lambda: getattr(self.__context, "breadcrumb_trace", None),
+            lambda: getattr(self.__context, "breadcrumb_trace", None), self.scans,
         )
 
     def _observe_automatic_placement(
@@ -979,7 +984,7 @@ class Controller:
         def missing(file: ModelFile, *, probe: bool):
             return queue_staging.missing_root_token(
                 file, getattr(self, "_Controller__local_scan_process", None),
-                self.scan_authority.remote, probe=probe,
+                {file.path_pair_id} if self.scans.remote_covered(file) else (), probe=probe,
                 pending_completion=self._pending_completions.contains_entry, resolve=self.__resolve_safe_final_move_paths,
                 retirement=self._placement_paths.journal,
             )
@@ -1095,7 +1100,7 @@ class Controller:
                 lambda: self.__model, lambda: self.__persist.display_progress_floors, evict,
                 lambda: self.__dict__.get("stop_display"),
                 lambda file, epoch: queue_progress_peers(
-                    file, self.__model, self._placement_paths, self.scans.reconciled, epoch,
+                    file, self.__model, self._placement_paths, self.scans.ready, epoch,
                     getattr(getattr(self, "_Controller__model_builder", None), "owns_folder_progress", None),
                 ),
                 self.__invalidate_transfer_status_locked, transition,
@@ -1295,7 +1300,7 @@ class Controller:
 
         def retire_completed() -> None:
             self.__startup_recovery_owners.settle(self._pending_completions)
-            self._folder_resume().retire_completed(self.scans.reconciled)
+            self._folder_resume().retire_completed(self.scans.ready)
 
         configuration = RuntimeConfiguration(
             lambda: self.__has_pending_folder_write_admission(), lambda: self.path_refresh, admit_refresh,
@@ -1840,7 +1845,7 @@ class Controller:
             self.scan_authority.tokens, self.__active_downloading_file_names, self.__active_extracting_file_names,
             getattr(self, "_Controller__progress_publication_epoch", 0),
             getattr(self, "_Controller__last_local_reconciliation_healthy", False),
-            getattr(self, "_Controller__last_remote_reconciliation_healthy", False), self.__lftp,
+            getattr(self, "_Controller__last_remote_reconciliation_healthy", False), self.__lftp, self.scans,
         )
 
     def __make_retry_moves(self) -> RetryMoveCoordinator:
@@ -2065,7 +2070,7 @@ class Controller:
             self._pending_completions, self.__path_pairs_by_id, self.__active_downloading_file_names,
             requires_census(self.__lftp), self._has_current_complete_lftp_membership,
             lambda file_id, dispatch, receipt: self._folder_resume().proves_final_queue(
-                file_id, dispatch, receipt, reconciled=self.scans.reconciled,
+                file_id, dispatch, receipt, reconciled=lambda pair: self.scans.path_ready(pair, dispatch.name),
                 local_proof=self.scans.proof, stopped=self.__is_explicitly_stopped,
             ),
             Controller._pending_progress(self).publish, self.__is_explicitly_stopped, self.queue_events.trace(),

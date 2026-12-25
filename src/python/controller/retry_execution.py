@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from .queue_retry import DeferredQueueOwner
     from .retry_move import RetryMoveCoordinator
     from .root_move_retries import RootMoveRetries
+    from .scan.access import ScanAccess
 
 
 class ReadBusy(Protocol):
@@ -81,6 +82,14 @@ class RetryScanEvidence:
     legacy_local: bool
     legacy_remote: bool
     backend: object
+    coverage: ScanAccess | None = None
+
+    def remote(self, pair: str | None, path: str) -> tuple[bool, tuple[str, int] | None]:
+        tokens = self.tokens.get("remote", {})
+        if self.coverage is None or pair in self.remote_ready:
+            return pair in self.remote_ready, tokens.get(pair)
+        token = self.coverage.remote_receipt(pair, path, tokens)
+        return token is not None, token
 
 
 @dataclass(frozen=True)
@@ -172,14 +181,18 @@ class RetryMoveExecution:
 
     def capture_admission(self, command: Command, file: ModelFile) -> RetryMoveAdmissionSnapshot:
         pair_id = file.path_pair_id
+        scans = self.scans()
+        if scans.coverage is not None and scans.coverage.blocked(file):
+            return RetryMoveAdmissionSnapshot()
+        ready, token = scans.remote(pair_id, file.full_path)
         return RetryRootAdmission(
             command, file, self.persist.stopped_file_names, self.persist.downloaded_file_names,
-            pair_id in self.scans().remote_ready, self.refresh.requested,
+            ready, self.refresh.requested,
             self.reservations.entries.get(file.file_id),
         ).capture(
             self.builder, paths=partial(self.root_paths, pair_id),
             local_proof=partial(self.effects.local_proof, file),
-            remote_token=lambda: self.scans().tokens.get("remote", {}).get(pair_id),
+            remote_token=lambda: token,
             lifecycle=partial(self.lifecycle, file),
             overlap=lambda scopes: self.has_live_owner(file, scopes, command.retry_move_copy),
             inspection_seconds=self.inspection_seconds,
@@ -211,7 +224,7 @@ class RetryMoveExecution:
 
         def capture_copy_permit(retiring: bool) -> placement_publication.CopyPublicationPermit:
             remote = self.builder.get_remote_source_root(target.file_id)
-            token = self.scans().tokens.get("remote", {}).get(target.pair_id)
+            _, token = self.scans().remote(target.pair_id, target.name)
             receipt = command.retry_root_result
             return partial(self.publish_prepared_copy, move, remote, token, receipt, retiring)
 
@@ -241,13 +254,12 @@ class RetryMoveExecution:
             if (not getattr(pair, "enabled", False) or paths.stage(target.pair_id) != target.staging_root
                     or pair.local_path != target.final_root or pair.remote_path != target.remote_path
                     or paths.config != target.config_path
-                    or target.pair_id not in scan.remote_ready
+                    or scan.remote(target.pair_id, target.name) != (True, token)
                     or self.reservations.entries.get(target.file_id) is not move
                     or not (move.prepared_retirement_is_current(controls, verified) if retiring else
                             move.native_completion_is_current(controls))
                     or move.command.retry_root_result is not receipt
-                    or remote is None or self.builder.get_remote_source_root(target.file_id) is not remote
-                    or scan.tokens.get("remote", {}).get(target.pair_id) != token):
+                    or remote is None or self.builder.get_remote_source_root(target.file_id) is not remote):
                 return False
             try:
                 file = self.model.get_file(target.file_id)
@@ -299,8 +311,8 @@ class RetryMoveExecution:
                 return False, None
             return True, self.reservations.reserve(file.file_id)
 
-    def census_current(self, pair_id: str) -> bool:
-        return pair_id in self.scans().remote_ready and self.custody.census_current()
+    def census_current(self, pair_id: str, name: str) -> bool:
+        return self.scans().remote(pair_id, name)[0] and self.custody.census_current()
 
     def inspect_collision(self, file: ModelFile, fallback: bool) -> RetryMoveCollision:
         return RetryMoveCollision.inspect(
@@ -323,8 +335,9 @@ class RetryMoveExecution:
             (proc.file_id for proc in self.processes if isinstance(getattr(proc, "file_id", None), str)),
             self.work.owners(file.file_id), self.pending, intents if isinstance(intents, Mapping) else (),
         )
+        ready = scans.coverage.ready(file) if scans.coverage is not None else self.effects.reconciled(file.path_pair_id)
         return RetryMoveCollisionEvidence.capture(
-            file, collision, guard, self.builder, reconciled=self.effects.reconciled(file.path_pair_id),
+            file, collision, guard, self.builder, reconciled=ready,
             legacy_healthy=scans.legacy_local and scans.legacy_remote,
             read_local_proof=partial(self.effects.has_local_proof, file),
             observe_claim=self.effects.observe_claim, owners=owners, status=self.status,
@@ -349,7 +362,7 @@ class RetryMoveExecution:
     ) -> RootProofTarget | None:
         pair_id = file.path_pair_id
         remote = self.builder.get_remote_source_root(file.file_id)
-        token = read_scan_token(self.scans().tokens.get("remote", {}).get(pair_id))
+        token = read_scan_token(self.scans().remote(pair_id, file.full_path)[1])
         snapshot = scanner.root_scan_authority_snapshot(pair_id)
         if remote is None or token is None or snapshot is None or (
                 not self.effects.reconciled(pair_id) and not self.effects.has_local_proof(file)):
@@ -456,13 +469,14 @@ class RetryMoveExecution:
 
     def target_is_current(self, file: ModelFile, target: RootProofTarget) -> bool:
         pair = self.paths().pairs.get(file.path_pair_id)
+        ready, token = self.scans().remote(target.pair_id, target.name)
         return target.admits_collision(RetryRootSelection(
             file, (self.paths().stage(target.pair_id), pair.local_path, pair.remote_path) if getattr(pair, "enabled", False) else None,
             self.builder.get_remote_source_root(file.file_id),
-            read_scan_token(self.scans().tokens.get("remote", {}).get(target.pair_id)),
+            read_scan_token(token),
             self.lifecycle(file), self.has_failure(file),
             self.is_stopped(file.full_path, target.pair_id),
-            target.pair_id in self.scans().remote_ready, self.refresh.requested,
+            ready, self.refresh.requested,
         ))
 
     def adopt_claim(self, command: Command, claim: CollisionClaim) -> None:

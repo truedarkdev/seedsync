@@ -441,7 +441,7 @@ class FolderResumeStore:
             cfg.use_temp_file is True and cfg.num_max_connections_per_dir_file == 1,
         )
 
-    def retire_completed(self, reconciled: Callable[[str | None], bool]) -> None:
+    def retire_completed(self, ready: Callable[[ModelFile], bool]) -> None:
         # Independently committed child moves can publish the folder as
         # Downloaded without routing it through the root move callback.
         intents = getattr(self.persist, "folder_resume_intents", None)
@@ -456,7 +456,7 @@ class FolderResumeStore:
                 # disappeared root must not search every model descendant.
                 file = self.model.get_file(file_id)
                 if file.state == ModelFile.State.DOWNLOADED and \
-                        reconciled(file.path_pair_id) and \
+                        ready(file) and \
                         self.builder.has_verified_final_folder_identity(file_id) and \
                         self.identity(file) == identity:
                     self.write(file_id, None)

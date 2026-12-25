@@ -582,7 +582,11 @@ class SystemScanner:
                 return lftp_sidecar_target_identity(self.path_to_scan, target_identity_name)
 
             try:
-                sidecar_present = os.path.isfile(lftp_status_file_path)
+                # isfile() also returns False when metadata access was denied.
+                try:
+                    sidecar_present = stat.S_ISREG(os.stat(lftp_status_file_path).st_mode)
+                except FileNotFoundError:
+                    sidecar_present = False
                 if sidecar_present:
                     parser_coverage = "known"
                     with open(lftp_status_file_path, "rb") as f:

@@ -178,6 +178,7 @@ def verified_complete_transfer_tree(
     def visit(source: SystemFile, candidate: SystemFile, relative: str) -> bool:
         nonlocal saw_staging
         if (source.is_dir != candidate.is_dir or candidate.has_staging_collision
+                or source.scan_incomplete or candidate.scan_incomplete
                 or not _same_exact_name(source, candidate)):
             return False
         if not source.is_dir:

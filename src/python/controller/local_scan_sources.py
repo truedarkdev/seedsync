@@ -215,7 +215,6 @@ class LocalScanSources:
             publish_sources: Callable[[SourceBuckets, SourceBuckets, SourceBuckets], None],
             observe_proof_changes: bool = False,
             completed_pair_token: Callable[[PairID], tuple[str, int] | None] | None = None,
-            incomplete: frozenset[str] = frozenset(),
     ) -> LocalAdoption:
         """Publish selected source changes before making their new proofs available."""
         previous = self.buckets
@@ -276,7 +275,7 @@ class LocalScanSources:
                 deletion_updates[pair] = wave.remaining_after(token)
             # Partial roots can refresh visible descendants but cannot attest
             # to whole-directory custody, exclusion, or completion.
-            admitted_ids = frozenset(file_id for file_id, root in roots.items() if root.is_dir and file_id not in incomplete)
+            admitted_ids = frozenset(file_id for file_id, root in roots.items() if root.is_dir and not root.scan_incomplete)
             next_scopes[pair] = replace(scope, directory_ids=retained_ids.difference(roots) | admitted_ids)
 
         if not rejected and not deleted_input:

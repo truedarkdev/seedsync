@@ -270,12 +270,12 @@ def test_failed_metadata_does_not_authorize_absence_or_hide_readable_siblings(tm
     with _controller(tmp_path, tmp_path / "final") as (controller, scan):
         parent = tmp_path / "final" / "one" if role == "final" else tmp_path / "one" / "stage"
         (parent / "nested").mkdir()
-        for name in ("ordinary", "nested/.hidden", "nested/visible", "nested/z-readable", "z-readable"):
+        for name in ("ordinary", "checkpoint", "nested/.hidden", "nested/visible", "nested/z-readable", "z-readable"):
             (parent / name).write_bytes(b"data")
         original = os.stat
 
         def stat(path, *args, **kwargs):
-            if isinstance(path, str) and path == str(parent / "ordinary"):
+            if isinstance(path, str) and path in (str(parent / "ordinary"), str(parent / "checkpoint.lftp-pget-status")):
                 raise PermissionError(13, "access denied", path)
             return original(path, *args, **kwargs)
 
@@ -291,10 +291,188 @@ def test_failed_metadata_does_not_authorize_absence_or_hide_readable_siblings(tm
             scan()
         scans = controller.scans
         assert not scans.reconciled("one")
-        for path in ("ordinary", "nested/.hidden", "nested/visible", "nested"):
+        for path in ("ordinary", "checkpoint", "nested/.hidden", "nested/visible", "nested"):
             assert scans.observation("local", "one", path) is None
         for path in ("z-readable", "nested/z-readable"):
             assert scans.observation("local", "one", path).state == "present"
         assert scans.observation("local", "one", "nested/missing").state == "absent"
         scan()
         assert scans.reconciled("one")
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
+def test_successive_children_under_one_incomplete_parent(tmp_path):
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as output, _controller(tmp_path, Path(output)) as (controller, scan):
+        final = Path(output) / "one" / "mixed"
+        stage = tmp_path / "one" / "stage" / "mixed"
+        remote = tmp_path / "one" / "remote" / "mixed"
+        for root in (final, stage, remote):
+            root.mkdir()
+        (remote / "remaining.bin").write_bytes(b"remaining")
+        with _denied(final / "unknown"):
+            for name in ("first", "next"):
+                (remote / name).write_bytes(name.encode())
+                stage.mkdir(exist_ok=True)
+                shutil.copy2(remote / name, stage / name)
+                scan()
+                deadline = time.monotonic() + 2
+                while (stage / name).exists() and time.monotonic() < deadline:
+                    controller.process()
+                    time.sleep(0.005)
+                assert (final / name).is_file()
+                assert not (stage / name).exists()
+                scan()
+                assert controller.scans.observation("local", "one", "mixed") is None
+                proof = controller.scans.observation("local", "one", "mixed/" + name)
+                assert proof and proof.state == "present"
+                assert not next(item for item in proof.root.iter_children() if item.name == name).is_staging
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+def test_unknown_subtree_with_matching_visible_bytes_cannot_claim_completion(tmp_path):
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        final = tmp_path / "final" / "one" / "folder"
+        remote = tmp_path / "one" / "remote" / "folder"
+        for root in (final, remote):
+            root.mkdir()
+        (remote / "visible").write_bytes(b"known")
+        shutil.copy2(remote / "visible", final / "visible")
+        key = ModelFile.build_file_id("folder", "one")
+        with _denied(final / "unknown"):
+            scan()
+            controller.process()
+            row = controller._Controller__model.get_file(key)
+            assert not controller.scans.ready(row)
+            assert not controller._Controller__model_builder.has_complete_local_coverage(key)
+            assert not row.complete_local_coverage
+            assert key not in controller._Controller__persist.downloaded_file_names
+            assert key not in controller._Controller__persist.final_move_succeeded_file_names
+        scan()
+        assert controller._Controller__model_builder.has_complete_local_coverage(key)
+        assert controller._Controller__model.get_file(key).complete_local_coverage
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+def test_auto_queue_rechecks_denied_root_once_after_access_returns(tmp_path):
+    import logging
+    from types import SimpleNamespace
+    from common import Config
+    from controller import AutoQueue, AutoQueuePersist
+
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        for pair in ("one", "two"):
+            (tmp_path / pair / "remote" / "readable").write_bytes(b"remote")
+        remote = tmp_path / "one" / "remote" / "blocked"
+        remote.mkdir()
+        (remote / "item").write_bytes(b"remote")
+        blocked = tmp_path / "final" / "one" / "blocked"
+        config = Config()
+        config.autoqueue.enabled = True
+        config.autoqueue.patterns_only = False
+        config.autoqueue.auto_extract = False
+        config.autoqueue.auto_delete_remote = False
+        auto = AutoQueue(SimpleNamespace(logger=logging.getLogger(__name__), config=config, path_pair_manager=None),
+                         AutoQueuePersist(), controller)
+        with patch.object(controller, "queue_command", wraps=controller.queue_command) as queued:
+            with _denied(blocked):
+                scan()
+                auto.process()
+                controller.process()
+                auto.process()
+                assert {call.args[0].filename for call in queued.call_args_list} == {
+                    ModelFile.build_file_id("readable", pair) for pair in ("one", "two")
+                }
+                assert controller._Controller__lftp.queue.call_count == 2
+            # The denied directory is now known to be present. Its initial
+            # remote-only row cannot authorize re-downloading occupied paths.
+            (blocked / "item").write_bytes(b"local contents")
+            scan()
+            auto.process()
+            controller.process()
+            assert queued.call_count == 2
+            assert controller._Controller__lftp.queue.call_count == 2
+            assert (blocked / "item").read_bytes() == b"local contents"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+def test_restart_rejects_old_partial_and_requires_fresh_coverage(tmp_path):
+    final = tmp_path / "final"
+    with _controller(tmp_path, final) as (controller, scan):
+        (final / "one" / "old").mkdir()
+        (final / "one" / "old" / "payload").write_bytes(b"prior")
+        with _denied(final / "one" / "other"):
+            scan()
+            scanner = controller._Controller__local_scan_process
+            scanner.run_loop()
+            late = scanner.pop_results()
+            assert late[-1].partial["one"]
+    with _controller(tmp_path, final) as (controller, scan), _denied(final / "one" / "old"):
+        scanner = controller._Controller__local_scan_process
+        assert scanner.session_token != late[-1].session_token
+        scan()
+        for event in late:
+            scanner._ScannerProcess__publish_result(event)
+        controller.process()
+        assert controller.scans.observation("local", "one", "old/payload") is None
+        assert controller.scans.observation("local", "one", "other").state == "present"
+        assert not controller._Controller__lftp.queue.called
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+def test_active_scan_keeps_readable_progress_across_access_failures(tmp_path):
+    scanner = MultiPathActiveScanner({"pair": str(tmp_path)}, use_temp_file=False)
+    (tmp_path / "folder").mkdir()
+    (tmp_path / "folder" / "visible").write_bytes(b"partial")
+    (tmp_path / "sibling").write_bytes(b"active")
+    (tmp_path / "blocked").write_bytes(b"active")
+    scanner.set_active_files([(name, "pair", "pair") for name in ("folder", "sibling", "blocked")])
+    original = os.stat
+
+    def stat(path, *args, **kwargs):
+        if path == str(tmp_path / "blocked.lftp-pget-status"):
+            raise PermissionError(13, "access denied", path)
+        return original(path, *args, **kwargs)
+
+    with _denied(tmp_path / "folder" / "unreadable"), patch("os.stat", side_effect=stat):
+        fresh = {row.name: row for row in scanner.scan()}
+    assert set(fresh) == {"folder", "sibling"}
+    assert fresh["folder"].scan_incomplete and fresh["folder"].size == 7
+    assert not fresh["sibling"].scan_incomplete and fresh["sibling"].size == 6
+    assert not scanner.pop_malformed_status_only_file_ids()
+    recovered = {row.name: row for row in scanner.scan()}
+    assert set(recovered) == {"folder", "sibling", "blocked"}
+    assert not any(row.scan_incomplete for row in recovered.values())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+def test_denied_progress_revokes_the_selected_path_before_terminal_failure(tmp_path):
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        directory = tmp_path / "final" / "one" / "mixed"
+        directory.mkdir()
+        (directory / "local").write_bytes(b"keep")
+        remote = tmp_path / "one" / "remote" / "mixed"
+        remote.mkdir()
+        (remote / "new").write_bytes(b"remote")
+        scan()
+        scanner = controller._Controller__local_scan_process
+        with _denied(directory):
+            scanner.run_loop()
+            events = scanner.pop_results()
+            assert events[-1].failed
+            denied = next(event for event in events
+                          if event.root_scan_outcomes_by_pair.get("one", {}).get("mixed") == (False, True))
+            assert not denied.failed
+            scanner._ScannerProcess__publish_result(denied)
+            controller.process()
+            row = controller._Controller__model.get_file(ModelFile.build_file_id("mixed", "one"))
+            replies = _submit(controller, Controller.Command.Action.QUEUE, ModelFile.build_file_id("mixed/new", "one"))
+            controller.process()
+            assert controller.scans.blocked(row)
+            assert not controller.scans.unresolved("one", "sibling")
+            assert not controller._Controller__lftp.queue.called
+            assert len(replies) == 1 and replies[0][1] == 409
+            scanner._ScannerProcess__publish_result(events[-1])
+            controller.process()
+            assert controller.scans.blocked(row)
+        scan()
+        assert not controller.scans.blocked(row)

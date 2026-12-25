@@ -207,6 +207,7 @@ def effective_local_covers_completion(
     def covers(source: SystemFile | None, effective: SystemFile | None,
                ancestor_has_collision: bool = False, *, root: bool = False) -> bool:
         if source is None or effective is None or source.is_dir != effective.is_dir or \
+                source.scan_incomplete or effective.scan_incomplete or \
                 (not terminal_collision and effective.has_staging_collision):
             return False
         if not source.is_dir:

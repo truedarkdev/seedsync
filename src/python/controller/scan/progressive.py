@@ -94,6 +94,7 @@ class _ProgressiveScanAccumulator:
         self.__move_invalidations_by_root: dict[
             tuple[Optional[str], str], dict[int, tuple[int, str, Optional[datetime]]]
         ] = {}
+        self.__completed_children: dict[int, str] = {}
         self.__next_move_invalidation_token = 0
         self.__fence_diagnostic_enabled: Optional[Callable[[], bool]] = None
         self.__fence_diagnostic_recorder: Optional[Callable] = None
@@ -286,6 +287,7 @@ class _ProgressiveScanAccumulator:
         self.__last_final_comparison_proven_pairs.clear()
         self.__last_root_shape_trace = None
         self.__move_invalidations_by_root.clear()
+        self.__completed_children.clear()
         for key, generation in reset_fences:
             self.__record_fence_disposition(key, generation, "session_reset")
 
@@ -386,6 +388,7 @@ class _ProgressiveScanAccumulator:
         """Only release the exact committed move superseded by a current namespace."""
         if self.awaits_post_move_scan(pair, name, generation, token, completed):
             del self.__move_invalidations_by_root[pair, name]
+            self.__completed_children.pop(token, None)
             self.__record_move_root_lifecycle(
                 (pair, name), "released", generation, completed_at=completed,
                 scan_started_after_completion=True, root_present=False,
@@ -416,7 +419,7 @@ class _ProgressiveScanAccumulator:
 
     def finish_root_invalidation(
             self, path_pair_id: Optional[str], root_name: str, token: int, mutated: bool,
-            completed_at: Optional[datetime] = None,
+            completed_at: Optional[datetime] = None, *, child_path: str | None = None,
     ) -> None:
         """Commit a mutated move or cancel only its exact no-mutation attempt."""
         key = (path_pair_id, root_name)
@@ -429,15 +432,49 @@ class _ProgressiveScanAccumulator:
             entries[token] = (
                 generation, "committed", completed_at if isinstance(completed_at, datetime) else None,
             )
+            if child_path is not None:
+                self.bind_completed_child(path_pair_id, root_name, token, child_path)
             self.__record_move_root_lifecycle(
                 key, "committed", generation,
                 completed_at=completed_at if isinstance(completed_at, datetime) else None,
             )
         else:
             entries.pop(token, None)
+            self.__completed_children.pop(token, None)
             self.__record_move_root_lifecycle(key, "cancelled", generation)
             if not entries:
                 self.__move_invalidations_by_root.pop(key, None)
+
+    def bind_completed_child(self, pair: PairId, root: str, token: int, path: str) -> None:
+        entry = self.__move_invalidations_by_root.get((pair, root), {}).get(token)
+        if entry is not None and entry[1] == "committed" and entry[2] is not None and path.startswith(root + "/"):
+            self.__completed_children[token] = path
+
+    def _settle_scoped_moves(self, survey: PartialInventory, event: ScannerResult, protected: set[str]) -> None:
+        """Clear only a completed leaf whose fresh, unambiguous Final entry was observed."""
+        for name in tuple(protected):
+            key = survey.pair, name
+            entries = self.__move_invalidations_by_root.get(key)
+            if not entries:
+                continue
+            for token, (generation, status, completed) in list(entries.items()):
+                path = self.__completed_children.get(token)
+                if (not path or status != "committed" or event.generation <= generation
+                        or datetime_strictly_after(event.scan_started_at, completed) is not True):
+                    continue
+                proof = survey.observe(path)
+                row = proof.entry if proof is not None else None
+                if row is None or row.is_dir or row.is_staging or row.has_staging_collision or row.status_sidecar_ready:
+                    continue
+                del entries[token]
+                del self.__completed_children[token]
+                self.__record_move_root_lifecycle(
+                    key, "released", generation, completed_at=completed, event=event,
+                    scan_started_after_completion=True, root_present=True,
+                )
+            if not entries:
+                del self.__move_invalidations_by_root[key]
+                protected.remove(name)
 
     def confirm_local_deletion(
             self, path_pair_id: Optional[str], root_name: str,
@@ -988,6 +1025,15 @@ class _ProgressiveScanAccumulator:
             # full-root hints for every existing pair.
             for inventory_pair in self.inventory.pairs.values():
                 inventory_pair.side(self.side).fingerprints.clear()
+        traversal = event.partial.get(pair_id)
+        if traversal is not None and traversal.unchanged:
+            hints = traversal.unchanged
+            if self.side != "remote" or not all(
+                    self.__matches_retained_marker(name, digest, source.committed, source.fingerprints)
+                    for name, digest in hints.items()):
+                traversal = None
+            else:
+                traversal = traversal._replace(roots=traversal.roots + [source.committed[name] for name in hints])
         # Any recoverable failed generation may have been caused
         # by a malformed/unsupported hinted stream before marker
         # evidence reached this accumulator. Preserve committed
@@ -1005,16 +1051,22 @@ class _ProgressiveScanAccumulator:
             for root_name, outcome_and_start in root_evidence[1].items():
                 if outcome_and_start[0] == (True, True) and root_name in working:
                     source.authority[root_name] = working[root_name]
-        traversal = event.partial.get(pair_id)
         if (traversal is not None and event.is_scan_final and not event.is_full_snapshot
                 and pair_id in event.scanned_path_pair_ids and pair_id in event.unknown_path_pair_ids
                 and pair_id in event.recoverable_failure_path_pair_ids and generation > 0
                 and isinstance(self.__session_token, str) and self.__session_token
                 and (self.side == "remote" or pair_id in drain.failed_local_namespaces)):
             previous = source.last_partial if source.last_partial is not None else source.committed
+            if self.side == "local" and protected_root_names and self.__completed_children:
+                observed = PartialInventory.admit(
+                    pair_id, self.side, (self.__session_token, generation), traversal.gaps,
+                    traversal.roots, traversal.namespace, {}, set(),
+                )
+                if observed is not None:
+                    self._settle_scoped_moves(observed, event, protected_root_names)
             survey = PartialInventory.admit(
                 pair_id, self.side, (self.__session_token, generation), traversal.gaps,
-                traversal.roots, traversal.namespace, previous, protected_root_names,
+                traversal.roots, traversal.namespace, previous, protected_root_names, event.scan_started_at,
             )
             if survey is not None:
                 scan.partial = survey
@@ -1189,6 +1241,7 @@ class _ProgressiveScanAccumulator:
             for token, (captured_generation, status, completed_at) in list(entries.items()):
                 if status == "committed" and observation.supersedes_move(captured_generation, completed_at):
                     entries.pop(token, None)
+                    self.__completed_children.pop(token, None)
                     if self.__fence_diagnostics_enabled():
                         root = event_root_objects.get(key[1])
                         outcome = pair_outcomes.get(key[1]) if isinstance(pair_outcomes, dict) else None
@@ -1233,6 +1286,7 @@ class _ProgressiveScanAccumulator:
                     pair_outcomes.get(root_name) == (True, True) and root_name in event_root_names
                 if has_current_root or healthy_post_move_snapshot:
                     entries.pop(token, None)
+                    self.__completed_children.pop(token, None)
                     self.__record_fence_disposition(
                         key, captured_generation,
                         "current_root" if has_current_root else "healthy_full_snapshot", event,
@@ -1255,6 +1309,7 @@ class _ProgressiveScanAccumulator:
                         started_after_move = datetime_strictly_after(started_at, completed_at)
                         if started_after_move is True:
                             entries.pop(token, None)
+                            self.__completed_children.pop(token, None)
                             self.__record_move_root_lifecycle(
                                 key, "released", captured_generation,
                                 completed_at=completed_at, event=event,
@@ -1450,6 +1505,10 @@ class _ProgressiveScanAccumulator:
             for path_pair_id, generation in failed_generations.items()
             if isinstance(self.__session_token, str)
             and type(generation) is int and 0 <= generation <= 2**63 - 1
+        }
+        result.admitted_partial = {
+            pair: survey for pair in drain.touched
+            if (survey := self.partial_inventory(pair)) is not None
         }
         result.admitted_local_namespaces = {
             pair_id: proof for pair_id, proof in drain.failed_local_namespaces.items()
@@ -1708,11 +1767,20 @@ class _ProgressiveScanAccumulator:
         coverage = self._source(pair_id).coverage
         return coverage == "complete", coverage in ("partial", "failed")
 
-    def access_denied(self, pair_id: PairId) -> bool:
-        return pair_id in self.__local_access_denied_pairs
+    def _incomplete_root(self, pair_id: PairId, path: str) -> bool:
+        # A root result can be drained before the terminal traversal. Its
+        # negative evidence takes effect immediately on this root alone.
+        evidence = self.__root_scan_outcomes_by_pair.get(pair_id)
+        if evidence is None or evidence[0] != self.__generation(pair_id):
+            return False
+        outcome = evidence[1].get(path.split("/", 1)[0])
+        return outcome is not None and outcome[0] != (True, True)
 
-    def failure_pending(self, pair_id: PairId) -> bool:
-        return self._source(pair_id).failure_pending
+    def access_denied(self, pair_id: PairId, path: str) -> bool:
+        return pair_id in self.__local_access_denied_pairs or self._incomplete_root(pair_id, path)
+
+    def failure_pending(self, pair_id: PairId, path: str) -> bool:
+        return self._source(pair_id).failure_pending or self._incomplete_root(pair_id, path)
 
     def partial_inventory(self, pair_id: PairId) -> PartialInventory | None:
         scan = self._source(pair_id).scan

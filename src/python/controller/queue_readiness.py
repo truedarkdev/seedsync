@@ -87,10 +87,19 @@ class QueueReadiness:
         with suppress(Exception):
             ready = self.reconciled(intent.path_pair_id)
         scans = self.read()
-        remote = scans.remote_ready
-        return ScopedQueueScan(intent.path_pair_id, scans.local, scans.remote, scans.tokens), QueueScanEvidence(
+        pair = intent.path_pair_id
+        tokens = scans.tokens
+        remote = pair in scans.remote_ready
+        if (not remote and self.coverage is not None and isinstance(file, ModelFile)
+                and file.path_pair_id == pair and file.file_id == intent.file_id):
+            proof = self.coverage.observation("remote", pair, file.full_path)
+            if proof is not None and proof.state == "present":
+                tokens = {**tokens, "remote": {pair: proof.token}}
+                remote = True
+                ready = pair in scans.local_ready
+        return ScopedQueueScan(pair, scans.local, scans.remote, tokens), QueueScanEvidence(
             file if isinstance(file, ModelFile) else None, ready,
-            isinstance(remote, set) and intent.path_pair_id in remote, self.local_proof,
+            remote, self.local_proof,
             partial(self.fresh_root, file, intent) if prove else None,
             (lambda: self.missing_root(file, probe=False) is not None) if initial and prove else None,
         )

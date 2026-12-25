@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from datetime import datetime
 from typing import TYPE_CHECKING, Dict, List, Optional, Protocol, Tuple, TypedDict, Union
@@ -290,6 +291,11 @@ class SystemScanner:
         self.exclude_suffixes: List[str] = [SystemScanner.__LFTP_STATUS_FILE_SUFFIX]
         self.__lftp_temp_file_suffix: Optional[str] = None
         self.scan_had_errors = False
+        self.unreadable: List[Tuple[str, ...]] = []
+
+    def _denied(self, path: str) -> None:
+        self.scan_had_errors = True
+        self.unreadable.append(tuple(os.path.relpath(path, self.path_to_scan).split(os.sep)))
 
     def add_exclude_prefix(self, prefix: str):
         """
@@ -314,6 +320,7 @@ class SystemScanner:
         Scan the path to generate list of system files.
         """
         self.scan_had_errors = False
+        self.unreadable.clear()
         if not os.path.exists(self.path_to_scan):
             raise SystemScannerError("Path does not exist: {}".format(self.path_to_scan))
         elif not os.path.isdir(self.path_to_scan):
@@ -322,6 +329,7 @@ class SystemScanner:
 
     def root_names(self) -> List[str]:
         self.scan_had_errors = False
+        self.unreadable.clear()
         if not os.path.exists(self.path_to_scan):
             raise SystemScannerError("Path does not exist: {}".format(self.path_to_scan))
         if not os.path.isdir(self.path_to_scan):
@@ -329,7 +337,12 @@ class SystemScanner:
         names: set[str] = set()
         try:
             for entry in os.scandir(self.path_to_scan):
-                if entry.is_symlink() and entry.is_dir():
+                try:
+                    if entry.is_symlink() and entry.is_dir():
+                        continue
+                except PermissionError:
+                    self._denied(entry.path)
+                    names.add(entry.name)
                     continue
                 if self.__excluded(entry.name):
                     continue
@@ -337,30 +350,30 @@ class SystemScanner:
         except PermissionError as e:
             self.scan_had_errors = True
             raise SystemScannerError(
-                "Permission denied while scanning: {}".format(self.path_to_scan)
+                "Permission denied while scanning remote root"
             ) from e
         return sorted(names)
 
     def scan_single_if_present(self, name: str) -> Optional[SystemFile]:
         path = os.path.join(self.path_to_scan, name)
         temp_path = (path + self.__lftp_temp_file_suffix) if self.__lftp_temp_file_suffix else None
-        if os.path.exists(path):
-            pass
-        elif temp_path and os.path.isfile(temp_path):
-            path = temp_path
-        else:
-            return None
         try:
+            try:
+                info = os.stat(path)
+            except FileNotFoundError:
+                if not temp_path:
+                    return None
+                path = temp_path
+                info = os.stat(path)
+                if not stat.S_ISREG(info.st_mode):
+                    return None
             return self.__create_system_file(PseudoDirEntry(
-                name=name,
-                path=path,
-                is_dir=os.path.isdir(path) and not os.path.islink(path),
-                stat_result=os.stat(path),
+                name=name, path=path, is_dir=stat.S_ISDIR(info.st_mode) and not os.path.islink(path), stat_result=info,
             ))
         except FileNotFoundError:
             return None
         except PermissionError:
-            self.scan_had_errors = True
+            self._denied(path)
             return None
 
     def __excluded(self, name: str) -> bool:
@@ -448,7 +461,11 @@ class SystemScanner:
             file_size = entry_stat.st_size
             lftp_status_file_path = entry.path + SystemScanner.__LFTP_STATUS_FILE_SUFFIX
             parsed_size = None
-            if os.path.isfile(lftp_status_file_path):
+            try:
+                status_present = stat.S_ISREG(os.stat(lftp_status_file_path).st_mode)
+            except FileNotFoundError:
+                status_present = False
+            if status_present:
                 with open(lftp_status_file_path, "rb") as f:
                     decoded_status = _decode_lftp_status_bytes(
                         f.read(_MAX_LFTP_PGET_STATUS_BYTES + 1)
@@ -491,7 +508,7 @@ class SystemScanner:
         except FileNotFoundError:
             return children
         except PermissionError:
-            self.scan_had_errors = True
+            self._denied(path)
             return children
         try:
             try:
@@ -507,7 +524,7 @@ class SystemScanner:
                     except FileNotFoundError:
                         continue
                     except PermissionError:
-                        self.scan_had_errors = True
+                        self._denied(entry.path)
                         continue
                     if sys_file.name_lossy is not None:
                         other = possible_aliases.setdefault(sys_file.name, sys_file)
@@ -517,7 +534,7 @@ class SystemScanner:
                             sys_file._mark_name_ambiguous()
                     children.append(sys_file)
             except PermissionError:
-                self.scan_had_errors = True
+                self._denied(path)
         finally:
             entries.close()
         children.sort(key=lambda fl: fl.name)
@@ -824,26 +841,31 @@ if __name__ == "__main__":
             _write_stream_manifest(root_names)
             emitted_root_id = 0
             for root_name in root_names:
+                before = len(scanner.unreadable)
                 root_file = scanner.scan_single_if_present(root_name)
                 if root_file is None:
                     continue
                 fingerprint = stream_root_fingerprint(root_file)
-                if known_fingerprints.get(root_name) == fingerprint:
+                if before == len(scanner.unreadable) and known_fingerprints.get(root_name) == fingerprint:
                     _write_stream_record({"type": "root_unchanged", "name": root_name, "fingerprint": fingerprint})
                 else:
                     _write_stream_root(emitted_root_id, root_file, args.stream_batch_size)
                     emitted_root_id += 1
-            if scanner.scan_had_errors:
-                raise SystemScannerError(
-                    "Permission denied while scanning: {}".format(args.path)
-                )
-            _write_stream_record({"type": "complete"})
+            # A terminal partial record is distinct from a successful empty
+            # scan. Older readers reject the unknown record and retain state.
+            if scanner.unreadable:
+                denied = set(scanner.unreadable)
+                for parts in sorted(denied):
+                    _write_stream_record({"type": "denied", "path": parts})
+                _write_stream_record({"type": "partial", "count": len(denied)})
+            else:
+                _write_stream_record({"type": "complete"})
             root_files = []
         else:
             root_files = scanner.scan()
             if scanner.scan_had_errors:
                 raise SystemScannerError(
-                    "Permission denied while scanning: {}".format(args.path)
+                    "Permission denied while scanning remote root"
                 )
     except SystemScannerError as e:
         sys.exit("SystemScannerError: {}".format(str(e)))

@@ -712,7 +712,6 @@ class ModelBuilder:
     def adopt_local_root_scan_sources(
             self, sources: object, *,
             completed_pair_token: Callable[[Optional[str]], tuple[str, int] | None] | None = None,
-            incomplete: frozenset[str] = frozenset(),
     ) -> None:
         """Adopt exact Local sources and invalidate consumers of changed scan proof."""
         trace_enabled = _breadcrumb_effectively_enabled(
@@ -723,7 +722,7 @@ class ModelBuilder:
             adoption = self.__local_sources.adopt(
                 sources, publish_sources=self.__publish_adopted_local_sources,
                 observe_proof_changes=trace_enabled or (self.__cached_model is not None and cached_authority is not None),
-                completed_pair_token=completed_pair_token, incomplete=incomplete,
+                completed_pair_token=completed_pair_token,
             )
         except Exception:
             self.__local_sources.revoke_proofs()
@@ -938,7 +937,8 @@ class ModelBuilder:
         local_file = self.__build_effective_local_files(
             local_scan_authority=local_scan_authority, only_file_id=file_id,
         ).get(file_id)
-        return effective_local_covers_completion(remote_file, local_file)
+        scanned = self.__local_file(file_id)
+        return not (scanned is not None and scanned.scan_incomplete) and effective_local_covers_completion(remote_file, local_file)
 
     def allows_saved_folder_resume(self, file_id: str) -> bool:
         """Use one effective Local root for both completion and collision proof."""
@@ -1011,6 +1011,9 @@ class ModelBuilder:
         local_scan_authority = normalize_scan_authority(
             local_scan_session, local_scan_generation, reconciled_remote_path_pair_ids,
         )
+        scanned = self.__local_file(file_id)
+        if scanned is not None and scanned.scan_incomplete:
+            return False
         return self.__trees_have_verified_complete_remote_identity(
             self.__remote_file(file_id),
             self.__build_effective_local_files(

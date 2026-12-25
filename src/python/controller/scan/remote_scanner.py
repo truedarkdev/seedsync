@@ -18,7 +18,8 @@ from collections.abc import Callable
 from typing import List, Optional, cast
 import shlex
 
-from .contract import IScanner, ScannerError, ScanProgressCallback
+from .contract import IScanner, ScannerError, ScanProgressCallback, Traversal
+from .coverage import TraversalGaps
 from .producer_trace import record_root_shape_breadcrumb as _record_root_shape_breadcrumb
 from common import overrides, Localization, escape_remote_path_for_shell
 from ssh import Sshcp, SshcpError, TRANSIENT_ERROR_PATTERNS
@@ -820,6 +821,7 @@ class RemoteScanner(IScanner):
                 if stream_state["saw_prefix"]:
                     # Protocol completion is provisional until the transport
                     # has returned successfully and validated its exit status.
+                    self.__check_partial(stream_state, stream_files)
                     self.__flush_pending_root_progress(stream_state)
                     self.__flush_pending_unchanged_progress(stream_state)
                     self.__record_root_shape(stream_files, True, stream_protocol_mode)
@@ -836,19 +838,23 @@ class RemoteScanner(IScanner):
                 recoverable=self.__progress_callback is not None
             )
         except SshcpError as e:
-            self.logger.warning("Caught an SshcpError: {}".format(str(e)))
+            message = str(e).strip()
+            denied_root = (message == "SystemScannerError: Permission denied while scanning remote root"
+                           or message.startswith("SystemScannerError: Permission denied while scanning: "))
+            if denied_root:
+                message = "Permission denied while scanning remote root"
+            self.logger.warning("Caught an SshcpError: %s", message)
             recoverable = True
             missing_remote_scan_path = self._is_missing_remote_scan_path_error(e)
-            # Scanner errors remain fatal except for a missing remote scan root,
-            # which follows the existing recoverable failed-result flow.
+            # A missing or unreadable configured root can recover on rescan.
+            # Installation and authentication errors retain their own policy.
             if "SystemScannerError" in str(e):
-                recoverable = missing_remote_scan_path
-            # First run errors are only recoverable for transient SSH issues.
+                recoverable = missing_remote_scan_path or denied_root
             # Non-transient first-run errors should still prompt user correction.
-            if self.__first_run and not self._is_transient_ssh_error(e) and not missing_remote_scan_path:
+            if self.__first_run and not self._is_transient_ssh_error(e) and not (missing_remote_scan_path or denied_root):
                 recoverable = False
             raise ScannerError(
-                Localization.Error.REMOTE_SERVER_SCAN.format(str(e).strip()),
+                Localization.Error.REMOTE_SERVER_SCAN.format(message),
                 recoverable=recoverable
             )
 
@@ -893,6 +899,20 @@ class RemoteScanner(IScanner):
         self.__first_run = False
         return remote_files
 
+    def __check_partial(self, state: dict[str, object], roots: list[SystemFile]) -> None:
+        """Only a successful transport can deliver terminal partial coverage."""
+        if not state.get("denied"):
+            return
+        gaps = frozenset(cast(set[tuple[str, ...]], state["denied"]))
+        names = frozenset(cast(set[str], state["manifest_names"]))
+        hints = dict(cast(dict[str, str], state["pending_unchanged_root_fingerprints"]))
+        traversal = Traversal(TraversalGaps(remote=gaps), roots, names, hints)
+        self.__first_run = False
+        raise ScannerError(
+            Localization.Error.REMOTE_SERVER_SCAN.format("Permission denied while scanning"),
+            recoverable=True, partial={self.__path_pair_id: traversal},
+        )
+
     def __decode_stream_record(self,
                                line: str,
                                remote_files: List[SystemFile],
@@ -908,6 +928,8 @@ class RemoteScanner(IScanner):
         record_type = record["type"]
         if state["complete"]:
             raise TypeError("scan stream record after complete")
+        if state.get("denied") and record_type not in ("denied", "partial"):
+            raise TypeError("invalid partial traversal suffix")
         if record_type == "manifest":
             names = record.get("names")
             if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
@@ -1038,6 +1060,34 @@ class RemoteScanner(IScanner):
             cast(set[str], state["emitted_root_names"]).add(name)
             pending = cast(dict[str, str], state["pending_unchanged_root_fingerprints"])
             pending[name] = fingerprint
+        elif record_type in ("denied", "partial"):
+            if (state["dialect"] != "framed" or not state["manifest"] or state["manifest_collecting"]
+                    or state["current_root"] is not None):
+                raise TypeError("invalid traversal coverage")
+            denied = cast(set[tuple[str, ...]], state.setdefault("denied", set[tuple[str, ...]]()))
+            fields = cast(dict[str, object], record)
+            names = cast(set[str], state["manifest_names"])
+            if record_type == "denied":
+                parts = fields.get("path")
+                if not isinstance(parts, list):
+                    raise TypeError("invalid denied path")
+                components = cast(list[object], parts)
+                if (not components or not all(
+                        type(part) is str and part not in ("", ".", "..") and "/" not in part
+                        and "\\" not in part and "\0" not in part for part in components)):
+                    raise TypeError("invalid denied path")
+                path = tuple(cast(list[str], components))
+                if path[0] not in names or path in denied:
+                    raise TypeError("unexpected denied path")
+                denied.add(path)
+            else:
+                count = fields.get("count")
+                emitted = cast(set[str], state["emitted_root_names"])
+                missing = {path[0] for path in denied if len(path) == 1}
+                if (not denied or type(count) is not int or count != len(denied)
+                        or names != emitted | missing):
+                    raise TypeError("incomplete partial traversal")
+                state["complete"] = True
         elif record_type == "complete":
             if not state["manifest"] or state["manifest_collecting"] or state["current_root"] is not None:
                 raise TypeError("incomplete scan stream")
@@ -1115,6 +1165,7 @@ class RemoteScanner(IScanner):
             self.__decode_stream_record(line, remote_files, state)
         if not state["manifest"] or not state["complete"]:
             raise TypeError("incomplete scan stream")
+        self.__check_partial(state, remote_files)
         self.__flush_pending_root_progress(state)
         self.__flush_pending_unchanged_progress(state)
         self.__record_root_shape(remote_files, True, "v2")

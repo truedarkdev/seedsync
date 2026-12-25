@@ -7,13 +7,14 @@ from typing import Callable, List, NamedTuple, Optional
 
 from common import AppError
 from system import SystemFile
-from .coverage import TraversalGaps
+from .coverage import PartialInventory, TraversalGaps
 
 
 class Traversal(NamedTuple):
     gaps: TraversalGaps
     roots: list[SystemFile]
     namespace: frozenset[str]
+    unchanged: dict[str, str] | None = None
 
 
 class ScannerError(AppError):
@@ -184,5 +185,6 @@ class ScannerResult:
         self.regular_root_observed_at_by_pair = regular_root_observed_at_by_pair or {}
         self.pending_regular_proofs = pending_regular_proofs or {}
         self.diagnostic_sidecar = diagnostic_sidecar
+        self.admitted_partial: dict[str | None, PartialInventory] = {}
         self.admitted_local_namespaces: dict[Optional[str], LocalNamespace] = {}
         self.failed_local_namespace_by_pair = failed_local_namespace_by_pair or {}

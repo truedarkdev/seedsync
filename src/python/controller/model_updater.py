@@ -641,16 +641,18 @@ class ModelUpdater:
 
     def finish_final_move_local_root_invalidation(
             self, root_name: str, path_pair_id: Optional[str], token: int, mutated: bool,
-            completed_at: Optional[datetime] = None,
+            completed_at: Optional[datetime] = None, *, child_path: str | None = None,
     ) -> None:
         """Commit or cancel exactly one local-root physical move attempt."""
         accumulator = _ensure_progressive_scan_state(self._controller, "local")
-        accumulator.finish_root_invalidation(path_pair_id, root_name, token, mutated, completed_at)
+        accumulator.finish_root_invalidation(path_pair_id, root_name, token, mutated, completed_at, child_path=child_path)
 
     def await_native_child_scan(
             self, pair_id: str, root: str, child: str, session: str, token: int, current: Callable[[], bool],
     ) -> None:
         scans = _ensure_progressive_scan_state(self._controller, "local")
+        if scans.session_token == session:
+            scans.bind_completed_child(pair_id, root, token, child)
         self.__final_folder_presentations.await_child_scan(pair_id, root, ChildScanWait(session, token, child, current), scans)
 
     def confirm_local_delete(self, file_id: str, path_pair_id: Optional[str]) -> bool:
