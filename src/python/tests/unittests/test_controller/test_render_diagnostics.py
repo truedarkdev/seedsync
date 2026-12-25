@@ -8,6 +8,9 @@ from unittest.mock import Mock, patch
 import pytest
 
 from common.breadcrumb_trace import BreadcrumbTraceCollector
+from common.performance_diagnostics import (
+    DURATION_CONTROLLER_RENDER_DRAIN, DURATION_MODEL_UPDATE, PerformanceDiagnosticsCollector,
+)
 from controller.model_render_trace import ModelRenderTrace
 from controller.render_diagnostics import record_render, render_observations
 from controller.runtime_turn import CommandPhases, RuntimeTurn, RuntimeTurnWork
@@ -57,6 +60,8 @@ def test_render_diagnostics_leave_state_before_ingress(mode):
     trace = ModelRenderTrace(getLogger(__name__))
     trace.set_emitter(emitter)
     order = []
+    now = [0.0]
+    metrics = PerformanceDiagnosticsCollector(lambda: True, monotonic_fn=lambda: now[0])
 
     @contextmanager
     def transaction():
@@ -79,13 +84,15 @@ def test_render_diagnostics_leave_state_before_ingress(mode):
 
     def observe(*args):
         order.append("ingress")
+        now[0] += 0.125
         if mode == "failed":
             raise OSError("collector unavailable")
         return original(*args)
 
     turn = RuntimeTurn(
         Mock(), CommandPhases(Mock(), Mock(), Mock()), RuntimeTurnWork(Mock(), Mock(), render, Mock(), Mock()),
-        context=SimpleNamespace, persist=lambda: SimpleNamespace(controller_update=transaction),
+        context=lambda: SimpleNamespace(performance_diagnostics=metrics),
+        persist=lambda: SimpleNamespace(controller_update=transaction),
         poll_correlation=lambda: None, logger=getLogger(__name__),
     )
     try:
@@ -100,6 +107,11 @@ def test_render_diagnostics_leave_state_before_ingress(mode):
                 assert order == ["acquired", "applied", "released", "replied", "published"] + (
                     [] if mode == "disabled" else ["ingress", "ingress"]
                 )
+        metrics.record_sample({}, close_window_at=1.0)
+        window = metrics.snapshot()["samples"][-1]["stage_window"]["metrics"]
+        assert window[DURATION_MODEL_UPDATE]["total_wall_seconds"] == 0
+        assert window[DURATION_CONTROLLER_RENDER_DRAIN]["count"] == int(mode != "disabled")
+        assert window[DURATION_CONTROLLER_RENDER_DRAIN]["total_wall_seconds"] == order.count("ingress") * 0.125
         entries = collector.snapshot()["entries"]
         if mode in ("enabled", "interrupted"):
             assert [row["message"] for row in entries] == ["model_candidate", "model_live_publication"][:order.count("ingress")]

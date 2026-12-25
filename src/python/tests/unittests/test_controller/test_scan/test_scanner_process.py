@@ -723,6 +723,24 @@ class TestScannerProcess(unittest.TestCase):
         self.assertNotIn("private-child", repr(details))
         self.assertNotIn("private-session", repr(details))
 
+    def test_root_shape_keeps_leaf_evidence_without_opening_empty_child_iterators(self):
+        root = SystemFile("folder", 3, True)
+        root.add_child(SystemFile("leaf", 3))
+        root.add_child(SystemFile("empty", 0, True))
+        children = SystemFile.iter_children
+        visited = []
+
+        def observe(entry):
+            visited.append(entry.name)
+            return children(entry)
+
+        with patch.object(SystemFile, "iter_children", observe):
+            details = _build_root_shape_details([root], True, "progressive")
+        self.assertEqual(["folder"], visited)
+        self.assertEqual(2, details["total_child_count"])
+        self.assertEqual(1, details["max_depth"])
+        self.assertEqual(opaque_trace_correlation("1:2|0:0|1:0"), details["root_shape_digest"])
+
     def test_local_scanner_process_emits_root_shape_breadcrumb(self):
         class LocalShapeScanner(DummyScanner):
             def scan(self):

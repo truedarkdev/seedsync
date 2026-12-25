@@ -7,6 +7,7 @@ from time import monotonic_ns, time_ns
 from typing import Any, Generator, Mapping, NamedTuple, cast
 
 from common.breadcrumb_trace import BreadcrumbTraceEmitter, opaque_trace_correlation
+from common.performance_diagnostics import DURATION_CONTROLLER_RENDER_DRAIN, StageTimer
 
 
 class _Record(NamedTuple):
@@ -65,7 +66,7 @@ def _send(records: list[_Record]) -> None:
 
 
 @contextmanager
-def render_observations() -> Generator[None, None, None]:
+def render_observations(timer: StageTimer | None = None) -> Generator[None, None, None]:
     """Only the outer turn drains. A thread outside that turn emits normally."""
     if getattr(_current, "pending", None) is not None:
         yield
@@ -76,7 +77,15 @@ def render_observations() -> Generator[None, None, None]:
         yield
     finally:
         del _current.pending
-        _send(records)
+        if records:
+            # Only the final flush is outside the controller's existing stages.
+            if timer is not None:
+                timer.switch(DURATION_CONTROLLER_RENDER_DRAIN)
+            try:
+                _send(records)
+            finally:
+                if timer is not None:
+                    timer.finish()
 
 
 def record_render(emitter: BreadcrumbTraceEmitter, message: str, details: object, **metadata: Any) -> str:

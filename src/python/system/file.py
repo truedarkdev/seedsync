@@ -75,24 +75,32 @@ class SystemFile:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SystemFile):
             return NotImplemented
-        return SystemFile.same_entry_metadata(self, other) and (self.__children or []) == (other.__children or [])
+        return SystemFile.same_entry_metadata(self, other) and (self.__children or ()) == (other.__children or ())
 
     def same_entry_metadata(self, other: "SystemFile") -> bool:
         """Compare a scan entry without walking its children."""
+        # A scan compares every descendant several times. All flags on a
+        # concrete entry are canonical, including the two tri-state fields.
+        if type(self) is SystemFile and type(other) is SystemFile:
+            flags_match = self.__flags == other.__flags
+        else:
+            flags_match = (
+                (self.__flags ^ other.__flags) & (self.__NAME_LOSS_KNOWN | self.__NAME_LOSSY) == 0
+                and self.is_dir == other.is_dir
+                and self.is_staging == other.is_staging
+                and self.has_staging_origin == other.has_staging_origin
+                and self.has_staging_collision == other.has_staging_collision
+                and self.status_sidecar_ready == other.status_sidecar_ready
+            )
         return (
-            self.__name == other.__name
+            flags_match
+            and self.__name == other.__name
             and self.__size == other.__size
-            and (self.__flags ^ other.__flags) & (self.__NAME_LOSS_KNOWN | self.__NAME_LOSSY) == 0
-            and self.is_dir == other.is_dir
             and self.__timestamp_created == other.__timestamp_created
             and self.__timestamp_modified == other.__timestamp_modified
             and self.__mtime_ns == other.__mtime_ns
             and self.__path_pair_id == other.__path_pair_id
             and self.__path_pair_name == other.__path_pair_name
-            and self.is_staging == other.is_staging
-            and self.has_staging_origin == other.has_staging_origin
-            and self.has_staging_collision == other.has_staging_collision
-            and self.status_sidecar_ready == other.status_sidecar_ready
         )
 
     def __repr__(self) -> str:

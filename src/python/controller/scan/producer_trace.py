@@ -90,7 +90,9 @@ def build_root_shape_details(
         while stack:
             current, depth = stack.pop()
             max_depth = max(max_depth, depth)
-            children = list(current.iter_children())
+            # Keep leaves in the shape digest without allocating an empty
+            # list and traversal generator for every single file.
+            children = () if type(current) is SystemFile and not current.has_children else list(current.iter_children())
             child_count = len(children)
             total_child_count += child_count
             if depth == 0:
@@ -104,7 +106,8 @@ def build_root_shape_details(
                     root_tokens.append("{}:{}".format(int(bool(current.is_dir)), child_count))
                 elif len(root_tokens) == _ROOT_SHAPE_TRACE_SIGNATURE_LIMIT:
                     root_tokens.append("truncated")
-            stack.extend((child, depth + 1) for child in reversed(children))
+            if children:
+                stack.extend((child, depth + 1) for child in reversed(children))
         if root_tokens is not None:
             root_fingerprints.append(opaque_trace_correlation(
                 "{}|{}|{}".format(

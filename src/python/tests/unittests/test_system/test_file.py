@@ -148,6 +148,38 @@ class TestSystemFile(unittest.TestCase):
         self.assertFalse(a1 == a3)
         self.assertFalse(a1 == a4)
 
+    def test_scan_comparison_distinguishes_all_flags_and_ignores_stat_witness(self):
+        baseline = SystemFile("entry", 1)
+        changed = baseline.copy()
+        changed.active_stat_witness = (1, 2, 3, 4, "test")
+        self.assertEqual(changed.children, [])
+        self.assertEqual(changed, baseline)
+        self.assertNotEqual(baseline, SystemFile("entry", 1, is_dir=True))
+        for field in ("is_staging", "has_staging_collision", "status_sidecar_ready",
+                      "name_lossy", "has_staging_origin"):
+            with self.subTest(field=field):
+                changed = baseline.copy()
+                setattr(changed, field, True)
+                self.assertNotEqual(changed, baseline)
+                previous = changed.copy()
+                self.assertEqual(previous, changed)
+                setattr(changed, field, False)
+                self.assertNotEqual(previous, changed)
+                if field in ("name_lossy", "has_staging_origin"):
+                    self.assertNotEqual(changed, baseline)
+                    setattr(changed, field, None)
+                self.assertEqual(changed, baseline)
+
+    def test_scan_comparison_honors_specialized_entry_properties(self):
+        class Directory(SystemFile):
+            @property
+            def is_dir(self):
+                return True
+
+        entry = Directory("entry", 1)
+        self.assertNotEqual(entry, SystemFile("entry", 1))
+        self.assertEqual(entry, SystemFile("entry", 1, is_dir=True))
+
     def test_compact_storage_preserves_recursive_copy_pickle_and_diagnostics(self):
         root = SystemFile("root", 10, is_dir=True)
         root.has_staging_origin = False

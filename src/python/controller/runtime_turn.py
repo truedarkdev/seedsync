@@ -103,7 +103,8 @@ class RuntimeTurn:
         self.logger = logger
 
     def run(self) -> None:
-        with self.decisions.turn(), observe_cycle(self.context(), self.poll_correlation()) as timer, render_observations():
+        with (self.decisions.turn(), observe_cycle(self.context(), self.poll_correlation()) as timer,
+              render_observations(timer)):
             publications: Effects = []
             with terminal_replies(self.logger) as deliveries:
                 with self.persist().controller_update():
