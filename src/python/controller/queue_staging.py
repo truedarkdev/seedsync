@@ -1,6 +1,9 @@
 """Check the exact staged or placed files that a folder mirror must skip."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
+from itertools import groupby
 import os
 import stat
 from typing import Iterable, NamedTuple, AbstractSet
@@ -25,36 +28,28 @@ class QueueStagingLeaf(NamedTuple):
     staging_created_at: datetime
 
 
-def _stable_leaf(directory: str, parts: tuple[str, ...], *, checkpoints: bool) -> os.stat_result | None:
-    if any(part in ("", ".", "..") or "/" in part or "\\" in part or "\x00" in part for part in parts):
+def _validate_component(part: str) -> None:
+    if part in ("", ".", "..") or "/" in part or "\\" in part or "\x00" in part:
         raise ValueError("Invalid Queue path component")
+
+
+@contextmanager
+def _open_parent(directory: str, parts: tuple[str, ...]) -> Iterator[int | None]:
+    for component in parts:
+        _validate_component(component)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(directory, flags)
-
-    def named(entry: str) -> os.stat_result | None:
-        try:
-            return os.stat(entry, dir_fd=parent, follow_symlinks=False)
-        except FileNotFoundError:
-            return None
-
     try:
-        for component in parts[:-1]:
+        for component in parts:
             try:
                 child = os.open(component, flags, dir_fd=parent)
             except FileNotFoundError:
-                return None
+                yield None
+                return
             os.close(parent)
             parent = child
             directory = os.path.join(directory, component)
-        leaf = parts[-1]
-        initial = named(leaf)
-        if checkpoints and any(named(leaf + suffix) is not None for suffix in STAGING_SIDECARS):
-            raise OSError("Queue plan staging checkpoint changed")
-        current = named(leaf)
-        if initial != current or (initial is not None and current is not None and (
-                initial.st_mtime_ns != current.st_mtime_ns or initial.st_ctime_ns != current.st_ctime_ns)):
-            raise OSError("Queue plan leaf changed")
-        return current
+        yield parent
     finally:
         try:
             # Even a missing child proves nothing if the open parent was replaced.
@@ -62,6 +57,29 @@ def _stable_leaf(directory: str, parts: tuple[str, ...], *, checkpoints: bool) -
                 raise OSError("Queue plan parent changed")
         finally:
             os.close(parent)
+
+
+def _stable_entry(parent: int, leaf: str, checkpoints: bool) -> os.stat_result | None:
+    def named(entry: str) -> os.stat_result | None:
+        try:
+            return os.stat(entry, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+
+    initial = named(leaf)
+    if checkpoints and any(named(leaf + suffix) is not None for suffix in STAGING_SIDECARS):
+        raise OSError("Queue plan staging checkpoint changed")
+    current = named(leaf)
+    if initial != current or (initial is not None and current is not None and (
+            initial.st_mtime_ns != current.st_mtime_ns or initial.st_ctime_ns != current.st_ctime_ns)):
+        raise OSError("Queue plan leaf changed")
+    return current
+
+
+def _stable_leaf(directory: str, parts: tuple[str, ...], *, checkpoints: bool) -> os.stat_result | None:
+    _validate_component(parts[-1])
+    with _open_parent(directory, parts[:-1]) as parent:
+        return None if parent is None else _stable_entry(parent, parts[-1], checkpoints)
 
 
 class FolderLeaf(NamedTuple):
@@ -80,12 +98,25 @@ class FolderLeaf(NamedTuple):
             for child in node.iter_children():
                 yield from cls.capture(child, parts)
 
-    def current(self, staging: str, final: str) -> bool:
-        """Reject changed scan entries and hard links into another active tree."""
-        current = _stable_leaf(staging if self.staged else final, self.parts, checkpoints=self.staged)
-        return (current is not None and stat.S_ISREG(current.st_mode) and current.st_nlink == 1
+    def matches(self, current: os.stat_result) -> bool:
+        return (stat.S_ISREG(current.st_mode) and current.st_nlink == 1
                 and current.st_size == self.size and current.st_mtime_ns == self.mtime_ns
                 and datetime.fromtimestamp(current.st_ctime) == self.created)
+
+
+def folder_leaves_current(staging: str, final: str, leaves: tuple[FolderLeaf, ...]) -> bool:
+    """Share one no-follow parent descriptor among adjacent leaves of the same directory."""
+    for (staged, parts), siblings in groupby(leaves, lambda leaf: (leaf.staged, leaf.parts[:-1])):
+        with _open_parent(staging if staged else final, parts) as parent:
+            if parent is None:
+                return False
+            for leaf in siblings:
+                name = leaf.parts[-1]
+                _validate_component(name)
+                current = _stable_entry(parent, name, staged)
+                if current is None or not leaf.matches(current):
+                    return False
+    return True
 
 
 def roots_absent(staging: str, final: str, name: str) -> bool:

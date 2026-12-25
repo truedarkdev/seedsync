@@ -1961,7 +1961,11 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_held_folder_stat_allows_cross_pair_queue_and_progress(self):
         self._exercise_independent_folder_completion(same_pair=False, hold_stat=True)
 
-    def _exercise_independent_folder_completion(self, *, same_pair, automatic=False, defer_once=False, hold_stat=False):
+    def test_large_split_folder_finishes_during_same_pair_transfers(self):
+        self._exercise_independent_folder_completion(same_pair=True, hold_stat=True, retained=2048)
+
+    def _exercise_independent_folder_completion(
+            self, *, same_pair, automatic=False, defer_once=False, hold_stat=False, retained=0):
         selected, name = self.movies_pair_id, "folder"
         other, sibling, root = ((selected, "sibling", self.remote_movies) if same_pair
                                 else (self.tv_pair_id, name, self.remote_tv))
@@ -1976,6 +1980,10 @@ class TestControllerMultiPath(unittest.TestCase):
         if hold_stat:
             Path(root, "new-folder").mkdir()
             Path(root, "new-folder", "new.bin").write_bytes(b"c" * (3 * size))
+        if retained:
+            final.mkdir()
+            for index in range(retained):
+                (final / f"retained-{index:04d}").write_bytes(index.to_bytes(4, "little"))
         if not same_pair:
             final.mkdir()
             (remote / "established.bin").write_bytes(b"preserved")
@@ -2049,6 +2057,10 @@ class TestControllerMultiPath(unittest.TestCase):
         self.assertFalse(Path(owner._placement_paths.stage(selected), name, "payload.bin").exists())
         if not same_pair:
             self.assertEqual(b"preserved", (final / "established.bin").read_bytes())
+        if retained:
+            self.assertEqual(retained + 1, len(list(final.iterdir())))
+            self.assertTrue(all((final / f"retained-{index:04d}").read_bytes() == index.to_bytes(4, "little")
+                                for index in range(retained)))
 
     def _hold_folder_stat(self, peer, pair, destination):
         from types import SimpleNamespace

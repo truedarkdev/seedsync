@@ -952,12 +952,14 @@ class ModelBuilder:
         return (remote is not None and remote.is_dir
                 and verified_complete_transfer_tree(remote, self.__local_file(file_id)) is not None)
 
-    def get_finalizable_staging_leaf_candidates(self) -> tuple[tuple[str, str], ...]:
+    def get_finalizable_staging_leaf_candidates(
+            self, *, reserved: AbstractSet[str] = frozenset(),
+    ) -> tuple[tuple[str, str], ...]:
         """Return exact-identity staging leaves safe to publish independently."""
         candidates: list[tuple[str, str]] = []
 
         for root_file_id, remote_root in self.__remote_files().items():
-            if not remote_root.is_dir:
+            if not remote_root.is_dir or root_file_id in reserved:
                 continue
             # Use only the authoritative local scanner tree. Active-transfer
             # presentation overlays must not authorize a physical move.

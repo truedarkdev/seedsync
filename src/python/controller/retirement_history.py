@@ -13,13 +13,17 @@ from system import SystemFile
 from .automatic_move import regular_final_size
 from .automatic_placement import move_publication_binding
 from .placement_paths import RetirementJournals
+from .placement_completion import MoveBinding
 from .retirement_directory import MarkerIndex, MarkerStamp, RetirementDirectory, marker_stamp
 from .retirement_journal import marker_path
 from .retirement_reads import Checking, RetirementReads
+from .scan.authority import ScanToken, read_scan_token
 
 if TYPE_CHECKING:
     from .candidate_publication import CandidatePublication
     from .folder_storage import FolderStorageCheck
+    from .model_builder import ModelBuilder
+    from .controller import Controller
 
 
 @dataclass(frozen=True, eq=False)
@@ -27,11 +31,48 @@ class _Observation:
     remote: SystemFile | None
     local: SystemFile
     binding: tuple[object, ...]
-    marker: MarkerStamp | None = None
+    marker: MarkerStamp
 
     def matches(self, other: _Observation) -> bool:
         return (self.local is other.local and self.remote is other.remote
                 and self.binding == other.binding and self.marker == other.marker)
+
+
+def _same_scan_source(previous: SystemFile, current: SystemFile,
+                      old: ScanToken | None, new: ScanToken | None) -> bool:
+    if old == new:
+        return previous is current
+    # Only a later, accepted scan of the same pair and session may replace
+    # a source object. Compare the whole tree once when consuming the read.
+    return (old is not None and new is not None and old[0] == new[0] and old[1] < new[1]
+            and (previous is current or previous == current))
+
+
+@dataclass(frozen=True)
+class _FolderObservation:
+    remote: SystemFile
+    local: SystemFile
+    binding: MoveBinding
+    epoch: int
+    local_scan: ScanToken | None
+    remote_scan: ScanToken | None
+    root_generation: int | None
+
+    def matches(self, other: _FolderObservation, builder: ModelBuilder, key: str) -> bool:
+        return (self.binding == other.binding and self.epoch == other.epoch
+                and ((self.local is other.local and self.root_generation == other.root_generation) or (
+                    other.local_scan is not None and builder.has_current_local_root_scan_proof(
+                        key, *other.local_scan, expected_source=other.local)))
+                and (self.remote is other.remote or builder.get_remote_source_root(key) is other.remote)
+                and _same_scan_source(self.remote, other.remote, self.remote_scan, other.remote_scan)
+                and _same_scan_source(self.local, other.local, self.local_scan, other.local_scan))
+
+
+@dataclass(frozen=True)
+class _PendingFolder:
+    source: _FolderObservation
+    expires: datetime
+    children: frozenset[str]
 
 
 class RetirementHistory:
@@ -40,7 +81,7 @@ class RetirementHistory:
     def __init__(self, wake: Callable[[], None] | None = None) -> None:
         self.reads = RetirementReads(wake) if wake is not None else None
         self._folder_reads = RetirementReads(wake) if wake is not None else None
-        self._folders: dict[str, tuple[_Observation, datetime]] = {}
+        self._folders: dict[str, _PendingFolder] = {}
         self._directory: RetirementDirectory | None = None
         self._index: MarkerIndex | None = None
         self._reading: dict[str, _Observation] = {}
@@ -65,6 +106,29 @@ class RetirementHistory:
         folder_ready = self._folder_reads is not None and self._folder_reads.take_ready()
         return (self.reads is not None and self.reads.take_ready()) or folder_ready or changed
 
+    def folder_waiting(self, key: str) -> bool:
+        return self._folder_reads is not None and self._folder_reads.waiting(key)
+
+    def reserved_folders(self, controller: Controller, builder: ModelBuilder,
+                         pending: AbstractSet[str]) -> dict[str, frozenset[str]]:
+        """Skip child discovery only for the unchanged whole tree held by its pending owner."""
+        reserved = {}
+        for key, request in self._folders.items():
+            source = request.source
+            pair = source.local.path_pair_id
+            unresolved = getattr(controller.scans, "unresolved", None)
+            if (key in pending and self.folder_waiting(key) and datetime.now() <= request.expires
+                    and source.epoch == controller._Controller__progress_publication_epoch
+                    and source.binding == move_publication_binding(controller, key, pair)
+                    and source.local is builder.get_local_source_root(key)
+                    and source.remote is builder.get_remote_source_root(key)
+                    and source.root_generation == builder.local_root_scan_proof_generation(key)
+                    and source.local_scan == controller.scan_authority.tokens["local"].get(pair)
+                    and source.remote_scan == controller.scan_authority.tokens["remote"].get(pair)
+                    and not (callable(unresolved) and unresolved(pair, source.local.name) is True)):
+                reserved[key] = request.children
+        return reserved
+
     def folder_ready(
             self, candidate: CandidatePublication, file: ModelFile, check: FolderStorageCheck,
             remote: SystemFile, local: SystemFile,
@@ -79,20 +143,24 @@ class RetirementHistory:
         if not isinstance(expiry, datetime):
             return False
         tokens = controller.scan_authority.tokens
-        observation = _Observation(remote, local, (
+        observation = _FolderObservation(remote, local,
             move_publication_binding(controller, key, pair), candidate.transfer.rows.epoch,
-            tokens["local"].get(pair), tokens["remote"].get(pair),
+            read_scan_token(tokens["local"].get(pair), bounded=True),
+            read_scan_token(tokens["remote"].get(pair), bounded=True),
             candidate.model_builder.local_root_scan_proof_generation(key),
-        ))
+        )
         prior = self._folders.pop(key, None)
-        if prior is not None and (not prior[0].matches(observation) or datetime.now() > prior[1]):
+        if prior is not None and (datetime.now() > prior.expires or
+                                  not prior.source.matches(observation, candidate.model_builder, key)):
             reads.discard(key)
         # resolve also compares every captured leaf, job and root, even if a
         # mutable source or configured path changed without a new scan token.
         result = reads.resolve(key, check)
         if result is Checking.PENDING:
-            self._folders[key] = observation, expiry
-        return result is True
+            children = frozenset(ModelFile.build_file_id("/".join(leaf.parts), pair)
+                                 for leaf in check.leaves if leaf.staged)
+            self._folders[key] = _PendingFolder(observation, expiry, children)
+        return result is True and prior is not None and datetime.now() <= prior.expires
 
     def discard_folder(self, key: str) -> None:
         if self._folders.pop(key, None) is not None and self._folder_reads is not None:

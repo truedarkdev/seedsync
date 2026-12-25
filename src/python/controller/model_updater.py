@@ -2085,6 +2085,18 @@ class ModelUpdater:
                 source=transfer.rows.intake.source if transfer.rows.intake.source in _COMPLETION_GATE_LFTP_SOURCES else "unknown",
                 fresh=bool(transfer.rows.intake.fresh), healthy=bool(transfer.rows.intake.healthy),
             )
+            reserved = self.__retirement_history.reserved_folders(
+                controller, model_builder, completions.snapshot().file_ids,
+            )
+            prune = getattr(controller, "_prune_child_finalization_retry_state", None)
+            if reserved:
+                leaf_candidates = partial(leaf_candidates, reserved=reserved.keys())
+                if callable(prune):
+                    # Preserve existing copy and retry owners for the skipped leaves.
+                    original_prune = prune
+
+                    def prune(keys):
+                        original_prune(keys.union(*reserved.values()))
             candidates = ChildCandidates.read(leaf_candidates, active_leaf_transfers)
             scans = getattr(controller, "scans", None)
             if candidates.rows:
@@ -2116,7 +2128,7 @@ class ModelUpdater:
                 ),
                 scoped=scans if isinstance(scans, ScanAccess) else None,
                 resume=getattr(controller, "_has_retired_child_resume_route", None),
-                prune=getattr(controller, "_prune_child_finalization_retry_state", None),
+                prune=prune,
                 stopped=getattr(controller, "_Controller__is_explicitly_stopped", None), trace=child_trace,
             )
 

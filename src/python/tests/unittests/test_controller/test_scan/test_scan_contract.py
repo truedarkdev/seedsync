@@ -116,6 +116,61 @@ def test_priority_consumes_only_matching_ordinary_requests():
     assert schedule.take() == (None, False)
 
 
+def test_periodic_successor_yields_only_the_pending_pair_and_cannot_starve_changes(tmp_path, monkeypatch):
+    from controller.scan.local_scanner import LocalScanner
+    from controller.scan.multi_path_scanner import MultiPathLocalScanner
+
+    now = [100.]
+    monkeypatch.setattr("controller.scan.schedule.monotonic", lambda: now[0])
+    scanners = []
+    for pair in ("one", "two"):
+        root = tmp_path / pair
+        root.mkdir()
+        (root / "leaf").write_bytes(b"old")
+        scanners.append(LocalScanner(str(root), False, path_pair_id=pair))
+    process = ScannerProcess(MultiPathLocalScanner(scanners), 0, verbose=False)
+
+    def scan():
+        process.run_loop()
+        aggregate = process.pop_latest_result()
+        assert not aggregate.failed and aggregate.is_scan_final
+        return {entry.path_pair_id: entry.size for entry in aggregate.files}
+
+    try:
+        process.run_init()
+        assert scan() == {"one": 3, "two": 3}
+        process.allow_completion("one")
+        (tmp_path / "one" / "leaf").write_bytes(b"changed")
+        (tmp_path / "two" / "leaf").write_bytes(b"peer")
+        assert scan() == {"two": 4}
+        assert process.root_scan_authority_snapshot("one")[2] == 1
+        now[0] += .4
+        process.allow_completion("one")
+        assert scan() == {"two": 4}
+        now[0] += .3
+        process.allow_completion("one")
+        assert scan() == {"one": 7, "two": 4}
+        process.allow_completion("one")
+        process.force_scan("one")
+        assert scan() == {"one": 7}
+        process.allow_completion("one")
+        process.force_scan()
+        assert scan() == {"one": 7, "two": 4}
+        process.allow_completion("one")
+        process.prioritize_scan("one", require_successor=True)
+        assert scan() == {"one": 7}
+        process.allow_completion("one")
+        process.allow_completion("two")
+        assert scan() == {"one": 7, "two": 4}
+        process._ScannerProcess__interval_in_ms = 10_000
+        process.allow_completion("one")
+        # A long normal cadence already gives the writer a handoff window.
+        process._ScannerProcess__interval_in_ms = 0
+        assert scan() == {"one": 7, "two": 4}
+    finally:
+        process.close_queues()
+
+
 @pytest.mark.parametrize("fail", [False, True])
 def test_terminal_observation_cannot_delay_result_handoff(fail):
     entered, release = Event(), Event()

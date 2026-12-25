@@ -130,6 +130,9 @@ class CandidateMoves:
             if file is None:
                 self.controller._pending_completions.invalidate_authority(file_id)
                 placement = CompletionPlacement(None, "model_missing", "model_lookup")
+            elif (file.is_dir and not recovering and self.candidate.history.folder_waiting(file_id)
+                  and not self.candidate.evidence.gate.idle()):
+                placement = CompletionPlacement(None, "staging_identity_unverified", "staging_remote_identity")
             else:
                 authority, regular = self.candidate.evidence.gate.read(file, file_id, journal_recovery=recovering)
                 receipt = None
@@ -148,7 +151,9 @@ class CandidateMoves:
                         file, remote, local, final=placement.route is CompletionRoute.FINAL_FOLDER)
                     if (check is None or remote is None or local is None
                             or not self.candidate.history.folder_ready(self.candidate, file, check, remote, local)
-                            or not custody.root_ownership_clear(file)):
+                            # Comparing a large tree can span a new scanner admission.
+                            # Read the floor and current ownership again before routing.
+                            or not self.candidate.evidence.gate.read(file, file_id)[0].folder_peer):
                         placement = CompletionPlacement(None, "staging_identity_unverified", "staging_remote_identity")
             route, reason, proof, receipt = placement
             if route is None:

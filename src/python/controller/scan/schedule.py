@@ -5,6 +5,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import suppress
 from multiprocessing import get_context
 from threading import Lock
+from time import monotonic
 from typing import TypeVar, cast
 
 _Engine = TypeVar("_Engine")
@@ -29,12 +30,23 @@ class StartupOrder:
 
 
 class ScanSchedule:
+    # Give a completed local result a turn to reach the builder on rapid scans.
+    COMPLETION_WINDOW_MS = 600
+
     def __init__(self) -> None:
         self.mutex = Lock()
         self.queue: dict[str | None, None] = {}
         self._priority: set[str] = set()
         self._waiting_roots: dict[str | None, set[str]] = {}
         self._first_roots: dict[str | None, set[str]] = {}
+        self._completion_until: dict[str, float] = {}
+
+    def allow_completion(self, pair: str) -> None:
+        """Coalesce redundant periodic scans until the next admission or a short deadline."""
+        with self.mutex:
+            # Repeated progress turns cannot renew a deadline. Only a new
+            # scan of this pair can begin another handoff interval.
+            self._completion_until.setdefault(pair, monotonic() + self.COMPLETION_WINDOW_MS / 1000)
 
     def request(self, pair: str | None, *, first: tuple[str, ...] = ()) -> str:
         with self.mutex:
@@ -59,14 +71,30 @@ class ScanSchedule:
             self._priority.add(pair)
             return "queued"
 
-    def take(self) -> tuple[set[str] | None, bool]:
+    def take(self, configured: frozenset[str | None] | None = None) -> tuple[set[str] | None, bool]:
         """A higher priority scan covers pending ordinary requests for those same pairs."""
         with self.mutex:
             priority = self._take_priority()
             if priority:
                 for pair in priority:
                     self.queue.pop(pair, None)
+            periodic = not priority and not self.queue
             targets = priority or self._take_ordinary()
+            if self._completion_until:
+                now = monotonic()
+                # A new periodic manifest revokes the previous root proof.
+                # Give the selected retirement scan time to reach the writer
+                # while continuing every other pair. Explicit requests win.
+                if periodic and configured and None not in configured:
+                    others = {pair for pair in configured if pair is not None
+                              and self._completion_until.get(pair, 0) <= now}
+                    if others and len(others) < len(configured):
+                        targets = others
+                if targets is None:
+                    self._completion_until.clear()
+                else:
+                    for pair in targets:
+                        self._completion_until.pop(pair, None)
             # Detach each preference with the scan that actually covers it.
             # A request arriving mid-scan belongs to the next generation.
             pairs = targets if targets is not None else set(self._waiting_roots)

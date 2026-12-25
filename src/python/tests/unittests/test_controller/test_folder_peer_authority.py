@@ -24,6 +24,7 @@ from controller.scan.multi_path_scanner import MultiPathLocalScanner
 from lftp import Lftp
 from model import ModelFile
 from model.transfer import TransferKind, TransferPoll, TransferStatus
+from system import SystemFile
 from tests.unittests.test_controller.test_independent_download_updates import _downloads, _drive
 
 
@@ -105,7 +106,7 @@ def test_folder_peer_requires_current_membership_and_disjoint_owners(tmp_path, c
 
 @pytest.mark.parametrize("change", [
     "none", "final", "changed_remote", "changed_stage", "wrong_mtime", "missing", "hardlink",
-    "sidecar", "shared_final", "bind", "wrong_destination", "symlink", "expired_during_check",
+    "sidecar", "shared_final", "bind", "wrong_destination", "symlink", "expired_during_check", "parent_swap",
 ])
 def test_folder_peer_rechecks_selected_tree_and_storage_aliases(tmp_path, change):
     with _downloads(tmp_path) as owner:
@@ -117,6 +118,8 @@ def test_folder_peer_rechecks_selected_tree_and_storage_aliases(tmp_path, change
         source = base / "remote" / "peer"
         (source / "sub").mkdir()
         (source / "sub" / "leaf").write_bytes(b"nested")
+        if change == "parent_swap":
+            (source / "sub" / "sibling").write_bytes(b"other")
         target = (final if change == "final" else stage) / "peer"
         shutil.copytree(source, target)
         leaf = target / "sub" / "leaf"
@@ -159,6 +162,22 @@ def test_folder_peer_rechecks_selected_tree_and_storage_aliases(tmp_path, change
             custody = replace(custody, mounts=expire)
         assert custody.root_ownership_clear(file)
         check = custody.folder_storage_check(file, remote, local, final=change == "final")
+        if change == "parent_swap":
+            # The descriptor still points at valid siblings after the parent is replaced.
+            second = [entry.parts[-1] for entry in check.leaves if entry.parts[-2] == "sub"][1]
+            moved = stage / "old"
+            filesystem = SimpleNamespace(**vars(os))
+
+            def swap(name, **kwargs):
+                if name == second and not moved.exists():
+                    leaf.parent.rename(moved)
+                    leaf.parent.mkdir()
+                return os.stat(name, **kwargs)
+
+            filesystem.stat = swap
+            with patch("controller.queue_staging.os", filesystem):
+                assert not check.read() and moved.is_dir()
+            return
         allowed = check is not None and check.read() and custody.root_ownership_clear(file)
         assert allowed is (change in ("none", "final"))
 
@@ -197,6 +216,7 @@ def test_even_a_reconciled_folder_needs_the_current_scanner_source(tmp_path, cha
 
 @pytest.mark.parametrize("change", [
     "none", "local", "remote", "scan", "lifecycle", "config", "poll", "owner", "alias", "leaf", "discard", "fault",
+    "new_local", "new_unbound", "new_session", "new_changed", "new_remote_changed", "expired",
 ])
 def test_folder_storage_result_rejoins_only_an_unchanged_candidate(tmp_path, change):
     entered, release, wake = Event(), Event(), Event()
@@ -239,6 +259,22 @@ def test_folder_storage_result_rejoins_only_an_unchanged_candidate(tmp_path, cha
                 local = deepcopy(local)
             elif change == "remote":
                 remote = deepcopy(remote)
+            elif change in ("new_local", "new_unbound", "new_session", "new_changed"):
+                session, generation = owner.scan_authority.tokens["local"]["one"]
+                token = ("other" if change == "new_session" else session, generation + 1)
+                local = deepcopy(local)
+                if change == "new_changed":
+                    local.has_staging_collision = True
+                if change != "new_unbound":
+                    candidate.model_builder.adopt_local_root_scan_sources({key: (local, *token)})
+                    assert candidate.model_builder.has_current_local_root_scan_proof(key, *token, expected_source=local)
+                owner.scan_authority.tokens["local"]["one"] = token
+            elif change == "new_remote_changed":
+                session, generation = owner.scan_authority.tokens["remote"]["one"]
+                remote = deepcopy(remote)
+                remote.add_child(SystemFile("new.bin", 1))
+                candidate.model_builder.set_remote_files([remote])
+                owner.scan_authority.tokens["remote"]["one"] = session, generation + 1
             elif change == "scan":
                 owner.scan_authority.tokens["local"]["one"] = ("replacement", 1)
             elif change == "lifecycle":
@@ -258,14 +294,27 @@ def test_folder_storage_result_rejoins_only_an_unchanged_candidate(tmp_path, cha
             assert history.take_ready() and len(probes) == 1
             if change == "discard":
                 history.discard(key)
-            assert ready() is (change == "none")
+            if change == "expired":
+                class Later(datetime):
+                    @classmethod
+                    def now(cls):
+                        return super().now() + timedelta(minutes=1)
+
+                with patch("controller.retirement_history.datetime", Later):
+                    owner._lftp_status.expires_at = Later.now() + timedelta(seconds=30)
+                    wake.clear()
+                    assert not ready()
+                    assert wake.wait(2) and len(probes) == 2
+                    assert ready()
+            else:
+                assert ready() is (change in ("none", "new_local"))
         finally:
             release.set()
             history.close()
 
 
-@pytest.mark.parametrize("pair", ["one", "two"])
-def test_empty_native_poll_can_finish_a_folder_beside_an_unobserved_queue(tmp_path, pair):
+@pytest.mark.parametrize("pair,renew", [("one", False), ("two", False), ("one", True)])
+def test_empty_native_poll_can_finish_a_folder_beside_an_unobserved_queue(tmp_path, pair, renew, monkeypatch):
     with _downloads(tmp_path) as owner:
         target = ModelFile.build_file_id("peer", "one")
         name = "other" if pair == "one" else "peer"
@@ -289,6 +338,20 @@ def test_empty_native_poll_can_finish_a_folder_beside_an_unobserved_queue(tmp_pa
 
         owner._get_lftp_status_snapshot = healthy_empty
         root = tmp_path / "one"
+        renewed = []
+        if renew:
+            ready = RetirementHistory.folder_ready
+
+            def fresh_scan(history, *args, **kwargs):
+                result = ready(history, *args, **kwargs)
+                if result and not renewed:
+                    scanner = owner._Controller__local_scan_process
+                    scanner.force_scan("one")
+                    scanner.run_loop()
+                    renewed.append(scanner.root_scan_authority_snapshot("one"))
+                return result
+
+            monkeypatch.setattr(RetirementHistory, "folder_ready", fresh_scan)
         shutil.copytree(root / "remote" / "peer", root / "stage" / "peer")
         owner._pending_completions.add(("peer", "one", "one"))
         owner._Controller__local_scan_process.run_loop()
@@ -297,6 +360,10 @@ def test_empty_native_poll_can_finish_a_folder_beside_an_unobserved_queue(tmp_pa
         assert not state.idle_authoritative and state.rows == [] and state.adopted is state.latest
         assert state.latest is not None and owner._has_current_complete_lftp_membership(state.rows)
         assert registry.owns(sibling, dispatch)
+        if renew:
+            _drive(owner, lambda: bool(renewed))
+            assert renewed[0][2] > owner._Controller__model_builder.local_root_scan_proof_generation(target)
+            assert target in owner._pending_completions and not (root / "final" / "peer").exists()
         _drive(owner, lambda: target not in owner._pending_completions and (root / "final" / "peer" / "payload.bin").exists())
         assert registry.owns(sibling, dispatch) and not state.idle_authoritative
         assert owner._Controller__model.get_file(sibling).state == ModelFile.State.QUEUED

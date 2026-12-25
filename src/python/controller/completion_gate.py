@@ -195,6 +195,13 @@ class CompletionGate:
             if file is None:
                 reason = "model_missing"
             else:
+                if (file.is_dir and file.path_pair_id is not None and self.poll.active
+                        and (self.poll.healthy or self.poll.between_empty_polls)
+                        and file_id not in self.poll.active and file.name not in self.poll.unscoped
+                        and not file.explicitly_stopped and not self.idle()):
+                    process, _ = self.scans()
+                    if isinstance(process, ScannerProcess):
+                        process.allow_completion(file.path_pair_id)
                 authority, _ = self.read(file, file_id)
                 reason = authority.blocker.value[0] if authority.blocker is not None else None
                 if reason is None and stopped(file.full_path, file.path_pair_id):

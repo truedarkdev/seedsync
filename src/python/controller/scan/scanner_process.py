@@ -563,7 +563,7 @@ class ScannerProcess:
         started = datetime.now()
         flow_id = "{}:{}".format(self.__scanner.__class__.__name__, int(started.timestamp() * 1000))
         assert self.__scan_target_queue is not None
-        scope, priority = self.__scan_target_queue.take()
+        scope, priority = self.__scan_target_queue.take(self.__configured_path_pair_ids)
         if priority:
             self.__priority_interrupt_event.clear()
             self.__increment_diagnostic("scan_priority_targeted_runs")
@@ -1016,6 +1016,13 @@ class ScannerProcess:
                 self.logger.warning("Scanner queue read failed: {}".format(exc))
                 break
         return results
+
+    def allow_completion(self, pair: str) -> None:
+        if self.__interval_in_ms >= ScanSchedule.COMPLETION_WINDOW_MS:
+            return
+        schedule = self.__scan_target_queue
+        if schedule is not None and self.__configured_path_pair_ids and pair in self.__configured_path_pair_ids:
+            schedule.allow_completion(pair)
 
     def force_scan(self, path_pair_id: Optional[str] = None, *, caller: str = "unspecified",
                    first: tuple[str, ...] = ()) -> None:

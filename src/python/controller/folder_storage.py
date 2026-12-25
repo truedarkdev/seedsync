@@ -8,7 +8,7 @@ from typing import Callable, NamedTuple
 
 from model.transfer import TransferKind, TransferStatus
 
-from .queue_staging import FolderLeaf
+from .queue_staging import FolderLeaf, folder_leaves_current
 from .storage_geometry import MountRoots, retry_root_layout_is_disjoint, safe_local_candidate
 
 
@@ -58,7 +58,7 @@ class FolderStorageCheck:
 
     def read(self) -> bool:
         try:
-            return (all(leaf.current(self.stage, self.final) for leaf in self.leaves)
+            return (folder_leaves_current(self.stage, self.final, self.leaves)
                     and all(peer.current() for peer in self.peers)
                     and all(peer.current() for peer in self.queued)
                     and retry_root_layout_is_disjoint(self.name, self.stage, self.final, self.other_roots,
