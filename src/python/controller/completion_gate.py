@@ -18,7 +18,7 @@ from .scan.scanner_process import ScannerProcess
 from .pending_completion import PendingCompletions
 from .pending_completion_floor import PendingFloorProvenance
 from .pending_completion_proof import (
-    CompletionAuthority, CompletionScope, LocalCompletionProof, LocalScanCohort, RegularSourceProof,
+    CompletionAuthority, CompletionBlocker, CompletionScope, LocalCompletionProof, LocalScanCohort, RegularSourceProof,
     describe_local_completion_proof, pending_completion_subject, read_local_completion_root,
 )
 
@@ -187,11 +187,12 @@ class CompletionGate:
 
     def needs_rebuild(self, pending: PendingCompletions, model: Model, covered: Set[str | None],
                       stopped: Callable[[str, str | None], bool],
-                      take_ready: Callable[[str | None, str], bool] | None) -> bool:
+                      take_ready: Callable[[str | None, str], bool] | None, *, refreshing: bool = False) -> bool:
         """Consume every ready signal, including roots covered by an existing pair build."""
         wake = set()
         for file_id in pending.snapshot().file_ids:
             file = pending_completion_subject(pending, model, file_id)
+            keep_acknowledgement = False
             if file is None:
                 reason = "model_missing"
             else:
@@ -204,10 +205,20 @@ class CompletionGate:
                         process.allow_completion(file.path_pair_id)
                 authority, _ = self.read(file, file_id)
                 reason = authority.blocker.value[0] if authority.blocker is not None else None
+                # Starting a peer poll blocks placement but doesn't change an
+                # incomplete folder's last lifecycle evaluation. A candidate
+                # still rereads every proof and invalidates on denial.
+                if refreshing and authority.blocker is CompletionBlocker.POLL:
+                    keep_acknowledgement = (
+                        file.is_dir and file.path_pair_id is not None and not file.complete_local_coverage
+                        and bool(self.poll.active) and file_id not in self.poll.active
+                        and file.name not in self.poll.unscoped and not stopped(file.full_path, file.path_pair_id)
+                    )
                 if reason is None and stopped(file.full_path, file.path_pair_id):
                     reason = "explicit_stop"
             if reason is not None:
-                pending.invalidate_authority(file_id)
+                if not keep_acknowledgement:
+                    pending.invalidate_authority(file_id)
                 self._observe_wake(file_id, reason, file)
                 continue
             assert file is not None

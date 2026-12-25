@@ -1829,10 +1829,15 @@ class ModelUpdater:
         )
         if self.__retirement_history.take_ready():
             _request_model_rebuild(model_builder, diagnostics, MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING)
+        status = getattr(controller, "_lftp_status", None)
+        refreshing = isinstance(status, LftpStatusState) and status.refreshing_current(
+            intake, transfer.rows.epoch, getattr(controller, "_Controller__progress_publication_epoch", 0), retry_now,
+        )
         if completion_gate.needs_rebuild(
                 pending_completions, model, scan_wave.result.selected_pairs,
                 lambda name, pair: controller._Controller__is_explicitly_stopped(name, pair),
                 (getattr(getattr(controller, "placement_continuity", None), "take_root_ready", None) or getattr(controller, "_take_root_copy_ready_signal", None)),
+                refreshing=refreshing,
         ) or handoff_released:
             _request_model_rebuild(
                 model_builder, diagnostics, MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING,

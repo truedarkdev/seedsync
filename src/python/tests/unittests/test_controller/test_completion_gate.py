@@ -36,6 +36,28 @@ def test_one_pass_poll_keeps_legacy_and_exact_owners_distinct():
     assert gate.read(peer, peer.file_id)[0].blocker is CompletionBlocker.UNSCOPED_OWNER
 
 
+@pytest.mark.parametrize("change", ["none", "failure", "complete", "regular", "stopped", "exact", "unscoped", "remote"])
+def test_refresh_keeps_only_the_incomplete_disjoint_folder_acknowledgement(change):
+    model, pending = Model(), PendingCompletions()
+    file = ModelFile("root", change != "regular")
+    file.path_pair_id = "one"
+    file.complete_local_coverage = change == "complete"
+    model.add_file(file)
+    pending.add(("root", "one", None))
+    pending.acknowledge_authority(file.file_id)
+    active = {file.file_id if change == "exact" else ModelFile.build_file_id("peer", "one")}
+    poll = CompletionPoll(False, active, {"root"} if change == "unscoped" else set())
+    gate = _gate(local={"one"}, remote=set() if change == "remote" else {"one"}, poll=poll, idle=lambda: False)
+    ready = Mock(return_value=True)
+    assert not gate.needs_rebuild(pending, model, set(), lambda *_: change == "stopped", ready,
+                                  refreshing=change != "failure")
+    assert pending.authority_rebuilt(file.file_id) is (change == "none")
+    ready.assert_not_called()
+    assert gate.read(file, file.file_id)[0].blocker is not None
+    assert _gate(local={"one"}).needs_rebuild(pending, model, set(), lambda *_: False, ready)
+    ready.assert_called_once_with("one", file.file_id)
+
+
 def test_share_a_verified_witness_inside_one_decision_only():
     selected = _file("one")
     receipt = {"root": object()}

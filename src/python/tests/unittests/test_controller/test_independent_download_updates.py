@@ -2,21 +2,27 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 import os
+import shutil
+import sys
 from threading import Event
 import time
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from common.path_pair import PathPair
+from common.performance_diagnostics import PerformanceDiagnosticsCollector
 from controller import Controller, retirement_journal
 from controller.scan.local_scanner import LocalScanner
 from controller.scan.multi_path_active_scanner import MultiPathActiveScanner
 from controller.scan.multi_path_scanner import MultiPathLocalScanner
 from controller.scan.scanner_process import ScannerProcess
+from lftp import Lftp
 from model import ModelFile
+from model.transfer import TransferPoll
 from tests.unittests.test_controller.test_private_copy_controller_isolation import _fixture_controller, _status
 
 
@@ -637,3 +643,87 @@ def test_verify_finished_folder_before_a_slow_sibling_in_the_same_pair(tmp_path,
             worker.result(timeout=2)
         controller.runtime_turn.run()
         assert model.get_file(key).state == ModelFile.State.DOWNLOADED
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux mount identity")
+@pytest.mark.parametrize("pair", ["one", "two"])
+def test_refreshing_peer_progress_does_not_rebuild_an_unchanged_pending_folder(tmp_path, pair):
+    with _downloads(tmp_path) as owner:
+        diagnostics = PerformanceDiagnosticsCollector(lambda: True)
+        owner._Controller__context.performance_diagnostics = diagnostics
+        root = tmp_path / "one"
+        remote, stage, final = (root / side / "pending" for side in ("remote", "stage", "final"))
+        remote.mkdir()
+        stage.mkdir()
+        (remote / "leaf").write_bytes(b"data")
+        (stage / "leaf").write_bytes(b"da")
+        owner._Controller__local_scan_process.run_loop()
+        owner._Controller__remote_scan_process.run_loop()
+        owner.runtime_turn.run()
+        target = ModelFile.build_file_id("pending", "one")
+        peer = ModelFile.build_file_id("peer", pair)
+        assert owner.scans.reconciled("one")
+        assert not owner._Controller__model.get_file(target).complete_local_coverage
+        queued = _submit(owner, Controller.Command.Action.QUEUE, peer)
+        _drive(owner, lambda: queued)
+        assert queued == ["ok"]
+        pending = owner._pending_completions
+        pending.add(("pending", "one", None))
+        owner._Controller__lftp = Mock(spec=Lftp, last_status_poll_healthy=True)
+        state = owner._lftp_status
+
+        def healthy():
+            row = _status(1, pair, progress)
+            row.remote_path = str(tmp_path / pair / "remote" / "peer")
+            row.local_path = str(tmp_path / pair / "stage") + "/"
+            rows = [row]
+            raw = (peer, pair, row.remote_path, row.local_path, row.type, row.state, row.job_correlation)
+            state.accept_native(TransferPoll(rows, True, True, (raw,), True),
+                                owner._Controller__progress_publication_epoch, None)
+            return rows, True
+
+        def turn(reply):
+            state.refresh_at()
+            owner._get_lftp_status_snapshot = reply
+            owner.runtime_turn.run()
+            return diagnostics.snapshot()["counters"]
+
+        progress = 10
+        first = turn(healthy)
+        assert pending.authority_rebuilt(target)
+        assert first["model_rebuild_deferred_move_pending"] == 1
+        for progress in (20, 30, 40):
+            turn(lambda: state.begin_poll(asynchronous=True))
+            assert state.latest is None and target in pending and not final.exists()
+            current = turn(healthy)
+            assert owner.get_model_root_updates(pair, [peer])["records"][0]["transferred_size"] == progress
+            assert current["model_rebuild_deferred_move_pending"] == 1
+            assert current["model_update_choice_full"] == first["model_update_choice_full"]
+        assert current["model_update_choice_active"] > first["model_update_choice_active"]
+
+        turn(lambda: ([], False))
+        assert not pending.authority_rebuilt(target)
+        assert turn(healthy)["model_rebuild_deferred_move_pending"] == 2
+        state.expires_at = datetime.now() - timedelta(seconds=1)
+        state.healthy_lease = (state.expires_at, owner._Controller__progress_publication_epoch)
+        turn(lambda: state.begin_poll(asynchronous=True))
+        assert not pending.authority_rebuilt(target)
+        assert turn(healthy)["model_rebuild_deferred_move_pending"] == 3
+
+        shutil.copy2(remote / "leaf", stage / "leaf")
+        scanner = owner._Controller__local_scan_process
+        generation = scanner.root_scan_authority_snapshot("one")[2]
+        # A periodic pass may yield this pair briefly while an earlier
+        # result is consumed. Drive the scheduler until it revisits the leaf.
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            scanner.run_loop()
+            if scanner.root_scan_authority_snapshot("one")[2] > generation:
+                break
+            time.sleep(0.02)
+        assert scanner.root_scan_authority_snapshot("one")[2] > generation
+        turn(lambda: state.begin_poll(asynchronous=True))
+        assert target in pending and not final.exists()
+        turn(healthy)
+        _drive(owner, lambda: target not in pending and (final / "leaf").exists())
+        assert (final / "leaf").read_bytes() == b"data"

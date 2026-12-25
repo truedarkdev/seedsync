@@ -229,6 +229,14 @@ class LftpStatusState:
             return None
         return receipt
 
+    def refreshing_current(self, intake: LftpStatusIntake, epoch: int, current_epoch: int, now: datetime) -> bool:
+        """A routine refresh can preserve scheduling decisions, never authorize placement."""
+        return (
+            intake.source == "cached_inflight" and epoch == current_epoch
+            and not self.retry_active and self.expires_at is not None and now <= self.expires_at
+            and self.healthy_lease == (self.expires_at, epoch) and self.origin(epoch) is not None
+        )
+
     def known_rows(self, epoch: int) -> list[TransferStatus]:
         receipt = self.origin(epoch)
         if receipt is not None and receipt.unobserved:
