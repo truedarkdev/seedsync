@@ -61,6 +61,22 @@ class FolderPublication:
         scans = getattr(self.controller, "_Controller__progressive_local_scan_state", None)
         return scans if isinstance(scans, _ProgressiveScanAccumulator) else None
 
+    def moving_child(self, file_id: str) -> str | None:
+        """Bind the last complete folder to a live rename or its exact scan handoff."""
+        row = self.model.published_file(file_id)
+        if (row is None or not row.is_dir or row.path_pair_id is None or row.parent is not None
+                or not (row.state == ModelFile.State.DOWNLOADING
+                        or (row.state == ModelFile.State.DOWNLOADED and row.complete_local_coverage))
+                or row.explicitly_stopped or not row.remote_present
+                or getattr(getattr(self.controller, "_path_pair_refresh", None), "requested", False)):
+            return None
+        stopped = self.controller._Controller__is_explicitly_stopped
+        if stopped(row.name, row.path_pair_id):
+            return None
+        return self.controller.placement_continuity.native_child(row) or self.holds.moving_child(
+            row.path_pair_id, row.name, self.local_scans(), stopped,
+        )
+
     def retain(self, old: ModelFile, candidate: ModelFile,
                               remote: Optional[SystemFile], local: Optional[SystemFile]) -> bool:
         return self.holds.should_keep(

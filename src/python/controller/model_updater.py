@@ -653,7 +653,10 @@ class ModelUpdater:
         scans = _ensure_progressive_scan_state(self._controller, "local")
         if scans.session_token == session:
             scans.bind_completed_child(pair_id, root, token, child)
-        self.__final_folder_presentations.await_child_scan(pair_id, root, ChildScanWait(session, token, child, current), scans)
+        remote = self._controller._Controller__model_builder.get_remote_source_root(ModelFile.build_file_id(root, pair_id))
+        self.__final_folder_presentations.await_child_scan(
+            pair_id, root, ChildScanWait(session, token, child, current, remote=remote), scans,
+        )
 
     def confirm_local_delete(self, file_id: str, path_pair_id: Optional[str]) -> bool:
         """Fence one confirmed delete against the scanner's current session/work."""
@@ -2207,6 +2210,10 @@ class ModelUpdater:
         stage_timer.switch(DURATION_MODEL_UPDATE_BUILDER_SYNC)
         sources = adopt_sources(controller, model, model_builder, scan_wave, transfer, self.__local_addition_render)
         self._apply_worker_results(scan_wave, transfer, auxiliary)
+        if isinstance(model_builder, ModelBuilder):
+            scans = folders.local_scans()
+            handing_off = folders.holds or (scans is not None and scans.has_move_invalidations())
+            model_builder.sync_child_handoffs(folders.moving_child if handing_off else None)
 
         evidence = self._prepare_rebuild(scan_wave, transfer, pending_completion_ids, stage_timer)
         choice = select_render(folders, model_builder, scan_wave, transfer, sources, evidence, self.completion_trace)

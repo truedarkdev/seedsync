@@ -56,14 +56,17 @@ class PlacementContinuity:
                 and not self._stopped(file.full_path, pair_id))
 
     def native_current(self, file: ModelFile) -> bool:
+        return self.native_child(file) is not None
+
+    def native_child(self, file: ModelFile) -> str | None:
         pair_id = file.path_pair_id
         owner = self._native_children()
         scanner, scans = self._local_scan()
         if pair_id is None or owner is None or not isinstance(scanner, ScannerProcess) or scans is None:
-            return False
+            return None
         session = scanner.session_token
         if scans.session_token != session:
-            return False
+            return None
         now = monotonic()
         for attempt in owner.live_child_settlements(pair_id, file.name):
             fence, authority = attempt.fence, attempt.authority
@@ -71,8 +74,8 @@ class PlacementContinuity:
                     and fence.matches(scanner, session) and scans.has_pending_root_move(pair_id, file.name, fence.token)
                     and authority.scan_guard()
                     and not self._stopped(attempt.scope.child, pair_id)):
-                return True
-        return False
+                return attempt.scope.child
+        return None
 
     def take_root_ready(self, pair_id: str | None, file_id: str) -> bool:
         return self.copies is not None and self.copies.take_root_ready_signal(pair_id, file_id)

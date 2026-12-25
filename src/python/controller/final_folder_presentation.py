@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal, AbstractSet, Callable, Optional, Prot
 from model import ModelFile
 from system import SystemFile
 
+from .final_leaf_inventory import matches_portable_final_identity, resolve_scan_path
 from .placement_completion import FinalPublicationReceipt, MoveBinding, MovePublicationScope
 from .scan.authority import datetime_strictly_after
 
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     from .path_pair_runtime import PathPairRuntimePaths
     from .scan.final_visibility import FinalMoveVisibility
     from .scan.contract import LocalNamespace
+    from .scan.coverage import PartialInventory
 
 
 CurrentMoveBinding = Callable[[str, Optional[str]], Optional[MoveBinding]]
@@ -238,6 +240,8 @@ class LocalMoveScans(Protocol):
 
     def partial_move_generation(self, pair_id: str, root_name: str, move: tuple[int, datetime]) -> int | None: ...
 
+    def partial_inventory(self, pair_id: str) -> PartialInventory | None: ...
+
     def awaits_post_move_scan(self, pair_id: Optional[str], root_name: str, generation: int, token: int) -> bool: ...
 
     def has_root_move_invalidation(self, path_pair_id: Optional[str], root_name: str) -> bool: ...
@@ -274,6 +278,7 @@ class ChildScanWait:
     displayed: bool = False
     committed: tuple[int, datetime] | None = None
     adopting: int | None = None
+    remote: SystemFile | None = None
 
     def pending(self, pair_id: str, root: str, scans: LocalMoveScans) -> bool:
         if scans.session_token != self.session or not self.current():
@@ -287,6 +292,17 @@ class ChildScanWait:
         if self.committed is None:
             return False
         generation = scans.partial_move_generation(pair_id, root, self.committed)
+        # A denied sibling ends the traversal as failed. Its covered roots
+        # are adopted after rendering. Bridge only this exact Final receipt.
+        if generation is None and self.remote is not None and not scans.has_root_move_invalidation(pair_id, root):
+            survey = scans.partial_inventory(pair_id)
+            if (survey is not None and survey.token[0] == self.session and survey.token[1] > self.committed[0]
+                    and datetime_strictly_after(survey.started_at, self.committed[1]) is True):
+                proof = survey.observe(self.child)
+                leaf, _ = resolve_scan_path(self.remote, tuple(self.child.split("/")[1:]))
+                if (leaf is not None and proof is not None and proof.entry is not None
+                        and not proof.entry.status_sidecar_ready and matches_portable_final_identity(leaf, proof.entry)):
+                    generation = survey.token[1]
         if self.adopting is None:
             self.adopting = generation
         return generation is not None and self.adopting == generation
@@ -311,11 +327,15 @@ class FinalFolderPresentationHolds:
 
     def keep_moving(self, pair_id: str, root: str, scans: Optional[LocalMoveScans],
                     stopped: Callable[[str, str], bool]) -> bool:
+        return self.moving_child(pair_id, root, scans, stopped) is not None
+
+    def moving_child(self, pair_id: str, root: str, scans: Optional[LocalMoveScans],
+                     stopped: Callable[[str, str], bool]) -> str | None:
         wait = self.__pending_child(pair_id, root, scans)
         if wait is None or stopped(wait.child, pair_id):
-            return False
+            return None
         wait.displayed = True
-        return True
+        return wait.child
 
     def __pending_child(self, pair_id: str, root: str, scans: Optional[LocalMoveScans]) -> Optional[ChildScanWait]:
         wait = self.__children.get((pair_id, root))

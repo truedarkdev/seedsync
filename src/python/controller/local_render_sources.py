@@ -9,7 +9,7 @@ from model import ModelFile
 from system import SystemFile
 
 from .effective_local_source import (
-    RetainedSourceEvidence, SplitLeafObserver, SplitSourceEvidence,
+    EffectiveLocalSelection, RetainedSourceEvidence, SplitLeafObserver, SplitSourceEvidence,
     inspect_split_source_presence, merge_split_local_tree, prove_split_source, select_effective_local_source,
 )
 from .file_state_policy import has_authoritative_root_bytes, is_authoritative_local_file
@@ -20,7 +20,7 @@ from .mirror_final_credit import MirrorFinalCredit
 from .model_row_projection import completion_file_path
 from .root_render_plan import RootRenderPlan
 from .root_renderer import empty_staging_directory_tree
-from .staging_leaf_proof import portable_mtime_second, verified_complete_transfer_tree
+from .staging_leaf_proof import portable_mtime_second, verified_child_handoff, verified_complete_transfer_tree
 from .transfer_retention import StopSource
 
 
@@ -80,7 +80,7 @@ class LocalRenderSources:
     def __init__(
             self, local: LocalScanSources, remote_buckets: SourceBuckets, active: Mapping[str, SystemFile],
             statuses: Mapping[str, TransferStatus], *, unknown_pairs: Set[str | None], child_owned: Set[str],
-            is_stopped: StopSource, mirror_credit: MirrorFinalCredit,
+            is_stopped: StopSource, mirror_credit: MirrorFinalCredit, child_handoffs: Mapping[str, str],
     ) -> None:
         self.local = local
         self.remote_buckets = remote_buckets
@@ -88,6 +88,7 @@ class LocalRenderSources:
         self.statuses = statuses
         self.unknown_pairs = unknown_pairs
         self.child_owned = child_owned
+        self.child_handoffs = child_handoffs
         self.is_stopped = is_stopped
         self.mirror_credit = mirror_credit
 
@@ -221,6 +222,14 @@ class LocalRenderSources:
                 file_id, existing, remote, active_file, split, local_scan_authority, retain_final_for_model,
             ) if existing is not None and not split.requires_merge else RetainedSourceEvidence()
             choice = select_effective_local_source(split, retained)
+            # Active sees only Stage. A rename can remove the exact leaf still
+            # represented by Local before the next Final scan can adopt it.
+            moving = self.child_handoffs.get(file_id)
+            if (retain_final_for_model and moving and existing is not None and remote is not None
+                    and file_id not in self.statuses and file_id not in self.child_owned
+                    and not self.is_stopped(file_id, remote, existing, None)
+                    and verified_child_handoff(remote, existing, active_file, moving)):
+                choice = EffectiveLocalSelection("local", "child_move_handoff", True)
             if private_selection is not None and file_id == private_selection.get("root_id"):
                 private_selection["reason"] = choice.reason
             if selected_observations is not None:
@@ -233,7 +242,10 @@ class LocalRenderSources:
             elif choice.source == "active":
                 effective_local_files[file_id] = active_file
             elif completion_active_sources is not None and choice.retain_for_presentation_only:
-                completion_active_sources[file_id] = active_file
+                completion_active_sources[file_id] = (
+                    merge_split_local_tree(existing, active_file, remote)
+                    if split.requires_merge and existing is not None else active_file
+                )
         return effective_local_files
 
 

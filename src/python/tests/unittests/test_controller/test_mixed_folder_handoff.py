@@ -1,0 +1,222 @@
+"""Observe every published revision across mixed-folder and split-file placement."""
+
+import os
+import shutil
+import sys
+import time
+
+import pytest
+
+from controller import Controller
+from controller.model_query import render_model_records
+from controller.staging_leaf_proof import verified_child_handoff
+from lftp import LftpJobStatus
+from model import ModelFile, VersionOnlyModelListener
+from system import SystemFile
+from tests.unittests.test_controller.test_independent_download_updates import _submit
+from tests.unittests.test_controller.test_scan.test_partial_coverage import _controller, _denied
+
+
+def _observe(owner, key):
+    model = owner._Controller__model
+    model.start_download_snapshots()
+    versions = []
+
+    class Reader(VersionOnlyModelListener):
+        def model_version_published(self, scope_version, version, pair, file_id):
+            if pair == "one" and file_id == key:
+                snapshot = model.downloads
+                versions.append((version, snapshot.version, snapshot.lookup(pair, key)))
+
+    model.add_listener(Reader())
+    return versions
+
+
+def _record(owner, key):
+    row, = owner.get_model_root_updates("one", [key])["records"]
+    return row
+
+
+def _assert_terminal_versions(versions, children, size, local_only=0):
+    assert all(version == published and entry is not None for version, published, entry in versions)
+    records = [entry.record() for _, _, entry in versions]
+    render_model_records({"records": records})
+    first = next(i for i, current in enumerate(records) if current["view"]["status"] == "moving")
+    assert records[-1]["view"]["status"] == "downloaded"
+    for current in records[first:]:
+        assert current["view"]["status"] in ("moving", "downloaded")
+        assert current["child_count"] == children and current["complete_local_coverage"]
+        assert current["local_size"] == current["view"]["transferred"] == size + local_only
+        assert current["transferred_size"] == size and current["view"]["percent"] == 100
+
+
+def _queue(owner, scan, key, name, size, transferred):
+    backend = owner._Controller__lftp
+    scan()
+    assert not owner.scans.reconciled("one")
+    queued = _submit(owner, Controller.Command.Action.QUEUE, key)
+    for _ in range(3):
+        owner.process()
+        if queued:
+            break
+        scan()
+    assert queued == ["ok"] and backend.queue.call_count == 1
+    running = LftpJobStatus(1, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, name, "")
+    running.path_pair_id = "one"
+    running.total_transfer_state = LftpJobStatus.TransferState(
+        transferred, size, round(100 * transferred / size), 1, 1,
+    )
+    backend.status.return_value = [running]
+    owner._lftp_status.next_poll_at = None
+    owner.process()
+    assert _record(owner, key)["state"] == "downloading"
+
+
+def _retire(owner):
+    owner._Controller__lftp.status.return_value = []
+    owner._lftp_status.next_poll_at = None
+    owner.process()
+
+
+def _drive(owner, predicate):
+    deadline = time.monotonic() + 5
+    while not predicate() and time.monotonic() < deadline:
+        owner.process()
+        time.sleep(0.005)
+    assert predicate()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
+@pytest.mark.parametrize("event", ["unchanged", "missing", "short", "remote_replaced"])
+def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
+    with _controller(tmp_path, tmp_path / "final") as (owner, scan):
+        final = tmp_path / "final" / "one"
+        owner._Controller__explicit_staging_path_configured = True
+        stage = tmp_path / "one" / "stage"
+        remote = tmp_path / "one" / "remote"
+        for root in (final, stage, remote):
+            (root / "mixed").mkdir()
+        for index in range(85):
+            (final / "mixed" / f"local-{index}").write_bytes(b"x" * 28)
+        relative = "mixed/new.zip"
+        payload = remote / relative
+        with payload.open("wb") as stream:
+            stream.truncate(134217846)
+        os.utime(payload, ns=(1_700_000_000_000_000_000,) * 2)
+        # A newer Remote folder normally causes Active to supersede Local.
+        os.utime(final / "mixed", ns=(1_600_000_000_000_000_000,) * 2)
+        key = ModelFile.build_file_id("mixed", "one")
+        builder = owner._Controller__model_builder
+        versions = _observe(owner, key)
+        with _denied(final / "unrelated"):
+            _queue(owner, scan, key, "mixed", payload.stat().st_size, 8)
+            shutil.copy2(payload, stage / relative)
+            _retire(owner)
+            # Adopt the mixed Local tree before Active observes the rename.
+            owner._Controller__local_scan_process.run_loop()
+            _drive(owner, lambda: not (stage / relative).exists())
+            assert (final / relative).stat().st_size == 134217846
+            assert _record(owner, key)["view"]["status"] == "moving"
+            local = builder.get_local_source_root(key)
+            assert local.size == 134220226
+            owner._Controller__active_scan_process.run_loop()
+            owner.process()
+            # Presentation must never authorize a second physical move.
+            assert builder.get_local_source_root(key) is local
+            assert not builder.has_complete_local_coverage(key)
+            assert _record(owner, key)["view"]["status"] == "moving"
+            child = ModelFile.build_file_id(relative, "one")
+            _drive(owner, lambda: child in owner._final_moves.published)
+            for _ in range(3):
+                owner.process()
+            assert _record(owner, key)["view"]["status"] == "moving"
+            if event == "missing":
+                (final / relative).unlink()
+            elif event == "short":
+                (final / relative).write_bytes(b"short")
+            elif event == "remote_replaced":
+                with payload.open("r+b") as stream:
+                    stream.write(b"new")
+                os.utime(payload, ns=(1_750_000_000_000_000_000,) * 2)
+                owner._Controller__remote_scan_process.run_loop()
+                _drive(owner, lambda: not _record(owner, key)["complete_local_coverage"])
+                assert not _record(owner, key)["final_move_pending"]
+                return
+            for _ in range(4):
+                scan()
+                time.sleep(0.01)
+            assert owner._Controller__lftp.queue.call_count == 1
+            assert all((final / "mixed" / f"local-{index}").read_bytes() == b"x" * 28 for index in range(85))
+            row = _record(owner, key)
+            if event != "unchanged":
+                assert row["state"] == "default" and not row["complete_local_coverage"]
+                assert not row["final_move_pending"] and not row["final_move_active"]
+                assert "queue" in row["view"]["actions"]
+                return
+            _assert_terminal_versions(versions, 86, 134217846, 2380)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
+def test_split_folder_keeps_renamed_child_during_active_stage_scan(tmp_path):
+    with _controller(tmp_path, tmp_path / "final") as (owner, scan):
+        owner._Controller__explicit_staging_path_configured = True
+        final = tmp_path / "final" / "one" / "split"
+        stage = tmp_path / "one" / "stage" / "split"
+        remote = tmp_path / "one" / "remote" / "split"
+        for root in (final, stage, remote):
+            root.mkdir()
+        # One part is already in Final. The first rename removes 7/16 of
+        # the full size from Stage, followed by 1/16 and the last 5/16.
+        sizes = {"a": 7, "b": 3, "c": 1, "d": 5}
+        unit = 64 * 1024
+        total = sum(sizes.values()) * unit
+        for leaf, size in sizes.items():
+            (remote / leaf).write_bytes(leaf.encode() * (size * unit))
+            os.utime(remote / leaf, ns=(1_700_000_000_000_000_000,) * 2)
+        shutil.copy2(remote / "b", final / "b")
+        key = ModelFile.build_file_id("split", "one")
+        versions = _observe(owner, key)
+        with _denied(final.parent / "unrelated"):
+            _queue(owner, scan, key, "split", total, total * 63 // 64)
+            assert _record(owner, key)["view"]["percent"] == 98
+            for name in ("a", "c", "d"):
+                shutil.copy2(remote / name, stage / name)
+            _retire(owner)
+            scan()
+            for name in ("a", "c", "d"):
+                _drive(owner, lambda: not (stage / name).exists())
+                assert (final / name).read_bytes() == (remote / name).read_bytes()
+                owner._Controller__active_scan_process.run_loop()
+                owner.process()
+                child = ModelFile.build_file_id("split/" + name, "one")
+                _drive(owner, lambda: child in owner._final_moves.published)
+                for _ in range(3):
+                    owner.process()
+                assert _record(owner, key)["local_size"] == total
+                scan()
+                for _ in range(3):
+                    owner.process()
+            _drive(owner, lambda: _record(owner, key)["view"]["status"] == "downloaded")
+            assert owner._Controller__lftp.queue.call_count == 1
+            assert not stage.exists() or not list(stage.iterdir())
+            _assert_terminal_versions(versions, 4, total)
+
+
+@pytest.mark.parametrize("risk", ["match", "wrong_move", "short", "sidecar", "extra", "missing", "collision"])
+def test_handoff_requires_exact_stage_remainder(risk):
+    def tree(names, staged, size=3):
+        root = SystemFile("folder", size * len(names), True, is_staging=staged)
+        for name in names:
+            root.add_child(SystemFile(name, size, False, is_staging=staged, mtime_ns=1_700_000_000_000_000_000))
+        return root
+
+    remote, local = tree("ab", False), tree("ab", True)
+    active = tree({"extra": "bc", "missing": ""}.get(risk, "b"), True)
+    if risk == "short":
+        active = tree("b", True, size=2)
+    if risk == "sidecar":
+        active.children[0].status_sidecar_ready = True
+    if risk == "collision":
+        active.children[0].has_staging_collision = True
+    child = "folder/b" if risk == "wrong_move" else "folder/a"
+    assert verified_child_handoff(remote, local, active, child) == (risk == "match")

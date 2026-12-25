@@ -183,6 +183,7 @@ class ModelBuilder:
         # Verified current-process final publications, used only for rendering
         # while local scan authority catches up; never used by move proofs.
         self.__transient_final_sources: dict[str, SystemFile] = {}
+        self.__child_handoffs: dict[str, str] = {}
         # This is derived while authoritative local source trees are replaced.
         # It deliberately never participates in model rendering or tree
         # traversal on the web-summary path.
@@ -1336,6 +1337,7 @@ class ModelBuilder:
             self.__local_sources, self.__remote_files_by_pair, self.__active_sources.roots, self.__lftp_statuses,
             unknown_pairs=self.__lifecycle.unknown_pairs, child_owned=self.__current_child_directories,
             is_stopped=self.__is_stopped_file, mirror_credit=self.__mirror_final_credit,
+            child_handoffs=self.__child_handoffs,
         ).select(input_witness, local_scan_authority=local_scan_authority, private_selection=private_selection,
                  retain_final_for_model=retain_final_for_model, only_file_id=only_file_id,
                  completion_active_sources=completion_active_sources, root_plan=root_plan)
@@ -1386,6 +1388,19 @@ class ModelBuilder:
         )
         if changed:
             partial.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=changed)
+
+    def sync_child_handoffs(self, moving_child: Callable[[str], str | None] | None) -> None:
+        """Snapshot controller ownership before any partial or off-thread render."""
+        if moving_child is None and not self.__child_handoffs:
+            return
+        current = {} if moving_child is None else {
+            key: path for key, active in self.__active_sources.roots.items()
+            if active.is_dir and (path := moving_child(key)) is not None
+        }
+        if self.__child_handoffs != current:
+            affected = self.__child_handoffs.keys() | current.keys()
+            self.__child_handoffs = current
+            self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_EXPLICIT, affected_file_ids=affected)
 
     def set_transient_final_sources(self, sources: dict[str, SystemFile]) -> None:
         if self.__transient_final_sources == sources:
@@ -1593,6 +1608,7 @@ class ModelBuilder:
         partial = ModelBuilder(publish_rendered_roots=self.__publish_rendered_roots)
         partial.__current_child_ownership = set(self.__current_child_ownership)
         partial.__current_child_directories = set(self.__current_child_directories)
+        partial.__child_handoffs = self.__child_handoffs
         partial.logger = self.logger
         partial.__archive_trace.logger = self.__archive_trace.logger
         partial.__render_trace = self.__render_trace.fork(partial.logger)
@@ -2790,6 +2806,7 @@ class ModelBuilder:
         self.__invalidations.missing_status_match = None
         self.__local_sources.clear()
         self.__transient_final_sources.clear()
+        self.__child_handoffs = {}
         self.__local_inventory.clear()
         self.__active_sources.roots.clear()
         self.__remote_files_by_pair.clear()

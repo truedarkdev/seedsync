@@ -218,6 +218,37 @@ def verified_complete_transfer_tree(
     return tuple(eligible_paths)
 
 
+def verified_child_handoff(remote: SystemFile, local: SystemFile, active: SystemFile, child: str) -> bool:
+    """Active must contain precisely the remaining Stage leaves of a proven Local union."""
+    if not child.startswith(remote.name + "/") or not active.is_dir:
+        return False
+    moving = child[len(remote.name) + 1:]
+    paths = verified_complete_transfer_tree(remote, local, collect_staging_paths=True)
+    if paths is None or moving not in paths:
+        return False
+    remaining = set(paths)
+    remaining.remove(moving)
+
+    def visit(source: SystemFile, stage: SystemFile, path: str) -> bool:
+        if (not _same_exact_name(source, stage) or source.is_dir != stage.is_dir
+                or stage.scan_incomplete or not stage.is_staging or stage.has_staging_collision
+                or stage.status_sidecar_ready):
+            return False
+        if not source.is_dir:
+            if path not in remaining or not matches_staging_leaf_metadata(source, stage):
+                return False
+            remaining.remove(path)
+            return True
+        children = children_by_identity(source)
+        for name, leaf in children_by_identity(stage).items():
+            match = children.get(name)
+            if leaf is None or match is None or not visit(match, leaf, f"{path}/{name}" if path else name):
+                return False
+        return True
+
+    return visit(remote, active, "") and not remaining
+
+
 def verified_staging_collision_identity(
         remote_root: SystemFile | None, effective_root: SystemFile | None, active_root: SystemFile | None,
         *, claimed_paths: tuple[str, ...] | None = None, retired_original: bool = False,
