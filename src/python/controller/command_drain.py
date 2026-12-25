@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from .folder_write_lifecycle import FolderWrites
     from .pair_work import PairWork
     from .queue_dispatch_registry import QueueDispatchRegistry
+    from .queue_resets import QueueResets
     from .queue_retry import DeferredQueueRetries, JoinedQueueHandoff
     from .queue_retry_scheduler import QueueRetryScheduler
     from .retry_move import RetryMoveCoordinator
@@ -71,6 +72,7 @@ class CommandDrain(Generic[_FolderLaunch]):
     placement_busy: Callable[[Command, ModelFile], bool]
     collision_overlaps: Callable[[str, str | None], bool]
     folder_writes: FolderWrites[_FolderLaunch, Command] | None = None
+    resets: QueueResets | None = None
     file_ids: set[str] = field(default_factory=set, init=False)
     deferred: list[Command] = field(default_factory=list, init=False)
     stopped: set[str] = field(default_factory=set, init=False)
@@ -78,6 +80,10 @@ class CommandDrain(Generic[_FolderLaunch]):
     _target: tuple[str, int | None, ModelFile | None] = field(default=("", None, None), init=False)
 
     def claim(self, command: Command) -> bool:
+        if self.resets is not None and self.resets.pending and (file := self.resolve_target()) is not None:
+            if self.resets.overlaps(file.full_path, file.path_pair_id):
+                self.deferred.append(command)
+                return False
         if self.folder_writes and (file := self.resolve_target()) is not None:
             root = ModelFile.build_file_id(file.full_path.split("/", 1)[0], file.path_pair_id)
             if self.folder_writes.park(root, command, stop=command.action is Command.Action.STOP):
@@ -298,6 +304,8 @@ class CommandDrain(Generic[_FolderLaunch]):
         if not (self.file_ids or self.deferred or self._deletes):
             return
         parked = self.starts.file_ids() | set(self.folder_writes or ())
+        if self.resets is not None:
+            parked.update(self.resets.pending)
         if self.deferred or self._deletes or self.admissions.has_waiters():
             self._finish_deletes(parked)
         self.work.dispatching.difference_update(self.file_ids - parked)

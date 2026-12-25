@@ -457,6 +457,85 @@ def test_completed_folder_write_cannot_erase_a_successor(tmp_path, change):
         assert saved.stopped_file_names == persist.stopped_file_names == ({key} if change.endswith("stop") else set())
 
 
+def test_reset_snapshot_survives_a_peer_settlement(tmp_path):
+    from controller.queue_resets import JournalReset, QueueResets
+    from controller.placement_commands import ScopedOwnerOverlap
+
+    active, stop, reading, release = Event(), Event(), Event(), Event()
+    owner = QueueResets(lambda: None)
+    first, peer = (ModelFile.build_file_id(item, "one") for item in ("first", "peer"))
+    outcomes = []
+    compare = ScopedOwnerOverlap.__call__
+
+    def held(check, current):
+        if check.key == first:
+            active.set()
+            assert stop.wait(4)
+
+    def pause(scope, key):
+        if key == first:
+            reading.set()
+            assert release.wait(4)
+        return compare(scope, key)
+
+    try:
+        with patch.object(JournalReset, "run", held), ThreadPoolExecutor(1) as reader:
+            for name, key in (("first", first), ("peer", peer)):
+                owner.submit(JournalReset((str(tmp_path), str(tmp_path)), None, None, name, key),
+                             lambda: True, outcomes.append)
+            assert active.wait(1)
+            owner.pending[peer].future.result(timeout=2)
+            with patch.object(ScopedOwnerOverlap, "__call__", pause):
+                snapshot = reader.submit(owner.overlaps, "peer", "one")
+                try:
+                    assert reading.wait(1)
+                    owner.settle()
+                    assert list(owner.pending) == [first] and outcomes == [True]
+                finally:
+                    release.set()
+                assert snapshot.result(timeout=1)
+            assert not owner.overlaps("peer", "one")
+            assert owner.overlaps("first/child", "one") and not owner.overlaps("first", "two")
+    finally:
+        stop.set()
+        owner.close()
+
+
+def test_superseded_reset_cannot_publish_a_newer_queues_epoch_or_clear_its_stop(tmp_path):
+    from controller.queue_admission import QUEUE_ADMISSION_CHANGED
+    from controller.queue_resets import JournalReset, QueueResets
+
+    entered, release = Event(), Event()
+
+    def held(check, current):
+        entered.set()
+        assert release.wait(3)
+
+    with _downloads(tmp_path) as controller:
+        key = ModelFile.build_file_id("peer", "one")
+        resets = controller._queue_resets = QueueResets(controller.wake_process)
+        persist = controller._Controller__persist
+        try:
+            with patch.object(JournalReset, "run", held):
+                result = _submit(controller, Controller.Command.Action.QUEUE, key)
+                _drive(controller, entered.is_set)
+                assert not result and key in resets.pending
+                controller._Controller__pending_queues.next_sequence(key)
+                controller.transfer_lifecycle.advance(key)
+                current = controller.transfer_lifecycle.epoch(key)
+                persist.stopped_file_names.add(key)
+                persist.final_move_succeeded_file_names.add(key)
+                release.set()
+                resets.pending[key].future.result(timeout=1)
+                resets.settle()
+                assert result == [(QUEUE_ADMISSION_CHANGED.message, QUEUE_ADMISSION_CHANGED.status)]
+                assert key in persist.stopped_file_names and key in persist.final_move_succeeded_file_names
+                assert controller.transfer_lifecycle.epoch(key) == current
+        finally:
+            release.set()
+            resets.close()
+
+
 def test_foreign_folder_proof_cannot_authorize_a_replaced_queue(tmp_path):
     from controller.controller_persist import FolderIntentWrite
     from controller.folder_commands import FolderWriteAuthority

@@ -411,6 +411,9 @@ class CandidateMoves:
     def run(self,
             file: ModelFile, route: CompletionRoute, trace_completion_gate: bool = False, *, quiet: bool = False,
     ) -> None:
+        resets = getattr(self.controller, "_queue_resets", None)
+        if resets is not None and resets.overlaps(file.full_path, file.path_pair_id):
+            return
         if self.pending.join is not None and file.file_id == self.pending.file_id:
             self.pending.join["move_visited"] = True
         existing_final, current = self._existing_final(file, quiet)

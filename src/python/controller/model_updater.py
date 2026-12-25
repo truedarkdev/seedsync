@@ -2142,9 +2142,11 @@ class ModelUpdater:
             # Do not let a new leaf move invalidate a saved folder's proof
             # while the Queue is being verified. Other roots remain eligible.
             owns = getattr(controller, "startup_owns_child", None)
+            resets = getattr(controller, "_queue_resets", None)
             if callable(owns):
                 for child in candidates.rows:
-                    if owns(child.path_pair_id, child.root_name) is True:
+                    if (owns(child.path_pair_id, child.root_name) is True or
+                            (resets is not None and resets.overlaps(child.child_name, child.path_pair_id))):
                         candidates.active.add(child.file_id)
             child_trace.discovery(candidates.reason, candidates.observed, len(candidates.file_ids), omitted)
             proof = getattr(controller, "_child_placement_source_proof", None)

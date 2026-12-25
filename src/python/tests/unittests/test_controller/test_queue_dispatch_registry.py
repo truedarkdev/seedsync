@@ -41,6 +41,21 @@ def test_exit_order_does_not_change_ownership_of_a_pending_dispatch(stale_first)
     assert registry[peer] is other
 
 
+@pytest.mark.parametrize("pair", ["one", "two"])
+def test_running_peer_settles_without_consuming_the_launch_awaiting_reset(pair):
+    registry = QueueDispatchRegistry()
+    key, dispatch = _admit(registry, "one")
+    other, peer = _admit(registry, pair, "other")
+    dispatch.awaiting_journal = True
+    running = QueueStatusPoll.capture([_status(job, LftpJobStatus.State.RUNNING) for job in (dispatch, peer)], None)
+    observed = list(registry.reconcile_status(running, (), set()))
+    assert [row.disposition for row in observed] == [QueueDisposition.RUNNING] * 2
+    assert other not in registry and registry.get(key) is dispatch
+    dispatch.awaiting_journal = False
+    settled, = registry.reconcile_status(running, (), set())
+    assert settled.dispatch is dispatch and not registry
+
+
 def test_empty_queue_poll_requests_local_evidence_only_for_submitted_pairs():
     registry = QueueDispatchRegistry()
     for pair, name in (("a", "one"), ("a", "two"), ("b", "one"), ("c", "parked")):

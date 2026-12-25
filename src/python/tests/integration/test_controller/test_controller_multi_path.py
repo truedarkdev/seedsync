@@ -1967,6 +1967,145 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_held_folder_retirement_allows_cross_pair_queue_and_progress(self):
         self._exercise_independent_folder_completion(same_pair=False, hold_retirement=True)
 
+    def test_queue_journal_reset_allows_same_pair_progress_and_orders_stop(self):
+        self._exercise_held_queue_journal(same_pair=True)
+
+    def test_queue_journal_reset_allows_cross_pair_progress_and_orders_stop(self):
+        self._exercise_held_queue_journal(same_pair=False)
+
+    def test_submitted_folder_survives_reset_error_without_duplicate_dispatch(self):
+        self._exercise_failed_queue_reset(stop=False)
+
+    def test_submitted_folder_can_stop_and_restart_after_a_reset_error(self):
+        self._exercise_failed_queue_reset(stop=True)
+
+    def _exercise_failed_queue_reset(self, *, stop):
+        from controller import retirement_journal
+
+        pair, name = self.movies_pair_id, "restart"
+        selected = ModelFile.build_file_id(name, pair)
+        payload = b"abc" * (1024 * 1024)
+        Path(self.remote_movies, name).mkdir()
+        Path(self.remote_movies, name, "payload.bin").write_bytes(payload)
+        self._allow_group_access(self.remote_movies)
+        self.context.config.lftp.rate_limit = 1024 * 1024
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.to_file(os.path.join(self.work_dir, "settings.cfg"))
+        path = str(Path(self.work_dir, "controller.json"))
+        persist = self.controller_persist
+        persist.stopped_file_names.add(selected)
+        persist.to_file(path)
+        self.controller = owner = Controller(self.context, persist, controller_persist_path=path)
+        owner.start()
+        self._process_until(lambda: owner.scans.reconciled(pair), "Queue scope did not reconcile")
+        app = self._authenticated_delete_app()
+        submit = owner._Controller__submit_lftp_operation
+        submissions, resets = [], []
+        epoch = owner.transfer_lifecycle.epoch(selected)
+        original = retirement_journal.reset_settled
+
+        def observe(operation, run, file_id=None, *args, **kwargs):
+            accepted = submit(operation, run, file_id, *args, **kwargs)
+            if file_id == selected and accepted:
+                submissions.append(operation)
+            return accepted
+
+        def fault(marker, *args, **kwargs):
+            if Path(marker).name == retirement_journal.marker_name(selected) and submissions == ["queue"]:
+                resets.append(marker)
+                raise OSError("injected post-submission journal error")
+            return original(marker, *args, **kwargs)
+
+        def action(verb):
+            query = urlencode({"file_id": selected, "path_pair_id": pair})
+            request = pool.submit(app.post, f"/server/command/{verb}/{name}?{query}", expect_errors=True)
+            self._process_until(request.done, "Queue or Stop did not return")
+            return request.result().status_int
+
+        with patch.object(retirement_journal, "reset_settled", fault), \
+                patch.object(owner, "_Controller__submit_lftp_operation", observe), ThreadPoolExecutor(1) as pool:
+            response = action("queue")
+            self.assertTrue(resets)
+            self._process_until(lambda: (owner._Controller__model.published_file(selected).transferred_size or 0) > 0,
+                                "The submitted transfer did not progress")
+            saved = ControllerPersist.from_file(path)
+            self.assertEqual((200, epoch + 1, True, False), (
+                response, owner.transfer_lifecycle.epoch(selected), selected in saved.folder_resume_intents,
+                selected in saved.stopped_file_names))
+            self.assertEqual(200, action("queue"))
+            self.assertEqual(["queue"], submissions)
+            if stop:
+                self.assertEqual(200, action("stop"))
+                saved = ControllerPersist.from_file(path)
+                self.assertIn(selected, saved.stopped_file_names)
+                self.assertNotIn(selected, saved.folder_resume_intents)
+                self.assertEqual(200, action("queue"))
+                self.assertEqual(["queue", "stop", "queue"], submissions)
+            final = Path(self.local_movies, name, "payload.bin")
+            self._process_until(lambda: final.is_file() and selected not in persist.folder_resume_intents,
+                                "The selected transfer did not reach Final and retire its saved identity")
+        self.assertEqual(payload, final.read_bytes())
+        self.assertFalse(Path(owner._placement_paths.stage(pair), name, "payload.bin").exists())
+        self.assertNotIn(selected, ControllerPersist.from_file(path).folder_resume_intents)
+
+    def _exercise_held_queue_journal(self, *, same_pair):
+        from controller import retirement_journal
+        from types import SimpleNamespace
+
+        selected = self.movies_pair_id
+        peer = selected if same_pair else self.tv_pair_id
+        root = self.remote_movies if same_pair else self.remote_tv
+        key = ModelFile.build_file_id("selected.bin", selected)
+        other = ModelFile.build_file_id("other", peer)
+        Path(root, "other").mkdir()
+        for directory, name in ((self.remote_movies, "selected.bin"), (root, "other/payload.bin")):
+            Path(directory, name).write_bytes(b"x" * (4 * 1024 * 1024))
+            self._allow_group_access(directory)
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self.context.config.lftp.num_max_parallel_downloads = 2
+        self.context.config.lftp.num_max_connections_per_root_file = 1
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.to_file(os.path.join(self.work_dir, "settings.cfg"))
+        self._start_controller()
+        owner = self.controller
+        self._process_until(lambda: all(owner.scans.reconciled(pair) for pair in {selected, peer}),
+                            "Queue sources did not reconcile")
+        entered, release = Event(), Event()
+        read = retirement_journal.read
+        replies = []
+        prior = owner.transfer_lifecycle.epoch(key)
+
+        def held(path):
+            if Path(path).name == retirement_journal.marker_name(key) and not entered.is_set():
+                entered.set()
+                self.assertTrue(release.wait(5), "Queue journal reset blocked its own controller")
+            return read(path)
+
+        def submit(action, target):
+            command = Controller.Command(action, target)
+            command.add_callback(SimpleNamespace(
+                on_success=lambda: replies.append((target, action)),
+                on_failure=lambda *args: replies.append((target, action, args))))
+            owner.queue_command(command)
+
+        queue, stop = Controller.Command.Action.QUEUE, Controller.Command.Action.STOP
+        with patch.object(retirement_journal, "read", held):
+            try:
+                submit(queue, key)
+                self._process_until(entered.is_set, "Selected reset was not reached")
+                submit(stop, key)
+                submit(queue, other)
+                self._process_until(lambda: (owner._Controller__model.published_file(other).transferred_size or 0) > 0,
+                                    "Peer could not start while the selected reset was held")
+                self.assertEqual([(other, queue)], replies)
+                self.assertEqual(prior, owner.transfer_lifecycle.epoch(key))
+                self.assertTrue(owner._pending_queue_attempts()[key].awaiting_journal)
+            finally:
+                release.set()
+            self._process_until(lambda: len(replies) == 3, "Selected Queue and Stop did not settle")
+        self.assertEqual([(other, queue), (key, queue), (key, stop)], replies)
+        self.assertGreater(owner.transfer_lifecycle.epoch(key), prior)
+
     def test_large_split_folder_finishes_during_same_pair_transfers(self):
         self._exercise_independent_folder_completion(same_pair=True, hold_stat=True, retained=2048)
 

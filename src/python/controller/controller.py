@@ -60,7 +60,7 @@ from .placement_commands import (
 from .placement_observation import _MoveMutationTracker as _MoveMutationTracker
 from .stage_execution import StageCollision, StageExecution, StageReports, StageScans
 from .queue_admission import (
-    ChildQueueGuard, QueueGuard, QueuePublication,
+    ChildQueueGuard, QueueGuard, QueuePublication, QUEUE_ADMISSION_CHANGED,
     QueueStagingAuthority as _QueueStagingAuthority, freeze_staging_queue, StagingPlan,
     StagingQueueGuard,
 )
@@ -191,6 +191,7 @@ from .folder_commands import (
     _AcceptedGuardedFolderQueue, _FolderWriteCommand,
 )
 from .folder_write_lifecycle import FolderWrites
+from .queue_resets import JournalReset, QueueResets
 from .model_summary import model_record_visible_state
 from .delete.auto_purge import AutoPurgeCandidates
 from system import SystemFile
@@ -420,6 +421,7 @@ class Controller:
         self.__bind_runtime_schedule()
         self._collisions = CollisionWork(self.wake_process, self.logger)
         self._auxiliary = AuxiliaryCommands()
+        self._queue_resets = QueueResets(self.wake_process)
         self.__folder_writes = FolderWrites[_FolderWriteCommand, Controller.Command](persist, self.wake_process, self.logger)
         self.__command_processes = CommandProcesses(self.wake_process, self._MAX_CONCURRENT_COMMAND_PROCESSES)
         self.__lftp_owner = LftpOperationOwner(lambda: self.wake_process())
@@ -734,24 +736,73 @@ class Controller:
 
     def __publish_accepted_queue(
             self, publication: QueuePublication, operation_sequence: int | None = None,
+            *, after: Callable[[], bool] | None = None,
     ) -> bool:
         target = getattr(self, "_Controller__persist_controller_path", None)
         save_restart = publication.publish(
-            operation_sequence, persist=self.__persist, builder=self.__model_builder, epochs=self.transfer_lifecycle.epochs,
-            starts=self.download_starts, status=self._lftp_status, visibility=self._final_moves,
+            operation_sequence, persist=self.__persist, builder=self.__model_builder,
+            starts=self.download_starts, status=self._lftp_status,
             max_failures=self.__MAX_MOVE_FAILURES, asynchronous=self.__uses_async_lftp_owner, context=self.__context,
-            logger=self.logger, trace=self.queue_events.trace(), flow=self.events.flow,
-            writer=None if target else getattr(self, "_Controller__persist_controller_state", None),
-            clear_move_retry=self._clear_move_retry_state,
-            consume_completion=self._command_completions().consume, reset_retirement=lambda name, pair: self._retirement_journals.reset(name, pair),
-            advance=lambda file: self.transfer_lifecycle.advance(file.file_id, queued_file=file),
-            publish_visibility=self.final_publication.sync_markers,
+            logger=self.logger, writer=None if target else getattr(self, "_Controller__persist_controller_state", None),
+            clear_move_retry=self._clear_move_retry_state, consume_completion=self._command_completions().consume,
         )
-        if target and save_restart:
-            if self._folder_write_scheduling().save_restart(publication, self.__persist, self.transfer_lifecycle.epochs):
+
+        def finish() -> bool:
+            if publication.new_lifecycle:
+                publication.finish_lifecycle(
+                    operation_sequence, persist=self.__persist, epochs=self.transfer_lifecycle.epochs,
+                    visibility=self._final_moves, trace=self.queue_events.trace(), flow=self.events.flow,
+                    advance=lambda file: self.transfer_lifecycle.advance(file.file_id, queued_file=file),
+                    publish_visibility=self.final_publication.sync_markers,
+                )
+            if after is not None and after():
                 return True
-            self.logger.warning("Could not save folder restart after clearing Stop markers")
-        return False
+            if target and save_restart:
+                if self._folder_write_scheduling().save_restart(publication, self.__persist, self.transfer_lifecycle.epochs):
+                    return True
+                self.logger.warning("Could not save folder restart after clearing Stop markers")
+            return False
+
+        if not publication.new_lifecycle:
+            return finish()
+        file = publication.file
+        resets = getattr(self, "_queue_resets", None)
+        if resets is None:
+            self._retirement_journals.reset(file.full_path, file.path_pair_id)
+            return finish()
+        check = JournalReset.capture(self._placement_paths, file)
+        if check is None:
+            return finish()
+        key = check.key
+        epoch = self.transfer_lifecycle.epoch(key)
+        generation = self._path_pair_refresh.generation
+        pending = self.__pending_queues.get(key)
+        if pending is not None and pending.operation_sequence == operation_sequence:
+            pending.awaiting_journal = True
+
+        def current() -> bool:
+            return (self.transfer_lifecycle.epoch(key) == epoch and self._path_pair_refresh.generation == generation
+                    and self.__pending_queues.sequence(key) == operation_sequence)
+
+        def complete(success: bool) -> None:
+            self._pair_work.dispatching.discard(key)
+            if pending is not None and pending.operation_sequence == operation_sequence:
+                pending.awaiting_journal = False
+            if not success:
+                # The backend already owns this job. A failed reset leaves
+                # the journal subject to ordinary guarded placement checks.
+                self.logger.warning("Queue journal reset failed or was superseded")
+            if not current():
+                self._queue_replies().deliver(
+                    CommandReply(QUEUE_ADMISSION_CHANGED.message, QUEUE_ADMISSION_CHANGED.status), publication.command)
+            elif not finish():
+                mode = "lftp_queue" if after is None else None
+                self._queue_replies().accepted(publication.command, file, mode, stopped_marked=publication.stopped_marked)
+            self.__model_builder.request_rebuild()
+
+        self._pair_work.dispatching.add(key)
+        resets.submit(check, current, complete)
+        return True
 
     def __rollback_queue_dispatch(
             self, file_id: str, attempt: PendingQueueDispatch, *,
@@ -842,6 +893,13 @@ class Controller:
     def __publish_lftp_guarded_queue(
             self, operation: _LftpOperation, dispatch: PendingQueueDispatch, guarded: QueueGuard,
     ) -> None:
+        if not self.__publish_accepted_queue(
+                guarded, operation.operation_sequence, after=partial(self.__finish_guarded_queue, operation, dispatch, guarded)):
+            self._queue_replies().accepted(guarded.command, guarded.file)
+
+    def __finish_guarded_queue(
+            self, operation: _LftpOperation, dispatch: PendingQueueDispatch, guarded: QueueGuard,
+    ) -> bool:
         file_id = operation.file_id
         assert file_id is not None
         saving = False
@@ -860,11 +918,9 @@ class Controller:
                                         source.name, guarded.plan.leaves),
                     )
                 dispatch.folder_resume_intent = None
-        saving = self.__publish_accepted_queue(guarded, operation.operation_sequence) or saving
         if isinstance(guarded, ChildQueueGuard):
             Controller.__retain_lftp_child_resume(self, file_id, dispatch)
-        if not saving:
-            self._queue_replies().accepted(guarded.command, guarded.file)
+        return saving
 
     def __queue_callback_failed(self) -> None:
         self.logger.warning("Queue callback failed", exc_info=True)
@@ -1250,7 +1306,8 @@ class Controller:
 
     def __has_pending_folder_write_admission(self) -> bool:
         writes = getattr(self, "_Controller__folder_writes", None)
-        return writes is not None and writes.has_admission()
+        resets = getattr(self, "_queue_resets", None)
+        return (writes is not None and writes.has_admission()) or bool(resets and resets.pending)
 
 
     @cached_property
@@ -1363,7 +1420,7 @@ class Controller:
             ),
             PendingRuntimeCommands(
                 self.__command_processes, lambda: self.__command_flow_lock, lambda operation: self._delete_execution().rollback_stop(operation),
-                lambda: self._folder_command_writes().close(), lambda: self._delete_execution().cancel_proofs(),
+                self.__close_queued_writes, lambda: self._delete_execution().cancel_proofs(),
                 lambda: self.__retry_moves, lambda: self._move_attempts, lambda: self.__command_queue,
                 lambda: self._auxiliary.starts.take_all(self._pair_work.dispatching),
                 lambda: self.__native_children.take_directory_commands(),
@@ -1930,6 +1987,12 @@ class Controller:
         staging_roots = self.__path_pair_staging_paths or {None: self.__staging_path}
         return staging_roots.get(pair_id)
 
+    def __close_queued_writes(self) -> None:
+        resets = getattr(self, "_queue_resets", None)
+        if resets is not None:
+            resets.close()
+        self._folder_command_writes().close()
+
     def startup_owns_child(self, pair_id: Optional[str], root: str) -> bool:
         if self.__pending_queues.submitting_saved_folder(
                 ModelFile.build_file_id(root, pair_id), self.__lftp_owner.operations()):
@@ -2129,12 +2192,15 @@ class Controller:
     def __process_commands(self, terminal_deliveries: list[Callable[[], None]] | None = None):
         """Complete the current drain before resolving foreign ownership requests."""
         with terminal_replies(self.logger, terminal_deliveries) as deliveries:
+            resets = getattr(self, "_queue_resets", None)
+            if resets is not None:
+                resets.settle()
             drain = CommandDrain(self.__command_queue, self.__command_flow_lock,
                                  self.__command_processes.admissions, self._auxiliary.starts,
                                  self.command_targets.resolve, lambda: self.__model.structure_generation,
                                  self._pair_work, self._collisions,
                                  self.native_recovery.blocks_command, self._has_active_collision_comparison,
-                                 getattr(self, "_Controller__folder_writes", None))
+                                 getattr(self, "_Controller__folder_writes", None), resets=resets)
             retry = self.__retry_moves
             writes = self._folder_command_writes()
             census_current = self._retry_execution().census_current

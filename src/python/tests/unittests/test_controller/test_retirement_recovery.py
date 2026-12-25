@@ -19,6 +19,8 @@ from controller import directory_merge, placement_publication, stage_publication
 from controller import retirement_journal
 from controller import Controller, ControllerPersist
 from controller.placement_paths import RetirementJournals
+from controller.queue_resets import JournalReset, QueueResets
+from model import ModelFile
 from tests.unittests.test_controller import test_controller as controller_tests
 
 
@@ -149,6 +151,47 @@ class TestRetirementRecovery(unittest.TestCase):
             self.controller._retirement_journals.reset("item", None)
             self.assertFalse(journal.exists())
             self.assertEqual(b"new operation", (source / "new").read_bytes())
+
+    def test_queue_reset_joins_shutdown_without_consuming_a_replaced_or_revoked_marker(self):
+        for change in ("none", "replaced", "revoked"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as root:
+                source, destination = self.configure(root)
+                journal, _, claim = self.interrupt(source, destination)
+                (claim / ".busy").unlink()
+                self.assertEqual(Controller.MoveFromStagingResult.COMPLETED,
+                                 self.controller._Controller__move_from_staging("item"))
+                source.mkdir()
+                (source / "new").write_bytes(b"replacement")
+                owner = QueueResets(lambda: None)
+                started, release = Event(), Event()
+                outcome = []
+                original = retirement_journal.read
+
+                def hold(path):
+                    record = original(path)
+                    self.assertEqual("settled", record["phase"])
+                    started.set()
+                    self.assertTrue(release.wait(3))
+                    return record
+
+                check = JournalReset.capture(self.controller._placement_paths, ModelFile("item", True))
+                with patch.object(retirement_journal, "read", hold):
+                    try:
+                        owner.submit(check, lambda: change != "revoked", outcome.append)
+                        self.assertTrue(started.wait(1))
+                        if change == "replaced":
+                            other = journal.with_suffix(".other")
+                            other.write_bytes(journal.read_bytes())
+                            other.replace(journal)
+                        self.assertTrue(owner.overlaps("ITEM/child", None))
+                        self.assertFalse(owner.overlaps("items", None))
+                        self.assertFalse(outcome)
+                    finally:
+                        release.set()
+                        owner.close()
+                self.assertEqual([change == "none"], outcome)
+                self.assertEqual(change != "none", journal.exists())
+                self.assertEqual(b"replacement", (source / "new").read_bytes())
 
     def test_lifecycle_reset_keeps_a_settled_record_with_no_valid_claim(self):
         with tempfile.TemporaryDirectory() as root:

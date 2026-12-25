@@ -422,13 +422,20 @@ def read(path: str) -> RetirementRecord | None:
     return cast(RetirementRecord, record)
 
 
-def reset_settled(path: str, context: list | None, sync: Callable[[str], None]) -> None:
+def reset_settled(path: str, context: list | None, sync: Callable[[str], None], *,
+                  current: Callable[[], bool] | None = None) -> None:
+    try:
+        initial = file_stamp(os.lstat(path))
+    except FileNotFoundError:
+        initial = None
     record = read(path)
     if record is None or record["context"] != context or record["phase"] != "settled":
         return
     claim = record["claim"]
     if (record["version"] == 4 and claim is None) or \
             (isinstance(claim, str) and _owned_claim(record["source"], claim) and not path_exists(claim)):
+        if initial != file_stamp(os.lstat(path)) or (current is not None and not current()):
+            raise OSError(errno.EAGAIN, "retirement journal changed during Queue", path)
         os.unlink(path)
         sync(os.path.dirname(path))
 

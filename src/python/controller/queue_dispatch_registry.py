@@ -53,6 +53,7 @@ class PendingQueueDispatch:
     child_source: ChildQueueSource | None = None
     queue_guard: QueueGuard | None = None
     status_lifecycle_recorded: bool = field(default=False, compare=False)
+    awaiting_journal: bool = field(default=False, compare=False)
     folder_resume_intent: tuple[str, str] | None = None
     folder_restart_source: SavedFolderSource | None = None
     folder_queue_authority: FolderQueueAuthority | None = None
@@ -410,6 +411,8 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
                 startup = None
             progress = (dispatch.take_startup_progress() if startup is not None and progress is not None
                         and progress is dispatch.startup_folder_progress else None)
-            if disposition.retires_dispatch:
+            # A Stop parked behind a reset still needs the submitted
+            # dispatch until the new lifecycle can own the live counters.
+            if disposition.retires_dispatch and not (dispatch.awaiting_journal and disposition is QueueDisposition.RUNNING):
                 self.retire(file_id, dispatch)
             yield QueueStatusSettlement(file_id, dispatch, disposition, future, startup, progress)
