@@ -22,10 +22,11 @@ from .pair_work import pair_path
 from .placement_artifacts import staging_artifacts_present
 from .placement_commands import retry_paths_overlap
 from .placement_completion import PlacementHistory
-from .queue_staging import folder_leaves_current
+from .folder_storage import FolderStorageCheck, PeerTarget, QueuedTarget
+from .queue_staging import FolderLeaf
 from .staging_leaf_proof import verified_complete_transfer_tree
 from .storage_geometry import (
-    backing_directory, path_contains, retry_root_layout_is_disjoint, retry_root_logical_scopes, safe_local_candidate,
+    backing_directory, path_contains, placement_path_parts, retry_root_logical_scopes, safe_local_candidate,
 )
 
 if TYPE_CHECKING:
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from .pending_completion_floor import PendingCompletionProgress
     from .placement_completion import PlacementCompletion
     from .placement_paths import PlacementPaths
+    from .queue_dispatch_registry import QueueDispatchRegistry
     from .queue_retry import DeferredQueueOwner
     from .root_move_retries import RootMoveRetries
     from .scan import ScannerProcess
@@ -242,6 +244,7 @@ class CompletionCustody:
     census_roots: Callable[[], CensusRoots]
     busy_ids: CompletionBusy
     complete_membership: Callable[[list[TransferStatus]], bool]
+    dispatches: QueueDispatchRegistry | None = None
 
     def census_current(self) -> bool:
         statuses = self.status.rows
@@ -306,49 +309,70 @@ class CompletionCustody:
     def _folder_census_current(self) -> bool:
         receipt = self.status.latest
         rows = self.status.rows
-        if (not rows or receipt is None or receipt is not self.status.adopted or not receipt.complete
+        if (rows is None or receipt is None or receipt is not self.status.adopted or not receipt.complete
                 or receipt.unobserved or receipt.census is None):
             return False
+        if not rows:
+            # A pending Queue keeps global idle revoked even when the last
+            # complete native poll is empty. Require its exact live lease.
+            return (isinstance(self.status.expires_at, datetime) and datetime.now() <= self.status.expires_at
+                    and self.status.healthy_lease == (self.status.expires_at, receipt.epoch)
+                    and bool(self._queued_targets()))
         # Membership alone compares IDs and states. Placement also depends
         # on the precise paths and transfer types from that same worker poll.
         return all(raw[:6] == (row.file_id, row.path_pair_id, row.remote_path, row.local_path, row.type, row.state)
                    for raw, row in zip(receipt.census[0], rows))
 
-    def folder_storage_clear(
+    def _queued_targets(self) -> tuple[QueuedTarget, ...] | None:
+        dispatches = self.dispatches
+        if not dispatches:
+            return ()
+        targets = []
+        for key, dispatch in dispatches.items():
+            pair, name = dispatch.path_pair_id, dispatch.name
+            if (not pair or pair not in self.paths.pairs or not placement_path_parts(name)
+                    or ModelFile.build_file_id(name, pair) != key or not dispatches.owns(key, dispatch)
+                    or dispatch.submission_started is not True or type(dispatch.operation_sequence) is not int
+                    or dispatch.operation_sequence <= 0):
+                return None
+            roots = self.paths.roots(name, pair)
+            remote = self.paths.remote(pair)
+            if roots is None or not remote:
+                return None
+            targets.append(QueuedTarget(pair, name, dispatch.operation_sequence, dispatch.is_dir, remote, *roots))
+        return tuple(targets)
+
+    def folder_storage_check(
             self, file: ModelFile, remote: SystemFile | None, local: SystemFile | None, *, final: bool,
-    ) -> bool:
-        """Check only the selected directory after full candidate verification."""
+    ) -> FolderStorageCheck | None:
+        """Freeze only the selected scanner tree and peer ownership. No storage reads here."""
         pair, name = file.path_pair_id, file.name
         if (not sys.platform.startswith("linux") or pair is None or not file.is_dir
                 or remote is None or local is None or not local.is_dir
                 or (local.path_pair_id, local.name) != (pair, name)
                 or (remote.path_pair_id, remote.name) != (pair, name)
                 or verified_complete_transfer_tree(remote, local, require_staging=not final) is None):
-            return False
-        receipt = self.status.latest
+            return None
         try:
             roots = self.census_roots()
             inventory = child_census_inventory(self.status.rows, roots)
             stage, destination = roots[pair][1], self.paths.pairs[pair].local_path
-            if not inventory or not retry_root_layout_is_disjoint(
-                    name, stage, destination, self.paths.peers(pair), self.mounts()):
-                return False
+            queued = self._queued_targets()
+            if inventory is None or queued is None or not (inventory or queued):
+                return None
+            peers = []
             for (key, relative), statuses in inventory.items():
-                expected = safe_local_candidate(roots[key][1], relative)
-                if expected is None or len(statuses) != 1:
-                    return False
-                target = statuses[0].local_path
-                if target is None:
-                    return False
-                if target.endswith("/"):
-                    target = os.path.join(target, os.path.basename(relative))
-                if os.path.normpath(target) != expected:
-                    return False
-            if not folder_leaves_current(stage, destination, local):
-                return False
+                if key is None or len(statuses) != 1:
+                    return None
+                row = statuses[0]
+                if not row.local_path or not row.remote_path:
+                    return None
+                peers.append(PeerTarget(key, row.id, row.type, row.state, row.remote_path, roots[key][1],
+                                        relative, row.local_path))
+            return FolderStorageCheck(name, stage, destination, self.paths.peers(pair), tuple(peers), queued,
+                                      tuple(FolderLeaf.capture(local)), self.mounts)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            return False
-        return receipt is self.status.latest and self.root_ownership_clear(file)
+            return None
 
     def regular_scope_disjoint(self, pair_id: str) -> bool:
         """Prove staging and Final separation, including Linux bind aliases."""

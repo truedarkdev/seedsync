@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import datetime
 import os
 from typing import AbstractSet, Callable, TYPE_CHECKING, cast
 
@@ -18,6 +19,7 @@ from .retirement_reads import Checking, RetirementReads
 
 if TYPE_CHECKING:
     from .candidate_publication import CandidatePublication
+    from .folder_storage import FolderStorageCheck
 
 
 @dataclass(frozen=True, eq=False)
@@ -25,7 +27,7 @@ class _Observation:
     remote: SystemFile | None
     local: SystemFile
     binding: tuple[object, ...]
-    marker: MarkerStamp
+    marker: MarkerStamp | None = None
 
     def matches(self, other: _Observation) -> bool:
         return (self.local is other.local and self.remote is other.remote
@@ -37,6 +39,8 @@ class RetirementHistory:
 
     def __init__(self, wake: Callable[[], None] | None = None) -> None:
         self.reads = RetirementReads(wake) if wake is not None else None
+        self._folder_reads = RetirementReads(wake) if wake is not None else None
+        self._folders: dict[str, tuple[_Observation, datetime]] = {}
         self._directory: RetirementDirectory | None = None
         self._index: MarkerIndex | None = None
         self._reading: dict[str, _Observation] = {}
@@ -52,10 +56,47 @@ class RetirementHistory:
             self._directory.close()
         if self.reads is not None:
             self.reads.close()
+        if self._folder_reads is not None:
+            self._folder_reads.close()
+        self._folders.clear()
 
     def take_ready(self) -> bool:
         changed = self._directory is not None and self._directory.take_changed()
-        return (self.reads is not None and self.reads.take_ready()) or changed
+        folder_ready = self._folder_reads is not None and self._folder_reads.take_ready()
+        return (self.reads is not None and self.reads.take_ready()) or folder_ready or changed
+
+    def folder_ready(
+            self, candidate: CandidatePublication, file: ModelFile, check: FolderStorageCheck,
+            remote: SystemFile, local: SystemFile,
+    ) -> bool:
+        """Join a physical read only to its still-current controller-owned sources."""
+        key, pair = file.file_id, file.path_pair_id
+        reads = self._folder_reads
+        if reads is None or reads.waiting(key):
+            return False
+        controller = candidate.folders.controller
+        expiry = controller._lftp_status.expires_at
+        if not isinstance(expiry, datetime):
+            return False
+        tokens = controller.scan_authority.tokens
+        observation = _Observation(remote, local, (
+            move_publication_binding(controller, key, pair), candidate.transfer.rows.epoch,
+            tokens["local"].get(pair), tokens["remote"].get(pair),
+            candidate.model_builder.local_root_scan_proof_generation(key),
+        ))
+        prior = self._folders.pop(key, None)
+        if prior is not None and (not prior[0].matches(observation) or datetime.now() > prior[1]):
+            reads.discard(key)
+        # resolve also compares every captured leaf, job and root, even if a
+        # mutable source or configured path changed without a new scan token.
+        result = reads.resolve(key, check)
+        if result is Checking.PENDING:
+            self._folders[key] = observation, expiry
+        return result is True
+
+    def discard_folder(self, key: str) -> None:
+        if self._folders.pop(key, None) is not None and self._folder_reads is not None:
+            self._folder_reads.discard(key)
 
     def recovering(self, journals: object, model: Model) -> set[str] | None:
         self._index = None
@@ -74,6 +115,8 @@ class RetirementHistory:
             pending: AbstractSet[str], failed: AbstractSet[str], downloaded: AbstractSet[str],
     ) -> set[str]:
         self._offered.clear()
+        for key in self._folders.keys() - pending:
+            self.discard_folder(key)
         for key in self._reading.keys() - keys:
             self.discard(key)
         if not isinstance(journals, RetirementJournals) or not journals.paths.config or not keys:
@@ -160,6 +203,7 @@ class RetirementHistory:
         return result
 
     def discard(self, key: str) -> None:
+        self.discard_folder(key)
         self._reading.pop(key, None)
         if self.reads is not None:
             self.reads.discard(key)

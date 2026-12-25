@@ -1955,7 +1955,13 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_deferred_folder_retries_during_a_same_pair_mirror(self):
         self._exercise_independent_folder_completion(same_pair=True, defer_once=True)
 
-    def _exercise_independent_folder_completion(self, *, same_pair, automatic=False, defer_once=False):
+    def test_held_folder_stat_allows_same_pair_queue_and_progress(self):
+        self._exercise_independent_folder_completion(same_pair=True, hold_stat=True)
+
+    def test_held_folder_stat_allows_cross_pair_queue_and_progress(self):
+        self._exercise_independent_folder_completion(same_pair=False, hold_stat=True)
+
+    def _exercise_independent_folder_completion(self, *, same_pair, automatic=False, defer_once=False, hold_stat=False):
         selected, name = self.movies_pair_id, "folder"
         other, sibling, root = ((selected, "sibling", self.remote_movies) if same_pair
                                 else (self.tv_pair_id, name, self.remote_tv))
@@ -1967,6 +1973,9 @@ class TestControllerMultiPath(unittest.TestCase):
         size = 1024 * 1024
         (remote / "payload.bin").write_bytes(b"a" * size)
         Path(root, sibling, "payload.bin").write_bytes(b"b" * (12 * size))
+        if hold_stat:
+            Path(root, "new-folder").mkdir()
+            Path(root, "new-folder", "new.bin").write_bytes(b"c" * (3 * size))
         if not same_pair:
             final.mkdir()
             (remote / "established.bin").write_bytes(b"preserved")
@@ -2018,6 +2027,8 @@ class TestControllerMultiPath(unittest.TestCase):
             callback.on_failure.assert_not_called()
         self._process_until(lambda: all(published(key).state == ModelFile.State.DOWNLOADING
                                         for key in (target, peer)), "Both mirrors must run together")
+        if hold_stat:
+            self._hold_folder_stat(peer, other, final / "payload.bin")
         self._process_until(lambda: target in owner._pending_completions or (final / "payload.bin").exists(),
                             "Selected mirror did not retire")
         deadline = time.monotonic() + 4
@@ -2038,6 +2049,56 @@ class TestControllerMultiPath(unittest.TestCase):
         self.assertFalse(Path(owner._placement_paths.stage(selected), name, "payload.bin").exists())
         if not same_pair:
             self.assertEqual(b"preserved", (final / "established.bin").read_bytes())
+
+    def _hold_folder_stat(self, peer, pair, destination):
+        from types import SimpleNamespace
+        from controller import queue_staging
+
+        owner = self.controller
+        published = owner._Controller__model.published_file
+        added = ModelFile.build_file_id("new-folder", pair)
+        entered, release, accepted = Event(), Event(), Event()
+        errors = []
+
+        def held_stat(path, *args, **kwargs):
+            if path == "payload.bin" and "dir_fd" in kwargs:
+                entered.set()
+                self.assertTrue(release.wait(9), "Folder stat was never released")
+            return os.stat(path, *args, **kwargs)
+
+        def observe():
+            try:
+                self.assertTrue(entered.wait(8), "Never reached the physical folder check")
+                before = published(peer).transferred_size or 0
+                started = time.monotonic()
+                command = Controller.Command(Controller.Command.Action.QUEUE, added)
+                command.add_callback(SimpleNamespace(on_success=accepted.set,
+                                                     on_failure=lambda *args: errors.append(args)))
+                owner.queue_command(command)
+                self.assertTrue(accepted.wait(2), f"Queue blocked behind folder stat for {time.monotonic()-started:.3f}s")
+                elapsed = time.monotonic() - started
+                deadline = started + 5
+                while time.monotonic() < deadline:
+                    prior = published(peer).transferred_size or 0
+                    current = published(added).transferred_size or 0
+                    if prior > before and 0 < current < 3 * 1024 * 1024:
+                        print(f"Queue {elapsed:.3f}s, peer {before}->{prior}, new {current} during held folder stat")
+                        break
+                    time.sleep(0.01)
+                else:
+                    self.fail("A held folder stat prevented disjoint progress")
+                self.assertFalse(errors)
+                self.assertFalse(destination.exists())
+            finally:
+                release.set()
+
+        filesystem = SimpleNamespace(**vars(os))
+        filesystem.stat = held_stat
+        filesystem.supports_dir_fd = os.supports_dir_fd | {held_stat}
+        with patch.object(queue_staging, "os", filesystem), ThreadPoolExecutor(1) as pool:
+            observed = pool.submit(observe)
+            self._process_until(observed.done, "Queue observation did not finish")
+            observed.result()
 
     def test_fast_folder_queue_settles_after_children_reach_final(self):
         name, leaf = "fast-folder", "part.bin"

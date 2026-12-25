@@ -1803,7 +1803,12 @@ class ModelUpdater:
             {**current_local_scan_authority_kwargs, "local_scan_scope_tokens": scope_tokens}
             if scope_tokens else current_local_scan_authority_kwargs
         )
-        completion_poll = CompletionPoll.capture(transfer.rows.intake.healthy, transfer.rows.consumed)
+        intake = transfer.rows.intake
+        completion_poll = CompletionPoll.capture(
+            intake.healthy, transfer.rows.consumed,
+            between_empty_polls=(intake.source == "retry_empty" and intake.observation.kind == "not_due"
+                                 and not intake.rows and bool(transfer.rows.consumed)),
+        )
         completion_gate = CompletionGate(
             completion_poll, reconciled_local_path_pair_ids, reconciled_remote_path_pair_ids, model_builder,
             scans=lambda: (getattr(controller, "_Controller__local_scan_process", None),

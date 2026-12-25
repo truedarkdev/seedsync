@@ -10,6 +10,7 @@ from enum import Enum
 from queue import SimpleQueue
 from threading import Event, Thread
 
+from .folder_storage import FolderStorageCheck
 from .placement_paths import RegularFinalCheck
 from .retirement_directory import ChangedMarker
 
@@ -20,7 +21,7 @@ class Checking(Enum):
 
 @dataclass(frozen=True)
 class _Request:
-    check: RegularFinalCheck
+    check: RegularFinalCheck | FolderStorageCheck
     result: Future[bool | None | Checking]
 
 
@@ -67,7 +68,11 @@ class RetirementReads:
         if request is not None:
             request.result.cancel()
 
-    def resolve(self, key: str, check: RegularFinalCheck) -> bool | None | Checking:
+    def waiting(self, key: str) -> bool:
+        request = self._requests.get(key)
+        return request is not None and not request.result.done()
+
+    def resolve(self, key: str, check: RegularFinalCheck | FolderStorageCheck) -> bool | None | Checking:
         if self._closed.is_set():
             return Checking.PENDING
         prior = self._requests.get(key)

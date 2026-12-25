@@ -64,20 +64,28 @@ def _stable_leaf(directory: str, parts: tuple[str, ...], *, checkpoints: bool) -
             os.close(parent)
 
 
-def folder_leaves_current(staging: str, final: str, root: SystemFile) -> bool:
-    """Reject changed scan entries and hard links into another active tree."""
-    def matches(node: SystemFile, parts: tuple[str, ...]) -> bool:
-        if node.is_dir:
-            return all(matches(child, (*parts, child.name)) for child in node.iter_children())
-        current = _stable_leaf(staging if node.is_staging else final, parts, checkpoints=node.is_staging)
-        return (current is not None and stat.S_ISREG(current.st_mode) and current.st_nlink == 1
-                and current.st_size == node.size and current.st_mtime_ns == node.mtime_ns
-                and datetime.fromtimestamp(current.st_ctime) == node.timestamp_created)
+class FolderLeaf(NamedTuple):
+    parts: tuple[str, ...]
+    staged: bool
+    size: int
+    mtime_ns: int | None
+    created: datetime | None
 
-    try:
-        return matches(root, (root.name,))
-    except (OSError, ValueError, OverflowError):
-        return False
+    @classmethod
+    def capture(cls, node: SystemFile, parent: tuple[str, ...] = ()) -> Iterable["FolderLeaf"]:
+        parts = (*parent, node.name)
+        if not node.is_dir:
+            yield cls(parts, node.is_staging, node.size, node.mtime_ns, node.timestamp_created)
+        else:
+            for child in node.iter_children():
+                yield from cls.capture(child, parts)
+
+    def current(self, staging: str, final: str) -> bool:
+        """Reject changed scan entries and hard links into another active tree."""
+        current = _stable_leaf(staging if self.staged else final, self.parts, checkpoints=self.staged)
+        return (current is not None and stat.S_ISREG(current.st_mode) and current.st_nlink == 1
+                and current.st_size == self.size and current.st_mtime_ns == self.mtime_ns
+                and datetime.fromtimestamp(current.st_ctime) == self.created)
 
 
 def roots_absent(staging: str, final: str, name: str) -> bool:

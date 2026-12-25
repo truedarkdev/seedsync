@@ -140,10 +140,15 @@ class CandidateMoves:
                     final_folder=authority.blocker is None and file.is_dir and self._rediscovered_folder(file),
                 )
                 if authority.folder_peer and placement.route is not None:
-                    # Check storage only for a complete candidate, never on a progress wake.
+                    # The writer only captures and joins evidence. Worker results
+                    # cannot bypass the current scan, poll or ownership checks.
                     remote, local = self.candidate.source_roots(file)
-                    if not self.controller._completion_custody().folder_storage_clear(
-                            file, remote, local, final=placement.route is CompletionRoute.FINAL_FOLDER):
+                    custody = self.controller._completion_custody()
+                    check = custody.folder_storage_check(
+                        file, remote, local, final=placement.route is CompletionRoute.FINAL_FOLDER)
+                    if (check is None or remote is None or local is None
+                            or not self.candidate.history.folder_ready(self.candidate, file, check, remote, local)
+                            or not custody.root_ownership_clear(file)):
                         placement = CompletionPlacement(None, "staging_identity_unverified", "staging_remote_identity")
             route, reason, proof, receipt = placement
             if route is None:

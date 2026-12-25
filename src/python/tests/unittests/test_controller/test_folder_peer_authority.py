@@ -1,10 +1,13 @@
 """A pending mirror needs a current scan and disjoint ownership before placement."""
 
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta
 import os
 import shutil
 import sys
+from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -14,12 +17,14 @@ from controller.completion_gate import CompletionGate, CompletionPoll
 from controller.completion_trace import CompletionTrace
 from controller.lftp_status_intake import StatusReceipt
 from controller.pending_completion_proof import CompletionBlocker
+from controller.queue_dispatch_registry import PendingQueueDispatch
+from controller.retirement_history import RetirementHistory
 from controller.scan.local_scanner import LocalScanner
 from controller.scan.multi_path_scanner import MultiPathLocalScanner
 from lftp import Lftp
 from model import ModelFile
-from model.transfer import TransferKind, TransferStatus
-from tests.unittests.test_controller.test_independent_download_updates import _downloads
+from model.transfer import TransferKind, TransferPoll, TransferStatus
+from tests.unittests.test_controller.test_independent_download_updates import _downloads, _drive
 
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux mount identity")
@@ -153,7 +158,9 @@ def test_folder_peer_rechecks_selected_tree_and_storage_aliases(tmp_path, change
 
             custody = replace(custody, mounts=expire)
         assert custody.root_ownership_clear(file)
-        assert custody.folder_storage_clear(file, remote, local, final=change == "final") is (change in ("none", "final"))
+        check = custody.folder_storage_check(file, remote, local, final=change == "final")
+        allowed = check is not None and check.read() and custody.root_ownership_clear(file)
+        assert allowed is (change in ("none", "final"))
 
 
 @pytest.mark.parametrize("change", ["none", "source", "session", "unknown_remote", "unhealthy", "journal"])
@@ -186,3 +193,163 @@ def test_even_a_reconciled_folder_needs_the_current_scanner_source(tmp_path, cha
             "none": None, "unknown_remote": CompletionBlocker.REMOTE, "unhealthy": CompletionBlocker.POLL,
         }.get(change, CompletionBlocker.IDLE)
         assert ownership.called is (change == "none")
+
+
+@pytest.mark.parametrize("change", [
+    "none", "local", "remote", "scan", "lifecycle", "config", "poll", "owner", "alias", "leaf", "discard", "fault",
+])
+def test_folder_storage_result_rejoins_only_an_unchanged_candidate(tmp_path, change):
+    entered, release, wake = Event(), Event(), Event()
+    history = RetirementHistory(wake.set)
+    with _downloads(tmp_path) as owner:
+        key = ModelFile.build_file_id("peer", "one")
+        file = owner._Controller__model.get_file(key)
+        base = tmp_path / "one"
+        shutil.copytree(base / "remote" / "peer", base / "stage" / "peer")
+        local, = MultiPathLocalScanner([LocalScanner(
+            str(base / "final"), False, staging_path=str(base / "stage"), path_pair_id="one",
+        )]).scan()
+        remote = owner._Controller__model_builder.get_remote_source_root(key)
+        custody = _adopt_peer(owner, tmp_path)
+        rows = SimpleNamespace(epoch=owner._Controller__progress_publication_epoch)
+        candidate = SimpleNamespace(
+            folders=SimpleNamespace(controller=owner), transfer=SimpleNamespace(rows=rows),
+            model_builder=owner._Controller__model_builder,
+        )
+        probes = []
+
+        def held_mounts():
+            probes.append(True)
+            entered.set()
+            assert release.wait(5)
+            if change == "fault":
+                raise OSError("mount evidence unavailable")
+            return custody.mounts()
+
+        check = replace(custody.folder_storage_check(file, remote, local, final=False), mounts=held_mounts)
+
+        def ready():
+            return history.folder_ready(candidate, file, check, remote, local)
+
+        try:
+            assert not ready()
+            assert entered.wait(1)
+            assert not ready() and not history.take_ready()
+            if change == "local":
+                local = deepcopy(local)
+            elif change == "remote":
+                remote = deepcopy(remote)
+            elif change == "scan":
+                owner.scan_authority.tokens["local"]["one"] = ("replacement", 1)
+            elif change == "lifecycle":
+                owner.transfer_lifecycle.advance(key)
+            elif change == "config":
+                owner._path_pair_refresh.generation += 1
+            elif change == "poll":
+                rows.epoch += 1
+            elif change == "owner":
+                check = replace(check, peers=(check.peers[0]._replace(job=99),))
+            elif change == "alias":
+                check = replace(check, other_roots=(check.stage,))
+            elif change == "leaf":
+                check = replace(check, leaves=(check.leaves[0]._replace(size=1),))
+            release.set()
+            assert wake.wait(2)
+            assert history.take_ready() and len(probes) == 1
+            if change == "discard":
+                history.discard(key)
+            assert ready() is (change == "none")
+        finally:
+            release.set()
+            history.close()
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+def test_empty_native_poll_can_finish_a_folder_beside_an_unobserved_queue(tmp_path, pair):
+    with _downloads(tmp_path) as owner:
+        target = ModelFile.build_file_id("peer", "one")
+        name = "other" if pair == "one" else "peer"
+        sibling = ModelFile.build_file_id(name, pair)
+        if pair == "one":
+            shutil.copytree(tmp_path / pair / "remote" / "peer", tmp_path / pair / "remote" / name)
+            owner._Controller__remote_scan_process.run_loop()
+            owner.runtime_turn.run()
+        assert owner._Controller__model.get_file(sibling).is_dir
+        registry = owner._Controller__pending_queues
+        dispatch = PendingQueueDispatch(0., name, pair, True, registry.next_sequence(sibling))
+        assert registry.reserve(sibling, dispatch) and registry.begin_submission(sibling, dispatch)
+        owner._Controller__lftp = Mock(spec=Lftp, last_status_poll_healthy=True)
+        state = owner._lftp_status
+
+        def healthy_empty():
+            rows = []
+            state.accept_native(TransferPoll(rows, True, complete=True), owner._Controller__progress_publication_epoch,
+                                "empty-poll")
+            return rows, True
+
+        owner._get_lftp_status_snapshot = healthy_empty
+        root = tmp_path / "one"
+        shutil.copytree(root / "remote" / "peer", root / "stage" / "peer")
+        owner._pending_completions.add(("peer", "one", "one"))
+        owner._Controller__local_scan_process.run_loop()
+        state.refresh_at()
+        owner.runtime_turn.run()
+        assert not state.idle_authoritative and state.rows == [] and state.adopted is state.latest
+        assert state.latest is not None and owner._has_current_complete_lftp_membership(state.rows)
+        assert registry.owns(sibling, dispatch)
+        _drive(owner, lambda: target not in owner._pending_completions and (root / "final" / "peer" / "payload.bin").exists())
+        assert registry.owns(sibling, dispatch) and not state.idle_authoritative
+        assert owner._Controller__model.get_file(sibling).state == ModelFile.State.QUEUED
+        assert (root / "final" / "peer" / "payload.bin").read_bytes() == b"x" * 100
+
+
+@pytest.mark.parametrize("change", [
+    "none", "expired", "no_lease", "other_epoch", "incomplete", "retry", "wrong_list", "no_dispatch",
+    "unsubmitted", "stale_sequence", "unscoped", "wrong_pair", "overlap", "nested", "unsafe", "alias",
+])
+def test_empty_native_poll_requires_a_current_disjoint_dispatch(tmp_path, change):
+    with _downloads(tmp_path) as owner:
+        target = ModelFile.build_file_id("peer", "one")
+        file = owner._Controller__model.get_file(target)
+        custody = _adopt_peer(owner, tmp_path)
+        state = custody.status
+        rows = []
+        epoch = owner._Controller__progress_publication_epoch
+        state.rows = rows
+        state.adopted = state.latest = StatusReceipt(
+            rows, epoch, "poll", ((), True, change != "incomplete", epoch, "poll"),
+        )
+        if change == "expired":
+            state.expires_at = datetime.now() - timedelta(seconds=1)
+        state.healthy_lease = None if change == "no_lease" else (state.expires_at, epoch)
+        state.retry_active = change == "retry"
+        if change == "other_epoch":
+            owner._Controller__progress_publication_epoch += 1
+        if change == "wrong_list":
+            state.rows = []
+
+        registry = owner._Controller__pending_queues
+        pair = None if change == "unscoped" else "one"
+        name = {"overlap": "peer", "nested": "peer/child", "unsafe": "../peer"}.get(change, "other")
+        key = ModelFile.build_file_id(name, pair)
+        dispatch = PendingQueueDispatch(0., name, pair, True, registry.next_sequence(key))
+        if change != "no_dispatch":
+            assert registry.reserve(key, dispatch)
+            if change != "unsubmitted":
+                assert registry.begin_submission(key, dispatch)
+        if change == "stale_sequence":
+            registry.next_sequence(key)
+        if change == "wrong_pair":
+            dispatch.path_pair_id = "two"
+        if change == "alias":
+            base = tmp_path / "one"
+            shutil.copytree(base / "remote" / "peer", base / "stage" / "peer")
+            local, = MultiPathLocalScanner([LocalScanner(
+                str(base / "final"), False, staging_path=str(base / "stage"), path_pair_id="one",
+            )]).scan()
+            remote = owner._Controller__model_builder.get_remote_source_root(target)
+            (base / "stage" / "other").symlink_to(base / "stage" / "peer", target_is_directory=True)
+            check = custody.folder_storage_check(file, remote, local, final=False)
+            assert check is not None and not check.read()
+        assert custody.root_ownership_clear(file) is (change in ("none", "alias"))
+        assert not state.idle_authoritative

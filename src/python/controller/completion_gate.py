@@ -32,9 +32,10 @@ class CompletionPoll:
     healthy: bool
     active: set[str]
     unscoped: set[str]
+    between_empty_polls: bool = False
 
     @classmethod
-    def capture(cls, healthy: bool, rows: Iterable[TransferStatus]) -> CompletionPoll:
+    def capture(cls, healthy: bool, rows: Iterable[TransferStatus], *, between_empty_polls: bool = False) -> CompletionPoll:
         active, unscoped = set(), set()
         for row in rows:
             if row.state in (TransferStatus.State.QUEUED, TransferStatus.State.RUNNING):
@@ -42,7 +43,7 @@ class CompletionPoll:
                     active.add(key)
                 if row.path_pair_id is None and isinstance(row.name, str):
                     unscoped.add(row.name)
-        return cls(healthy, active, unscoped)
+        return cls(healthy, active, unscoped, between_empty_polls)
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,8 +99,12 @@ class CompletionGate:
                     and (pair not in self.local or self._local_root(file, file_id, witness))
                     and self.ownership_clear(file) is True)
 
+        idle = self.idle()
+        # A completed read can wake the controller before its next scheduled
+        # poll. Only the scoped folder path can recheck the still-live lease.
+        eligible = self.poll.healthy or (file.is_dir and not idle and self.poll.between_empty_polls)
         scope = CompletionScope(
-            pair in self.local, remote, self.poll.healthy, self.idle(),
+            pair in self.local, remote, eligible, idle,
             file_id in self.poll.active, pair is not None and file.name in self.poll.unscoped,
         )
         decision = scope.authorize(lambda: self._local_root(file, file_id, witness), regular_peer,

@@ -1806,7 +1806,7 @@ class Controller:
             self._pair_work, self.__lftp_owner, self._lftp_status, self.__lftp, self._placement_paths,
             self._path_pair_refresh, self.__deferred_queue_intents, self.__child_resumes, self._root_retries,
             self.final_publication.transient, linux_mountinfo_roots, lambda: self._placement_paths.census_roots(),
-            self.pair_activity.busy_ids, self._has_current_complete_lftp_membership,
+            self.pair_activity.busy_ids, self._has_current_complete_lftp_membership, self.__pending_queues,
         )
 
     def _clear_move_retry_state(self, file_id: str, *, clear_failure_marker: bool = True) -> None:
