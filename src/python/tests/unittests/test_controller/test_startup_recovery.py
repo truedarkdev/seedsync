@@ -456,6 +456,79 @@ def test_saved_folder_restarts_before_an_earlier_sibling_finishes_scanning(saved
         remote.close_queues()
 
 
+@pytest.mark.parametrize("saved_pairs", ["second"], indirect=True)
+def test_saved_folder_reserves_its_children_until_download_dispatch(saved_pairs, tmp_path, monkeypatch):
+    from threading import Event
+    from controller.queue_startup import QueueStartup
+
+    controller, (local, remote) = saved_pairs
+    controller._startup_recovery.finish({"first"})
+    engine = controller._Controller__lftp
+    engine.queue.return_value = True
+    controller.decisions.start()
+    target = ModelFile.build_file_id("same", "second")
+    final = tmp_path / "second" / "final"
+    placed = final / "same" / "placed"
+    staged = tmp_path / "second" / "stage" / "same" / "placed"
+    placed.rename(staged)
+    entered, release = Event(), Event()
+    authorize = QueueStartup.native_current
+    outcomes = []
+
+    def delayed(self, *args):
+        entered.set()
+        assert release.wait(6)
+        result = authorize(self, *args)
+        outcomes.append(result.value)
+        return result
+
+    monkeypatch.setattr(QueueStartup, "native_current", delayed)
+    local.force_scan("second")
+    local.run_loop()
+    try:
+        until = time.monotonic() + 3
+        while not entered.is_set() and time.monotonic() < until:
+            controller.runtime_turn.run()
+            time.sleep(.005)
+        assert entered.is_set()
+        assert controller._pending_queue_attempts()[target].startup_folder_recovery
+        for _ in range(12):
+            controller.runtime_turn.run()
+            time.sleep(.01)
+        assert controller.startup_owns_child("second", "same")
+        assert staged.read_bytes() == b"done" and not placed.exists()
+        assert not controller.startup_owns_child("first", "same")
+        assert not engine.queue.called
+    finally:
+        release.set()
+    until = time.monotonic() + 2
+    while not engine.queue.called and time.monotonic() < until:
+        controller.runtime_turn.run()
+        time.sleep(.005)
+    assert outcomes == ["current"]
+    assert engine.queue.call_count == 1
+    until = time.monotonic() + 2
+    while controller.startup_owns_child("second", "same") and time.monotonic() < until:
+        controller.runtime_turn.run()
+        time.sleep(.005)
+    assert not controller.startup_owns_child("second", "same")
+
+
+@pytest.mark.parametrize("reason", ["CHANGED", "WORK_LOCK_BUSY", "SCAN_PENDING", "EXPIRED"])
+def test_startup_guard_reports_why_the_worker_did_not_send(reason):
+    from controller.lftp_operation_settlement import LftpCompletion
+    from controller.queue_admission import LftpQueueResult, QueueStagingAuthority
+
+    guard = QueueStagingAuthority[reason]
+    rejected = LftpCompletion("rejected", LftpQueueResult(False, False, staging_authority=guard))
+    assert rejected.queue_trace()["outcome"] == "pre_dispatch_rejection"
+    assert rejected.queue_trace()["staging_authority"] == guard.value
+    assert rejected.queue_trace()["future_outcome"] == "pre_dispatch_rejection"
+    backend = LftpCompletion("rejected", LftpQueueResult(False, False))
+    assert backend.queue_trace()["outcome"] == "backend_rejection"
+    assert "staging_authority" not in backend.queue_trace()
+
+
 def test_retry_reopens_only_the_saved_folder_that_lost_scan_authority():
     recovery = StartupRecovery()
     recovery.admit_early("first", "one")

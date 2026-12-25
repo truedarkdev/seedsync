@@ -67,6 +67,9 @@ class LftpCompletion:
 
     @property
     def queue_future_outcome(self) -> str:
+        if (self.outcome == "rejected" and self.queue_result is not None
+                and self.queue_result.staging_authority is not None):
+            return "pre_dispatch_rejection"
         return {"accepted": "success", "rejected": "backend_rejection", "error": "error"}[self.outcome]
 
     @property
@@ -74,7 +77,7 @@ class LftpCompletion:
         return {"accepted": "none", "rejected": "backend_rejected", "error": "backend_error"}[self.outcome]
 
     def queue_trace(self) -> dict[str, object]:
-        return {
+        fields: dict[str, object] = {
             "schema": "fractional_mtime_redownload.queue_future.v2",
             "dispatch_mode": "async_future",
             "outcome": (
@@ -86,6 +89,9 @@ class LftpCompletion:
             "status_acknowledgement": "not_applicable" if self.failed else "not_observed",
             "result": "rejected" if self.failed else "accepted",
         }
+        if self.queue_result is not None and self.queue_result.staging_authority is not None:
+            fields["staging_authority"] = self.queue_result.staging_authority.value
+        return fields
 
     def retirement_trace(self) -> dict[str, object]:
         return {
@@ -174,7 +180,7 @@ def drain_lftp_operations(
                     remaining.append(operation)
                     continue
 
-        actions.report(operation, completion, authority if staged_folder else None)
+        actions.report(operation, completion, authority)
         if operation.action == "queue":
             if isinstance(file_id, str) and type(operation.operation_sequence) is int and operation.operation_sequence > 0:
                 retired_queues.append(SettledQueueOperation(operation, completion, dispatch))

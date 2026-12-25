@@ -155,6 +155,14 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
     def operation_is_current(self, operation: LftpOperation) -> bool:
         return operation.file_id is None or self.sequence(operation.file_id) == operation.operation_sequence
 
+    def submitting_saved_folder(self, file_id: str, operations: Iterable[LftpOperation]) -> bool:
+        """Do not move a verified leaf out from under a saved Queue before its send."""
+        dispatch = self._pending.get(file_id)
+        return bool(dispatch is not None and dispatch.startup_folder_recovery and any(
+            op.action == "queue" and self.bound_dispatch(op) is dispatch and self.owns_operation(op, dispatch)
+            for op in operations
+        ))
+
     def ownership(
             self, file: ModelFile, operations: Iterable[LftpOperation], *, recovering: bool,
             stop_boundary: bool, pending_completion: bool, pending_timeout: float,

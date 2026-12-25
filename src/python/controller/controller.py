@@ -1931,6 +1931,9 @@ class Controller:
         return staging_roots.get(pair_id)
 
     def startup_owns_child(self, pair_id: Optional[str], root: str) -> bool:
+        if self.__pending_queues.submitting_saved_folder(
+                ModelFile.build_file_id(root, pair_id), self.__lftp_owner.operations()):
+            return True
         return self.__updater.startup_stage_reads.protects_child(
             pair_id, root, self.__persist.folder_resume_intents, self.__command_queue,
         )
