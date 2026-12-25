@@ -82,6 +82,7 @@ from .pending_completion_floor import (
     PendingFloorProvenance, completion_job_identity,
 )
 from .completion_floor_selection import select_floor
+from .completion_floor_recovery import contradicted_floors
 from .completion_gate import CompletionGate, CompletionPoll
 from .checkpoint_ownership import CheckpointOwnership, CheckpointScope
 from .scan import ScannerProcess, ScannerResult
@@ -2247,6 +2248,15 @@ class ModelUpdater:
         publish_scan(folders, model_builder, scan_wave, sources, choice, transfer, authority,
                      recovery, self.__scan_publication_trace, self.__progress_lineage_correlation,
                      local_inventory_revision_before)
+        local = scan_wave.drain.local
+        scans = getattr(controller, "scans", None)
+        published = getattr(getattr(controller, "_final_moves", None), "published", None)
+        if local is not None and isinstance(scans, ScanAccess) and isinstance(published, set) and published:
+            for key in contradicted_floors(
+                    local, transfer.rows, scans, model, controller._pending_completions,
+                    controller._Controller__pending_completion_progress, published, self._completed_folder_move_binding):
+                self._invalidate_pending_completion_progress_floor(controller, key)
+                model_builder.request_rebuild()
         self._settle_children(model_builder, scan_wave, transfer, child_trace)
         self._retain_progress(model_builder, scan_wave, transfer)
         return sources.added_pair is not None or choice.route.required or choice.roots.applied or choice.pair.published or \

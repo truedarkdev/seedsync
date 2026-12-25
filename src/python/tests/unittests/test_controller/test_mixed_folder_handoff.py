@@ -88,7 +88,7 @@ def _drive(owner, predicate):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
-@pytest.mark.parametrize("event", ["unchanged", "missing", "short", "remote_replaced", "final_replaced"])
+@pytest.mark.parametrize("event", ["unchanged", "missing", "missing_small", "short", "remote_replaced", "final_replaced"])
 def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
     with _controller(tmp_path, tmp_path / "final") as (owner, scan):
         final = tmp_path / "final" / "one"
@@ -101,8 +101,11 @@ def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
             (final / "mixed" / f"local-{index}").write_bytes(b"x" * 28)
         relative = "mixed/new.zip"
         payload = remote / relative
+        # Local-only siblings can outweigh the whole missing download.
+        size = 1190 if event == "missing_small" else 134217846
+        removed = event in ("missing", "missing_small")
         with payload.open("wb") as stream:
-            stream.truncate(134217846)
+            stream.truncate(size)
         os.utime(payload, ns=(1_700_000_000_000_000_000,) * 2)
         # A newer Remote folder normally causes Active to supersede Local.
         os.utime(final / "mixed", ns=(1_600_000_000_000_000_000,) * 2)
@@ -116,10 +119,10 @@ def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
             # Adopt the mixed Local tree before Active observes the rename.
             owner._Controller__local_scan_process.run_loop()
             _drive(owner, lambda: not (stage / relative).exists())
-            assert (final / relative).stat().st_size == 134217846
+            assert (final / relative).stat().st_size == size
             assert _record(owner, key)["view"]["status"] == "moving"
             local = builder.get_local_source_root(key)
-            assert local.size == 134220226
+            assert local.size == size + 2380
             owner._Controller__active_scan_process.run_loop()
             owner.process()
             # Presentation must never authorize a second physical move.
@@ -131,8 +134,27 @@ def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
             for _ in range(3):
                 owner.process()
             assert _record(owner, key)["view"]["status"] == "moving"
-            if event == "missing":
+            progress = owner._Controller__pending_completion_progress
+            if removed:
+                assert progress.record(key).counters == (100, payload.stat().st_size)
                 (final / relative).unlink()
+                # Neither an idle poll nor the empty Stage result proves a
+                # loss from Final. Even a denied selected scan must defer it.
+                owner._lftp_status.next_poll_at = None
+                owner.process()
+                assert progress.record(key).counters == (100, payload.stat().st_size)
+                with _denied(final / "mixed"):
+                    scan()
+                    for _ in range(3):
+                        owner.process()
+                    assert owner.scans.observation("local", "one", relative) is None
+                    assert progress.record(key).counters == (100, payload.stat().st_size)
+                peer_scan = owner._Controller__local_scan_process
+                peer_scan.force_scan("two")
+                peer_scan.run_loop()
+                owner.process()
+                assert owner.scans.observation("local", "one", relative) is None
+                assert progress.record(key).counters == (100, payload.stat().st_size)
             elif event == "short":
                 (final / relative).write_bytes(b"short")
             elif event in ("remote_replaced", "final_replaced"):
@@ -154,7 +176,17 @@ def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
                 assert row["state"] == "default" and not row["complete_local_coverage"]
                 assert not row["final_move_pending"] and not row["final_move_active"]
                 assert "queue" in row["view"]["actions"]
-                if event != "missing":
+                if removed:
+                    observed = owner.scans.observation("local", "one", relative)
+                    assert observed is not None and observed.state == "absent"
+                    assert not (final / relative).exists() and not (stage / relative).exists()
+                    assert row["local_size"] == 2380
+                    assert row["view"]["transferred"] == 2380
+                    assert row["transferred_size"] == 0
+                    assert row["view"]["percent"] == (67 if event == "missing_small" else 0)
+                    assert progress.record(key).counters is None
+                    assert progress.record(key).invalidated
+                else:
                     child_row = next(file for file in owner._Controller__model.get_file(key).iter_children()
                                      if file.file_id == child)
                     assert child_row.state == ModelFile.State.DEFAULT and not child_row.final_move_succeeded
