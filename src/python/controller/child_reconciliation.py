@@ -18,6 +18,7 @@ from .child_finalization import (
 from .child_placement import ChildPlacementSource
 from .child_trace import ChildTrace
 from .scan.authority import ScanToken
+from .scan.access import ScanAccess
 
 _LOG = logging.getLogger(__name__)
 
@@ -192,6 +193,7 @@ class ChildReconciliation:
             prune: Callable[[set[str]], None] | None,
             stopped: Callable[[str, str | None], bool] | None,
             trace: ChildTrace,
+            scoped: ScanAccess | None = None,
     ) -> None:
         """A missing discovery result cannot retire retry state for an unseen leaf."""
         if candidates.complete and callable(prune):
@@ -199,10 +201,12 @@ class ChildReconciliation:
         self.prepare(pairs, candidates.rows, candidates.active, proof)
         for candidate in candidates.rows:
             # Finalization can yield the work lock. Read authority again for each leaf.
-            local, remote = reconciled(candidate.path_pair_id)
+            pair, child = candidate.path_pair_id, candidate.child_name
+            local, remote = scoped.covered(pair, child) if scoped is not None else reconciled(pair)
+            allow_resume = not (scoped is not None and not local and scoped.resume_blocked(pair, child))
             admission = self.admit(
                 candidate, finalize, local=local, remote=remote,
-                active=candidate.file_id in candidates.active, resume=resume,
+                active=candidate.file_id in candidates.active, resume=resume if allow_resume else None,
             )
             trace.authority(candidate, admission.authority)
             if admission.place is None:

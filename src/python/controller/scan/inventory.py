@@ -11,6 +11,7 @@ from system import SystemFile
 
 from .authority import PairId, ScanSide, bounded_generation
 from .contract import ScannerResult
+from .coverage import PartialInventory
 
 
 RootKey = tuple[PairId, str]
@@ -23,6 +24,7 @@ class Generation:
     generation: int
     files: dict[str, SystemFile]
     failed: bool = False
+    partial: PartialInventory | None = None
 
 
 @dataclass(slots=True)
@@ -35,6 +37,8 @@ class SourceFacts:
     regular: dict[str, tuple[SystemFile, str, int, datetime]] = field(
         default_factory=dict[str, tuple[SystemFile, str, int, datetime]])
     scan: Generation | None = None
+    last_partial: dict[str, SystemFile] | None = None
+    failure_pending: bool = False
     committed_once: bool = False
     coverage: Coverage = "unknown"
 
@@ -47,6 +51,7 @@ class SourceFacts:
         return self.scan
 
     def fail(self) -> None:
+        self.failure_pending = True
         self.coverage = "failed"
         self.fingerprints.clear()
         self.authority.clear()
@@ -58,6 +63,8 @@ class SourceFacts:
                    if self.committed.get(name) != roots.get(name)}
         for name in self.authority.keys() - roots.keys():
             self.authority.pop(name)
+        self.failure_pending = False
+        self.last_partial = None
         self.committed = roots
         self.committed_once = True
         self.coverage = "complete"

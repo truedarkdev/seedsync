@@ -7,6 +7,13 @@ from typing import Callable, List, NamedTuple, Optional
 
 from common import AppError
 from system import SystemFile
+from .coverage import TraversalGaps
+
+
+class Traversal(NamedTuple):
+    gaps: TraversalGaps
+    roots: list[SystemFile]
+    namespace: frozenset[str]
 
 
 class ScannerError(AppError):
@@ -22,7 +29,8 @@ class ScannerError(AppError):
                  files: Optional[List[SystemFile]] = None,
                  failure_origin: Optional[dict[str, object]] = None,
                  failed_local_namespace_by_pair: Optional[dict[Optional[str], frozenset[str]]] = None,
-                 local_access_denied_pairs: Optional[set[str | None]] = None):
+                 local_access_denied_pairs: Optional[set[str | None]] = None,
+                 partial: dict[str | None, Traversal] | None = None):
         super().__init__(message)
         self.recoverable = recoverable
         self.files = files
@@ -30,6 +38,7 @@ class ScannerError(AppError):
         # Keep it transient on the failure object; it is never scan authority.
         self.failure_origin = failure_origin
         self.failed_local_namespace_by_pair = failed_local_namespace_by_pair or {}
+        self.partial = partial or {}
         self.local_access_denied_pairs = set(local_access_denied_pairs or ())
 
 
@@ -130,7 +139,8 @@ class ScannerResult:
                  diagnostic_sidecar: Optional[dict[str, object]] = None,
                  failed_local_namespace_by_pair: Optional[dict[Optional[str], frozenset[str]]] = None,
                  local_access_denied_pairs: Optional[set[str | None]] = None,
-                 source: str | None = None, producer: str | None = None):
+                 source: str | None = None, producer: str | None = None,
+                 partial: dict[str | None, Traversal] | None = None):
         self.change: InventoryChange | None = None
         self.source = source
         self.producer = producer
@@ -164,6 +174,7 @@ class ScannerResult:
         # ``None`` preserves legacy direct-result terminal fallback. The
         # progressive accumulator supplies concrete transient evidence.
         self.terminal_failure_path_pair_ids = terminal_failure_path_pair_ids
+        self.partial = partial or {}
         self.local_access_denied_pairs = set(local_access_denied_pairs or ())
         self.root_scan_outcomes_by_pair = {} if root_scan_outcomes_by_pair is None \
             else root_scan_outcomes_by_pair

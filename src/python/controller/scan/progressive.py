@@ -17,6 +17,7 @@ from system import SystemFile
 from .authority import PairId, ScanSide, bounded_generation, datetime_strictly_after
 from .inventory import Generation, Inventory, RootKey, SourceFacts
 from .contract import InventoryChange, LocalNamespace, ScannerResult
+from .coverage import PartialInventory
 
 
 _SCAN_MARKER_TRACE_SCHEMA = "scan_unchanged_root_marker.v1"
@@ -487,6 +488,9 @@ class _ProgressiveScanAccumulator:
         pair.revision += 1
         source = pair.side(self.side)
         prune_root(source.committed)
+        if source.last_partial is not None:
+            source.last_partial = dict(source.last_partial)
+            prune_root(source.last_partial)
         if source.scan is not None:
             prune_root(source.scan.files)
         prune_root(source.authority)
@@ -837,8 +841,10 @@ class _ProgressiveScanAccumulator:
             return
         stale = False
         for pair_id in ids:
+            # The traversal receipt survives a dropped progress chunk.
+            traversal = event.partial.get(pair_id) if event.failed else None
             observation = _Observation(
-                event, pair_id, roots.get(pair_id, []),
+                event, pair_id, traversal.roots if traversal is not None else roots.get(pair_id, []),
                 event.is_full_snapshot and pair_id in event.full_snapshot_path_pair_ids,
                 self.__is_authoritative_completion(event, pair_id),
             )
@@ -861,6 +867,9 @@ class _ProgressiveScanAccumulator:
         if source.scan is None:
             return False
         generation = observation.event.generation
+        if generation == source.scan.generation and source.scan.partial is not None:
+            # A terminal partial census seals the generation, including against late success.
+            return True
         return generation < source.scan.generation or (
             generation == source.scan.generation and source.coverage == "complete"
             and not observation.event.failed and not observation.authoritative
@@ -996,6 +1005,24 @@ class _ProgressiveScanAccumulator:
             for root_name, outcome_and_start in root_evidence[1].items():
                 if outcome_and_start[0] == (True, True) and root_name in working:
                     source.authority[root_name] = working[root_name]
+        traversal = event.partial.get(pair_id)
+        if (traversal is not None and event.is_scan_final and not event.is_full_snapshot
+                and pair_id in event.scanned_path_pair_ids and pair_id in event.unknown_path_pair_ids
+                and pair_id in event.recoverable_failure_path_pair_ids and generation > 0
+                and isinstance(self.__session_token, str) and self.__session_token
+                and (self.side == "remote" or pair_id in drain.failed_local_namespaces)):
+            previous = source.last_partial if source.last_partial is not None else source.committed
+            survey = PartialInventory.admit(
+                pair_id, self.side, (self.__session_token, generation), traversal.gaps,
+                traversal.roots, traversal.namespace, previous, protected_root_names,
+            )
+            if survey is not None:
+                scan.partial = survey
+                source.last_partial = survey.roots
+                self.__session_has_progressive_evidence = True
+                for name, row in survey.roots.items():
+                    if name not in protected_root_names and not survey.gaps.overlaps((name,)):
+                        source.authority[name] = row
         drain.failed = True
         event_recoverable_ids = self.__resolve_failure_path_pair_ids(
             set(getattr(
@@ -1680,6 +1707,19 @@ class _ProgressiveScanAccumulator:
         """Observe completed and incomplete membership for one pair."""
         coverage = self._source(pair_id).coverage
         return coverage == "complete", coverage in ("partial", "failed")
+
+    def access_denied(self, pair_id: PairId) -> bool:
+        return pair_id in self.__local_access_denied_pairs
+
+    def failure_pending(self, pair_id: PairId) -> bool:
+        return self._source(pair_id).failure_pending
+
+    def partial_inventory(self, pair_id: PairId) -> PartialInventory | None:
+        scan = self._source(pair_id).scan
+        if (scan is not None and scan.failed and scan.partial is not None and
+                scan.partial.token == (self.__session_token, scan.generation)):
+            return scan.partial
+        return None
 
     def completed_pair_token(self, pair_id: PairId) -> Optional[tuple[str, int]]:
         generation = self.__generation(pair_id)

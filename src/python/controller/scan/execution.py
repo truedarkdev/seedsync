@@ -172,13 +172,19 @@ class _ScanRun:
             self.record(error.files or [], error)
             raise error
         pairs = _failed_scan_path_pair_ids(self.scanner, self.targets)
-        # A failed run can describe observed roots but cannot assert missing roots.
+        single = getattr(self.scanner, "path_pair_id", None)
+        if pairs == {None} and isinstance(single, str) and single in error.partial:
+            pairs = {single}
+        # Only a finished traversal has scoped facts. A transport failure never does.
+        for pair, traversal in error.partial.items():
+            for root in traversal.roots:
+                root.path_pair_id = pair
         return self.aggregate(
             [] if self.streams else error.files or [], pairs, failed=True, error_message=str(error),
             is_progress=bool(self.streams or pairs), unknown_path_pair_ids=pairs,
             recoverable_failure_path_pair_ids=pairs or {None},
             failure_origin=scan_failure_origin_fields(error) or None,
-            failed_local_namespace_by_pair=error.failed_local_namespace_by_pair,
+            partial=error.partial, failed_local_namespace_by_pair=error.failed_local_namespace_by_pair,
             local_access_denied_pairs=error.local_access_denied_pairs,
             diagnostic_terminal_source=terminal_failure_lineage(
                 self.scanner, self.session, self.generation, self.targets, self.started_ns),

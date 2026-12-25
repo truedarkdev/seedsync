@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from .authority import PairId, ScanToken
 from .publication import stamp_scan_authority_snapshot
+from .coverage import PartialInventory
 
 if TYPE_CHECKING:
     from model import Model
@@ -56,6 +57,7 @@ class ScanAuthorityState:
             intents: Callable[[], Mapping], observations: QueueScanObservations,
     ) -> None:
         self._coverage: tuple[set[PairId], set[PairId]] = set(), set()
+        self.partial: dict[tuple[str, PairId], PartialInventory] = {}
         self.tokens: dict[str, dict[PairId, ScanToken]] = {"local": {}, "remote": {}}
         self.snapshot: dict[str, object] = dict(_INITIAL_PUBLICATION)
         self._model, self._intents, self._observations = model, intents, observations
@@ -84,10 +86,14 @@ class ScanAuthorityState:
 
     def reconcile(self, local: set[PairId] | None, remote: set[PairId] | None) -> None:
         before_local, before_remote = self._coverage
+        if self.partial:
+            self.partial = {key: value for key, value in self.partial.items()
+                            if key[1] not in ((local if key[0] == "local" else remote) or ())}
         self._coverage = (before_local if local is None else set(local),
                           before_remote if remote is None else set(remote))
 
     def invalidate(self, side: str, pair_id: PairId) -> None:
+        self.partial.pop((side, pair_id), None)
         if side == "local":
             self.reconcile(self.local - {pair_id}, None)
         else:

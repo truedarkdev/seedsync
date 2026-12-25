@@ -1,0 +1,300 @@
+"""Exercise partial traversal through the production scanner and controller."""
+
+from contextlib import contextmanager
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import time
+from threading import Event
+from unittest.mock import patch
+
+import pytest
+
+from common.path_pair import PathPair
+from controller import Controller, placement_publication
+from tests.unittests.test_controller.test_independent_download_updates import _submit
+from controller.child_trace import ChildTrace
+from controller.private_move_copy import PrivateMoveCopy
+from controller.scan import LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess
+from model import ModelFile
+from lftp import LftpJobStatus
+from tests.unittests.test_controller.test_private_copy_controller_isolation import _fixture_controller
+
+
+@contextmanager
+def _controller(tmp_path, final):
+    controller = _fixture_controller(tmp_path)
+    controller._Controller__lftp.status.return_value = []
+    pairs, stages, local, sources = {}, {}, [], []
+    for pair in ("one", "two"):
+        stage, remote, destination = tmp_path / pair / "stage", tmp_path / pair / "remote", final / pair
+        for directory in (stage, remote, destination):
+            directory.mkdir(parents=True, exist_ok=True)
+        pairs[pair] = PathPair(str(remote), str(destination), name=pair, id=pair)
+        stages[pair] = str(stage)
+        local.append(LocalScanner(str(destination), False, staging_path=str(stage), path_pair_id=pair))
+        sources.append(LocalScanner(str(remote), False, path_pair_id=pair))
+    controller._Controller__path_pairs_by_id = pairs
+    controller._Controller__path_pair_staging_paths = stages
+    active = MultiPathActiveScanner(stages, use_temp_file=False)
+    scans = [ScannerProcess(scanner, 0, False) for scanner in (
+        active, MultiPathLocalScanner(local), MultiPathLocalScanner(sources),
+    )]
+    controller._Controller__active_scanner = active
+    controller._Controller__active_scan_process, controller._Controller__local_scan_process, \
+        controller._Controller__remote_scan_process = scans
+
+    def scan():
+        for scanner in scans:
+            scanner.run_loop()
+        controller.process()
+
+    try:
+        for scanner in scans:
+            scanner.run_init()
+        yield controller, scan
+    finally:
+        controller.exit()
+        for scanner in scans:
+            scanner.close_queues()
+
+
+@contextmanager
+def _denied(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    mode = directory.stat().st_mode
+    if os.geteuid() == 0:
+        original = os.scandir
+
+        def scandir(path):
+            if isinstance(path, (str, Path)) and Path(path) == directory:
+                raise PermissionError(13, "access denied", path)
+            return original(path)
+
+        with patch("os.scandir", side_effect=scandir):
+            yield
+    else:
+        directory.chmod(0)
+        try:
+            with pytest.raises(PermissionError):
+                list(os.scandir(directory))
+            yield
+        finally:
+            directory.chmod(mode)
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
+@pytest.mark.parametrize("blocked", [None, ".Trash", "mixed/private", "mixed"])
+def test_scoped_child_placement(tmp_path, blocked):
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as output, _controller(tmp_path, Path(output)) as (controller, scan):
+        final = Path(output) / "one"
+        stage = tmp_path / "one" / "stage"
+        remote = tmp_path / "one" / "remote"
+        for root in (final, stage, remote):
+            (root / "mixed").mkdir()
+        (final / "mixed" / "existing").write_bytes(b"keep")
+        relative = "mixed/new.zip"
+        (remote / relative).write_bytes(b"verified payload")
+        (remote / "mixed" / "remaining.bin").write_bytes(b"pending")
+        shutil.copy2(remote / relative, stage / relative)
+        expected = hashlib.sha256((stage / relative).read_bytes()).digest()
+        key = ModelFile.build_file_id("mixed", "one")
+        events = []
+        with _denied(final / blocked if blocked else Path(output) / "outside"), \
+                patch.object(ChildTrace, "authority", lambda _, row, decision: events.append(decision.reason)):
+            scan()
+            assert controller.scans.reconciled("two")
+            assert controller.scans.reconciled("one") == (blocked is None)
+            assert "one" in controller.scan_authority.remote
+            if blocked == "mixed":
+                assert (stage / relative).exists()
+                assert "reconciled_both_sides" not in events
+                return
+            assert (key, "new.zip") in controller._Controller__model_builder.get_finalizable_staging_leaf_candidates()
+            assert "reconciled_both_sides" in events
+            deadline = time.monotonic() + 3
+            while (stage / relative).exists() and time.monotonic() < deadline:
+                controller.process()
+                time.sleep(0.005)
+            assert not (stage / relative).exists()
+            assert hashlib.sha256((final / relative).read_bytes()).digest() == expected
+            assert (final / "mixed" / "existing").read_bytes() == b"keep"
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
+@pytest.mark.parametrize("blocked,prepared", [(".Trash", False), ("ordinary", True), ("mixed/denied", False)])
+def test_mixed_folder_queue_through_private_copy(tmp_path, blocked, prepared):
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as output, _controller(tmp_path, Path(output)) as (controller, scan):
+        final = Path(output) / "one"
+        stage = tmp_path / "one" / "stage"
+        remote = tmp_path / "one" / "remote"
+        for root in (final, stage, remote):
+            (root / "mixed").mkdir()
+        for index in range(4):
+            (final / "mixed" / f"existing-{index}").write_bytes(b"keep")
+        relative = "mixed/new.zip"
+        (remote / relative).write_bytes(b"verified payload")
+        expected = hashlib.sha256((remote / relative).read_bytes()).digest()
+        key = ModelFile.build_file_id("mixed", "one")
+        events = []
+        copy = placement_publication.copy_regular_file_to_temporary
+        original = PrivateMoveCopy._finish_preparation
+        ready = Event()
+
+        def finished(owner, job, *args):
+            original(owner, job, *args)
+            if job.ready:
+                ready.set()
+
+        with _denied(final / blocked), patch.object(PrivateMoveCopy, "_finish_preparation", finished), \
+                patch.object(ChildTrace, "authority",
+                lambda _, row, decision: events.append(decision.reason)), \
+                patch.object(placement_publication, "copy_regular_file_to_temporary", wraps=copy) as copies:
+            scan()
+            assert not controller.scans.reconciled("one")
+            queue_id = key if "/" not in blocked else ModelFile.build_file_id(relative, "one")
+            queued = _submit(controller, Controller.Command.Action.QUEUE, queue_id)
+            for _ in range(3):
+                controller.process()
+                if queued:
+                    break
+                scan()
+            assert queued == ["ok"]
+            assert controller._Controller__lftp.queue.call_count == 1
+            running = LftpJobStatus(1, LftpJobStatus.Type.MIRROR if queue_id == key else LftpJobStatus.Type.PGET,
+                                    LftpJobStatus.State.RUNNING, "mixed" if queue_id == key else relative, "")
+            running.path_pair_id = "one"
+            running.total_transfer_state = LftpJobStatus.TransferState(8, 16, 8, 16, 1)
+            controller._Controller__lftp.status.return_value = [running]
+            controller._lftp_status.next_poll_at = None
+            controller.process()
+            parent = controller._Controller__model.get_file(key)
+            row = parent if queue_id == key else next(row for row in parent.iter_children() if row.file_id == queue_id)
+            assert row.state == ModelFile.State.DOWNLOADING
+            shutil.copy2(remote / relative, stage / relative)
+            controller._Controller__lftp.status.return_value = []
+            controller._lftp_status.next_poll_at = None
+            controller.process()
+            scan()
+            if prepared:
+                deadline = time.monotonic() + 2
+                while not ready.wait(0.01) and time.monotonic() < deadline:
+                    controller.process()
+                assert ready.is_set(), (events[:5], copies.call_count)
+                payload, = (final / "mixed").glob("*/payload")
+                assert not (final / relative).exists()
+                assert hashlib.sha256(payload.read_bytes()).digest() == expected
+                assert hashlib.sha256((stage / relative).read_bytes()).digest() == expected
+                assert copies.call_count == 1
+                scan()
+            deadline = time.monotonic() + 3
+            while (stage / relative).exists() and time.monotonic() < deadline:
+                controller.process()
+                time.sleep(0.005)
+            assert not (stage / relative).exists(), (events[:5], copies.call_count)
+            assert hashlib.sha256((final / relative).read_bytes()).digest() == expected
+            assert copies.call_count == 1
+            for _ in range(2):
+                scan()
+            assert controller._Controller__lftp.queue.call_count == 1
+            assert copies.call_count == 1
+            for index in range(4):
+                assert (final / "mixed" / f"existing-{index}").read_bytes() == b"keep"
+            record, = controller.get_model_root_updates("one", [key])["records"]
+            assert not record["final_move_pending"]
+            assert not list((final / "mixed").glob("*/payload"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+def test_access_reversal_preserves_only_display_and_rejects_late_generations(tmp_path):
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        final = tmp_path / "final" / "one"
+        remote = tmp_path / "one" / "remote"
+        for root in (".Trash", "ordinary", "also-denied"):
+            for parent in (final, remote):
+                (parent / root).mkdir()
+                (parent / root / "item").write_bytes(b"old")
+        scan()
+        scanner = controller._Controller__local_scan_process
+        scanner.run_loop()
+        late = scanner.pop_results()
+        assert late and late[-1].is_full_snapshot
+        (final / ".Trash" / "item").write_bytes(b"fresh")
+        with _denied(final / "ordinary"), _denied(final / "also-denied"):
+            scan()
+            scans = controller.scans
+            key = ModelFile.build_file_id("ordinary", "one")
+            builder = controller._Controller__model_builder
+            assert builder.local_library_inventory_snapshot()[1]["one"].state == "stale"
+            assert scans.reconciled("two") and not scans.reconciled("one")
+            assert scans.observation("local", "one", ".Trash/item").state == "present"
+            assert scans.observation("local", "one", ".Trash/missing").state == "absent"
+            assert scans.observation("local", "one", "unlisted").state == "absent"
+            assert scans.observation("local", "one", "also-denied/item") is None
+            assert scans.observation("local", "one", "ordinary") is None
+            assert scans.observation("local", "one", "ordinary/item") is None
+            assert scans.observation("remote", "one", ".Trash") is None
+            assert scans.observation("local", "two", ".Trash") is None
+            assert builder.get_local_source_root(key).children[0].size == 3
+            assert builder.get_local_source_root(ModelFile.build_file_id(".Trash", "one")).children[0].size == 5
+            for event in late:
+                scanner._ScannerProcess__publish_result(event)
+            controller.process()
+            assert not scans.reconciled("one")
+            assert scans.observation("local", "one", "ordinary/item") is None
+            for action, target in ((Controller.Command.Action.QUEUE, "ordinary/item"),
+                                   (Controller.Command.Action.DELETE_LOCAL, "ordinary"),
+                                   (Controller.Command.Action.DELETE_REMOTE, "ordinary")):
+                replies = _submit(controller, action, ModelFile.build_file_id(target, "one"))
+                controller.process()
+                assert len(replies) == 1 and replies[0][1] == 409
+            assert not controller._Controller__lftp.queue.called
+        assert (final / "ordinary" / "item").read_bytes() == b"old"
+        (final / "ordinary" / "item").write_bytes(b"changed")
+        with _denied(final / ".Trash"):
+            scan()
+            assert scans.observation("local", "one", ".Trash/item") is None
+            assert scans.observation("local", "one", "ordinary/item").state == "present"
+            assert builder.get_local_source_root(key).children[0].size == 7
+            assert builder.get_local_source_root(ModelFile.build_file_id(".Trash", "one")).children[0].size == 5
+        scan()
+        assert scans.reconciled("one")
+        assert builder.local_library_inventory_snapshot()[1]["one"].state == "up_to_date"
+        assert not controller._Controller__lftp.queue.called
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("role", ["stage", "final"])
+def test_failed_metadata_does_not_authorize_absence_or_hide_readable_siblings(tmp_path, role):
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        parent = tmp_path / "final" / "one" if role == "final" else tmp_path / "one" / "stage"
+        (parent / "nested").mkdir()
+        for name in ("ordinary", "nested/.hidden", "nested/visible", "nested/z-readable", "z-readable"):
+            (parent / name).write_bytes(b"data")
+        original = os.stat
+
+        def stat(path, *args, **kwargs):
+            if isinstance(path, str) and path == str(parent / "ordinary"):
+                raise PermissionError(13, "access denied", path)
+            return original(path, *args, **kwargs)
+
+        from system import SystemScanner
+        entry = SystemScanner._SystemScanner__create_system_file
+
+        def read(scanner, row):
+            if row.name in (".hidden", "visible"):
+                raise PermissionError(13, "access denied", row.path)
+            return entry(scanner, row)
+
+        with patch("os.stat", side_effect=stat), patch.object(SystemScanner, "_SystemScanner__create_system_file", read):
+            scan()
+        scans = controller.scans
+        assert not scans.reconciled("one")
+        for path in ("ordinary", "nested/.hidden", "nested/visible", "nested"):
+            assert scans.observation("local", "one", path) is None
+        for path in ("z-readable", "nested/z-readable"):
+            assert scans.observation("local", "one", path).state == "present"
+        assert scans.observation("local", "one", "nested/missing").state == "absent"
+        scan()
+        assert scans.reconciled("one")

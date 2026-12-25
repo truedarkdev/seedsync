@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING
 from model import ModelFile
 
 from . import dispatch, root_proof
-from .authority import PairId, ScanToken
+from .authority import PairId, ScanSide, ScanToken
+from .coverage import PartialInventory, PathObservation
+from .intake import current_pair_scan_cohort
 
 if TYPE_CHECKING:
     from common import PathPair
@@ -26,6 +28,8 @@ class RootEvidence:
     progressive: _ProgressiveScanAccumulator | None
     local_pairs: frozenset[PairId]
     remote_pairs: frozenset[PairId]
+    remote_progressive: _ProgressiveScanAccumulator | None = None
+    partial: Mapping[tuple[str, PairId], PartialInventory] | None = None
 
 
 @dataclass
@@ -44,12 +48,77 @@ class ScanAccess:
         unknown = getattr(current.builder, "unknown_local_path_pair_ids_snapshot", None)
         return pair_id not in (unknown() if callable(unknown) else ())
 
+    def observation(self, side: ScanSide, pair: PairId, path: str) -> PathObservation | None:
+        """Join a partial census to the current process, inventory and exact adopted source."""
+        current = self.evidence()
+        survey = current.partial.get((side, pair)) if current.partial else None
+        if survey is None or survey.pair != pair or survey.side != side or current.builder is None:
+            return None
+        progress = current.progressive if side == "local" else current.remote_progressive
+        scanner = self.scanners()[0 if side == "local" else 1]
+        if (progress is None or progress.partial_inventory(pair) is not survey or scanner is None
+                or current_pair_scan_cohort(scanner, pair, survey.token) is None):
+            return None
+        name = path.split("/", 1)[0]
+        if progress.has_root_move_invalidation(pair, name):
+            return None
+        root_id = ModelFile.build_file_id(name, pair)
+        read = current.builder.get_local_source_root if side == "local" else current.builder.get_remote_source_root
+        proof = survey.observe(path)
+        return proof if proof is not None and proof.root is read(root_id) else None
+
+    def covered(self, pair: PairId, path: str) -> tuple[bool, bool]:
+        current = self.evidence()
+        return (pair in current.local_pairs or self.observation("local", pair, path) is not None,
+                pair in current.remote_pairs or self.observation("remote", pair, path) is not None)
+
+    def ready(self, file: ModelFile) -> bool:
+        return self.path_ready(file.path_pair_id, file.full_path)
+
+    def path_ready(self, pair: PairId, path: str) -> bool:
+        current = self.evidence()
+        if pair in current.local_pairs and pair in current.remote_pairs:
+            return self.reconciled(pair)
+        return all(self.covered(pair, path))
+
+    def remote_covered(self, file: ModelFile) -> bool:
+        if file.path_pair_id in self.evidence().remote_pairs:
+            return True
+        proof = self.observation("remote", file.path_pair_id, file.full_path)
+        return proof is not None and proof.state == "present"
+
+    def resume_blocked(self, pair: PairId, path: str) -> bool:
+        # Explicit retired transfers have their own physical proof. A known
+        # denial on the dependency still vetoes that alternative route.
+        progress = self.evidence().progressive
+        denied = getattr(progress, "access_denied", None)
+        return callable(denied) and denied(pair) is True and (
+            self.observation("local", pair, path) is None)
+
+    def blocked(self, file: ModelFile, side: ScanSide | None = None) -> bool:
+        return self.unresolved(file.path_pair_id, file.full_path, side)
+
+    def unresolved(self, pair: PairId, path: str, side: ScanSide | None = None) -> bool:
+        """A failure fences work until a fresh traversal covers its entire dependency."""
+        current = self.evidence()
+        sources: tuple[ScanSide, ...] = (side,) if side else ("local", "remote")
+        for source in sources:
+            progress = current.progressive if source == "local" else current.remote_progressive
+            failed = getattr(progress, "failure_pending", None)
+            if (callable(failed) and failed(pair) is True
+                    and self.observation(source, pair, path) is None):
+                return True
+        return False
+
     def check(
             self, file: ModelFile, diagnostic: root_proof.Diagnostic = None, *, allow_reconciled: bool = False,
     ) -> root_proof.RootCheck:
         current = self.evidence()
+        remote = current.remote_pairs
+        if file.path_pair_id not in remote and self.remote_covered(file):
+            remote = remote | {file.path_pair_id}
         return root_proof.assess(
-            file, current.builder, current.local_scan, current.progressive, remote_pairs=current.remote_pairs,
+            file, current.builder, current.local_scan, current.progressive, remote_pairs=remote,
             local_pairs=current.local_pairs if allow_reconciled else (), diagnostic=diagnostic,
         )
 

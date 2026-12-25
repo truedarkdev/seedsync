@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from .placement_paths import PlacementPaths
     from .queue_retry import DeferredQueueIntent
     from .scan.progressive import _ProgressiveScanAccumulator
+    from .scan.access import ScanAccess
 
 
 class QueueLocalProof(Protocol):
@@ -77,6 +78,7 @@ class QueueReadiness:
     reconciled: Callable[[str | None], bool]
     staging_scope_clear: StagingScopeClear
     census_current: Callable[[], bool]
+    coverage: ScanAccess | None = None
 
     def observe(
             self, intent: DeferredQueueIntent, file: ModelFile | None, prove: bool, initial: bool,

@@ -792,7 +792,9 @@ class AutoQueue:
 
     def __is_reconciliation_ready(self, file: ModelFile) -> bool:
         scans = getattr(self.__controller, "scans", None)
-        checker = scans.reconciled if isinstance(scans, ScanAccess) else getattr(self.__controller, "is_path_pair_reconciled", None)
+        if isinstance(scans, ScanAccess):
+            return scans.ready(file)
+        checker = getattr(self.__controller, "is_path_pair_reconciled", None)
         return not callable(checker) or bool(checker(file.path_pair_id))
 
     def __current_model_by_id(self) -> dict[str, ModelFile]:

@@ -45,6 +45,7 @@ from .download_history import DownloadHistory
 from .final_folder_presentation import final_presentation_sources, final_projection
 from .transfer_lifecycle import read_lifecycle_epochs
 from .scan.authority_state import scan_read
+from .scan.access import ScanAccess
 from . import private_observation, retirement_trace
 from .retirement_trace import Outcome as RetirementOutcome
 from .root_move_retries import RootMoveRetries
@@ -1417,6 +1418,7 @@ class ModelUpdater:
             membership, pending, getattr(getattr(controller, "scans", None), "reconciled", None),
             getattr(builder, "has_complete_local_coverage", None),
             getattr(builder, "has_verified_complete_staging_remote_identity", None), idle_pairs=idle_pairs,
+            path_ready=controller.scans.path_ready if isinstance(getattr(controller, "scans", None), ScanAccess) else None,
         )
         result = reconcile(
             filtered, proven, diagnostic_statuses=membership.intake.rows,
@@ -1812,6 +1814,7 @@ class ModelUpdater:
             if hasattr(controller, "_completion_custody") else None,
             idle=lambda: bool(getattr(getattr(controller, "_lftp_status", None), "idle_authoritative", False)),
             trace=self.completion_trace, correlation=transfer.observations.correlation,
+            remote_covered=controller.scans.remote_covered if isinstance(getattr(controller, "scans", None), ScanAccess) else None,
         )
         handoff_released = pending_completions.folders.reconcile(
             local_scan_session, local_scan_generation, getattr(controller, "_Controller__progressive_local_scan_state", None),
@@ -2076,10 +2079,17 @@ class ModelUpdater:
                 fresh=bool(transfer.rows.intake.fresh), healthy=bool(transfer.rows.intake.healthy),
             )
             candidates = ChildCandidates.read(leaf_candidates, active_leaf_transfers)
+            scans = getattr(controller, "scans", None)
             if candidates.rows:
+                def verified_folder(key: str) -> bool:
+                    if isinstance(scans, ScanAccess):
+                        root = model_builder.get_remote_source_root(key)
+                        if root is not None and scans.unresolved(root.path_pair_id, root.name):
+                            return False
+                    return model_builder.has_verified_complete_staging_remote_identity(key)
+
                 candidates.reserve_complete_folders(
-                    transfer.rows.consumed, completions.snapshot().file_ids,
-                    model_builder.has_verified_complete_staging_remote_identity,
+                    transfer.rows.consumed, completions.snapshot().file_ids, verified_folder,
                 )
             # Do not let a new leaf move invalidate a saved folder's proof
             # while the Queue is being verified. Other roots remain eligible.
@@ -2097,6 +2107,7 @@ class ModelUpdater:
                     pair in scan_read(controller, "local", "_Controller__reconciled_local_path_pair_ids", ()),
                     pair in scan_read(controller, "remote", "_Controller__reconciled_remote_path_pair_ids", ()),
                 ),
+                scoped=scans if isinstance(scans, ScanAccess) else None,
                 resume=getattr(controller, "_has_retired_child_resume_route", None),
                 prune=getattr(controller, "_prune_child_finalization_retry_state", None),
                 stopped=getattr(controller, "_Controller__is_explicitly_stopped", None), trace=child_trace,

@@ -8,7 +8,8 @@ import time
 from datetime import datetime
 from typing import List, Optional
 
-from .contract import IScanner, ScannerError, ScanProgressCallback
+from .contract import IScanner, ScannerError, ScanProgressCallback, Traversal
+from .coverage import TraversalGaps
 from .local_manifest import LocalRootManifest, confirm_final_folder
 from .schedule import ScanSchedule
 from common import overrides, Localization, Constants
@@ -576,7 +577,7 @@ class LocalScanner(IScanner):
                         finish_optional_duration(self.__performance_diagnostics,
                             DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
                     final_root_complete = not self.__scanner.scan_root_had_errors(root_name)
-                    if result is None:
+                    if result is None and final_root_complete:
                         # The manifest established that this root was present;
                         # do not publish a complete snapshot that treats its
                         # disappearance as authoritative absence.  Keep this
@@ -613,7 +614,7 @@ class LocalScanner(IScanner):
                         finish_optional_duration(self.__performance_diagnostics,
                             DURATION_LOCAL_SCAN_FILESYSTEM_TRAVERSAL, filesystem_started)
                     staging_root_complete = not self.__staging_scanner.scan_root_had_errors(root_name)
-                    if staging_result is None:
+                    if staging_result is None and staging_root_complete:
                         # Staging roots share the same manifest authority as
                         # Final roots.  A vanished root must not be published
                         # as a complete authoritative absence.
@@ -732,9 +733,14 @@ class LocalScanner(IScanner):
                     self.__staging_scanner is not None and self.__staging_scanner.scan_had_errors):
                 source_scanner = self.__scanner if self.__scanner.scan_had_errors else self.__staging_scanner
                 namespace = self.__completed_failed_scan_namespace(manifest.names)
-                raise self.__recoverable_scan_error(
+                failure = self.__recoverable_scan_error(
                     "scan_had_errors", scanner=source_scanner, namespace=namespace,
                 )
+                if namespace is not None:
+                    gaps = TraversalGaps(self.__scanner.unreadable,
+                                         self.__staging_scanner.unreadable if self.__staging_scanner else frozenset())
+                    failure.partial[self.__path_pair_id] = Traversal(gaps, manifest.complete(), namespace)
+                raise failure
             progress_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION)
             try:
                 self.__progress_callback([], self.__path_pair_id, self.__path_pair_name, None, True)

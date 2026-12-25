@@ -990,6 +990,7 @@ class Controller:
                 getattr(self, "_Controller__local_scan_process", None),
                 getattr(self, "_Controller__progressive_local_scan_state", None),
                 *read_coverage(self),
+                getattr(self, "_Controller__progressive_remote_scan_state", None), self.scan_authority.partial,
             ),
             lambda: (getattr(self, "_Controller__local_scan_process", None), getattr(self, "_Controller__remote_scan_process", None)),
             lambda: getattr(self, "_Controller__path_pairs_by_id", {}), missing,
@@ -1895,6 +1896,7 @@ class Controller:
                 self.events.command, self.transfer_lifecycle.advance, self.scans.reconciled,
                 self._has_active_collision_comparison, self.pair_activity.busy_ids,
                 self.transfer_authority.lifecycle_token, self.placement_authority.fence, self.queue_command, self.transfer_authority.remote_delete_eligible,
+                self.scans.blocked,
             ), self.__MAX_MOVE_FAILURES, self.logger,
         )
 
@@ -2037,6 +2039,7 @@ class Controller:
             self.scans.proof, self.scans.has_proof,
             self.scans.fresh, self.scans.missing, self.__invalidate_queue_scan,
             self.scans.reconciled, self.__queue_staging_scope_clear, lambda: self._completion_custody().census_current(),
+            self.scans,
         )
 
     def __queue_scan_state(self) -> QueueScanState:

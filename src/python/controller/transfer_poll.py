@@ -109,6 +109,7 @@ def idle_completions(
         poll: PollMembership, pending: Mapping[str, PendingQueueDispatch],
         reconciled: Callable[[str | None], bool] | None, covered: Callable[[str], bool] | None,
         verified: Callable[[str], bool] | None, *, idle_pairs: frozenset[str] = frozenset(),
+        path_ready: Callable[[str | None, str], bool] | None = None,
 ) -> set[str]:
     """Hand off an unseen job only on proved absence and verified staged content."""
     proven: set[str] = set()
@@ -119,7 +120,10 @@ def idle_completions(
         if poll.intake.rows and (dispatch.path_pair_id not in idle_pairs or not dispatch.submission_started):
             continue
         try:
-            if reconciled(dispatch.path_pair_id) and covered(key) is True and verified(key) is True:
+            ready = reconciled(dispatch.path_pair_id) or (path_ready is not None
+                     and ModelFile.build_file_id(dispatch.name, dispatch.path_pair_id) == key
+                     and path_ready(dispatch.path_pair_id, dispatch.name))
+            if ready and covered(key) is True and verified(key) is True:
                 proven.add(key)
         except Exception:
             continue

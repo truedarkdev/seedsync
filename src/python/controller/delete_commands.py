@@ -76,6 +76,7 @@ class DeleteEffects:
     fence: Callable[[PlacementCommandScope], PlacementFence]
     enqueue: Callable[[Command], None]
     remote_delete_eligible: Callable[[ModelFile], bool]
+    blocked: Callable[[ModelFile], bool] = lambda _: False
 
 
 @dataclass(frozen=True)
@@ -191,6 +192,9 @@ class DeleteExecution:
 
     def launch_worker(self, delete: DeleteCommand, proof: LocalDeleteProof | None) -> None:
         file = delete.file
+        if self.effects.blocked(file):
+            delete.refuse("Delete target could not be verified")
+            return
         if not delete.reserve_worker(proof, partial(self.folder_resume().cancel, file), self.effects.advance):
             return
         if proof is not None:
@@ -219,6 +223,11 @@ class DeleteExecution:
     def delete_local(self, delete: DeleteCommand) -> None:
         command, file = delete.command, delete.file
         file_id, auto_purge = file.file_id, command.auto_purge
+        if self.effects.blocked(file):
+            if auto_purge is not None:
+                self.purge.defer(file.path_pair_id, file_id)
+            delete.refuse("Delete target could not be verified")
+            return
         if auto_purge is not None:
             pair = self.paths().pairs.get(file.path_pair_id)
             if not delete.verify_auto_purge(

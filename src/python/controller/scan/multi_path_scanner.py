@@ -4,7 +4,7 @@ import logging
 from typing import Callable, List, Optional
 
 from .schedule import ScanSchedule, StartupOrder, run_bounded
-from .contract import IScanner, ScannerError, ScanProgressCallback
+from .contract import IScanner, ScannerError, ScanProgressCallback, Traversal
 from .local_scanner import LocalScanner
 from .remote_scanner import GenerationInstall, RemoteScanLease, RemoteScanner
 from common import overrides
@@ -102,6 +102,7 @@ class MultiPathLocalScanner(IScanner):
     def scan(self) -> List[SystemFile]:
         all_files: List[SystemFile] = []
         recoverable_errors: List[str] = []
+        partial: dict[str | None, Traversal] = {}
         failure_origin: Optional[dict[str, object]] = None
         failed_local_namespace_by_pair: dict[Optional[str], frozenset[str]] = {}
         local_access_denied_pairs: set[str | None] = set()
@@ -157,6 +158,8 @@ class MultiPathLocalScanner(IScanner):
                     self.logger.warning(error_message)
                     if not err.recoverable:
                         raise err
+                    if scanner.path_pair_id in err.partial:
+                        partial[scanner.path_pair_id] = err.partial[scanner.path_pair_id]
                     self.__failed_path_pair_ids.add(scanner.path_pair_id)
                     recoverable_errors.append(error_message)
                 for system_file in files:
@@ -169,7 +172,7 @@ class MultiPathLocalScanner(IScanner):
             raise ScannerError(
                 "Local scan completed with recoverable errors: {}".format("; ".join(recoverable_errors)),
                 recoverable=True,
-                files=all_files,
+                partial=partial, files=all_files,
                 failure_origin=failure_origin if recoverable_error_count == 1 else None,
                 failed_local_namespace_by_pair=failed_local_namespace_by_pair,
                 local_access_denied_pairs=local_access_denied_pairs,
@@ -270,6 +273,7 @@ class MultiPathRemoteScanner(IScanner):
     def scan(self) -> List[SystemFile]:
         all_files: List[SystemFile] = []
         recoverable_errors: List[str] = []
+        partial: dict[str | None, Traversal] = {}
         self.__failed_path_pair_ids = set()
         scanners = [scanner for scanner in self.__scanners if self.__scan_target_path_pair_ids is None or
                     scanner.path_pair_id in self.__scan_target_path_pair_ids]
@@ -343,6 +347,8 @@ class MultiPathRemoteScanner(IScanner):
                     self.logger.warning(error_message)
                     if not err.recoverable:
                         raise err
+                    if scanner.path_pair_id in err.partial:
+                        partial[scanner.path_pair_id] = err.partial[scanner.path_pair_id]
                     self.__failed_path_pair_ids.add(scanner.path_pair_id)
                     recoverable_errors.append(error_message)
                 for system_file in files:
@@ -355,7 +361,7 @@ class MultiPathRemoteScanner(IScanner):
             raise ScannerError(
                 "Remote scan completed with recoverable errors: {}".format("; ".join(recoverable_errors)),
                 recoverable=True,
-                files=all_files
+                partial=partial, files=all_files
             )
         return all_files
 

@@ -34,6 +34,14 @@ def completed_pair_sources(
         for (pair, _), file in evidence.snapshot_for_pairs(set(sources)).items():
             if pair in sources:
                 sources[pair].roots.append(file)
+    # Install the projection without admitting the pair as healthy. The matching
+    # gap index is consulted separately by every path-scoped operation.
+    if (result is not None and isinstance(evidence, _ProgressiveScanAccumulator) and evidence.side == "remote" and process_session
+            and result.session_token == process_session == evidence.session_token):
+        for pair, _ in result.change.revisions if result.change is not None else ():
+            survey = evidence.partial_inventory(pair)
+            if survey is not None and getattr(result, "_scan_failure_tokens_by_pair", {}).get(pair) == survey.token:
+                sources[pair] = CompletedPairSource(survey.token, list(survey.roots.values()))
     return sources
 
 

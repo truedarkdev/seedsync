@@ -60,6 +60,7 @@ class CompletionGate:
     idle: Callable[[], bool]
     trace: CompletionTrace
     correlation: str | None
+    remote_covered: Callable[[ModelFile], bool] | None = None
 
     def current_scan(self) -> tuple[LocalScanCohort | None, _ProgressiveScanAccumulator | None]:
         process, accumulator = self.scans()
@@ -88,8 +89,9 @@ class CompletionGate:
                 return proof.receipt
             return None
 
+        remote = pair in self.remote or (self.remote_covered is not None and self.remote_covered(file) is True)
         scope = CompletionScope(
-            pair in self.local, pair in self.remote, self.poll.healthy, self.idle(),
+            pair in self.local, remote, self.poll.healthy, self.idle(),
             file_id in self.poll.active, pair is not None and file.name in self.poll.unscoped,
         )
         decision = scope.authorize(lambda: self._local_root(file, file_id, witness), peer,
@@ -104,8 +106,11 @@ class CompletionGate:
             if file.is_dir and file.path_pair_id is not None and isinstance(process, ScannerProcess):
                 # Queue and finish must agree on the latest scan covering this folder.
                 # A scan of another pair advances the process but not this root.
+                remote = set(self.remote)
+                if file.path_pair_id not in remote and self.remote_covered is not None and self.remote_covered(file):
+                    remote.add(file.path_pair_id)
                 return root_proof.assess(
-                    file, self.builder, process, accumulator, remote_pairs=set(self.remote),
+                    file, self.builder, process, accumulator, remote_pairs=remote,
                 ).proof is not None
             cohort = LocalScanCohort.bind(getattr(process, "session_token", None), getattr(process, "generation", None))
             if cohort is None:

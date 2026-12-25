@@ -77,6 +77,7 @@ class QueueDirectoryEvidence:
     missing: Callable[[], bool]
     request: Callable[[DeferredQueueIntent], bool]
     wait_details: Callable[[], dict[str, object]]
+    blocked: Callable[[], bool] | None = None
 
     def read(self, origin: str) -> tuple[bool, bool]:
         proven = self.current()
@@ -347,6 +348,8 @@ class QueueCommand:
                 return IdempotentQueue(command, file, stopped, False, owned)
             self.decision("rejected", "idempotent_claim_settlement_pending")
             return QueueRouteRefusal("idempotent_claim_settlement_pending", "Queue collision cleanup is still pending; Queue was rejected", 409)
+        if route is not QueueRoute.NEEDS_SCAN and directory.blocked is not None and directory.blocked():
+            return self.decline(QueueRouteRefusal("collision_authority_unknown", "Queue preflight is not safe", 409), retire)
         if (refusal := route.refusal) is not None:
             return self.decline(refusal, retire)
         if route is QueueRoute.NEEDS_SCAN:

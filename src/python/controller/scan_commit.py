@@ -10,7 +10,10 @@ from collections import Counter
 from itertools import islice
 from typing import TYPE_CHECKING
 
-from .scan.authority_state import scan_read
+from model import ModelFile
+
+from .scan.authority_state import ScanAuthorityState, scan_read
+from .scan.coverage import PartialInventory
 from .build_route import BuildRoute
 from .bounded_render import OrdinaryLocalAdditionRender
 from .model_builder import ModelBuilder
@@ -107,12 +110,40 @@ def settle_sources(folders: FolderPublication, model_builder: ModelBuilder, scan
             pending_local_addition.file_id if pending_local_addition is not None else None,
         )
         local_root_sources = proof_inputs.sources
+        incomplete: set[str] = set()
+        owner = getattr(controller, "scan_authority", None)
+        surveys: dict[tuple[str, str | None], PartialInventory] = {}
+        if isinstance(owner, ScanAuthorityState):
+            for source in (scan_wave.intake.local, scan_wave.intake.remote):
+                progress, result = source.accumulator, source.result
+                if not isinstance(progress, _ProgressiveScanAccumulator):
+                    continue
+                side = progress.side
+                if result is None or result.change is None:
+                    continue
+                for pair, _ in result.change.revisions:
+                    owner.partial.pop((side, pair), None)
+                    survey = progress.partial_inventory(pair)
+                    if survey is None or getattr(result, "_scan_failure_tokens_by_pair", {}).get(pair) != survey.token:
+                        continue
+                    if side == "remote":
+                        if pair in sources.adoptions and sources.adoptions[pair].remote == survey.token:
+                            owner.partial[side, pair] = survey
+                        continue
+                    surveys[side, pair] = survey
+                    for name, row in survey.roots.items():
+                        key = ModelFile.build_file_id(name, pair)
+                        if (key not in local_root_sources and not progress.has_root_move_invalidation(pair, name)
+                                and survey.gaps.partial_directory(name)):
+                            local_root_sources[key] = (row, *survey.token)
+                            incomplete.add(key)
 
         def adopt_local_root_sources() -> None:
             if type(model_builder) is ModelBuilder and proof_inputs.input_known and \
                     isinstance(local_accumulator, _ProgressiveScanAccumulator):
                 model_builder.adopt_local_root_scan_sources(
                     local_root_sources, completed_pair_token=local_accumulator.completed_pair_token,
+                    **({"incomplete": frozenset(incomplete)} if incomplete else {}),
                 )
             else:
                 local_root_source_adopter(local_root_sources)
@@ -135,6 +166,8 @@ def settle_sources(folders: FolderPublication, model_builder: ModelBuilder, scan
             controller.logger.debug("Ignoring local root source adoption failure", exc_info=True)
         else:
             local_root_source_adoption_succeeded = True
+            if isinstance(owner, ScanAuthorityState):
+                owner.partial.update(surveys)
         if scan_wave.intake.progressive and local_root_source_adoption_succeeded:
             _record_selected_root_scan_join(
                 controller, scan_wave.drain.local, side="local",

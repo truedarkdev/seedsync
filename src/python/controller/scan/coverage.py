@@ -1,0 +1,155 @@
+"""Path evidence from a traversal that finished with localized access errors."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from os.path import normcase
+from typing import Literal
+
+from common import Constants
+from system import SystemFile
+
+from .authority import PairId, ScanSide, ScanToken
+
+
+Components = tuple[str, ...]
+
+
+def _key(part: str) -> str:
+    return normcase(part.encode("utf-8", "surrogateescape").decode("utf-8", "replace"))
+
+
+def _aliases(name: str) -> set[str]:
+    temporary = name + Constants.LFTP_TEMP_FILE_SUFFIX
+    return {name, temporary, name + ".lftp-pget-status", temporary + ".lftp-pget-status"}
+
+
+@dataclass(frozen=True, slots=True)
+class TraversalGaps:
+    """Only emitted after the entire manifest has been visited, never on loss of transport."""
+
+    final: frozenset[Components] = frozenset()
+    staging: frozenset[Components] = frozenset()
+    remote: frozenset[Components] = frozenset()
+
+    def paths(self, side: ScanSide) -> frozenset[Components]:
+        if side == "remote":
+            return self.remote if not self.final and not self.staging else frozenset()
+        return self.final | self.staging if not self.remote else frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class PathObservation:
+    token: ScanToken
+    state: Literal["present", "absent"]
+    root: SystemFile | None
+
+
+class _Gaps:
+    """Component index. A covered subtree must have neither a denied ancestor nor a denied descendant."""
+
+    def __init__(self) -> None:
+        self.denied = False
+        self.children: dict[str, _Gaps] = {}
+
+    def add(self, path: Components) -> None:
+        node = self
+        for part in path:
+            node = node.children.setdefault(_key(part), _Gaps())
+        node.denied = True
+
+    def overlaps(self, path: Components) -> bool:
+        node = self
+        for part in path:
+            if node.denied:
+                return True
+            if any(_key(alias) in node.children for alias in _aliases(part) - {part}):
+                return True
+            child = node.children.get(_key(part))
+            if child is None:
+                return False
+            node = child
+        return True
+
+    def partial_directory(self, name: str) -> bool:
+        node = self.children.get(_key(name))
+        return node is not None and not node.denied and bool(node.children)
+
+    def project(self, current: SystemFile | None, previous: SystemFile | None) -> SystemFile | None:
+        """Only borrow old observations under denied paths. Never replace them with a fake empty directory."""
+        if self.denied:
+            return previous
+        if current is None or not current.is_dir:
+            return current
+        retained = {_key(row.name): row for row in previous.iter_children()} if previous is not None else {}
+        children: list[SystemFile] = []
+        for child in current.iter_children():
+            name = _key(child.name)
+            gap = self.children.get(name)
+            if gap is not None:
+                child = gap.project(child, retained.pop(name, None))
+            if child is not None:
+                children.append(child)
+        children.extend(row for name, row in retained.items() if name in self.children and self.children[name].denied)
+        return current.copy(children=sorted(children, key=lambda row: row.name))
+
+
+@dataclass(frozen=True, slots=True)
+class PartialInventory:
+    pair: PairId
+    side: ScanSide
+    token: ScanToken
+    gaps: _Gaps
+    roots: dict[str, SystemFile]
+    namespace: frozenset[str]
+
+    @classmethod
+    def admit(cls, pair: PairId, side: ScanSide, token: ScanToken,
+              unreadable: TraversalGaps, files: list[SystemFile], namespace: frozenset[str],
+              previous: dict[str, SystemFile], protected: set[str]) -> PartialInventory | None:
+        paths = unreadable.paths(side)
+        if not paths or () in paths or any(file.path_pair_id != pair for file in files):
+            return None
+        index = _Gaps()
+        for path in paths:
+            index.add(path)
+        roots: dict[str, SystemFile] = {}
+        for file in files:
+            if file.name in roots or file.name_lossy:
+                index.add((file.name,))
+            roots[file.name] = file
+        for name in protected:
+            index.add((name,))
+        for name in roots.keys() | previous.keys():
+            gap = index.children.get(_key(name))
+            if gap is None:
+                continue
+            row = gap.project(roots.get(name), previous.get(name))
+            if row is None:
+                roots.pop(name, None)
+            else:
+                roots[name] = row
+        return cls(pair, side, token, index, roots, namespace)
+
+    def observe(self, path: str) -> PathObservation | None:
+        parts = tuple(path.split("/"))
+        if any(part in ("", ".", "..") or "\\" in part or "\0" in part for part in parts) or self.gaps.overlaps(parts):
+            return None
+        root = self.roots.get(parts[0])
+        if root is None:
+            if any(_key(alias) in self.namespace for alias in _aliases(parts[0])):
+                return None
+            return PathObservation(self.token, "absent", None)
+        current = root
+        for name in parts[1:]:
+            if not current.is_dir or current.name_lossy or current.has_staging_collision:
+                return None
+            matches = [child for child in current.iter_children() if _key(child.name) == _key(name)]
+            if not matches:
+                return PathObservation(self.token, "absent", root)
+            if len(matches) != 1 or matches[0].name != name or matches[0].name_lossy:
+                return None
+            current = matches[0]
+        if current.name_lossy:
+            return None
+        return PathObservation(self.token, "present", root)

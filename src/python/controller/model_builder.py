@@ -712,6 +712,7 @@ class ModelBuilder:
     def adopt_local_root_scan_sources(
             self, sources: object, *,
             completed_pair_token: Callable[[Optional[str]], tuple[str, int] | None] | None = None,
+            incomplete: frozenset[str] = frozenset(),
     ) -> None:
         """Adopt exact Local sources and invalidate consumers of changed scan proof."""
         trace_enabled = _breadcrumb_effectively_enabled(
@@ -722,7 +723,7 @@ class ModelBuilder:
             adoption = self.__local_sources.adopt(
                 sources, publish_sources=self.__publish_adopted_local_sources,
                 observe_proof_changes=trace_enabled or (self.__cached_model is not None and cached_authority is not None),
-                completed_pair_token=completed_pair_token,
+                completed_pair_token=completed_pair_token, incomplete=incomplete,
             )
         except Exception:
             self.__local_sources.revoke_proofs()

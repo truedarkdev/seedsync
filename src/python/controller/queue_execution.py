@@ -13,7 +13,7 @@ from transfer.observation import requires_census
 from . import command_trace
 from .child_resume import ChildQueueSource
 from .placement_boundary import ChildPublicationBoundary
-from .queue_admission import ChildQueueGuard, QueueOwnership
+from .queue_admission import ChildQueueGuard, QueueOwnership, QueueStagingAuthority
 from .queue_command import QueueCommand, QueueDirectoryEvidence, QueueStageEvidence
 from .queue_dispatch import QueueLaunch, queue_final_inventory, source_identity as queue_source_identity
 from .startup_resume import FileResumePermission
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from .path_pair_refresh import PathPairRefreshRequests
     from .placement_boundary import PlacementFence
     from .placement_commands import PlacementCommandScope
-    from .queue_admission import QueuePublication, QueueStagingAuthority, StagingPlan, StagingQueueGuard
+    from .queue_admission import QueuePublication, StagingPlan, StagingQueueGuard
     from .queue_collision_admission import QueueCollisionAdmission
     from .queue_command import QueueTarget
     from .queue_dispatch import QueueTransport
@@ -143,12 +143,16 @@ class QueueIssuer:
                 pending_timeout=max(1, getattr(self.status, "max_age_seconds", 3)),
             )
 
+        # Manual directories already recheck current root or descriptor-backed
+        # absence at reservation. Keep that independent physical proof.
+        coverage = readiness.coverage if not file.is_dir or command.origin == "auto_queue" else None
         admitted = turn.admit(
             readiness.builder, QueueDirectoryEvidence(
                 partial(readiness.has_local_proof, file), partial(readiness.reconciled, file.path_pair_id),
                 lambda: readiness.missing_root(file, probe=True) is not None,
                 partial(waits.request_scan, phase="initial_rescan"),
                 partial(readiness.defer_details, file, False),
+                partial(coverage.blocked, file) if coverage else None,
             ), QueueStageEvidence(
                 lambda current: self.read_target(turn, current, fail),
                 partial(self.staging_plan, file), waits.timeout,
@@ -214,6 +218,13 @@ class QueueIssuer:
             staging_guard, dispatch, saved_folder=partial(self.startup.native_current, local),
             staging=self.stage_current, folder=self.writes.authority.native_current,
         )
+
+        previous_check = check_authority
+        if coverage is not None:
+            def check_authority() -> QueueStagingAuthority:
+                if coverage.blocked(file):
+                    return QueueStagingAuthority.CHANGED
+                return previous_check() if previous_check is not None else QueueStagingAuthority.CURRENT
 
         queue_lftp = transfer.bind(
             self.transport.backend, exclude_patterns, transport_flow_id, queue_diagnostic_recorder,
