@@ -1709,6 +1709,7 @@ class Lftp:
         self.__path_pairs_by_id: Dict[str, Dict[str, str]] = {}
         self.__last_command_timed_out = False
         self.__response_pending = False
+        self.__cancel_prompt: Optional[str] = None
         self.__status_timeout_predecessor_correlation: Optional[str] = None
         self.__status_timeout_predecessor_monotonic_time_ns: Optional[int] = None
         self.__last_status_poll_healthy = True
@@ -2345,10 +2346,33 @@ class Lftp:
         failure = terminal_error() or "terminal_backlog"
         return finish(failure, failure)
 
+    def __expect_owned_prompt(self, timeout: int | float) -> None:
+        # A late cancellation must retire at its own acknowledgement, not
+        # at a stray prompt left by the preceding command.
+        marker = getattr(self, "_Lftp__cancel_prompt", None)
+        if marker is not None:
+            deadline = time.monotonic() + timeout
+            self.__process.expect(marker, timeout=timeout)
+            self.__cancel_prompt = None
+            self.__check_cancel_output()
+            timeout = max(0.0, deadline - time.monotonic())
+        self.__process.expect(self.__expect_pattern, timeout=timeout)
+        self.__response_pending = False
+        if marker is not None:
+            self.__check_cancel_output()
+
+    def __check_cancel_output(self) -> None:
+        reply = self.__normalize_output(self.__decode_spawn_output(self.__process.before))
+        if self.__detect_ssh_host_key_prompt(reply) or self.__detect_errors_from_output(reply):
+            self.__pending_error = "Lftp status terminal reported a backend error"
+            if _SOURCE_READ_DENIED.search(reply):
+                self.__record_source_read_denied()
+            raise LftpError(self.__pending_error)
+
     @with_check_process
     def __run_command(self,
                       command: str,
-                      timeout_seconds: Optional[int] = None,
+                      timeout_seconds: float | None = None,
                       require_prompt_ready: bool = True,
                       status_poll: bool = False,
                       low_latency: bool = False,
@@ -2524,8 +2548,7 @@ class Lftp:
                                 "retained_before": "unknown"})
                         raise LftpError(self.__pending_error)
                 try:
-                    self.__process.expect(self.__expect_pattern,
-                        timeout=STATUS_POLL_PROMPT_READY_TIMEOUT_SECONDS)
+                    self.__expect_owned_prompt(STATUS_POLL_PROMPT_READY_TIMEOUT_SECONDS)
                 except pexpect.exceptions.TIMEOUT as exc:
                     reject_predecessor_error()
                     self.__last_command_timed_out = True
@@ -2543,7 +2566,6 @@ class Lftp:
                     record_diagnostic_child(exc, classification="eof", phase="prompt")
                     record_status_trace("process_eof", failure_reason="eof", exception=exc)
                     raise LftpError("Lftp process terminated before response synchronization")
-                self.__response_pending = False
                 reject_predecessor_error()
                 synchronized_response = True
                 pty_readiness = "ready"
@@ -2594,9 +2616,19 @@ class Lftp:
                 record_pty_trace("pre_write")
             if log_command_output:
                 self.logger.debug("command: {}".format(command.encode('utf8', 'surrogateescape')))
+            cancellation = not status_poll and re.fullmatch(r"kill (?:all|[0-9]+)", command) is not None
             try:
                 if status_poll:
                     self.__process.send(command + "\n")
+                elif cancellation:
+                    # Interrupting an SSH handshake can suppress LFTP's kill
+                    # prompt. Submit a harmless acknowledgement in the same
+                    # write. Its own prompt fences any subsequent command.
+                    marker = "seedsync_cancel_" + secrets.token_hex(16)
+                    self.__process.sendline(command + "\necho " + marker)
+                    self.__cancel_prompt = marker + r"\r?\n"
+                    if timeout_seconds is None:
+                        timeout_seconds = STATUS_POLL_PROMPT_READY_TIMEOUT_SECONDS
                 else:
                     self.__process.sendline(command)
                 self.__response_pending = True
@@ -2807,8 +2839,7 @@ class Lftp:
                         self.__last_status_poll_failure_reason = "timeout"
                 else:
                     try:
-                        self.__process.expect(self.__expect_pattern, timeout=timeout_seconds)
-                        self.__response_pending = False
+                        self.__expect_owned_prompt(timeout_seconds)
                         record_pty_trace("prompt", "prompt_ready")
                         record_command_trace("prompt_ready")
                     except pexpect.exceptions.TIMEOUT as exc:
@@ -2822,6 +2853,8 @@ class Lftp:
                         out = self.__normalize_output(self.__decode_spawn_output(self.__process.before))
                         record_pty_trace("prompt", "prompt_timeout", exc)
                         record_command_trace("prompt_timeout", out)
+                        if cancellation and timeout_seconds:
+                            raise LftpError("Lftp cancellation response is still pending") from exc
                         if not self.__raise_lftp_error_for_ssh_host_key_prompt(out, "running command"):
                             self.logger.warning("Lftp timeout exception")
                         pass
@@ -4299,20 +4332,24 @@ class Lftp:
         self.__clear_status_timeout_predecessor()
         try:
             self.kill_all()
+            if self.__response_pending:
+                try:
+                    self.__expect_owned_prompt(STATUS_POLL_PROMPT_READY_TIMEOUT_SECONDS)
+                except (pexpect.exceptions.TIMEOUT, pexpect.exceptions.EOF):
+                    raise LftpError("Lftp cancellation was not acknowledged during shutdown") from None
             self.__process.sendline("exit")
-            self.__process.close(force=True)
         finally:
             self.__clear_status_timeout_predecessor()
+            self.__process.close(force=True)
 
     def __settle_timed_out_status_reply(self) -> None:
         """Drain the previously sent reply on its existing PTY owner."""
         if self.last_status_poll_failure_reason != "timeout" or not self.__response_pending:
             return
         try:
-            self.__process.expect(self.__expect_pattern, timeout=STATUS_POLL_PENDING_DRAIN_SECONDS)
-        except (pexpect.exceptions.TIMEOUT, pexpect.exceptions.EOF, OSError):
+            self.__expect_owned_prompt(STATUS_POLL_PENDING_DRAIN_SECONDS)
+        except (pexpect.exceptions.TIMEOUT, pexpect.exceptions.EOF, OSError, LftpError):
             return
-        self.__response_pending = False
         self.__clear_status_timeout_predecessor()
         reply = self.__normalize_output(self.__decode_spawn_output(self.__process.before))
         if self.__detect_ssh_host_key_prompt(reply) or self.__detect_errors_from_output(reply):

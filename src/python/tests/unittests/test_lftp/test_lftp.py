@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import struct
+import select
+import socket
 import sys
 import tempfile
 import threading
@@ -37,6 +39,90 @@ import lftp.lftp as lftp_mod
 
 # noinspection PyPep8Naming,SpellCheckingInspection
 pytestmark = pytest.mark.timeout(5)
+
+@pytest.mark.parametrize("scenario", [
+    "missing_prompt", "late_marker", "missing_marker", "terminal_error", "shutdown_timeout", "stop_timeout",
+])
+@pytest.mark.timeout(8)
+def test_cancel_reply_fences_the_next_command(tmp_path, scenario):
+    # Force both omitted and misleading early prompts through a real PTY.
+    commands = tmp_path / "commands.txt"
+    emitter = tmp_path / "cancel_reply.py"
+    emitter.write_text(r'''
+import os, sys, time
+prompt = "lftp probe@fixture.invalid:~> "
+def reply(data):
+    sys.stdout.write(data)
+    sys.stdout.flush()
+reply(prompt)
+for line in sys.stdin:
+    command = line.strip()
+    with open(sys.argv[2], "a", encoding="utf-8") as events:
+        events.write(command.split(" ")[0] + "\n")
+    if command.startswith("kill "):
+        if sys.argv[1] != "missing_prompt":
+            reply(prompt)
+        continue
+    if command.startswith("echo "):
+        if sys.argv[1] in ("missing_marker", "shutdown_timeout", "stop_timeout"):
+            reply(prompt)
+            continue
+        if sys.argv[1] in ("late_marker", "terminal_error"):
+            while not os.path.exists(sys.argv[2] + ".release"):
+                time.sleep(0.005)
+        if sys.argv[1] == "terminal_error":
+            reply("Login failed: private-error\n")
+        reply(command.split(" ")[1] + "\n[0] Done (queue)\n")
+    reply(prompt)
+''', encoding="utf-8")
+    real_spawn = pexpect.spawn
+
+    def spawn(_filename, _args, **kwargs):
+        return real_spawn(sys.executable, [str(emitter), scenario, str(commands)], **kwargs)
+
+    with patch.object(lftp_mod.pexpect, "spawn", side_effect=spawn):
+        backend = Lftp("fixture.invalid", 22, "probe", None)
+    try:
+        if scenario == "shutdown_timeout":
+            with pytest.raises(LftpError, match="not acknowledged during shutdown"):
+                backend.exit()
+            assert not backend._Lftp__process.isalive()
+            assert commands.read_text().splitlines()[-2:] == ["kill", "echo"]
+            return
+        if scenario == "stop_timeout":
+            with pytest.raises(LftpError, match="cancellation response is still pending"):
+                backend._Lftp__run_command("kill 2", require_prompt_ready=False, low_latency=True)
+            assert not backend.status()
+            assert not backend.last_status_poll_healthy
+            assert commands.read_text().splitlines()[-2:] == ["kill", "echo"]
+            return
+        backend.kill_all()
+        if scenario == "missing_marker":
+            with pytest.raises(LftpError, match="still pending"):
+                backend.queue("later", False, allow_resume=False)
+            with pytest.raises(LftpError, match="still pending"):
+                backend.exit()
+            assert not backend._Lftp__process.isalive()
+            assert commands.read_text().splitlines()[-2:] == ["kill", "echo"]
+            return
+        if scenario in ("late_marker", "terminal_error"):
+            release = tmp_path / "commands.txt.release"
+            if scenario == "terminal_error":
+                release.touch()
+            assert backend.status() == []
+            assert not backend.last_status_poll_healthy
+            assert "jobs" not in commands.read_text().splitlines()
+            if scenario == "terminal_error":
+                with pytest.raises(LftpError, match="^Lftp status terminal reported a backend error$"):
+                    backend.raise_pending_error()
+            else:
+                release.touch()
+        assert backend.status() == []
+        assert backend.last_status_poll_healthy
+        assert commands.read_text().splitlines()[-3:] == ["kill", "echo", "jobs"]
+    finally:
+        backend.force_close()
+
 
 class TestLftp(unittest.TestCase):
     temp_dir = None
@@ -3347,14 +3433,82 @@ for command in sys.stdin:
         self.assertEqual(LftpJobStatus.Type.PGET, statuses[2].type)
         self.assertEqual(LftpJobStatus.State.RUNNING, statuses[2].state)
 
-    def _wait_for_running_mirror(self, name, job_count):
+    def _interrupt_connecting_transfer(self, *, cancel_all, mirror):
+        # Hold the SSH handshake after the real client identifies itself.
+        # A RUNNING job is visible, but SFTP cannot have opened any payload.
+        self.lftp.exit()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(3)
+            self.lftp = Lftp(address="127.0.0.1", port=listener.getsockname()[1],
+                             user=self.user, password=None)
+            self.lftp.set_base_remote_dir_path(self.remote_dir)
+            self.lftp.set_base_local_dir_path(self.local_dir)
+            self.lftp.set_verbose_logging(True)
+            name = "a" if mirror else "d d"
+            self.lftp.queue(name, mirror)
+            with listener.accept()[0] as pending:
+                pending.settimeout(3)
+                self.assertTrue(pending.recv(256).startswith(b"SSH-"))
+                job, = self.lftp.status()
+                self.assertTrue(self.lftp.last_status_poll_healthy)
+                self.assertEqual(name, job.name)
+                self.assertEqual(LftpJobStatus.State.RUNNING, job.state)
+                self.assertFalse(os.path.exists(os.path.join(self.local_dir, name)))
+                if cancel_all:
+                    self.lftp.kill_all()
+                else:
+                    self.assertTrue(self.lftp.kill(name))
+                self.assertEqual([], self.lftp.status())
+                self.assertTrue(self.lftp.last_status_poll_healthy)
+                self.assertEqual(b"", pending.recv(1))
+
+            # Forward the next connection to the fixture SSH server. Use the
+            # same terminal to prove a later Queue actually downloads bytes.
+            self.lftp.queue("c", False)
+            with listener.accept()[0] as peer, socket.create_connection(("127.0.0.1", 22), 3) as server:
+                peer.settimeout(3)
+                deadline = time.monotonic() + 4
+                target = Path(self.local_dir, "c")
+                while time.monotonic() < deadline:
+                    for current in select.select([peer, server], [], [], 0.02)[0]:
+                        data = current.recv(65536)
+                        self.assertTrue(data)
+                        (server if current is peer else peer).sendall(data)
+                    if target.is_file() and target.stat().st_size == 1234:
+                        if self.lftp.status() == [] and self.lftp.last_status_poll_healthy:
+                            break
+                else:
+                    self.fail("A fresh Queue did not settle on the interrupted terminal")
+                self.assertEqual(Path(self.remote_dir, "c").read_bytes(), target.read_bytes())
+                self.lftp.raise_pending_error()
+        # tearDown runs normal exit on this same terminal.
+
+    @requires_live_ssh
+    @pytest.mark.timeout(12)
+    def test_kill_before_mirror_handshake_allows_fresh_queue(self):
+        self._interrupt_connecting_transfer(cancel_all=False, mirror=True)
+
+    @requires_live_ssh
+    @pytest.mark.timeout(12)
+    def test_kill_before_pget_handshake_allows_fresh_queue(self):
+        self._interrupt_connecting_transfer(cancel_all=False, mirror=False)
+
+    @requires_live_ssh
+    @pytest.mark.timeout(12)
+    def test_kill_all_before_handshake_allows_fresh_queue(self):
+        self._interrupt_connecting_transfer(cancel_all=True, mirror=True)
+
+    def _wait_for_running_mirror(self, name, job_count, *, download=None):
         # RUNNING includes connecting. Require a real mirror destination
         # and a healthy poll within the same test deadline before cancelling.
         while True:
             statuses = self.lftp.status()
             self.lftp.raise_pending_error()
             if (self.lftp.last_status_poll_healthy and len(statuses) >= job_count
-                    and os.path.isdir(os.path.join(self.local_dir, name))):
+                    and os.path.isdir(os.path.join(self.local_dir, name))
+                    and (download is None or os.path.isfile(os.path.join(self.local_dir, download)))):
                 return statuses
 
     @requires_live_ssh
@@ -3435,11 +3589,7 @@ for command in sys.stdin:
     def test_kill_running_job(self):
         self.lftp.rate_limit = 10  # so jobs don't finish right away
         self.lftp.queue("a", True)
-        while True:
-            statuses = self.lftp.status()
-            self.lftp.raise_pending_error()
-            if len(statuses) > 0:
-                break
+        statuses = self._wait_for_running_mirror("a", 1)
         self.assertEqual(1, len(statuses))
         self.assertEqual("a", statuses[0].name)
         self.assertEqual(LftpJobStatus.State.RUNNING, statuses[0].state)
@@ -3449,6 +3599,7 @@ for command in sys.stdin:
             self.lftp.raise_pending_error()
             if len(statuses) == 0:
                 break
+        self.assertTrue(self.lftp.last_status_poll_healthy)
         self.assertEqual(0, len(statuses))
 
     @requires_live_ssh
@@ -3484,11 +3635,7 @@ for command in sys.stdin:
         Q = LftpJobStatus.State.QUEUED
         R = LftpJobStatus.State.RUNNING
 
-        while True:
-            statuses = self.lftp.status()
-            self.lftp.raise_pending_error()
-            if len(statuses) > 4:
-                break
+        statuses = self._wait_for_running_mirror("a", 5, download="d d")
         self.assertEqual(5, len(statuses))
         self.assertEqual(["b", "c", "e e", "a", "d d"], [s.name for s in statuses])
         self.assertEqual([Q, Q, Q, R, R], [s.state for s in statuses])
@@ -3537,6 +3684,7 @@ for command in sys.stdin:
             self.lftp.raise_pending_error()
             if len(statuses) == 0:
                 break
+        self.assertTrue(self.lftp.last_status_poll_healthy)
         self.assertEqual(0, len(statuses))
 
     @requires_live_ssh
@@ -3552,11 +3700,7 @@ for command in sys.stdin:
         self.lftp.queue("a", True)
         self.lftp.queue("d d", False)
         self.lftp.queue("b", True)
-        while True:
-            statuses = self.lftp.status()
-            self.lftp.raise_pending_error()
-            if len(statuses) > 2:
-                break
+        statuses = self._wait_for_running_mirror("a", 3, download="d d")
         self.assertEqual(3, len(statuses))
         self.assertEqual(["b", "a", "d d"], [s.name for s in statuses])
         self.assertEqual([Q, R, R], [s.state for s in statuses])
@@ -3623,6 +3767,7 @@ for command in sys.stdin:
             self.lftp.raise_pending_error()
             if len(statuses) == 0:
                 break
+        self.assertTrue(self.lftp.last_status_poll_healthy)
         self.assertEqual(0, len(statuses))
 
     @requires_live_ssh
