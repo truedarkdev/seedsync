@@ -2270,7 +2270,11 @@ class TestControllerMultiPath(unittest.TestCase):
                 refused = intents[file_id]
                 self.assertEqual("collision", refused.phase)
                 self.assertFalse(selected.done())
-                controller.pair_relocations.reserve(existing, updated)
+                # The HTTP caller submits the reservation. Keep driving the
+                # controller so it can resolve that in-memory decision.
+                admission = http.submit(controller.pair_relocations.reserve, existing, updated)
+                self._process_until(admission.done, "Relocation admission did not settle")
+                admission.result()
                 reserved = True
                 peer_request = http.submit(post, peer, peer_id)
                 self._process_until(peer_request.done, "Disjoint Queue did not settle with the selected reservation held")
@@ -3347,7 +3351,12 @@ class TestControllerMultiPath(unittest.TestCase):
             self.assertGreater(active["model_version"], initial["model_version"])
             self.assertEqual(1, tv_row(active)["active_count"])
             self.assertTrue(0 < tv_row(active)["transferred_size"] < size)
-            self.assertEqual(tv_row(active), tv_row(app.get("/server/model/v1/summary").json))
+            current = app.get("/server/model/v1/summary").json
+            self.assertEqual(active["model_version"], current["model_version"])
+            self.assertEqual(tv_row(active), tv_row(current))
+            selected, = (file for file in self.controller.get_model_files() if file.file_id == file_id)
+            self.assertEqual(ModelFile.State.DOWNLOADING, selected.state)
+            self.assertEqual(selected.transferred_size, tv_row(active)["transferred_size"])
 
             final = os.path.join(self.local_tv, root)
             self._process_until(lambda: os.path.isfile(final) and tv_row(self.controller.get_model_summary())[

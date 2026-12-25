@@ -1,7 +1,7 @@
 # Copyright 2017, Inderpreet Singh, All rights reserved.
 
 from collections.abc import Iterator, Sequence
-from typing import List, NotRequired, TypedDict
+from typing import List, NamedTuple, NotRequired, TypedDict
 from datetime import datetime
 
 
@@ -21,6 +21,11 @@ class SystemFileData(TypedDict):
     children: NotRequired[list["SystemFileData"]]
 
 
+class _ScanEvidence(NamedTuple):
+    active_stat: tuple[int, int, int, int, str] | None = None
+    coverage: tuple[int, int] | None = None
+
+
 class SystemFile:
     """
     Represents a system file or directory
@@ -32,7 +37,7 @@ class SystemFile:
         "__timestamp_created",
         "__timestamp_modified",
         "__mtime_ns",
-        "active_stat_witness",
+        "__scan_evidence",
         "__children",
         "__path_pair_id",
         "__path_pair_name",
@@ -59,8 +64,8 @@ class SystemFile:
         self.__timestamp_created = time_created
         self.__timestamp_modified = time_modified
         self.__mtime_ns = mtime_ns
-        # In-process scan-to-owner evidence, excluded from payload and equality.
-        self.active_stat_witness: tuple[int, int, int, int, str] | None = None
+        # Keep rare scanner evidence off ordinary nodes and out of remote JSON.
+        self.__scan_evidence: _ScanEvidence | None = None
         # Most scan nodes are leaves.  Preserve the mutable public ``children``
         # list, but allocate it only when a caller actually needs it.
         self.__children: list[SystemFile] | None = None
@@ -99,6 +104,8 @@ class SystemFile:
             and self.__timestamp_created == other.__timestamp_created
             and self.__timestamp_modified == other.__timestamp_modified
             and self.__mtime_ns == other.__mtime_ns
+            and (self.__scan_evidence is other.__scan_evidence
+                 or self.status_sidecar_coverage == other.status_sidecar_coverage)
             and self.__path_pair_id == other.__path_pair_id
             and self.__path_pair_name == other.__path_pair_name
         )
@@ -234,6 +241,24 @@ class SystemFile:
             self.__flags & ~self.__STAGING_COLLISION
 
     @property
+    def active_stat_witness(self) -> tuple[int, int, int, int, str] | None:
+        return self.__scan_evidence.active_stat if self.__scan_evidence is not None else None
+
+    @active_stat_witness.setter
+    def active_stat_witness(self, value: tuple[int, int, int, int, str] | None) -> None:
+        self.__scan_evidence = _ScanEvidence(value, self.status_sidecar_coverage)
+
+    @property
+    def status_sidecar_coverage(self) -> tuple[int, int] | None:
+        """Covered and declared total bytes from the same parsed PGET map."""
+        return self.__scan_evidence.coverage if self.__scan_evidence is not None else None
+
+    @status_sidecar_coverage.setter
+    def status_sidecar_coverage(self, value: tuple[int, int] | None) -> None:
+        if value is not None or self.__scan_evidence is not None:
+            self.__scan_evidence = _ScanEvidence(self.active_stat_witness, value)
+
+    @property
     def status_sidecar_ready(self) -> bool: return bool(self.__flags & self.__STATUS_READY)
 
     @status_sidecar_ready.setter
@@ -266,6 +291,7 @@ class SystemFile:
         cloned.path_pair_id = self.path_pair_id
         cloned.path_pair_name = self.path_pair_name
         cloned.status_sidecar_ready = self.status_sidecar_ready
+        cloned.status_sidecar_coverage = self.status_sidecar_coverage
         cloned.has_staging_collision = self.has_staging_collision
         for child in self.iter_children() if children is None else children:
             cloned.add_child(child)

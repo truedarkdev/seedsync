@@ -781,8 +781,8 @@ class ModelBuilder:
                     self.__update_status_only_name_count(file_id)
                     self.__update_active_only_name_count(file_id)
             self.__mirror_final_credit.forget_missing(self.__local_file, self.__remote_file)
-        changed_checkpoints = self.__changed_checkpoint_leaf_ids(
-            removed, added, self.__remote_files_by_pair, sources_already_compared=True,
+        changed_checkpoints = self.__pget_display.adopt_local_checkpoints(
+            self.__lftp_statuses, removed, added, self.__remote_files_by_pair, sources_already_compared=True,
         )
         self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=changed_checkpoints)
         self.__record_local_source_adoption(
@@ -1166,10 +1166,15 @@ class ModelBuilder:
     def set_active_files(self, active_files: List[SystemFile]) -> None:
         started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_ACTIVE_FILES)
         try:
+            previous = self.__active_sources.roots
             change = self.__active_sources.adopt(active_files, self.__lftp_statuses, self.__invalidations.status_touched)
             if change is not None:
                 for file_id in change.touched:
                     self.__update_active_only_name_count(file_id)
+                    self.__pget_display.admit_checkpoint(
+                        file_id, self.__lftp_statuses.get(file_id), self.__remote_file(file_id),
+                        previous.get(file_id), self.__active_sources.roots.get(file_id),
+                    )
                 if change.strict_progress:
                     self.__invalidations.strict_progress = set(change.touched)
                 else:
@@ -1323,39 +1328,19 @@ class ModelBuilder:
                  retain_final_for_model=retain_final_for_model, only_file_id=only_file_id,
                  completion_active_sources=completion_active_sources, root_plan=root_plan)
 
-    @staticmethod
-    def __changed_checkpoint_leaf_ids(
-            previous: dict, current: dict, remote: dict, *, sources_already_compared: bool = False,
-    ) -> Set[str]:
-        changed: Set[str] = set()
-
-        def visit(remote_file, old, new, path, pair_id, old_collision=False, new_collision=False):
-            if remote_file is None:
-                return
-            old_collision = old_collision or bool(old and old.has_staging_collision)
-            new_collision = new_collision or bool(new and new.has_staging_collision)
-            if not remote_file.is_dir:
-                old_bytes = 0 if old_collision else staged_remote_leaf_bytes(remote_file, old)
-                new_bytes = 0 if new_collision else staged_remote_leaf_bytes(remote_file, new)
-                if new_bytes > 0 and new_bytes != old_bytes:
-                    changed.add(ModelFile.build_file_id(path, pair_id))
-                return
-            old_children = {child.name: child for child in old.iter_children()} if old and old.is_dir else {}
-            new_children = {child.name: child for child in new.iter_children()} if new and new.is_dir else {}
-            for child in remote_file.iter_children():
-                visit(child, old_children.get(child.name), new_children.get(child.name),
-                    path + "/" + child.name, pair_id, old_collision, new_collision)
-
-        for pair_id, files in current.items():
-            previous_files = previous.get(pair_id, {})
-            for file_id, source in files.items():
-                old = previous_files.get(file_id)
-                if not sources_already_compared and source == old:
-                    continue
-                visit(remote.get(pair_id, {}).get(file_id), old, source, source.name, pair_id)
-        return changed
-
-    def __fresh_checkpoint_bytes(self, file_id: str, remote, local) -> int:
+    def __fresh_checkpoint_bytes(self, file_id: str, remote, local, raw: _TransferState) -> int:
+        if raw.size_local != 0:
+            if raw.size_local is not None or raw.percent_local is not None:
+                return 0
+            status = self.__lftp_statuses.get(file_id)
+            if (status is None or status.type is not TransferKind.SEGMENTED
+                    or isinstance(status, PendingMeasurement)
+                    or self.__transfer_retention.revoked_identity(file_id, status.id, status.type)
+                    or self.__is_stopped_file(file_id, remote, local, status)):
+                return 0
+            return self.__pget_display.checkpoint_bytes(
+                file_id, status, remote, local, self.__active_sources.roots.get(file_id),
+            )
         if remote is not None and not remote.is_dir:
             admitted = any(reason == MODEL_BUILDER_INVALIDATION_LOCAL_FILES and
                 affected is not None and file_id in affected
@@ -1384,8 +1369,8 @@ class ModelBuilder:
             if event[0] == MODEL_BUILDER_INVALIDATION_LOCAL_FILES
         }
         partial.__invalidations.next_token = self.__invalidations.next_token
-        changed = self.__changed_checkpoint_leaf_ids(
-            self.__local_files_by_pair, partial.__local_files_by_pair, partial.__remote_files_by_pair,
+        changed = partial.__pget_display.adopt_local_checkpoints(
+            partial.__lftp_statuses, self.__local_files_by_pair, partial.__local_files_by_pair, partial.__remote_files_by_pair,
         )
         if changed:
             partial.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=changed)
@@ -1411,8 +1396,8 @@ class ModelBuilder:
                 self.__local_sources.replace_snapshot(next_local_files)
                 self.__refresh_source_name_counts()
                 self.__refresh_local_root_name_counts()
-                changed_checkpoints = self.__changed_checkpoint_leaf_ids(
-                    previous_local_files, next_local_files, self.__remote_files_by_pair,
+                changed_checkpoints = self.__pget_display.adopt_local_checkpoints(
+                    self.__lftp_statuses, previous_local_files, next_local_files, self.__remote_files_by_pair,
                 )
                 self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES,
                     affected_file_ids=changed_checkpoints)
@@ -1619,10 +1604,7 @@ class ModelBuilder:
         """Bind retained counters and lifecycle inputs after selecting source roots."""
         partial.__mirror_final_credit = self.__mirror_final_credit.copy_for_roots(root_ids)
         partial.__transfer_retention = self.__transfer_retention.copy_for_roots(self.__progress_scope(root_ids))
-        partial.__pget_display.floors = {
-            file_id: floor for file_id, floor in self.__pget_display.floors.items()
-            if file_id in root_ids
-        }
+        partial.__pget_display = self.__pget_display.copy_for_roots(root_ids, partial.__lftp_statuses)
         partial.__startup_progress.entries = {
             file_id: progress for file_id, progress in self.__startup_progress.entries.items()
             if progress.matches_source(partial.__remote_file(file_id))
@@ -1713,7 +1695,8 @@ class ModelBuilder:
             self, pair: str | None, incoming: Mapping[str, SystemFile], *, complete: bool = True,
     ) -> SourceChanges:
         return self.__transfer_retention.source_changes(
-            self.__remote_files_by_pair.get(pair, {}), incoming, self.__pget_display.floors.keys(), complete=complete,
+            self.__remote_files_by_pair.get(pair, {}), incoming,
+            self.__pget_display.floors.keys() | self.__pget_display.checkpoints.keys(), complete=complete,
         )
 
     def __replace_progress_sources(self, changes: SourceChanges) -> None:
@@ -1730,6 +1713,8 @@ class ModelBuilder:
     def __discard_progress(self, roots: set[str]) -> bool:
         removed = self.__transfer_retention.discard_roots(roots)
         for key in roots:
+            if self.__pget_display.checkpoints.pop(key, None) is not None:
+                removed = True
             if self.__pget_display.floors.pop(key, None) is not None:
                 removed = True
         return removed
@@ -2042,7 +2027,7 @@ class ModelBuilder:
             status.file_id == file_id and status.type == TransferKind.FOLDER_WORK and resumed.job_id == status.id else 0
         transfer = project_transfer(
             source, remote, local, previous, status.id, status.type,
-            self.__fresh_checkpoint_bytes(file_id, remote, local) if source.size_local == 0 else 0,
+            self.__fresh_checkpoint_bytes(file_id, remote, local, source),
             self.__running_mirror_final_bytes(file_id, remote, status),
             resumed_bytes=resumed_bytes, counted_stage_bytes=resumed.counted_stage_bytes if resumed else 0,
         )
@@ -2340,6 +2325,7 @@ class ModelBuilder:
                 file.file_id: PendingMeasurement.accept(file, prev_lftp_statuses.get(file.file_id)) for file in lftp_statuses
                 if status_counts[file.file_id] == 1
             }
+            self.__pget_display.reconcile_jobs(self.__lftp_statuses)
             self.__observe_startup_folder_jobs()
             # A Queue/Stop lifecycle can observe the previous RUNNING row for
             # one final poll.  Only a different (id, type) proves the new
@@ -2804,6 +2790,7 @@ class ModelBuilder:
         self.__transfer_retention.recent.clear()
         self.__transfer_retention.stopped.clear()
         self.__pget_display.floors.clear()
+        self.__pget_display.checkpoints.clear()
         self.__startup_progress.entries.clear()
         self.__transfer_retention.revoked.clear()
         self.__lifecycle.downloaded = None

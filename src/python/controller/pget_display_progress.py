@@ -1,12 +1,15 @@
-"""Own PGET restart display floors and verify them against current source identity."""
+"""Own PGET scan progress and restart display floors, scoped to current source identity."""
 
 from collections.abc import Callable, Mapping, Set
-from typing import Optional
+from typing import NamedTuple, Optional
 
+from model import ModelFile
 from model.transfer import TransferKind, TransferStatus
 from system import SystemFile
 
-from .retained_transfer_progress import _RecentLiveTransferSnapshot, _TransferState, normalize_download_progress
+from .local_scan_sources import SourceBuckets
+from .model_row_projection import staged_remote_leaf_bytes
+from .retained_transfer_progress import SourceVersion, _RecentLiveTransferSnapshot, _TransferState, normalize_download_progress
 from .transfer_retention import StopSource, TransferRetention, read_transfer_state
 
 
@@ -14,9 +17,110 @@ Floor = tuple[int, int, int, int, int]
 SourceLookup = Callable[[str], SystemFile | None]
 
 
+class RunningCheckpoint(NamedTuple):
+    """One new scan observation admitted while this exact segmented job was running."""
+
+    job_id: int
+    source: SourceVersion
+    leaf: SystemFile
+
+    def matches(self, status: TransferStatus | None) -> bool:
+        return (status is not None and status.type is TransferKind.SEGMENTED
+                and status.state is TransferStatus.State.RUNNING and type(status.id) is int and self.job_id == status.id
+                and status.total_transfer_state.size_local is None
+                and status.total_transfer_state.percent_local is None
+                and status.total_transfer_state.size_remote in (None, self.source.size))
+
+
 class PgetDisplayProgress:
     def __init__(self) -> None:
         self.floors: dict[str, Floor] = {}
+        # Separate from restart floors. Only the exact current scan object may
+        # supply new bytes. Once rendered, ordinary job retention owns the floor.
+        self.checkpoints: dict[str, RunningCheckpoint] = {}
+
+    def copy_for_roots(
+            self, roots: Set[str], statuses: Mapping[str, TransferStatus],
+    ) -> "PgetDisplayProgress":
+        selected = PgetDisplayProgress()
+        selected.checkpoints = {key: row for key, row in self.checkpoints.items() if key in statuses}
+        selected.floors = {key: floor for key, floor in self.floors.items() if key in roots}
+        return selected
+
+    def reconcile_jobs(self, statuses: Mapping[str, TransferStatus]) -> None:
+        for key, checkpoint in tuple(self.checkpoints.items()):
+            if not checkpoint.matches(statuses.get(key)):
+                del self.checkpoints[key]
+
+    def adopt_local_checkpoints(
+            self, statuses: Mapping[str, TransferStatus], previous: SourceBuckets, current: SourceBuckets,
+            remote: SourceBuckets, *, sources_already_compared: bool = False,
+    ) -> Set[str]:
+        """Bind new leaf coverage to running jobs and return changed reset witnesses."""
+        changed: set[str] = set()
+
+        def visit(remote_file, old, new, path, pair_id, old_collision=False, new_collision=False):
+            if remote_file is None:
+                return
+            old_collision = old_collision or bool(old and old.has_staging_collision)
+            new_collision = new_collision or bool(new and new.has_staging_collision)
+            if not remote_file.is_dir:
+                old_bytes = 0 if old_collision else staged_remote_leaf_bytes(remote_file, old)
+                new_bytes = 0 if new_collision else staged_remote_leaf_bytes(remote_file, new)
+                if new_bytes > 0:
+                    file_id = ModelFile.build_file_id(path, pair_id)
+                    self.admit_checkpoint(
+                        file_id, statuses.get(file_id), remote_file, old, new,
+                    )
+                    if new_bytes != old_bytes:
+                        changed.add(file_id)
+                return
+            old_children = {child.name: child for child in old.iter_children()} if old and old.is_dir else {}
+            new_children = {child.name: child for child in new.iter_children()} if new and new.is_dir else {}
+            for child in remote_file.iter_children():
+                visit(child, old_children.get(child.name), new_children.get(child.name),
+                    path + "/" + child.name, pair_id, old_collision, new_collision)
+
+        for pair_id, files in current.items():
+            previous_files = previous.get(pair_id, {})
+            for file_id, source in files.items():
+                old = previous_files.get(file_id)
+                if not sources_already_compared and source == old:
+                    continue
+                visit(remote.get(pair_id, {}).get(file_id), old, source, source.name, pair_id)
+        return changed
+
+    def admit_checkpoint(
+            self, file_id: str, status: TransferStatus | None, remote: SystemFile | None,
+            previous: SystemFile | None, leaf: SystemFile | None,
+    ) -> None:
+        if (status is None or status.type is not TransferKind.SEGMENTED or status.file_id != file_id
+                or type(status.id) is not int or status.id < 0 or remote is None or remote.is_dir
+                or leaf is None or leaf.is_dir or not leaf.is_staging or not leaf.status_sidecar_ready
+                or leaf.has_staging_collision or leaf.name_lossy or remote.name_lossy
+                or leaf.name != remote.name or leaf.path_pair_id != remote.path_pair_id
+                or not 0 < leaf.size < remote.size
+                or leaf.status_sidecar_coverage != (leaf.size, remote.size)
+                or previous is not None and previous.status_sidecar_coverage == leaf.status_sidecar_coverage):
+            return
+        checkpoint = RunningCheckpoint(status.id, SourceVersion.of(remote), leaf)
+        if checkpoint.matches(status):
+            self.checkpoints[file_id] = checkpoint
+
+    def checkpoint_bytes(
+            self, file_id: str, status: TransferStatus, remote: SystemFile | None,
+            local: SystemFile | None, active: SystemFile | None,
+    ) -> int:
+        checkpoint = self.checkpoints.get(file_id)
+        if (checkpoint is None or not checkpoint.matches(status) or remote is None
+                or checkpoint.source != SourceVersion.of(remote)
+                or (checkpoint.leaf is not local and checkpoint.leaf is not active)
+                or not checkpoint.leaf.is_staging or not checkpoint.leaf.status_sidecar_ready
+                or checkpoint.leaf.status_sidecar_coverage != (checkpoint.leaf.size, remote.size)
+                or any(node is not None and (node.has_staging_collision or node.name_lossy or node.is_dir)
+                       for node in (local, active))):
+            return 0
+        return checkpoint.leaf.size
 
     def observe(
             self,

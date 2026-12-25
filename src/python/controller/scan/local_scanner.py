@@ -880,6 +880,7 @@ class LocalScanner(IScanner):
         cloned.path_pair_id = system_file.path_pair_id
         cloned.path_pair_name = system_file.path_pair_name
         cloned.status_sidecar_ready = system_file.status_sidecar_ready
+        cloned.status_sidecar_coverage = system_file.status_sidecar_coverage
         cloned.has_staging_collision = system_file.has_staging_collision
         for child in children if children is not None else system_file.iter_children():
             cloned.add_child(child)

@@ -51,7 +51,7 @@ class ChildTransfers:
     def __init__(
             self, statuses: Mapping[str, TransferStatus], is_stopped: StopSource,
             retention: TransferRetention,
-            checkpoint_bytes: Callable[[str, SystemFile | None, SystemFile | None], int],
+            checkpoint_bytes: Callable[[str, SystemFile | None, SystemFile | None, _TransferState], int],
             timestamps: Mapping[str, float],
             promote_live: Callable[[str, str, _RecentLiveTransferSnapshot, _TransferState | None], None],
     ) -> None:
@@ -196,8 +196,7 @@ class ChildRenderer:
                     self.transfers.retention.recent.get(_child_file_id) or
                     self.transfers.retention.stopped.get(_child_file_id),
                     observation.status.id, observation.status.type,
-                    self.transfers.checkpoint_bytes(_child_file_id, _remote_child, _local_child)
-                    if observation.raw.size_local == 0 else 0,
+                    self.transfers.checkpoint_bytes(_child_file_id, _remote_child, _local_child, observation.raw),
                 )
             # fill the rest
             transfer = self.transfers.write_row(

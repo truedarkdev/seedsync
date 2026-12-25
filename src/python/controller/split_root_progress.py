@@ -161,6 +161,14 @@ def project_transfer(
     tag = kind.value if kind is not None else None
     prior = previous if previous is not None and snapshot_matches_job(previous, job_id, tag) else None
     method = kind or TransferKind.STREAM
+    if (method is TransferKind.SEGMENTED and raw.size_local is None and raw.percent_local is None
+            and remote is not None and not remote.is_dir and 0 < fresh_checkpoint_bytes < remote.size
+            and type(job_id) is int and job_id >= 0 and raw.size_remote in (None, remote.size)
+            and (previous is None or prior is not None)):
+        # PGET segment positions are not whole-file counters. A new parsed
+        # checkpoint and the same job's retained bytes overlap completely.
+        floor = prior.size_local if prior is not None else None
+        return transfer_with_root_bytes(raw, remote.size, max(fresh_checkpoint_bytes, floor or 0))
     if (raw.size_local is None and raw.percent_local is None and prior is not None
             and prior.size_local is not None and local is None and not resumed_bytes and verified_final is None):
         # A rate-only sample still belongs to this job even when no Local

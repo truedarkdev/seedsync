@@ -9,6 +9,14 @@ from model import ModelFile
 from system import SystemFile
 
 
+def _same_sidecar(previous: SystemFile, current: SystemFile) -> bool:
+    # Within one declared total, more covered bytes are a counter update.
+    if previous.status_sidecar_ready != current.status_sidecar_ready:
+        return False
+    before, after = previous.status_sidecar_coverage, current.status_sidecar_coverage
+    return before is after or (before is not None and after is not None and before[1] == after[1])
+
+
 def _strict_root_match(
         previous: SystemFile, current: SystemFile,
 ) -> bool:
@@ -24,7 +32,7 @@ def _strict_root_match(
         previous.path_pair_name == current.path_pair_name and
         previous.is_staging == current.is_staging and
         previous.has_staging_collision == current.has_staging_collision and
-        previous.status_sidecar_ready == current.status_sidecar_ready and
+        _same_sidecar(previous, current) and
         list(previous.iter_children()) == list(current.iter_children())
     )
 
@@ -39,7 +47,7 @@ def _same_tree_structure(
         previous.path_pair_id == current.path_pair_id and previous.path_pair_name == current.path_pair_name and
         previous.is_staging == current.is_staging and
         previous.has_staging_collision == current.has_staging_collision and
-        previous.status_sidecar_ready == current.status_sidecar_ready
+        _same_sidecar(previous, current)
     ):
         return False
 
@@ -83,7 +91,7 @@ def _tree_difference(
             previous.path_pair_name != current.path_pair_name:
         return "pair"
     if previous.is_staging != current.is_staging or \
-            previous.status_sidecar_ready != current.status_sidecar_ready:
+            not _same_sidecar(previous, current):
         return "sidecar"
     if previous.has_staging_collision != current.has_staging_collision:
         return "collision"

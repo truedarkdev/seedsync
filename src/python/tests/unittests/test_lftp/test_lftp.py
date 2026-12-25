@@ -3093,31 +3093,35 @@ for command in sys.stdin:
             return struct.unpack("I", value)[0]
 
         def descendant_ssh_pids(parent_pid):
-            pending = [parent_pid]
-            descendants = []
-            while pending:
-                current = pending.pop()
-                for entry in os.scandir("/proc"):
+            # One process snapshot per sample. Rescanning all of /proc for
+            # every SSH child can consume the whole observation window.
+            children = {}
+            with os.scandir("/proc") as entries:
+                for entry in entries:
                     if not entry.name.isdecimal():
                         continue
                     try:
                         with open(os.path.join(entry.path, "status"), encoding="utf-8") as status_file:
-                            fields = dict(
-                                line.split(":", 1) for line in status_file if ":" in line
-                            )
-                        if int(fields.get("PPid", "-1").strip()) != current:
-                            continue
-                        pending.append(int(entry.name))
-                        with open(os.path.join(entry.path, "comm"), encoding="utf-8") as comm_file:
+                            parent = next(int(line.split()[1]) for line in status_file if line.startswith("PPid:"))
+                    except (OSError, StopIteration, ValueError):
+                        continue
+                    children.setdefault(parent, []).append(int(entry.name))
+
+            pending = [parent_pid]
+            descendants = []
+            while pending:
+                for pid in children.pop(pending.pop(), ()):
+                    pending.append(pid)
+                    try:
+                        with open(f"/proc/{pid}/comm", encoding="utf-8") as comm_file:
                             if comm_file.read().strip() == "ssh":
-                                descendants.append(int(entry.name))
-                    except (FileNotFoundError, PermissionError, ProcessLookupError, ValueError):
+                                descendants.append(pid)
+                    except OSError:
                         continue
             return descendants
 
-        def linked_pipe_bytes(lftp_pid):
+        def linked_pipe_bytes(lftp_pid, ssh_pids):
             try:
-                ssh_pids = descendant_ssh_pids(lftp_pid)
                 ssh_pipes = {
                     os.readlink(os.path.join("/proc", str(pid), "fd", fd))
                     for pid in ssh_pids for fd in os.listdir(os.path.join("/proc", str(pid), "fd"))
@@ -3138,9 +3142,9 @@ for command in sys.stdin:
                     finally:
                         if descriptor is not None:
                             os.close(descriptor)
-                return tuple(values), len(ssh_pids)
-            except (FileNotFoundError, PermissionError, ProcessLookupError, OSError):
-                return (), 0
+                return tuple(values)
+            except OSError:
+                return ()
 
         def canonical_local_bytes():
             """Return pget coverage plus allocated payload/sidecar bytes.
@@ -3179,11 +3183,12 @@ for command in sys.stdin:
         deadline = time.monotonic() + 18
         while time.monotonic() < deadline and len(samples) < 6:
             pty_before = fionread_fd(process.child_fd)
-            pipe_before, ssh_count = linked_pipe_bytes(process.pid)
+            ssh_pids = descendant_ssh_pids(process.pid)
+            pipe_before = linked_pipe_bytes(process.pid, ssh_pids)
             statuses = self.lftp.status()
             covered_bytes, allocated_payload, sidecar_bytes = canonical_local_bytes()
             pty_after = fionread_fd(process.child_fd)
-            pipe_after, _ = linked_pipe_bytes(process.pid)
+            pipe_after = linked_pipe_bytes(process.pid, ssh_pids)
             samples.append({
                 "covered": covered_bytes,
                 "allocated_payload": allocated_payload,
@@ -3192,7 +3197,7 @@ for command in sys.stdin:
                 "pty_after": pty_after,
                 "pipe_before": pipe_before,
                 "pipe_after": pipe_after,
-                "ssh": ssh_count,
+                "ssh": len(ssh_pids),
                 "healthy": self.lftp._Lftp__last_status_poll_healthy,
                 "membership": len(statuses or []),
             })
@@ -3342,6 +3347,16 @@ for command in sys.stdin:
         self.assertEqual(LftpJobStatus.Type.PGET, statuses[2].type)
         self.assertEqual(LftpJobStatus.State.RUNNING, statuses[2].state)
 
+    def _wait_for_running_mirror(self, name, job_count):
+        # RUNNING includes connecting. Require a real mirror destination
+        # and a healthy poll within the same test deadline before cancelling.
+        while True:
+            statuses = self.lftp.status()
+            self.lftp.raise_pending_error()
+            if (self.lftp.last_status_poll_healthy and len(statuses) >= job_count
+                    and os.path.isdir(os.path.join(self.local_dir, name))):
+                return statuses
+
     @requires_live_ssh
     def test_kill_all(self):
         self.lftp.num_parallel_jobs = 2
@@ -3349,11 +3364,7 @@ for command in sys.stdin:
         self.lftp.queue("a", True)
         self.lftp.queue("c", False)
         self.lftp.queue("b", True)
-        while True:
-            statuses = self.lftp.status()
-            self.lftp.raise_pending_error()
-            if len(statuses) > 2:
-                break
+        statuses = self._wait_for_running_mirror("a", 3)
         self.assertEqual(3, len(statuses))
         self.lftp.kill_all()
         statuses = self.lftp.status()
@@ -3363,6 +3374,7 @@ for command in sys.stdin:
             if len(statuses) == 0:
                 break
         statuses = self.lftp.status()
+        self.assertTrue(self.lftp.last_status_poll_healthy)
         self.assertEqual(0, len(statuses))
 
     @requires_live_ssh
@@ -3372,11 +3384,7 @@ for command in sys.stdin:
         self.lftp.queue("a", True)
         self.lftp.queue("c", False)
         self.lftp.queue("b", True)
-        while True:
-            statuses = self.lftp.status()
-            self.lftp.raise_pending_error()
-            if len(statuses) > 2:
-                break
+        statuses = self._wait_for_running_mirror("a", 3)
         self.assertEqual(3, len(statuses))
         self.lftp.kill_all()
         while True:
@@ -3384,6 +3392,7 @@ for command in sys.stdin:
             self.lftp.raise_pending_error()
             if len(statuses) == 0:
                 break
+        self.assertTrue(self.lftp.last_status_poll_healthy)
         self.assertEqual(0, len(statuses))
         self.lftp.queue("b", True)
         while True:
@@ -3446,11 +3455,7 @@ for command in sys.stdin:
     def test_kill_missing_job(self):
         self.lftp.rate_limit = 10  # so jobs don't finish right away
         self.lftp.queue("a", True)
-        while True:
-            statuses = self.lftp.status()
-            self.lftp.raise_pending_error()
-            if len(statuses) > 0:
-                break
+        statuses = self._wait_for_running_mirror("a", 1)
         self.assertEqual(1, len(statuses))
         self.assertEqual("a", statuses[0].name)
         self.assertEqual(LftpJobStatus.State.RUNNING, statuses[0].state)
@@ -3461,6 +3466,7 @@ for command in sys.stdin:
             self.lftp.raise_pending_error()
             if len(statuses) == 0:
                 break
+        self.assertTrue(self.lftp.last_status_poll_healthy)
         self.assertEqual(0, len(statuses))
 
     @requires_live_ssh

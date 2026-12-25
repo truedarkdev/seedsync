@@ -549,6 +549,7 @@ class SystemScanner:
             # Check if it's a partial lftp file, and if so, use the lftp
             # status to get the real file size
             lftp_status_file_path = entry.path + SystemScanner.__LFTP_STATUS_FILE_SUFFIX
+            parsed_status = None
             parsed_size = None
             sidecar_classification: Optional[str] = None
             parser_coverage = "unknown"
@@ -682,6 +683,8 @@ class SystemScanner:
                                   mtime_ns=mtime_ns,
                                   name_lossy=name_lossy)
             sys_file.status_sidecar_ready = status_sidecar_ready
+            if parsed_status is not None:
+                sys_file.status_sidecar_coverage = (parsed_status.covered_size, parsed_status.total_size)
         # This is the same already-read stat used by the timestamp renderer.
         # The tuple never authorizes move/delete or crosses a JSON boundary.
         if self.__active_stat_witness_remaining:
