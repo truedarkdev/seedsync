@@ -1,5 +1,6 @@
 """Exercise partial traversal through the production scanner and controller."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import os
@@ -18,7 +19,9 @@ from tests.unittests.test_controller.test_independent_download_updates import _s
 from controller.child_trace import ChildTrace
 from controller.private_move_copy import PrivateMoveCopy
 from controller.scan import LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, ScannerProcess
+from controller.startup_resume import StartupRecovery
 from model import ModelFile
+from system import SystemScanner
 from lftp import LftpJobStatus
 from tests.unittests.test_controller.test_private_copy_controller_isolation import _fixture_controller
 
@@ -476,3 +479,134 @@ def test_denied_progress_revokes_the_selected_path_before_terminal_failure(tmp_p
             assert controller.scans.blocked(row)
         scan()
         assert not controller.scans.blocked(row)
+
+
+@contextmanager
+def _during_local_scan(scanner, held_root):
+    entered, release = Event(), Event()
+    read = SystemScanner.scan_single_if_present
+
+    def hold(owner, name):
+        if name == held_root:
+            entered.set()
+            assert release.wait(5)
+        return read(owner, name)
+
+    with patch.object(SystemScanner, "scan_single_if_present", hold), ThreadPoolExecutor(1) as pool:
+        future = pool.submit(scanner.run_loop)
+        try:
+            assert entered.wait(2)
+            yield
+            assert not future.done()
+        finally:
+            release.set()
+            future.result(2)
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
+def test_prepared_child_settles_during_next_partial_scan(tmp_path):
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as output, _controller(tmp_path, Path(output)) as (controller, scan):
+        controller._startup_recovery = StartupRecovery()
+        final = Path(output) / "one"
+        stage = tmp_path / "one" / "stage"
+        remote = tmp_path / "one" / "remote"
+        for root in (final, stage, remote):
+            (root / "mixed").mkdir()
+        (final / "z-last").mkdir()
+        for index in range(85):
+            (final / "mixed" / f"existing-{index}").write_bytes(b"keep")
+        relative = "mixed/new.zip"
+        (remote / relative).write_bytes(b"verified payload")
+        shutil.copy2(remote / relative, stage / relative)
+        key = ModelFile.build_file_id("mixed", "one")
+        events, results = [], []
+        scanner = controller._Controller__local_scan_process
+        copy = placement_publication.copy_regular_file_to_temporary
+        original = PrivateMoveCopy._finish_preparation
+        ready = Event()
+
+        def finished(owner, job, *args):
+            original(owner, job, *args)
+            if job.ready:
+                ready.set()
+
+        with _denied(final / "blocked"), patch.object(PrivateMoveCopy, "_finish_preparation", finished), \
+                patch.object(ChildTrace, "authority", lambda _, row, decision: events.append(decision.reason)), \
+                patch.object(ChildTrace, "result", lambda _, row, result, *args: results.append(result.name)), \
+                patch.object(placement_publication, "copy_regular_file_to_temporary", wraps=copy) as copies:
+            scan()
+            assert not controller._startup_recovery.recovered("one")
+            assert not controller.scans.reconciled("one")
+            assert events == ["reconciled_both_sides"] and results == ["DEFERRED"]
+            assert ready.wait(2)
+            payload, = (final / "mixed").glob("*/payload")
+            assert payload.read_bytes() == (stage / relative).read_bytes()
+            assert not (final / relative).exists()
+            with _during_local_scan(scanner, "z-last"):
+                assert controller.scans.observation("local", "one", relative) is None
+                controller.process()
+                current = controller.scans.evidence()
+                root, session, generation = current.progressive.current_root_scan_source_with_proof("one", "mixed")
+                assert current.builder.has_current_local_root_scan_proof(key, session, generation, expected_source=root)
+                assert generation == scanner.generation
+                assert not controller.scans.reconciled("one")
+                assert events[-1] == "reconciled_both_sides"
+                assert not (stage / relative).exists()
+            assert (final / relative).read_bytes() == b"verified payload"
+            assert not payload.exists()
+            for _ in range(2):
+                scan()
+            assert copies.call_count == 1
+            assert not controller._Controller__lftp.queue.called
+            assert all((final / "mixed" / f"existing-{index}").read_bytes() == b"keep" for index in range(85))
+            record, = controller.get_model_root_updates("one", [key])["records"]
+            assert not record["final_move_pending"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+def test_progressive_child_needs_current_proof_and_idle_leaf(tmp_path):
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        final = tmp_path / "final" / "one"
+        stage = tmp_path / "one" / "stage"
+        remote = tmp_path / "one" / "remote"
+        for root in (final, stage, remote):
+            (root / "mixed").mkdir()
+        (final / "z-last").mkdir()
+        relative = "mixed/new.zip"
+        (remote / relative).write_bytes(b"verified payload")
+        scanner = controller._Controller__local_scan_process
+        running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, relative, "")
+        running.path_pair_id = "one"
+        running.total_transfer_state = LftpJobStatus.TransferState(8, 16, 8, 16, 1)
+        controller._Controller__lftp.status.return_value = [running]
+        decisions = []
+        scans = controller.scans
+        with _denied(final / "blocked"), patch.object(
+                ChildTrace, "authority", lambda _, row, decision: decisions.append(decision.reason)):
+            scan()
+            shutil.copy2(remote / relative, stage / relative)
+            with _during_local_scan(scanner, "z-last"):
+                controller.process()
+                assert scans.child_covered("one", relative) == (True, True)
+                assert scans.child_covered("one", "mixed/absent") == (False, True)
+                assert not scans.path_ready("one", relative)
+                assert decisions[-1] == "active_leaf_transfer"
+                assert (stage / relative).exists() and not (final / relative).exists()
+                local = scans.evidence().progressive
+                token = local.begin_root_invalidation("one", "mixed", scanner.generation)
+                assert scans.child_covered("one", relative) == (False, True)
+                local.finish_root_invalidation("one", "mixed", token, False)
+                assert scans.child_covered("one", relative) == (True, True)
+            # Supersede the progress proof before the previous failure drains.
+            with _denied(final / "mixed"), _during_local_scan(scanner, "z-last"):
+                assert scans.child_covered("one", relative) == (False, True)
+                controller._Controller__lftp.status.return_value = []
+                controller._lftp_status.next_poll_at = None
+                controller.process()
+                assert scans.child_covered("one", relative) == (False, True)
+                assert decisions[-1] == "local_unreconciled"
+                assert (stage / relative).exists()
+            assert not (final / relative).exists()
+            controller.process()
+            assert scans.child_covered("one", relative) == (False, True)
+            assert not controller._Controller__lftp.queue.called

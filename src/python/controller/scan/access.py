@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from model import ModelFile
 
+from ..staging_leaf_proof import staging_leaf_reason
 from . import dispatch, root_proof
 from .authority import PairId, ScanSide, ScanToken
 from .coverage import PartialInventory, PathObservation
@@ -89,6 +90,33 @@ class ScanAccess:
         current = self.evidence()
         local = pair in current.local_pairs or self.observation("local", pair, path) is not None
         return local, pair in current.remote_pairs or self.remote_present(pair, path)
+
+    def child_covered(self, pair: PairId, path: str) -> tuple[bool, bool]:
+        """A newer scan supersedes the last census even while a private copy is preparing.
+
+        Admit only the exact staged leaf from a newly visited directory. This
+        cannot prove absence, release a move fence or reconcile the whole pair.
+        """
+        local, remote = self.covered(pair, path)
+        if local or not remote:
+            return local, remote
+        state = self.evidence()
+        progress, scanner, builder = state.progressive, state.local_scan, state.builder
+        if progress is None or scanner is None or builder is None:
+            return local, remote
+        name, _, relative = path.partition("/")
+        source = progress.progressing_local_root(pair, name)
+        if source is None:
+            return local, remote
+        root, session, generation = source
+        key = ModelFile.build_file_id(name, pair)
+        local = (
+            not root.scan_incomplete
+            and builder.has_current_local_root_scan_proof(key, session, generation, expected_source=root) is True
+            and staging_leaf_reason(builder.get_remote_source_root(key), root, relative) == "match"
+            and current_pair_scan_cohort(scanner, pair, (session, generation)) is not None
+        )
+        return local, remote
 
     def ready(self, file: ModelFile) -> bool:
         return self.path_ready(file.path_pair_id, file.full_path)

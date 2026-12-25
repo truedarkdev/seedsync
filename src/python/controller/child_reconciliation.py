@@ -205,7 +205,7 @@ class ChildReconciliation:
         for candidate in candidates.rows:
             # Finalization can yield the work lock. Read authority again for each leaf.
             pair, child = candidate.path_pair_id, candidate.child_name
-            local, remote = scoped.covered(pair, child) if scoped is not None else reconciled(pair)
+            local, remote = scoped.child_covered(pair, child) if scoped is not None else reconciled(pair)
             allow_resume = not (scoped is not None and not local and scoped.resume_blocked(pair, child))
             admission = self.admit(
                 candidate, finalize, local=local, remote=remote,

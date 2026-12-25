@@ -1665,6 +1665,13 @@ class _ProgressiveScanAccumulator:
             # Optional observation cannot change source authority.
             pass
 
+    def progressing_local_root(self, pair: PairId, name: str) -> tuple[SystemFile, str, int] | None:
+        """Only a live Local traversal may supply an early, fully visited directory."""
+        if (self.side != "local" or self._source(pair).coverage != "partial"
+                or self.has_root_move_invalidation(pair, name)):
+            return None
+        return self.current_root_scan_source_with_proof(pair, name)
+
     def current_root_scan_source_with_proof(
             self, path_pair_id: Optional[str], root_name: str,
     ) -> Optional[tuple[SystemFile, str, int]]:
