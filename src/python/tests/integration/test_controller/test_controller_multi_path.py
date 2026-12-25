@@ -1964,6 +1964,12 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_large_split_folder_finishes_during_same_pair_transfers(self):
         self._exercise_independent_folder_completion(same_pair=True, hold_stat=True, retained=2048)
 
+    def test_large_split_folder_finishes_with_only_one_configured_pair(self):
+        manager = self.context.path_pair_manager
+        manager.collection.remove_pair(self.tv_pair_id)
+        self.assertEqual([self.movies_pair_id], [pair.id for pair in manager.get_enabled_pairs()])
+        self._exercise_independent_folder_completion(same_pair=True, hold_stat=True, retained=2048)
+
     def _exercise_independent_folder_completion(
             self, *, same_pair, automatic=False, defer_once=False, hold_stat=False, retained=0):
         selected, name = self.movies_pair_id, "folder"

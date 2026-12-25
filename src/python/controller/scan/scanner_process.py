@@ -694,8 +694,10 @@ class ScannerProcess:
         if self.verbose:
             self.logger.debug("Scan took %.3fs", delta / 1000)
         assert self.__wake_event is not None
-        if not self.__scan_worker_force_pending and schedule.empty() and delta < self.__interval_in_ms:
-            self.__wake_event.wait(timeout=(self.__interval_in_ms - delta) / 1000)
+        if not self.__scan_worker_force_pending:
+            delay = schedule.next_delay(self.__configured_path_pair_ids, (self.__interval_in_ms - delta) / 1000)
+            if delay > 0:
+                self.__wake_event.wait(timeout=delay)
         # Work queued during this run is already due. Its wake must not
         # authorize another unrequested generation after the successor.
         self.__wake_event.clear()

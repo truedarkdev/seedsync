@@ -53,6 +53,16 @@ class ScanSchedule:
         with self.mutex:
             self._waiting_roots.setdefault(pair, set()).update(names)
 
+    def next_delay(self, configured: frozenset[str | None] | None, cadence: float) -> float:
+        """Wait only until the first pair is due. Explicit requests always wake the scanner."""
+        with self.mutex:
+            if self.queue or self._priority:
+                return 0.
+            if not self._completion_until or not configured or None in configured:
+                return cadence
+            earliest = min(self._completion_until.get(pair, 0.) for pair in configured if pair is not None)
+            return max(cadence, earliest - monotonic())
+
     def request(self, pair: str | None, *, first: tuple[str, ...] = ()) -> str:
         with self.mutex:
             if first:
