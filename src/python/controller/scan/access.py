@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from model import ModelFile
@@ -47,6 +48,23 @@ class ScanAccess:
             return False
         unknown = getattr(current.builder, "unknown_local_path_pair_ids_snapshot", None)
         return pair_id not in (unknown() if callable(unknown) else ())
+
+    def restored(self, pair: PairId, root: str) -> None:
+        """A scan taken during a private comparison can omit the restored entry."""
+        state = self.evidence()
+        scanner, progress = state.local_scan, state.progressive
+        if scanner is None or progress is None:
+            return
+        token = progress.begin_root_invalidation(pair, root, scanner.generation)
+        if token is not None:
+            progress.finish_root_invalidation(pair, root, token, True, datetime.now())
+            scanner.force_scan(pair, caller="queue_rescan", first=(root,))
+
+    def awaiting_local_scan(self, file: ModelFile) -> bool:
+        progress = self.evidence().progressive
+        return progress is not None and progress.has_root_move_invalidation(
+            file.path_pair_id, file.full_path.split("/", 1)[0],
+        ) is True
 
     def observation(self, side: ScanSide, pair: PairId, path: str) -> PathObservation | None:
         """Join a partial census to the current process, inventory and exact adopted source."""

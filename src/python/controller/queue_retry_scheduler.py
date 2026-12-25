@@ -13,7 +13,7 @@ from . import queue_scan_trace
 from .command import Command
 from .command_reply import CommandReply
 from .queue_command import QueueReplies
-from .model_query import ModelPageCursorError, model_scope_id, resolve_scoped_model_file
+from .model_query import ModelPageCursorError, model_scope_id, resolve_scoped_model_file, scoped_file_path
 from .queue_readiness import QueueReadiness, StagingWaitEvidence
 from .queue_retry import (
     DeferredQueueIntent, DeferredQueueOwner, DeferredQueueRetirement, DeferredQueueRetries, InitialScanHandoff,
@@ -109,6 +109,10 @@ class QueueRetryScheduler:
         )
         if retirement is not DeferredQueueRetirement.RETIRED:
             return retirement
+        if intent.prepared_collision_claim is not None and self.readiness.coverage is not None:
+            pair = intent.path_pair_id
+            name = scoped_file_path(model_scope_id(pair), intent.file_id)
+            self.readiness.coverage.restored(pair, name.split("/", 1)[0])
         if reason != "stopped" and intent.stop_settlement is not None:
             intent.stop_settlement.settle(self.logger, False, "Stop was superseded", 409)
         self.trace_authority(

@@ -78,8 +78,11 @@ class QueueDirectoryEvidence:
     request: Callable[[DeferredQueueIntent], bool]
     wait_details: Callable[[], dict[str, object]]
     blocked: Callable[[], bool] | None = None
+    awaiting_scan: bool = False
 
     def read(self, origin: str) -> tuple[bool, bool]:
+        if self.awaiting_scan:
+            return False, False
         proven = self.current()
         if origin == "auto_queue" or proven or self.reconciled():
             return True, proven

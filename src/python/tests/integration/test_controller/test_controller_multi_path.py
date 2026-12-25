@@ -2386,23 +2386,43 @@ class TestControllerMultiPath(unittest.TestCase):
                 self.assertIs(refused, intents[file_id])
                 self.assertTrue(refused.failure_notified)
                 self.assertFalse(intents.can_resume(refused))
-                allow_restore.set()
-                self._process_until(lambda: file_id not in intents, "Restored claim kept its refused Queue")
-                self.assertEqual(content, stage.read_bytes())
+                # Exercise a scan that ran while the staged name was held
+                # privately. It cannot authorize the next Queue after restore.
+                self.assertFalse(stage.exists())
+                self.assertIsNotNone(refused.prepared_collision_claim)
+                scanner = controller._Controller__local_scan_process
+                scanner.force_scan(pair)
+                self._process_until(lambda: controller.scans.reconciled(pair)
+                                    and not builder.has_unresolved_staging_collision(file_id),
+                                    "Did not observe the temporary absence during comparison")
+                with patch.object(scanner, "pop_results", return_value=[]):
+                    allow_restore.set()
+                    self._process_until(lambda: file_id not in intents, "Restored claim kept its refused Queue")
+                    self.assertEqual(content, stage.read_bytes())
+                    controller.pair_relocations.release(pair)
+                    reserved = False
+                    retry = http.submit(post, pair, file_id)
+                    self._process_until(lambda: file_id in intents or retry.done()
+                                        or file_id in controller._pending_queue_attempts(),
+                                        "Retry did not reach admission")
+                    self.assertNotIn(file_id, controller._pending_queue_attempts())
+                    self.assertFalse(retry.done())
             finally:
                 allow_restore.set()
                 release.set()
                 if reserved:
                     controller.pair_relocations.release(pair)
-            retry = http.submit(post, pair, file_id)
             self._process_until(retry.done, "A fresh Queue did not settle after the relocation reservation was released")
             self.assertEqual(200, retry.result().status_int)
+            self.assertFalse(stage.exists(), "Queue reused a scan from before the cancelled claim was restored")
             remaining = final.with_name("remaining.bin")
             other_final = Path(self.local_tv, name, peer_source.name)
             self._process_until(lambda: remaining.is_file() and other_final.is_file(), "The selected and peer transfers did not reach Final")
             self.assertEqual(content, final.read_bytes())
             self.assertEqual(bytes([255]) * 4096, remaining.read_bytes())
             self.assertEqual(bytes([255]) * peer_size, other_final.read_bytes())
+            self._process_until(lambda: file_id not in controller._pending_queue_attempts(),
+                                "Completed Queue retained a synthetic job")
             self.assertEqual([self.remote_tv, self.remote_movies], native_roots)
 
     def _process_until(self, predicate, message: str):

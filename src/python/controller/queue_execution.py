@@ -153,6 +153,8 @@ class QueueIssuer:
                 partial(waits.request_scan, phase="initial_rescan"),
                 partial(readiness.defer_details, file, False),
                 partial(coverage.blocked, file) if coverage else None,
+                awaiting_scan=(intent is None and file.is_dir and readiness.coverage is not None
+                               and readiness.coverage.awaiting_local_scan(file)),
             ), QueueStageEvidence(
                 lambda current: self.read_target(turn, current, fail),
                 partial(self.staging_plan, file), waits.timeout,
