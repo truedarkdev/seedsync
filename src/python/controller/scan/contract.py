@@ -141,7 +141,9 @@ class ScannerResult:
                  failed_local_namespace_by_pair: Optional[dict[Optional[str], frozenset[str]]] = None,
                  local_access_denied_pairs: Optional[set[str | None]] = None,
                  source: str | None = None, producer: str | None = None,
-                 partial: dict[str | None, Traversal] | None = None):
+                 partial: dict[str | None, Traversal] | None = None,
+                 child_refresh_token: int | None = None):
+        self.child_refresh_token = child_refresh_token
         self.change: InventoryChange | None = None
         self.source = source
         self.producer = producer

@@ -73,6 +73,10 @@ class MultiPathLocalScanner(IScanner):
     def set_scan_target_path_pair_ids(self, path_pair_ids: Optional[set[str]]) -> None:
         self.__scan_target_path_pair_ids = None if path_pair_ids is None else set(path_pair_ids)
 
+    def revisit_directory(self, pair: str, root: str) -> SystemFile | None:
+        matches = [scanner for scanner in self.__scanners if scanner.path_pair_id == pair]
+        return matches[0].revisit_directory(root) if len(matches) == 1 else None
+
     def prioritize_path_pair(self, path_pair_id: str) -> None:
         """Reserve one extra startup worker for a newly selected pair."""
         self.__schedule.prioritize(path_pair_id, None, successor=True)

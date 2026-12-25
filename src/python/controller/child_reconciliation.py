@@ -213,6 +213,8 @@ class ChildReconciliation:
             )
             trace.authority(candidate, admission.authority)
             if admission.place is None:
+                if scoped is not None and remote and not local and candidate.file_id not in candidates.active:
+                    scoped.refresh_after_child(pair, candidate.root_name)
                 continue
             started = trace.clock()
             try:

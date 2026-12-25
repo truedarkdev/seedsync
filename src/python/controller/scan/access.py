@@ -91,6 +91,15 @@ class ScanAccess:
         local = pair in current.local_pairs or self.observation("local", pair, path) is not None
         return local, pair in current.remote_pairs or self.remote_present(pair, path)
 
+    def refresh_after_child(self, pair: PairId, root: str) -> None:
+        state = self.evidence()
+        scanner, progress = state.local_scan, state.progressive
+        if not pair or scanner is None or progress is None or progress.session_token != scanner.session_token:
+            return
+        pending = progress.child_refresh_token(pair, root)
+        if pending is not None:
+            scanner.revisit_after_child(pair, root, *pending)
+
     def child_covered(self, pair: PairId, path: str) -> tuple[bool, bool]:
         """A newer scan supersedes the last census even while a private copy is preparing.
 

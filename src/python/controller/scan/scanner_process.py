@@ -66,6 +66,8 @@ _PUBLISH_LOCK = threading.Lock()
 # markers, toward the budget.
 _MAX_SCAN_QUEUE_ITEMS_PER_POP = 128
 _SCAN_PAIR_TRACE_TOKEN_LIMIT = 8
+# Extra requests continue on the ordinary pair traversal when all readers are busy.
+_MAX_DIRECTORY_REVISITS = 4
 
 
 def _scan_pair_trace_token(path_pair_id: Optional[str]) -> str:
@@ -416,6 +418,8 @@ class ScannerProcess:
         self.__priority_interrupt_event = threading.Event()
         self.__priority_requires_full_followup = False
         self.__inline_scan_active = threading.Event()
+        self.__revisits: dict[tuple[str, str], threading.Thread] = {}
+        self.__revisit_tokens: dict[tuple[str, str], int] = {}
         self.__inline_scan_target_path_pair_ids: Optional[set[str]] = None
         self.__scan_generation = 0
         self.__session_token = uuid.uuid4().hex
@@ -526,13 +530,16 @@ class ScannerProcess:
             wake_event.set()
 
     def join(self, timeout: Optional[float] = None) -> None:
+        deadline = None if timeout is None else time.monotonic() + timeout
         thread = self.__thread
         if thread is not None:
             thread.join(timeout)
+        for reader in tuple(self.__revisits.values()):
+            if reader.ident is not None:
+                reader.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
 
     def is_alive(self) -> bool:
-        thread = self.__thread
-        return thread.is_alive() if thread is not None else False
+        return any(worker is not None and worker.is_alive() for worker in (self.__thread, *self.__revisits.values()))
 
     def propagate_exception(self) -> None:
         with self.__exception_lock:
@@ -640,12 +647,53 @@ class ScannerProcess:
         if not worker.is_alive():
             self.__poll_scan_worker()
 
+    def revisit_after_child(self, pair: str, root: str, generation: int, token: int) -> None:
+        """Revisit a folder within its active traversal, without advancing another root's floor."""
+        read = getattr(self.__scanner, "revisit_directory", None)
+        key = pair, root
+        if (not callable(read) or self.__recycle_scan_worker or self.source not in (None, "local")
+                or not self.__inline_scan_active.is_set() or self.generation != generation
+                or not self.__configured_path_pair_ids or pair not in self.__configured_path_pair_ids
+                or token <= self.__revisit_tokens.get(key, 0) or self.__terminate_event.is_set()):
+            return
+        self.__revisits = {k: worker for k, worker in self.__revisits.items() if worker.is_alive()}
+        if key in self.__revisits or len(self.__revisits) >= _MAX_DIRECTORY_REVISITS:
+            return
+
+        def revisit() -> None:
+            try:
+                # The ordinary successor still reconciles the entire pair on
+                # denial, read failure or loss of this optional progress event.
+                self.force_scan(pair, caller="final_move", first=(root,))
+                started = datetime.now()
+                row = read(pair, root)
+                if (row is None or row.path_pair_id != pair or row.name != root or self.generation != generation
+                        or self.__terminate_event.is_set() or self.__queue is None):
+                    return
+                self.__publish_result(ScannerResult(
+                    datetime.now(), [row], scanned_path_pair_ids={pair}, generation=generation,
+                    is_progress=True, is_scan_final=False, is_targeted_scan=True, session_token=self.session_token,
+                    root_scan_outcomes_by_pair={pair: {root: (True, True)}}, scan_started_at=started, producer="local",
+                    child_refresh_token=token,
+                ))
+            except Exception:
+                self.logger.debug("Could not refresh a placed child ahead of the scheduled Local scan", exc_info=True)
+
+        self.__revisit_tokens[key] = token
+        try:
+            worker = threading.Thread(target=revisit, name="SeedSyncLocalDirectory", daemon=True)
+            self.__revisits[key] = worker
+            worker.start()
+        except (RuntimeError, OSError):
+            self.__revisits.pop(key, None)
+
     def __run_inline_scan(self) -> None:
         timestamp_start, flow_id, scan_target_path_pair_ids = self.__next_scan()
         with self.__scan_admission_lock:
             self.__apply_pending_accepted_root_fingerprints()
             generation = self.__admit_scan_generation_locked(scan_target_path_pair_ids)
             self.__inline_scan_target_path_pair_ids = scan_target_path_pair_ids
+            self.__revisit_tokens = {}
             self.__inline_scan_active.set()
         try:
             result = execute_scan(

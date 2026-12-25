@@ -54,6 +54,7 @@ class LocalScanner(IScanner):
                  path_pair_name: Optional[str] = None,
                  performance_diagnostics: Optional[PerformanceDiagnosticsCollector] = None):
         self.__local_path = local_path
+        self.__use_temp_file = use_temp_file
         self.__staging_path = staging_path
         self.__scanner = SystemScanner(local_path)
         self.__scanner.set_scan_role("local")
@@ -448,7 +449,33 @@ class LocalScanner(IScanner):
         finally:
             finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
 
-    def __scan_progressively(self) -> List[SystemFile]:
+    def revisit_directory(self, name: str) -> SystemFile | None:
+        """Read a single manifested directory on isolated scanner state, never a pair census."""
+        if (self.__staging_scanner is None or not name or name in (".", "..")
+                or "/" in name or "\\" in name or "\0" in name):
+            return None
+        scanner = LocalScanner(
+            self.__local_path, self.__use_temp_file, self.__staging_path,
+            self.__managed_extract_folders_enabled, self.__path_pair_id, self.__path_pair_name,
+        )
+        result = None
+
+        def collect(files, pair, pair_name, names, complete, hints=None, outcomes=None, observed=None):
+            nonlocal result
+            if (not complete and outcomes == {name: (True, True)} and len(files) == 1
+                    and files[0].name == name and files[0].is_dir and not files[0].name_lossy
+                    and not files[0].scan_incomplete and not files[0].has_staging_collision):
+                result = files[0]
+                result.path_pair_id, result.path_pair_name = pair, pair_name
+
+        scanner.set_progress_callback(collect)
+        scanner.__scan_progressively(selected=name)
+        if (scanner.__scanner.scan_had_errors or scanner.__staging_scanner is None
+                or scanner.__staging_scanner.scan_had_errors):
+            return None
+        return result
+
+    def __scan_progressively(self, *, selected: str | None = None) -> List[SystemFile]:
         """Publish a manifest and bounded top-level root batches.
 
         Each root is still scanned locally with the existing recursive scanner;
@@ -534,6 +561,8 @@ class LocalScanner(IScanner):
                 return outcome == "absent"
 
             for root_name in manifest.visits:
+                if selected is not None and root_name != selected:
+                    continue
                 diagnostic_root_active = bool(capture_manifest and root_name == parts[1])
                 # Root-specific freshness precedes both Final and Staging reads.
                 root_observed_at = datetime.now()
@@ -736,6 +765,9 @@ class LocalScanner(IScanner):
                     finally:
                         finish_optional_duration(self.__performance_diagnostics,
                             DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION, progress_started)
+            if selected is not None:
+                # A bounded revisit cannot prove absence, pair completion or a partial namespace.
+                return []
             if self.__scanner.scan_had_errors or (
                     self.__staging_scanner is not None and self.__staging_scanner.scan_had_errors):
                 source_scanner = self.__scanner if self.__scanner.scan_had_errors else self.__staging_scanner

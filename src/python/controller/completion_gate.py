@@ -118,6 +118,11 @@ class CompletionGate:
                 return False
             process, accumulator = self.scans()
             if file.is_dir and file.path_pair_id is not None and isinstance(process, ScannerProcess):
+                # A completed child changed the folder. Its old scan cannot
+                # start a competing whole-folder move while the recheck runs.
+                awaiting = getattr(accumulator, "awaits_child_refresh", None)
+                if callable(awaiting) and awaiting(file.path_pair_id, file.name) is True:
+                    return False
                 # Queue and finish must agree on the latest scan covering this folder.
                 # A scan of another pair advances the process but not this root.
                 remote = set(self.remote)

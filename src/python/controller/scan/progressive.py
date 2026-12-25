@@ -15,7 +15,7 @@ from scan_fs import stream_root_fingerprint
 from system import SystemFile
 
 from .authority import PairId, ScanSide, bounded_generation, datetime_strictly_after
-from .inventory import Generation, Inventory, RootKey, SourceFacts
+from .inventory import DirectoryRefresh, Generation, Inventory, RootKey, SourceFacts
 from .contract import InventoryChange, LocalNamespace, ScannerResult
 from .coverage import PartialInventory
 
@@ -348,6 +348,54 @@ class _ProgressiveScanAccumulator:
     def has_root_move_invalidation(self, path_pair_id: Optional[str], root_name: str) -> bool:
         return bool(self.__move_invalidations_by_root.get((path_pair_id, root_name)))
 
+    def awaits_child_refresh(self, pair: str, root: str) -> bool:
+        return any(token in self.__completed_children
+                   for token in self.__move_invalidations_by_root.get((pair, root), ()))
+
+    def child_refresh_token(self, pair: str, root: str) -> tuple[int, int] | None:
+        """Bind a recheck to a completed child and the active traversal of its own folder."""
+        entries = self.__move_invalidations_by_root.get((pair, root))
+        source = self._source(pair)
+        if (not entries or self.side != "local" or source.coverage != "partial" or source.scan is None
+                or root not in source.scan.files or source.scan.files[root] is not source.authority.get(root)):
+            return None
+        for token, (_, status, completed) in entries.items():
+            if status != "committed" or completed is None or token not in self.__completed_children:
+                return None
+        return source.scan.generation, max(entries)
+
+    def _accept_child_refresh(self, observation: _Observation) -> bool:
+        event, pair = observation.event, observation.pair
+        if (not pair or event.failed or event.is_scan_final or event.is_full_snapshot
+                or event.producer != "local" or event.session_token != self.__session_token
+                or type(event.child_refresh_token) is not int or not event.is_targeted_scan
+                or event.scanned_path_pair_ids != {pair} or event.completed_path_pair_ids
+                or len(observation.roots) != 1 or not isinstance(event.scan_started_at, datetime)):
+            return False
+        root, = observation.roots
+        key = pair, root.name
+        if (root.path_pair_id != pair or not root.is_dir or root.name_lossy or root.scan_incomplete
+                or root.has_staging_collision or event.root_scan_outcomes_by_pair != {pair: {root.name: (True, True)}}
+                or not _valid_outcome(event.root_scan_outcomes_by_pair[pair][root.name])
+                or self.child_refresh_token(*key) != (event.generation, event.child_refresh_token)):
+            return False
+        entries = self.__move_invalidations_by_root[key]
+        if any(captured > event.generation or datetime_strictly_after(event.scan_started_at, completed) is not True
+               for captured, _, completed in entries.values()):
+            return False
+        scan = self._source(pair).scan
+        assert scan is not None
+        previous = scan.refreshes.get(root.name)
+        original = previous.original if previous is not None else scan.files[root.name]
+        scan.refreshes[root.name] = DirectoryRefresh(original, root, event.scan_started_at)
+        for token, (captured, _, completed) in entries.items():
+            self.__completed_children.pop(token, None)
+            self.__record_move_root_lifecycle(key, "released", captured, completed_at=completed, event=event,
+                                              scan_started_after_completion=True, root_present=True,
+                                              root_final_complete=True, root_staging_complete=True)
+        del self.__move_invalidations_by_root[key]
+        return True
+
     def has_pending_root_move(self, pair_id: Optional[str], root_name: str, token: int) -> bool:
         entry = self.__move_invalidations_by_root.get((pair_id, root_name), {}).get(token)
         return entry is not None and entry[1] == "pending"
@@ -364,7 +412,10 @@ class _ProgressiveScanAccumulator:
         if self.has_root_move_invalidation(pair_id, root_name) or self._source(pair_id).coverage != "partial":
             return None
         generation, session = self.__generation(pair_id), self.__session_token
-        if session is None or generation is None or generation <= move[0]:
+        if session is None or generation is None or generation < move[0]:
+            return None
+        scan = self._source(pair_id).scan
+        if generation == move[0] and (scan is None or root_name not in scan.refreshes):
             return None
         observed = self.current_root_scan_source_with_started_at(pair_id, root_name, session, generation)
         if observed is None or datetime_strictly_after(observed[1], move[1]) is not True:
@@ -891,6 +942,17 @@ class _ProgressiveScanAccumulator:
                     with suppress(Exception):
                         terminal_observer(event, pair_id, "stale_rejected", set())
                 continue
+            if event.child_refresh_token is not None:
+                if not self._accept_child_refresh(observation):
+                    continue
+            else:
+                scan = self._source(pair_id).scan
+                if scan is not None and scan.generation == event.generation and scan.refreshes:
+                    # Inline Local reuses its exact initial object in later pair and
+                    # aggregate snapshots. Never replace a different observation.
+                    rows = [updated.current if (updated := scan.refreshes.get(row.name)) is not None
+                            and updated.original is row else row for row in observation.roots]
+                    observation = _Observation(event, pair_id, rows, observation.full, observation.authoritative)
             self._apply_pair(observation, ids, drain, root_shape_trace, terminal_observer, authoritative_pair_observer)
         if stale:
             if root_shape_trace is not None:
@@ -994,13 +1056,15 @@ class _ProgressiveScanAccumulator:
             )
             if current_generation != generation:
                 current_outcomes = {}
-            event_root_names = {
-                file.name for file in observation.roots
-            }
+            event_roots = {file.name: file for file in observation.roots}
+            scan = self._source(pair_id).scan
             for root_name, role_outcomes in pair_outcomes.items():
-                if type(root_name) is not str or root_name not in event_root_names or not _valid_outcome(role_outcomes):
+                if type(root_name) is not str or root_name not in event_roots or not _valid_outcome(role_outcomes):
                     continue
                 scan_started_at = getattr(event, "scan_started_at", None)
+                refresh = scan.refreshes.get(root_name) if scan is not None else None
+                if refresh is not None and event_roots[root_name] is refresh.current:
+                    scan_started_at = refresh.started
                 current_outcomes[root_name] = (
                     role_outcomes, scan_started_at if isinstance(scan_started_at, datetime) else None,
                 )
@@ -1026,6 +1090,8 @@ class _ProgressiveScanAccumulator:
             for inventory_pair in self.inventory.pairs.values():
                 inventory_pair.side(self.side).fingerprints.clear()
         traversal = event.partial.get(pair_id)
+        if traversal is not None and traversal.roots is not observation.roots:
+            traversal = traversal._replace(roots=observation.roots)
         if traversal is not None and traversal.unchanged:
             hints = traversal.unchanged
             if self.side != "remote" or not all(

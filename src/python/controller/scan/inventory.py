@@ -19,12 +19,19 @@ JoinedRoot = tuple[SystemFile | None, SystemFile | None]
 Coverage = Literal["unknown", "partial", "failed", "complete"]
 
 
+class DirectoryRefresh(NamedTuple):
+    original: SystemFile
+    current: SystemFile
+    started: datetime
+
+
 @dataclass(slots=True)
 class Generation:
     generation: int
     files: dict[str, SystemFile]
     failed: bool = False
     partial: PartialInventory | None = None
+    refreshes: dict[str, DirectoryRefresh] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
