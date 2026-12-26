@@ -15082,11 +15082,26 @@ class TestController(unittest.TestCase):
         delete_local_process.assert_not_called()
 
     def test_delete_local_command_lifecycle_breadcrumbs_keep_same_flow_id(self):
+        self._exercise_delete_lifecycle_records(drain_first=False)
+
+    def test_delete_can_dispatch_while_its_admission_record_is_held(self):
+        self._exercise_delete_lifecycle_records(drain_first=True)
+
+    def _exercise_delete_lifecycle_records(self, *, drain_first):
         trace = BreadcrumbTraceCollector(lambda: True, policy={"default": "info"}, max_entries=32)
+        self.addCleanup(trace.close)
         self.controller._Controller__context.breadcrumb_trace = trace
         flow_attempted = threading.Event()
         queued_record_entered = threading.Event()
         queued_record_release = threading.Event()
+        admitted = threading.Event()
+        enqueue = self.controller.queue_command
+
+        def observe_admission(command):
+            enqueue(command)
+            admitted.set()
+
+        self.enterContext(patch.object(self.controller, "queue_command", observe_admission))
         work_lock_held = threading.Event()
         work_lock_release = threading.Event()
         handler_entry_ns = time.monotonic_ns()
@@ -15143,8 +15158,10 @@ class TestController(unittest.TestCase):
                 self.assertTrue(flow_attempted.wait(timeout=1))
                 command_state_lock.release()
                 self.assertTrue(queued_record_entered.wait(timeout=1))
-                time.sleep(0.02)
-                queued_record_release.set()
+                if not drain_first:
+                    time.sleep(0.02)
+                    queued_record_release.set()
+                    self.assertTrue(admitted.wait(1))
 
             work_lock = self.controller._Controller__work_state_lock
 
@@ -15162,9 +15179,13 @@ class TestController(unittest.TestCase):
                 drain_thread.join(timeout=1)
                 self.assertFalse(drain_thread.is_alive())
                 self.assertTrue(holder_thread.is_alive())
+                if drain_first:
+                    self.assertFalse(admitted.is_set())
             finally:
+                queued_record_release.set()
                 work_lock_release.set()
                 holder_thread.join(timeout=2)
+            self.assertTrue(admitted.wait(1))
             self._run_command_cleanup()
             handler_thread.join(timeout=2)
             self.assertFalse(holder_thread.is_alive())
@@ -15182,11 +15203,15 @@ class TestController(unittest.TestCase):
         flow_ids = {entry.get("flow_id") for entry in lifecycle_entries}
         self.assertEqual(1, len(flow_ids))
         self.assertEqual({"cmd:delete_local:{}:1".format(file.file_id)}, flow_ids)
-        self.assertEqual(
-            ["command_queued", "command_dequeued", "command_dispatched", "command_finished"],
-            [entry["message"] for entry in lifecycle_entries]
-        )
-        timing = [entry["details"]["admission_timing"] for entry in lifecycle_entries]
+        observed = [entry["message"] for entry in lifecycle_entries]
+        lifecycle = ["command_queued", "command_dequeued", "command_dispatched", "command_finished"]
+        if drain_first:
+            self.assertLess(observed.index("command_dequeued"), observed.index("command_queued"))
+            self.assertEqual(lifecycle[1:], [event for event in observed if event != "command_queued"])
+        else:
+            self.assertEqual(lifecycle, observed)
+        by_message = {entry["message"]: entry["details"]["admission_timing"] for entry in lifecycle_entries}
+        timing = [by_message[name] for name in lifecycle]
         self.assertEqual(1, len({entry["correlation"] for entry in timing}))
         self.assertEqual(opaque_trace_correlation(next(iter(flow_ids))), timing[0]["correlation"])
         self.assertTrue(all(entry["schema"] == "command_admission_timing.v1" for entry in timing))
@@ -15200,8 +15225,13 @@ class TestController(unittest.TestCase):
         self.assertLessEqual(timing[1]["queue_get_ns"], timing[1]["model_resolved_ns"])
         previous_record = timing[1]["previous_record_timing"]
         self.assertEqual("command_queued", previous_record[0])
-        self.assertGreaterEqual(previous_record[2] - previous_record[1], 10_000_000)
-        self.assertEqual(previous_record[2] - previous_record[1], previous_record[3])
+        if drain_first:
+            self.assertLessEqual(previous_record[1], timing[1]["queue_get_ns"])
+            self.assertIsNone(previous_record[2])
+            self.assertIsNone(previous_record[3])
+        else:
+            self.assertGreaterEqual(previous_record[2] - previous_record[1], 10_000_000)
+            self.assertEqual(previous_record[2] - previous_record[1], previous_record[3])
         self.assertLessEqual(timing[0]["queue_put_start_ns"], timing[0]["queue_put_ns"])
         self.assertEqual(handler_entry_ns, timing[0]["handler_entry_ns"])
         self.assertEqual(handler_resolved_ns, timing[0]["handler_resolved_ns"])
