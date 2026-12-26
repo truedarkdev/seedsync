@@ -126,8 +126,10 @@ class FolderPublication:
         if (file.final_move_active or previous is None or previous.file_id != file.file_id
                 or file.state not in (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING)
                 or file.complete_local_coverage or not file.local_size
-                or _copy_publication_source(previous) != _copy_publication_source(file)
-                or not self.controller._pending_completions.contains_entry((file.name, file.path_pair_id, file.path_pair_name))
+                or _copy_publication_source(previous) != _copy_publication_source(file)):
+            return
+        pending = self.controller._pending_completions
+        if (not pending.contains_entry((file.name, file.path_pair_id, file.path_pair_name))
                 or self.controller._Controller__is_explicitly_stopped(file.full_path, file.path_pair_id)):
             return
         if ((scans.drain.remote is not None and not scans.intake.progressive)
@@ -136,7 +138,9 @@ class FolderPublication:
             # copy checks its own source object and lifecycle before reporting.
             file.final_move_active = self._preparing_copy(file)
             return
-        if previous.final_move_active and self.controller._pending_completions.folders.retains_move(previous, file) is True:
+        if previous.final_move_active and pending.folders.retains_move(
+                previous, file, anchored=self.controller.placement_continuity.anchored_child(file) is True,
+        ) is True:
             file.final_move_active = True
             return
         settling = (getattr(getattr(self.controller, "placement_continuity", None), "child_active", None)

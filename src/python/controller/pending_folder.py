@@ -49,9 +49,9 @@ class FolderHandoffs:
             origin == "final" and prior_final is not None and prior_final(*waiting[2]) is True
         )
 
-    def retains_move(self, previous: ModelFile, current: ModelFile) -> bool:
-        """Keep the last move visible only during this job's bounded scan handoff."""
-        return (current.file_id in self._waiting and previous.final_move_active
+    def retains_move(self, previous: ModelFile, current: ModelFile, *, anchored: bool = False) -> bool:
+        """A child can still own the next rename when the scan wait ends."""
+        return ((anchored or current.file_id in self._waiting) and previous.final_move_active
                 and previous.state == current.state == ModelFile.State.DOWNLOADING
                 and not (current.current_child_active or current.is_stoppable or previous.is_stoppable)
                 and current.downloading_speed is None and current.eta is None

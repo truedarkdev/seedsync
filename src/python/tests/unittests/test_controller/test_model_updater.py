@@ -17189,6 +17189,12 @@ class TestModelUpdater(unittest.TestCase):
                 self.assertEqual(ModelFile.State.DEFAULT, current.state)
 
     def test_retired_folder_waits_for_its_scan_when_last_poll_was_short(self):
+        self._check_retired_scan_wait(anchored=False)
+
+    def test_retired_folder_keeps_a_current_native_move_after_the_scan_wait(self):
+        self._check_retired_scan_wait(anchored=True)
+
+    def _check_retired_scan_wait(self, *, anchored):
         controller = self._make_v092_pending_completion_controller(
             directory_root=True, complete=False, path_pair_id="selected",
         )
@@ -17206,7 +17212,7 @@ class TestModelUpdater(unittest.TestCase):
         owner.path_pair_id = "selected"
         owner.total_transfer_state = LftpJobStatus.TransferState(9, 10, 90, 100, 0)
         controller._Controller__lftp.last_status_poll_healthy = True
-        controller._Controller__lftp.status.side_effect = [[owner], [], [], []]
+        controller._Controller__lftp.status.side_effect = [[owner], [], [], [], []]
         updater = ModelUpdater(controller)
         with tempfile.TemporaryDirectory() as directory:
             stage = Path(directory) / "pending.bin"
@@ -17240,11 +17246,32 @@ class TestModelUpdater(unittest.TestCase):
             self.assertFalse(live.published_file(file_id).complete_local_coverage)
             controller._Controller__move_from_staging.assert_not_called()
 
-            # Even without a new scan or changed counters, expiration must
-            # publish the ordinary idle partial state again.
-            with patch("controller.pending_folder.monotonic", return_value=float("inf")):
-                updater.update()
-            self.assertNotIn(file_id, controller._pending_completions.folders)
+            # Expiration removes the scan wait. An anchored child may
+            # still own the next rename before it becomes a copy.
+            from controller.native_child_placement import (
+                NativeChildAttempt, NativeChildPlacement, NativeChildRecovery, NativeChildScope,
+            )
+            children = NativeChildRecovery()
+            scope = NativeChildScope("selected", "pending.bin/payload.bin")
+            move = NativeChildPlacement(MagicMock())
+            move.paths = (directory, directory, str(stage), str(Path(directory) / "final"))
+            if anchored:
+                children.register(NativeChildAttempt(
+                    scope, move, SimpleNamespace(scan_guard=lambda: True), object(),
+                ))
+            with patch.object(controller.placement_continuity, "_native_children", return_value=children):
+                with patch("controller.pending_folder.monotonic", return_value=float("inf")):
+                    updater.update()
+                self.assertNotIn(file_id, controller._pending_completions.folders)
+                self.assertEqual(controller.placement_continuity.anchored_child(published), anchored)
+                self.assertFalse(controller.placement_continuity.preparing_copy(published))
+                self.assertEqual(live.published_file(file_id).final_move_active, anchored)
+                self.assertFalse(live.published_file(file_id).complete_local_coverage)
+                controller._Controller__move_from_staging.assert_not_called()
+                if anchored:
+                    children.release(scope.file_id)
+                    builder.request_rebuild()
+                    updater.update()
             self.assertFalse(live.published_file(file_id).final_move_active)
             self.assertEqual(live.get_file(file_id).state, ModelFile.State.DEFAULT)
             controller._Controller__move_from_staging.assert_not_called()
