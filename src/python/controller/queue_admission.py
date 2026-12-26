@@ -95,7 +95,7 @@ class QueuePublication:
         )
         return save_restart
 
-    def finish_lifecycle(
+    def begin_lifecycle(
             self, operation_sequence: int | None, *, persist: ControllerPersist,
             epochs: Mapping[str, int], visibility: FinalMoveVisibility,
             trace: QueueTrace, flow: Callable[[str, object], str | None],

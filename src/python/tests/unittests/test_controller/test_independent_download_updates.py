@@ -501,6 +501,54 @@ def test_reset_snapshot_survives_a_peer_settlement(tmp_path):
         owner.close()
 
 
+@pytest.mark.parametrize("reset_fails", [False, True])
+def test_queue_receipt_does_not_revoke_a_job_seen_during_journal_reset(tmp_path, reset_fails):
+    from controller.queue_resets import JournalReset, QueueResets
+
+    entered, release = Event(), Event()
+
+    def hold_reset(check, current):
+        entered.set()
+        assert release.wait(5)
+        if reset_fails:
+            raise OSError("journal unavailable")
+
+    with _downloads(tmp_path) as controller:
+        key = ModelFile.build_file_id("peer", "one")
+        resets = controller._queue_resets = QueueResets(controller.wake_process)
+
+        def observed(job, count, speed):
+            sample = _status(job, "one", count)
+            sample.total_transfer_state = sample.total_transfer_state._replace(speed=speed)
+            controller._Controller__lftp.status.return_value = [sample]
+            controller._lftp_status.next_poll_at = None
+            controller._lftp_status.idle_authoritative = False
+
+            def read():
+                return controller.get_model_root_updates("one", [key])["records"][0]
+
+            _drive(controller, lambda: read()["downloading_speed"] == speed)
+            return read()["transferred_size"]
+
+        try:
+            with patch.object(JournalReset, "run", hold_reset):
+                result = _submit(controller, Controller.Command.Action.QUEUE, key)
+                _drive(controller, entered.is_set)
+                assert observed(7, 34, 101) == 34
+                assert not result
+                release.set()
+                _drive(controller, lambda: bool(result))
+                assert result == ["ok"]
+            assert observed(7, 36, 102) == 36
+            # A rounded folder estimate can drop as a child leaves the report.
+            assert observed(7, 35, 103) == 36
+            assert observed(7, 38, 104) == 38
+            assert observed(8, 1, 105) == 1
+        finally:
+            release.set()
+            resets.close()
+
+
 def test_superseded_reset_cannot_publish_a_newer_queues_epoch_or_clear_its_stop(tmp_path):
     from controller.queue_admission import QUEUE_ADMISSION_CHANGED
     from controller.queue_resets import JournalReset, QueueResets

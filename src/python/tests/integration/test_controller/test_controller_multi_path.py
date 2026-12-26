@@ -2207,13 +2207,15 @@ class TestControllerMultiPath(unittest.TestCase):
                 self._process_until(lambda: (owner._Controller__model.published_file(other).transferred_size or 0) > 0,
                                     "Peer could not start while the selected reset was held")
                 self.assertEqual([(other, queue)], replies)
-                self.assertEqual(prior, owner.transfer_lifecycle.epoch(key))
+                # Accepted Queue owns any reports already arriving. Stop
+                # must still wait for the journal and the Queue receipt.
+                self.assertEqual(prior + 1, owner.transfer_lifecycle.epoch(key))
                 self.assertTrue(owner._pending_queue_attempts()[key].awaiting_journal)
             finally:
                 release.set()
             self._process_until(lambda: len(replies) == 3, "Selected Queue and Stop did not settle")
         self.assertEqual([(other, queue), (key, queue), (key, stop)], replies)
-        self.assertGreater(owner.transfer_lifecycle.epoch(key), prior)
+        self.assertEqual(prior + 2, owner.transfer_lifecycle.epoch(key))
 
     def test_large_split_folder_finishes_during_same_pair_transfers(self):
         self._exercise_independent_folder_completion(same_pair=True, hold_stat=True, retained=2048)

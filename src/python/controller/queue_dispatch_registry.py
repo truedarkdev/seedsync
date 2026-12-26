@@ -412,7 +412,7 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
             progress = (dispatch.take_startup_progress() if startup is not None and progress is not None
                         and progress is dispatch.startup_folder_progress else None)
             # A Stop parked behind a reset still needs the submitted
-            # dispatch until the new lifecycle can own the live counters.
+            # dispatch until the Queue receipt can be delivered.
             if disposition.retires_dispatch and not (dispatch.awaiting_journal and disposition is QueueDisposition.RUNNING):
                 self.retire(file_id, dispatch)
             yield QueueStatusSettlement(file_id, dispatch, disposition, future, startup, progress)
