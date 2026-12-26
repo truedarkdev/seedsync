@@ -227,6 +227,12 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
                 held = spool.snapshot()
                 self.assertEqual(288, held["accepted"] - held["written"])
                 self.assertEqual((1, 1), (held["critical_queue_full"], held["normal_queue_full"]))
+                pressure = held["pressure"]
+                self.assertEqual((64, 192), (pressure["critical_inflight"], pressure["normal_inflight"]))
+                refusals = pressure["phases"]["other"]
+                self.assertEqual((94, 196), (refusals["critical_offered"], refusals["normal_offered"]))
+                self.assertEqual((29, 3), (refusals["critical_queued_sum"], refusals["normal_queued_sum"]))
+                self.assertEqual((35, 189), (refusals["critical_reserved_sum"], refusals["normal_reserved_sum"]))
                 self.assertLessEqual(held["queued_bytes"] + held["inflight_bytes"], 8 * 1024 * 1024)
                 self.assertFalse(finish.is_set())
             finally:
@@ -1497,6 +1503,71 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
             self.assertIn("excluded", messages)
             excluded_index = messages.index("excluded")
             self.assertLessEqual(excluded_index, BREADCRUMB_INGRESS_CRITICAL_BURST)
+
+    @unittest.skipIf(os.name == "nt", "requires POSIX health and directory sync")
+    def test_pressure_records_admission_during_disk_sync_without_waiting(self):
+        reached, release = threading.Event(), threading.Event()
+        sync = os.fsync
+
+        def held(fd):
+            if spool.snapshot()["pressure"]["phase"] == "data_sync" and not reached.is_set():
+                reached.set()
+                if not release.wait(5):
+                    raise TimeoutError("producer could not run during sync")
+            return sync(fd)
+
+        with tempfile.TemporaryDirectory() as path:
+            spool = BreadcrumbDurableSpool(path, batch_size=1, total_capacity=4,
+                                         critical_capacity=2, normal_capacity=2)
+            with patch("os.fsync", held):
+                try:
+                    self.assertTrue(spool.enqueue({"message": "first"}, True))
+                    self.assertTrue(reached.wait(2))
+                    for lane in (True, False, True, False):
+                        self.assertTrue(spool.enqueue({"message": "private-sentinel"}, lane))
+                    self.assertFalse(spool.enqueue({"message": "rejected"}, True))
+                    self.assertFalse(spool.enqueue({"message": "rejected"}, False))
+                    self.assertFalse(spool.enqueue({"message": "invalid" * 80000}, True))
+                    busy = spool.snapshot()["pressure"]
+                    self.assertEqual("data_sync", busy["phase"])
+                finally:
+                    release.set()
+                    result = spool.close(timeout=3)
+            with open(os.path.join(path, "breadcrumbs.health.json"), encoding="utf-8") as handle:
+                durable = json.load(handle)
+        self.assertTrue(durable["terminal"])
+        self.assertEqual((5, 3), (durable["written"], durable["lost"]))
+        pressure = durable["pressure"]
+        self.assertEqual(0, pressure["errors"])
+        self.assertNotIn("private-sentinel", json.dumps(pressure))
+        self.assertLess(len(json.dumps(pressure)), 8192)
+        counters = pressure["phases"]
+        self.assertEqual(counters["data_sync"], result["pressure"]["phases"]["data_sync"])
+        self.assertEqual(8, sum(v["critical_offered"] + v["normal_offered"] for v in counters.values()))
+        for key in ("write", "data_sync", "directory_sync", "health_sync", "health_directory_sync"):
+            self.assertGreater(counters[key]["calls"], 0)
+            self.assertGreaterEqual(counters[key]["elapsed_ns"], counters[key]["max_ns"])
+        observed = counters["data_sync"]
+        self.assertEqual((4, 3), (observed["critical_offered"], observed["normal_offered"]))
+        self.assertEqual((1, 1), (observed["critical_full"], observed["normal_full"]))
+        self.assertEqual((1, 0), (observed["critical_inflight_sum"], observed["normal_inflight_sum"]))
+        self.assertEqual((2, 2), (observed["critical_queued_sum"], observed["normal_queued_sum"]))
+
+    def test_failed_pressure_observation_preserves_writer_and_rejections(self):
+        with tempfile.TemporaryDirectory() as path, patch(
+                "common.breadcrumb_pressure.time", monotonic_ns=Mock(side_effect=ValueError("clock")),
+        ), patch("common.breadcrumb_pressure.WriterPressure.offer", side_effect=ValueError("counter")):
+            spool = BreadcrumbDurableSpool(path, batch_size=1)
+            try:
+                self.assertTrue(spool.enqueue({"version": 1}, True))
+                self.assertFalse(spool.enqueue({"version": 1 << 129}, False))
+            finally:
+                result = spool.close(timeout=3)
+            self.assertEqual((1, 1, 1), (result["accepted"], result["written"], result["normal_lost"]))
+            self.assertEqual(0, result["writer_failures"])
+            self.assertGreater(result["pressure"]["errors"], 0)
+            with open(os.path.join(path, "breadcrumbs.jsonl"), encoding="utf-8") as handle:
+                self.assertEqual([1], [row["version"] for row in map(json.loads, handle) if "version" in row])
 
     def test_health_cache_api_and_sidecar_agree_after_terminal_close(self):
         with tempfile.TemporaryDirectory() as path:

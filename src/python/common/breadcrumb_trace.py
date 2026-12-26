@@ -20,6 +20,7 @@ from threading import Event, Lock, RLock, Thread
 from typing import Any, Callable, Deque, Dict, Iterable, List, Mapping, Optional, Protocol, cast
 
 from . import breadcrumb_admission as admission
+from .breadcrumb_pressure import WriterPressure
 from .diagnostic_observation import ObservationLock, diagnostic_section, try_observe, utc_sample_time
 from .redaction import redact_sensitive_text
 
@@ -445,6 +446,7 @@ class BreadcrumbDurableSpool:
         # Extra ready records remain charged to their original lanes.
         self.__reserved_critical = 0
         self.__reserved_normal = 0
+        self.__pressure = WriterPressure()
         self.__writing = False
         self.__critical_budget = BREADCRUMB_INGRESS_CRITICAL_BURST
         self.__next_health_publish_at = 0.0
@@ -576,12 +578,14 @@ class BreadcrumbDurableSpool:
                 used_normal = self.__normal_records.qsize() + self.__reserved_normal
                 if (used_critical + used_normal >= self.__slot_limit
                         or (used_critical if critical else used_normal) >= target.maxsize):
-                    raise queue.Full
+                    self.__record_loss_locked(critical, full=True)
+                    return False
                 target.put_nowait((snapshot, critical, estimated_bytes))
                 if critical:
                     self.__update_lane_capacity()
                 self.__queued_bytes += estimated_bytes
                 self.__health["accepted"] += 1
+                self.__observe_offer(critical, False)
         except (queue.Full, OSError, ValueError) as error:
             self.__record_loss(critical, full=isinstance(error, queue.Full))
             return False
@@ -594,15 +598,29 @@ class BreadcrumbDurableSpool:
         self.__health["critical_capacity"] = allocated
         self.__health["normal_capacity"] = self.__slot_limit - allocated
 
+    def __observe_offer(self, critical: bool, full: bool) -> None:
+        try:
+            if full and critical:
+                self.__pressure.offer(
+                    True, full=True, queued_critical=self.__critical_records.qsize(),
+                    queued_normal=self.__normal_records.qsize(),
+                    reserved_critical=self.__reserved_critical, reserved_normal=self.__reserved_normal,
+                )
+            else:
+                self.__pressure.offer(critical, full=full)
+        except Exception:
+            self.__pressure.errors += 1
+
     def __record_loss(self, critical: bool, *, full: bool = False) -> None:
         with self.__lock:
-            self.__record_loss_locked(critical)
-            if full:
-                self.__health["critical_queue_full" if critical else "normal_queue_full"] += 1
+            self.__record_loss_locked(critical, full=full)
 
-    def __record_loss_locked(self, critical: bool) -> None:
+    def __record_loss_locked(self, critical: bool, *, full: bool = False) -> None:
         self.__health["lost"] += 1
         self.__health["critical_lost" if critical else "normal_lost"] += 1
+        if full:
+            self.__health["critical_queue_full" if critical else "normal_queue_full"] += 1
+        self.__observe_offer(critical, full)
 
     def __run(self) -> None:
         # Directory creation is deliberately owned by the writer.  A failed
@@ -632,6 +650,7 @@ class BreadcrumbDurableSpool:
                     with self.__lock:
                         self.__inflight_bytes = max(0, self.__inflight_bytes - charge)
                         self.__reserved_critical = self.__reserved_normal = 0
+                        self.__pressure.critical_inflight = self.__pressure.normal_inflight = 0
                         self.__update_lane_capacity()
                         self.__writing = False
             if self.__stop.is_set() and self.__queues_empty():
@@ -755,11 +774,13 @@ class BreadcrumbDurableSpool:
                 self.__queued_bytes = max(0, self.__queued_bytes - item[2])
                 self.__inflight_bytes += item[2]
                 if lane is critical:
+                    self.__pressure.critical_inflight += 1
                     if backlog:
                         self.__reserved_critical += 1
                     self.__update_lane_capacity()
                     self.__critical_budget = (self.__critical_budget or BREADCRUMB_INGRESS_CRITICAL_BURST) - 1
                 else:
+                    self.__pressure.normal_inflight += 1
                     if backlog:
                         self.__reserved_normal += 1
                     self.__critical_budget = BREADCRUMB_INGRESS_CRITICAL_BURST
@@ -1185,7 +1206,8 @@ class BreadcrumbDurableSpool:
             # count can establish a complete prefix after a short write.
             write_error: Exception | None = None
             try:
-                written = self.__file_handle.write(encoded)
+                with self.__pressure.measure(self.__lock, "write"):
+                    written = self.__file_handle.write(encoded)
                 if written != len(encoded):
                     write_error = _DurableShortWrite("short durable breadcrumb write")
             except Exception as error:
@@ -1213,8 +1235,10 @@ class BreadcrumbDurableSpool:
                 # file data and the directory entry.  On Windows the helper
                 # records an explicit buffered-best-effort capability label;
                 # it never lets the health projection claim fsync strength.
-                os.fsync(self.__file_handle.fileno())
-                self.__fsync_directory()
+                with self.__pressure.measure(self.__lock, "data_sync"):
+                    os.fsync(self.__file_handle.fileno())
+                with self.__pressure.measure(self.__lock, "directory_sync"):
+                    self.__fsync_directory()
             except Exception:
                 flush_failed = True
                 written_count = 0
@@ -1326,6 +1350,13 @@ class BreadcrumbDurableSpool:
             except Exception:
                 pass
 
+    def __pressure_snapshot(self) -> dict:
+        try:
+            return self.__pressure.snapshot(self.__reserved_critical, self.__reserved_normal)
+        except Exception:
+            self.__pressure.errors += 1
+            return {"errors": self.__pressure.errors}
+
     def __publish_health(self, *, sync: bool = True) -> bool:
         try:
             self.__ensure_directory()
@@ -1376,6 +1407,7 @@ class BreadcrumbDurableSpool:
                 payload["queued_bytes"] = self.__queued_bytes
                 payload["inflight_bytes"] = self.__inflight_bytes
                 payload["writing"] = self.__writing
+                payload["pressure"] = self.__pressure_snapshot()
                 payload["updated_ms"] = int(time.time_ns() / 1_000_000)
             if self.__upstream_health_getter is not None:
                 try:
@@ -1414,11 +1446,13 @@ class BreadcrumbDurableSpool:
                         raise OSError("short health sidecar write")
                     handle.flush()
                     if sync:
-                        os.fsync(handle.fileno())
+                        with self.__pressure.measure(self.__lock, "health_sync"):
+                            os.fsync(handle.fileno())
                 os.replace(temporary_path, os.path.join(self.path, _DURABLE_HEALTH_NAME))
                 temporary_path = None
                 if sync:
-                    self.__fsync_directory()
+                    with self.__pressure.measure(self.__lock, "health_directory_sync"):
+                        self.__fsync_directory()
                 marker_cleared = self.__clear_health_invalidation_marker(sync=sync)
             finally:
                 if descriptor >= 0:
@@ -1479,6 +1513,7 @@ class BreadcrumbDurableSpool:
             payload["queued_bytes"] = self.__queued_bytes
             payload["inflight_bytes"] = self.__inflight_bytes
             payload["writing"] = self.__writing
+            payload["pressure"] = self.__pressure_snapshot()
         if self.__upstream_health_getter is not None:
             try:
                 upstream = self.__upstream_health_getter()
