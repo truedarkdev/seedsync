@@ -36,10 +36,18 @@ class FolderHandoffs:
     def discard(self, file_id: str) -> None:
         self._waiting.pop(file_id, None)
 
-    def awaits_scan(self, file_id: str, origin: str) -> bool:
-        # Active can supply the displayed Stage tree before Local sees it.
-        # Neither an unrelated partial Final nor an unknown origin suffices.
-        return file_id in self and origin == "staging"
+    def awaits_scan(
+            self, file_id: str, origin: str, *, prior_final: Callable[[str, int], bool] | None = None,
+    ) -> bool:
+        waiting = self._waiting.get(file_id)
+        if waiting is None:
+            return False
+        # A mirror may create Stage after Final was scanned. The caller has
+        # already found Stage on disk. Bridge only the exact old directory
+        # until Local adopts the next visit, never an unrelated Final row.
+        return origin == "staging" or (
+            origin == "final" and prior_final is not None and prior_final(*waiting[2]) is True
+        )
 
     def retire(self, file_id: str, name: str, pair: str | None, job: object, scanner: object) -> None:
         identity = completion_job_identity(job)

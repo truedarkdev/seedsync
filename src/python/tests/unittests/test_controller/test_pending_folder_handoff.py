@@ -100,7 +100,13 @@ def test_scan_receipt_cannot_end_activity_while_builder_still_has_the_prior_root
     assert folders.awaits_scan(key, "staging")
     assert not folders.awaits_scan(key, "final")
     assert not folders.awaits_scan(key, "unknown")
+    current = lambda run, generation: builder.has_current_local_root_scan_proof(
+        key, run, generation, expected_source=old,
+    )
+    assert folders.awaits_scan(key, "final", prior_final=current)
+    assert not folders.awaits_scan(key, "unknown", prior_final=current)
     builder.adopt_local_root_scan_sources({key: (updated, "run", 5)})
+    assert not folders.awaits_scan(key, "final", prior_final=current)
     assert folders.reconcile("run", 5, scans, builder.get_local_source_root)
     assert key not in folders
 

@@ -63,6 +63,17 @@ class CandidateDiff:
     def pending(self) -> PendingCompletions:
         return self.moves.controller._pending_completions
 
+    def _awaiting_folder_scan(self, file: ModelFile) -> bool:
+        def prior_final(session: str, generation: int) -> bool:
+            local = self.candidate.source_roots(file)[1]
+            return (local is not None and local.is_dir and not local.scan_incomplete
+                    and self.candidate.model_builder.has_current_local_root_scan_proof(
+                        file.file_id, session, generation, expected_source=local,
+                    ))
+
+        origin, _ = self.candidate.local_source(file.file_id, file)
+        return self.pending.folders.awaits_scan(file.file_id, origin, prior_final=prior_final)
+
     def prepare(self,
             change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile],
     ) -> Optional[PreparedDiff]:
@@ -85,9 +96,7 @@ class CandidateDiff:
         if new_file is not None and retains_activity(
             old_file, new_file, folder_evidence, staged_partial,
             lambda path, pair: self.moves.controller._Controller__is_explicitly_stopped(path, pair),
-            awaiting_scan=staged_partial and pending.folders.awaits_scan(
-                new_file.file_id, self.candidate.local_source(new_file.file_id, new_file)[0],
-            ),
+            awaiting_scan=staged_partial and self._awaiting_folder_scan(new_file),
         ):
             new_file.state = ModelFile.State.DOWNLOADING
 

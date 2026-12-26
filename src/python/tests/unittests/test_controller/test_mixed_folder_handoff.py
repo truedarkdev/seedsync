@@ -92,14 +92,14 @@ def _drive(owner, predicate):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
-@pytest.mark.parametrize("event", ["unchanged", "missing", "missing_small", "short", "remote_replaced", "final_replaced"])
+@pytest.mark.parametrize("event", ["unchanged", "new_stage", "missing", "missing_small", "short", "remote_replaced", "final_replaced"])
 def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
     with _controller(tmp_path, tmp_path / "final") as (owner, scan):
         final = tmp_path / "final" / "one"
         owner._Controller__explicit_staging_path_configured = True
         stage = tmp_path / "one" / "stage"
         remote = tmp_path / "one" / "remote"
-        for root in (final, stage, remote):
+        for root in ((final, remote) if event == "new_stage" else (final, stage, remote)):
             (root / "mixed").mkdir()
         for index in range(85):
             (final / "mixed" / f"local-{index}").write_bytes(b"x" * 28)
@@ -117,9 +117,24 @@ def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
         builder = owner._Controller__model_builder
         versions = _observe(owner, key)
         with _denied(final / "unrelated"):
-            _queue(owner, scan, key, "mixed", payload.stat().st_size, 8)
+            _queue(owner, scan, key, "mixed", payload.stat().st_size, 100204575 if event == "new_stage" else 8)
+            if event == "new_stage":
+                (stage / "mixed").mkdir()
             shutil.copy2(payload, stage / relative)
             _retire(owner)
+            if event == "new_stage":
+                # Final still shows the 85 existing siblings. The mirror has
+                # already left a full payload in the newly created Stage.
+                for _ in range(2):
+                    builder.request_rebuild()
+                    owner._lftp_status.next_poll_at = None
+                    owner.process()
+                records = [entry.record() for _, _, entry in versions]
+                render_model_records({"records": records})
+                first = next(i for i, row in enumerate(records) if row["state"] == "downloading")
+                assert {r["view"]["status"] for r in records[first:]} == {"downloading"}
+                assert records[-1]["transferred_size"] == 100204575
+                assert not records[-1]["complete_local_coverage"] and not (final / relative).exists()
             # Adopt the mixed Local tree before Active observes the rename.
             owner._Controller__local_scan_process.run_loop()
             _drive(owner, lambda: not (stage / relative).exists())
@@ -176,7 +191,7 @@ def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
             assert owner._Controller__lftp.queue.call_count == 1
             assert all((final / "mixed" / f"local-{index}").read_bytes() == b"x" * 28 for index in range(85))
             row = _record(owner, key)
-            if event != "unchanged":
+            if event not in ("unchanged", "new_stage"):
                 assert row["state"] == "default" and not row["complete_local_coverage"]
                 assert not row["final_move_pending"] and not row["final_move_active"]
                 assert "queue" in row["view"]["actions"]
