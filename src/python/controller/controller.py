@@ -542,6 +542,8 @@ class Controller:
             try:
                 self.__lftp = create_transfer_backend(lftp_cfg, self.__transfer_password, self.__ssh_password)
                 resources.callback(self._shutdown.attempt, "unstarted transfer backend", self.__lftp.exit)
+                if isinstance(self.__lftp, RcloneTransferBackend):
+                    self.__lftp.start_launch_workers(self.wake_process)
                 self.__lftp.set_base_logger(self.logger)
                 breadcrumb_setter = getattr(self.__lftp, "set_breadcrumb_trace", None)
                 if callable(breadcrumb_setter):

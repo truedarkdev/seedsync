@@ -11,8 +11,9 @@ import tempfile
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Deque, Dict, Iterable, List, Literal, Optional, Protocol
+from typing import Callable, Deque, Dict, Iterable, List, Literal, Optional, Protocol
 
 from common import AppError, Constants
 from common.exclude_patterns import ExactPathExclusion, partition_transfer_exclusions
@@ -55,6 +56,7 @@ class _RcloneJob:
     excluded_paths: frozenset[str]
     process: Optional[subprocess.Popen[bytes]] = None
     output: TransferOutput = field(default_factory=TransferOutput)
+    output_failed: bool = False
     cancel_requested: bool = False
     progress: DestinationProgress = field(default_factory=DestinationProgress)
 
@@ -91,6 +93,10 @@ class RcloneTransferBackend:
         self.__running_jobs: Dict[int, _RcloneJob] = {}
         self.__next_job_id = 1
         self.__lock = threading.RLock()
+        self.__changed = threading.Condition(self.__lock)
+        self.__closing = self.__stopping = False
+        self.__launchers: ThreadPoolExecutor | None = None
+        self.__wake: Callable[[], None] | None = None
         self.__measurements = ThreadPoolExecutor(thread_name_prefix="rclone-progress")
         self.__pending_error: Optional[str] = None
         self.__exits: list[TransferExit] = []
@@ -109,6 +115,13 @@ class RcloneTransferBackend:
         self.__verbose_logging = False
 
         self.__write_config()
+
+    def start_launch_workers(self, wake: Callable[[], None]) -> None:
+        """The controller accepts queued identities and observes launch outcomes on its next poll."""
+        with self.__lock:
+            if self.__launchers is None and not self.__closing:
+                self.__launchers = ThreadPoolExecutor(thread_name_prefix="rclone-start")
+                self.__wake = wake
 
     def set_base_logger(self, base_logger: logging.Logger):
         self.logger = base_logger.getChild("RcloneTransferBackend")
@@ -129,9 +142,11 @@ class RcloneTransferBackend:
         }
 
     def raise_pending_error(self):
-        if self.__pending_error:
-            error = self.__pending_error
-            self.__pending_error = None
+        if self.__pending_error is None:
+            return
+        with self.__lock:
+            error, self.__pending_error = self.__pending_error, None
+        if error:
             raise RcloneTransferError(error)
 
     @property
@@ -144,8 +159,10 @@ class RcloneTransferBackend:
 
     @num_parallel_jobs.setter
     def num_parallel_jobs(self, value: int):
-        self.__num_parallel_jobs = max(1, int(value))
-        self.__start_jobs_if_capacity()
+        with self.__lock:
+            self.__num_parallel_jobs = max(1, int(value))
+            reserved = self.__reserve_jobs()
+        self.__launch(reserved)
 
     @property
     def num_parallel_files(self) -> int:
@@ -239,6 +256,8 @@ class RcloneTransferBackend:
         exclude_patterns: str | Iterable[str | ExactPathExclusion] | None = None,
     ):
         with self.__lock:
+            if self.__closing or self.__stopping:
+                raise RcloneTransferError("rclone backend is shutting down")
             remote_base = remote_base_dir_path if remote_base_dir_path is not None else self.__base_remote_dir_path
             local_base = local_base_dir_path if local_base_dir_path is not None else self.__base_local_dir_path
             destination_name = name if is_dir or not self.__use_temp_file else name + Constants.LFTP_TEMP_FILE_SUFFIX
@@ -262,8 +281,9 @@ class RcloneTransferBackend:
             )
             self.__next_job_id += 1
             self.__pending_jobs.append(job)
-            self.__start_jobs_if_capacity(submitting=job)
-            return TransferJob(job.job_id, job.kind.value)
+            reserved = self.__reserve_jobs()
+        self.__launch(reserved, submitting=job)
+        return TransferJob(job.job_id, job.kind.value)
 
     def kill(
         self,
@@ -291,9 +311,12 @@ class RcloneTransferBackend:
     def poll_transfers(self) -> TransferPoll:
         with self.__lock:
             self.__reap_finished_jobs()
+            reserved = self.__reserve_jobs()
+        self.__launch(reserved)
+        with self.__lock:
             files = [
                 (job.job_id, job.destination_path) for job in self.__running_jobs.values()
-                if not job.is_dir and not job.cancel_requested
+                if job.process is not None and not job.is_dir and not job.cancel_requested
             ]
 
         # A slow stat must not hold up Queue or Stop. Job IDs are never reused
@@ -302,6 +325,9 @@ class RcloneTransferBackend:
         with self.__lock:
             statuses = [self.__build_status(job, TransferStatus.State.QUEUED) for job in self.__pending_jobs]
             for job in self.__running_jobs.values():
+                if job.process is None:
+                    statuses.append(self.__build_status(job, TransferStatus.State.QUEUED))
+                    continue
                 sample = None if job.cancel_requested else samples.get(job.job_id)
                 if job.is_dir and not job.cancel_requested:
                     sample = job.progress.folder_sample(self.__measurements, job.destination_path, job.excluded_paths)
@@ -312,17 +338,31 @@ class RcloneTransferBackend:
             return poll
 
     def kill_all(self):
-        with self.__lock:
-            self.__pending_jobs.clear()
-            for job in list(self.__running_jobs.values()):
-                job.cancel_requested = True
-                if job.process is not None and job.process.poll() is None:
-                    job.process.terminate()
-            self.__reap_finished_jobs(force=True)
-            self.__exits.clear()
+        with self.__changed:
+            self.__changed.wait_for(lambda: not self.__stopping)
+            self.__stopping = True
+            try:
+                self.__pending_jobs.clear()
+                for job in self.__running_jobs.values():
+                    job.cancel_requested = True
+                    if job.process is not None and job.process.poll() is None:
+                        job.process.terminate()
+                # The launch owner must either attach the late process or
+                # relinquish its slot before shutdown can remove the config.
+                self.__changed.wait_for(lambda: all(job.process is not None for job in self.__running_jobs.values()))
+                self.__reap_finished_jobs(force=True)
+                self.__exits.clear()
+            finally:
+                self.__stopping = False
+                self.__changed.notify_all()
 
     def exit(self):
+        with self.__changed:
+            self.__closing = True
+            self.__changed.notify_all()
         self.kill_all()
+        if self.__launchers is not None:
+            self.__launchers.shutdown(wait=True)
         self.__measurements.shutdown(wait=False, cancel_futures=True)
         self.__temp_dir_obj.cleanup()
 
@@ -379,28 +419,89 @@ class RcloneTransferBackend:
         except ValueError:
             return False
 
-    def __start_jobs_if_capacity(self, submitting: _RcloneJob | None = None):
-        with self.__lock:
-            while len(self.__running_jobs) < self.__num_parallel_jobs and self.__pending_jobs:
+    def __reserve_jobs(self) -> list[_RcloneJob]:
+        """Under the registry lock, count spawning jobs against the same physical slot bound."""
+        reserved = []
+        if not self.__closing and not self.__stopping:
+            while self.__pending_jobs and len(self.__running_jobs) < self.__num_parallel_jobs:
                 job = self.__pending_jobs.popleft()
-                try:
-                    job.process = subprocess.Popen(
-                        self.__build_command(job),
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                    )
-                    job.output.start(job.process)
-                except (OSError, ValueError) as exc:
-                    message = (self._MISSING_EXECUTABLE_MESSAGE if isinstance(exc, FileNotFoundError)
-                               else "rclone could not start the transfer")
-                    if job is submitting:
-                        raise RcloneTransferError(message) from exc
-                    # The caller already accepted this queued job. Its
-                    # failure must be delivered alongside every other exit.
-                    self.__pending_error = message
-                    self.__exits.append(job.terminal("failed"))
-                    continue
                 self.__running_jobs[job.job_id] = job
+                reserved.append(job)
+        return reserved
+
+    def __launch(self, reserved: list[_RcloneJob], submitting: _RcloneJob | None = None) -> None:
+        for job in reserved:
+            if self.__launchers is None:
+                self.__start(job, immediate=job is submitting)
+            else:
+                try:
+                    self.__launchers.submit(self.__start, job, immediate=False)
+                except RuntimeError as error:
+                    self.__failed_launch(job, error, immediate=job is submitting)
+
+    def __failed_launch(self, job: _RcloneJob, error: Exception, *, immediate: bool) -> None:
+        message = (self._MISSING_EXECUTABLE_MESSAGE if isinstance(error, FileNotFoundError)
+                   else "rclone could not start the transfer")
+        with self.__changed:
+            self.__running_jobs.pop(job.job_id)
+            self.__changed.notify_all()
+            if job.cancel_requested:
+                self.__exits.append(job.terminal("cancelled"))
+            elif immediate:
+                raise RcloneTransferError(message) from error
+            else:
+                self.__pending_error = message
+                self.__exits.append(job.terminal("failed"))
+
+    def __start(self, job: _RcloneJob, *, immediate: bool) -> None:
+        try:
+            with self.__changed:
+                if self.__running_jobs.get(job.job_id) is not job:
+                    return
+                if job.cancel_requested:
+                    self.__running_jobs.pop(job.job_id)
+                    self.__exits.append(job.terminal("cancelled"))
+                    self.__changed.notify_all()
+                    return
+            process = None
+            try:
+                process = subprocess.Popen(self.__build_command(job), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                job.output.start(process)
+            except Exception as error:
+                # The launch still owns a slot while the child can write.
+                # Keep the process private until its failed attachment is reaped.
+                if process is not None and not self.__reap_unattached(job, process):
+                    return
+                self.__failed_launch(job, error, immediate=immediate)
+                return
+            with self.__changed:
+                job.process = process
+                self.__changed.notify_all()
+                if job.cancel_requested and process.poll() is None:
+                    process.terminate()
+        finally:
+            if self.__wake is not None:
+                self.__wake()
+
+    def __reap_unattached(self, job: _RcloneJob, process: subprocess.Popen[bytes]) -> bool:
+        try:
+            try:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+            finally:
+                if process.stdout is not None:
+                    with suppress(OSError, ValueError):
+                        process.stdout.close()
+        except OSError:
+            # Keep even an unconfirmed termination visible to Stop and shutdown.
+            # It can never count as a successful transfer.
+            with self.__changed:
+                job.output_failed = True
+                job.process = process
+                self.__changed.notify_all()
+            return False
+        return True
 
     def __finished(self, job: _RcloneJob) -> TransferExit:
         process = job.process
@@ -409,6 +510,9 @@ class RcloneTransferBackend:
         try:
             if job.cancel_requested:
                 return job.terminal("cancelled")
+            if job.output_failed:
+                self.__pending_error = "rclone could not start the transfer"
+                return job.terminal("failed")
             if process.returncode == 0:
                 if job.destination_path != job.final_destination_path:
                     os.replace(job.destination_path, job.final_destination_path)
@@ -421,17 +525,17 @@ class RcloneTransferBackend:
     def __reap_finished_jobs(self, force: bool = False) -> None:
         for job in tuple(self.__running_jobs.values()):
             process = job.process
-            if process is not None:
-                if force and process.poll() is None:
-                    process.kill()
-                    process.wait()
-                if process.poll() is None or (not job.cancel_requested and not job.output.finished):
-                    continue
+            if process is None:
+                continue
+            if force and process.poll() is None:
+                process.kill()
+                process.wait()
+            if process.poll() is None or (not job.cancel_requested and not job.output_failed and not job.output.finished):
+                continue
             self.__exits.append(self.__finished(job))
             self.__running_jobs.pop(job.job_id)
             if job.progress.pending is not None:
                 job.progress.pending.cancel()
-        self.__start_jobs_if_capacity()
 
     def __job_remote_path(self, job: _RcloneJob) -> str:
         return posixpath.join(job.remote_base_dir_path.rstrip("/"), job.name)

@@ -1,6 +1,8 @@
 # Copyright 2026, SeedSync Contributors, All rights reserved.
 
 import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
@@ -51,6 +53,197 @@ class _CompletedProcess:
 
 
 class TestRcloneTransferBackend(unittest.TestCase):
+    @patch("transfer.rclone_backend.shutil.which", return_value="rclone")
+    @patch("transfer.rclone_backend.subprocess.run", return_value=_CompletedProcess())
+    def test_unconfirmed_cleanup_remains_owned_and_cannot_report_success(self, *_):
+        backend = RcloneTransferBackend("example.test", 22, "user", password="password")
+        self.addCleanup(backend.exit)
+        process = _FakePopen([])
+        with patch("transfer.rclone_backend.subprocess.Popen", return_value=process), \
+                patch.object(TransferOutput, "start", side_effect=OSError("cannot read output")), \
+                patch.object(process, "kill", side_effect=PermissionError()):
+            selected = backend.queue("unreadable", False)
+            self.assertTrue(process.stdout.closed)
+            waiting = backend.queue("next", False)
+            poll = backend.poll_transfers()
+            self.assertFalse(poll.exits)
+            self.assertEqual({selected.id, waiting.id}, {row.id for row in poll.statuses})
+            self.assertTrue(backend.kill("next"))
+            process._returncode = 0
+            poll = backend.poll_transfers()
+            self.assertEqual([(selected, "failed")], [(exit.identity, exit.outcome) for exit in poll.exits])
+            self.assertFalse(poll.statuses)
+            self.assertFalse(backend.poll_transfers().exits)
+
+    @patch("transfer.rclone_backend.shutil.which", return_value="rclone")
+    @patch("transfer.rclone_backend.subprocess.run", return_value=_CompletedProcess())
+    def test_failed_output_start_keeps_the_child_owned_until_reaped(self, *_):
+        create = subprocess.Popen
+        backend = RcloneTransferBackend("example.test", 22, "user", password="password")
+        backend.num_parallel_jobs = 2
+        entered, release, launched = Event(), Event(), Event()
+        backend.start_launch_workers(launched.set)
+        children = []
+        peers = []
+
+        def start(command, **kwargs):
+            if command[-1] != "held":
+                peers.append(command[-1])
+                return _FakePopen(command, **kwargs)
+            child = create([sys.executable, "-c", "import time; time.sleep(20)"], **kwargs)
+            children.append(child)
+            wait = child.wait
+
+            def hold(*args, **kwargs):
+                entered.set()
+                assert release.wait(5)
+                return wait(*args, **kwargs)
+
+            child.wait = hold
+            return child
+
+        def attach(reader, process):
+            if process in children:
+                raise OSError("injected output attachment failure")
+            reader._drain(process.stdout)
+
+        with patch("transfer.rclone_backend.subprocess.Popen", side_effect=start), \
+                patch.object(TransferOutput, "start", attach), ThreadPoolExecutor(4) as pool:
+            try:
+                selected = backend.queue("held", False)
+                self.assertTrue(entered.wait(2), "The failed launch lost ownership before reaping")
+                peer = pool.submit(backend.queue, "peer", False).result(timeout=1)
+                self.assertTrue(launched.wait(2))
+                waiting = pool.submit(backend.queue, "waiting", False).result(timeout=1)
+                poll = pool.submit(backend.poll_transfers).result(timeout=1)
+                self.assertEqual({selected.id, peer.id, waiting.id}, {row.id for row in poll.statuses})
+                self.assertEqual(["peer"], peers)
+                self.assertFalse(poll.exits)
+                self.assertTrue(pool.submit(backend.kill, "held").result(timeout=1))
+                launched.clear()
+                release.set()
+                self.assertTrue(launched.wait(2))
+                self.assertIsNotNone(children[0].returncode)
+                self.assertTrue(children[0].stdout.closed)
+                poll = backend.poll_transfers()
+                self.assertEqual([(selected, "cancelled")], [(exit.identity, exit.outcome) for exit in poll.exits])
+                self.assertFalse(backend.poll_transfers().exits)
+            finally:
+                release.set()
+                for child in children:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=2)
+                    child.stdout.close()
+                backend.exit()
+
+    @patch("transfer.rclone_backend.shutil.which", return_value="rclone")
+    @patch("transfer.rclone_backend.subprocess.run", return_value=_CompletedProcess())
+    def test_background_launch_failure_releases_the_reserved_slot(self, *_):
+        backend = RcloneTransferBackend("example.test", 22, "user", password="password")
+        self.addCleanup(backend.exit)
+        settled = Event()
+        backend.start_launch_workers(settled.set)
+        with patch("transfer.rclone_backend.subprocess.Popen", side_effect=[PermissionError(), _FakePopen([])]):
+            rejected = backend.queue("first", False)
+            self.assertTrue(settled.wait(2))
+            settled.clear()
+            peer = backend.queue("peer", False)
+            self.assertTrue(settled.wait(2))
+            poll = backend.poll_transfers()
+            self.assertEqual([(rejected, "failed")], [(exit.identity, exit.outcome) for exit in poll.exits])
+            self.assertEqual([peer.id], [row.id for row in poll.statuses])
+            with self.assertRaises(RcloneTransferError):
+                backend.raise_pending_error()
+            self.assertFalse(backend.poll_transfers().exits)
+
+    @patch("transfer.rclone_backend.shutil.which", return_value="rclone")
+    @patch("transfer.rclone_backend.subprocess.run", return_value=_CompletedProcess())
+    def test_held_launch_reserves_one_slot_and_stop_owns_a_late_process(self, *_):
+        for background in (False, True):
+            with self.subTest(background=background), tempfile.TemporaryDirectory() as root:
+                backend = RcloneTransferBackend("example.test", 22, "user", password="password")
+                backend.set_base_local_dir_path(root)
+                backend.num_parallel_jobs = 2
+                entered, release, launched = Event(), Event(), Event()
+                processes = {}
+
+                def start(command, **kwargs):
+                    name = Path(command[-1]).name
+                    if name == "held":
+                        entered.set()
+                        self.assertTrue(release.wait(5))
+                    processes[name] = _FakePopen(command, **kwargs)
+                    return processes[name]
+
+                with patch("transfer.rclone_backend.subprocess.Popen", side_effect=start), ThreadPoolExecutor(4) as pool:
+                    try:
+                        if background:
+                            backend.start_launch_workers(launched.set)
+                        held = pool.submit(backend.queue, "held", False)
+                        self.assertTrue(entered.wait(2))
+                        if background:
+                            self.assertIsNotNone(held.result(timeout=1))
+                        peer = pool.submit(backend.queue, "peer", False).result(timeout=1)
+                        if background:
+                            self.assertTrue(launched.wait(2))
+                        self.assertIn("peer", processes)
+                        Path(root, "peer").write_bytes(b"partial")
+                        waiting = pool.submit(backend.queue, "waiting", False).result(timeout=1)
+                        rows = {r.name: r for r in pool.submit(backend.status).result(timeout=1)}
+                        self.assertEqual(7, rows["peer"].total_transfer_state.size_local)
+                        self.assertEqual(rows["held"].State.QUEUED, rows["held"].state)
+                        self.assertEqual(rows["waiting"].State.QUEUED, rows["waiting"].state)
+                        self.assertNotIn("waiting", processes)
+                        self.assertTrue(pool.submit(backend.kill, "peer").result(timeout=1))
+                        self.assertTrue(pool.submit(backend.kill, "held").result(timeout=1))
+                        launched.clear()
+                        release.set()
+                        submitted = held.result(timeout=2)
+                        if background:
+                            self.assertTrue(launched.wait(2))
+                        self.assertTrue(processes["held"].terminated)
+                        poll = backend.poll_transfers()
+                        self.assertEqual({(submitted, "cancelled"), (peer, "cancelled")},
+                                         {(exit.identity, exit.outcome) for exit in poll.exits})
+                        self.assertEqual([waiting.id], [row.id for row in poll.statuses])
+                        self.assertFalse(backend.poll_transfers().exits)
+                    finally:
+                        release.set()
+                        backend.exit()
+
+    @patch("transfer.rclone_backend.shutil.which", return_value="rclone")
+    @patch("transfer.rclone_backend.subprocess.run", return_value=_CompletedProcess())
+    def test_exit_joins_late_launch_before_config_cleanup(self, *_):
+        backend = RcloneTransferBackend("example.test", 22, "user", password="password")
+        entered, release = Event(), Event()
+        process = _FakePopen([])
+        path = Path(backend._RcloneTransferBackend__config_path)
+
+        def held(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            self.assertTrue(path.is_file())
+            return process
+
+        with patch("transfer.rclone_backend.subprocess.Popen", side_effect=held), ThreadPoolExecutor(2) as pool:
+            backend.start_launch_workers(lambda: None)
+            backend.queue("held", False)
+            try:
+                self.assertTrue(entered.wait(2))
+                closing = pool.submit(backend.exit)
+                changed = backend._RcloneTransferBackend__changed
+                with changed:
+                    self.assertTrue(changed.wait_for(lambda: backend._RcloneTransferBackend__closing, 1))
+                self.assertFalse(closing.done())
+                with self.assertRaises(RcloneTransferError):
+                    backend.queue("late", False)
+            finally:
+                release.set()
+            closing.result(timeout=3)
+            self.assertTrue(process.terminated or process.killed)
+            self.assertFalse(path.exists())
+
     def test_measurement_skips_exact_exclusions_and_rejects_sparse_lengths(self):
         with tempfile.TemporaryDirectory() as root:
             Path(root, "nested").mkdir()

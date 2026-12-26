@@ -2379,6 +2379,78 @@ class TestControllerMultiPath(unittest.TestCase):
                 release_empty.set()
 
     @unittest.skipUnless(shutil.which("rclone"), "requires the Rclone executable")
+    def test_rclone_held_launch_allows_peer_progress_and_stop_before_process_return(self):
+        import subprocess
+        from types import SimpleNamespace
+        from transfer import rclone_backend
+
+        if not os.environ.get("SSH_AUTH_SOCK"):
+            self.skipTest("Rclone SFTP needs the loaded fixture key in an SSH agent")
+        pair = self.movies_pair_id
+        selected, peer = (ModelFile.build_file_id(item, pair) for item in ("held.bin", "other"))
+        Path(self.remote_movies, "held.bin").write_bytes(b"a" * (4 * 1024 * 1024))
+        Path(self.remote_movies, "other").mkdir()
+        for index in range(12):
+            Path(self.remote_movies, "other", str(index)).write_bytes(bytes([index]) * (128 * 1024))
+        self._allow_group_access(self.remote_movies)
+        self.context.config.lftp.transfer_backend = "rclone"
+        self.context.config.lftp.num_max_parallel_downloads = 2
+        self.context.config.lftp.num_max_parallel_files_per_download = 1
+        self.context.config.lftp.rate_limit = 512
+        self._start_controller()
+        owner = self.controller
+        self._process_until(lambda: owner.scans.reconciled(pair), "Rclone scope did not reconcile")
+        entered, release = Event(), Event()
+        starts = []
+
+        def held(command, **kwargs):
+            if command[1] == "copyto":
+                entered.set()
+                if not release.wait(10):
+                    raise OSError("the controller did not progress during launch")
+                process = subprocess.Popen(command, **kwargs)
+                starts.append(process)
+                return process
+            return subprocess.Popen(command, **kwargs)
+
+        def submit(action, key):
+            callback = MagicMock()
+            command = Controller.Command(action, key)
+            command.add_callback(callback)
+            owner.queue_command(command)
+            self._process_until(lambda: callback.on_success.called or callback.on_failure.called,
+                                "Rclone command did not settle")
+            callback.on_success.assert_called_once_with()
+            callback.on_failure.assert_not_called()
+
+        scoped = SimpleNamespace(**vars(subprocess))
+        scoped.Popen = held
+        with patch.object(rclone_backend, "subprocess", scoped):
+            try:
+                submit(Controller.Command.Action.QUEUE, selected)
+                self.assertTrue(entered.wait(2))
+                submit(Controller.Command.Action.QUEUE, peer)
+                stage = Path(owner._placement_paths.stage(pair), "other")
+                row = owner._Controller__model.published_file
+                self._process_until(lambda: (row(peer).transferred_size or 0) > 0 and
+                                    any((stage / str(index)).is_file() for index in range(12)),
+                                    "The peer did not publish physical progress while launch was held")
+                self.assertEqual(ModelFile.State.DOWNLOADING, row(peer).state)
+                self.assertLess(row(peer).transferred_size, 12 * 128 * 1024)
+                submit(Controller.Command.Action.STOP, selected)
+                self.assertFalse(starts)
+            finally:
+                release.set()
+            self._process_until(lambda: bool(starts) and starts[0].poll() is not None, "A late Rclone process escaped Stop")
+        self.assertNotEqual(0, starts[0].returncode)
+        self.assertFalse(Path(self.local_movies, "held.bin").exists())
+        final = Path(self.local_movies, "other")
+        self._process_until(lambda: all((final / str(index)).is_file() for index in range(12)),
+                            "Peer did not reach Final after the selected launch settled")
+        for index in range(12):
+            self.assertEqual(bytes([index]) * (128 * 1024), (final / str(index)).read_bytes())
+
+    @unittest.skipUnless(shutil.which("rclone"), "requires the Rclone executable")
     def test_authenticated_inline_rclone_folder_queue_reaches_final(self):
         if not os.environ.get("SSH_AUTH_SOCK"):
             self.skipTest("Rclone SFTP needs the loaded fixture key in an SSH agent")
