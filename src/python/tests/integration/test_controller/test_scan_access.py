@@ -23,6 +23,91 @@ from tests.utils import requires_live_ssh
 
 
 @requires_live_ssh
+@pytest.mark.timeout(50)
+@pytest.mark.parametrize("collision", [False, True])
+def test_file_queue_checks_its_own_paths_before_reply_while_peer_scan_is_held(collision):
+    from threading import Event, current_thread
+
+    from controller import queue_staging
+    from system import SystemScanner
+
+    fixture = fixtures.TestControllerMultiPath()
+    scan_started, release_scan = Event(), Event()
+    proof_started, release_proof = Event(), Event()
+    owner = current_thread()
+    try:
+        fixture.setUp()
+        pair = fixture.movies_pair_id
+        blocked = Path(fixture.local_movies, "inaccessible")
+        blocked.mkdir()
+        Path(fixture.local_movies, "unrelated").write_bytes(b"untouched")
+        name = "fresh.bin"
+        key = ModelFile.build_file_id(name, pair)
+        final = Path(fixture.local_movies, name)
+        source = Path(fixture.remote_movies, name)
+        source.write_bytes(b"source" * 24)
+        enumerate_dir, inspect, check = os.scandir, SystemScanner.scan_single_if_present, queue_staging.roots_absent
+
+        def denied(path="."):
+            if isinstance(path, str) and path == str(blocked):
+                raise PermissionError(13, "permission denied", path)
+            return enumerate_dir(path)
+
+        def hold(scanner, entry):
+            if entry == "unrelated":
+                scan_started.set()
+                assert release_scan.wait(10)
+            return inspect(scanner, entry)
+
+        def verify(staging, root, entry):
+            if entry == name:
+                assert current_thread() is not owner
+                proof_started.set()
+                assert release_proof.wait(8)
+            return check(staging, root, entry)
+
+        with patch("os.scandir", denied):
+            fixture._start_controller()
+            controller = fixture.controller
+            app = fixture._authenticated_delete_app()
+            fixture._process_until(lambda: controller.scans.observation("local", pair, name) is not None
+                                   and pair in controller.scan_authority.remote, "First scan did not finish")
+            stage = Path(controller._placement_paths.stage(pair), name)
+            with patch.object(SystemScanner, "scan_single_if_present", hold), \
+                    patch.object(queue_staging, "roots_absent", verify), ThreadPoolExecutor(1) as pool:
+                controller._Controller__local_scan_process.force_scan(pair)
+                row = controller._Controller__model.get_file(key)
+                fixture._process_until(lambda: scan_started.is_set() and controller.scans.blocked(row),
+                                       "Refresh did not supersede the prior partial scan")
+                query = urlencode({"file_id": key, "path_pair_id": pair})
+                request = pool.submit(app.post, f"/server/command/queue/{name}?{query}", expect_errors=True)
+                try:
+                    fixture._process_until(lambda: proof_started.is_set() or request.done(), "No path check")
+                    assert proof_started.is_set() and not request.done()
+                    if collision:
+                        final.write_bytes(b"other owner")
+                    release_proof.set()
+                    fixture._process_until(request.done, "Queue waited for the unrelated scan")
+                    if collision:
+                        assert request.result().status_int == 409
+                        assert final.read_bytes() == b"other owner" and not stage.exists()
+                        return
+                    assert request.result().status_int == 200
+                    fixture._process_until(final.is_file, "Completion waited for the unrelated scan")
+                    assert final.read_bytes() == source.read_bytes() and not stage.exists()
+                finally:
+                    release_proof.set()
+                    release_scan.set()
+    finally:
+        release_proof.set()
+        release_scan.set()
+        try:
+            fixture.tearDown()
+        finally:
+            fixture.doCleanups()
+
+
+@requires_live_ssh
 def test_current_remote_traversal_through_ssh():
     helper = Path(__file__).resolve().parents[3] / "scan_fs.py"
     with tempfile.TemporaryDirectory() as work:

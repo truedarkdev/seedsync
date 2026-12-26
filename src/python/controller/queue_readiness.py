@@ -52,6 +52,31 @@ class StagingWaitEvidence(Enum):
     PENDING = "pending"
 
 
+@dataclass
+class QueueAccess:
+    """One selected path, checked at admission and again before transport."""
+
+    file: ModelFile
+    origin: str
+    coverage: ScanAccess
+    missing: MissingQueueRoot
+    require_absence: bool = False
+
+    def blocked(self, *, probe: bool = True) -> bool:
+        file = self.file
+        if file.is_dir or self.origin != "manual":
+            return self.coverage.blocked(file, "remote" if file.is_dir and self.origin != "auto_queue" else None)
+        if self.coverage.blocked(file, "remote"):
+            return True
+        if not self.require_absence and not self.coverage.blocked(file, "local"):
+            return False
+        # A refresh supersedes a partial census before the next result can
+        # describe this file. Require direct no-follow proof for a fresh root
+        # even if a scan finishes between admission and transport.
+        self.require_absence = True
+        return self.coverage.awaiting_local_scan(file) or self.missing(file, probe=probe) is None
+
+
 @dataclass(frozen=True)
 class QueueScanState:
     local: ScannerProcess | None

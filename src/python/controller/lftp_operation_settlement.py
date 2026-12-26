@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 import time
 from typing import TYPE_CHECKING, Callable, Literal, NamedTuple, Protocol
 
-from .queue_admission import FolderQueueGuard, LftpQueueResult, QueueGuard, QueueStagingAuthority
+from .queue_admission import FolderQueueGuard, LftpQueueResult, QueueGuard, QueueStagingAuthority, RootQueueGuard
 from .stop_settlement import StopObserver, StopRestore, StopSettlement
 
 if TYPE_CHECKING:
@@ -190,7 +190,7 @@ def drain_lftp_operations(
             if dispatch is not None and (guard := dispatch.take_guard()) is not None:
                 assert file_id is not None
                 current = (registry.owns_operation(operation, dispatch) and
-                           (folder or dispatch.child_source is not None))
+                           (isinstance(guard, RootQueueGuard) or dispatch.child_source is not None))
                 if current and completion.definitively_accepted:
                     actions.publish_guarded(operation, dispatch, guard)
                 else:

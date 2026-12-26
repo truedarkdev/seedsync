@@ -122,9 +122,14 @@ class ChildQueueGuard(QueuePublication):
 
 
 @dataclass(frozen=True)
-class FolderQueueGuard(QueuePublication):
-    """The owner may acknowledge a manual folder only after the backend accepts it."""
+class RootQueueGuard(QueuePublication):
+    """Hold the reply until the worker has checked the path and submitted the job."""
 
+    target = "file"
+
+
+@dataclass(frozen=True)
+class FolderQueueGuard(RootQueueGuard):
     target = "folder"
 
 
@@ -168,7 +173,7 @@ class StagingQueueGuard(FolderQueueGuard):
                 and scope_clear())
 
 
-QueueGuard = ChildQueueGuard | FolderQueueGuard
+QueueGuard = ChildQueueGuard | RootQueueGuard
 
 
 class QueueStagingAuthority(Enum):

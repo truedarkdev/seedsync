@@ -164,10 +164,10 @@ def missing_root_token(
         resolve: Callable[[str, str], tuple[str, str, str, str] | None],
         retirement: Callable[[str, str, str, str, tuple[str, str]], tuple[str, object]],
 ) -> tuple[str, int] | None:
-    """Bind a fresh remote-only directory to exact local absence for manual Queue."""
+    """Bind a fresh remote-only root to exact local absence for manual Queue."""
     pair_id = file.path_pair_id
     if (
-        not pair_id or not file.is_dir or file.full_path != file.name
+        not pair_id or file.parent is not None or file.full_path != file.name
         or "/" in file.name or "\\" in file.name
         or file.state != ModelFile.State.DEFAULT or file.local_size is not None or file.local_present
         or not file.remote_has_transferable_content or file.explicitly_stopped or file.final_move_pending

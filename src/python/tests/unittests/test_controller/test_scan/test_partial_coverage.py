@@ -121,6 +121,47 @@ def test_restart_places_verified_regular_stage_despite_unrelated_denial(tmp_path
             assert not controller._Controller__lftp.queue.called
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("obstacle", [None, "final", "stage", "sidecar", "denied"])
+def test_manual_file_queue_while_refresh_supersedes_a_partial_scan(tmp_path, obstacle):
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        final = tmp_path / "final" / "one"
+        stage = tmp_path / "one" / "stage"
+        remote = tmp_path / "one" / "remote"
+        name = "target.bin"
+        key = ModelFile.build_file_id(name, "one")
+        (remote / name).write_bytes(b"source" * 24)
+        (final / "a-hold").mkdir()
+        local = controller._Controller__local_scan_process
+        backend = controller._Controller__lftp
+        with _denied(final / (name if obstacle == "denied" else "unrelated")):
+            scan()
+            row = controller._Controller__model.get_file(key)
+            assert not controller.scans.reconciled("one")
+            if obstacle != "denied":
+                assert controller.scans.observation("local", "one", name).state == "absent"
+            if obstacle == "final":
+                (final / name).write_bytes(b"existing")
+            elif obstacle == "stage":
+                (stage / name).write_bytes(b"new")
+            elif obstacle == "sidecar":
+                (stage / (name + ".lftp-pget-status")).write_text("size=144\n0.pos=20\n")
+            with _during_local_scan(local, "a-hold"):
+                controller.process()
+                assert controller.scans.blocked(row)
+                replies = _submit(controller, Controller.Command.Action.QUEUE, key)
+                deadline = time.monotonic() + 1
+                while not replies and time.monotonic() < deadline:
+                    controller.process()
+                    time.sleep(.005)
+                if obstacle is None:
+                    assert replies == ["ok"]
+                    assert backend.queue.call_count == 1
+                else:
+                    assert len(replies) == 1 and replies[0][1] == 409
+                    assert not backend.queue.called
+
+
 @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
 @pytest.mark.parametrize("blocked", [None, ".Trash", "mixed/private", "mixed"])
 def test_scoped_child_placement(tmp_path, blocked):

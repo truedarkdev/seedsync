@@ -23,7 +23,7 @@ from .command_reply import (CallbackObservation, CommandRecorder, CommandReject,
 from .delete_ingress import DELETE_ACTIONS, DeleteAdmissionKind, canonical_delete_identity, publish_delete_ingress_decision
 from .placement_commands import command_affects_transfer_paths
 from .pair_work import scoped_id
-from .queue_admission import QUEUE_ADMISSION_CHANGED
+from .queue_admission import QUEUE_ADMISSION_CHANGED, RootQueueGuard
 
 if TYPE_CHECKING:
     from logging import Logger
@@ -187,11 +187,11 @@ class CommandDrain(Generic[_FolderLaunch]):
         for command, resumed_id in self.commands(reject_start):
             action = command.action
             if action is Command.Action.STOP and pending and (file := self.resolve_target()) is not None:
-                # A Stop parked behind a durable folder write must stay behind
-                # its admission, just as it stays behind its journal reset.
+                # Keep Stop behind its root's admission, including a file
+                # awaiting an independent storage check on the worker.
                 root = ModelFile.build_file_id(file.full_path.split("/", 1)[0], file.path_pair_id)
                 earlier = pending.get(root)
-                if earlier is not None and earlier.folder_queue_authority is not None and earlier.queue_guard is not None:
+                if earlier is not None and isinstance(earlier.queue_guard, RootQueueGuard):
                     self.deferred.append(command)
                     continue
             if action is Command.Action.RETRY_MOVE and not retry_ready(command):

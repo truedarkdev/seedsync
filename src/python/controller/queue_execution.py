@@ -13,7 +13,8 @@ from transfer.observation import requires_census
 from . import command_trace
 from .child_resume import ChildQueueSource
 from .placement_boundary import ChildPublicationBoundary
-from .queue_admission import ChildQueueGuard, QueueOwnership, QueueStagingAuthority
+from .queue_admission import ChildQueueGuard, QueueOwnership, QueueStagingAuthority, RootQueueGuard
+from .queue_readiness import QueueAccess
 from .queue_command import QueueCommand, QueueDirectoryEvidence, QueueStageEvidence
 from .queue_dispatch import QueueLaunch, queue_final_inventory, source_identity as queue_source_identity
 from .startup_resume import FileResumePermission
@@ -147,17 +148,18 @@ class QueueIssuer:
                 pending_timeout=max(1, getattr(self.status, "max_age_seconds", 3)),
             )
 
-        # Manual directories already recheck current root or descriptor-backed
-        # absence at reservation. Keep that independent physical proof.
         coverage = readiness.coverage
-        side = "remote" if file.is_dir and command.origin != "auto_queue" else None
+        access = QueueAccess(file, command.origin, coverage, readiness.missing_root) if coverage else None
+        manual_file = (command.origin == "manual" and not file.is_dir and file.path_pair_id is not None
+                       and file.parent is None and file.name == file.full_path
+                       and self.transport.asynchronous and requires_census(self.transport.backend))
         admitted = turn.admit(
             readiness.builder, QueueDirectoryEvidence(
                 partial(readiness.has_local_proof, file), partial(readiness.reconciled, file.path_pair_id),
                 lambda: readiness.missing_root(file, probe=True) is not None,
                 partial(waits.request_scan, phase="initial_rescan"),
                 partial(readiness.defer_details, file, False),
-                partial(coverage.blocked, file, side) if coverage else None,
+                partial(access.blocked, probe=not manual_file) if access is not None else None,
                 awaiting_scan=(intent is None and file.is_dir and coverage is not None
                                and coverage.awaiting_local_scan(file)),
             ), QueueStageEvidence(
@@ -215,7 +217,9 @@ class QueueIssuer:
                 file, command.origin, source_identity, waits.stopped,
                 self.epochs, self.refresh.generation,
             )
-        if target.native and permission is FileResumePermission.SOURCE_BOUND and dispatch.child_source is not None:
+        if manual_file and access is not None:
+            dispatch.queue_guard = RootQueueGuard(command, file, stopped_marked, transport.new_lifecycle)
+        elif target.native and permission is FileResumePermission.SOURCE_BOUND and dispatch.child_source is not None:
             dispatch.queue_guard = ChildQueueGuard(
                 command, file, stopped_marked, transport.new_lifecycle,
                 ChildPublicationBoundary(self.placement_fence(dispatch.child_source.scope),
@@ -227,9 +231,9 @@ class QueueIssuer:
         )
 
         previous_check = check_authority
-        if coverage is not None:
+        if access is not None:
             def check_authority() -> QueueStagingAuthority:
-                if coverage.blocked(file, side):
+                if access.blocked():
                     return QueueStagingAuthority.CHANGED
                 return previous_check() if previous_check is not None else QueueStagingAuthority.CURRENT
 
