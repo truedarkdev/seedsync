@@ -1407,6 +1407,8 @@ class Controller:
 
     def exit(self) -> None:
         self.decisions.close()
+        if (turn := self.__dict__.get("runtime_turn")) is not None:
+            self._shutdown.attempt("render diagnostics", turn.render_delivery.close)
 
         def stage_reads():
             updater = getattr(self, "_Controller__updater", None)

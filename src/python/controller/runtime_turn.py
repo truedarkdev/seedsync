@@ -14,7 +14,7 @@ from common.performance_diagnostics import (
 )
 from .command_reply import terminal_replies
 from .owner_decisions import OwnerDecisions
-from .render_diagnostics import render_observations
+from .render_diagnostics import RenderDelivery, render_observations
 from .runtime_diagnostics import QueueRecoveryObservation, observe_cycle
 
 if TYPE_CHECKING:
@@ -101,10 +101,12 @@ class RuntimeTurn:
         self.state, self.commands, self.work = state, commands, work
         self.context, self.persist, self.poll_correlation = context, persist, poll_correlation
         self.logger = logger
+        self.render_delivery = RenderDelivery()
 
     def run(self) -> None:
-        with (self.decisions.turn(), observe_cycle(self.context(), self.poll_correlation()) as timer,
-              render_observations(timer)):
+        context = self.context()
+        with (self.decisions.turn(), observe_cycle(context, self.poll_correlation()) as timer,
+              render_observations(timer, self.render_delivery, getattr(context, "performance_diagnostics", None))):
             publications: Effects = []
             with terminal_replies(self.logger) as deliveries:
                 with self.persist().controller_update():

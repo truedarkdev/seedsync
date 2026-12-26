@@ -2,12 +2,14 @@
 
 import json
 from contextlib import contextmanager, suppress
-from threading import local
+from threading import Lock, Thread, local
 from time import monotonic_ns, time_ns
 from typing import Any, Generator, Mapping, NamedTuple, cast
 
 from common.breadcrumb_trace import BreadcrumbTraceEmitter, opaque_trace_correlation
-from common.performance_diagnostics import DURATION_CONTROLLER_RENDER_DRAIN, StageTimer
+from common.performance_diagnostics import (
+    DURATION_CONTROLLER_RENDER_DRAIN, DURATION_RENDER_OBSERVER_DELIVERY, StageTimer,
+)
 
 
 class _Record(NamedTuple):
@@ -21,6 +23,7 @@ class _Record(NamedTuple):
 
 _current = local()
 _LIMIT = 8192
+_BULK = 128
 # These producers transfer fresh, bounded scalar dictionaries. Never queue a
 # live model, scanner object, mutable context, or caller-supplied payload.
 _DETACHED = frozenset({
@@ -37,11 +40,9 @@ def coalesce_key(event: str, stage: str, correlation: str, details: Mapping[str,
 def defer_publication(emitter: BreadcrumbTraceEmitter | None, event: str, file_id: str,
                       details: dict[str, object]) -> bool:
     """The real asynchronous emitter cannot acknowledge retention at enqueue time."""
-    pending: list[_Record] | None = getattr(_current, "pending", None)
+    pending: _TurnBuffer | None = getattr(_current, "pending", None)
     if pending is None or type(emitter) is not BreadcrumbTraceEmitter:
         return False
-    if len(pending) >= _LIMIT:
-        _send(pending)
     pending.append(_Record(emitter, time_ns(), event, {**details, "monotonic_ms": monotonic_ns() // 1_000_000}, {
         "stage": "persist_authority", "event_type": "diagnostic", "category": "lifecycle.persist", "level": "info",
         "corr_id": opaque_trace_correlation(file_id), "trace_scope": "flow",
@@ -65,35 +66,102 @@ def _send(records: list[_Record]) -> None:
     records.clear()
 
 
+class RenderDelivery:
+    """One bounded sender for large bursts of detached render observations."""
+
+    def __init__(self) -> None:
+        self._guard = Lock()
+        self._worker: Thread | None = None
+        self._pending: list[_Record] = []
+        self._closed = False
+
+    def offer(self, records: list[_Record], diagnostics: object | None) -> bool:
+        # Ordinary small turns stay inline. Once a send is active, append
+        # subsequent turns in order without ever waiting on the emitter.
+        if len(records) < _BULK and self._worker is None:
+            return False
+        with self._guard:
+            if self._closed or len(self._pending) + len(records) > _LIMIT:
+                return False
+            if self._worker is None:
+                worker = Thread(target=self._drain, args=(diagnostics,), name="SeedSyncRenderTrace", daemon=True)
+                worker.start()
+                self._worker = worker
+            self._pending.extend(records)
+            return True
+
+    def _drain(self, diagnostics: object | None) -> None:
+        timer = StageTimer(diagnostics)
+        while True:
+            with self._guard:
+                if not self._pending:
+                    self._worker = None
+                    return
+                records, self._pending = self._pending, []
+            timer.switch(DURATION_RENDER_OBSERVER_DELIVERY)
+            try:
+                _send(records)
+            finally:
+                timer.finish()
+
+    def close(self) -> None:
+        with self._guard:
+            self._closed = True
+            worker = self._worker
+        if worker is not None:
+            worker.join(timeout=2)
+            if worker.is_alive():
+                raise TimeoutError("Render diagnostics still pending at shutdown")
+
+
+class _TurnBuffer:
+    def __init__(self, delivery: RenderDelivery | None, diagnostics: object | None) -> None:
+        self.records: list[_Record] = []
+        self._delivery, self._diagnostics = delivery, diagnostics
+
+    def append(self, record: _Record) -> None:
+        if len(self.records) >= _LIMIT:
+            self.flush()
+        self.records.append(record)
+
+    def flush(self) -> None:
+        if self._delivery is not None:
+            with suppress(Exception):
+                if self._delivery.offer(self.records, self._diagnostics):
+                    self.records.clear()
+                    return
+        # A saturated queue or failed worker launch must still submit the
+        # records through normal policy, redaction and loss accounting.
+        _send(self.records)
+
+
 @contextmanager
-def render_observations(timer: StageTimer | None = None) -> Generator[None, None, None]:
+def render_observations(timer: StageTimer | None = None, delivery: RenderDelivery | None = None,
+                        diagnostics: object | None = None) -> Generator[None, None, None]:
     """Only the outer turn drains. A thread outside that turn emits normally."""
     if getattr(_current, "pending", None) is not None:
         yield
         return
-    records: list[_Record] = []
-    _current.pending = records
+    pending = _TurnBuffer(delivery, diagnostics)
+    _current.pending = pending
     try:
         yield
     finally:
         del _current.pending
-        if records:
+        if pending.records:
             # Only the final flush is outside the controller's existing stages.
             if timer is not None:
                 timer.switch(DURATION_CONTROLLER_RENDER_DRAIN)
             try:
-                _send(records)
+                pending.flush()
             finally:
                 if timer is not None:
                     timer.finish()
 
 
 def record_render(emitter: BreadcrumbTraceEmitter, message: str, details: object, **metadata: Any) -> str:
-    pending: list[_Record] | None = getattr(_current, "pending", None)
+    pending: _TurnBuffer | None = getattr(_current, "pending", None)
     if pending is None or type(emitter) is not BreadcrumbTraceEmitter or message not in _DETACHED:
         return emitter.record("model_builder", message, details, **metadata)
-    if len(pending) >= _LIMIT:
-        # Keep the original delivery path available even on oversized updates.
-        _send(pending)
     pending.append(_Record(emitter, time_ns(), message, details, metadata))
     return "deferred"

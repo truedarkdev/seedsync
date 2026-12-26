@@ -1749,8 +1749,9 @@ class BreadcrumbTraceEmitter:
         self.__critical_reservation_unknown_count = critical_reservation_unknown_count
         self.__normal_reservation_unknown_count = normal_reservation_unknown_count
         self.__durable_reconcile_gate = durable_reconcile_gate
-        self.__effective_policy: Optional[_EffectiveBreadcrumbPolicy] = None
-        self.__effective_policy_generation = -1
+        # A detached render sender and the controller can use this emitter
+        # concurrently. Publish the policy and its generation together.
+        self.__effective_policy_cache: tuple[int, Optional[_EffectiveBreadcrumbPolicy]] = (-1, None)
 
     def is_enabled(self) -> bool:
         """Return the shared opt-in state without allocating a breadcrumb.
@@ -2054,8 +2055,9 @@ class BreadcrumbTraceEmitter:
     def __current_effective_policy(self) -> Optional[_EffectiveBreadcrumbPolicy]:
         try:
             generation = int(self.__policy_generation.value)
-            if generation == self.__effective_policy_generation:
-                return self.__effective_policy
+            cached_generation, cached_policy = self.__effective_policy_cache
+            if generation == cached_generation:
+                return cached_policy
             # An odd generation is a writer-owned publication window. Fail
             # closed rather than reading a partial shared buffer.
             if generation % 2:
@@ -2069,9 +2071,9 @@ class BreadcrumbTraceEmitter:
             parsed = json.loads(raw.decode("utf-8"))
             if not isinstance(parsed, Mapping):
                 return None
-            self.__effective_policy = _EffectiveBreadcrumbPolicy.from_policy(parsed)
-            self.__effective_policy_generation = generation
-            return self.__effective_policy
+            policy = _EffectiveBreadcrumbPolicy.from_policy(parsed)
+            self.__effective_policy_cache = (generation, policy)
+            return policy
         except (TypeError, ValueError, UnicodeError, json.JSONDecodeError):
             return None
 

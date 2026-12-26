@@ -221,7 +221,7 @@ class ProcessShutdown:
             if worker is not None:
                 self.attempt(f"{label} worker close", worker.close)
 
-    def attempt(self, label: str, action: Callable, *args: object) -> None:
+    def attempt(self, label: str, action: Callable[..., object], *args: object) -> None:
         try:
             action(*args)
         except Exception:

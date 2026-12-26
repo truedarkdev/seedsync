@@ -1,6 +1,6 @@
 """Exercise render observation delivery through a controller turn and the real collector."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 from logging import getLogger
 from types import SimpleNamespace
@@ -183,3 +183,151 @@ def test_durable_writer_cannot_change_peer_queue_or_progress(tmp_path, mode):
         assert {"model_candidate", "model_live_publication"} <= messages
     else:
         assert not health["accepted"]
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+def test_wide_render_delivery_cannot_hold_a_peer_turn(tmp_path, pair):
+    from itertools import count
+    from threading import Event, get_ident
+    from time import monotonic
+    from controller import Controller
+    from model import ModelFile
+    from tests.unittests.test_controller.test_independent_download_updates import _downloads, _drive, _status, _submit
+
+    collector = BreadcrumbTraceCollector(lambda: True, max_entries=4096)
+    emitter = collector.create_emitter()
+    original = emitter.record_observation
+    entered, release = Event(), Event()
+    sender = []
+    observed = []
+
+    def hold(stamp, source, message, details, metadata):
+        if message == "model_candidate" and not entered.is_set():
+            sender.append(get_ident())
+            entered.set()
+            release.wait(5)
+        if message in ("model_candidate", "model_live_publication"):
+            observed.append((message, metadata["corr_id"], stamp))
+        return original(stamp, source, message, details, metadata)
+
+    emitter.record_observation = hold
+    try:
+        with _downloads(tmp_path) as controller, patch(
+                "controller.render_diagnostics.time_ns", new=count(1_750_000_000_000_000_000).__next__):
+            context = controller._Controller__context
+            context.breadcrumb_trace = collector
+            diagnostics = context.performance_diagnostics = PerformanceDiagnosticsCollector(lambda: True)
+            controller._Controller__model_builder.set_stop_resume_trace_breadcrumb(emitter)
+            markers = {ModelFile.build_file_id(f"previous-{i}", "one") for i in range(160)}
+            controller._Controller__persist.downloaded_file_names.update(markers)
+            controller._Controller__updater.sync_persist_to_all_builders()
+            controller._Controller__model_builder.request_rebuild()
+            try:
+                controller.runtime_turn.run()
+                assert entered.wait(2)
+                assert sender != [get_ident()]
+                key = ModelFile.build_file_id("peer", pair)
+                queued = _submit(controller, Controller.Command.Action.QUEUE, key)
+                _drive(controller, lambda: queued)
+                assert queued == ["ok"]
+                for progress in (10, 30, 60):
+                    controller._lftp_status.next_poll_at = None
+                    controller._Controller__lftp.status.return_value = [_status(1, pair, progress)]
+                    controller.runtime_turn.run()
+                    assert controller.get_model_root_updates(pair, [key])["records"][0]["transferred_size"] == progress
+                assert not observed
+            finally:
+                release.set()
+        # Shutdown joins the detached observations before the collector closes.
+        for event in ("model_candidate", "model_live_publication"):
+            assert len({key for name, key, _ in observed if name == event}) == len(markers)
+        assert [stamp for _, _, stamp in observed] == sorted(stamp for _, _, stamp in observed)
+        diagnostics.record_sample({}, close_window_at=monotonic())
+        metrics = diagnostics.snapshot()["samples"][-1]["stage_window"]["metrics"]
+        assert metrics["render_observer_delivery"]["count"] >= 1
+    finally:
+        collector.close(timeout=3)
+
+
+@pytest.mark.parametrize("failure", ["launch", "observer", "policy", "none"])
+def test_wide_render_preserves_the_turn_error_and_obeys_delivery_policy(failure):
+    from threading import Event
+    from controller.render_diagnostics import RenderDelivery
+
+    delivery = RenderDelivery()
+    collector = BreadcrumbTraceCollector(lambda: True, max_entries=32)
+    emitter = collector.create_emitter()
+    send = emitter.record_observation
+    entered, release = Event(), Event()
+
+    def hold(stamp, source, message, details, metadata):
+        if details["id"] == 0:
+            if failure == "observer":
+                raise OSError("observer unavailable")
+            if failure == "policy":
+                entered.set()
+                if not release.wait(5):
+                    return "disabled"
+        return send(stamp, source, message, details, metadata)
+
+    emitter.record_observation = hold
+    try:
+        launch = patch("controller.render_diagnostics.Thread", side_effect=OSError("cannot start"))
+        with patch("controller.render_diagnostics._BULK", 2), (launch if failure == "launch" else nullcontext()):
+            with pytest.raises(ValueError, match="turn failed"):
+                with render_observations(delivery=delivery):
+                    for index in range(3):
+                        record_render(emitter, "root_default_decision", {"id": index})
+                    raise ValueError("turn failed")
+        if failure == "policy":
+            assert entered.wait(2)
+            collector.apply_policy({"default": "off"})
+        release.set()
+        delivery.close()
+        entries = collector.snapshot()["entries"]
+        expected = {"policy": [], "observer": [1, 2]}.get(failure, [0, 1, 2])
+        assert [row["details"]["id"] for row in entries] == expected
+    finally:
+        release.set()
+        delivery.close()
+        collector.close(timeout=2)
+
+
+def test_turn_overflow_reuses_the_sender_and_preserves_every_record():
+    from threading import Event
+    from controller.render_diagnostics import RenderDelivery
+
+    delivery = RenderDelivery()
+    collector = BreadcrumbTraceCollector(lambda: True, max_entries=32)
+    emitter = collector.create_emitter()
+    send = emitter.record_observation
+    entered, release = Event(), Event()
+
+    def hold(stamp, source, message, details, metadata):
+        if details["id"] == 0:
+            entered.set()
+            release.wait(5)
+        return send(stamp, source, message, details, metadata)
+
+    emitter.record_observation = hold
+    try:
+        with patch("controller.render_diagnostics._BULK", 2), patch("controller.render_diagnostics._LIMIT", 2):
+            with render_observations(delivery=delivery):
+                for index in range(3):
+                    record_render(emitter, "root_default_decision", {"id": index})
+                assert entered.wait(2)
+            # One batch is in flight and one more fits. Further observations
+            # still use the same emitter if the backlog reaches its bound.
+            with render_observations(delivery=delivery):
+                record_render(emitter, "root_default_decision", {"id": 3})
+            with render_observations(delivery=delivery):
+                record_render(emitter, "root_default_decision", {"id": 4})
+            release.set()
+        delivery.close()
+        received = [entry["details"]["id"] for entry in collector.snapshot()["entries"]]
+        assert sorted(received) == list(range(5))
+        assert [index for index in received if index != 4] == list(range(4))
+    finally:
+        release.set()
+        delivery.close()
+        collector.close(timeout=2)
