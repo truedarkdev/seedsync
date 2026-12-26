@@ -134,6 +134,19 @@ def test_auxiliary_preflight_preserves_state_and_presence_priority(extracting, s
     assert (error[1:] if error is not None else None) == expected
 
 
+@pytest.mark.parametrize("extracting", [True, False])
+@pytest.mark.parametrize("flag", ["final_move_active", "final_move_pending"])
+def test_auxiliary_commands_wait_for_placement_even_when_all_bytes_arrived(extracting, flag):
+    file = ModelFile("sample.zip", False)
+    file.state = ModelFile.State.DOWNLOADED
+    file.remote_size = file.local_size = 144
+    setattr(file, flag, True)
+    error = auxiliary_preflight(file, file.name, extracting=extracting)
+    assert error is not None and error[1:] == (409, "state_not_allowed")
+    setattr(file, flag, False)
+    assert auxiliary_preflight(file, file.name, extracting=extracting) is None
+
+
 def test_dispatch_reserves_an_id_only_when_sent_and_preserves_a_failed_duplicate():
     process = _process()
     owner, _, _, _ = _owner(process)

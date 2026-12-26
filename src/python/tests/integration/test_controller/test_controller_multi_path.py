@@ -4235,7 +4235,7 @@ class TestControllerMultiPath(unittest.TestCase):
 
         def submit(action, file):
             query = urlencode({"file_id": file.file_id, "path_pair_id": file.path_pair_id})
-            return http.submit(app.post, f"/server/command/{action}/{file.name}?{query}")
+            return http.submit(app.post, f"/server/command/{action}/{file.name}?{query}", expect_errors=True)
 
         def response(receipt):
             self._process_until(receipt.done, "Authenticated command did not return")
@@ -4246,9 +4246,22 @@ class TestControllerMultiPath(unittest.TestCase):
         selected = find(archive_name, self.movies_pair_id)
         peer = find(peer_name, self.tv_pair_id)
         with ThreadPoolExecutor(max_workers=2) as http:
-            self.assertEqual(200, response(submit("queue", selected)).status_int)
-            self._process_until(lambda: find(archive_name, self.movies_pair_id).state == ModelFile.State.DOWNLOADED,
+            final = Path(self.local_movies, archive_name)
+            with patch("controller.stage_publication.source_has_artifact", return_value=True) as blocked:
+                self.assertEqual(200, response(submit("queue", selected)).status_int)
+                self._process_until(lambda: blocked.called and find(archive_name, self.movies_pair_id).final_move_pending,
+                                    "Archive did not wait for the staging check")
+                self.assertFalse(final.exists())
+                for action in ("extract", "validate"):
+                    self.assertEqual(409, response(submit(action, selected)).status_int)
+            self._process_until(lambda: final.is_file() and not find(archive_name, self.movies_pair_id).final_move_pending,
                                 "Archive did not reach Final")
+            self.assertEqual(Path(self.remote_movies, archive_name).read_bytes(), final.read_bytes())
+            # A second render can run before Local replaces the pre-move scan.
+            with patch.object(self.controller._Controller__local_scan_process, "pop_results", return_value=[]):
+                self.controller._Controller__model_builder.request_rebuild()
+                self.controller.process()
+                self.assertFalse(find(archive_name, self.movies_pair_id).final_move_pending)
             extract = response(submit("extract", selected))
             self.assertEqual(200, extract.status_int)
             self.assertEqual(f"Requested extraction for file '{archive_name}'", extract.text)

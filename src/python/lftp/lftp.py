@@ -1642,6 +1642,9 @@ class Lftp:
     __INITIAL_PROMPT_PATTERN = r"lftp.*>[ \t]*"
     __PASSWORD_RESPONSE_PATTERN = r"(?im)^(?:password:|\S+@\S+'s password:)[ \t]*\Z"
     __PGET_STATUS_FILE_SUFFIX = ".lftp-pget-status"
+    # Match MIRROR's two-chunk threshold with LFTP's default 1 MiB chunks.
+    # A short PGET can finish with its initial unknown-size map still on disk.
+    __fresh_get_limit = 2 * 1024 * 1024
     __LFTP_TEMP_FILE_SUFFIX = ".lftp"
 
     @staticmethod
@@ -3210,6 +3213,7 @@ class Lftp:
     @min_chunk_size.setter
     def min_chunk_size(self, min_chunk_size: Union[int, str]):
         self.__set(Lftp.__SET_MIN_CHUNK_SIZE, str(min_chunk_size))
+        self.__fresh_get_limit = 0  # Leave explicit chunk tuning to the engine.
 
     @property
     def num_parallel_jobs(self) -> int:
@@ -4110,8 +4114,7 @@ class Lftp:
             if is_dir or allow_resume:
                 raise LftpError("Legacy resume is only valid for a changed file without a source binding")
             # A timestamp alone is not a partial.  With an empty, already
-            # validated artifact snapshot, start an ordinary fresh pget
-            # instead of sending a legacy get-c that has nothing to continue.
+            # validated artifact snapshot, choose the normal fresh transfer.
             if has_existing_target:
                 legacy_get_resume = self.__allow_legacy_get_resume(local_dir, name, expected_size)  # type: ignore[arg-type]
         if not is_dir and not allow_resume and has_existing_target:
@@ -4125,7 +4128,9 @@ class Lftp:
                     "Cannot safely restart a changed remote file while a local partial exists; "
                     "use Delete Local before Queue"
                 )
-        use_get = not is_dir and (legacy_get_resume or (has_existing_target and not has_valid_pget_map))
+        small_fresh = (not has_existing_target and type(expected_size) is int
+                       and 0 <= expected_size < self.__fresh_get_limit)
+        use_get = not is_dir and not has_valid_pget_map and (has_existing_target or small_fresh)
         parts = [
             "queue",
             "mirror" if is_dir else ("get" if use_get else "pget"),

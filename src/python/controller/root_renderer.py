@@ -37,6 +37,22 @@ class RootLocalFacts(NamedTuple):
     move_pending: bool
     downloaded: Set[str] | None
     active: bool
+    published: SystemFile | None = None
+
+    def already_placed(self, selected: RootRenderInput) -> bool:
+        """Match a committed move to its old Stage scan for presentation only."""
+        key, remote, local, status = selected
+        # A pair refresh can outlive this file's move. The receipt is bound
+        # to its own scan fence and is retired by newer Local evidence.
+        final = self.published
+        return (final is not None and remote is not None and local is not None and local is self.scanned
+                and status is None and not (self.active or self.stopped or self.child_owned)
+                and key in (self.downloaded or ()) and not local.is_dir and local.is_staging
+                and not (local.has_staging_collision or local.status_sidecar_ready)
+                and local.name == final.name == remote.name
+                and local.path_pair_id == final.path_pair_id == remote.path_pair_id
+                and local.size == final.size and local.mtime_ns == final.mtime_ns
+                and matches_portable_final_identity(remote, final))
 
 
 class RootRenderResult(NamedTuple):
@@ -156,7 +172,7 @@ class RootRenderer:
                 # This timestamp can confirm history, never remote coverage.
                 final_mtime = local.mtime_ns
         keep_stage = completion.mark_pending_placement(
-            row, staged=origin == "staging", independent=independent_placement,
+            row, staged=origin == "staging" and not facts.already_placed(selected), independent=independent_placement,
         )
         row.is_stoppable = is_stoppable_model_file(row, local, transfer.current, status)
         hidden_reason = self._hidden_reason(row, selected, facts)

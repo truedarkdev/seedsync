@@ -40,6 +40,9 @@ def auxiliary_preflight(file: ModelFile, filename: str, *, extracting: bool) -> 
     if file.state not in states:
         requested = "extracted" if extracting else "validated"
         return f"File '{filename}' in state {file.state} cannot be {requested}", 409, "state_not_allowed"
+    # Staged bytes alone cannot authorize a worker to read a moving source.
+    if file.final_move_active or file.final_move_pending:
+        return "File placement is still in progress", 409, "state_not_allowed"
     if file.local_size is None:
         return f"File '{filename}' does not exist locally", 404, "missing_local_file"
     if not extracting and file.remote_size is None:

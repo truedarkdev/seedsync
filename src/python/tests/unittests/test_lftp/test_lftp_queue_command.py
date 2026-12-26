@@ -258,13 +258,31 @@ class TestLftpQueueCommand(unittest.TestCase):
                 command,
             )
 
+    def test_fresh_files_too_small_for_two_chunks_do_not_create_pget_checkpoints(self):
+        for size, verb in ((0, "get"), (144, "get"), (2**21 - 1, "get"), (2**21, "pget"), (None, "pget")):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as local_dir:
+                lftp = self._make_lftp()
+                lftp.queue("file.bin", False, local_base_dir_path=local_dir, expected_size=size)
+                self.assertEqual(
+                    f'queue {verb} -c "/remote/path/file.bin" -o {self._local_destination_argument(local_dir)}',
+                    lftp._Lftp__run_command.call_args.args[0],
+                )
+
+    def test_custom_chunk_policy_stays_with_lftp(self):
+        with tempfile.TemporaryDirectory() as local_dir:
+            lftp = self._make_lftp()
+            lftp._Lftp__set = MagicMock()
+            lftp.min_chunk_size = "10"
+            lftp.queue("file.bin", False, local_base_dir_path=local_dir, expected_size=144)
+            self.assertTrue(lftp._Lftp__run_command.call_args.args[0].startswith("queue pget -c "))
+
     def test_queue_file_legacy_timestamp_without_artifacts_starts_fresh_pget(self):
         with tempfile.TemporaryDirectory() as local_dir:
             lftp = self._make_lftp()
 
             lftp.queue(
                 "movie.mkv", False, local_base_dir_path=local_dir,
-                allow_resume=False, allow_legacy_get_resume=True, expected_size=100,
+                allow_resume=False, allow_legacy_get_resume=True, expected_size=8388608,
             )
 
             command = lftp._Lftp__run_command.call_args.args[0]

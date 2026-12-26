@@ -39,6 +39,39 @@ def _observe(remote, local, active=None):
     return plan.coverage_observation, rows
 
 
+@pytest.mark.parametrize("change", ["none", "refreshing", "time", "size", "pair", "name", "collision", "removed"])
+def test_old_stage_does_not_repeat_a_confirmed_file_move(change):
+    source, staged, published = _leaf("item"), _leaf("item", staged=True), _leaf("item")
+    if change == "size":
+        published = _leaf("item", 7)
+    if change == "time":
+        published = SystemFile("item", 6, mtime_ns=2_000_000_000)
+    if change == "name":
+        published = _leaf("other")
+    if change == "collision":
+        published.has_staging_collision = True
+    for node in (source, staged, published):
+        node.path_pair_id = "one"
+    if change == "pair":
+        published.path_pair_id = "other"
+
+    key = ModelFile.build_file_id("item", "one")
+    builder = ModelBuilder()
+    builder.set_remote_files([source])
+    builder.set_local_files([staged])
+    builder.set_downloaded_files({key})
+    assert builder.build_model().get_file(key).final_move_pending
+    builder.set_transient_final_sources({key: published})
+    if change == "removed":
+        builder.set_transient_final_sources({})
+    if change == "refreshing":
+        builder.set_unknown_local_path_pair_ids({"one"})
+
+    row = builder.build_model().get_file(key)
+    assert row.final_move_pending is (change not in ("none", "refreshing"))
+    assert builder.get_local_source_root(key) is staged
+
+
 def test_observation_uses_scan_coverage_and_never_credits_an_active_only_leaf():
     nested = _directory("nested", (_leaf("complete"),))
     remote = _directory("release", (nested,))

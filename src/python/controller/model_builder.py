@@ -3094,6 +3094,7 @@ class ModelBuilder:
                 file_id in self.__current_child_directories,
                 file_id in self.__lifecycle.move_failed or file_id in self.__lifecycle.finalized,
                 self.__lifecycle.downloaded, file_id in self.__active_sources.file_ids,
+                self.__transient_final_sources.get(file_id),
             )
             inputs = local_rows.inputs(selected, facts) if local_rows is not None else None
             if inputs is not None and local_rows is not None:
