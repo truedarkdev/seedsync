@@ -96,6 +96,14 @@ def test_regular_root_moves_while_unrelated_sibling_is_scanning(tmp_path):
 
 
 def test_regular_root_pending_gate_rejects_stale_or_unsafe_evidence():
+    _check_regular_gate("pget")
+
+
+def test_single_stream_pending_gate_rejects_stale_or_unsafe_evidence():
+    _check_regular_gate("get")
+
+
+def _check_regular_gate(kind):
     from unittest.mock import MagicMock
     from controller.model_updater import _ProgressiveScanAccumulator
     from controller.scan.scanner_process import ScannerResult
@@ -132,9 +140,9 @@ def test_regular_root_pending_gate_rejects_stale_or_unsafe_evidence():
         controller.scan_authority.remote = {pair}
         controller._Controller__prev_downloading_file_names = set()
         controller._pending_completions = PendingCompletions({(name, pair, None)})
-        identity = (1, 'pget')
+        identity = (1, kind)
         seed_completion_progress(controller, floor_identities={
-            file_id: (2, 'pget') if case == 'changed_identity' else identity})
+            file_id: (2, kind) if case == 'changed_identity' else identity})
         seed_completion_progress(controller, publications={
             file_id: _PendingCompletionPublication(ActiveProgressOverlay(100, 10, None, None), identity, retired_at)})
         controller._Controller__is_explicitly_stopped = MagicMock(return_value=case == 'stop')

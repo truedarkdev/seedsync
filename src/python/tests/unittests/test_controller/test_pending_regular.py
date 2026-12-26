@@ -36,6 +36,24 @@ def _result(generation, proofs, session="s", failed=False):
                          failed=failed, pending_regular_proofs=proofs)
 
 
+@pytest.mark.parametrize("kind", ["get", "pget", "mirror", "destination_file", "unknown"])
+def test_only_regular_native_jobs_admit_their_own_post_retirement_probe(kind):
+    pending, authority, (key,) = _fixture()
+    owner = pending.regular
+    owner.discard(key)
+    owner.retire(key, "part-000", "selected", (18, kind), authority.binding(key, "selected"))
+    record = owner.record(key)
+    if kind not in ("get", "pget"):
+        assert record is None
+        return
+    assert record.job == (18, kind)
+    other = "get" if kind == "pget" else "pget"
+    owner.observe(_result(1, {key: dict(_proof(record), job=(18, other))}), 1, authority)
+    assert owner.current(key, authority) is None
+    owner.observe(_result(2, {key: _proof(record)}), 2, authority)
+    assert owner.current(key, authority)["job"] == (18, kind)
+
+
 def test_batches_cover_the_entire_pending_set_even_when_the_previous_scan_is_excluded():
     pending, authority, ids = _fixture(96)
     owner = pending.regular

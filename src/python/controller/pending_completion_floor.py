@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import AbstractSet, Literal, NamedTuple
 
 from model import ActiveProgressOverlay, ModelFile
+from model.transfer import TransferKind
 
 
 _Counters = tuple[int | None, int | None]
@@ -18,6 +19,12 @@ def completion_job_identity(value: object) -> _JobIdentity | None:
             type(value[0]) is int and value[0] >= 0 and isinstance(value[1], str) and value[1]:
         return value
     return None
+
+
+def regular_job_identity(value: object) -> _JobIdentity | None:
+    """Only native single-file jobs have a Stage leaf to verify after retirement."""
+    job = completion_job_identity(value)
+    return job if job is not None and job[1] in (TransferKind.STREAM.value, TransferKind.SEGMENTED.value) else None
 
 
 def published_completion_floor_reason(file: ModelFile, file_id: str, job_type: str) -> str:

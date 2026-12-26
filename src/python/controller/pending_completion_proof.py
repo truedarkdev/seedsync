@@ -9,7 +9,7 @@ from model import Model, ModelError, ModelFile
 from system import SystemFile
 
 from .pending_completion import PendingCompletions
-from .pending_completion_floor import PendingCompletionPublication, PendingFloorProvenance
+from .pending_completion_floor import PendingCompletionPublication, PendingFloorProvenance, regular_job_identity
 from .persist_keys import canonical_scoped_parts
 from .scan.authority import datetime_strictly_after
 from .scan.progressive import _ProgressiveScanAccumulator
@@ -244,9 +244,9 @@ def read_local_completion_root(
         checker = getattr(builder, "has_current_local_root_scan_proof", None)
         return LocalCompletionProof(callable(checker) and checker(file_id, *cohort) is True)
     assert provenance is not None
-    publication, identity = provenance.publication, provenance.identity
+    publication, identity = provenance.publication, regular_job_identity(provenance.identity)
     retired_at = publication.retired_at if publication is not None else None
-    if publication is None or not isinstance(retired_at, datetime) or identity is None or identity[1] != "pget" or \
+    if publication is None or not isinstance(retired_at, datetime) or identity is None or \
             identity != publication.job_identity:
         return LocalCompletionProof(False, "retirement_identity_unavailable_or_mismatch", retired_at)
     if not isinstance(accumulator, _ProgressiveScanAccumulator):

@@ -92,7 +92,8 @@ def _scoped_row(app, pair, key):
 @requires_live_ssh
 @pytest.mark.timeout(50)
 @pytest.mark.parametrize("side", ["local", "remote"])
-def test_queue_readable_root_past_denial(side):
+@pytest.mark.parametrize("folder", [True, False], ids=["folder", "regular"])
+def test_queue_readable_root_past_denial(side, folder):
     fixture = fixtures.TestControllerMultiPath()
     resources = ExitStack()
     try:
@@ -112,12 +113,14 @@ def test_queue_readable_root_past_denial(side):
 
             resources.enter_context(patch("os.scandir", denied))
         fixture.context.config.lftp.staging_path = resources.enter_context(tempfile.TemporaryDirectory(dir="/dev/shm"))
-        name = "mixed"
-        source = Path(fixture.remote_movies, name, "payload.zip")
-        final = Path(fixture.local_movies, name, "payload.zip")
-        for directory in (source.parent, final.parent):
-            directory.mkdir()
-        source.write_bytes(b"source" * 32768)
+        name = "mixed" if folder else "regular.bin"
+        relative = Path(name, "payload.zip") if folder else Path(name)
+        source = Path(fixture.remote_movies, relative)
+        final = Path(fixture.local_movies, relative)
+        if folder:
+            source.parent.mkdir()
+            final.parent.mkdir()
+        source.write_bytes(b"source" * (32768 if folder else 24))
         keep = final.parent / "existing.bin"
         keep.write_bytes(b"untouched")
         key = ModelFile.build_file_id(name, pair)
@@ -142,7 +145,7 @@ def test_queue_readable_root_past_denial(side):
             request = pool.submit(app.post, f"/server/command/queue/{name}?{query}", expect_errors=True)
             fixture._process_until(request.done, "Queue did not return")
             assert request.result().status_int == 200, request.result().text
-            stage = Path(controller._placement_paths.stage(pair), name, source.name)
+            stage = Path(controller._placement_paths.stage(pair), relative)
 
             def settled():
                 records = controller.get_model_root_updates(pair, [key])["records"]
@@ -153,6 +156,7 @@ def test_queue_readable_root_past_denial(side):
             assert sends == [name]
             assert hashlib.sha256(final.read_bytes()).digest() == hashlib.sha256(source.read_bytes()).digest()
             _scoped_row(app, pair, key)
+            assert not controller.scans.reconciled(pair)
             assert keep.read_bytes() == b"untouched"
             assert blocked.stat().st_mode & 0o777 == 0o700
     finally:

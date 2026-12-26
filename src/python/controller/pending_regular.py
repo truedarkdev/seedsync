@@ -9,7 +9,7 @@ import os
 
 from system import SystemFile
 
-from .pending_completion_floor import completion_job_identity
+from .pending_completion_floor import regular_job_identity
 from .placement_completion import MoveBinding
 from .regular_probes import RegularProbeWindow
 from .scan import ScannerResult
@@ -93,8 +93,8 @@ class PendingRegular:
             self.discard(file_id)
 
     def retire(self, file_id, name, pair_id, job, binding: MoveBinding):
-        identity = completion_job_identity(job)
-        if identity is None or identity[1] != "pget" or not isinstance(name, str) or (
+        identity = regular_job_identity(job)
+        if identity is None or not isinstance(name, str) or (
             os.path.basename(name) != name or name in ("", ".", "..") or "/" in name or "\\" in name
         ):
             return
@@ -117,7 +117,7 @@ class PendingRegular:
         root = proof.get("root")
         if (proof.get("file_id") != file_id or proof.get("name") != record.name
                 or proof.get("pair_id") != record.pair_id or proof.get("job") != record.job
-                or completion_job_identity(proof.get("job")) is None
+                or regular_job_identity(proof.get("job")) is None
                 or proof.get("retired_at") != record.retired_at
                 or type(proof.get("lifecycle")) is not int or proof.get("lifecycle") != record.lifecycle
                 or self._session != authority.session or proof.get("scan_session") != self._session
