@@ -78,6 +78,7 @@ class QueueStartup:
             return QueueStagingAuthority.CHANGED
         return self.decisions.decide(
             lambda: self._check_dispatch(expected_local, file, dispatch, proof), QueueStagingAuthority.WORK_LOCK_BUSY,
+            pre_send=True,
         )
 
     def _check_dispatch(

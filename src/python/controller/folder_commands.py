@@ -195,7 +195,7 @@ class FolderWriteAuthority:
             return QueueStagingAuthority.CURRENT
 
         wait = DECISION_TIMEOUT if deadline is None else min(DECISION_TIMEOUT, deadline - monotonic())
-        verdict = self.decisions.decide(check, QueueStagingAuthority.WORK_LOCK_BUSY, wait)
+        verdict = self.decisions.decide(check, QueueStagingAuthority.WORK_LOCK_BUSY, wait, pre_send=True)
         if verdict is not QueueStagingAuthority.WORK_LOCK_BUSY:
             dispatch.resume_proof = None
         return verdict

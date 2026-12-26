@@ -1350,6 +1350,8 @@ class Controller:
 
     @cached_property
     def runtime_turn(self) -> RuntimeTurn:
+        self.__model_builder.between_roots = self.decisions.serve_pre_send
+
         def admit_refresh() -> bool:
             collisions = self._collisions
             return (collisions.preparation is None and collisions.claim is None) or collisions.cancel_for_refresh()

@@ -170,6 +170,7 @@ class ModelBuilder:
 
     def __init__(self, *, publish_rendered_roots: bool = True):
         self.logger = logging.getLogger("ModelBuilder")
+        self.between_roots: Callable[[], None] | None = None
         # Controller renders are private candidates for its separate live Model.
         self.__publish_rendered_roots = publish_rendered_roots
         self.__local_folders = LocalFolderRows() if not publish_rendered_roots else None
@@ -3081,6 +3082,9 @@ class ModelBuilder:
         roots = RenderedRoots([], {}, {})
         self.__cached_staging_collision_coverage = {}
         for selected in plan.roots(local_files, self.__lftp_statuses):
+            # The scan sources are fixed here. No candidate row is live yet.
+            if self.between_roots is not None:
+                self.between_roots()
             file_id, remote, local, status = selected
             if private_selection is not None and private_selected_callback is not None and \
                     file_id == private_selection["root_id"]:

@@ -29,7 +29,7 @@ class OwnerDecisions:
         self._owner: Thread | None = None
         self._scheduled = False
         self.admission = ObservedLock("turn_admission", getLogger(__name__))
-        self._pending: deque[Callable[[], None]] = deque()
+        self._pending: deque[tuple[bool, Callable[[], None]]] = deque()
         self._closed = False
 
     def start(self, *, scheduled: bool = False) -> None:
@@ -60,7 +60,7 @@ class OwnerDecisions:
             self._owner = None
 
     def decide(self, check: Callable[[], _Result], unavailable: _Result,
-               timeout: float = DECISION_TIMEOUT) -> _Result:
+               timeout: float = DECISION_TIMEOUT, *, pre_send: bool = False) -> _Result:
         if self._closed or timeout <= 0:
             return unavailable
         if (self._owner is None and not self._scheduled) or self._owner is current_thread():
@@ -77,7 +77,7 @@ class OwnerDecisions:
             except BaseException as error:
                 result.set_exception(error)
 
-        self._pending.append(run)
+        self._pending.append((pre_send, run))
         # Close can race the append. Either the owner drains this request or
         # the caller joins the refusal after the controller has closed.
         if self._closed:
@@ -104,11 +104,20 @@ class OwnerDecisions:
             raise RuntimeError("Only the controller can resolve pending decisions")
         self._drain()
 
-    def _drain(self) -> None:
+    def serve_pre_send(self) -> None:
+        """Only the writer can verify folder sends between private candidate rows."""
+        if self._pending and self._owner is current_thread():
+            self._drain(pre_send_only=True)
+
+    def _drain(self, *, pre_send_only: bool = False) -> None:
         # A new arrival wakes the next turn. Do not starve other files.
         for _ in range(len(self._pending)):
             try:
-                run = self._pending.popleft()
+                # Never run an unrelated mutation mid-render or bypass one
+                # that arrived before a folder's ownership check.
+                if pre_send_only and not self._pending[0][0]:
+                    return
+                _, run = self._pending.popleft()
             except IndexError:  # Shutdown has already refused this batch.
                 break
             run()

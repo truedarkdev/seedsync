@@ -474,10 +474,11 @@ def test_staging_guard_rechecks_expiry_at_controller_decision():
     guard = StagingQueueGuard(launch.command, launch.file, False, False, plan, 3, 10.0, "/final")
     with patch("controller.queue_admission.time.monotonic", side_effect=[8.0, 9.0, 10.0]),             patch("controller.queue_staging.has_custody", return_value=True) as custody:
         decisions, current = Mock(), Mock()
-        decisions.decide.side_effect = lambda decide, unavailable, wait: decide()
+        decisions.decide.side_effect = lambda decide, unavailable, wait, *, pre_send: decide()
         result = guard.authorize("/stage", "folder", decisions, 4.0, current)
     assert result is QueueStagingAuthority.EXPIRED
     custody.assert_called_once_with("/stage", "/final", "folder", plan.leaves)
     decisions.decide.assert_called_once()
     assert decisions.decide.call_args.args[1:] == (QueueStagingAuthority.WORK_LOCK_BUSY, 1.0)
+    assert decisions.decide.call_args.kwargs == {"pre_send": True}
     current.assert_not_called()

@@ -160,7 +160,7 @@ class StagingQueueGuard(FolderQueueGuard):
                 return QueueStagingAuthority.EXPIRED
             return QueueStagingAuthority.CURRENT if current() else QueueStagingAuthority.CHANGED
 
-        return decisions.decide(check, QueueStagingAuthority.WORK_LOCK_BUSY, wait)
+        return decisions.decide(check, QueueStagingAuthority.WORK_LOCK_BUSY, wait, pre_send=True)
 
     def selection_is_current(
             self, file_id: str, pending: PendingQueueDispatch, registry: QueueDispatchRegistry, *, generation: int,
