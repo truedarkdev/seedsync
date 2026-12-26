@@ -214,6 +214,88 @@ def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
             _assert_terminal_versions(versions, 86, 134217846, 2380)
 
 
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
+@pytest.mark.parametrize("placed", ["a", "abc"])
+def test_restart_publishes_all_verified_parts_during_child_placement(tmp_path, monkeypatch, placed):
+    from threading import Event
+    from unittest.mock import Mock
+
+    from controller import placement_publication
+    from lftp import Lftp
+    from model import Model
+
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as output, _controller(tmp_path, Path(output)) as (owner, scan):
+        owner._Controller__explicit_staging_path_configured = True
+        cfg = owner._Controller__context.config.lftp
+        cfg.protocol, cfg.remote_address, cfg.remote_port, cfg.remote_username = "sftp", "test", 22, "test"
+        cfg.num_max_connections_per_dir_file = 1
+        owner._Controller__context.config.general.exclude_patterns = ""
+        backend = owner._Controller__lftp = Mock(spec=Lftp)
+        backend.last_status_poll_healthy = True
+        backend._status_with_private_census.return_value = ([], True, True)
+        backend.status.return_value = []
+
+        final = Path(output) / "one" / "series"
+        stage = tmp_path / "one" / "stage" / "series"
+        remote = tmp_path / "one" / "remote" / "series"
+        for root in (remote, final, stage):
+            root.mkdir()
+        for name, size in zip("abcd", (1, 3, 5, 7)):
+            (remote / name).write_bytes(name.encode() * (size * 4096))
+            os.utime(remote / name, ns=(1_700_000_000_000_000_000,) * 2)
+        key = ModelFile.build_file_id("series", "one")
+        owner._Controller__remote_scan_process.run_loop()
+        owner.process()
+        saved = owner._Controller__persist.folder_resume_intents
+        saved[key] = owner._folder_resume().identity(owner._Controller__model.get_file(key))
+        assert saved[key]
+
+        # A fresh model starts with a saved Queue. Only the inventory can
+        # establish which bytes are in Final and which are still in Stage.
+        owner._Controller__model = Model(saved)
+        owner._startup_recovery = StartupRecovery()
+        versions = _observe(owner, key)
+        for name in "abcd":
+            shutil.copy2(remote / name, (final if name in placed else stage) / name)
+        entered, release = Event(), Event()
+        native = placement_publication.copy_regular_file_to_temporary
+
+        def hold(*args, **kwargs):
+            entered.set()
+            assert release.wait(7)
+            return native(*args, **kwargs)
+
+        def refresh_stage():
+            owner._Controller__active_scanner.set_active_files([("series", "one", "one")])
+            owner._Controller__active_scan_process.run_loop()
+            owner.process()
+
+        monkeypatch.setattr(placement_publication, "copy_regular_file_to_temporary", hold)
+        with _denied(final.parent / "unrelated"):
+            try:
+                refresh_stage()
+                assert _record(owner, key)["view"]["status"] == "queued"
+                scan()
+                _drive(owner, entered.is_set)
+                row = _record(owner, key)
+                assert row["view"]["status"] == "moving"
+                assert row["view"]["transferred"] == 65536
+                assert not row["final_move_succeeded"]
+                assert all((stage / name).exists() for name in "abcd" if name not in placed)
+            finally:
+                release.set()
+            for name in "abcd":
+                if name not in placed:
+                    _drive(owner, lambda: not (stage / name).exists())
+                    refresh_stage()
+                    scan()
+            _drive(owner, lambda: _record(owner, key)["view"]["status"] == "downloaded")
+            _assert_terminal_versions(versions, 4, 65536)
+            for name in "abcd":
+                assert (final / name).read_bytes() == (remote / name).read_bytes()
+            assert not backend.queue.called
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
 @pytest.mark.parametrize("remaining", [("a", "c", "d"), ("d",)])
 def test_split_folder_keeps_renamed_child_during_active_stage_scan(tmp_path, remaining):

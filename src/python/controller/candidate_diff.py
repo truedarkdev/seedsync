@@ -74,6 +74,24 @@ class CandidateDiff:
         origin, _ = self.candidate.local_source(file.file_id, file)
         return self.pending.folders.awaits_scan(file.file_id, origin, prior_final=prior_final)
 
+    def _startup_placement(self, file: ModelFile) -> bool:
+        """A saved download may already be split between Stage and Final.
+
+        The directory cannot move as a unit. Show pending placement only when
+        the current scan proves every leaf, leaving each child its own move.
+        """
+        key, poll = file.file_id, self.candidate.evidence.poll
+        if (file.path_pair_id is None or self.candidate.folders.model.has_startup_folder_queue(key) is not True
+                or key in poll.active or file.name in poll.unscoped
+                or self.moves.controller._path_pair_refresh.requested):
+            return False
+        builder = self.candidate.model_builder
+        remote, local = self.candidate.source_roots(file)
+        return (remote is builder.get_remote_source_root(key) and local is builder.get_local_source_root(key)
+                and builder.has_split_staging_leaves(key)
+                and (proof := self.moves.controller.scans.proof(file, allow_reconciled=True)) is not None
+                and proof[0] is local)
+
     def prepare(self,
             change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile],
     ) -> Optional[PreparedDiff]:
@@ -116,12 +134,13 @@ class CandidateDiff:
         )
         if reason is not None:
             self.moves.deferred(new_file, reason)
-            # Every byte is accounted for and a child still owns placement.
-            # Publish Moving without admitting a second, whole-folder move.
+            # Publishing a fully verified split does not admit a second,
+            # whole-folder move or settle any child.
             if (reason == "completion_authority_missing" and change == ModelDiff.Change.UPDATED
                     and new_file is not None and new_file.is_dir and new_file.final_move_pending
                     and new_file.complete_local_coverage and new_file.state == ModelFile.State.DOWNLOADED
-                    and self.candidate.folders.moving_child(new_file.file_id, include_copy=True) is not None):
+                    and (self._startup_placement(new_file)
+                         or self.candidate.folders.moving_child(new_file.file_id, include_copy=True) is not None)):
                 return PreparedDiff(floor_disposition, floor_reset, False, moving_only=True)
             return None
         if (self.moves.pending.join is not None and new_file is not None
