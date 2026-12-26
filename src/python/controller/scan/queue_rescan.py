@@ -185,13 +185,16 @@ class ScopedQueueScan:
                              else current)
         return QueueRescanPlan((baselines[0], baselines[1]), joined)
 
-    def request(self, plan: QueueRescanPlan) -> None:
+    def request(self, plan: QueueRescanPlan, *, first: str | None = None) -> None:
         if self.pair_id is None:
             force_scan_with_caller(self.local, None, caller="queue_rescan")
             self.remote.force_scan(None)
             return
         for side, process in (("local", self.local), ("remote", self.remote)):
             if side not in plan.joined:
+                if side == "local" and first and isinstance(process, ScannerProcess):
+                    if process.prioritize_directory(self.pair_id, first) is True:
+                        continue
                 process.prioritize_scan(self.pair_id, require_successor=True)
 
     def handoff(

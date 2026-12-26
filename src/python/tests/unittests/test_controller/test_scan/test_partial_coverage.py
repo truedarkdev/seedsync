@@ -27,11 +27,11 @@ from tests.unittests.test_controller.test_private_copy_controller_isolation impo
 
 
 @contextmanager
-def _controller(tmp_path, final):
+def _controller(tmp_path, final, *, pair_ids=("one", "two")):
     controller = _fixture_controller(tmp_path)
     controller._Controller__lftp.status.return_value = []
     pairs, stages, local, sources = {}, {}, [], []
-    for pair in ("one", "two"):
+    for pair in pair_ids:
         stage, remote, destination = tmp_path / pair / "stage", tmp_path / pair / "remote", final / pair
         for directory in (stage, remote, destination):
             directory.mkdir(parents=True, exist_ok=True)
@@ -501,6 +501,115 @@ def _during_local_scan(scanner, held_root):
         finally:
             release.set()
             future.result(2)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("same_pair", [True, False], ids=["same", "other"])
+def test_manual_folder_queue_during_broad_scan_does_not_wait_for_an_unrelated_root(tmp_path, same_pair):
+    # Fill all four ordinary readers for the cross-pair case. Otherwise the
+    # directory can complete before Queue, bypassing the wait being exercised.
+    peers = ("two", "three", "four", "five")
+    pairs = ("one", "two") if same_pair else (*peers, "one")
+    with _controller(tmp_path, tmp_path / "final", pair_ids=pairs) as (controller, scan):
+        final = tmp_path / "final" / "one"
+        remote = tmp_path / "one" / "remote"
+        (final / "target").mkdir()
+        (final / "target" / "keep").write_bytes(b"untouched")
+        (remote / "target").mkdir()
+        (remote / "target" / "new").write_bytes(b"remote")
+        for pair in (("one",) if same_pair else peers):
+            (tmp_path / "final" / pair / "a-hold").mkdir()
+        key = ModelFile.build_file_id("target", "one")
+        local = controller._Controller__local_scan_process
+        backend = controller._Controller__lftp
+        with _denied(final / "z-denied"):
+            scan()
+            assert not controller.scans.reconciled("one")
+            with _during_local_scan(local, "a-hold"):
+                controller.process()
+                row = controller._Controller__model.get_file(key)
+                assert not controller.scans.has_proof(row)
+                baseline = local.generation
+                replies = _submit(controller, Controller.Command.Action.QUEUE, key)
+                controller.process()
+                assert not replies and not backend.queue.called
+                controller._Controller__remote_scan_process.run_loop()
+                deadline = time.monotonic() + 2
+                while not replies and time.monotonic() < deadline:
+                    controller.process()
+                    time.sleep(.005)
+                assert replies == ["ok"]
+                assert local.generation == baseline + 1
+                assert backend.queue.call_count == 1
+                assert (final / "target" / "keep").read_bytes() == b"untouched"
+            local.join(timeout=2)
+            for _ in range(5):
+                controller.process()
+            assert backend.queue.call_count == 1
+            assert not controller.scans.reconciled("one")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("event", ["denied", "stop"])
+def test_selected_queue_scan_rechecks_access_and_cancellation(tmp_path, event):
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        final = tmp_path / "final" / "one"
+        remote = tmp_path / "one" / "remote"
+        for root in (remote, final):
+            (root / "target").mkdir()
+        (remote / "target" / "new").write_bytes(b"remote")
+        (final / "target" / "keep").write_bytes(b"untouched")
+        (final / "a-hold").mkdir()
+        key = ModelFile.build_file_id("target", "one")
+        local = controller._Controller__local_scan_process
+        denied = "target" if event == "denied" else "z-denied"
+        with _denied(final / denied):
+            scan()
+            with _during_local_scan(local, "a-hold"):
+                controller.process()
+                replies = _submit(controller, Controller.Command.Action.QUEUE, key)
+                controller.process()
+                assert key in controller._Controller__deferred_queue_intents
+                if event == "stop":
+                    cancelled = _submit(controller, Controller.Command.Action.STOP, key)
+                    controller.process()
+                    assert cancelled == ["ok"]
+                controller._Controller__remote_scan_process.run_loop()
+            local.join(timeout=2)
+            for _ in range(10):
+                controller.process()
+            assert len(replies) == 1 and replies[0][1] == 409
+            assert not controller._Controller__lftp.queue.called
+            assert not local.is_alive()
+        assert (final / "target" / "keep").read_bytes() == b"untouched"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+def test_late_broad_result_cannot_replace_the_selected_directory(tmp_path):
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        final = tmp_path / "final" / "one"
+        target = final / "first"
+        target.mkdir()
+        (target / "item").write_bytes(b"old")
+        (final / "z-hold").mkdir()
+        key = ModelFile.build_file_id("first", "one")
+        scanner = controller._Controller__local_scan_process
+        builder = controller._Controller__model_builder
+        scan()
+        with _during_local_scan(scanner, "z-hold"):
+            controller.process()
+            assert builder.get_local_source_root(key).size == 3
+            (target / "item").write_bytes(b"replacement")
+            assert scanner.prioritize_directory("one", "first")
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and builder.get_local_source_root(key).size != 11:
+                controller.process()
+                time.sleep(.005)
+            assert builder.get_local_source_root(key).size == 11
+        scanner.join(timeout=2)
+        controller.process()
+        assert builder.get_local_source_root(key).size == 11
+        assert not controller._Controller__lftp.queue.called
 
 
 @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")

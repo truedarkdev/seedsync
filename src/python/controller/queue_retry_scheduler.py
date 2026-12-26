@@ -74,7 +74,8 @@ class QueueRetryScheduler:
         if intent.rescan_requested:
             return intent.rescan_generations is not None
         scans = self.readiness.scope(intent.path_pair_id)
-        plan = scans.plan(join=join_active and phase == "initial_rescan" and getattr(intent.command, "origin", "manual") == "manual")
+        manual = phase == "initial_rescan" and getattr(intent.command, "origin", "manual") == "manual"
+        plan = scans.plan(join=join_active and manual)
         if plan is None:
             self._record_request(intent, "rejected", "scoped_rescan_token_unknown")
             return False
@@ -84,7 +85,8 @@ class QueueRetryScheduler:
         if "remote" not in plan.joined:
             self.readiness.invalidate("remote", intent.path_pair_id)
         try:
-            scans.request(plan)
+            root = scoped_file_path(model_scope_id(intent.path_pair_id), intent.file_id) if manual else None
+            scans.request(plan, first=root)
         except Exception:
             self.logger.debug("Queue collision scoped rescan request failed", exc_info=True)
             intent.abort_scan_request()

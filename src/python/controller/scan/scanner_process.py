@@ -27,6 +27,7 @@ from ..process_wake import queue_busy
 
 from .contract import IScanner, ScannerError as ScannerError, ScannerResult, ScanProgressCallback as ScanProgressCallback
 from .execution import execute_scan
+from .directory_readers import DirectoryReaders
 from .schedule import ScanSchedule, StartupOrder
 from .producer_trace import (
     BreadcrumbEmitter as _BreadcrumbEmitter, build_root_shape_details, record_root_shape_breadcrumb,
@@ -66,8 +67,6 @@ _PUBLISH_LOCK = threading.Lock()
 # markers, toward the budget.
 _MAX_SCAN_QUEUE_ITEMS_PER_POP = 128
 _SCAN_PAIR_TRACE_TOKEN_LIMIT = 8
-# Extra requests continue on the ordinary pair traversal when all readers are busy.
-_MAX_DIRECTORY_REVISITS = 4
 
 
 def _scan_pair_trace_token(path_pair_id: Optional[str]) -> str:
@@ -418,13 +417,13 @@ class ScannerProcess:
         self.__priority_interrupt_event = threading.Event()
         self.__priority_requires_full_followup = False
         self.__inline_scan_active = threading.Event()
-        self.__revisits: dict[tuple[str, str], threading.Thread] = {}
         self.__revisit_tokens: dict[tuple[str, str], int] = {}
         self.__inline_scan_target_path_pair_ids: Optional[set[str]] = None
         self.__scan_generation = 0
         self.__session_token = uuid.uuid4().hex
         self.__thread: Optional[threading.Thread] = None
         self.__terminate_event = threading.Event()
+        self.__readers = DirectoryReaders(self.__terminate_event)
         self.__exception: Optional[BaseException] = None
         self.__exception_lock = threading.Lock()
         self._mp_log_queue: Optional[MPQueue[logging.LogRecord]] = None
@@ -534,12 +533,10 @@ class ScannerProcess:
         thread = self.__thread
         if thread is not None:
             thread.join(timeout)
-        for reader in tuple(self.__revisits.values()):
-            if reader.ident is not None:
-                reader.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
+        self.__readers.join(deadline)
 
     def is_alive(self) -> bool:
-        return any(worker is not None and worker.is_alive() for worker in (self.__thread, *self.__revisits.values()))
+        return (self.__thread is not None and self.__thread.is_alive()) or bool(self.__readers.active())
 
     def propagate_exception(self) -> None:
         with self.__exception_lock:
@@ -647,17 +644,19 @@ class ScannerProcess:
         if not worker.is_alive():
             self.__poll_scan_worker()
 
+    def __local_scan_current(self, pair: str, generation: int) -> bool:
+        # A newer Queue read for a different pair does not invalidate this traversal.
+        current = self.root_scan_authority_snapshot(pair)
+        return current is not None and current[2] <= generation <= current[1]
+
     def revisit_after_child(self, pair: str, root: str, generation: int, token: int) -> None:
         """Revisit a folder within its active traversal, without advancing another root's floor."""
         read = getattr(self.__scanner, "revisit_directory", None)
         key = pair, root
         if (not callable(read) or self.__recycle_scan_worker or self.source not in (None, "local")
-                or not self.__inline_scan_active.is_set() or self.generation != generation
+                or not self.__inline_scan_active.is_set() or not self.__local_scan_current(pair, generation)
                 or not self.__configured_path_pair_ids or pair not in self.__configured_path_pair_ids
                 or token <= self.__revisit_tokens.get(key, 0) or self.__terminate_event.is_set()):
-            return
-        self.__revisits = {k: worker for k, worker in self.__revisits.items() if worker.is_alive()}
-        if key in self.__revisits or len(self.__revisits) >= _MAX_DIRECTORY_REVISITS:
             return
 
         def revisit() -> None:
@@ -667,7 +666,7 @@ class ScannerProcess:
                 self.force_scan(pair, caller="final_move", first=(root,))
                 started = datetime.now()
                 row = read(pair, root)
-                if (row is None or row.path_pair_id != pair or row.name != root or self.generation != generation
+                if (row is None or row.path_pair_id != pair or row.name != root or not self.__local_scan_current(pair, generation)
                         or self.__terminate_event.is_set() or self.__queue is None):
                     return
                 self.__publish_result(ScannerResult(
@@ -679,13 +678,47 @@ class ScannerProcess:
             except Exception:
                 self.logger.debug("Could not refresh a placed child ahead of the scheduled Local scan", exc_info=True)
 
-        self.__revisit_tokens[key] = token
-        try:
-            worker = threading.Thread(target=revisit, name="SeedSyncLocalDirectory", daemon=True)
-            self.__revisits[key] = worker
-            worker.start()
-        except (RuntimeError, OSError):
-            self.__revisits.pop(key, None)
+        if self.__readers.start(key, revisit):
+            self.__revisit_tokens[key] = token
+
+    def prioritize_directory(self, pair: str, root: str) -> bool:
+        """Run the selected Local successor alongside a busy traversal if possible."""
+        select = getattr(self.__scanner, "selected_pair", None)
+        if (self.__recycle_scan_worker or self.source not in (None, "local") or not callable(select)
+                or not self.__configured_path_pair_ids or pair not in self.__configured_path_pair_ids
+                or not root or root in (".", "..") or "/" in root or "\\" in root):
+            return False
+
+        def scan() -> None:
+            try:
+                scanner = select(pair, root)
+                scanner.set_base_logger(self.logger)
+                with self.__scan_admission_lock:
+                    if self.__terminate_event.is_set():
+                        return
+                    generation = self.__admit_scan_generation_locked({pair})
+
+                def publish(result: ScannerResult) -> None:
+                    if not self.__terminate_event.is_set() and self.__local_scan_current(pair, generation):
+                        self.__publish_result(result)
+
+                flow = f"queue-local:{generation}"
+                with suppress(Exception):
+                    self.__record_scan_started({pair}, flow, generation=generation)
+                execute_scan(
+                    scanner, publish, scan_target_path_pair_ids={pair}, generation=generation,
+                    session_token=self.__session_token, breadcrumb_trace=self.__breadcrumb_trace,
+                    flow_id=flow,
+                )
+            except Exception:
+                self.logger.warning("Selected Local scan failed, requesting a successor", exc_info=True)
+                if not self.__terminate_event.is_set():
+                    self.prioritize_scan(pair, require_successor=True)
+
+        if self.__inline_scan_active.is_set() and self.__readers.start((pair, root), scan):
+            return True
+        self.prefer_roots(pair, frozenset((root,)))
+        return False
 
     def __run_inline_scan(self) -> None:
         timestamp_start, flow_id, scan_target_path_pair_ids = self.__next_scan()
@@ -1003,14 +1036,15 @@ class ScannerProcess:
             # Trace retention is advisory and cannot interrupt scanner work.
             return
 
-    def __record_scan_started(self, scan_target_path_pair_ids: Optional[set[str]], flow_id: str) -> None:
+    def __record_scan_started(self, scan_target_path_pair_ids: Optional[set[str]], flow_id: str,
+                              *, generation: int | None = None) -> None:
         if not _breadcrumb_effectively_enabled(self.__breadcrumb_trace, "scanner_process", "info"):
             return
         monotonic_ms = int(time.monotonic_ns() / 1_000_000)
         self.__record_breadcrumb("scan_started", {
             "targeted": scan_target_path_pair_ids is not None,
             "scanner_side": _scanner_side(self.__scanner),
-            "generation": self.__scan_generation + 1,
+            "generation": self.__scan_generation + 1 if generation is None else generation,
             "session_digest": trace_session_digest(self.__session_token),
             "utc": datetime.now(timezone.utc).isoformat(),
             "monotonic_ms": monotonic_ms,

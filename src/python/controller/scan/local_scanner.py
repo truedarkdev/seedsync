@@ -449,15 +449,20 @@ class LocalScanner(IScanner):
         finally:
             finish_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION, aggregation_started)
 
+    def isolated(self) -> "LocalScanner":
+        """Copy configuration only. Traversal state belongs to one reader."""
+        return LocalScanner(
+            self.__local_path, self.__use_temp_file, self.__staging_path,
+            self.__managed_extract_folders_enabled, self.__path_pair_id, self.__path_pair_name,
+            self.__performance_diagnostics,
+        )
+
     def revisit_directory(self, name: str) -> SystemFile | None:
         """Read a single manifested directory on isolated scanner state, never a pair census."""
         if (self.__staging_scanner is None or not name or name in (".", "..")
                 or "/" in name or "\\" in name or "\0" in name):
             return None
-        scanner = LocalScanner(
-            self.__local_path, self.__use_temp_file, self.__staging_path,
-            self.__managed_extract_folders_enabled, self.__path_pair_id, self.__path_pair_name,
-        )
+        scanner = self.isolated()
         result = None
 
         def collect(files, pair, pair_name, names, complete, hints=None, outcomes=None, observed=None):

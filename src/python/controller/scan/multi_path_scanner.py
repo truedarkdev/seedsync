@@ -77,6 +77,16 @@ class MultiPathLocalScanner(IScanner):
         matches = [scanner for scanner in self.__scanners if scanner.path_pair_id == pair]
         return matches[0].revisit_directory(root) if len(matches) == 1 else None
 
+    def selected_pair(self, pair: str, root: str) -> "MultiPathLocalScanner":
+        """Scan the ordinary manifest, visiting the requested directory first."""
+        selected, = (scanner for scanner in self.__scanners if scanner.path_pair_id == pair)
+        reader = MultiPathLocalScanner([selected.isolated()], self.__performance_diagnostics)
+        order = ScanSchedule()
+        order.request(pair, first=(root,))
+        order.take()
+        reader.bind_schedule(order)
+        return reader
+
     def prioritize_path_pair(self, path_pair_id: str) -> None:
         """Reserve one extra startup worker for a newly selected pair."""
         self.__schedule.prioritize(path_pair_id, None, successor=True)
