@@ -210,7 +210,9 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
                     return real_sync(fd)
 
                 with patch.object(BreadcrumbDurableSpool, "_BreadcrumbDurableSpool__take_batch", first_batch):
-                    spool = BreadcrumbDurableSpool(path, batch_size=256)
+                    spool = BreadcrumbDurableSpool(
+                        path, total_capacity=256, critical_capacity=64, normal_capacity=192, batch_size=256,
+                    )
                     try:
                         self.assertTrue(parked.wait(2))
                         # The observed batch left 71 normal reservations after the first 32 slots.
@@ -291,19 +293,20 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
                 self.assertTrue(writing.wait(2))
                 self.assertEqual([256], batches)
                 # The first 32 records freed 29 critical and 3 normal slots.
-                # All additional work remains charged until this flush finishes.
-                for critical, start, count in ((False, 192, 3), (True, 64, 29)):
+                # Only small critical records can use the 768 extra slots.
+                for critical, start, count in ((False, 192, 3), (True, 64, 29 + 768)):
                     for index in range(start, start + count):
                         self.assertTrue(spool.enqueue({"critical": critical, "index": index}, critical))
                     self.assertFalse(spool.enqueue({"must_not_appear": True}, critical))
                 held = spool.snapshot()
-                self.assertEqual(288, held["accepted"] - held["written"])
+                self.assertEqual(1024, held["total_capacity"])
+                self.assertEqual(1056, held["accepted"] - held["written"])
                 self.assertEqual((1, 1), (held["critical_queue_full"], held["normal_queue_full"]))
                 pressure = held["pressure"]
                 self.assertEqual((64, 192), (pressure["critical_inflight"], pressure["normal_inflight"]))
                 refusals = pressure["phases"]["other"]
-                self.assertEqual((94, 196), (refusals["critical_offered"], refusals["normal_offered"]))
-                self.assertEqual((29, 3), (refusals["critical_queued_sum"], refusals["normal_queued_sum"]))
+                self.assertEqual((862, 196), (refusals["critical_offered"], refusals["normal_offered"]))
+                self.assertEqual((797, 3), (refusals["critical_queued_sum"], refusals["normal_queued_sum"]))
                 self.assertEqual((35, 189), (refusals["critical_reserved_sum"], refusals["normal_reserved_sum"]))
                 self.assertLessEqual(held["queued_bytes"] + held["inflight_bytes"], 8 * 1024 * 1024)
                 self.assertFalse(finish.is_set())
@@ -312,16 +315,58 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
                 finish.set()
                 collector.close(timeout=5)
             final = spool.snapshot()
-            self.assertEqual((288, 288, 2), (final["accepted"], final["written"], final["lost"]))
-            self.assertEqual([256, 32], batches)
-            self.assertEqual(1, final["backlog_flushes"])
+            self.assertEqual((1056, 1056, 2), (final["accepted"], final["written"], final["lost"]))
+            self.assertEqual([256, 256, 256, 256, 32], batches)
+            self.assertEqual(4, final["backlog_flushes"])
             self.assertEqual(256, final["max_flush_records"])
             self.assertEqual((0, 0), (final["queued_bytes"], final["inflight_bytes"]))
             with open(os.path.join(path, "breadcrumbs.jsonl"), encoding="utf-8") as handle:
                 records = [row for row in map(json.loads, handle) if "index" in row]
-            for critical, count in ((False, 195), (True, 93)):
+            for critical, count in ((False, 195), (True, 861)):
                 self.assertEqual(list(range(count)), [r["index"] for r in records if r["critical"] == critical])
             self.assertEqual([True] * 8 + [False], [r["critical"] for r in records[:9]])
+
+    def test_critical_burst_cannot_spend_inflight_bytes_twice(self):
+        writing, release = threading.Event(), threading.Event()
+        write = BreadcrumbDurableSpool._BreadcrumbDurableSpool__write_batch
+
+        def hold_writer(owner, batch):
+            writing.set()
+            release.wait(5)
+            write(owner, batch)
+
+        with tempfile.TemporaryDirectory() as path, patch.object(
+            BreadcrumbDurableSpool, "_BreadcrumbDurableSpool__write_batch", hold_writer,
+        ):
+            spool = BreadcrumbDurableSpool(path)
+            try:
+                row = {"message": "a" * 10000}
+                for _ in range(32):
+                    self.assertTrue(spool.enqueue(row, True))
+                self.assertTrue(writing.wait(2))
+                cost = spool.snapshot()["inflight_bytes"] // 32
+                self.assertGreater(cost, 60000)
+                limit = 8 * 1024 * 1024 // cost
+                for _ in range(32, limit):
+                    self.assertTrue(spool.enqueue(row, True))
+                self.assertFalse(spool.enqueue(row, True))
+                held = spool.snapshot()
+                self.assertEqual(32 * cost, held["inflight_bytes"])
+                self.assertEqual((limit - 32) * cost, held["queued_bytes"])
+                self.assertEqual((1, 0), (held["critical_lost"], held["critical_queue_full"]))
+                self.assertFalse(release.is_set())
+            finally:
+                release.set()
+                result = spool.close(timeout=5)
+            self.assertEqual((limit, limit, 1), (result["accepted"], result["written"], result["lost"]))
+            self.assertEqual((0, 0), (result["queued_bytes"], result["inflight_bytes"]))
+            if os.name == "nt":
+                # Windows cannot attest to a private, durable health sidecar.
+                self.assertEqual("unsupported", result["offline_retrieval"])
+                self.assertTrue(result["incomplete"])
+                self.assertFalse(result["terminal"])
+            else:
+                self.assertTrue(result["terminal"])
 
     def test_ready_backlog_does_not_enlarge_the_write_buffer_or_wait_for_extra_records(self):
         for size, offered in ((8, 32), (10600, 96)):

@@ -111,13 +111,15 @@ _BREADCRUMB_LIFECYCLE_CLOSING = admission.CLOSING
 _BREADCRUMB_LIFECYCLE_CLOSED = admission.CLOSED
 _ADMISSION_REJECTED_OPEN = admission.REJECTED_OPEN
 
-# The parent-local durable queues are intentionally smaller than process
-# ingress. Their aggregate bound is independent of retained-memory settings.
-BREADCRUMB_DURABLE_TOTAL_CAPACITY = 256
-BREADCRUMB_DURABLE_CRITICAL_CAPACITY = 64
-BREADCRUMB_DURABLE_NORMAL_CAPACITY = 192
 BREADCRUMB_DURABLE_RECORD_MAX_BYTES = 64 * 1024
 BREADCRUMB_DURABLE_AGGREGATE_MAX_BYTES = 8 * 1024 * 1024
+# A slow sync can span several bursts of small lifecycle events. Bound the
+# number of snapshots separately from their combined byte charge. Only the
+# critical lane may use the additional slots. The normal lane and the writer
+# retain their own limits, even while the critical queue drains.
+BREADCRUMB_DURABLE_TOTAL_CAPACITY = BREADCRUMB_DURABLE_AGGREGATE_MAX_BYTES // (8 * 1024)
+BREADCRUMB_DURABLE_NORMAL_CAPACITY = 192
+BREADCRUMB_DURABLE_CRITICAL_CAPACITY = BREADCRUMB_DURABLE_TOTAL_CAPACITY - BREADCRUMB_DURABLE_NORMAL_CAPACITY
 BREADCRUMB_DURABLE_MAX_FILES = 8
 BREADCRUMB_DURABLE_MAX_BYTES = 64 * 1024 * 1024
 BREADCRUMB_DURABLE_OWNER_STATES = (
@@ -160,7 +162,7 @@ DEFAULT_BREADCRUMB_DURABLE_SHUTDOWN_TIMEOUT_SECONDS = 2.0
 # Direct spool construction is private, but its knobs still need a fixed
 # upper bound so callers cannot silently turn bounded async capture into an
 # unbounded latency or batch-memory contract.
-BREADCRUMB_DURABLE_BATCH_SIZE_MAX = BREADCRUMB_DURABLE_TOTAL_CAPACITY
+BREADCRUMB_DURABLE_BATCH_SIZE_MAX = 256
 BREADCRUMB_DURABLE_FLUSH_INTERVAL_MAX_SECONDS = DEFAULT_BREADCRUMB_DURABLE_SHUTDOWN_TIMEOUT_SECONDS
 
 
