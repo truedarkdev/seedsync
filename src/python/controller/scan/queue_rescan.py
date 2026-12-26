@@ -185,12 +185,13 @@ class ScopedQueueScan:
                              else current)
         return QueueRescanPlan((baselines[0], baselines[1]), joined)
 
-    def allow_handoff(self) -> None:
-        """Let the controller consume this pair before its next periodic scan."""
-        if self.pair_id is None:
+    def allow_handoff(self, refusal: RescanRefusal | None) -> None:
+        """Defer only a periodic reader that already superseded its own result."""
+        if (self.pair_id is None or refusal is None or refusal.token is None
+                or refusal.reason != f"{refusal.side}_joined_scan_not_current"):
             return
-        self.local.allow_completion(self.pair_id)
-        self.remote.allow_completion(self.pair_id)
+        scanner = self.local if refusal.side == "local" else self.remote
+        scanner.allow_completion(self.pair_id)
 
     def request(self, plan: QueueRescanPlan, *, first: str | None = None) -> None:
         if self.pair_id is None:

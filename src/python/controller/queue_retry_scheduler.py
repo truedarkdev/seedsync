@@ -200,9 +200,7 @@ class QueueRetryScheduler:
                 self.settle_deadline(intent, result.wait)
             else:
                 if initial and intent.joined_rescan_tokens:
-                    # Either scanner can supersede its receipt before the other
-                    # finishes. Keep the reservation checks and explicit wakes.
-                    scans.allow_handoff()
+                    scans.allow_handoff(result.refusal)
                 proof_file = file if intent.phase == "rescan" or is_recoverable_initial_local_failure(intent.rescan_failure_reason) else None
                 self._record_wait(intent, result, file=proof_file)
         if expired is not None:

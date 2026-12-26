@@ -21801,11 +21801,19 @@ class TestController(unittest.TestCase):
             expected_local_generation = 1
             expected_remote_generation = 1
             if periodic:
-                # A periodic read starts before the controller uses the published result.
+                # The first periodic scan really supersedes the admitted result.
+                # Wait for the new evidence instead of sending on the old proof.
                 remote.run_loop()
-                self.assertEqual((3, 3), remote.root_scan_authority_snapshot("peer")[1:])
-                self.assertEqual((3, 2), remote.root_scan_authority_snapshot(pair_id)[1:])
-                expected_remote_generation = 3
+                self.assertEqual((3, 3), remote.root_scan_authority_snapshot(pair_id)[1:])
+                controller._Controller__process_commands()
+                callback.on_success.assert_not_called()
+                controller._Controller__lftp.queue.assert_not_called()
+                updater.update()
+                # Only this contended side yields its next periodic turn.
+                remote.run_loop()
+                self.assertEqual((4, 4), remote.root_scan_authority_snapshot("peer")[1:])
+                self.assertEqual((4, 3), remote.root_scan_authority_snapshot(pair_id)[1:])
+                expected_remote_generation = 4
 
             def assert_original_pending():
                 controller._Controller__lftp.queue.assert_not_called()
