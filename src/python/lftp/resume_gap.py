@@ -7,17 +7,31 @@ import os
 import re
 import stat
 
-from common.lftp_status import LftpPgetStatus
+from common.lftp_status import MAX_LFTP_PGET_SEGMENTS, LftpPgetStatus
 
 
-# PGET 4.9 reclaims a slow worker from the first range's end. If the
-# first range is complete, this can turn one gap into a sequential GET
-# all the way to EOF. A zero-length range at zero has identical coverage
-# and makes the worker finish its own gap. Leave every unfinished range alone.
-_COMPLETED = re.compile(
-    rb"size=([0-9]{1,19})\n0\.pos=([1-9][0-9]{0,18})\n0\.limit=\2\n"
-    rb"1\.pos=([0-9]{1,19})\n1\.limit=([0-9]{1,19})\n"
-)
+# PGET 4.9 can reclaim the next worker from the completed base's end,
+# rereading the prefix of that gap or even the entire tail. A completed
+# base at zero has the same coverage and prevents this takeover.
+_COMPLETED = re.compile(rb"size=([0-9]{1,19})\n0\.pos=([1-9][0-9]{0,18})\n0\.limit=\2\n")
+_GAP = re.compile(rb"([1-9][0-9]{0,2})\.pos=([0-9]{1,19})\n\1\.limit=([0-9]{1,19})\n")
+
+
+def _native_gaps(raw: bytes, offset: int, base: int, status: LftpPgetStatus) -> bool:
+    """Require the exact ordered worker records LFTP can reload, with no empty worker."""
+    missing = 0
+    for index in range(1, MAX_LFTP_PGET_SEGMENTS):
+        gap = _GAP.match(raw, offset)
+        if not gap:
+            return False
+        worker, start, end = map(int, gap.groups())
+        if worker != index or not base <= start < end <= status.total_size:
+            return False
+        missing += end - start
+        offset, base = gap.end(), end
+        if offset == len(raw):
+            return status.total_size - missing == status.covered_size
+    return False
 
 
 def _same(before: os.stat_result, current: os.stat_result) -> bool:
@@ -39,17 +53,16 @@ class ResumeGap:
     @classmethod
     def capture(cls, relative: str, checkpoint: str, marker: os.stat_result, payload: os.stat_result,
                 raw: bytes, status: LftpPgetStatus) -> ResumeGap | None:
-        """Plan only a native map with one remaining gap and a target at its declared length."""
+        """Only rewrite a completed base on a verified, full-length partial payload."""
         if (os.name != "posix" or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "pwrite")
                 or marker.st_nlink != 1 or payload.st_nlink != 1 or payload.st_size != status.total_size
                 or not stat.S_ISREG(marker.st_mode) or not stat.S_ISREG(payload.st_mode)
                 or status.base_only or not checkpoint.endswith(".lftp-pget-status")):
             return None
-        match = _COMPLETED.fullmatch(raw)
-        if match is None:
+        match = _COMPLETED.match(raw)
+        if match is None or int(match[1]) != status.total_size:
             return None
-        size, base, start, end = map(int, match.groups())
-        if not (base <= start < end <= size == status.total_size and size - (end - start) == status.covered_size):
+        if not _native_gaps(raw, match.end(), int(match[2]), status):
             return None
         zero = b"0" * len(match[2])
         return cls(relative, checkpoint, marker, payload, raw, match.start(2), zero + b"\n0.limit=" + zero)

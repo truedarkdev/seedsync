@@ -3034,8 +3034,9 @@ class Lftp:
                     # fence. A completed Queue has no second prompt to wait for.
                     return ""
                 try:
-                    budget = 0 if status_poll and final_prompt_reached else timeout_seconds
-                    self.__process.expect(self.__expect_pattern, timeout=budget)
+                    self.__process.expect(
+                        self.__expect_pattern, timeout=0 if status_poll and final_prompt_reached else timeout_seconds,
+                    )
                     self.__response_pending = False
                 except pexpect.exceptions.TIMEOUT:
                     if status_poll:

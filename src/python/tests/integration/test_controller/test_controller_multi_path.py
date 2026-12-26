@@ -2777,9 +2777,16 @@ class TestControllerMultiPath(unittest.TestCase):
         self.assertFalse(Path(self.local_tv, name, leaf).exists())
 
     def test_saved_folder_restart_fills_only_the_remaining_pget_gap(self):
+        self._resume_pget_ranges(((6, 8),))
+
+    def test_saved_folder_restart_preserves_multiple_separated_pget_gaps(self):
+        self._resume_pget_ranges(((7, 8), (14, 16)))
+
+    def _resume_pget_ranges(self, gaps):
         from common.lftp_status import parse_lftp_pget_status_bytes
 
-        name, unit = "restart-series", 1024 * 1024
+        # Leave enough work for an actual checkpoint after the first burst.
+        name, unit = "restart-series", 4 * 1024 * 1024
         key = ModelFile.build_file_id(name, self.movies_pair_id)
         remote = Path(self.remote_movies, name)
         stage = Path(self.local_movies, "incomplete", name)
@@ -2791,7 +2798,7 @@ class TestControllerMultiPath(unittest.TestCase):
         self._allow_group_access(self.remote_movies)
         cfg = self.context.config.lftp
         cfg.use_temp_file = True
-        cfg.rate_limit = 2 * unit
+        cfg.rate_limit = 2 * 1024 * 1024
         self._start_controller()
         self._process_until(lambda: self.controller.scans.reconciled(self.movies_pair_id),
                             "Missing original folder scan")
@@ -2803,9 +2810,13 @@ class TestControllerMultiPath(unittest.TestCase):
         stage.mkdir(parents=True, exist_ok=True)
         payload = stage / "part.bin.lftp"
         checkpoint = stage / "part.bin.lftp.lftp-pget-status"
-        payload.write_bytes(original[:6 * unit] + bytes(2 * unit) + original[8 * unit:])
-        checkpoint.write_text(f"size={16 * unit}\n0.pos={4 * unit}\n0.limit={4 * unit}\n"
-                              f"1.pos={6 * unit}\n1.limit={8 * unit}\n", encoding="ascii")
+        partial = bytearray(original)
+        saved = f"size={16 * unit}\n0.pos={4 * unit}\n0.limit={4 * unit}\n"
+        for index, (start, end) in enumerate(gaps, 1):
+            partial[start * unit:end * unit] = bytes((end - start) * unit)
+            saved += f"{index}.pos={start * unit}\n{index}.limit={end * unit}\n"
+        payload.write_bytes(partial)
+        checkpoint.write_bytes(saved.encode("ascii"))
         self.controller_persist.folder_resume_intents[key] = identity
         target = Path(self.local_movies, name, "part.bin")
         native = Lftp.queue
@@ -2815,14 +2826,31 @@ class TestControllerMultiPath(unittest.TestCase):
             sends.append((folder, is_dir, checkpoint.read_bytes()))
             return native(backend, folder, is_dir, **kwargs)
 
+        observed = []
+
+        def finished():
+            if sends:
+                try:
+                    current = checkpoint.read_bytes()
+                except FileNotFoundError:
+                    current = None
+                if current and current != sends[0][2]:
+                    status = parse_lftp_pget_status_bytes(current)
+                    if status is not None and not status.base_only:
+                        observed.append(status.covered_size)
+            return target.is_file() and not payload.exists() and not checkpoint.exists()
+
         with patch.object(Lftp, "queue", observe):
             self._start_controller()
-            self._process_until(lambda: target.is_file() and not payload.exists() and not checkpoint.exists(),
-                                "The saved folder did not resume and finish")
+            self._process_until(finished, "The saved folder did not resume and finish")
         self.assertEqual([(name, True)], [(folder, directory) for folder, directory, _ in sends])
         restored = sends[0][2]
-        self.assertIn(b"\n0.pos=0000000\n0.limit=0000000\n", restored)
-        self.assertEqual(14 * unit, parse_lftp_pget_status_bytes(restored).covered_size)
+        expected = (16 - sum(end - start for start, end in gaps)) * unit
+        self.assertTrue(observed, "No native checkpoints after submission")
+        self.assertGreaterEqual(min(observed), expected)
+        base = str(4 * unit).encode("ascii")
+        self.assertEqual(saved.encode("ascii").replace(base, b"0" * len(base), 2), restored)
+        self.assertEqual(expected, parse_lftp_pget_status_bytes(restored).covered_size)
         self.assertEqual(original, target.read_bytes())
 
     def test_native_startup_resumes_selected_checkpoints_once_with_current_scans(self):

@@ -148,7 +148,9 @@ def test_each_short_write_leaves_the_original_gap_unclaimed(tmp_path, monkeypatc
     ORIGINAL.replace(b"0.pos=25", b"0.pos=24"),
     ORIGINAL.replace(b"0.pos=25", b"0.pos=26"),
     ORIGINAL.replace(b"42", b"50"),
-    ORIGINAL + b"2.pos=70\n2.limit=80\n",
+    ORIGINAL + b"2.pos=70\n2.limit=70\n",
+    ORIGINAL + b"2.pos=30\n2.limit=40\n",
+    ORIGINAL + b"2.pos=70\n2.limit=80\n\n",
     RESUMED,
 ])
 def test_other_checkpoints_keep_the_native_resume_path(tmp_path, raw):
@@ -167,3 +169,23 @@ def test_overlapping_segments_are_rejected_before_restart(tmp_path):
     remote.add_child(SystemFile("part", 100, mtime_ns=1_700_000_000_000_000_000))
     assert verify_folder_stage(str(payload.parent), remote, False) is None
     assert marker.read_bytes() == invalid
+
+
+@pytest.mark.parametrize("tail", [
+    b"2.pos=70\n2.limit=80\n",
+    b"2.pos=50\n2.limit=75\n3.pos=92\n3.limit=100\n",
+])
+def test_only_the_completed_base_changes_for_multiple_gaps(tmp_path, tail):
+    _, payload, marker = staged(tmp_path)
+    original = ORIGINAL + tail
+    marker.write_bytes(original)
+    status = parse_lftp_pget_status_bytes(original)
+    gap = ResumeGap.capture("part", str(marker), marker.stat(), payload.stat(), original, status)
+    assert gap is not None
+    for count in range(len(gap.replacement)):
+        changed = original[:gap.offset] + gap.replacement[:count] + original[gap.offset + count:]
+        assert parse_lftp_pget_status_bytes(changed).covered_size <= status.covered_size
+        assert changed.endswith(b"1.pos=42\n1.limit=50\n" + tail)
+    assert gap.prepare()
+    assert marker.read_bytes() == RESUMED + tail
+    assert parse_lftp_pget_status_bytes(marker.read_bytes()) == status
