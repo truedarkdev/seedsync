@@ -1864,6 +1864,14 @@ class TestControllerMultiPath(unittest.TestCase):
                 backend.force_close()
 
     def test_authenticated_queue_polls_for_running_after_healthy_empty_with_slow_scan(self):
+        self._exercise_empty_poll(before_reply=False)
+
+    def test_authenticated_queue_polls_for_running_while_journal_reply_is_pending(self):
+        self._exercise_empty_poll(before_reply=True)
+
+    def _exercise_empty_poll(self, *, before_reply):
+        from controller.queue_resets import JournalReset
+
         name = "pending-mirror"
         pair = self.movies_pair_id
         selected = ModelFile.build_file_id(name, pair)
@@ -1889,9 +1897,17 @@ class TestControllerMultiPath(unittest.TestCase):
 
         native_queue = Lftp.queue
         native_snapshot = Lftp._status_with_private_census
+        reset = JournalReset.run
+        acknowledged, running = Event(), Event()
         deferred = []
         sent_at = []
         running_at = []
+
+        def finish_reset(check, current):
+            if before_reply and check.key == selected:
+                # The first RUNNING row must be observable even during a slow reset.
+                running.wait(3)
+            return reset(check, current)
 
         def accept_before_native_start(backend, target, is_dir, **kwargs):
             # Delay issuance until after the first actual post-Queue idle read.
@@ -1902,7 +1918,7 @@ class TestControllerMultiPath(unittest.TestCase):
 
         def poll(backend, **kwargs):
             statuses, healthy, complete = native_snapshot(backend, **kwargs)
-            if healthy and complete and not statuses and deferred:
+            if healthy and complete and not statuses and deferred and (before_reply or acknowledged.is_set()):
                 queued_backend, target, is_dir, options = deferred.pop()
                 self.assertIs(queued_backend, backend)
                 sent_at.append(time.monotonic())
@@ -1912,18 +1928,23 @@ class TestControllerMultiPath(unittest.TestCase):
                 and row.state is LftpJobStatus.State.RUNNING for row in statuses
             ):
                 running_at.append(time.monotonic())
+                running.set()
             return statuses, healthy, complete
 
         with ThreadPoolExecutor(max_workers=1) as http, patch.object(Lftp, "queue", accept_before_native_start), \
+                patch.object(JournalReset, "run", finish_reset), \
                 patch.object(Lftp, "_status_with_private_census", poll):
             query = urlencode({"file_id": selected, "path_pair_id": pair})
             response = http.submit(app.post, f"/server/command/queue/{name}?{query}", expect_errors=True)
-            self._process_until(lambda: response.done() and bool(sent_at) and
+            response.add_done_callback(lambda _: acknowledged.set())
+            # A reset invalidates earlier idle evidence. Observe the actual
+            # empty census without waiting for a later, unrelated idle poll.
+            self._process_until(lambda: bool(sent_at) and
                                 owner._lftp_status.adopted is not None and
                                 owner._lftp_status.adopted is not initial_idle and
                                 not owner._lftp_status.adopted.statuses,
                                 "No native idle census followed the authenticated Queue")
-            self.assertEqual(200, response.result().status_int)
+            self.assertEqual(before_reply, not response.done())
             self.assertEqual(1, len(sent_at))
 
             self.assertIn(selected, owner._pending_queue_attempts())
@@ -1931,13 +1952,14 @@ class TestControllerMultiPath(unittest.TestCase):
             while time.monotonic() < deadline:
                 owner.process()
                 published = owner._Controller__model.published_file(selected)
-                if running_at and selected not in owner._pending_queue_attempts() and \
+                if running_at and response.done() and selected not in owner._pending_queue_attempts() and \
                         published.state is ModelFile.State.DOWNLOADING:
                     break
                 time.sleep(0.01)
             self.assertTrue(running_at and running_at[0] < deadline,
                             "The first healthy empty census delayed native MIRROR polling")
             print(f"Native healthy empty to MIRROR/RUNNING: {running_at[0] - sent_at[0]:.3f}s")
+            self.assertEqual(200, response.result(timeout=1).status_int)
             self.assertNotIn(selected, owner._pending_queue_attempts())
             self.assertEqual(ModelFile.State.DOWNLOADING, owner._Controller__model.published_file(selected).state)
             self.assertEqual(1, len(sent_at))
