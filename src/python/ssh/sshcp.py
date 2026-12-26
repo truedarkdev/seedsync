@@ -78,6 +78,7 @@ class _SshcpControlMaster:
         self.process: Optional[Any] = None
         self.started = False
         self.closed = False
+        self.socket_timed_out = False
         self.lock = threading.Lock()
 
     def close(self, logger: logging.Logger, remote_address: str, port: int) -> None:
@@ -210,7 +211,11 @@ class Sshcp:
         with control_master.lock:
             if control_master.closed:
                 return
+            if control_master.socket_timed_out:
+                raise SshcpError("Timed out waiting for the shared SSH control socket")
             process = control_master.process
+            if process is not None and not control_master.started:
+                raise SshcpError("Timed out closing the previous SSH control master")
             if control_master.started and process is not None:
                 isalive = getattr(process, "isalive", None)
                 if not callable(isalive) or isalive():
@@ -232,97 +237,96 @@ class Sshcp:
                 command_args += ["-o", "PubkeyAuthentication=no"]
             command_args += ["-p", str(self.__port), self.__remote_address()]
 
-            self.logger.debug("Starting generation-local SSH control master")
-            start_time = time.time()
-            sp, _using_spawn_fallback = self.__spawn_process(
-                "ssh", command_args, preexec_fn=_linux_master_parent_death_preexec(os.getpid()))
-            control_master.process = sp
-            try:
-                timeout_phase = "control master startup"
-                if self.__password is not None:
-                    timeout_phase = "password prompt"
-                    i = sp.expect([
-                        r'(?i)password:\s*',
-                        pexpect.EOF,
-                        'lost connection',
-                        'Could not resolve hostname',
-                        'Connection refused',
-                        'Name or service not known',
-                        'No route to host',
-                        'Connection timed out',
-                        'REMOTE HOST IDENTIFICATION HAS CHANGED',
-                        'Permission denied',
-                    ], timeout=self.__TIMEOUT_SECS)
-                    self.__classify_expect_result(
-                        "ssh",
-                        sp,
-                        i,
-                        eof_error="Unknown error",
-                        password_error=None,
-                        scp_permission_denied_is_destination_error=False,
-                    )
-                    sp.sendline(self.__password)
+            if not self.__start_master_process(control_master, command_args):
+                # No remote command ran. Only a silent, fully reaped key-only
+                # connection may be retried before the next scheduled scan.
+                self.logger.warning("SSH control socket timed out before scanning. Retrying once.")
+                if not self.__start_master_process(control_master, command_args):
+                    # Peers share this failure until the next scan generation.
+                    control_master.socket_timed_out = True
+                    raise SshcpError("Timed out waiting for the shared SSH control socket")
 
-                # The master has no success output after authentication. Poll
-                # its socket while nonblockingly consuming only terminal
-                # prompts/errors, so a rejected password retains the current
-                # prompt error behavior instead of waiting for socket timeout.
-                deadline = time.monotonic() + self.__CONTROL_MASTER_TIMEOUT_SECS
-                while time.monotonic() < deadline:
-                    if os.path.exists(control_master.path):
-                        control_master.started = True
-                        return
-                    try:
-                        i = sp.expect([
-                            r'(?i)password:\s*',
-                            pexpect.EOF,
-                            'lost connection',
-                            'Could not resolve hostname',
-                            'Connection refused',
-                            'Name or service not known',
-                            'No route to host',
-                            'Connection timed out',
-                            'REMOTE HOST IDENTIFICATION HAS CHANGED',
-                            'Permission denied',
-                        ], timeout=0)
-                    except pexpect.exceptions.TIMEOUT:
-                        pass
-                    else:
-                        if i == 0:
-                            raise SshcpError("Incorrect password")
-                        self.__classify_expect_result(
-                            "ssh",
-                            sp,
-                            i,
-                            eof_error="Incorrect password" if self.__password is not None else "Unknown error",
-                            password_error="Incorrect password",
-                            scp_permission_denied_is_destination_error=False,
-                        )
-                    isalive = getattr(sp, "isalive", None)
-                    if callable(isalive) and not isalive():
-                        before = self.__decode_spawn_output(getattr(sp, "before", b"")).strip()
-                        self.__check_shell_not_found(before)
-                        raise SshcpError(before or "Unknown error")
-                    time.sleep(0.05)
-
-                self.__log_timeout(timeout_phase, "ssh", sp, start_time)
-                raise SshcpError("Timed out")
-            except pexpect.exceptions.TIMEOUT:
-                self.__log_timeout(timeout_phase, "ssh", sp, start_time)
-                raise SshcpError("Timed out")
-            except Exception:
+    def __start_master_process(self, master: _SshcpControlMaster, args: list[str]) -> bool:
+        self.logger.debug("Starting generation-local SSH control master")
+        start_time = time.time()
+        process, _ = self.__spawn_process("ssh", args, preexec_fn=_linux_master_parent_death_preexec(os.getpid()))
+        master.process, master.started = process, False
+        reaped = False
+        try:
+            if self.__password is not None:
                 try:
-                    close = getattr(sp, "close", None)
-                    if callable(close):
-                        try:
-                            close(force=True)
-                        except TypeError:
-                            close()
-                except Exception:
-                    self.logger.warning("Failed to clean up failed SSH control master", exc_info=True)
-                control_master.process = None
-                control_master.started = False
-                raise
+                    self.__master_prompt(process, waiting_for_password=True)
+                except pexpect.exceptions.TIMEOUT as error:
+                    self.__log_timeout("password prompt", "ssh", process, start_time)
+                    raise SshcpError("Timed out") from error
+                process.sendline(self.__password)
+
+            # Authentication has no success output. The socket is the ready
+            # signal, but terminal errors must still fail immediately.
+            deadline = time.monotonic() + self.__CONTROL_MASTER_TIMEOUT_SECS
+            while time.monotonic() < deadline:
+                if os.path.exists(master.path):
+                    master.started = True
+                    return True
+                try:
+                    self.__master_prompt(process, waiting_for_password=False)
+                except pexpect.exceptions.TIMEOUT:
+                    pass
+                isalive = getattr(process, "isalive", None)
+                if callable(isalive) and not isalive():
+                    before = self.__decode_spawn_output(getattr(process, "before", b"")).strip()
+                    self.__check_shell_not_found(before)
+                    raise SshcpError(before or "Unknown error")
+                time.sleep(0.05)
+            self.__log_timeout("control master startup", "ssh", process, start_time)
+            if self.__password is not None or self.__decode_spawn_output(process.before).strip():
+                raise SshcpError("Timed out")
+        finally:
+            if not master.started:
+                reaped = self.__close_failed_master(master, process)
+
+        if not reaped or os.path.lexists(master.path):
+            raise SshcpError("Timed out")
+        return False
+
+    def __master_prompt(self, process: Any, *, waiting_for_password: bool) -> None:
+        match = process.expect([
+            r'(?i)password:\s*',
+            pexpect.EOF,
+            'lost connection',
+            'Could not resolve hostname',
+            'Connection refused',
+            'Name or service not known',
+            'No route to host',
+            'Connection timed out',
+            'REMOTE HOST IDENTIFICATION HAS CHANGED',
+            'Permission denied',
+        ], timeout=self.__TIMEOUT_SECS if waiting_for_password else 0)
+        if not waiting_for_password and match == 0:
+            raise SshcpError("Incorrect password")
+        self.__classify_expect_result(
+            "ssh", process, match,
+            eof_error="Incorrect password" if not waiting_for_password and self.__password is not None else "Unknown error",
+            password_error=None if waiting_for_password else "Incorrect password",
+            scp_permission_denied_is_destination_error=False,
+        )
+
+    def __close_failed_master(self, master: _SshcpControlMaster, process: Any) -> bool:
+        try:
+            close = getattr(process, "close", None)
+            if callable(close):
+                try:
+                    close(force=True)
+                except TypeError:
+                    close()
+                probe = getattr(process, "isalive", None)
+                alive = probe() if callable(probe) else None
+                if alive is not True:
+                    master.process = None
+                return alive is False
+        except Exception:
+            self.logger.warning("Failed to clean up failed SSH control master", exc_info=True)
+        return False
 
     def close_generation_control_master(self) -> None:
         control_master = self.__control_master

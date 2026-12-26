@@ -312,6 +312,68 @@ class TestSshcp(unittest.TestCase):
                 self.assertIsNone(control_master.process)
                 mock_spawn_process.reset_mock()
 
+    @patch("ssh.sshcp.sys.platform", "linux")
+    def test_only_a_clean_key_master_timeout_gets_one_new_connection(self):
+        for fault in ("timeout", "residual_socket", "alive", "cleanup", "password", "refused", "prompt"):
+            with self.subTest(fault=fault):
+                client, master = self._control_master(password=_PASSWORD if fault == "password" else None)
+                process = MagicMock()
+                process.expect.return_value = 0
+                process.before = b""
+                process.isalive.return_value = fault == "alive"
+                if fault == "prompt":
+                    process.before = b"Enter passphrase for key:"
+                if fault == "cleanup":
+                    process.close.side_effect = OSError("close failed")
+                if fault == "refused":
+                    process.expect.return_value = 9
+                    process.before = b"Permission denied"
+                    process.isalive.return_value = True
+                spawn = MagicMock(return_value=(process, False))
+                with patch.object(client, "_Sshcp__spawn_process", spawn), \
+                        patch.object(client, "_Sshcp__CONTROL_MASTER_TIMEOUT_SECS", 1 if fault == "refused" else 0), \
+                        patch("ssh.sshcp.os.path.lexists", return_value=fault == "residual_socket"):
+                    with self.assertRaises(SshcpError):
+                        client.start_generation_control_master()
+                    if fault == "timeout":
+                        peer = Sshcp(host=self.host, port=self.port, user=self.user, password=None)
+                        peer.set_generation_control_master(master)
+                        with patch.object(peer, "_Sshcp__spawn_process", spawn), self.assertRaises(SshcpError):
+                            peer.start_generation_control_master()
+                self.assertEqual(2 if fault == "timeout" else 1, spawn.call_count)
+                self.assertEqual(spawn.call_count, process.close.call_count)
+                self.assertFalse(master.started)
+
+    @requires_live_ssh
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="generation masters are Linux-only")
+    def test_control_master_reaps_silent_child_before_live_retry(self):
+        client, master = self._control_master(password=None)
+        start = client._Sshcp__spawn_process
+        silent = []
+
+        def launch(command, args, **options):
+            if not silent:
+                client._Sshcp__CONTROL_MASTER_TIMEOUT_SECS = 0.05
+                silent.append(pexpect.spawn(sys.executable, ["-c", "import time; time.sleep(10)"]))
+                return silent[0], False
+            self.assertFalse(silent[0].isalive())
+            self.assertFalse(os.path.lexists(master.path))
+            client._Sshcp__CONTROL_MASTER_TIMEOUT_SECS = 3
+            return start(command, args, **options)
+
+        try:
+            with patch.object(client, "_Sshcp__spawn_process", side_effect=launch) as spawn:
+                client.start_generation_control_master()
+                client.start_generation_control_master()
+                self.assertEqual(2, spawn.call_count)
+            self.assertTrue(master.started)
+            self.assertEqual(b"ready", client.shell("printf ready").strip())
+        finally:
+            client.close_generation_control_master()
+            for process in silent:
+                process.close(force=True)
+        self.assertFalse(os.path.lexists(master.directory))
+
     def test_generation_control_master_is_linux_only_and_uses_parent_death_preexec(self):
         for platform, expected_control_master in (("linux", True), ("win32", False), ("darwin", False)):
             with self.subTest(platform=platform), \
@@ -899,19 +961,34 @@ class TestSshcp(unittest.TestCase):
             os.chmod(setsid_probe, 0o755)
             os.symlink(shell, os.path.join(path, "sh"))
             command = "printf '%s' \"quoted value\"; exit 7"
-            result = subprocess.run(
-                [shell, "-c", _multiplexed_stream_command(command)],
-                env={"PATH": path},
-                input=b"",
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=False,
-            )
+            # An open input represents a connected client. EOF asks the
+            # watchdog to terminate the command, racing the expected output.
+            reader, writer = os.pipe()
+            with os.fdopen(writer, "wb"), os.fdopen(reader, "rb") as connected:
+                result = subprocess.run(
+                    [shell, "-c", _multiplexed_stream_command(command)],
+                    env={"PATH": path},
+                    stdin=connected,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=3,
+                    check=False,
+                )
             used_setsid = os.path.exists(marker)
 
         self.assertEqual(b"quoted value", result.stdout)
         self.assertEqual(7, result.returncode)
         self.assertTrue(used_setsid)
+
+    def test_multiplexed_stream_wrapper_stops_a_running_command_on_disconnect(self):
+        shell = shutil.which("sh")
+        if not shell or not shutil.which("setsid") or not shutil.which("sleep") or os.name == "nt":
+            self.skipTest("requires POSIX sh, setsid and sleep")
+        command = _multiplexed_stream_command("printf 'ready\\n'; exec sleep 2")
+        with subprocess.Popen([shell, "-c", command], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
+            self.assertEqual(b"ready\n", client.stdout.readline())
+            client.stdin.close()
+            self.assertEqual(128 + signal.SIGTERM, client.wait(timeout=3))
 
     @patch.object(Sshcp, "_Sshcp__spawn_process")
     def test_nonreused_stream_keeps_default_spawn_selection(self, mock_spawn_process):
