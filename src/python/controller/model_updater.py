@@ -87,7 +87,7 @@ from .completion_gate import CompletionGate, CompletionPoll
 from .checkpoint_ownership import CheckpointOwnership, CheckpointScope
 from .scan import ScannerProcess, ScannerResult
 from .scan.authority import ScanToken
-from .scan.dispatch import scan_retired_roots
+from .scan.dispatch import prefer_moved_root, scan_retired_roots
 from .scan.intake import (
     ActiveScanAdmission, adopt_active_scan,
     current_pair_scan_cohort, scan_session_token,
@@ -648,6 +648,8 @@ class ModelUpdater:
         """Commit or cancel exactly one local-root physical move attempt."""
         accumulator = _ensure_progressive_scan_state(self._controller, "local")
         accumulator.finish_root_invalidation(path_pair_id, root_name, token, mutated, completed_at, child_path=child_path)
+        if mutated and completed_at is not None and path_pair_id:
+            prefer_moved_root(getattr(self._controller, "_Controller__local_scan_process", None), path_pair_id, root_name)
         # A private copy can settle directly in dispatch without a native
         # rename worker. Its exact epoch and published receipt own the same
         # scan handoff, but an uncertain mutation must never supply one.

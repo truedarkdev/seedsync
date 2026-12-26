@@ -9,6 +9,14 @@ from contextlib import suppress
 from .scanner_process import ScannerProcess, bind_force_scan, force_scan_with_caller
 
 
+def prefer_moved_root(local: object, pair: str, root: str) -> None:
+    """Visit this root first without changing the coverage or timing of the next scan."""
+    if type(local) is ScannerProcess:
+        # A scheduling hint must never invalidate a successful publication.
+        with suppress(Exception):
+            local.prefer_roots(pair, frozenset((root,)))
+
+
 def scan_retired_roots(local: object, retired: Collection[tuple[str, str | None, str | None]]) -> None:
     """Refresh each affected pair, visiting just-finished roots first."""
     by_pair: dict[str | None, list[str]] = {}

@@ -126,7 +126,8 @@ def test_scoped_child_placement(tmp_path, blocked):
             assert (final / "mixed" / "existing").read_bytes() == b"keep"
 
 @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
-@pytest.mark.parametrize("blocked,prepared", [(".Trash", False), ("ordinary", True), ("mixed/denied", False)])
+@pytest.mark.parametrize("blocked,prepared", [(".Trash", False), ("ordinary", True), ("mixed/denied", False),
+                                              ("blocked-peer", False)])
 def test_mixed_folder_queue_through_private_copy(tmp_path, blocked, prepared):
     with tempfile.TemporaryDirectory(dir="/dev/shm") as output, _controller(tmp_path, Path(output)) as (controller, scan):
         final = Path(output) / "one"
@@ -198,6 +199,24 @@ def test_mixed_folder_queue_through_private_copy(tmp_path, blocked, prepared):
             assert not (stage / relative).exists(), (events[:5], copies.call_count)
             assert hashlib.sha256((final / relative).read_bytes()).digest() == expected
             assert copies.call_count == 1
+            if blocked == "blocked-peer":
+                (final / "a-slow").mkdir()
+                scanner = controller._Controller__local_scan_process
+                progress = controller.scans.evidence().progressive
+                assert progress.has_root_move_invalidation("one", "mixed")
+                with _during_local_scan(scanner, "a-slow"):
+                    for _ in range(4):
+                        controller.process()
+                    current, = controller.get_model_root_updates("one", [key])["records"]
+                    assert not controller.scans.reconciled("one")
+                    assert not progress.has_root_move_invalidation("one", "mixed")
+                    root, session, generation = progress.current_root_scan_source_with_proof("one", "mixed")
+                    assert generation == scanner.generation and session == scanner.session_token
+                    assert controller._Controller__model_builder.has_current_local_root_scan_proof(
+                        key, session, generation, expected_source=root,
+                    )
+                    assert current["state"] == "downloaded"
+                    assert not current["final_move_pending"] and not current["final_move_active"]
             for _ in range(2):
                 scan()
             assert controller._Controller__lftp.queue.call_count == 1
