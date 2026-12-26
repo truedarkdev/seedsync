@@ -2,42 +2,38 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import re
 import stat
 
-from common.lftp_status import MAX_LFTP_PGET_SEGMENTS, LftpPgetStatus
+from common.lftp_status import MAX_LFTP_PGET_SEGMENTS, LftpPgetStatus, parse_lftp_pget_status_bytes
+
+from .checkpoint_replacement import CheckpointReplacement, same_file
 
 
 # PGET 4.9 can reclaim the next worker from the completed base's end,
 # rereading the prefix of that gap or even the entire tail. A completed
 # base at zero has the same coverage and prevents this takeover.
-_COMPLETED = re.compile(rb"size=([0-9]{1,19})\n0\.pos=([1-9][0-9]{0,18})\n0\.limit=\2\n")
+_BASE = re.compile(rb"size=([0-9]{1,19})\n0\.pos=([0-9]{1,19})\n0\.limit=([1-9][0-9]{0,18})\n")
 _GAP = re.compile(rb"([1-9][0-9]{0,2})\.pos=([0-9]{1,19})\n\1\.limit=([0-9]{1,19})\n")
 
 
-def _native_gaps(raw: bytes, offset: int, base: int, status: LftpPgetStatus) -> bool:
+def _native_gaps(raw: bytes, offset: int, base: int) -> list[tuple[int, int]]:
     """Require the exact ordered worker records LFTP can reload, with no empty worker."""
-    missing = 0
+    ranges: list[tuple[int, int]] = []
     for index in range(1, MAX_LFTP_PGET_SEGMENTS):
         gap = _GAP.match(raw, offset)
         if not gap:
-            return False
+            return []
         worker, start, end = map(int, gap.groups())
-        if worker != index or not base <= start < end <= status.total_size:
-            return False
-        missing += end - start
+        if worker != index or not base <= start < end:
+            return []
+        ranges.append((start, end))
         offset, base = gap.end(), end
         if offset == len(raw):
-            return status.total_size - missing == status.covered_size
-    return False
-
-
-def _same(before: os.stat_result, current: os.stat_result) -> bool:
-    return (os.path.samestat(before, current) and before.st_ctime_ns == current.st_ctime_ns
-            and before.st_mtime_ns == current.st_mtime_ns and before.st_size == current.st_size
-            and current.st_nlink == 1 and stat.S_ISREG(current.st_mode))
+            return ranges
+    return []
 
 
 @dataclass(frozen=True, repr=False)
@@ -49,36 +45,63 @@ class ResumeGap:
     original: bytes
     offset: int
     replacement: bytes
+    expansion: CheckpointReplacement | None = None
 
     @classmethod
     def capture(cls, relative: str, checkpoint: str, marker: os.stat_result, payload: os.stat_result,
                 raw: bytes, status: LftpPgetStatus) -> ResumeGap | None:
-        """Only rewrite a completed base on a verified, full-length partial payload."""
+        """Represent each missing range as an independent worker on a verified partial file."""
         if (os.name != "posix" or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "pwrite")
                 or marker.st_nlink != 1 or payload.st_nlink != 1 or payload.st_size != status.total_size
                 or not stat.S_ISREG(marker.st_mode) or not stat.S_ISREG(payload.st_mode)
                 or status.base_only or not checkpoint.endswith(".lftp-pget-status")):
             return None
-        match = _COMPLETED.match(raw)
-        if match is None or int(match[1]) != status.total_size:
+        match = _BASE.match(raw)
+        if match is None or parse_lftp_pget_status_bytes(raw) != status:
             return None
-        if not _native_gaps(raw, match.end(), int(match[2]), status):
+        size, start, end = map(int, match.groups())
+        gaps = _native_gaps(raw, match.end(), end)
+        if not gaps:
+            return None
+        if start < end:
+            # The first range may finish before the next worker establishes
+            # its rate. Preserve it as a worker too, without widening any gap.
+            if len(gaps) + 2 > MAX_LFTP_PGET_SEGMENTS:
+                return None
+            gaps.insert(0, (start, end))
+            workers = "".join(f"{i}.pos={a}\n{i}.limit={b}\n" for i, (a, b) in enumerate(gaps, 1))
+            moved = (f"size={size}\n0.pos=0\n0.limit=0\n" + workers).encode("ascii")
+            if parse_lftp_pget_status_bytes(moved) != status:
+                return None
+            return cls(relative, checkpoint, marker, payload, raw, 0, b"",
+                       CheckpointReplacement.for_map(checkpoint, raw, moved))
+        if match[2] != match[3]:
             return None
         zero = b"0" * len(match[2])
         return cls(relative, checkpoint, marker, payload, raw, match.start(2), zero + b"\n0.limit=" + zero)
 
+    def recover_preparation(self, candidates: set[str]) -> ResumeGap:
+        if self.expansion is not None and self.expansion.path in candidates:
+            pending = self.expansion.recover()
+            if pending is not None:
+                candidates.remove(pending.path)
+                return replace(self, expansion=pending)
+        return self
+
     def prepare(self) -> bool:
-        """Run on the admitted transfer worker. Never replace or truncate a path."""
+        """Run only on the admitted transfer worker. Never write the payload."""
         target = self.checkpoint.removesuffix(".lftp-pget-status")
         try:
             flags = os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW
             fd = os.open(self.checkpoint, flags)
             try:
-                if (not _same(self.marker, os.fstat(fd))
+                if (not same_file(self.marker, os.fstat(fd))
                         or os.pread(fd, len(self.original) + 1, 0) != self.original
-                        or not _same(self.payload, os.lstat(target))
-                        or not _same(self.marker, os.lstat(self.checkpoint))):
+                        or not same_file(self.payload, os.lstat(target))
+                        or not same_file(self.marker, os.lstat(self.checkpoint))):
                     return False
+                if self.expansion is not None:
+                    return self.expansion.publish(self.checkpoint, fd, self.marker, self.payload)
                 # One fixed-width write, position first. A short write can
                 # only widen the reported gap. Refuse that submission.
                 end = self.offset + len(self.replacement)
@@ -86,8 +109,8 @@ class ResumeGap:
                 count = os.pwrite(fd, self.replacement, self.offset)
                 return (count == len(self.replacement)
                         and os.pread(fd, len(expected) + 1, 0) == expected
-                        and _same(os.fstat(fd), os.lstat(self.checkpoint))
-                        and _same(self.payload, os.lstat(target)))
+                        and same_file(os.fstat(fd), os.lstat(self.checkpoint))
+                        and same_file(self.payload, os.lstat(target)))
             finally:
                 os.close(fd)
         except OSError:

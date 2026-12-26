@@ -161,7 +161,7 @@ def verify_folder_stage(stage: str, source: SystemFile, single_stream_temp: bool
     except FileNotFoundError:
         # A committed Queue can precede its first staged write.
         return FolderStageProof(((stage, None),), ())
-    remote = {}
+    remote: dict[str, SystemFile] = {}
     pending = [("", source)]
     while pending:
         parent, node = pending.pop()
@@ -178,6 +178,7 @@ def verify_folder_stage(stage: str, source: SystemFile, single_stream_temp: bool
     retained_bytes: dict[str, int] = {}
     counted_paths: set[str] = set()
     resume_gaps: list[ResumeGap] = []
+    interrupted_maps: set[str] = set()
     entries = {stage: _stage_entry_identity(root)}
     for directory, directories, filenames in os.walk(stage, onerror=propagate, followlinks=False):
         parent = os.path.relpath(directory, stage).replace(os.sep, "/")
@@ -211,6 +212,11 @@ def verify_folder_stage(stage: str, source: SystemFile, single_stream_temp: bool
             if relative not in remote and name.endswith(status_suffix):
                 payload = name[:-len(status_suffix)]
                 if payload not in filename_set:
+                    if name.startswith(".seedsync-resume-"):
+                        # Bind it to a verified map after the walk, independent
+                        # of directory order. Never credit it as payload.
+                        interrupted_maps.add(location)
+                        continue
                     return None
                 relative_payload = prefix + payload
                 remote_payload = remote.get(relative_payload)
@@ -272,6 +278,10 @@ def verify_folder_stage(stage: str, source: SystemFile, single_stream_temp: bool
                         local.st_mtime_ns // 1_000_000_000 != remote_payload.mtime_ns // 1_000_000_000:
                     return None
                 retained_bytes[relative] = remote_payload.size
+    if interrupted_maps:
+        resume_gaps = [gap.recover_preparation(interrupted_maps) for gap in resume_gaps]
+        if interrupted_maps:
+            return None
     return FolderStageProof(tuple(entries.items()), tuple(retained_bytes.items()), frozenset(counted_paths),
                             tuple(resume_gaps))
 

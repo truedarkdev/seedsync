@@ -2782,7 +2782,10 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_saved_folder_restart_preserves_multiple_separated_pget_gaps(self):
         self._resume_pget_ranges(((7, 8), (14, 16)))
 
-    def _resume_pget_ranges(self, gaps):
+    def test_saved_folder_restart_keeps_work_when_the_base_finishes_first(self):
+        self._resume_pget_ranges(((7, 8), (14, 16)), first_missing=128 * 1024)
+
+    def _resume_pget_ranges(self, gaps, first_missing=0):
         from common.lftp_status import parse_lftp_pget_status_bytes
 
         # Leave enough work for an actual checkpoint after the first burst.
@@ -2811,7 +2814,9 @@ class TestControllerMultiPath(unittest.TestCase):
         payload = stage / "part.bin.lftp"
         checkpoint = stage / "part.bin.lftp.lftp-pget-status"
         partial = bytearray(original)
-        saved = f"size={16 * unit}\n0.pos={4 * unit}\n0.limit={4 * unit}\n"
+        first = 4 * unit - first_missing
+        partial[first:4 * unit] = bytes(first_missing)
+        saved = f"size={16 * unit}\n0.pos={first}\n0.limit={4 * unit}\n"
         for index, (start, end) in enumerate(gaps, 1):
             partial[start * unit:end * unit] = bytes((end - start) * unit)
             saved += f"{index}.pos={start * unit}\n{index}.limit={end * unit}\n"
@@ -2845,11 +2850,12 @@ class TestControllerMultiPath(unittest.TestCase):
             self._process_until(finished, "The saved folder did not resume and finish")
         self.assertEqual([(name, True)], [(folder, directory) for folder, directory, _ in sends])
         restored = sends[0][2]
-        expected = (16 - sum(end - start for start, end in gaps)) * unit
+        expected = (16 - sum(end - start for start, end in gaps)) * unit - first_missing
         self.assertTrue(observed, "No native checkpoints after submission")
         self.assertGreaterEqual(min(observed), expected)
-        base = str(4 * unit).encode("ascii")
-        self.assertEqual(saved.encode("ascii").replace(base, b"0" * len(base), 2), restored)
+        if not first_missing:
+            base = str(4 * unit).encode("ascii")
+            self.assertEqual(saved.encode("ascii").replace(base, b"0" * len(base), 2), restored)
         self.assertEqual(expected, parse_lftp_pget_status_bytes(restored).covered_size)
         self.assertEqual(original, target.read_bytes())
 
