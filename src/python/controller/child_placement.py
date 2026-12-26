@@ -603,12 +603,6 @@ class ChildPlacement:
                         and anchor.source_stat.st_dev == os.fstat(anchor.parents[1]).st_dev):
                     if copies is None or scanner is None:
                         return MoveFromStagingResult.DEFERRED
-                    # A partial scan can adopt only one exact rename at a time
-                    # for this root. An ineligible leaf owns no reservation.
-                    if (self.merge is None and isinstance(self.local_scans, _ProgressiveScanAccumulator)
-                            and recovery.has_reserved_child(scope.pair_id, scope.root)
-                            and self.local_scans.completed_pair_token(scope.pair_id) is None):
-                        return MoveFromStagingResult.DEFERRED
                     native_scope = NativeChildScope(scope.pair_id, scope.child)
                     binding = native_scope.bind(self.native.config_path, self.native.remote_path, (*roots, source, final))
                     retirement = binding, anchor.source_stat
@@ -633,6 +627,13 @@ class ChildPlacement:
                 continuation = boundary.native_continuation
                 if continuation is not None and continuation.step is NativeChildPublishStep.PREPARE:
                     assert retirement is not None and native_scope is not None and copies is not None and self.native is not None
+                    # Only a new rename consumes a partial scan's one native
+                    # reservation per root. A verified private copy may already
+                    # own the worker slot that a sibling's rename needs.
+                    if (self.merge is None and isinstance(self.local_scans, _ProgressiveScanAccumulator)
+                            and recovery.has_reserved_child(native_scope.pair_id, scope.root)
+                            and self.local_scans.completed_pair_token(native_scope.pair_id) is None):
+                        return result
                     binding, expected = retirement
                     child = NativeChildPlacement(binding, expected)
                     lane = copies.child_attempt(scope.pair_id, scope.root, self.fence.child_id, native=True,
