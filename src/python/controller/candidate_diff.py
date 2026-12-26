@@ -107,13 +107,12 @@ class CandidateDiff:
         )
         if reason is not None:
             self.moves.deferred(new_file, reason)
-            # A child was placed and the remaining staged bytes are accounted
-            # for. Publish Moving through the normal guarded diff, but never
-            # use this presentation to admit a whole-folder move.
+            # Every byte is accounted for and a child still owns placement.
+            # Publish Moving without admitting a second, whole-folder move.
             if (reason == "completion_authority_missing" and change == ModelDiff.Change.UPDATED
                     and new_file is not None and new_file.is_dir and new_file.final_move_pending
                     and new_file.complete_local_coverage and new_file.state == ModelFile.State.DOWNLOADED
-                    and self.candidate.folders.moving_child(new_file.file_id) is not None):
+                    and self.candidate.folders.moving_child(new_file.file_id, include_copy=True) is not None):
                 return PreparedDiff(floor_disposition, floor_reset, False, moving_only=True)
             return None
         if (self.moves.pending.join is not None and new_file is not None

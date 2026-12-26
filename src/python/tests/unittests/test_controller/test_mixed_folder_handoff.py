@@ -248,7 +248,8 @@ def test_split_folder_keeps_renamed_child_during_active_stage_scan(tmp_path, rem
 
 
 @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
-def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch):
+@pytest.mark.parametrize("last_in_final", [False, True])
+def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch, last_in_final):
     from threading import Event
     from controller import placement_publication
 
@@ -276,7 +277,10 @@ def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch):
         with _denied(final.parent / "unrelated"):
             _queue(owner, scan, key, "series", 12288, 12160)
             shutil.copy2(remote / "copying", stage / "copying")
-            (stage / "last").write_bytes(b"x" * 2048)
+            if last_in_final:
+                shutil.copy2(remote / "last", final / "last")
+            else:
+                (stage / "last").write_bytes(b"x" * 2048)
             try:
                 _retire(owner)
                 scan()
@@ -291,8 +295,11 @@ def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch):
                     owner.process()
                 row = _record(owner, key)
                 assert row["view"]["status"] == "moving"
-                assert not row["complete_local_coverage"]
-                assert all(entry.record()["state"] != "downloaded" for _, _, entry in versions)
+                assert row["complete_local_coverage"] is last_in_final
+                if last_in_final:
+                    assert row["local_size"] == 12288 and row["final_move_pending"]
+                else:
+                    assert all(entry.record()["state"] != "downloaded" for _, _, entry in versions)
                 assert not (final / "copying").exists()
                 root = owner._Controller__model.published_file(key)
                 activity = owner.placement_continuity
@@ -307,7 +314,8 @@ def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch):
                 with monkeypatch.context() as change:
                     change.setattr(activity, "_stopped", lambda path, pair: path == "series/copying")
                     assert not activity.child_active(root)
-                shutil.copy2(remote / "last", stage / "last")
+                if not last_in_final:
+                    shutil.copy2(remote / "last", stage / "last")
             finally:
                 release.set()
             deadline = time.monotonic() + 5
