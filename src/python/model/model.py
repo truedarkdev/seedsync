@@ -256,7 +256,9 @@ class Model:
             published.transferred_size = progress.transferred_size
             published.downloading_speed = progress.downloading_speed
             published.eta = progress.eta
-        if file.state != ModelFile.State.DEFAULT or file.explicitly_stopped:
+        # A queued row can be the provisional overlay of a saved request.
+        # A pre-send retry may remove it before the engine sees the folder.
+        if file.state not in (ModelFile.State.DEFAULT, ModelFile.State.QUEUED) or file.explicitly_stopped:
             self.__remove_startup_folder_queue(file.file_id)
         self.__project_startup_folder_queue(published)
         # One selected, diagnostic-only materialization reference.  Identity

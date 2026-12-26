@@ -155,6 +155,39 @@ def test_saved_folder_queue_projects_only_the_exact_pending_publication():
     assert listener.file_updated.call_args.args[1].state is ModelFile.State.DEFAULT
 
 
+def test_saved_folder_projection_ends_on_stop_or_real_transfer_after_queue():
+    for stopped in (False, True):
+        root = ModelFile("folder", True)
+        root.path_pair_id = "pair"
+        key = root.file_id
+        model = Model([key])
+        model.add_file(root)
+
+        provisional = root.detached_snapshot()
+        provisional.state = ModelFile.State.QUEUED
+        model.update_file(provisional)
+        assert model.has_startup_folder_queue(key)
+        partial = root.detached_snapshot()
+        partial.local_present = True
+        partial.local_size = 24
+        partial.remote_size = 100
+        partial.transferred_size = 0
+        model.update_file(partial)
+        assert model.published_file(key).state == ModelFile.State.QUEUED
+        assert model.published_file(key).transferred_size is None
+
+        current = partial.detached_snapshot()
+        if stopped:
+            current.explicitly_stopped = True
+        else:
+            current.state = ModelFile.State.DOWNLOADING
+        model.update_file(current)
+        assert not model.has_startup_folder_queue(key)
+        assert model.published_file(key).state == current.state
+        model.update_file(partial)
+        assert model.published_file(key).state == ModelFile.State.DEFAULT
+
+
 def test_native_folder_state_replaces_saved_queue_without_reviving_it():
     pending = ModelFile("work", True)
     model = Model([pending.file_id])

@@ -586,6 +586,73 @@ def test_saved_folder_replans_if_local_source_changes_before_engine_handoff(save
     assert engine.queue.call_count == 1
 
 
+@pytest.mark.parametrize("reason", ["SCAN_PENDING", "WORK_LOCK_BUSY", "CHANGED"])
+def test_saved_folder_keeps_its_published_queue_during_a_guarded_retry(saved_pairs, monkeypatch, reason):
+    from threading import Event
+    from controller.queue_admission import QueueStagingAuthority
+    from controller.queue_startup import QueueStartup
+    from model import Model
+
+    owner, (scanner, _) = saved_pairs
+    key = ModelFile.build_file_id("same", "second")
+    persist = owner._Controller__persist
+    model = Model(persist.folder_resume_intents)
+    for root in owner._Controller__model.iter_files():
+        model.add_file(root.detached_snapshot())
+    owner._Controller__model = model
+    model.start_download_snapshots()
+    owner._startup_recovery.finish({"first"})
+    engine = owner._Controller__lftp
+    engine.queue.return_value = True
+    owner.decisions.start()
+    original = QueueStartup.native_current
+    entered, release = Event(), Event()
+
+    def authorize(self, *args):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+            return QueueStagingAuthority[reason]
+        return original(self, *args)
+
+    def state():
+        return model.downloads.scope("second").get(key).record()["state"]
+
+    def drive(until):
+        deadline = time.monotonic() + 3
+        while not until() and time.monotonic() < deadline:
+            owner.runtime_turn.run()
+            time.sleep(.005)
+        assert until()
+
+    monkeypatch.setattr(QueueStartup, "native_current", authorize)
+    wave = SimpleNamespace(drain=SimpleNamespace(local=None, remote=SimpleNamespace(failed=False)))
+    owner._Controller__updater._recover_startup(wave, {"first", "second"}, None, owner._Controller__model_builder)
+    try:
+        assert state() == "queued"
+        drive(entered.is_set)
+        # Expose an actual pending dispatch before its pre-send check returns.
+        owner.runtime_turn.run()
+        assert owner._pending_queue_attempts()[key].startup_folder_recovery
+        assert model.get_file(key).state == ModelFile.State.QUEUED
+        assert state() == "queued" and not engine.queue.called
+    finally:
+        release.set()
+    drive(lambda: key not in owner._pending_queue_attempts())
+    assert not engine.queue.called
+    assert model.has_startup_folder_queue(ModelFile.build_file_id("same", "first"))
+    if reason == "CHANGED":
+        assert state() == "default" and not model.has_startup_folder_queue(key)
+        return
+    assert state() == "queued"
+    assert key in persist.folder_resume_intents
+    scanner.force_scan("second")
+    scanner.run_loop()
+    drive(lambda: engine.queue.called)
+    assert engine.queue.call_count == 1
+    assert state() == "queued"
+
+
 def test_saved_folder_admission_gets_one_turn_before_wide_render(saved_pairs, monkeypatch):
     from threading import Event
     from controller.queue_startup import QueueStartup
