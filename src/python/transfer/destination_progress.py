@@ -69,11 +69,14 @@ class DestinationProgress:
     previous: Measurement | None = None
     pending: Future[Measurement] | None = None
 
-    def folder_sample(self, pool: Executor, path: str, excluded: frozenset[str] = frozenset()) -> Measurement | None:
+    def sample_async(
+            self, pool: Executor, path: str, folder: bool, excluded: frozenset[str] = frozenset(),
+    ) -> Measurement | None:
+        """Consume at most one result and keep at most one read in flight per job."""
         pending = self.pending
         if pending is not None and not pending.done():
             return None
-        self.pending = pool.submit(measure, path, True, excluded)
+        self.pending = pool.submit(measure, path, folder, excluded)
         return pending.result() if pending is not None else None
 
     def counters(self, sample: Measurement | None) -> TransferCounters:

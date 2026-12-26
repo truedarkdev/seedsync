@@ -58,6 +58,7 @@ class _RcloneJob:
     output: TransferOutput = field(default_factory=TransferOutput)
     output_failed: bool = False
     cancel_requested: bool = False
+    publishing: bool = False
     progress: DestinationProgress = field(default_factory=DestinationProgress)
 
     @property
@@ -300,6 +301,8 @@ class RcloneTransferBackend:
                     return True
             for job in list(self.__running_jobs.values()):
                 if self.__job_matches(job, name, path_pair_id, remote_path, local_path):
+                    if job.publishing:
+                        return False  # The rename was already committed to the storage worker.
                     job.cancel_requested = True
                     if job.process is not None and job.process.poll() is None:
                         job.process.terminate()
@@ -312,17 +315,27 @@ class RcloneTransferBackend:
     def poll_transfers(self) -> TransferPoll:
         with self.__lock:
             self.__latest_rows = None
-            self.__reap_finished_jobs()
+            publications = self.__reap_finished_jobs()
+        for job in publications:
+            if self.__launchers is None:
+                self.__publish(job)
+            else:
+                try:
+                    self.__launchers.submit(self.__publish, job)
+                except RuntimeError:
+                    self.__settle_publication(job, False)
+        with self.__lock:
             reserved = self.__reserve_jobs()
         self.__launch(reserved)
         with self.__lock:
             files = [
                 (job.job_id, job.destination_path) for job in self.__running_jobs.values()
-                if job.process is not None and not job.is_dir and not job.cancel_requested
+                if self.__launchers is None and job.process is not None and not job.is_dir
+                and not job.cancel_requested and not job.publishing
             ]
 
-        # A slow stat must not hold up Queue or Stop. Job IDs are never reused
-        # on this backend, so a replacement cannot inherit an old measurement.
+        # Direct users receive an immediate file sample. The controller never
+        # waits for storage, even when a regular file lives on a slow mount.
         samples = {key: measure(path, False) for key, path in files}
         with self.__lock:
             statuses = [self.__build_status(job, TransferStatus.State.QUEUED) for job in self.__pending_jobs]
@@ -330,9 +343,14 @@ class RcloneTransferBackend:
                 if job.process is None:
                     statuses.append(self.__build_status(job, TransferStatus.State.QUEUED))
                     continue
-                sample = None if job.cancel_requested else samples.get(job.job_id)
-                if job.is_dir and not job.cancel_requested:
-                    sample = job.progress.folder_sample(self.__measurements, job.destination_path, job.excluded_paths)
+                sample = None
+                if not job.cancel_requested and not job.publishing:
+                    if job.is_dir or self.__launchers is not None:
+                        sample = job.progress.sample_async(
+                            self.__measurements, job.destination_path, job.is_dir, job.excluded_paths,
+                        )
+                    else:
+                        sample = samples.get(job.job_id)
                 statuses.append(self.__build_status(job, TransferStatus.State.RUNNING, sample))
             # Consume terminal facts only after a complete response exists.
             poll = TransferPoll(statuses, healthy=True, complete=True, exits=tuple(self.__exits))
@@ -364,12 +382,16 @@ class RcloneTransferBackend:
             try:
                 self.__pending_jobs.clear()
                 for job in self.__running_jobs.values():
+                    if job.publishing:
+                        continue
                     job.cancel_requested = True
                     if job.process is not None and job.process.poll() is None:
                         job.process.terminate()
                 # The launch owner must either attach the late process or
                 # relinquish its slot before shutdown can remove the config.
-                self.__changed.wait_for(lambda: all(job.process is not None for job in self.__running_jobs.values()))
+                self.__changed.wait_for(lambda: all(
+                    job.process is not None and not job.publishing for job in self.__running_jobs.values()
+                ))
                 self.__reap_finished_jobs(force=True)
                 self.__exits.clear()
             finally:
@@ -523,6 +545,28 @@ class RcloneTransferBackend:
             return False
         return True
 
+    def __publish(self, job: _RcloneJob) -> None:
+        # The registry still owns the slot. Neither another poll nor Stop may
+        # release it until the filesystem reports the result of this rename.
+        succeeded = False
+        try:
+            os.replace(job.destination_path, job.final_destination_path)
+            succeeded = True
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.__settle_publication(job, succeeded)
+
+    def __settle_publication(self, job: _RcloneJob, succeeded: bool) -> None:
+        with self.__changed:
+            self.__running_jobs.pop(job.job_id)
+            if not succeeded:
+                self.__pending_error = "rclone could not finalize the transfer"
+            self.__exits.append(job.terminal("succeeded" if succeeded else "failed"))
+            self.__changed.notify_all()
+        if self.__wake is not None:
+            self.__wake()
+
     def __finished(self, job: _RcloneJob) -> TransferExit:
         process = job.process
         if process is None:
@@ -534,28 +578,33 @@ class RcloneTransferBackend:
                 self.__pending_error = "rclone could not start the transfer"
                 return job.terminal("failed")
             if process.returncode == 0:
-                if job.destination_path != job.final_destination_path:
-                    os.replace(job.destination_path, job.final_destination_path)
                 return job.terminal("succeeded")
             self.__pending_error = self.__sanitize_error_output(job.output.error())
         except (OSError, ValueError):
             self.__pending_error = "rclone could not finalize the transfer"
         return job.terminal("failed")
 
-    def __reap_finished_jobs(self, force: bool = False) -> None:
+    def __reap_finished_jobs(self, force: bool = False) -> list[_RcloneJob]:
+        publications = []
         for job in tuple(self.__running_jobs.values()):
             process = job.process
-            if process is None:
+            if process is None or job.publishing:
                 continue
             if force and process.poll() is None:
                 process.kill()
                 process.wait()
             if process.poll() is None or (not job.cancel_requested and not job.output_failed and not job.output.finished):
                 continue
-            self.__exits.append(self.__finished(job))
-            self.__running_jobs.pop(job.job_id)
             if job.progress.pending is not None:
                 job.progress.pending.cancel()
+            result = self.__finished(job)
+            if result.outcome == "succeeded" and job.destination_path != job.final_destination_path:
+                job.publishing = True
+                publications.append(job)
+            else:
+                self.__exits.append(result)
+                self.__running_jobs.pop(job.job_id)
+        return publications
 
     def __job_remote_path(self, job: _RcloneJob) -> str:
         return posixpath.join(job.remote_base_dir_path.rstrip("/"), job.name)

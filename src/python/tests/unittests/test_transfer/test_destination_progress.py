@@ -25,9 +25,9 @@ def test_folder_measurements_are_delivered_once_and_never_report_a_partial_walk(
     (tmp_path / "nested" / "part").write_bytes(b"more")
     progress = DestinationProgress()
     with ThreadPoolExecutor(max_workers=1) as pool:
-        assert progress.folder_sample(pool, folder) is None
+        assert progress.sample_async(pool, folder, True) is None
         progress.pending.result(timeout=2)
-        assert progress.folder_sample(pool, folder).size == 8
+        assert progress.sample_async(pool, folder, True).size == 8
 
     read = os.scandir
 

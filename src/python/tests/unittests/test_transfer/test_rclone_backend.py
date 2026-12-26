@@ -191,6 +191,13 @@ class TestRcloneTransferBackend(unittest.TestCase):
                         Path(root, "peer").write_bytes(b"partial")
                         waiting = pool.submit(backend.queue, "waiting", False).result(timeout=1)
                         rows = {r.name: r for r in pool.submit(backend.status).result(timeout=1)}
+                        if background:
+                            # The controller polls without waiting for storage. Observe
+                            # the next result while the other launch is still held.
+                            self.assertIsNone(rows["peer"].total_transfer_state.size_local)
+                            sample = backend._RcloneTransferBackend__running_jobs[peer.id].progress.pending
+                            sample.result(timeout=1)
+                            rows = {r.name: r for r in pool.submit(backend.status).result(timeout=1)}
                         self.assertEqual(7, rows["peer"].total_transfer_state.size_local)
                         self.assertEqual(rows["held"].State.QUEUED, rows["held"].state)
                         self.assertEqual(rows["waiting"].State.QUEUED, rows["waiting"].state)
@@ -360,6 +367,138 @@ class TestRcloneTransferBackend(unittest.TestCase):
                 finally:
                     release.set()
             self.assertEqual(["item"], [r.name for r in backend.status()])
+
+    @patch("transfer.rclone_backend.shutil.which", return_value="rclone")
+    @patch("transfer.rclone_backend.subprocess.Popen", side_effect=_FakePopen)
+    def test_controller_file_measurement_does_not_block_status(self, *_):
+        with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(2) as pool:
+            backend = RcloneTransferBackend("example.test", 22, "user", password=None, use_ssh_key=True)
+            entered, release, launched = Event(), Event(), Event()
+            backend.start_launch_workers(launched.set)
+            backend.num_parallel_jobs = 2
+            backend.set_base_local_dir_path(root)
+            stat = os.stat
+
+            def held(path, **kwargs):
+                if path == os.path.join(root, "slow"):
+                    entered.set()
+                    self.assertTrue(release.wait(5))
+                return stat(path, **kwargs)
+
+            try:
+                first = backend.queue("slow", False)
+                self.assertTrue(launched.wait(2))
+                launched.clear()
+                Path(root, "peer").write_bytes(b"ok")
+                with patch("os.stat", side_effect=held):
+                    poll = pool.submit(backend.poll_transfers)
+                    self.assertTrue(entered.wait(2))
+                    self.assertEqual([first.id], [r.id for r in poll.result(timeout=1).statuses])
+                    peer = backend.queue("peer", False)
+                    self.assertTrue(launched.wait(2))
+                    for _ in range(100):
+                        samples = {r.id: r.total_transfer_state.size_local for r in backend.status()}
+                        if samples.get(peer.id) == 2:
+                            break
+                        release.wait(.01)
+                    self.assertEqual({first.id: None, peer.id: 2}, samples)
+                    self.assertTrue(backend.kill("slow"))
+                    self.assertEqual([peer.id], [r.id for r in backend.status()])
+            finally:
+                release.set()
+                backend.exit()
+
+    @patch("transfer.rclone_backend.shutil.which", return_value="rclone")
+    @patch("transfer.rclone_backend.subprocess.Popen", side_effect=_FakePopen)
+    def test_rename_keeps_ownership_without_blocking_the_controller(self, *_):
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(1) as pool:
+                backend = RcloneTransferBackend("example.test", 22, "user", password=None, use_ssh_key=True)
+                entered, release, wake = Event(), Event(), Event()
+                backend.start_launch_workers(wake.set)
+                backend.num_parallel_jobs = 2
+                backend.use_temp_file = True
+                backend.set_base_local_dir_path(root)
+                source, target = Path(root, "item.lftp"), Path(root, "item")
+                source.write_bytes(b"complete")
+                replace = os.replace
+
+                def held(old, new):
+                    entered.set()
+                    self.assertTrue(release.wait(5))
+                    if fail:
+                        raise PermissionError()
+                    replace(old, new)
+
+                try:
+                    first = backend.queue("item", False)
+                    self.assertTrue(wake.wait(2))
+                    wake.clear()
+                    _FakePopen.instances[-1]._returncode = 0
+                    with patch("transfer.rclone_backend.os.replace", side_effect=held) as publish:
+                        poll = pool.submit(backend.poll_transfers)
+                        self.assertTrue(entered.wait(2))
+                        self.assertEqual([first.id], [r.id for r in poll.result(timeout=1).statuses])
+                        self.assertFalse(backend.kill("item"))
+                        peer = backend.queue("peer", False)
+                        self.assertTrue(wake.wait(2))
+                        wake.clear()
+                        self.assertEqual({first.id, peer.id}, {r.id for r in backend.status()})
+                        self.assertTrue(backend.kill("peer"))
+                        self.assertEqual([(peer, "cancelled")], [(x.identity, x.outcome) for x in backend.poll_transfers().exits])
+                        self.assertFalse(target.exists())
+                        release.set()
+                        self.assertTrue(wake.wait(2))
+                        result = backend.poll_transfers()
+                        self.assertEqual([], result.statuses)
+                        self.assertEqual([(first, "failed" if fail else "succeeded")],
+                                         [(x.identity, x.outcome) for x in result.exits])
+                        self.assertFalse(backend.poll_transfers().exits)
+                        publish.assert_called_once_with(str(source), str(target))
+                        self.assertEqual(b"complete", (source if fail else target).read_bytes())
+                        if fail:
+                            with self.assertRaises(RcloneTransferError):
+                                backend.raise_pending_error()
+                finally:
+                    release.set()
+                    backend.exit()
+
+    @patch("transfer.rclone_backend.shutil.which", return_value="rclone")
+    @patch("transfer.rclone_backend.subprocess.Popen", side_effect=_FakePopen)
+    def test_shutdown_drains_a_committed_rename(self, *_):
+        with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(1) as pool:
+            backend = RcloneTransferBackend("example.test", 22, "user", password=None, use_ssh_key=True)
+            backend.set_base_local_dir_path(root)
+            backend.use_temp_file = True
+            config = Path(backend._RcloneTransferBackend__config_path)
+            entered, release, wake = Event(), Event(), Event()
+            backend.start_launch_workers(wake.set)
+            Path(root, "item.lftp").write_bytes(b"finished")
+            replace = os.replace
+
+            def held(old, new):
+                entered.set()
+                self.assertTrue(release.wait(5))
+                replace(old, new)
+
+            with patch("transfer.rclone_backend.os.replace", side_effect=held):
+                try:
+                    job = backend.queue("item", False)
+                    self.assertTrue(wake.wait(2))
+                    _FakePopen.instances[-1]._returncode = 0
+                    self.assertEqual([job.id], [row.id for row in backend.status()])
+                    self.assertTrue(entered.wait(2))
+                    closing = pool.submit(backend.exit)
+                    condition = backend._RcloneTransferBackend__changed
+                    with condition:
+                        self.assertTrue(condition.wait_for(lambda: backend._RcloneTransferBackend__closing, 1))
+                    self.assertFalse(closing.done())
+                    self.assertTrue(config.exists())
+                finally:
+                    release.set()
+                closing.result(timeout=2)
+                self.assertEqual(b"finished", Path(root, "item").read_bytes())
+                self.assertFalse(config.exists())
 
     def setUp(self):
         _FakePopen.instances = []
