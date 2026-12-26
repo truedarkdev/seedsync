@@ -140,7 +140,11 @@ def test_file_queue_checks_its_own_paths_before_reply_while_peer_scan_is_held(co
                     assert sent == [name] and not release_scan.is_set()
                     if finish_before_poll:
                         assert not running
-                        assert evidence[0] == "awaiting_probe" and evidence[-1] == "verified", evidence
+                        # A concurrent Remote refresh can temporarily withhold
+                        # the source before the scoped Stage probe is eligible.
+                        assert "awaiting_probe" in evidence[:-1], evidence
+                        assert set(evidence[:-1]) <= {"unavailable", "awaiting_probe"}, evidence
+                        assert evidence[-1] == "verified", evidence
                         _scoped_row(app, pair, key)
                     assert final.read_bytes() == source.read_bytes() and not stage.exists()
                 finally:
