@@ -72,6 +72,7 @@ from .live_progress_projection import LiveProgressSources, known_roots
 from .local_library_inventory import LocalInventory, LocalLibraryInventory
 from .local_render_sources import LocalRenderSources, StagePlacementProof, _LocalScanAuthority, _LocalScanScope, normalize_scan_authority
 from .local_scan_sources import LocalRootProof, LocalScanSources, LocalScanToken, SourceBuckets
+from .local_source_trace import record_adoption
 from .mirror_final_credit import MirrorFinalCredit
 from .model_render_trace import ModelRenderTrace
 from .model_row_projection import (
@@ -166,7 +167,6 @@ class ModelBuilder:
     __STOP_RESUME_TRACE_SIGNATURE_CACHE_SIZE = TRACE_SIGNATURE_LIMIT
 
     __QUEUE_EXCLUSION_TRACE_SCHEMA = "fractional_mtime_redownload.queue_exclusion.v2"
-    __LOCAL_SOURCE_ADOPTION_TRACE_SCHEMA = "model_builder.local_source_adoption.v1"
 
     def __init__(self, *, publish_rendered_roots: bool = True):
         self.logger = logging.getLogger("ModelBuilder")
@@ -1420,9 +1420,6 @@ class ModelBuilder:
     def set_local_files(self, local_files: List[SystemFile]) -> None:
         started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_LOCAL_FILES)
         try:
-            trace_enabled = _breadcrumb_effectively_enabled(
-                self.__render_trace.emitter, "scan.root_shape", "info",
-            )
             previous_local_files = self.__local_files_by_pair
             next_local_files = self.__bucket_files(local_files)
             # Invalidate the cache
@@ -1436,7 +1433,6 @@ class ModelBuilder:
                 )
                 self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES,
                     affected_file_ids=changed_checkpoints)
-            if changed and trace_enabled:
                 self.__record_local_source_adoption(
                     previous_local_files,
                     next_local_files,
@@ -1446,117 +1442,11 @@ class ModelBuilder:
         finally:
             finish_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_LOCAL_FILES, started_at)
 
-    @staticmethod
-    def __local_source_root_counts(
-            files_by_id: dict[str, SystemFile],
-    ) -> dict[str, int]:
-        """Count only direct source-map roots, without walking their children."""
-        directory_root_count = sum(1 for source in files_by_id.values() if source.is_dir)
-        return {
-            "root_count": len(files_by_id),
-            "file_root_count": len(files_by_id) - directory_root_count,
-            "directory_root_count": directory_root_count,
-        }
-
-    def __local_source_generation_known(
-            self, files_by_id: dict[str, SystemFile],
-    ) -> bool:
-        """Report whether a committed direct root still has an exact scan proof."""
-        for file_id, source in files_by_id.items():
-            proof = self.__local_root_proof(file_id)
-            if isinstance(proof, tuple) and len(proof) == 3 and \
-                    isinstance(proof[0], str) and type(proof[1]) is int and proof[1] >= 0 and \
-                    proof[2] is source:
-                return True
-        return False
-
     def __record_local_source_adoption(
-            self,
-            current_by_pair: dict[Optional[str], dict[str, SystemFile]],
-            incoming_by_pair: dict[Optional[str], dict[str, SystemFile]],
-            committed_by_pair: dict[Optional[str], dict[str, SystemFile]],
-            stage: str,
+            self, current: SourceBuckets, incoming: SourceBuckets, committed: SourceBuckets, stage: str,
     ) -> None:
-        """Emit one opaque, finite top-level source join per changed pair."""
-        breadcrumb = self.__render_trace.emitter
-        try:
-            if not _breadcrumb_effectively_enabled(breadcrumb, "scan.root_shape", "info"):
-                return
-            path_pair_ids = set(current_by_pair).union(incoming_by_pair).union(committed_by_pair)
-            for path_pair_id in sorted(
-                    path_pair_ids,
-                    key=lambda value: opaque_trace_correlation(value if isinstance(value, str) else ""),
-            ):
-                current_roots = current_by_pair.get(path_pair_id, {})
-                incoming_roots = incoming_by_pair.get(path_pair_id, {})
-                committed_roots = committed_by_pair.get(path_pair_id, {})
-                source_generation_known = self.__local_source_generation_known(committed_roots)
-                if stage == "root_scan_proof_adoption" and not source_generation_known:
-                    continue
-                pair_correlation = opaque_trace_correlation(path_pair_id)
-                details: dict[str, object] = {
-                    "schema": self.__LOCAL_SOURCE_ADOPTION_TRACE_SCHEMA,
-                    "phase": stage,
-                    "path_pair_known": isinstance(path_pair_id, str),
-                    "path_pair_correlation": pair_correlation,
-                    "source_generation_known": source_generation_known,
-                }
-                for prefix, roots in (
-                        ("current", current_roots),
-                        ("incoming", incoming_roots),
-                        ("committed", committed_roots),
-                ):
-                    details.update({
-                        prefix + "_" + name: count
-                        for name, count in self.__local_source_root_counts(roots).items()
-                    })
-                selected_root_id = self.__archive_trace.selector
-                if isinstance(selected_root_id, str) and selected_root_id:
-                    details["selected_root_ref"] = opaque_trace_correlation(selected_root_id)
-                    selected_roots: dict[str, Optional[SystemFile]] = {}
-                    for prefix, roots in (
-                            ("current", current_roots),
-                            ("incoming", incoming_roots),
-                            ("committed", committed_roots),
-                    ):
-                        selected_root = roots.get(selected_root_id)
-                        selected_roots[prefix] = selected_root
-                        size = getattr(selected_root, "size", None)
-                        details["selected_" + prefix + "_present"] = selected_root is not None
-                        details["selected_" + prefix + "_size"] = size \
-                            if type(size) is int and size >= 0 else None
-                    for left, right in (("current", "incoming"), ("current", "committed"),
-                                        ("incoming", "committed")):
-                        left_root = selected_roots[left]
-                        right_root = selected_roots[right]
-                        details["selected_" + left + "_same_" + right] = \
-                            (left_root is right_root) if left_root is not None and right_root is not None else None
-                signature = json.dumps(details, sort_keys=True, separators=(",", ":"))
-                signature_key = ("local-source-adoption:" + pair_correlation, stage)
-                if self.__render_trace.signatures.get(signature_key) == "retained:" + signature:
-                    self.__render_trace.signatures.move_to_end(signature_key)
-                    continue
-                if breadcrumb is None:
-                    continue
-                recorder = getattr(breadcrumb, "record", None)
-                if not callable(recorder):
-                    continue
-                outcome = recorder(
-                    "model_builder",
-                    "local_source_adoption",
-                    details,
-                    stage="model_builder_local_source_" + stage,
-                    event_type="diagnostic",
-                    category="scan.root_shape",
-                    level="info",
-                    corr_id=pair_correlation,
-                    trace_scope="aggregate",
-                    _coalesce_key=opaque_trace_correlation(signature),
-                )
-                self.__render_trace._remember_signature(signature_key, signature, outcome == "retained")
-        except Exception:
-            # Source-adoption diagnostics cannot change committed source state.
-            return
+        record_adoption(self.__render_trace, stage, current, incoming, committed,
+                        proof=self.__local_root_proof, selected=self.__archive_trace.selector)
 
     def set_remote_files(self, remote_files: List[SystemFile]) -> None:
         started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_REMOTE_FILES)

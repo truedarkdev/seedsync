@@ -13031,12 +13031,9 @@ class TestModelBuilder(unittest.TestCase):
         self.assertLess(len(json.dumps(entry)), 4096)
 
         # An identical setter call is not another semantic source adoption.
-        with patch.object(
-                self.model_builder,
-                "_ModelBuilder__local_source_root_counts",
-                side_effect=AssertionError("unchanged adoption performed count work"),
-        ):
+        with patch("controller.local_source_trace._describe_roots") as describe:
             self.model_builder.set_local_files([directory_root, file_root])
+        describe.assert_not_called()
         entries = [
             entry for entry in self.__trace_entries(collector, include_root_decisions=True)
             if entry["message"] == "local_source_adoption"
@@ -13257,14 +13254,11 @@ class TestModelBuilder(unittest.TestCase):
         self.assertEqual(1, details["incoming_directory_root_count"])
         self.assertEqual(1, details["committed_directory_root_count"])
 
-        with patch.object(
-                builder,
-                "_ModelBuilder__local_source_root_counts",
-                side_effect=AssertionError("unchanged pair adoption performed count work"),
-        ):
+        with patch("controller.local_source_trace._describe_roots") as describe:
             builder.replace_completed_pair_sources_for_full_rebuild(
                 "private-pair", [replacement_root], [], set(),
             )
+        describe.assert_not_called()
 
     @unittest.skipIf(os.name == "nt", "Windows durable file acknowledgement is buffered/unverified")
     def test_local_source_adoption_trace_is_durable_and_finite(self):
@@ -13559,12 +13553,9 @@ class TestModelBuilder(unittest.TestCase):
 
         self.model_builder.set_stop_resume_trace_breadcrumb(DisabledEmitter())
         root = SystemFile("root", 4, True)
-        with patch.object(
-                self.model_builder,
-                "_ModelBuilder__local_source_root_counts",
-                side_effect=AssertionError("disabled source count work ran"),
-        ):
+        with patch("controller.local_source_trace._describe_roots") as describe:
             self.model_builder.set_local_files([root])
+        describe.assert_not_called()
 
         self.assertEqual(1, len(self.model_builder.local_source_roots_snapshot()))
 
