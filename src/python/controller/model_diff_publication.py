@@ -77,7 +77,11 @@ class CompletionDiffProbe:
 
     def capture(self, diff: ModelDiff, old: ModelFile | None, new: ModelFile | None) -> _BeforeDiff | None:
         if (diff.change != ModelDiff.Change.UPDATED or not isinstance(new, ModelFile)
-                or new.parent is not None or new.state != ModelFile.State.DEFAULT
+                or new.parent is not None
+                or (new.state != ModelFile.State.DEFAULT and not (
+                    new.is_dir and new.state == ModelFile.State.DOWNLOADING
+                    and old is not None and old.final_move_active
+                ))
                 or (new.complete_local_coverage is not False and not self._pending.contains_entry(
                     (new.name, new.path_pair_id, new.path_pair_name),
                 ))):

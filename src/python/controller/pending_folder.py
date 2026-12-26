@@ -49,6 +49,15 @@ class FolderHandoffs:
             origin == "final" and prior_final is not None and prior_final(*waiting[2]) is True
         )
 
+    def retains_move(self, previous: ModelFile, current: ModelFile) -> bool:
+        """Keep the last move visible only during this job's bounded scan handoff."""
+        return (current.file_id in self._waiting and previous.final_move_active
+                and previous.state == current.state == ModelFile.State.DOWNLOADING
+                and not (current.current_child_active or current.is_stoppable or previous.is_stoppable)
+                and current.downloading_speed is None and current.eta is None
+                and type(previous.local_size) is int and type(current.local_size) is int
+                and 0 < previous.local_size <= current.local_size)
+
     def retire(self, file_id: str, name: str, pair: str | None, job: object, scanner: object) -> None:
         identity = completion_job_identity(job)
         if identity is None or identity[1] not in {kind.value for kind in FOLDER_KINDS}:

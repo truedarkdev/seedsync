@@ -209,11 +209,13 @@ class CandidateDiff:
             "remote_scan_final_relevant": self.candidate.scan_wave.intake.remote.final,
             "joint_reconciliation_final": self.candidate.scan_wave.result.plan.final,
         }
-        if file.is_dir and old is not None and file.state == ModelFile.State.DEFAULT:
+        if file.is_dir and old is not None and (file.state == ModelFile.State.DEFAULT or old.final_move_active):
             key = file.file_id
             local = self.candidate.source_roots(file)[1]
             details["folder_handoff"] = {
                 "accepted_scan_wait": key in self.pending.folders,
+                "active_poll": key in self.candidate.evidence.poll.active,
+                "remote_touched": (file.path_pair_id, file.name) in self.candidate.scan_wave.result.remote_touched,
                 "retired_job_known": key in self.candidate.transfer.retired.identities,
                 "staged_partial": key in self.moves.staged_partial,
                 "recovering": key in self.moves.recovering,

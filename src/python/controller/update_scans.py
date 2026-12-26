@@ -136,6 +136,9 @@ class FolderPublication:
             # copy checks its own source object and lifecycle before reporting.
             file.final_move_active = self._preparing_copy(file)
             return
+        if previous.final_move_active and self.controller._pending_completions.folders.retains_move(previous, file) is True:
+            file.final_move_active = True
+            return
         settling = (getattr(getattr(self.controller, "placement_continuity", None), "child_active", None)
                     or getattr(self.controller, "_has_current_native_child_settlement", None))
         if callable(settling):

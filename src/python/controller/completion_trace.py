@@ -104,7 +104,23 @@ class CompletionTrace:
             publication_decision: dict[str, object], details: dict[str, object],
             poll_correlation: Optional[str] = None,
     ) -> None:
-        """Record an incomplete root returning to DEFAULT in the published Model."""
+        """Observe only published state changes, independently of placement authority."""
+        if (isinstance(published_before, ModelFile) and published_before.final_move_active
+                and isinstance(published_after, ModelFile) and published_after.is_dir and published_after.parent is None
+                and not published_after.final_move_active and not published_after.final_move_pending
+                and self.state_name(published_after) == "downloading"):
+            self.record(
+                published_after.file_id, "completion_folder_move_interrupted",
+                {
+                    "schema": "completion_folder_move_interrupted.v1",
+                    "publication_decision": publication_decision,
+                    "stoppable": published_after.is_stoppable,
+                    "child_active": published_after.current_child_active,
+                    **details,
+                },
+                poll_correlation=poll_correlation,
+                level="warning" if not published_after.is_stoppable else "info",
+            )
         if self.state_name(published_before) != "downloading" or \
                 self.state_name(published_after) != "default" or \
                 not isinstance(published_after, ModelFile) or published_after.parent is not None:

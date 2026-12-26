@@ -17206,7 +17206,7 @@ class TestModelUpdater(unittest.TestCase):
         owner.path_pair_id = "selected"
         owner.total_transfer_state = LftpJobStatus.TransferState(9, 10, 90, 100, 0)
         controller._Controller__lftp.last_status_poll_healthy = True
-        controller._Controller__lftp.status.side_effect = [[owner], [], []]
+        controller._Controller__lftp.status.side_effect = [[owner], [], [], []]
         updater = ModelUpdater(controller)
         with tempfile.TemporaryDirectory() as directory:
             stage = Path(directory) / "pending.bin"
@@ -17229,13 +17229,72 @@ class TestModelUpdater(unittest.TestCase):
             self.assertIsNone(published.downloading_speed)
             controller._Controller__move_from_staging.assert_not_called()
 
+            # The first child starts moving while the same retired job
+            # awaits a successor scan. A rebuild can still see the old
+            # Stage count, but there is no new download owner.
+            live.publish_child_move(file_id)
+            self.assertTrue(live.published_file(file_id).final_move_active)
+            builder.request_rebuild()
+            updater.update()
+            self.assertTrue(live.published_file(file_id).final_move_active)
+            self.assertFalse(live.published_file(file_id).complete_local_coverage)
+            controller._Controller__move_from_staging.assert_not_called()
+
             # Even without a new scan or changed counters, expiration must
             # publish the ordinary idle partial state again.
             with patch("controller.pending_folder.monotonic", return_value=float("inf")):
                 updater.update()
             self.assertNotIn(file_id, controller._pending_completions.folders)
+            self.assertFalse(live.published_file(file_id).final_move_active)
             self.assertEqual(live.get_file(file_id).state, ModelFile.State.DEFAULT)
             controller._Controller__move_from_staging.assert_not_called()
+
+    def test_live_job_taking_over_a_move_reports_only_the_published_transition(self):
+        for mode in ("enabled", "disabled", "failed"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as path:
+                controller = self._make_v092_pending_completion_controller(
+                    directory_root=True, complete=False, path_pair_id="selected",
+                )
+                key = ModelFile.build_file_id("pending.bin", "selected")
+                builder = controller._Controller__model_builder
+                remote = SystemFile("pending.bin", 10, True)
+                remote.add_child(SystemFile("leaf", 10))
+                local = SystemFile("pending.bin", 7, True, is_staging=True)
+                local.add_child(SystemFile("leaf", 7, is_staging=True))
+                local.path_pair_id = remote.path_pair_id = "selected"
+                builder.set_remote_files([remote])
+                builder.set_local_files([local])
+                builder.set_lftp_statuses([])
+                live = controller._Controller__model = builder.build_model()
+                live.publish_child_move(key)
+                self.assertTrue(live.published_file(key).final_move_active)
+                status = LftpJobStatus(2, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "pending.bin", "")
+                status.path_pair_id = "selected"
+                status.total_transfer_state = LftpJobStatus.TransferState(8, 10, 80, 10, 1)
+                controller._Controller__lftp.status.return_value = [status]
+                controller._Controller__lftp.last_status_poll_healthy = True
+                controller._Controller__model_builder.request_rebuild()
+                trace = BreadcrumbTraceCollector(lambda: mode != "disabled", durable_enabled=True, durable_path=path)
+                controller._Controller__context.breadcrumb_trace = trace
+                try:
+                    with patch("controller.candidate_diff.CandidateDiff.details", side_effect=ValueError) \
+                            if mode == "failed" else nullcontext():
+                        ModelUpdater(controller).update()
+                    row = live.published_file(key)
+                    self.assertEqual(row.state, ModelFile.State.DOWNLOADING)
+                    self.assertFalse(row.final_move_active)
+                    self.assertTrue(row.is_stoppable)
+                    if mode == "enabled":
+                        self.assertTrue(trace.flush_durable(2.0))
+                finally:
+                    trace.close()
+                if mode == "enabled":
+                    lines = (Path(path) / "breadcrumbs.jsonl").read_text(encoding="utf-8").splitlines()
+                    event, = [json.loads(line) for line in lines if "completion_folder_move_interrupted" in line]
+                    self.assertNotIn("pending.bin", json.dumps(event))
+                    self.assertTrue(event["details"]["folder_handoff"]["active_poll"])
+                    decision = event["details"]["publication_decision"]
+                    self.assertGreater(decision["published_after_version"], decision["published_before_version"])
 
     def test_folder_handoff_observation_is_optional_and_sanitized(self):
         for mode in ("enabled", "disabled", "failed"):

@@ -82,6 +82,30 @@ def test_handoff_only_waits_for_the_retired_scope(kind, release, monkeypatch):
     assert not folders.reconcile(scanner.session_token, 6, scans, adopted)
 
 
+def test_placement_wait_does_not_override_a_live_transfer_or_reset():
+    handoffs = FolderHandoffs()
+    before = ModelFile("folder", True)
+    before.path_pair_id = "selected"
+    before.state = ModelFile.State.DOWNLOADING
+    before.final_move_active = True
+    before.local_size = 70
+    current = before.detached_snapshot()
+    current.final_move_active = False
+    current.local_size = 80
+    assert not handoffs.retains_move(before, current)
+    handoffs.retire(before.file_id, before.name, "selected", (7, "mirror"),
+                    Mock(session_token="run", generation=4))
+    assert handoffs.retains_move(before, current)
+    for field, value in (("current_child_active", True), ("is_stoppable", True),
+                         ("downloading_speed", 10), ("eta", 5), ("local_size", 60),
+                         ("state", ModelFile.State.QUEUED)):
+        changed = current.detached_snapshot()
+        setattr(changed, field, value)
+        assert not handoffs.retains_move(before, changed)
+    handoffs.discard(before.file_id)
+    assert not handoffs.retains_move(before, current)
+
+
 def test_scan_receipt_cannot_end_activity_while_builder_still_has_the_prior_root():
     from controller.model_builder import ModelBuilder
     from system import SystemFile

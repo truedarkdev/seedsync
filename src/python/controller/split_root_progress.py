@@ -209,6 +209,11 @@ def project_transfer(
         return transfer
 
     final = verified_final if verified_final is not None else portable_final_inventory(remote, local).byte_count
+    if (received and not verified and not resumed_bytes and prior is not None
+            and prior.size_local is not None and prior.subset_size_local is not None):
+        # The job counts every leaf it moves out of Stage. A new Final
+        # observation cannot increase the job's pre-existing scan credit.
+        final = min(final, max(0, prior.size_local - prior.subset_size_local))
     limit = split_root_stage_checkpoint_limit(
         raw.size_local, prior, previous_observed=previous is not None, final_bytes=final,
     )

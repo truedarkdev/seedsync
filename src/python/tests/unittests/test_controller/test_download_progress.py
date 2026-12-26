@@ -725,6 +725,39 @@ def test_resumed_folder_does_not_count_a_placed_child_twice(reported_total, excl
             assert record["download_progress"] == (450 + excluded) // 10
 
 
+@pytest.mark.parametrize("reported_total", [800, 1000])
+@pytest.mark.parametrize("prior_bytes", [0, 100])
+def test_running_folder_does_not_count_a_newly_placed_child_as_excluded(reported_total, prior_bytes):
+    builder = ModelBuilder()
+    folder = source(folder=True)
+    folder.add_child(SystemFile("ready", 300, mtime_ns=1))
+    folder.add_child(SystemFile("partial", 700 - prior_bytes, mtime_ns=2))
+    if prior_bytes:
+        folder.add_child(SystemFile("prior", prior_bytes, mtime_ns=3))
+    builder.set_remote_files([folder])
+    for received, moved in ((320, False), (380, True), (420, None), (460, True)):
+        # The active scan sees Stage only. A complete scan can also see
+        # the same job's first leaf in Final while the second is running.
+        local = SystemFile("item", received + prior_bytes - (300 if moved is None else 0), True)
+        local.path_pair_id = "one"
+        if prior_bytes:
+            local.add_child(SystemFile("prior", prior_bytes, mtime_ns=3))
+        if moved is not None:
+            local.add_child(SystemFile("ready", 300, mtime_ns=1, is_staging=not moved))
+        local.add_child(SystemFile("partial", received - 300, is_staging=True))
+        builder.set_local_files([local])
+        job = report(received, total=reported_total, folder=True)
+        builder.set_lftp_statuses([job])
+        for record, visible in records(builder):
+            assert visible == "downloading"
+            assert record["transferred_size"] == record["view"]["transferred"] == received + prior_bytes
+            assert record["download_progress"] == (received + prior_bytes) // 10
+            assert not record["complete_local_coverage"]
+        builder.set_lftp_statuses([report(received + 1, total=reported_total, folder=True)])
+        counters = builder.build_read_only_lftp_root_counter_overlays({job.file_id})
+        assert counters[job.file_id].transferred_size == received + 1 + prior_bytes
+
+
 def test_mixed_folder_only_adds_completed_files_outside_the_live_counter():
     builder = ModelBuilder()
     folder = item_folder()
