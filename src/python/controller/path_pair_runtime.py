@@ -20,9 +20,9 @@ from model.transfer import TransferKind, TransferStatus
 from .errors import ControllerError
 from .scan import (
     ActiveScanner, IScanner, LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner, MultiPathRemoteScanner,
-    RemoteScanLease, RemoteScanner, ScannerProcess,
+    RemoteScanLease, RemoteScanner,
 )
-from .scan.scanner_process import force_scan_with_caller
+from .scan.scanner_process import ScannerProcess, force_scan_with_caller, has_started_worker
 from .startup_config import require_runtime_bool, require_runtime_int, require_runtime_path
 
 if TYPE_CHECKING:
@@ -415,7 +415,7 @@ class RetiredPathPairScanners:
             if scanner.terminate_sent:
                 continue
             try:
-                if scanner.process.pid is not None:
+                if has_started_worker(scanner.process):
                     scanner.process.terminate()
                 scanner.terminate_sent = True
             except Exception:

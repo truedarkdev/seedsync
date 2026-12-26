@@ -12,13 +12,14 @@ from typing import TYPE_CHECKING, Callable, Protocol
 from lftp import LftpError
 from transfer import RcloneTransferError
 from .errors import ControllerError
+from .scan.scanner_process import ScannerProcess, has_started_worker
 
 if TYPE_CHECKING:
-    from common import AppProcess, Config, MultiprocessingLogger
+    from common import Config, MultiprocessingLogger
+    from common.app_process import AppProcess
     from .lftp_operation_owner import LftpOperationOwner
     from .observed_lock import ControllerLockMonitor
     from .path_pair_runtime import PathPairRuntime, RetiredPathPairScanners
-    from .scan import ScannerProcess
 
 
 class _Worker(Protocol):
@@ -230,7 +231,7 @@ class ProcessShutdown:
              terminate: bool = True, close_queues: bool = True) -> bool:
         if process is None:
             return True
-        if process.pid is not None:
+        if has_started_worker(process):
             if terminate:
                 self.attempt(f"{label} terminate", process.terminate)
             self.attempt(f"{label} join", process.join, self.timeout)
@@ -250,7 +251,7 @@ class ProcessShutdown:
         """Signal every producer before a join can block. Only the active one owns the active scanner."""
         workers = (("active scan process", active), ("local scan process", local), ("remote scan process", remote))
         for label, worker in workers:
-            if worker is not None and worker.pid is not None:
+            if worker is not None and has_started_worker(worker):
                 self.attempt(f"{label} terminate", worker.terminate)
         stopped = [self.stop(label, worker, terminate=False) for label, worker in workers]
         return stopped[0]

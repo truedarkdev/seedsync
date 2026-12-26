@@ -20,6 +20,35 @@ def test_unconfirmed_worker_retains_queues_without_blocking_its_peers(error):
         process.close_queues.assert_called_once_with()
 
 
+def test_inline_scanner_keeps_queues_until_its_directory_reader_exits(tmp_path):
+    from threading import Event
+
+    from controller.scan import LocalScanner, ScannerProcess
+
+    scanner = ScannerProcess(LocalScanner(str(tmp_path), False), 0, False)
+    shutdown = ProcessShutdown(Mock(), timeout=0.01)
+    readers = scanner._ScannerProcess__readers
+    release = Event()
+    try:
+        # A caller driving run_loop directly has no coordinator thread.
+        assert readers.start(("one", "selected"), lambda: release.wait(5))
+        assert scanner.pid is None and scanner.is_alive()
+        original = scanner._ScannerProcess__queue
+        assert original is not None
+        shutdown.scanners(None, scanner, None)
+        assert not readers.start(("one", "later"), lambda: None)
+        assert scanner._ScannerProcess__queue is original
+        release.set()
+        scanner.join(1)
+        assert not scanner.is_alive()
+        assert shutdown.stop("local", scanner)
+        assert scanner._ScannerProcess__queue is None
+    finally:
+        release.set()
+        scanner.join(1)
+        scanner.close_queues()
+
+
 def test_transfer_drain_reaches_native_exit_even_when_pending_settlement_raises():
     logger, owner, backend = Mock(), Mock(), Mock()
     event_order = []

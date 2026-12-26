@@ -15,7 +15,7 @@ import uuid
 from multiprocessing.queues import Queue as MPQueue
 from multiprocessing.synchronize import Event as EventType
 
-from common.app_process import ExceptionWrapper
+from common.app_process import AppProcess, ExceptionWrapper
 from common.breadcrumb_trace import (
     breadcrumb_effectively_enabled as _breadcrumb_effectively_enabled,
     opaque_trace_correlation,
@@ -38,6 +38,11 @@ from .producer_trace import (
 # Compatibility names for existing diagnostic readers.
 _build_root_shape_details = build_root_shape_details
 _record_root_shape_breadcrumb = record_root_shape_breadcrumb
+
+
+def has_started_worker(process: "AppProcess | ScannerProcess") -> bool:
+    """An inline scanner can own live directory readers without a coordinator ID."""
+    return process.pid is not None or (isinstance(process, ScannerProcess) and process.is_alive())
 
 
 def bind_force_scan(process: object, *, caller: str) -> Callable[..., None]:
