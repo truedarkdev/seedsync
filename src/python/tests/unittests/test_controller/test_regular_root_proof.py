@@ -1,5 +1,6 @@
 """Regular-root completion proof through the real progressive scanner path."""
 from datetime import datetime, timedelta
+from functools import partial
 import os
 import queue
 import threading
@@ -12,6 +13,7 @@ from controller import Controller
 from controller.pending_completion import PendingCompletions
 from controller.model_updater import ModelUpdater, _PendingCompletionPublication
 from controller.scan import MultiPathActiveScanner, ScannerResult
+from controller.scan import execution
 from controller.scan.local_scanner import LocalScanner
 from controller.scan.scanner_process import ScannerProcess
 from lftp import LftpJobStatus
@@ -208,10 +210,21 @@ def test_regular_root_moves_while_unrelated_sibling_is_scanning(tmp_path):
                            path_pair_id=pair, path_pair_name=pair)
     process = ScannerProcess(scanner, interval_in_ms=60000, verbose=False)
     controller._Controller__local_scan_process = process
+    # Keep real reader barriers and proof admission, but advance the three
+    # timestamps at those barriers instead of depending on wall-clock ticks.
+    started = datetime.now()
+    clock = Mock()
+    clock.now.return_value = started
     try:
-        with patch.object(SystemScanner, 'scan_single_if_present', block_sibling):
+        with (
+            patch.object(SystemScanner, 'scan_single_if_present', block_sibling),
+            patch.object(execution, '_ScanRun', partial(execution._ScanRun, started=started)),
+            patch('controller.scan.local_scanner.datetime', clock),
+            patch('controller.pending_completion_floor.datetime', clock),
+        ):
             process.start()
             assert entered.get(timeout=10) == 'early'
+            clock.now.return_value += timedelta(microseconds=1)
             ModelUpdater(controller)._handle_lftp_completion_detection(
                 [], True, retired_job_identities={file_id: identity},
                 lftp_status_poll_authoritative=True, lftp_status_snapshot_fresh=True,
@@ -219,6 +232,8 @@ def test_regular_root_moves_while_unrelated_sibling_is_scanning(tmp_path):
             )
             publication = completion_progress_field(controller, 'publications')[file_id]
             assert publication.job_identity == identity and isinstance(publication.retired_at, datetime)
+            assert publication.retired_at == clock.now.return_value
+            clock.now.return_value += timedelta(microseconds=1)
             release_early.set()
             assert entered.get(timeout=10) == 'late'
             ModelUpdater(controller).update()
@@ -229,6 +244,7 @@ def test_regular_root_moves_while_unrelated_sibling_is_scanning(tmp_path):
                 pair, 'pending.bin', process.session_token, process.generation)
             scan_started = accumulator.current_root_scan_source_started_at(
                 pair, 'pending.bin', process.session_token, process.generation)
+            assert (scan_started, observed_at) == (started, clock.now.return_value)
             assert scan_started < publication.retired_at < observed_at
             assert pair not in controller._Controller__reconciled_local_path_pair_ids
     finally:
