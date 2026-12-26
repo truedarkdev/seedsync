@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, TypeGuard
 
 from lftp import Lftp
-from model.transfer import TransferPoll
+from model.transfer import TransferPoll, TransferStatus
 
 if TYPE_CHECKING:
     from .rclone_backend import RcloneTransferBackend
@@ -18,6 +18,12 @@ def requires_census(backend: object) -> TypeGuard[Lftp]:
 
 def uses_serial_worker(backend: object) -> bool:
     return requires_census(backend) or getattr(backend, "backend_name", None) == "lftp"
+
+
+def only_reserved_launches(backend: object, rows: list[TransferStatus]) -> bool:
+    """Only an engine with an atomic reservation check can vouch for a queued peer."""
+    check = getattr(type(backend), "only_launches", None)
+    return callable(check) and check(backend, rows) is True
 
 
 def uses_checkpoint_files(backend: object) -> bool:

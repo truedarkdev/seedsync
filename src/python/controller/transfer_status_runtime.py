@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from common.status import TransferIssue
 from model.transfer import TransferStatus
+from transfer.observation import only_reserved_launches
 
 from .lftp_operation_owner import LftpOperationOwner, poll_lftp_status
 from .lftp_status_intake import LftpStatusState, StatusReceipt
@@ -59,6 +60,16 @@ class TransferStatusRuntime:
     ) -> None:
         self._transport, self._state, self._diagnostics = transport, status, diagnostics
         self._publication, self._listeners = publication, listeners
+        self._direct_receipt: StatusReceipt | None = None
+
+    def current_launches(self, rows: list[TransferStatus]) -> bool:
+        backend, state = self._transport.backend(), self._state()
+        receipt = self._direct_receipt
+        return (receipt is not None
+                and receipt is state.latest and receipt is state.origin(self._publication.epoch())
+                and receipt.statuses is rows and receipt.complete and not receipt.unobserved
+                and state.healthy_lease == (state.expires_at, receipt.epoch)
+                and only_reserved_launches(backend, rows))
 
     def take_lftp_status_poll_correlation(self) -> str | None:
         return self._diagnostics.trace().take()
@@ -95,6 +106,7 @@ class TransferStatusRuntime:
                 return self._harvest(owner, state, trace)
 
         state.begin_poll(asynchronous=asynchronous)
+        self._direct_receipt = None
         backend = self._transport.backend()
         try:
             correlation, command_correlation, observe = trace.begin(self._diagnostics.context(), backend)
@@ -117,6 +129,8 @@ class TransferStatusRuntime:
             return None
         state.latest = StatusReceipt(result.statuses, epoch, correlation,
                                      complete=result.complete, exits=result.exits if result.complete and result.healthy else ())
+        if result.healthy and result.complete:
+            self._direct_receipt = state.latest
         return self._publish(result.statuses, result.healthy, correlation)
 
     def _harvest(

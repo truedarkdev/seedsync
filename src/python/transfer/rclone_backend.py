@@ -100,6 +100,7 @@ class RcloneTransferBackend:
         self.__measurements = ThreadPoolExecutor(thread_name_prefix="rclone-progress")
         self.__pending_error: Optional[str] = None
         self.__exits: list[TransferExit] = []
+        self.__latest_rows: list[TransferStatus] | None = None
         self.__temp_dir_obj = tempfile.TemporaryDirectory(prefix="seedsync-rclone-")
         self.__config_path = os.path.join(self.__temp_dir_obj.name, "rclone.conf")
         self.logger = logging.getLogger("RcloneTransferBackend")
@@ -310,6 +311,7 @@ class RcloneTransferBackend:
 
     def poll_transfers(self) -> TransferPoll:
         with self.__lock:
+            self.__latest_rows = None
             self.__reap_finished_jobs()
             reserved = self.__reserve_jobs()
         self.__launch(reserved)
@@ -335,7 +337,25 @@ class RcloneTransferBackend:
             # Consume terminal facts only after a complete response exists.
             poll = TransferPoll(statuses, healthy=True, complete=True, exits=tuple(self.__exits))
             self.__exits.clear()
+            self.__latest_rows = statuses
             return poll
+
+    def only_launches(self, rows: list[TransferStatus]) -> bool:
+        """Recheck the last atomic poll against the actual, still-reserved launches."""
+        if not rows or not self.__lock.acquire(blocking=False):
+            return False
+        try:
+            if (self.__latest_rows is not rows or self.__closing or self.__stopping or self.__pending_jobs
+                    or self.__exits or len(rows) != len(self.__running_jobs)):
+                return False
+            return all(
+                job.process is None and not job.cancel_requested and row.state is TransferStatus.State.QUEUED
+                and (row.id, row.type, row.path_pair_id, row.name, row.remote_path, row.local_path)
+                == (job.job_id, job.kind, job.path_pair_id, job.name, self.__job_remote_path(job), job.destination_path)
+                for row, job in zip(rows, self.__running_jobs.values())
+            )
+        finally:
+            self.__lock.release()
 
     def kill_all(self):
         with self.__changed:

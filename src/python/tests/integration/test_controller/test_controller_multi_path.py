@@ -2380,38 +2380,73 @@ class TestControllerMultiPath(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("rclone"), "requires the Rclone executable")
     def test_rclone_held_launch_allows_peer_progress_and_stop_before_process_return(self):
+        self._exercise_rclone_held_launch(wait_for_final=False)
+
+    @unittest.skipUnless(shutil.which("rclone"), "requires the Rclone executable")
+    def test_rclone_held_launch_allows_peer_final_before_process_return(self):
+        self._exercise_rclone_held_launch(wait_for_final=True)
+
+    @unittest.skipUnless(shutil.which("rclone"), "requires the Rclone executable")
+    def test_rclone_held_launch_allows_cross_pair_final_before_process_return(self):
+        self._exercise_rclone_held_launch(wait_for_final=True, cross_pair=True)
+
+    def _exercise_rclone_held_launch(self, *, wait_for_final, cross_pair=False):
         import subprocess
         from types import SimpleNamespace
         from transfer import rclone_backend
+        from model.transfer import TransferKind, TransferStatus
 
         if not os.environ.get("SSH_AUTH_SOCK"):
             self.skipTest("Rclone SFTP needs the loaded fixture key in an SSH agent")
-        pair = self.movies_pair_id
-        selected, peer = (ModelFile.build_file_id(item, pair) for item in ("held.bin", "other"))
+        pair = self.tv_pair_id if cross_pair else self.movies_pair_id
+        remote = self.remote_tv if cross_pair else self.remote_movies
+        selected = ModelFile.build_file_id("held.bin", self.movies_pair_id)
+        peer = ModelFile.build_file_id("other", pair)
         Path(self.remote_movies, "held.bin").write_bytes(b"a" * (4 * 1024 * 1024))
-        Path(self.remote_movies, "other").mkdir()
-        for index in range(12):
-            Path(self.remote_movies, "other", str(index)).write_bytes(bytes([index]) * (128 * 1024))
+        Path(remote, "other").mkdir()
+        count = 1 if wait_for_final else 12
+        for index in range(count):
+            Path(remote, "other", str(index)).write_bytes(bytes([index]) * (128 * 1024))
         self._allow_group_access(self.remote_movies)
+        if cross_pair:
+            self._allow_group_access(remote)
         self.context.config.lftp.transfer_backend = "rclone"
         self.context.config.lftp.num_max_parallel_downloads = 2
         self.context.config.lftp.num_max_parallel_files_per_download = 1
         self.context.config.lftp.rate_limit = 512
         self._start_controller()
         owner = self.controller
-        self._process_until(lambda: owner.scans.reconciled(pair), "Rclone scope did not reconcile")
+        self._process_until(lambda: owner.scans.reconciled(pair) and owner.scans.reconciled(self.movies_pair_id),
+                            "Rclone scope did not reconcile")
         entered, release = Event(), Event()
         starts = []
+        exits, copies, jobs = [], [], {}
+        backend = owner._Controller__lftp
+        poll, queue = backend.poll_transfers, backend.queue
+
+        def submitted(name, *args, **kwargs):
+            job = queue(name, *args, **kwargs)
+            self.assertNotIn(name, jobs)
+            jobs[name] = job
+            return job
+
+        def observed():
+            result = poll()
+            exits.extend(result.exits)
+            return result
 
         def held(command, **kwargs):
             if command[1] == "copyto":
                 entered.set()
-                if not release.wait(10):
+                if not release.wait(15):
                     raise OSError("the controller did not progress during launch")
                 process = subprocess.Popen(command, **kwargs)
                 starts.append(process)
                 return process
-            return subprocess.Popen(command, **kwargs)
+            process = subprocess.Popen(command, **kwargs)
+            if command[1] == "copy":
+                copies.append(process)
+            return process
 
         def submit(action, key):
             callback = MagicMock()
@@ -2425,18 +2460,41 @@ class TestControllerMultiPath(unittest.TestCase):
 
         scoped = SimpleNamespace(**vars(subprocess))
         scoped.Popen = held
-        with patch.object(rclone_backend, "subprocess", scoped):
+        final = Path(self.local_tv if cross_pair else self.local_movies, "other")
+        with patch.object(rclone_backend, "subprocess", scoped), patch.object(backend, "poll_transfers", observed), \
+                patch.object(backend, "queue", submitted):
             try:
                 submit(Controller.Command.Action.QUEUE, selected)
                 self.assertTrue(entered.wait(2))
                 submit(Controller.Command.Action.QUEUE, peer)
                 stage = Path(owner._placement_paths.stage(pair), "other")
                 row = owner._Controller__model.published_file
-                self._process_until(lambda: (row(peer).transferred_size or 0) > 0 and
-                                    any((stage / str(index)).is_file() for index in range(12)),
-                                    "The peer did not publish physical progress while launch was held")
-                self.assertEqual(ModelFile.State.DOWNLOADING, row(peer).state)
-                self.assertLess(row(peer).transferred_size, 12 * 128 * 1024)
+                if wait_for_final:
+                    self._process_until(lambda: bool(exits), "The peer did not finish its transfer")
+                    self.assertEqual([0], [process.poll() for process in copies])
+                    self.assertEqual(TransferKind.MEASURED_FOLDER.value, jobs["other"].kind)
+                    self.assertEqual([("other", pair, jobs["other"], "succeeded")],
+                                     [(item.name, item.pair, item.identity, item.outcome) for item in exits])
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and (
+                            not (final / "0").is_file() or row(peer).state != ModelFile.State.DOWNLOADED):
+                        owner.process()
+                        time.sleep(.05)
+                    state = owner._lftp_status
+                    self.assertIs(state.latest, state.adopted)
+                    self.assertIs(state.latest.statuses, state.rows)
+                    self.assertEqual([(selected, jobs["held.bin"].id, TransferStatus.State.QUEUED)],
+                                     [(r.file_id, r.id, r.state) for r in state.rows])
+                    self.assertEqual(bytes(128 * 1024), (final / "0").read_bytes())
+                    self.assertEqual(ModelFile.State.DOWNLOADED, row(peer).state)
+                    self.assertNotIn(peer, owner._pending_completions)
+                    self.assertFalse(stage.exists())
+                else:
+                    self._process_until(lambda: (row(peer).transferred_size or 0) > 0 and
+                                        any((stage / str(index)).is_file() for index in range(count)),
+                                        "The peer did not publish physical progress while launch was held")
+                    self.assertEqual(ModelFile.State.DOWNLOADING, row(peer).state)
+                    self.assertLess(row(peer).transferred_size, count * 128 * 1024)
                 submit(Controller.Command.Action.STOP, selected)
                 self.assertFalse(starts)
             finally:
@@ -2444,10 +2502,9 @@ class TestControllerMultiPath(unittest.TestCase):
             self._process_until(lambda: bool(starts) and starts[0].poll() is not None, "A late Rclone process escaped Stop")
         self.assertNotEqual(0, starts[0].returncode)
         self.assertFalse(Path(self.local_movies, "held.bin").exists())
-        final = Path(self.local_movies, "other")
-        self._process_until(lambda: all((final / str(index)).is_file() for index in range(12)),
+        self._process_until(lambda: all((final / str(index)).is_file() for index in range(count)),
                             "Peer did not reach Final after the selected launch settled")
-        for index in range(12):
+        for index in range(count):
             self.assertEqual(bytes([index]) * (128 * 1024), (final / str(index)).read_bytes())
 
     @unittest.skipUnless(shutil.which("rclone"), "requires the Rclone executable")

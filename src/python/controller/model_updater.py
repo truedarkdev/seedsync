@@ -1060,7 +1060,7 @@ class ModelUpdater:
                 )
                 record_decision(entry, RetirementOutcome.PENDING, file_id)
             completions = controller._pending_completions
-            completions.register_retirements(pending)
+            completions.register_retirements(pending, exits=exits)
             local_process = getattr(controller, "_Controller__local_scan_process", None)
             # Exact retired job authority is independent of whether a UI floor
             # or overlay happened to be available at this transition.

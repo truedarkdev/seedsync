@@ -245,6 +245,8 @@ class CompletionCustody:
     busy_ids: CompletionBusy
     complete_membership: Callable[[list[TransferStatus]], bool]
     dispatches: QueueDispatchRegistry | None = None
+    current_launches: Callable[[list[TransferStatus]], bool] | None = None
+    pending: PendingCompletions | None = None
 
     def census_current(self) -> bool:
         statuses = self.status.rows
@@ -266,11 +268,14 @@ class CompletionCustody:
         pair_id = file.path_pair_id
         if (file.parent is not None or file.full_path != file.name or pair_id is None or pair_id not in self.paths.pairs or
                 self.refresh.requested or self.work.reserved(pair_id) or
-                not requires_census(self.backend) or not self.census_current()):
+                not self.census_current()):
+            return False
+        native = requires_census(self.backend)
+        if not native and (not file.is_dir or not self._only_pending_launches(file)):
             return False
         scopes = (file.name,)
         if file.is_dir:
-            if not self._folder_census_current() or not (roots := self.paths.roots(file.name, pair_id)):
+            if (native and not self._folder_census_current()) or not (roots := self.paths.roots(file.name, pair_id)):
                 return False
             scopes = retry_root_logical_scopes(file.name, *roots)
 
@@ -305,6 +310,20 @@ class CompletionCustody:
         # A folder wake only establishes logical authority. A rendered
         # candidate must also prove the complete Local tree and backing paths.
         return file.is_dir or self.regular_scope_disjoint(pair_id)
+
+    def _only_pending_launches(self, file: ModelFile) -> bool:
+        """A measured folder needs a successful exit and one exact dispatch per outstanding launch."""
+        rows, dispatches = self.status.rows, self.dispatches
+        if (not rows or not dispatches or len(dispatches) != len(rows) or self.pending is None
+                or (finished := self.pending.folder_exit(file.file_id)) is None
+                or (finished.name, finished.pair) != (file.name, file.path_pair_id) or self.current_launches is None
+                or not self.current_launches(rows) or not self._queued_targets()):
+            return False
+        return (len({row.file_id for row in rows}) == len(rows) and all(
+            row.id != finished.identity[0] and (dispatch := dispatches.get(row.file_id)) is not None
+            and dispatch.job == (row.id, row.type.value) and dispatch.is_dir == row.type.is_folder
+            for row in rows
+        ))
 
     def _folder_census_current(self) -> bool:
         receipt = self.status.latest

@@ -15,7 +15,7 @@ import pytest
 from controller.child_resume import child_census_inventory
 from controller.completion_gate import CompletionGate, CompletionPoll
 from controller.completion_trace import CompletionTrace
-from controller.lftp_status_intake import StatusReceipt
+from controller.lftp_status_intake import LftpStatusObservation, StatusReceipt
 from controller.pending_completion_proof import CompletionBlocker
 from controller.queue_dispatch_registry import PendingQueueDispatch
 from controller.retirement_history import RetirementHistory
@@ -23,9 +23,10 @@ from controller.scan.local_scanner import LocalScanner
 from controller.scan.multi_path_scanner import MultiPathLocalScanner
 from lftp import Lftp
 from model import ModelFile
-from model.transfer import TransferKind, TransferPoll, TransferStatus
+from model.transfer import TransferExit, TransferKind, TransferPoll, TransferStatus
 from system import SystemFile
 from tests.unittests.test_controller.test_independent_download_updates import _downloads, _drive
+from transfer import RcloneTransferBackend
 
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux mount identity")
@@ -102,6 +103,79 @@ def test_folder_peer_requires_current_membership_and_disjoint_owners(tmp_path, c
                 assert owner._reserve_move_attempt(key) is not None
         with patch("os.lstat", side_effect=AssertionError("storage on progress wake")):
             assert custody.root_ownership_clear(file) is (change in ("none", "own_retry"))
+
+
+@pytest.mark.parametrize("change", [
+    "none", "same", "child", "case_alias", "expired", "superseded", "repolled", "wrong_epoch",
+    "changed_path", "unscoped", "wrong_job", "stale_dispatch", "cancelled", "extra_job",
+    "missing_exit", "failed_exit", "new_retirement", "discarded",
+])
+def test_measured_folder_requires_its_exit_and_the_current_launch_reservations(tmp_path, change):
+    entered, release = Event(), Event()
+
+    def held(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        raise OSError("fixture stopped")
+
+    with _downloads(tmp_path) as owner, patch("transfer.rclone_backend.shutil.which", return_value="rclone"):
+        backend = RcloneTransferBackend("example.test", 22, "user", password=None, use_ssh_key=True)
+        backend.start_launch_workers(lambda: None)
+        pair = "one"
+        remote, stage = owner._placement_paths.census_roots()[pair]
+        backend.set_path_pairs([SimpleNamespace(id=pair, name=pair, remote_path=remote, local_path=stage)])
+        key = ModelFile.build_file_id("peer", pair)
+        file = owner._Controller__model.get_file(key)
+        name = {"same": "peer", "child": "peer/child", "case_alias": "PEER/child"}.get(change, "other")
+        other = ModelFile.build_file_id(name, pair)
+        pending, queues = owner._pending_completions, owner._Controller__pending_queues
+        targets = {("peer", pair, pair): key}
+        outcome = "failed" if change == "failed_exit" else "succeeded"
+        success = TransferExit("peer", pair, pair, (2, TransferKind.MEASURED_FOLDER.value), outcome)
+        pending.register_retirements(targets, exits=() if change == "missing_exit" else (success,))
+        with patch.object(owner, "_Controller__lftp", backend), patch("transfer.rclone_backend.subprocess.Popen", held):
+            try:
+                job = backend.queue(name, False, remote, stage)
+                assert entered.wait(1)
+                dispatch = PendingQueueDispatch(0, name, pair, False, queues.next_sequence(other),
+                                                submission_started=True, job=job)
+                queues.admit(other, dispatch)
+                rows, healthy = owner._get_lftp_status_snapshot()
+                state, epoch = owner._lftp_status, owner._Controller__progress_publication_epoch
+                assert healthy and len(rows) == 1 and rows[0].file_id == other
+                state.consume(LftpStatusObservation("healthy", rows, True, datetime.now()), epoch, current_epoch=epoch)
+                custody = owner._completion_custody()
+                assert custody.current_launches(rows) and custody.census_current()
+                if change == "expired":
+                    state.expires_at = datetime.now() - timedelta(seconds=1)
+                elif change == "superseded":
+                    state.latest = state.adopted = replace(state.latest, poll="replacement")
+                elif change == "repolled":
+                    backend.poll_transfers()
+                elif change == "wrong_epoch":
+                    owner._Controller__progress_publication_epoch += 1
+                elif change == "changed_path":
+                    rows[0].local_path = os.path.join(stage, "peer")
+                elif change == "unscoped":
+                    rows[0].path_pair_id = None
+                elif change == "wrong_job":
+                    dispatch.job = job._replace(id=job.id + 1)
+                elif change == "stale_dispatch":
+                    queues.next_sequence(other)
+                elif change == "cancelled":
+                    assert backend.kill(name, pair)
+                elif change == "extra_job":
+                    backend.queue("extra", False, remote, stage)
+                elif change == "new_retirement":
+                    pending.register_retirements(targets)
+                elif change == "discarded":
+                    pending.discard(key)
+                    pending.add(("peer", pair, pair))
+                with patch("os.lstat", side_effect=AssertionError("storage on progress wake")):
+                    assert custody.root_ownership_clear(file) is (change == "none")
+            finally:
+                release.set()
+                backend.exit()
 
 
 @pytest.mark.parametrize("change", [

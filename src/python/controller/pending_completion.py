@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from model import ModelFile
+from model.transfer import TransferExit, TransferKind
 
 from .completion_retirement import CompletionEntry
 from .pending_regular import PendingRegular
@@ -32,6 +33,7 @@ class PendingCompletions:
     def __init__(self, entries: Iterable[CompletionEntry] = ()) -> None:
         self.regular = PendingRegular()
         self.folders = FolderHandoffs()
+        self._folder_exits: dict[str, TransferExit] = {}
         self._by_id: dict[str, frozenset[CompletionEntry]] = {}
         self._cache = _SnapshotCache()
         # Presence acknowledges a lifecycle pass. The flag distinguishes a
@@ -82,7 +84,9 @@ class PendingCompletions:
             self._by_id[file_id] = entries | {entry}
             self._cache = _SnapshotCache()
 
-    def register_retirements(self, targets: Mapping[CompletionEntry, str]) -> None:
+    def register_retirements(
+            self, targets: Mapping[CompletionEntry, str], *, exits: tuple[TransferExit, ...] = (),
+    ) -> None:
         """Use the canonical IDs already established by retirement selection."""
         changed: dict[str, set[CompletionEntry]] = {}
         for entry, file_id in targets.items():
@@ -97,12 +101,25 @@ class PendingCompletions:
         for file_id in targets.values():
             self.invalidate_authority(file_id)
             self.folders.discard(file_id)
+            self._folder_exits.pop(file_id, None)
+        # Only exits accepted by Queue reconciliation and retirement selection
+        # can distinguish a finished measured folder from an omitted owner.
+        for result in exits:
+            key = targets.get((result.name, result.pair, result.pair_name))
+            if (key is not None and result.pair and result.outcome == "succeeded"
+                    and type(result.identity[0]) is int and result.identity[0] > 0
+                    and result.identity[1] == TransferKind.MEASURED_FOLDER.value):
+                self._folder_exits[key] = result
+
+    def folder_exit(self, file_id: str) -> TransferExit | None:
+        return self._folder_exits.get(file_id)
 
     def discard(self, file_id: str) -> None:
         if self._by_id.pop(file_id, None) is not None:
             self._cache = _SnapshotCache()
         self.regular.discard(file_id)
         self.folders.discard(file_id)
+        self._folder_exits.pop(file_id, None)
         self.invalidate_authority(file_id)
 
     def authority_rebuilt(self, file_id: str) -> bool:

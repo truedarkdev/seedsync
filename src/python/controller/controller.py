@@ -986,6 +986,7 @@ class Controller:
         )
         self._get_lftp_status_snapshot = status.poll_snapshot
         self._has_current_complete_lftp_membership = status.has_current_complete_membership
+        self._has_current_reserved_launches = status.current_launches
 
     def _lftp_statuses_with_pending_dispatches(self, statuses: list[TransferStatus]) -> list[TransferStatus]:
         return Controller._pending_progress(self).overlay(statuses, self.__is_explicitly_stopped, self.__get_path_pair)
@@ -1883,6 +1884,7 @@ class Controller:
             self._path_pair_refresh, self.__deferred_queue_intents, self.__child_resumes, self._root_retries,
             self.final_publication.transient, linux_mountinfo_roots, lambda: self._placement_paths.census_roots(),
             self.pair_activity.busy_ids, self._has_current_complete_lftp_membership, self.__pending_queues,
+            self._has_current_reserved_launches, self._pending_completions,
         )
 
     def _clear_move_retry_state(self, file_id: str, *, clear_failure_marker: bool = True) -> None:
