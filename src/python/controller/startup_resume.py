@@ -331,6 +331,7 @@ class StartupRecovery:
         # A proven folder can start before its unrelated siblings settle.
         # Remember only these early admissions until the pair catches up.
         self._early: set[tuple[PairId, str]] = set()
+        self._rechecked: set[tuple[PairId, str]] = set()
 
     @property
     def complete(self) -> bool:
@@ -365,6 +366,8 @@ class StartupRecovery:
         self._inspected.update(scopes)
         if self._early:
             self._early = {key for key in self._early if key[0] not in scopes}
+        if self._rechecked:
+            self._rechecked = {key for key in self._rechecked if key[0] not in scopes}
         if self._awaiting is not None:
             self._awaiting.difference_update(scopes)
 
@@ -373,6 +376,19 @@ class StartupRecovery:
 
     def admit_early(self, pair_id: str, name: str) -> None:
         self._early.add((pair_id, name))
+
+    def retry_unsent(self, pair_id: PairId, name: str, enqueue: Callable[[Command], None]) -> None:
+        """Recheck only this saved root once before waiting for a new scan."""
+        from .command import Command
+
+        key = (pair_id, name)
+        if key in self._rechecked:
+            self.retry(pair_id, name)
+            return
+        self._rechecked.add(key)
+        # Re-enter normal admission with no carried proof. This also keeps
+        # child moves behind the saved request while its new read is pending.
+        enqueue(Command(Command.Action.QUEUE, ModelFile.build_file_id(name, pair_id), origin="startup_recovery"))
 
     def retry(self, pair_id: PairId, name: str | None = None) -> None:
         if name is not None:

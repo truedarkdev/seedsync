@@ -528,6 +528,21 @@ def test_startup_guard_reports_why_the_worker_did_not_send(reason):
     assert backend.queue_trace()["outcome"] == "backend_rejection"
     assert "dispatch_check" not in backend.queue_trace()
 
+    from common import BreadcrumbTraceCollector
+    from controller.queue_trace import bind_lifecycle_recorder
+
+    logger = Mock()
+    collector = BreadcrumbTraceCollector(lambda: True, max_entries=8)
+    try:
+        record = bind_lifecycle_recorder(collector, logger, "folder", 1, lambda *_: True)
+        record("operation_retired", rejected.retirement_trace())
+        assert logger.warning.call_args.args[1]["dispatch_check"] == guard.value
+        assert collector.snapshot()["entries"][-1]["details"]["dispatch_check"] == guard.value
+        record("operation_retired", {**backend.retirement_trace(), "dispatch_check": "sensitive-input"})
+        assert "dispatch_check" not in logger.warning.call_args.args[1]
+    finally:
+        collector.close(timeout=2)
+
 
 def test_retry_reopens_only_the_saved_folder_that_lost_scan_authority():
     recovery = StartupRecovery()
@@ -540,6 +555,25 @@ def test_retry_reopens_only_the_saved_folder_that_lost_scan_authority():
     recovery.finish({"first"})
     assert not recovery.admitted_early("first", "two")
     assert recovery.admitted_early("other", "one")
+
+
+def test_saved_folder_immediate_retry_is_scoped_and_bounded_until_a_new_scan():
+    recovery = StartupRecovery()
+    recovery.finish({"first", "second"})
+    queued = []
+    recovery.retry_unsent("first", "same", queued.append)
+    recovery.retry_unsent("second", "same", queued.append)
+    assert recovery.recovered("first") and recovery.recovered("second")
+    assert [command.filename for command in queued] == [
+        ModelFile.build_file_id("same", pair) for pair in ("first", "second")
+    ]
+    assert all(c.origin == "startup_recovery" and c.saved_folder_result is None for c in queued)
+    recovery.retry_unsent("second", "same", queued.append)
+    assert not recovery.recovered("second") and recovery.recovered("first")
+    assert len(queued) == 2
+    recovery.finish({"second"})
+    recovery.retry_unsent("second", "same", queued.append)
+    assert len(queued) == 3
 
 
 def test_saved_folder_replans_if_local_source_changes_before_engine_handoff(saved_pairs, monkeypatch):
@@ -594,6 +628,7 @@ def test_saved_folder_keeps_its_published_queue_during_a_guarded_retry(saved_pai
     from model import Model
 
     owner, (scanner, _) = saved_pairs
+    generation = scanner.generation
     key = ModelFile.build_file_id("same", "second")
     persist = owner._Controller__persist
     model = Model(persist.folder_resume_intents)
@@ -646,10 +681,11 @@ def test_saved_folder_keeps_its_published_queue_during_a_guarded_retry(saved_pai
         return
     assert state() == "queued"
     assert key in persist.folder_resume_intents
-    scanner.force_scan("second")
-    scanner.run_loop()
+    # Current evidence may still be sufficient. No unrelated scan or manual
+    # Queue should be needed to retry this unsent request.
     drive(lambda: engine.queue.called)
     assert engine.queue.call_count == 1
+    assert scanner.generation == generation
     assert state() == "queued"
 
 
@@ -733,10 +769,12 @@ def test_retryable_startup_guard_does_not_clear_saved_queue(reason, keep):
     receipt = LftpQueueResult(False, False, staging_authority=QueueStagingAuthority[reason])
     dispatch = PendingQueueDispatch(0, name, pair, is_dir=True, startup_folder_recovery=True)
     retire = Mock()
-    rollback = LftpCommandRollback(ControllerPersist(), None, Mock(), owners, recovery, Mock(), Mock(), Mock())
+    enqueue = Mock()
+    rollback = LftpCommandRollback(ControllerPersist(), None, Mock(), owners, recovery, Mock(), Mock(), Mock(), enqueue)
     rollback.apply(SimpleNamespace(file_id=key, action="queue"), LftpCompletion("rejected", receipt),
                    False, dispatch, queue_rollback=Mock(), park_stop_restore=Mock(),
                    stop_rollback=Mock(), settle_stop=Mock(), retire_startup=retire)
+    enqueue.assert_not_called()
     assert retire.called is not keep
     assert recovery.admitted_early(pair, name) is not keep
     assert (key not in owners) is keep

@@ -89,18 +89,22 @@ class LftpCompletion:
             "status_acknowledgement": "not_applicable" if self.failed else "not_observed",
             "result": "rejected" if self.failed else "accepted",
         }
-        if self.queue_result is not None and self.queue_result.staging_authority is not None:
-            # The credential scrubber suppresses keys containing "auth".
-            fields["dispatch_check"] = self.queue_result.staging_authority.value
+        return self._with_dispatch_check(fields)
+
+    def _with_dispatch_check(self, fields: dict[str, object]) -> dict[str, object]:
+        # Keep the same bounded reason in both the detailed and ordinary log.
+        check = self.queue_result.staging_authority if self.queue_result is not None else None
+        if isinstance(check, QueueStagingAuthority):
+            fields["dispatch_check"] = check.value
         return fields
 
     def retirement_trace(self) -> dict[str, object]:
-        return {
+        return self._with_dispatch_check({
             "phase": "retirement",
             "classification": "timeout" if self.prompt_timed_out else "command_error" if self.failed else "none",
             "command_outcome": "prompt_timeout" if self.prompt_timed_out else "error" if self.failed else "success",
             "future_state": "finalized",
-        }
+        })
 
     def guarded_failure(self, target: str, current: bool) -> tuple[str, int]:
         refusal = self.queue_result.refusal if self.queue_result is not None else None
@@ -237,6 +241,7 @@ class LftpCommandRollback:
     settings: TransferSettings
     status: LftpStatusState
     poll_trace: PollTrace
+    enqueue: Callable[[Command], None]
 
     def apply(
             self, operation: LftpOperation, completion: LftpCompletion, predecessor_failed: bool,
@@ -260,10 +265,12 @@ class LftpCommandRollback:
                 if dispatch is not None and receipt is not None and receipt.staging_authority in (
                         QueueStagingAuthority.WORK_LOCK_BUSY, QueueStagingAuthority.SCAN_PENDING,
                 ):
-                    # The saved Queue did not send a PTY command.
-                    # A new current scan can retry without reusing the old proof.
                     self.recovery_owners.release(file_id)
-                    self.recovery.retry(dispatch.path_pair_id, dispatch.name)
+                    if (dispatch.startup_folder_recovery and completion.outcome == "rejected"
+                            and not completion.prompt_timed_out and file_id in self.persist.folder_resume_intents):
+                        self.recovery.retry_unsent(dispatch.path_pair_id, dispatch.name, self.enqueue)
+                    else:
+                        self.recovery.retry(dispatch.path_pair_id, dispatch.name)
                 else:
                     retire_startup(file_id)
         elif operation.action == "stop" and file_id is not None and stop is not None:

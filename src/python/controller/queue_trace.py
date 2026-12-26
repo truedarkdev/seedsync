@@ -11,7 +11,7 @@ from model.transfer import TransferKind, TransferStatus
 
 from .command_reply import CallbackObservation
 from .command_trace import record_ingress
-from .queue_admission import QueueSubmission
+from .queue_admission import QueueStagingAuthority, QueueSubmission
 
 
 QUEUE_LIFECYCLE_CATEGORY = "queue.lifecycle"
@@ -55,6 +55,7 @@ _QUEUE_LIFECYCLE_ENUM_FIELDS = {
     "status_count_bucket": frozenset({"0", "1", "2+", "unknown"}),
     "command_kind": _QUEUE_LIFECYCLE_COMMAND_KINDS,
     "command_outcome": _QUEUE_LIFECYCLE_COMMAND_OUTCOMES,
+    "dispatch_check": frozenset(check.value for check in QueueStagingAuthority),
     "reaped": frozenset({"signal", "exit", "alive", "not_alive", "unknown"}),
     # Future state is the only terminal fact not already expressed by the
     # existing Queue lifecycle event names.  It retains no Future object.

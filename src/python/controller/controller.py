@@ -952,7 +952,7 @@ class Controller:
         LftpCommandRollback(
             self.__persist, getattr(self, "_Controller__persist_controller_path", None),
             self.__folder_writes, self.__startup_recovery_owners, self._startup_recovery,
-            self._transfer_settings, self._lftp_status, self._poll_trace,
+            self._transfer_settings, self._lftp_status, self._poll_trace, lambda command: self.queue_command(command),
         ).apply(
             operation, completion, predecessor_failed, dispatch, queue_rollback=partial(Controller.__rollback_queue_dispatch, self),
             park_stop_restore=lambda restore: self._folder_write_scheduling().park_stop_restore(restore),
