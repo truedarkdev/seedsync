@@ -187,6 +187,89 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
                 [*range(8), 12, 8, 9, 10], [row["index"] for row in rows if "index" in row],
             )
 
+    def test_ready_backlog_shares_one_sync_without_lending_outstanding_slots(self):
+        parked, release = threading.Event(), threading.Event()
+        writing, finish = threading.Event(), threading.Event()
+        take = BreadcrumbDurableSpool._BreadcrumbDurableSpool__take_batch
+        write = BreadcrumbDurableSpool._BreadcrumbDurableSpool__write_batch
+        batches = []
+
+        def hold_reader(owner):
+            parked.set()
+            release.wait(5)
+            return take(owner)
+
+        def hold_writer(owner, batch):
+            batches.append(len(batch))
+            writing.set()
+            finish.wait(5)
+            write(owner, batch)
+
+        with tempfile.TemporaryDirectory() as path, patch.object(
+            BreadcrumbDurableSpool, "_BreadcrumbDurableSpool__take_batch", hold_reader,
+        ), patch.object(BreadcrumbDurableSpool, "_BreadcrumbDurableSpool__write_batch", hold_writer):
+            collector = BreadcrumbTraceCollector(lambda: True, durable_enabled=True, durable_path=path)
+            spool = collector._BreadcrumbTraceCollector__durable_spool
+            try:
+                self.assertTrue(parked.wait(2))
+                for critical, count in ((False, 192), (True, 64)):
+                    for index in range(count):
+                        self.assertTrue(spool.enqueue({"critical": critical, "index": index}, critical))
+                release.set()
+                self.assertTrue(writing.wait(2))
+                self.assertEqual([256], batches)
+                # The first 32 records freed 29 critical and 3 normal slots.
+                # All additional work remains charged until this flush finishes.
+                for critical, start, count in ((False, 192, 3), (True, 64, 29)):
+                    for index in range(start, start + count):
+                        self.assertTrue(spool.enqueue({"critical": critical, "index": index}, critical))
+                    self.assertFalse(spool.enqueue({"must_not_appear": True}, critical))
+                held = spool.snapshot()
+                self.assertEqual(288, held["accepted"] - held["written"])
+                self.assertEqual((1, 1), (held["critical_queue_full"], held["normal_queue_full"]))
+                self.assertLessEqual(held["queued_bytes"] + held["inflight_bytes"], 8 * 1024 * 1024)
+                self.assertFalse(finish.is_set())
+            finally:
+                release.set()
+                finish.set()
+                collector.close(timeout=5)
+            final = spool.snapshot()
+            self.assertEqual((288, 288, 2), (final["accepted"], final["written"], final["lost"]))
+            self.assertEqual([256, 32], batches)
+            self.assertEqual(1, final["backlog_flushes"])
+            self.assertEqual(256, final["max_flush_records"])
+            self.assertEqual((0, 0), (final["queued_bytes"], final["inflight_bytes"]))
+            with open(os.path.join(path, "breadcrumbs.jsonl"), encoding="utf-8") as handle:
+                records = [row for row in map(json.loads, handle) if "index" in row]
+            for critical, count in ((False, 195), (True, 93)):
+                self.assertEqual(list(range(count)), [r["index"] for r in records if r["critical"] == critical])
+            self.assertEqual([True] * 8 + [False], [r["critical"] for r in records[:9]])
+
+    def test_ready_backlog_does_not_enlarge_the_write_buffer_or_wait_for_extra_records(self):
+        for size, offered in ((8, 32), (10600, 96)):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as path:
+                spool = BreadcrumbDurableSpool(path, batch_size=BREADCRUMB_DURABLE_BATCH_SIZE_MAX,
+                                               flush_interval_seconds=2)
+                try:
+                    written = []
+                    write = spool._BreadcrumbDurableSpool__write_batch
+
+                    def measure(batch):
+                        written.append(sum(item[2] for item in batch))
+                        write(batch)
+
+                    spool._BreadcrumbDurableSpool__write_batch = measure
+                    for i in range(offered):
+                        self.assertTrue(spool.enqueue({"index": i, "value": "a" * size}, False))
+                    deadline = time.monotonic() + 1
+                    while spool.snapshot()["written"] < offered and time.monotonic() < deadline:
+                        time.sleep(.005)
+                    self.assertEqual(offered, spool.snapshot()["written"])
+                    self.assertEqual(offered // 32, spool.snapshot()["flush_count"])
+                    self.assertLessEqual(max(written), 32 * 64 * 1024)
+                finally:
+                    spool.close(timeout=5)
+
     def test_normal_backlog_keeps_critical_reservation_and_total_bound(self):
         with tempfile.TemporaryDirectory() as path:
             spool = BreadcrumbDurableSpool(
@@ -676,6 +759,8 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
                 self.assertEqual(int(mode != "normal"), health["partial_write_failures"])
                 self.assertEqual(int(mode == "flush"), health["flush_failures"])
                 self.assertEqual(int(completed > 0), health["flush_count"])
+                self.assertEqual(completed, health["max_flush_records"])
+                self.assertEqual(0, health["backlog_flushes"])
                 with open(active, "rb") as result:
                     result.seek(start)
                     rows = [json.loads(line) for line in result]
@@ -1426,7 +1511,8 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
 
         for key in (
             "schema", "session_id", "state", "enabled", "accepted", "written", "lost", "critical_lost", "normal_lost",
-            "writer_failures", "flush_count", "rotation_count", "last_error_class",
+            "writer_failures", "flush_count", "max_flush_records", "backlog_flushes",
+            "rotation_count", "last_error_class",
             "closed", "terminal", "incomplete", "unresolved",
         ):
             self.assertEqual(returned[key], api[key])

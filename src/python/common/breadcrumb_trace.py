@@ -152,6 +152,7 @@ _DURABLE_UPSTREAM_HEALTH_KEYS = frozenset({
 DEFAULT_BREADCRUMB_TRACE_DURABLE_ENABLED = False
 DEFAULT_BREADCRUMB_TRACE_DURABLE_PATH = ""
 DEFAULT_BREADCRUMB_DURABLE_BATCH_SIZE = 32
+_DURABLE_BATCH_BYTE_BUDGET = DEFAULT_BREADCRUMB_DURABLE_BATCH_SIZE * BREADCRUMB_DURABLE_RECORD_MAX_BYTES
 DEFAULT_BREADCRUMB_DURABLE_FLUSH_INTERVAL_SECONDS = 0.25
 DEFAULT_BREADCRUMB_DURABLE_ROTATE_BYTES = 4 * 1024 * 1024
 DEFAULT_BREADCRUMB_DURABLE_SHUTDOWN_TIMEOUT_SECONDS = 2.0
@@ -440,6 +441,10 @@ class BreadcrumbDurableSpool:
         self.__lock = Lock()
         self.__queued_bytes = 0
         self.__inflight_bytes = 0
+        # Only the ordinary batch releases slots before the write completes.
+        # Extra ready records remain charged to their original lanes.
+        self.__reserved_critical = 0
+        self.__reserved_normal = 0
         self.__writing = False
         self.__critical_budget = BREADCRUMB_INGRESS_CRITICAL_BURST
         self.__next_health_publish_at = 0.0
@@ -478,6 +483,8 @@ class BreadcrumbDurableSpool:
             "normal_queue_full": 0,
             "writer_failures": 0,
             "flush_count": 0,
+            "backlog_flushes": 0,
+            "max_flush_records": 0,
             "rotation_count": 0,
             "last_error_class": None,
             "flush_failures": 0,
@@ -565,7 +572,10 @@ class BreadcrumbDurableSpool:
                     return False
                 # Both queues share this admission lock with the single reader.
                 # Never evict an accepted record to make room for a later one.
-                if self.__critical_records.qsize() + self.__normal_records.qsize() >= self.__slot_limit:
+                used_critical = self.__critical_records.qsize() + self.__reserved_critical
+                used_normal = self.__normal_records.qsize() + self.__reserved_normal
+                if (used_critical + used_normal >= self.__slot_limit
+                        or (used_critical if critical else used_normal) >= target.maxsize):
                     raise queue.Full
                 target.put_nowait((snapshot, critical, estimated_bytes))
                 if critical:
@@ -580,7 +590,7 @@ class BreadcrumbDurableSpool:
 
     def __update_lane_capacity(self) -> None:
         """Report the current allocation, returning borrowed slots as soon as they drain."""
-        allocated = max(self.critical_capacity, self.__critical_records.qsize())
+        allocated = max(self.critical_capacity, self.__critical_records.qsize() + self.__reserved_critical)
         self.__health["critical_capacity"] = allocated
         self.__health["normal_capacity"] = self.__slot_limit - allocated
 
@@ -610,20 +620,23 @@ class BreadcrumbDurableSpool:
         self.__prune_rotated_files()
         while True:
             batch = self.__take_batch()
-            if batch:
+            has_work = bool(batch)
+            if has_work:
                 with self.__lock:
                     self.__writing = True
                 try:
                     self.__write_batch(batch)
                 finally:
+                    charge = sum(item[2] for item in batch)
+                    del batch
                     with self.__lock:
-                        self.__inflight_bytes = max(
-                            0, self.__inflight_bytes - sum(item[2] for item in batch)
-                        )
+                        self.__inflight_bytes = max(0, self.__inflight_bytes - charge)
+                        self.__reserved_critical = self.__reserved_normal = 0
+                        self.__update_lane_capacity()
                         self.__writing = False
             if self.__stop.is_set() and self.__queues_empty():
                 break
-            if not batch:
+            if not has_work:
                 self.__wake.wait(self.flush_interval_seconds)
                 self.__wake.clear()
                 # Periodic health publication captures upstream lane rejects
@@ -725,11 +738,15 @@ class BreadcrumbDurableSpool:
         self.__publish_health()
         return True
 
-    def __take_next(self) -> tuple[Dict[str, Any], bool, int] | None:
+    def __take_next(self, backlog: bool) -> tuple[Dict[str, Any], bool, int] | None:
         # Keep the existing eight-to-one preference across batch boundaries.
         critical, normal = self.__critical_records, self.__normal_records
         lanes = (critical, normal) if self.__critical_budget else (normal, critical)
         with self.__lock:
+            # Keep even a worst-case next record inside the original write
+            # buffer budget. Do not remove and then requeue a large record.
+            if backlog and self.__inflight_bytes + BREADCRUMB_DURABLE_RECORD_MAX_BYTES > _DURABLE_BATCH_BYTE_BUDGET:
+                return None
             for lane in lanes:
                 try:
                     item = lane.get_nowait()
@@ -738,9 +755,13 @@ class BreadcrumbDurableSpool:
                 self.__queued_bytes = max(0, self.__queued_bytes - item[2])
                 self.__inflight_bytes += item[2]
                 if lane is critical:
+                    if backlog:
+                        self.__reserved_critical += 1
                     self.__update_lane_capacity()
                     self.__critical_budget = (self.__critical_budget or BREADCRUMB_INGRESS_CRITICAL_BURST) - 1
                 else:
+                    if backlog:
+                        self.__reserved_normal += 1
                     self.__critical_budget = BREADCRUMB_INGRESS_CRITICAL_BURST
                 return item
         return None
@@ -749,13 +770,16 @@ class BreadcrumbDurableSpool:
         result: List[tuple[Dict[str, Any], bool, int]] = []
         batch_deadline: Optional[float] = None
         while len(result) < self.batch_size:
-            item = self.__take_next()
+            # Once the normal batch is ready, combine only work already
+            # available to the writer. Never extend the wait for more input.
+            backlog = len(result) >= DEFAULT_BREADCRUMB_DURABLE_BATCH_SIZE
+            item = self.__take_next(backlog)
             if item is not None:
                 result.append(item)
                 if batch_deadline is None:
                     batch_deadline = time.monotonic() + self.flush_interval_seconds
                 continue
-            if batch_deadline is None or self.__stop.is_set():
+            if backlog or batch_deadline is None or self.__stop.is_set():
                 break
             remaining = batch_deadline - time.monotonic()
             if remaining <= 0:
@@ -1122,6 +1146,13 @@ class BreadcrumbDurableSpool:
                 self.__health["last_error_class"] = "retention_failure"
             return False
 
+    def __record_flush_locked(self, count: int) -> None:
+        """Only include complete records from a successfully flushed prefix."""
+        self.__health["flush_count"] += 1
+        self.__health["max_flush_records"] = max(self.__health["max_flush_records"], count)
+        if count > DEFAULT_BREADCRUMB_DURABLE_BATCH_SIZE:
+            self.__health["backlog_flushes"] += 1
+
     def __write_batch(self, batch: List[tuple[Dict[str, Any], bool, int]]) -> None:
         written_count = 0
         success_accounted = False
@@ -1201,14 +1232,14 @@ class BreadcrumbDurableSpool:
             if write_error is not None:
                 # Only a successfully flushed prefix counts as written.
                 with self.__lock:
-                    self.__health["flush_count"] += 1
+                    self.__record_flush_locked(written_count)
                 raise write_error
             # The bytes and flush have succeeded. Account them before the
             # retention check so a later prune failure cannot rewrite a true
             # successful flush as data loss.
             with self.__lock:
                 self.__health["written"] += len(batch)
-                self.__health["flush_count"] += 1
+                self.__record_flush_locked(len(batch))
                 self.__health["last_error_class"] = None
             written_count = len(batch)
             success_accounted = True
@@ -3855,6 +3886,7 @@ class BreadcrumbTraceCollector:
                 total_capacity=BREADCRUMB_DURABLE_TOTAL_CAPACITY,
                 critical_capacity=BREADCRUMB_DURABLE_CRITICAL_CAPACITY,
                 normal_capacity=BREADCRUMB_DURABLE_NORMAL_CAPACITY,
+                batch_size=BREADCRUMB_DURABLE_BATCH_SIZE_MAX,
                 upstream_health_getter=self.__durable_upstream_health,
             )
             with self.__lock:
