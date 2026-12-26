@@ -906,6 +906,17 @@ class Model:
         self.__notify_legacy_overlay_correction_if_needed(file_id, file)
         self.__notify_versioned_change(file, global_version, scope_version)
 
+    def publish_child_move(self, file_id: str) -> None:
+        """Publish the start of child placement without rebuilding or retiring peer counters."""
+        root = self.__files_by_id.get(file_id)
+        if (root is None or not root.is_dir or not root.remote_present or root.explicitly_stopped
+                or root.current_child_active or root.is_stoppable or root.final_move_succeeded
+                or root.final_move_active or root.complete_local_coverage
+                or root.state not in (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING)):
+            return
+        root.final_move_active = True
+        self.__publish_overlay_change(file_id, root, caller="child_placement")
+
     def notify_summary_changed(self) -> None:
         """Wake compact-summary listeners without inventing a file mutation.
 

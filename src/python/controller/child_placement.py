@@ -615,7 +615,9 @@ class ChildPlacement:
                 if self.merge is not None and retirement is None:
                     return MoveFromStagingResult.DEFERRED
                 activity = None
-                if retirement is None and self.native is not None and scope.pair_id is not None:
+                # A native rename can still fall back to a private copy.
+                # Only a submitted copy consumes this presentation identity.
+                if self.native is not None and scope.pair_id is not None:
                     activity = ChildCopyActivity(scope.pair_id, scope.root, scope.child, self.native.handoff_current)
                 boundary = ChildPublicationBoundary(
                     self.fence,

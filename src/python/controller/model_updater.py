@@ -2087,7 +2087,7 @@ class ModelUpdater:
         return startup_recovery_gates
 
     def _settle_children(self, model_builder: ModelBuilder, scan_wave: UpdateScans, transfer: TransferUpdate,
-                         child_trace: ChildTrace) -> None:
+                         child_trace: ChildTrace, folders: FolderPublication) -> None:
         controller = self._controller
         # A mirror/directory job owns only its root lifecycle.  Its scanner
         # tree can nevertheless prove one staging leaf complete while another
@@ -2164,6 +2164,8 @@ class ModelUpdater:
                 prune=prune,
                 stopped=getattr(controller, "_Controller__is_explicitly_stopped", None), trace=child_trace,
             )
+            if candidates.rows:
+                folders.publish_child_copies(candidates.rows, completions.snapshot())
 
     def _retain_progress(self, model_builder: ModelBuilder, scan_wave: UpdateScans, transfer: TransferUpdate) -> None:
         controller = self._controller
@@ -2281,7 +2283,7 @@ class ModelUpdater:
                     controller._Controller__pending_completion_progress, published, self._completed_folder_move_binding):
                 self._invalidate_pending_completion_progress_floor(controller, key)
                 model_builder.request_rebuild()
-        self._settle_children(model_builder, scan_wave, transfer, child_trace)
+        self._settle_children(model_builder, scan_wave, transfer, child_trace, folders)
         self._retain_progress(model_builder, scan_wave, transfer)
         return sources.added_pair is not None or choice.route.required or choice.roots.applied or choice.pair.published or \
             choice.delta.applied

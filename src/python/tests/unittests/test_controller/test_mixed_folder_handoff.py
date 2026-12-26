@@ -369,11 +369,17 @@ def test_split_folder_keeps_renamed_child_during_active_stage_scan(tmp_path, rem
 
 @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
 @pytest.mark.parametrize("last_in_final", [False, True])
-def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch, last_in_final):
+@pytest.mark.parametrize("fallback", [False, True])
+def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch, last_in_final, fallback):
     from threading import Event
     from controller import placement_publication
 
-    with tempfile.TemporaryDirectory(dir="/dev/shm") as output, _controller(tmp_path, Path(output)) as (owner, scan):
+    if fallback:
+        import errno
+        monkeypatch.setattr(placement_publication, "strict_placement_rename",
+                            lambda *_: OSError(errno.EXDEV, "copy required"))
+    device = tmp_path if fallback else "/dev/shm"
+    with tempfile.TemporaryDirectory(dir=device) as output, _controller(tmp_path, Path(output)) as (owner, scan):
         owner._Controller__explicit_staging_path_configured = True
         final = Path(output) / "one" / "series"
         stage = tmp_path / "one" / "stage" / "series"
@@ -405,6 +411,13 @@ def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch, l
                 _retire(owner)
                 scan()
                 _drive(owner, entered.is_set)
+                # No later directory scan should be needed to see the copy.
+                row = _record(owner, key)
+                assert row["view"]["status"] == "moving"
+                assert not row["view"]["actions"]
+                frames = [entry.record() for _, _, entry in versions if entry is not None]
+                render_model_records({"records": frames})
+                assert all(frame["view"]["visible_status"] != "stopped" for frame in frames)
                 versions.clear()
                 # Rescanning can end the retirement wait while a private
                 # worker still owns the other file in the same folder.

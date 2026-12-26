@@ -877,10 +877,11 @@ class PrivateMoveCopy:
             return not preparing or (not self._closing and not job.discard and not job.ready
                                      and job.thread is not None and job.error is None and job.final_verification is None)
 
-    def _publishing_copy_locked(self) -> _Copy | None:
+    def _publishing_copy_locked(self, *, submitted: bool = False) -> _Copy | None:
         job = self._copy
-        if (self._closing or job is None or job.ticket is None or job.discard or job.error is not None
-                or job.final_verification is not None):
+        if (self._closing or job is None or job.discard or job.error is not None
+                or job.final_verification is not None
+                or (job.ticket is None and not (submitted and job.thread is not None))):
             return None
         return job
 
@@ -895,7 +896,8 @@ class PrivateMoveCopy:
     def current_publication_source(self) -> tuple[object, ...] | None:
         """Snapshot only. Never check controller ownership while holding the lane lock."""
         with self._lock:
-            job = self._publishing_copy_locked()
+            # A submitted child already owns the work while creating its ticket.
+            job = self._publishing_copy_locked(submitted=True)
             return job.publication_source if job is not None else None
 
     def active_scratch_directory(self, target: str) -> Optional[str]:

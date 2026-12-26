@@ -30,6 +30,7 @@ class DownloadRow:
         file = self._tree.detached_snapshot()
         file.state = self._published.state
         file.final_move_pending = self.summary.final_move_pending
+        file.final_move_active = self.summary.final_move_active
         file.download_progress = self._published.download_progress
         file.transferred_size = self._published.transferred_size
         file.downloading_speed = self._published.downloading_speed

@@ -787,13 +787,24 @@ class NativeChildRecovery(Generic[_Authority]):
             if not plan.is_current() or ((pair, root) not in busy and ModelFile.build_file_id(root, pair) not in pending):
                 self.finish_merge_plan(pair, plan)
 
-    def live_child_settlements(self, pair_id: str, root_name: str) -> Iterator[NativeChildAttempt[_Authority]]:
+    def _owned_children(self, pair_id: str, root_name: str) -> Iterator[NativeChildAttempt[_Authority]]:
         if not self._closed:
             for attempt in self._attempts.values():
                 scope = attempt.scope
                 if (scope.pair_id == pair_id and scope.root == root_name and not scope.directory
-                        and attempt.authority is not None and attempt.placement.settling_live_child()):
+                        and attempt.authority is not None):
                     yield attempt
+
+    def anchored_children(self, pair_id: str, root_name: str) -> Iterator[NativeChildAttempt[_Authority]]:
+        """An anchored child can switch from rename to copy before another scan."""
+        for attempt in self._owned_children(pair_id, root_name):
+            if attempt.reservation is not None and attempt.placement.has_rename_to_commit():
+                yield attempt
+
+    def live_child_settlements(self, pair_id: str, root_name: str) -> Iterator[NativeChildAttempt[_Authority]]:
+        for attempt in self._owned_children(pair_id, root_name):
+            if attempt.placement.settling_live_child():
+                yield attempt
 
     def remember(self, scope: NativeChildScope, binding: NativeRenameBinding) -> None:
         self._attempts.setdefault(scope.file_id, NativeChildAttempt(scope, NativeChildPlacement(binding)))

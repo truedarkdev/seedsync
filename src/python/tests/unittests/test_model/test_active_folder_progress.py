@@ -64,6 +64,63 @@ def status_for(root: ModelFile, job_id: int = JOB_ID) -> LftpJobStatus:
     return status
 
 
+@pytest.mark.parametrize("peer_pair", ["pair", "other"])
+def test_child_move_publishes_one_immutable_root_without_touching_peer_counters(peer_pair):
+    model = Model()
+    root = active_folder(100, 100)
+    root.is_stoppable = False
+    root.state = ModelFile.State.DEFAULT
+    root.remote_present = root.remote_has_transferable_content = True
+    model.add_file(root)
+    peer = ModelFile("peer" if peer_pair == "pair" else root.name, True)
+    peer.path_pair_id = peer_pair
+    peer.remote_size = REMOTE_BYTES
+    peer.state = ModelFile.State.DOWNLOADING
+    peer.is_stoppable = True
+    model.add_file(peer)
+    model.start_download_snapshots()
+    identity = (JOB_ID, LftpJobStatus.Type.MIRROR.value)
+    counters = ActiveProgressOverlay(0, LATEST_BYTES, 100, None)
+    assert model.publish_active_lftp_root_counters(
+        {peer.file_id: counters}, {peer.file_id: identity}, lambda _: True, lambda _: EPOCH,
+    ) == ({peer.file_id}, "accepted")
+    before = model.downloads
+    model.publish_child_move(root.file_id)
+    model.publish_child_move(root.file_id)
+    after = model.downloads
+    assert after.version == before.version + 1
+    previous = before.lookup("pair", root.file_id)
+    current = after.lookup("pair", root.file_id)
+    assert not previous.detached_file().final_move_active
+    assert previous.summary.project().visible_state == "stopped"
+    assert current.detached_file().final_move_active and current.record()["final_move_active"]
+    assert current.summary.project().visible_state == "moving"
+    assert current.summary.project().transferred == 100
+    assert before.lookup(peer_pair, peer.file_id) is after.lookup(peer_pair, peer.file_id)
+    assert model.active_progress_overlay(peer.file_id) == counters
+    assert model.published_file_job_identity(peer.file_id) == identity
+
+
+@pytest.mark.parametrize("reason", ["active", "stop", "queued", "other_child", "complete", "failure", "missing"])
+def test_child_move_does_not_override_other_owners_or_terminal_states(reason):
+    model = Model()
+    root = active_folder(100, 100)
+    root.is_stoppable = reason == "active"
+    root.remote_present = reason != "missing"
+    root.explicitly_stopped = reason == "stop"
+    root.current_child_active = reason == "other_child"
+    root.complete_local_coverage = reason == "complete"
+    if reason == "queued":
+        root.state = ModelFile.State.QUEUED
+    if reason == "failure":
+        root.state = ModelFile.State.MOVE_FAILED
+    model.add_file(root)
+    model.start_download_snapshots()
+    before = model.downloads
+    model.publish_child_move(root.file_id)
+    assert model.downloads is before and not root.final_move_active
+
+
 def test_stop_publishes_next_authoritative_folder_state_without_older_downloading_row():
     model, root = model_with_active_overlay(0)
     listener = Mock()

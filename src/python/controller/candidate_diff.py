@@ -114,7 +114,10 @@ class CandidateDiff:
         if new_file is not None and retains_activity(
             old_file, new_file, folder_evidence, staged_partial,
             lambda path, pair: self.moves.controller._Controller__is_explicitly_stopped(path, pair),
-            awaiting_scan=staged_partial and self._awaiting_folder_scan(new_file),
+            awaiting_scan=staged_partial and (
+                self._awaiting_folder_scan(new_file)
+                or self.moves.controller.placement_continuity.anchored_child(new_file) is True
+            ),
         ):
             new_file.state = ModelFile.State.DOWNLOADING
 

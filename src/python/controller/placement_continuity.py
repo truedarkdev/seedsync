@@ -59,7 +59,23 @@ class PlacementContinuity:
         return self.native_child(file) is not None
 
     def child_active(self, file: ModelFile) -> bool:
-        return self.native_current(file) or self.copying_child(file) is not None
+        return self.native_current(file) or self.preparing_copy(file)
+
+    def preparing_copy(self, file: ModelFile) -> bool:
+        if self._stopped(file.full_path, file.path_pair_id):
+            return False
+        return self.copying_child(file) is not None or self.anchored_child(file, fallback=True)
+
+    def anchored_child(self, file: ModelFile, *, fallback: bool = False) -> bool:
+        owner, pair = self._native_children(), file.path_pair_id
+        if owner is None or pair is None:
+            return False
+        # This is presentation only. A preparation cannot account for
+        # a missing staged leaf or provide proof of a completed move.
+        return any((not fallback or attempt.placement.fallback is not None)
+                   and attempt.retry_at <= monotonic() and attempt.authority is not None
+                   and attempt.authority.scan_guard() and not self._stopped(attempt.scope.child, pair)
+                   for attempt in owner.anchored_children(pair, file.name))
 
     def copying_child(self, file: ModelFile) -> str | None:
         if self.copies is None or file.path_pair_id is None:

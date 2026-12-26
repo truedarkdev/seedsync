@@ -44,6 +44,7 @@ from controller.download_start_lifecycle import DownloadStartLifecycle
 from controller.scan.final_visibility import FinalMoveVisibility
 from controller.command_targets import CommandTargetPublication
 from controller.path_pair_refresh import PathPairRefreshRequests
+from controller.placement_continuity import PlacementContinuity
 from controller.scan.authority_state import QueueScanObservations, ScanAuthorityState
 from controller import Controller, ControllerPersist, ModelBuilder
 from controller.poll_trace import PollTrace
@@ -186,6 +187,12 @@ class _SynchronousStatusController(SimpleNamespace):
             self._Controller__folder_writes = FolderWrites(self._Controller__persist, lambda: None, self.logger)
         self.queue_events = Controller.queue_events.func(self)
         self.scans = Controller.scans.func(self)
+        self.placement_continuity = PlacementContinuity(
+            lambda: self._placement_paths, lambda: getattr(self, "_Controller__native_children", None),
+            lambda: (getattr(self, "_Controller__local_scan_process", None),
+                     getattr(self, "_Controller__progressive_local_scan_state", None)),
+            self._Controller__is_explicitly_stopped, wake=lambda: None, logger=self.logger, config_path=lambda: None,
+        )
         self._path_pair_refresh = PathPairRefreshRequests()
         self.command_targets = CommandTargetPublication(lambda: self._Controller__model)
         self.scan_authority = ScanAuthorityState(

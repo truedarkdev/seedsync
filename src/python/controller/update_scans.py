@@ -13,6 +13,7 @@ from model import Model, ModelFile
 from system import SystemFile
 
 from . import private_observation
+from .child_finalization import ChildFinalizationCandidate
 from .final_folder_presentation import FinalFolderPresentationHolds, final_presentation_sources
 from .model_builder import ModelBuilder
 from .scan.contract import ScannerResult
@@ -46,6 +47,7 @@ from .scan.reconciliation import ReconciledScan
 
 if TYPE_CHECKING:
     from .controller import Controller
+    from .pending_completion import PendingCompletionSnapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +92,21 @@ class FolderPublication:
                 candidate.full_path, candidate.path_pair_id,
             ),
         )
+
+    def publish_child_copies(
+            self, rows: tuple[ChildFinalizationCandidate, ...], pending: PendingCompletionSnapshot,
+    ) -> None:
+        """A child can start after structural publication, with no later scan to refresh its parent."""
+        if not pending.by_pair:
+            return
+        for pair, name in {(row.path_pair_id, row.root_name) for row in rows}:
+            key = pending.by_pair.get(pair, {}).get(name)
+            if key is None:
+                continue
+            current = self.model.published_file(key)
+            if (current is not None and not current.final_move_active
+                    and self.controller.placement_continuity.preparing_copy(current) is True):
+                self.model.publish_child_move(key)
 
     def annotate(self, scans: UpdateScans, file: ModelFile, previous: Optional[ModelFile] = None) -> None:
         file.final_move_active = False
