@@ -280,6 +280,7 @@ _COUNTERS = frozenset((
     COUNTER_PAIR_SAFETY_REJECT_CROSS_PAIR_TOUCH,
     "progressive_delta_publications", "progressive_delta_root_visits",
     "active_transfer_delta_publications", "active_transfer_delta_root_visits",
+    "settled_paired_child_rows_reused",
     "scan_priority_requests", "scan_priority_interrupts",
     "scan_priority_targeted_runs", "scan_priority_full_followups",
     "model_builder_cache_invalidation_local_files", "model_builder_cache_invalidation_remote_files",

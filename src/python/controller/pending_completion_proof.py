@@ -87,10 +87,15 @@ class CompletionCandidateSources:
     def placement(
             self, pending: PendingCompletions, file_id: str, authority: CompletionAuthority,
             regular: RegularSourceProof | None, receipt: dict[str, object] | None, *, recovering: bool,
-            final_folder: bool = False,
+            final_folder: bool = False, unchanged_wait: bool = False,
     ) -> CompletionPlacement:
         if authority.blocker is not None:
-            pending.invalidate_authority(file_id)
+            # A full render can revisit the negative check retained by the
+            # scheduler. Losing it here would schedule another full render as
+            # soon as the outstanding poll returns, without any new file proof.
+            if not (unchanged_wait and authority.blocker is CompletionBlocker.POLL
+                    and not recovering and pending.awaiting_source(file_id)):
+                pending.invalidate_authority(file_id)
             _, reason, proof = authority.blocker.value
             return CompletionPlacement(None, reason, proof)
         # A candidate can acknowledge scope authority before its physical

@@ -86,11 +86,12 @@ class DirectProgress:
             self, model: Model, builder: ModelBuilder, poll: CounterPoll, *,
             known: Callable[[str], bool], stopped: Callable[[str, str | None], bool],
             current: Callable[[], bool], lifecycle: Callable[[str], object],
+            before_rebuild: bool = False,
     ) -> None:
         if not poll.fresh:
             return
         try:
-            if builder.has_only_live_progress_with_active_scan() is not True:
+            if not before_rebuild and builder.has_only_live_progress_with_active_scan() is not True:
                 return
         except Exception:
             return
@@ -130,7 +131,10 @@ class DirectProgress:
             # The updater still owns its builder. It sees only detached predicates
             # while projecting trees, never a reference into the published model.
             try:
-                overlays = project(self.base.__contains__, eligible.__contains__)
+                if before_rebuild:
+                    overlays = project(self.base.__contains__, eligible.__contains__, selected=set(poll.raw))
+                else:
+                    overlays = project(self.base.__contains__, eligible.__contains__)
                 admission = admit_direct_root_counters(poll.rows, overlays, self.prior_jobs)
             except Exception:
                 # A failed calculation can also return after a newer publication.
@@ -167,7 +171,7 @@ class DirectProgress:
                     self.outcome = "lifecycle_epoch"
                     return
             _, self.outcome = model.publish_active_lftp_root_counters(
-                overlays, self.jobs, lambda _: current(), lifecycle, retire_omitted=not changed,
+                overlays, self.jobs, lambda _: current(), lifecycle, retire_omitted=not changed and not before_rebuild,
             )
             if self.accepted:
                 self._retain(model, builder, overlays)

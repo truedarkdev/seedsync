@@ -140,8 +140,47 @@ class ProgressPublication:
 
     def publish_direct(self, builder: ModelBuilder, rows: Sequence[TransferStatus], raw_count: int, malformed: Set[str]) -> None:
         counter_poll = CounterPoll(self._poll.intake.fresh_healthy, rows, self._poll.raw, raw_count, malformed)
-        self.direct.publish(self._model, builder, counter_poll, known=self._contains,
-                            stopped=self._authority.stopped, current=self._current, lifecycle=self._authority.root_epoch)
+        early = self._before_rebuild(builder, counter_poll)
+        self.direct.publish(self._model, builder, early or counter_poll, known=self._contains,
+                            stopped=self._authority.stopped, current=self._current, lifecycle=self._authority.root_epoch,
+                            before_rebuild=early is not None)
+        if early is not None:
+            # Publishing a newer count never consumes the structural refresh.
+            self.direct.reconcile = True
+
+    def _before_rebuild(self, builder: ModelBuilder, counters: CounterPoll) -> CounterPoll | None:
+        """Only advance unchanged running folders from the exact complete poll."""
+        if (not counters.fresh or not counters.rows or counters.malformed
+                or len(counters.rows) != counters.raw_count or len(counters.raw) != counters.raw_count):
+            return None
+        admit = getattr(builder, "can_publish_during_rebuild", None)
+        if not callable(admit):
+            return None
+        poll = self._poll
+        receipt = poll.state.origin(poll.epoch)
+        if (receipt is None or receipt is not poll.state.latest or receipt.statuses is not poll.intake.rows
+                or not receipt.complete or receipt.unobserved or receipt.exits or not self._current()):
+            return None
+        selected = []
+        for row in counters.rows:
+            key = row.file_id
+            if (self.statuses.get(key) is not row or key in self._pending or row.path_pair_id is None
+                    or admit(key) is not True):
+                continue
+            source = poll.healthy_sources.get(key)
+            prior, job = self._model.published_file_with_job_identity(key)
+            if (source is None or source is not builder.get_remote_source_root(key)
+                    or prior is None or job is None or job != self.structural_identity(prior)
+                    or prior.remote_size != source.size or type(prior.transferred_size) is not int
+                    or type(prior.download_progress) is not int
+                    or not prior.download_progress <= row.total_transfer_state.percent_local < 100
+                    or not prior.transferred_size <= row.total_transfer_state.size_local < source.size):
+                continue
+            selected.append(row)
+        if not selected:
+            return None
+        raw = {row.file_id: counters.raw[row.file_id] for row in selected}
+        return CounterPoll(True, selected, raw, len(selected), counters.malformed)
 
     @cached_property
     def _mirror_ownership_index(self) -> dict[str, JobIdentity]:

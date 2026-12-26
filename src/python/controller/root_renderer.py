@@ -87,7 +87,7 @@ class RootRenderer:
                                _RenderedTransfer],
             apply_lifecycle: Callable[[ModelFile, SystemFile | None], None],
             verify_stage: Callable[[], bool], *,
-            witness: InputArbitrationWitness | None = None,
+            settled_children: ModelFile | None = None, witness: InputArbitrationWitness | None = None,
             observe_completion: Callable[[ChildSourcePlan, ModelFile, RootCompletionProjection], None] | None = None,
             observe_child: ChildObserver | None = None,
     ) -> RootRenderResult:
@@ -133,6 +133,7 @@ class RootRenderer:
             root_witness.credit.root_bytes = row.transferred_size if root_credit.owns_counter else None
         children = self.children.render(
             row, sources, status, root_credit.owns_counter, root_file_id=file_id,
+            settled=settled_children if origin == "final" and transfer.displayed is None else None,
             input_witness=witness, root_witness=root_witness, observer=observe_child,
             check_stage_bytes=stage_completion_eligible(
                 remote, local, has_status=status is not None, explicitly_stopped=facts.stopped,

@@ -25,7 +25,7 @@ from .pending_completion_floor import (
 )
 from .pending_folder import staged_partial_folders
 from .pending_completion_proof import (
-    CompletionCandidateSources, CompletionPlacement,
+    CompletionBlocker, CompletionCandidateSources, CompletionPlacement,
     CompletionRoute,
     pending_completion_subject,
 )
@@ -141,6 +141,12 @@ class CandidateMoves:
                 placement = self.sources.placement(
                     self.controller._pending_completions, file_id, authority, regular, receipt, recovering=recovering,
                     final_folder=authority.blocker is None and file.is_dir and self._rediscovered_folder(file),
+                    unchanged_wait=(
+                        authority.blocker is CompletionBlocker.POLL and not recovering
+                        and self.candidate.evidence.gate.unchanged_wait(
+                            self.controller._pending_completions, file, self.controller._Controller__is_explicitly_stopped,
+                        )
+                    ),
                 )
                 if authority.folder_peer and placement.route is not None:
                     # The writer only captures and joins evidence. Worker results

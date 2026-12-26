@@ -206,6 +206,19 @@ class CompletionGate:
         except Exception:
             return
 
+    def unchanged_wait(self, pending: PendingCompletions, file: ModelFile,
+                       stopped: Callable[[str, str | None], bool], *, refreshing: bool = False) -> bool:
+        """A disjoint poll cannot supply missing bytes. This never authorizes placement."""
+        key = file.file_id
+        missing, waiting = not file.complete_local_coverage, pending.awaiting_source(key)
+        unchanged = (missing or waiting) if refreshing else (missing and waiting)
+        return (
+            unchanged and file.is_dir and file.path_pair_id is not None
+            and bool(self.poll.active) and key not in self.poll.active
+            and file.name not in self.poll.unscoped and not file.explicitly_stopped
+            and not stopped(file.full_path, file.path_pair_id)
+        )
+
     def needs_rebuild(self, pending: PendingCompletions, model: Model, covered: Set[str | None],
                       stopped: Callable[[str, str | None], bool],
                       take_ready: Callable[[str | None, str], bool] | None, *, refreshing: bool = False) -> bool:
@@ -227,19 +240,7 @@ class CompletionGate:
                 authority, _ = self.read(file, file_id)
                 reason = authority.blocker.value[0] if authority.blocker is not None else None
                 if authority.blocker is CompletionBlocker.POLL:
-                    # Only remember a negative scheduling decision across a failed
-                    # poll. A missing source and missing bytes cannot be repaired
-                    # by polling an unrelated transfer. A scan, ready signal or new
-                    # retirement still wakes the root. Placement always rereads proof.
-                    missing = not file.complete_local_coverage
-                    waiting = pending.awaiting_source(file_id)
-                    unchanged = (missing or waiting) if refreshing else (missing and waiting)
-                    keep_acknowledgement = (
-                        unchanged and file.is_dir and file.path_pair_id is not None
-                        and bool(self.poll.active) and file_id not in self.poll.active
-                        and file.name not in self.poll.unscoped and not file.explicitly_stopped
-                        and not stopped(file.full_path, file.path_pair_id)
-                    )
+                    keep_acknowledgement = self.unchanged_wait(pending, file, stopped, refreshing=refreshing)
                 if reason is None and stopped(file.full_path, file.path_pair_id):
                     reason = "explicit_stop"
             if reason is not None:

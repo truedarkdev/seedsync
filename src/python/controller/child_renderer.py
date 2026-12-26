@@ -105,6 +105,7 @@ class ChildRenderer:
     def __init__(self, markers: ChildMarkers, transfers: ChildTransfers) -> None:
         self.markers = markers
         self.transfers = transfers
+        self.settled_rows = 0
 
     def render(
         self,
@@ -113,12 +114,19 @@ class ChildRenderer:
         status: Optional[TransferStatus],
         root_owns_counter: bool,
         *, root_file_id: str,
+        settled: ModelFile | None = None,
         input_witness: InputArbitrationWitness | None = None,
         root_witness: RootInputWitness | None = None,
         check_stage_bytes: bool = False,
         observer: ChildObserver | None = None,
     ) -> RenderedChildren:
         remote, local = sources.remote, sources.local
+        if (settled is not None and root_model_file.complete_local_coverage and status is None
+                and not root_owns_counter and not check_stage_bytes
+                and root_model_file.state == ModelFile.State.DEFAULT):
+            children = _settled_children(root_model_file, settled, sources, input_witness, root_witness, observer)
+            self.settled_rows += len(children.seen_file_ids)
+            return children
         input_credit = root_witness.credit if root_witness is not None else None
         directory_rollup = None
         directory_rows: list[ModelFile] = []
@@ -295,3 +303,51 @@ class ChildRenderer:
             if observer is not None and root_model_file.is_dir else None,
             seen_file_ids,
         )
+
+
+def _settled_children(
+    root: ModelFile, template: ModelFile, sources: ChildSourcePlan,
+    witness: InputArbitrationWitness | None, target: RootInputWitness | None, observer: ChildObserver | None,
+) -> RenderedChildren:
+    """Reattach a detached, scan-only subtree. Never install a cached root or its completion decision."""
+    for row in template.iter_children():
+        root.add_child(row, _verified_unique=True)
+    root.is_extractable = template.is_extractable
+    # The current scan supplies the order, coverage evidence and identities.
+    # Recount leaf credit and completion without projecting each row again.
+    parents = [{row.name: row for row in root.iter_children()}]
+    ids = set()
+    complete = None
+    inherited = 0
+    total = None
+    direct = None
+    last_parent = -1
+    for child in sources:
+        row = parents[child.parent_index][child.name]
+        ids.add(child.file_id)
+        if child.descendant_index is not None:
+            parents.append({item.name: item for item in row.iter_children()})
+        if observer is not None and observer(
+            ChildArbitration(row, child.file_id, child.remote, child.local, None, None, None, "scan_only")
+        ):
+            inherited += 1
+        if child.is_dir or child.remote is None:
+            continue
+        complete = complete is not False and row.state == ModelFile.State.DOWNLOADED
+        if last_parent != child.parent_index:
+            last_parent, direct = child.parent_index, None
+        if row.transferred_size is not None:
+            total = (total or 0) + row.transferred_size
+            direct = (direct or 0) + row.transferred_size
+            if target is not None and target.credit is not None:
+                target.credit.descendant(target.file_id, row.transferred_size, False, False)
+        if witness is not None:
+            if target is not None and witness.has_leaf_slots:
+                witness.record_leaf(target, child.remote, row, ancestor_bytes=direct)
+            else:
+                witness.omit_leaves(1)
+    if total is not None:
+        root.transferred_size = total
+    return RenderedChildren(
+        LeafCompletion(complete, None), min(inherited, 2**31 - 1) if observer is not None else None, ids,
+    )

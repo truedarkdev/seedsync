@@ -1935,6 +1935,17 @@ class ModelBuilder:
     def has_only_live_progress_with_active_scan(self) -> bool:
         return self.__invalidations.only_live_progress_with_active_scan()
 
+    def can_publish_during_rebuild(self, key: str) -> bool:
+        """A requested refresh is still due, but neither scan nor lifecycle inputs changed."""
+        changes = self.__invalidations
+        return (
+            changes.reasons == {MODEL_BUILDER_INVALIDATION_EXPLICIT, MODEL_BUILDER_INVALIDATION_LFTP_STATUSES}
+            and key in changes.status_touched and key not in changes.status_regressed
+            and key not in changes.structural_blocked_active
+            and self.__file_id_path_pair_id(key) not in self.__lifecycle.unknown_pairs
+            and self.__active_transfer_delta_global_state_is_safe({key})
+        )
+
     def has_only_pending_active_transfer_delta(self) -> bool:
         return self.__invalidations.only_active_inputs()
 
@@ -1982,9 +1993,14 @@ class ModelBuilder:
     def build_read_only_lftp_root_counter_overlays(
             self, known_root_file_ids: Set[str] | Callable[[str], bool],
             display_transfer_safe: Optional[Callable[[str], bool]] = None,
+            *, selected: Set[str] | None = None,
     ) -> Optional[dict[str, ActiveProgressOverlay]]:
         """Normalize fresh LFTP root counters without consuming invalidations."""
         root_ids = set(self.__invalidations.status_touched)
+        if selected is not None:
+            if not selected.issubset(root_ids):
+                return None
+            root_ids = set(selected)
         if not root_ids or self.__invalidations.structural_blocked_active.intersection(root_ids) or \
                 not known_roots(root_ids, known_root_file_ids):
             return None
@@ -3078,7 +3094,9 @@ class ModelBuilder:
                 ),
             ), self.__active_sources.roots, self.__transfer_retention,
         )
-        local_rows = self.__local_folders.begin(renderer.children, self.__lifecycle) if self.__local_folders else None
+        local_rows = self.__local_folders.begin(
+            renderer.children, self.__lifecycle, self.__active_sources.file_ids,
+        ) if self.__local_folders else None
         roots = RenderedRoots([], {}, {})
         self.__cached_staging_collision_coverage = {}
         for selected in plan.roots(local_files, self.__lftp_statuses):
@@ -3101,9 +3119,13 @@ class ModelBuilder:
                 self.__transient_final_sources.get(file_id),
             )
             inputs = local_rows.inputs(selected, facts) if local_rows is not None else None
+            settled_children = None
             if inputs is not None and local_rows is not None:
                 reused = local_rows.restore(file_id, inputs)
-                if reused is not None:
+                if reused is not None and remote is not None:
+                    # The root still needs fresh coverage, lifecycle and placement checks.
+                    settled_children = reused[0]
+                elif reused is not None:
                     row, children = reused
                     self.__stage_placement.forget(file_id)
                     roots.local_source_origins[file_id] = "final"
@@ -3134,6 +3156,7 @@ class ModelBuilder:
                     stopped=self.__lifecycle.stopped, statuses=self.__lftp_statuses,
                     ambiguous_status=self.__ambiguous_lftp_status_file_ids,
                 ),
+                settled_children=settled_children,
                 witness=witness, observe_completion=observe_completion if trace is not None else None,
                 observe_child=(lambda child: self.__observe_rendered_child(file_id, child))
                 if self.__render_trace.lifecycle_enabled() else None,
@@ -3168,6 +3191,11 @@ class ModelBuilder:
             ))
         if local_rows is not None and local_rows.reused:
             self.__render_trace.reused_local_rows(local_rows.reused)
+        if renderer.children.settled_rows and self.__performance_diagnostics is not None:
+            try:
+                self.__performance_diagnostics.increment("settled_paired_child_rows_reused", renderer.children.settled_rows)
+            except Exception:
+                pass
         return roots
 
     def __choose_render_transfer(

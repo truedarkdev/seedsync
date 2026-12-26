@@ -65,6 +65,83 @@ def _downloads(tmp_path):
             scanner.close_queues()
 
 
+@pytest.mark.parametrize("change", [
+    "none", "replacement", "incomplete", "regression", "stop", "unknown", "changed_scan", "peer_regression",
+    "peer_unknown",
+])
+def test_fresh_mirror_counters_precede_an_explicit_rebuild_without_skipping_it(tmp_path, change):
+    with _downloads(tmp_path) as controller:
+        pairs = ("one", "two")
+        keys = [ModelFile.build_file_id("peer", pair) for pair in pairs]
+        for key in keys:
+            answer = _submit(controller, Controller.Command.Action.QUEUE, key)
+            _drive(controller, lambda: answer)
+            assert answer == ["ok"]
+
+        builder = controller._Controller__model_builder
+        status = controller._lftp_status
+        controller._Controller__lftp = Mock(spec=Lftp, last_status_poll_healthy=True)
+
+        def received():
+            rows, raw = [], []
+            for job, (pair, key) in enumerate(zip(pairs, keys), 1):
+                level = 20 if altered == "peer_regression" and pair == "one" else progress
+                row = _status(job + int(altered == "replacement"), pair, level)
+                row.remote_path = str(tmp_path / pair / "remote" / "peer")
+                row.local_path = str(tmp_path / pair / "stage") + "/"
+                rows.append(row)
+                raw.append((key, pair, row.remote_path, row.local_path, row.type, row.state, row.job_correlation))
+            result = TransferPoll(rows, True, altered != "incomplete", tuple(raw), True)
+            status.accept_native(result, controller._Controller__progress_publication_epoch, None)
+            return rows, True
+
+        def turn(reply):
+            status.refresh_at()
+            controller._get_lftp_status_snapshot = reply
+            controller.runtime_turn.run()
+
+        def visible():
+            return [controller.get_model_root_updates(pair, [key])["records"][0]["transferred_size"]
+                    for pair, key in zip(pairs, keys)]
+
+        progress, altered = 10, "none"
+        turn(received)
+        progress = 30
+        turn(received)
+        assert visible() == [30, 30]
+        builder.request_rebuild()
+        turn(lambda: status.begin_poll(asynchronous=True))
+        assert visible() == [30, 30]
+        if change == "stop":
+            builder.set_stopped_files({keys[0]})
+        elif change in ("unknown", "peer_unknown"):
+            builder.set_unknown_local_path_pair_ids(set(pairs) if change == "unknown" else {"one"})
+        elif change == "changed_scan":
+            from system import SystemFile
+
+            roots = [builder.get_remote_source_root(key) for key in keys]
+            roots[0] = roots[0].copy(children=[SystemFile("replacement.bin", 100)])
+            builder.set_remote_files(roots)
+        builder.request_rebuild()
+        progress, altered = (20 if change == "regression" else 45), change
+        original = builder.build_model
+        before_render = []
+
+        def render(**kwargs):
+            before_render.append(visible())
+            return original(**kwargs)
+
+        with patch.object(builder, "build_model", render):
+            turn(received)
+        expected = {"none": [45, 45], "peer_regression": [30, 45], "peer_unknown": [30, 45]}.get(change, [30, 30])
+        assert before_render == [expected]
+        if change == "peer_regression":
+            assert visible() == [30, 45]
+        if change == "none":
+            assert visible() == [45, 45]
+            assert [controller._Controller__model.get_file(key).transferred_size for key in keys] == [45, 45]
+
+
 def _add_history(controller, tmp_path):
     name = "placed.bin"
     stage, remote, final = (tmp_path / "one" / leaf for leaf in ("stage", "remote", "final"))
@@ -996,6 +1073,20 @@ def test_refreshing_peer_progress_does_not_rebuild_an_unchanged_pending_folder(t
                 assert current["model_update_choice_full"] == first["model_update_choice_full"]
             assert pending.awaiting_source(target)
             assert owner.get_model_root_updates(pair, [peer])["records"][0]["transferred_size"] == progress
+
+        # A scan can require a full render while a disjoint poll is in flight.
+        # Revisiting placement must keep only the incomplete negative check.
+        builder.request_rebuild()
+        during = turn(lambda: state.begin_poll(asynchronous=True))
+        assert during["model_update_choice_full"] == current["model_update_choice_full"] + 1
+        assert target in pending and final.exists() is unverified
+        progress += 10
+        after = turn(healthy)
+        assert owner.get_model_root_updates(pair, [peer])["records"][0]["transferred_size"] == progress
+        if not unverified:
+            assert after["model_update_choice_full"] == during["model_update_choice_full"]
+            assert after["model_rebuild_deferred_move_pending"] == during["model_rebuild_deferred_move_pending"]
+            assert pending.awaiting_source(target)
 
         if unverified:
             # A metadata-only scan change must still permit rediscovery.

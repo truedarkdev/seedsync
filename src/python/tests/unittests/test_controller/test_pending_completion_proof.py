@@ -89,6 +89,28 @@ def test_completion_route_is_derived_from_current_proof_and_scope_only():
     builder.has_verified_complete_staging_remote_identity.assert_called_once_with("item")
 
 
+@pytest.mark.parametrize("blocker", list(CompletionBlocker))
+@pytest.mark.parametrize("mode", ["waiting", "acknowledged", "recovery", "changed"])
+def test_only_a_pending_negative_check_survives_a_blocked_placement_turn(blocker, mode):
+    pending = PendingCompletions((("root", "one", None),))
+    key = ModelFile.build_file_id("root", "one")
+    pending.acknowledge_authority(key)
+    if mode != "acknowledged":
+        pending.await_source(key)
+    builder = Mock(spec=ModelBuilder)
+    sources = CompletionCandidateSources(builder, None, {})
+    refused = sources.placement(
+        pending, key, CompletionAuthority(blocker), None, None,
+        recovering=mode == "recovery", unchanged_wait=mode != "changed",
+    )
+    assert refused.route is None
+    expected = mode == "waiting" and blocker is CompletionBlocker.POLL
+    assert pending.authority_rebuilt(key) is expected
+    assert pending.awaiting_source(key) is expected
+    builder.has_verified_complete_staging_remote_identity.assert_not_called()
+    builder.has_complete_local_coverage.assert_not_called()
+
+
 def test_pending_diff_distinguishes_unseen_folder_discard_stop_and_reservation():
     folder = ModelFile("root", True)
     prior = ModelFile("root", True)

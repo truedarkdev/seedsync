@@ -1,7 +1,8 @@
-"""Reuse a settled Local folder only while its scan and every presentation input agree."""
+"""Reuse settled rows only while both scans and every presentation input agree."""
 
 from __future__ import annotations
 
+from collections.abc import Set
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -23,6 +24,7 @@ class LocalInput(NamedTuple):
     downloaded: bool
     finalized: bool
     timestamp: float | None
+    remote: SystemFile | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,14 +45,14 @@ class LocalFolderRows:
         candidate._entries = self._entries
         return candidate
 
-    def begin(self, children: ChildRenderer, lifecycle: FileLifecycleRows) -> LocalRender:
+    def begin(self, children: ChildRenderer, lifecycle: FileLifecycleRows, active: Set[str]) -> LocalRender:
         previous, self._entries = self._entries, {}
-        return LocalRender(children, lifecycle, previous, self._entries)
+        return LocalRender(children, lifecycle, previous, self._entries, active)
 
 
 class LocalRender:
     def __init__(self, children: ChildRenderer, lifecycle: FileLifecycleRows,
-                 previous: dict[str, _Folder], current: dict[str, _Folder]):
+                 previous: dict[str, _Folder], current: dict[str, _Folder], active: Set[str]):
         self._previous, self._current = previous, current
         self._lifecycle = lifecycle
         transfers = children.transfers
@@ -61,40 +63,59 @@ class LocalRender:
             (snapshot.root_file_id for snapshot in transfers.retention.stopped.values()),
         )
         self._changed_children = self._dynamic.union(
-            lifecycle.finalized, lifecycle.downloaded or (), transfers.timestamps,
+            lifecycle.finalized, lifecycle.downloaded or (), transfers.timestamps, active,
         )
         self.reused = 0
 
     def inputs(self, selected: RootRenderInput, facts: RootLocalFacts) -> LocalInput | None:
         key, remote, local, status = selected
-        if (remote is not None or status is not None or local is None or local is not facts.scanned
+        if (status is not None or local is None or local is not facts.scanned
                 or local.path_pair_id is None or not local.is_dir or not local.has_children
                 or local.is_staging or local.has_staging_origin or local.has_staging_collision
                 or facts.stopped or facts.active or facts.child_owned or facts.unknown
                 or key in self._dynamic or local.name in self._dynamic):
             return None
+        if remote is not None and (
+                not remote.is_dir or remote.path_pair_id != local.path_pair_id
+                or remote.scan_incomplete or local.scan_incomplete or facts.published is not None):
+            return None
         return LocalInput(local, key in (facts.downloaded or ()), key in self._lifecycle.finalized,
-                          self._lifecycle.downloaded_timestamps.get(key))
+                          self._lifecycle.downloaded_timestamps.get(key), remote)
 
     def restore(self, key: str, inputs: LocalInput) -> tuple[ModelFile, set[str]] | None:
         cached = self._previous.get(key)
-        if cached is None or not cached.children.isdisjoint(self._changed_children) or cached.inputs != inputs:
+        if cached is None or not cached.children.isdisjoint(self._changed_children):
+            return None
+        try:
+            if cached.inputs != inputs:
+                return None
+            row = cached.template.detached_snapshot()
+        except RecursionError:
             return None
         self._current[key] = cached
-        self.reused += 1
-        return cached.template.detached_snapshot(), set(cached.children)
+        if inputs.remote is None:
+            self.reused += 1
+        return row, set(cached.children)
 
     def remember(self, key: str, inputs: LocalInput, result: RootRenderResult) -> None:
         # Never reuse progress or a placement decision. Lifecycle and coverage
         # of a transfer must still pass through the normal gate on every build.
+        if key in self._current:
+            return
         if (result.local_origin != "final" or result.transfer.displayed is not None
                 or result.retain_independent_stage or result.row.is_stoppable
                 or result.row.state not in (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED)):
             return
+        if inputs.remote is not None and (
+                not result.row.complete_local_coverage or result.row.state != ModelFile.State.DOWNLOADED):
+            return
         ids = frozenset(result.seen_file_ids)
         if ids and ids.isdisjoint(self._changed_children):
             try:
-                captured = inputs._replace(source=_snapshot(inputs.source))
+                captured = inputs._replace(
+                    source=_snapshot(inputs.source),
+                    remote=_snapshot(inputs.remote) if inputs.remote is not None else None,
+                )
                 self._current[key] = _Folder(captured, result.row.detached_snapshot(), ids)
             except RecursionError:
                 # Deep trees remain supported by the iterative renderer.
