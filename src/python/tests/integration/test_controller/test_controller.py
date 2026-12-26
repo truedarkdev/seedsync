@@ -1311,11 +1311,11 @@ class TestController(unittest.TestCase):
         callback.on_failure.assert_not_called()
 
     def test_command_stop_file(self):
-        TestController.my_touch(512 * 1024, "remote", "rc")
+        TestController.my_touch(2 * 1024 * 1024, "remote", "rc")
         staging_target = os.path.join(TestController.temp_dir, "local", "incomplete", "rc")
         self.controller = Controller(self.context, self.controller_persist)
         self.controller.start()
-        self.controller._Controller__lftp.rate_limit = 64 * 1024
+        self.controller._Controller__lftp.rate_limit = 256 * 1024
 
         # wait for initial scan
         self.__wait_for_initial_model()
@@ -2921,16 +2921,58 @@ class TestController(unittest.TestCase):
         shutil.rmtree(path)
         shutil.rmtree(local_path)
 
+    def test_small_get_stops_and_resumes_without_a_segment_file(self):
+        name = "small-get.bin"
+        size = 512 * 1024
+        TestController.my_touch(size, "remote", name)
+        stage = os.path.join(TestController.temp_dir, "local", "incomplete", name)
+        final = os.path.join(TestController.temp_dir, "local", name)
+        self.controller = Controller(self.context, self.controller_persist)
+        self.controller.start()
+        self.controller._Controller__lftp.rate_limit = 64 * 1024
+        self.__wait_for_initial_model()
+
+        self.__run_transfer_command(Controller.Command.Action.QUEUE, name)
+        partial = self.__wait_for_model_file(
+            name, lambda f: f.state == ModelFile.State.DOWNLOADING and f.is_stoppable
+            and 0 < (f.local_size or 0) < size and os.path.isfile(stage),
+            "GET did not report a stoppable partial transfer", timeout_seconds=8, sleep_seconds=0.01,
+        )
+        self.__run_transfer_command(Controller.Command.Action.STOP, name)
+        stopped = self.__wait_for_model_file(
+            name, lambda f: f.state == ModelFile.State.DEFAULT and f.local_size is not None
+            and partial.local_size <= f.local_size < size,
+            "Stopped GET lost progress",
+        )
+        self.assertIn(stopped.file_id, self.controller_persist.stopped_file_names)
+        held = os.stat(stage)
+        self.assertFalse(os.path.lexists(stage + ".lftp-pget-status"))
+        self.assertFalse(os.path.lexists(final))
+
+        self.__run_transfer_command(Controller.Command.Action.QUEUE, stopped.file_id)
+        self.__wait_for_model_file(
+            name, lambda f: f.state == ModelFile.State.DOWNLOADING and (f.local_size or 0) > held.st_size,
+            "GET did not continue the original prefix", timeout_seconds=8, sleep_seconds=0.01,
+        )
+        self.assertTrue(os.path.samestat(held, os.stat(stage)))
+        self.__wait_for_model_file(
+            name, lambda f: f.state == ModelFile.State.DOWNLOADED and os.path.isfile(final),
+            "Resumed GET did not reach Final", timeout_seconds=15, sleep_seconds=0.01,
+        )
+        self.assertFalse(os.path.lexists(stage))
+        self.assertFalse(os.path.lexists(stage + ".lftp-pget-status"))
+        self.__assert_final_payload_hash(final)
+
     def test_stop_refresh_resume_completion_does_not_leave_stale_downloading_state(self):
         remote_name = "resume-refresh.bin"
-        remote_size = 512 * 1024
+        remote_size = 2 * 1024 * 1024
         TestController.my_touch(remote_size, "remote", remote_name)
         staging_target = os.path.join(TestController.temp_dir, "local", "incomplete", remote_name)
         final_target = os.path.join(TestController.temp_dir, "local", remote_name)
 
         self.controller = Controller(self.context, self.controller_persist)
         self.controller.start()
-        self.controller._Controller__lftp.rate_limit = 64 * 1024
+        self.controller._Controller__lftp.rate_limit = 256 * 1024
 
         self.__wait_for_initial_model()
 
@@ -3212,7 +3254,7 @@ class TestController(unittest.TestCase):
 
     def test_stop_persisted_across_controller_restart_resumes_with_same_identity(self):
         remote_name = "resume-restart.bin"
-        remote_size = 512 * 1024
+        remote_size = 2 * 1024 * 1024
         TestController.my_touch(remote_size, "remote", remote_name)
         staging_target = os.path.join(TestController.temp_dir, "local", "incomplete", remote_name)
         final_target = os.path.join(TestController.temp_dir, "local", remote_name)
@@ -3220,7 +3262,7 @@ class TestController(unittest.TestCase):
 
         self.controller = Controller(self.context, self.controller_persist, controller_persist_path=persist_path)
         self.controller.start()
-        self.controller._Controller__lftp.rate_limit = 64 * 1024
+        self.controller._Controller__lftp.rate_limit = 256 * 1024
 
         self.__wait_for_initial_model()
 
@@ -3259,7 +3301,7 @@ class TestController(unittest.TestCase):
         self.assertEqual({stable_file_id}, self.controller_persist.stopped_file_names)
         self.controller = Controller(self.context, self.controller_persist, controller_persist_path=persist_path)
         self.controller.start()
-        self.controller._Controller__lftp.rate_limit = 64 * 1024
+        self.controller._Controller__lftp.rate_limit = 256 * 1024
 
         self.__wait_for_initial_model()
 

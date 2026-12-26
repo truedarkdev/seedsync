@@ -606,8 +606,8 @@ class LftpJobStatusParser:
 
         chunk_at_pattern = (r"^" + LftpJobStatusParser.__QUOTED_FILE_NAME_REGEX + r"\s+"
                             r"at\s+"
-                            r"\d+\s+"  # this is NOT the local size
-                            r"(?:\(\d+%\)\s+)?"  # this is NOT the local percent
+                            r"(?P<position>\d+)\s+"
+                            r"(?:\(\d+%\)\s+)?"
                             r"((?P<speed>\d+\.?\d*\s?({sz}))\/s\s+)?"
                             r"(eta:(?P<eta>{eta})\s+)?"
                             r"\s*\[(?P<desc>.*)\]$")\
@@ -617,8 +617,8 @@ class LftpJobStatusParser:
 
         chunk_at2_pattern = (r"^" + LftpJobStatusParser.__QUOTED_FILE_NAME_REGEX + r"\s+"
                              r"at\s+"
-                             r"\d+\s+"  # this is NOT the local size
-                             r"(?:\(\d+%\))")  # this is NOT the local percent
+                             r"(?P<position>\d+)\s+"
+                             r"(?:\(\d+%\))")
         chunk_at2_m = re.compile(chunk_at2_pattern)
 
         chunk_got_pattern = (r"^" + LftpJobStatusParser.__QUOTED_FILE_NAME_REGEX + r",\s+"
@@ -763,33 +763,23 @@ class LftpJobStatusParser:
                                        remote_path=result.group("remote"),
                                        local_path=result.group("local"))
                 record_shape = "none"
-                if result_at:
-                    if result.group("remote") != result_at.group("name"):
+                if at := result_at or result_at2:
+                    if result.group("remote") != at.group("name"):
                         raise ValueError("Mismatch between pget names '{}' vs '{}'".format(
-                            result.group("remote"), result_at.group("name")
+                            result.group("remote"), at.group("name")
                         ))
-                    size_local = None
-                    percent_local = None
-                    speed = None
-                    if result_at.group("speed"):
-                        speed = LftpJobStatusParser._size_to_bytes(result_at.group("speed"))
-                    eta = None
-                    if result_at.group("eta"):
-                        eta = LftpJobStatusParser._eta_to_seconds(result_at.group("eta"))
+                    # For SeedSync's single stream the output position includes
+                    # the resumed prefix. A PGET segment has only its own offset.
+                    position = None
+                    if type_ is LftpJobStatus.Type.GET and flags == "-c" and at.end() == len(line):
+                        position = int(at.group("position")) or None
+                    speed = result_at and result_at.group("speed")
+                    eta = result_at and result_at.group("eta")
                     transfer_state = LftpJobStatus.TransferState(
-                        size_local,
-                        None,  # size remote
-                        percent_local,
-                        speed,
-                        eta
+                        position, None, None,
+                        LftpJobStatusParser._size_to_bytes(speed) if speed else None,
+                        LftpJobStatusParser._eta_to_seconds(eta) if eta else None,
                     )
-                    record_shape = "at"
-                elif result_at2:
-                    if result.group("remote") != result_at2.group("name"):
-                        raise ValueError("Mismatch between pget names '{}' vs '{}'".format(
-                            result.group("remote"), result_at2.group("name")
-                        ))
-                    transfer_state = LftpJobStatus.TransferState(None, None, None, None, None)
                     record_shape = "at"
                 elif result_got:
                     got_group_basename = os.path.basename(os.path.normpath(result_got.group("name")))

@@ -242,7 +242,7 @@ class LocalMoveScans(Protocol):
 
     def partial_inventory(self, pair_id: str) -> PartialInventory | None: ...
 
-    def awaits_post_move_scan(self, pair_id: Optional[str], root_name: str, generation: int, token: int) -> bool: ...
+    def awaits_folder_scan(self, pair_id: Optional[str], root_name: str, generation: int, token: int) -> bool: ...
 
     def has_root_move_invalidation(self, path_pair_id: Optional[str], root_name: str) -> bool: ...
 
@@ -259,6 +259,12 @@ class _HeldFolder:
     move: MovePublicationScope
     withheld: bool = False
     last_stage_render: bool = False
+
+
+def _staged_folder(local: SystemFile | None) -> bool:
+    # An already placed sibling makes a mixed root look local while its
+    # last pre-move scan still includes staged descendants.
+    return local is not None and (local.is_staging or local.has_staging_origin is True)
 
 
 def _published_folder_complete(file: object, file_id: str) -> bool:
@@ -357,7 +363,7 @@ class FinalFolderPresentationHolds:
         session = scans.session_token
         fence = move.fence
         if (session and ModelFile.build_file_id(fence.name, fence.pair_id) == file_id
-                and scans.awaits_post_move_scan(*fence)
+                and scans.awaits_folder_scan(*fence)
                 and isinstance(remote, SystemFile) and remote.is_dir
                 and published is not None and _published_folder_complete(published, file_id)):
             self.__held[file_id] = _HeldFolder(
@@ -373,7 +379,7 @@ class FinalFolderPresentationHolds:
         if (current_binding(file_id, fence.pair_id) != held.move.binding
                 or scans is None or scans.session_token != held.session):
             return False
-        if scans.awaits_post_move_scan(*fence):
+        if scans.awaits_folder_scan(*fence):
             return True
         if scans.has_root_move_invalidation(fence.pair_id, fence.name):
             return False
@@ -394,8 +400,8 @@ class FinalFolderPresentationHolds:
             # A partial scan releases the move fence before its Final root
             # replaces the old Stage object in the builder. Bridge that one
             # render only, never a competing move or another scanner session.
-            last_stage = (scans is not None and held.local is not None and held.local.is_staging
-                          and not scans.awaits_post_move_scan(*held.move.fence))
+            last_stage = (scans is not None and _staged_folder(held.local)
+                          and not scans.awaits_folder_scan(*held.move.fence))
             if last_stage and held.last_stage_render:
                 del self.__held[file_id]
                 rebuild = rebuild or held.withheld
@@ -416,17 +422,23 @@ class FinalFolderPresentationHolds:
         stale_pending = (
             candidate.final_move_pending and not candidate.final_move_active
             and not old.final_move_pending and not old.final_move_active
-            and local is not None and local.is_staging
-            and _published_folder_complete(candidate, file_id)
+            and _staged_folder(local) and _published_folder_complete(candidate, file_id)
         )
         incomplete = candidate.state == ModelFile.State.DEFAULT and not candidate.complete_local_coverage
         if (held is None or not (incomplete or stale_pending) or not candidate.is_dir
                 or candidate.parent is not None or not candidate.remote_present
                 or candidate.explicitly_stopped or explicitly_stopped
-                or remote is not held.remote or local is not held.local
+                or remote is not held.remote
                 or candidate.remote_size != held.remote_size or candidate.remote_modified_timestamp != held.remote_mtime
                 or not _published_folder_complete(old, file_id) or not _published_folder_complete(published, file_id)
                 or not self.__current(file_id, held, scans, current_binding)):
             return False
+        if local is not held.local:
+            # A pre-move scan can redeliver the exact Stage tree as new
+            # objects. Only the still-fenced, complete pending row qualifies.
+            # Compare descendants too: equal sizes can hide a changed child.
+            if (not stale_pending or scans is None or not scans.awaits_folder_scan(*held.move.fence)
+                    or local != held.local):
+                return False
         held.withheld = True
         return True

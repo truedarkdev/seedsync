@@ -161,6 +161,12 @@ def project_transfer(
     tag = kind.value if kind is not None else None
     prior = previous if previous is not None and snapshot_matches_job(previous, job_id, tag) else None
     method = kind or TransferKind.STREAM
+    if (kind is TransferKind.STREAM and raw.size_remote is None and raw.size_local is not None
+            and raw.percent_local is None and remote is not None and not remote.is_dir):
+        # The single-stream engine reports a file position without a total.
+        # Only the current source can supply its denominator.
+        raw = (transfer_with_root_bytes(raw, remote.size, raw.size_local)
+               if 0 <= raw.size_local <= remote.size else raw._replace(size_local=None))
     if (method is TransferKind.SEGMENTED and raw.size_local is None and raw.percent_local is None
             and remote is not None and not remote.is_dir and 0 < fresh_checkpoint_bytes < remote.size
             and type(job_id) is int and job_id >= 0 and raw.size_remote in (None, remote.size)

@@ -1,4 +1,4 @@
-"""Production PGET samples joined with admitted Active and Local scan evidence."""
+"""Production single and segmented file samples joined with accepted scan evidence."""
 
 import pytest
 
@@ -39,6 +39,36 @@ def scans(tmp_path):
     active.set_active_files(["payload"])
     local = LocalScanner(str(final), use_temp_file=True, staging_path=str(stage))
     return active, local, sidecar
+
+
+@pytest.mark.parametrize("detail", ["", " 10 B/s eta:8s [Receiving data]"])
+def test_get_position_is_a_file_counter_only_for_an_unrestricted_single_stream(detail):
+    def observation(position, job=7, command="get -c"):
+        status, = LftpJobStatusParser().parse(f"""
+            [0] queue (sftp://someone:@localhost)
+            sftp://someone:@localhost/home/someone
+            Now executing: [{job}] {command} /remote/payload -o /local/
+            [{job}] {command} /remote/payload -o /local/
+            sftp://someone:@localhost/home/someone
+            `/remote/payload' at {position} ({position // 10}%){detail}
+        """)
+        return status
+
+    assert observation(900, command="pget -c").total_transfer_state.size_local is None
+    assert observation(900, command="get -a").total_transfer_state.size_local is None
+    assert observation(0).total_transfer_state.size_local is None
+    first = observation(239)
+    assert first.type is TransferKind.STREAM
+    assert first.total_transfer_state.size_local == 239
+    assert first.total_transfer_state.speed == (10 if detail else None)
+    builder = ModelBuilder()
+    builder.set_remote_files([SystemFile("payload", 1000, mtime_ns=1)])
+    for sample, size, percent in ((first, 239, 24), (observation(200), 239, 24),
+                                  (observation(370), 370, 37), (observation(60, job=8), 60, 6)):
+        builder.set_lftp_statuses([sample])
+        current = row(builder)
+        assert current.is_stoppable
+        assert (current.transferred_size, current.download_progress) == (size, percent)
 
 
 def setup_job():

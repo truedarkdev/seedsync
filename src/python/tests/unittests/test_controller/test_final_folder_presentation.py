@@ -155,7 +155,7 @@ class LocalScanEvidence:
     current_fence = FENCE
     completed_generation = FENCE[2]
 
-    def awaits_post_move_scan(self, pair_id, root_name, generation, token):
+    def awaits_folder_scan(self, pair_id, root_name, generation, token):
         return self.current_fence == (pair_id, root_name, generation, token)
 
     def has_root_move_invalidation(self, pair_id, root_name):
@@ -296,9 +296,60 @@ def test_child_scan_wait_follows_only_its_committed_fence(release):
     assert not holds.retire(scans, same_move)
 
 
-def test_committed_folder_does_not_reenter_moving_while_final_scan_is_being_adopted(held_folder):
+@pytest.mark.parametrize("prior", ["child", "unfinished", "root", "later", "newer_generation"])
+def test_folder_can_remain_settled_while_an_earlier_child_awaits_a_scan(prior):
+    scans = _ProgressiveScanAccumulator()
+    scans.set_session_token("local")
+    earlier = scans.begin_root_invalidation(PAIR_ID, ROOT_NAME, 5 if prior == "newer_generation" else 3)
+    if prior != "unfinished":
+        scans.finish_root_invalidation(
+            PAIR_ID, ROOT_NAME, earlier, True, STAMP + timedelta(seconds=1) if prior == "later" else STAMP,
+            child_path=None if prior == "root" else ROOT_NAME + "/part",
+        )
+    token = scans.begin_root_invalidation(PAIR_ID, ROOT_NAME, 4)
+    scans.finish_root_invalidation(PAIR_ID, ROOT_NAME, token, True, STAMP)
+    move = MovePublicationScope(MoveFence(PAIR_ID, ROOT_NAME, 4, token), BINDING)
+    holds = FinalFolderPresentationHolds()
+    published = root(PAIR_ID, ModelFile.State.DOWNLOADED)
+    remote = SystemFile(ROOT_NAME, 100, True)
+    local = SystemFile(ROOT_NAME, 100, True, has_staging_origin=True)
+    holds.record_completed(published.file_id, published, remote, local, move, scans)
+    # No extra physical authority is granted by a presentation hold.
+    assert not scans.awaits_post_move_scan(*move.fence)
+    candidate = root(PAIR_ID, ModelFile.State.DOWNLOADED)
+    candidate.final_move_pending = True
+    check = dict(scans=scans, current_binding=same_move, explicitly_stopped=False)
+    assert holds.should_keep(published, candidate, published, remote, local, **check) is (prior == "child")
+    scans.begin_root_invalidation(PAIR_ID, ROOT_NAME, 5)
+    assert not holds.should_keep(published, candidate, published, remote, local, **check)
+
+
+def test_equal_replayed_staging_tree_cannot_reopen_a_committed_move(held_folder):
     holds, scans, remote, local, published = held_folder
     local.is_staging = True
+    local.add_child(SystemFile("original", 5))
+    replay = SystemFile(ROOT_NAME, 5, True, is_staging=True)
+    replay.add_child(SystemFile("original", 5))
+    changed = SystemFile(ROOT_NAME, 5, True, is_staging=True)
+    changed.add_child(SystemFile("different", 5))
+    candidate = root(PAIR_ID, ModelFile.State.DOWNLOADED)
+    candidate.final_move_pending = True
+    check = dict(scans=scans, current_binding=same_move, explicitly_stopped=False)
+
+    assert not holds.should_keep(published, candidate, published, remote, changed, **check)
+    assert not holds.should_keep(published, root(PAIR_ID), published, remote, replay, **check)
+    assert holds.should_keep(published, candidate, published, remote, replay, **check)
+    # Once the fence releases, the last render may bridge the captured source only.
+    scans.current_fence = None
+    assert not holds.retire(scans, same_move)
+    assert not holds.should_keep(published, candidate, published, remote, replay, **check)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_committed_folder_does_not_reenter_moving_while_final_scan_is_being_adopted(held_folder, mixed):
+    holds, scans, remote, local, published = held_folder
+    local.is_staging = not mixed
+    local.has_staging_origin = True
     scans.current_fence = None
     candidate = root(PAIR_ID, ModelFile.State.DOWNLOADED)
     candidate.final_move_pending = True
