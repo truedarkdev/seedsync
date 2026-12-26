@@ -95,6 +95,7 @@ class TestControllerHandler(BaseTestWebApp):
             backend.backend_name = "sync-test"
             create_backend.return_value = backend
             controller = Controller(self.context, ControllerPersist())
+        self.addCleanup(controller._queue_resets.close)
 
         files = {}
         for name in ("authority-success", "authority-expiry", "authority-pending"):
@@ -249,6 +250,12 @@ class TestControllerHandler(BaseTestWebApp):
             self.assertEqual(120.0, success_intent.initial_scan_deadline.at)
             clock[0] = 96.0
             publish_targeted_scan_intake(success_intent)
+            generation = controller.process_wake_generation()
+            controller._Controller__process_commands()
+            # Submission wakes the controller when the journal reset is ready.
+            # Run that turn before waiting for the HTTP reply.
+            self.assertEqual(1, controller._Controller__lftp.queue.call_count)
+            self.assertTrue(controller.wait_for_process_wake(generation, 1.0))
             controller._Controller__process_commands()
             success_thread.join(timeout=1.0)
 

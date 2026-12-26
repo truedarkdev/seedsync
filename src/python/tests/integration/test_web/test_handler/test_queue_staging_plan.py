@@ -315,6 +315,12 @@ def test_normal_queue_preserves_complete_staging_leaf_during_placement(case):
             controller._Controller__drain_lftp_operations()
             controller._Controller__drain_lftp_operations()
             assert operation.pending_dispatch.queue_guard is None
+            # The HTTP handler is synchronous here. Drive the same settlement
+            # turn the running controller receives after a successful submit.
+            if reset := controller._queue_resets.pending.get(file_id):
+                callback.on_success.assert_not_called()
+                reset.future.result(timeout=3)
+                controller._Controller__process_commands()
 
         controller.queue_command = drain
         verify = queue_staging.has_custody
