@@ -21606,6 +21606,9 @@ class TestController(unittest.TestCase):
     def test_initial_manual_queue_joins_current_scoped_scans(self):
         self._exercise_initial_queue_scan_join()
 
+    def test_joined_queue_gets_its_remote_result_while_periodic_peer_scans_continue(self):
+        self._exercise_initial_queue_scan_join("periodic_peer")
+
     def test_initial_manual_queue_rejects_joined_scan_below_work_floor(self):
         self._exercise_initial_queue_scan_join("newer_local_scan")
 
@@ -21669,7 +21672,10 @@ class TestController(unittest.TestCase):
         started = [threading.Event(), threading.Event()]
         scanners = []
         failure_side = {"failed_local_scan": 0, "failed_unjoined_remote_scan": 1}.get(interrupt)
-        start_remote_late = interrupt == "failed_unjoined_remote_scan"
+        periodic = interrupt == "periodic_peer"
+        if periodic:
+            self.enterContext(patch("controller.scan.schedule.monotonic", return_value=100.0))
+        start_remote_late = periodic or interrupt == "failed_unjoined_remote_scan"
         with tempfile.TemporaryDirectory() as work, ThreadPoolExecutor(max_workers=2) as executor:
             for index in range(2):
                 path = Path(work, str(index))
@@ -21678,7 +21684,13 @@ class TestController(unittest.TestCase):
                 (path / file.name / "leaf.bin").write_bytes(b"transferable")
                 if index == 1:
                     (path / file.name / "remote-only.bin").write_bytes(b"additional bytes")
-                scanner = MultiPathLocalScanner([LocalScanner(str(path), use_temp_file=False, path_pair_id=pair_id)])
+                roots = [LocalScanner(str(path), use_temp_file=False, path_pair_id=pair_id)]
+                if periodic and index == 1:
+                    peer = Path(work, "peer")
+                    peer.mkdir()
+                    (peer / "peer.bin").write_bytes(b"another pair")
+                    roots.append(LocalScanner(str(peer), use_temp_file=False, path_pair_id="peer"))
+                scanner = MultiPathLocalScanner(roots)
                 scan = scanner.scan
 
                 def hold_scan(scan=scan, is_started=started[index], side=index, root=path):
@@ -21736,6 +21748,12 @@ class TestController(unittest.TestCase):
                 self.assertIsNone(local.current_targeted_scan_token("another-pair"))
                 original_intent = controller._Controller__deferred_queue_intents[file.file_id]
                 original_deadline = original_intent.initial_scan_deadline.at
+                if periodic:
+                    self.assertEqual({"local"}, set(original_intent.joined_rescan_tokens))
+                    scans.append(executor.submit(remote.run_loop))
+                    self.assertTrue(started[1].wait(2))
+                    controller._Controller__process_commands()
+                    callback.on_success.assert_not_called()
                 if attached_duplicate or queued_duplicate or reentrant_duplicate:
                     duplicate = Controller.Command(Controller.Command.Action.QUEUE, file.file_id)
                     original_http_deadline = command.queue_deadline_monotonic
@@ -21774,10 +21792,20 @@ class TestController(unittest.TestCase):
             for scan in scans:
                 scan.result(timeout=3)
             if start_remote_late:
+                # Explicit startup coverage must win even with a pending Queue.
                 remote.run_loop()
+            if periodic:
+                self.assertEqual((2, 2), remote.root_scan_authority_snapshot(pair_id)[1:])
+                controller._Controller__process_commands()
             updater.update()
             expected_local_generation = 1
             expected_remote_generation = 1
+            if periodic:
+                # A periodic read starts before the controller uses the published result.
+                remote.run_loop()
+                self.assertEqual((3, 3), remote.root_scan_authority_snapshot("peer")[1:])
+                self.assertEqual((3, 2), remote.root_scan_authority_snapshot(pair_id)[1:])
+                expected_remote_generation = 3
 
             def assert_original_pending():
                 controller._Controller__lftp.queue.assert_not_called()

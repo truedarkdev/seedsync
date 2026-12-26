@@ -185,6 +185,13 @@ class ScopedQueueScan:
                              else current)
         return QueueRescanPlan((baselines[0], baselines[1]), joined)
 
+    def allow_handoff(self) -> None:
+        """Let the controller consume this pair before its next periodic scan."""
+        if self.pair_id is None:
+            return
+        self.local.allow_completion(self.pair_id)
+        self.remote.allow_completion(self.pair_id)
+
     def request(self, plan: QueueRescanPlan, *, first: str | None = None) -> None:
         if self.pair_id is None:
             force_scan_with_caller(self.local, None, caller="queue_rescan")
