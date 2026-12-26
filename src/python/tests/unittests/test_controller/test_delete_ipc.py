@@ -1,7 +1,6 @@
 import logging
 import multiprocessing
 import os
-import struct
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from multiprocessing.process import BaseProcess
@@ -19,27 +18,7 @@ from lftp import LftpError
 from model import ModelFile
 from ssh import RemoteRemovePermissionError
 
-
-class ReportWriter(DeleteLocalProcess):
-    def __init__(self, path, mode, ready, release, result_writer=None):
-        super().__init__(path, "selected", result_writer=result_writer)
-        self.mode = mode
-        self.ready = ready
-        self.release = release
-
-    def run_init(self):
-        if self.mode == "startup":
-            raise FileNotFoundError("startup path")
-
-    def run_once(self):
-        if self.mode == "partial":
-            self._report_writer.sendall(b"\x80\x04\x95")
-            os.write(self._result_writer.fileno(), struct.pack("!i", 32) + b"x")
-        self.ready.set()
-        if not self.release.wait(25):
-            raise RuntimeError("Test did not release the report writer")
-        if self.mode == "large":
-            raise RemoteRemovePermissionError("permission detail " * 65536)
+from .delete_report_writer import ReportWriter
 
 
 def _register(processes, process, file_id, result=None):
