@@ -60,23 +60,28 @@ class ChildCandidates:
 
     def reserve_complete_folders(
             self, statuses: Iterable[TransferStatus], pending: Collection[str], verified: Callable[[str], bool],
+            copying_child: Callable[[str, str], str | None] | None = None,
     ) -> None:
-        """Keep a proved whole tree with its active or retiring folder owner."""
-        owned = set(pending)
+        """Keep a proved tree with its folder owner without stranding a submitted copy."""
         # A queued mirror may finish between polls. Until RUNNING or a
         # retirement handoff, its verified leaves can settle independently.
-        owned.update(row.file_id for row in statuses
-                     if row.type in FOLDER_KINDS and row.state == TransferStatus.State.RUNNING)
+        running = {row.file_id for row in statuses
+                   if row.type in FOLDER_KINDS and row.state == TransferStatus.State.RUNNING}
+        owned = running.union(pending)
         if not owned:
             return
-        selected: set[str] = set()
+        selected: dict[str, str | None] = {}
         for child in self.rows:
             root = ModelFile.build_file_id(child.root_name, child.path_pair_id)
             if root in owned:
                 owned.remove(root)
                 if verified(root) is True:
-                    selected.add(root)
-            if root in selected:
+                    # A submitted child can own the slot needed for the
+                    # folder. Leave it eligible for the usual publication checks.
+                    selected[root] = None
+                    if root not in running and child.path_pair_id is not None and copying_child is not None:
+                        selected[root] = copying_child(child.path_pair_id, child.root_name)
+            if root in selected and child.child_name != selected[root]:
                 self.active.add(child.file_id)
 
     @classmethod

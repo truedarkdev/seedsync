@@ -109,9 +109,10 @@ class ScanAccess:
         pending = progress.child_refresh_token(pair, root)
         if pending is not None:
             scanner.revisit_after_child(pair, root, *pending)
-        elif just_placed and pair in state.local_pairs and progress.awaits_child_refresh(pair, root):
-            # A different pair's traversal may still be busy after ours
-            # completed. There is no partial result to revisit in this case.
+        elif (just_placed and progress.awaits_child_refresh(pair, root)
+              and (pair in state.local_pairs or progress.partial_inventory(pair) is not None)):
+            # An unrelated traversal can outlive a complete or partially readable
+            # census. Start a fresh read without treating the old census as proof.
             scanner.prioritize_roots(pair, (root,), caller="placed-child")
 
     def child_covered(self, pair: PairId, path: str) -> tuple[bool, bool]:

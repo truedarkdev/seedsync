@@ -2170,8 +2170,10 @@ class ModelUpdater:
                             return False
                     return model_builder.has_complete_staging_folder_scan(key)
 
+                copies = controller.placement_continuity.copies
                 candidates.reserve_complete_folders(
                     transfer.rows.consumed, completions.snapshot().file_ids, verified_folder,
+                    copying_child=copies.copying_child if copies is not None else None,
                 )
             # Do not let a new leaf move invalidate a saved folder's proof
             # while the Queue is being verified. Other roots remain eligible.

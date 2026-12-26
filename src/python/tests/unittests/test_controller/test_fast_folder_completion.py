@@ -155,6 +155,26 @@ def test_whole_folder_owner_reserves_only_its_verified_children():
     assert len(candidates.file_ids) == 6
 
 
+def test_retiring_folder_keeps_only_the_submitted_copy_eligible():
+    from controller.child_reconciliation import ChildCandidates
+    from model.transfer import TransferKind, TransferStatus
+
+    running, pending, transferring = (ModelFile.build_file_id("folder", pair) for pair in ("one", "two", "three"))
+    reserved = ModelFile.build_file_id("folder/ready", "three")
+    candidates = ChildCandidates.read(lambda: tuple(
+        (key, name) for key in (running, pending, transferring) for name in ("ready", "fresh")
+    ), [])
+    candidates.active.add(reserved)
+    mirror = TransferStatus(1, TransferKind.FOLDER_WORK, TransferStatus.State.RUNNING, "folder")
+    mirror.path_pair_id = "one"
+    child = Mock(return_value="folder/ready")
+
+    candidates.reserve_complete_folders([mirror], {running, pending, transferring}, lambda _: True, child)
+
+    assert candidates.file_ids - candidates.active == {ModelFile.build_file_id("folder/ready", "two")}
+    assert [call.args for call in child.call_args_list] == [("two", "folder"), ("three", "folder")]
+
+
 def test_complete_scanned_folder_keeps_last_leaf_despite_an_older_active_sample():
     from controller.child_reconciliation import ChildCandidates
     from controller.staging_leaf_proof import verified_complete_transfer_tree

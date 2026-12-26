@@ -344,3 +344,43 @@ def test_retired_folders_reach_placement_before_an_unrelated_read_returns(tmp_pa
                     assert (final / name / "keep").read_bytes() == b"matched"
         controller.process()
         assert finished()
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
+@pytest.mark.parametrize("mixed", [False, True])
+def test_placed_child_after_incomplete_census_does_not_wait_for_another_pair(tmp_path, mixed):
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as output, _controller(tmp_path, Path(output)) as (owner, scan):
+        final = Path(output) / "one"
+        stage, remote = (tmp_path / "one" / side for side in ("stage", "remote"))
+        for base in (remote, final, stage):
+            (base / "folder").mkdir()
+        (Path(output) / "two" / "busy").mkdir()
+        if mixed:
+            (remote / "folder/keep").write_bytes(b"already placed")
+            shutil.copy2(remote / "folder/keep", final / "folder/keep")
+        leaf = "folder/leaf"
+        (remote / leaf).write_bytes(b"finished")
+        shutil.copy2(remote / leaf, stage / leaf)
+        local = owner._Controller__local_scan_process
+        progress = owner.scans.evidence().progressive
+        with _denied(final / "unrelated"):
+            scan()
+            assert not owner.scans.reconciled("one")
+            assert progress.partial_inventory("one") is not None
+            assert not (final / leaf).exists()
+            local.force_scan("two")
+            with _during_local_scan(local, "busy"):
+                _drive(owner, lambda: (final / leaf).exists() and not (stage / leaf).exists())
+                assert (final / leaf).read_bytes() == b"finished"
+
+                def finished():
+                    row, = owner.get_model_root_updates("one", [_ROOT])["records"]
+                    return row["view"]["visible_status"] == "downloaded" and not row["final_move_pending"]
+
+                _drive(owner, finished)
+                assert owner._Controller__model_builder.has_verified_final_folder_identity(_ROOT)
+                assert not owner.scans.reconciled("one")
+                assert owner.scans.observation("local", "one", "unrelated") is None
+            owner.process()
+            assert finished()
+            assert not owner._Controller__lftp.queue.called
