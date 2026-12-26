@@ -11,6 +11,20 @@ from controller.lftp_status_intake import LftpStatusObservation
 from lftp import LftpJobStatus
 
 
+@pytest.mark.parametrize("pending", [True, False])
+def test_first_ambiguous_empty_census_does_not_delay_queue_confirmation_or_prove_idle(pending):
+    state = LftpOperationOwner(lambda: None).status
+    state.configure(60_000)
+    start = datetime(2026, 1, 1)
+    for index, seconds in enumerate((0.25, 1)):
+        at = start + timedelta(seconds=index)
+        poll = LftpStatusObservation("incomplete_membership", [], True, at)
+        result = state.consume(poll, 4, current_epoch=4, awaiting_file=pending)
+        assert not result.healthy and not state.can_observe_absence(result, 4)
+        assert not state.idle_authoritative
+        assert state.next_poll_at == at + timedelta(seconds=seconds if pending else 60)
+
+
 def test_replacing_a_running_status_receipt_keeps_transport_order():
     admitted = Event()
     release = Event()

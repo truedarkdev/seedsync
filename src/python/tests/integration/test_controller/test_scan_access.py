@@ -8,6 +8,7 @@ import os
 from wsgiref.util import setup_testing_defaults
 from pathlib import Path
 import tempfile
+import time
 from urllib.parse import urlencode
 from unittest.mock import patch
 
@@ -24,11 +25,14 @@ from tests.utils import requires_live_ssh
 
 @requires_live_ssh
 @pytest.mark.timeout(50)
-@pytest.mark.parametrize("collision", [False, True])
-def test_file_queue_checks_its_own_paths_before_reply_while_peer_scan_is_held(collision):
+@pytest.mark.parametrize("collision,finish_before_poll", [
+    (True, False), (False, False), (False, True), (False, "trace_failure"),
+])
+def test_file_queue_checks_its_own_paths_before_reply_while_peer_scan_is_held(collision, finish_before_poll):
     from threading import Event, current_thread
 
     from controller import queue_staging
+    from controller.queue_trace import QueueTrace
     from system import SystemScanner
 
     fixture = fixtures.TestControllerMultiPath()
@@ -56,7 +60,7 @@ def test_file_queue_checks_its_own_paths_before_reply_while_peer_scan_is_held(co
         def hold(scanner, entry):
             if entry == "unrelated":
                 scan_started.set()
-                assert release_scan.wait(10)
+                assert release_scan.wait(35)
             return inspect(scanner, entry)
 
         def verify(staging, root, entry):
@@ -73,7 +77,46 @@ def test_file_queue_checks_its_own_paths_before_reply_while_peer_scan_is_held(co
             fixture._process_until(lambda: controller.scans.observation("local", pair, name) is not None
                                    and pair in controller.scan_authority.remote, "First scan did not finish")
             stage = Path(controller._placement_paths.stage(pair), name)
-            with patch.object(SystemScanner, "scan_single_if_present", hold), \
+            send, jobs = Lftp.queue, Lftp.status
+            sent, running, evidence = [], [], []
+            exclusion = QueueTrace.exclusion
+
+            def observe(trace, file_id, event, details, **kwargs):
+                if file_id == key and event == "queue_file_observation":
+                    evidence.append(details["reason"])
+                    if finish_before_poll == "trace_failure":
+                        raise RuntimeError("trace unavailable")
+                return exclusion(trace, file_id, event, details, **kwargs)
+
+            def queue(backend, *args, **kwargs):
+                sent.append(args[0])
+                result = send(backend, *args, **kwargs)
+                if finish_before_poll:
+                    # Hold the reply while the real SSH transfer finishes. The
+                    # controller never gets a RUNNING row for this attempt.
+                    deadline = time.monotonic() + 5
+                    while not stage.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    assert stage.read_bytes() == source.read_bytes()
+                    # The payload rename may precede the native job exit.
+                    # Observe the real terminal census here, outside the
+                    # controller poll, so the first controller read is idle.
+                    while time.monotonic() < deadline:
+                        if jobs(backend) == [] and backend.last_status_poll_healthy:
+                            break
+                        time.sleep(0.01)
+                    else:
+                        pytest.fail("The native job did not finish before polling")
+                return result
+
+            def status(backend, *args, **kwargs):
+                result = jobs(backend, *args, **kwargs)
+                running.extend(row.id for row in result or () if row.file_id == key and row.state == row.State.RUNNING)
+                return result
+
+            with patch.object(QueueTrace, "exclusion", observe), \
+                    patch.object(Lftp, "queue", queue), patch.object(Lftp, "status", status), \
+                    patch.object(SystemScanner, "scan_single_if_present", hold), \
                     patch.object(queue_staging, "roots_absent", verify), ThreadPoolExecutor(1) as pool:
                 controller._Controller__local_scan_process.force_scan(pair)
                 row = controller._Controller__model.get_file(key)
@@ -94,6 +137,11 @@ def test_file_queue_checks_its_own_paths_before_reply_while_peer_scan_is_held(co
                         return
                     assert request.result().status_int == 200
                     fixture._process_until(final.is_file, "Completion waited for the unrelated scan")
+                    assert sent == [name] and not release_scan.is_set()
+                    if finish_before_poll:
+                        assert not running
+                        assert evidence[0] == "awaiting_probe" and evidence[-1] == "verified", evidence
+                        _scoped_row(app, pair, key)
                     assert final.read_bytes() == source.read_bytes() and not stage.exists()
                 finally:
                     release_proof.set()

@@ -227,6 +227,7 @@ class QueueStatusReconciler:
             if disposition is QueueDisposition.IDLE_COMPLETION and not self.stopped(
                     dispatch.name, dispatch.path_pair_id,
             ):
+                self.completions.regular.accept_queue(file_id, dispatch.operation_sequence)
                 pair = self.path_pairs.get(dispatch.path_pair_id)
                 retired_without_running.add((
                     dispatch.name, dispatch.path_pair_id, pair.name if pair is not None else None,

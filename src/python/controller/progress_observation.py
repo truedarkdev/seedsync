@@ -238,6 +238,15 @@ def _active_delta_rejection_trace_enabled(controller: object) -> bool:
         return False
 
 
+def observe_file_check(controller: object, key: str, sequence: int, reason: str) -> None:
+    """Report only the evaluated decision. Never re-read the transfer or file."""
+    with suppress(Exception):
+        trace = getattr(controller, "queue_events").trace()
+        trace.exclusion(key, "queue_file_observation", {
+            "schema": "queue.file_observation.v1", "reason": reason,
+        }, flow_id=getattr(controller, "events").flow(key, sequence))
+
+
 def _pending_queue_attempts(controller: object) -> Mapping:
     read = getattr(controller, "_pending_queue_attempts", None)
     pending = read() if callable(read) else None

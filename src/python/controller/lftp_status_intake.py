@@ -285,7 +285,8 @@ class LftpStatusState:
         )
 
     def consume(self, observation: LftpStatusObservation, epoch: int, *, current_epoch: int,
-                is_stopped: Callable[[str, str | None], bool] | None = None) -> LftpStatusIntake:
+                is_stopped: Callable[[str, str | None], bool] | None = None,
+                awaiting_file: bool = False) -> LftpStatusIntake:
         if observation.settled and epoch != current_epoch:
             observation = LftpStatusObservation("inflight")
         kind = observation.kind
@@ -345,6 +346,10 @@ class LftpStatusState:
             finished_at, self.retry_seconds, alive_until=self.expires_at if current_lease or kind != "error" else None,
             cached=cached or (), retry_active=self.retry_active, current_lease=current_lease,
         )
+        if awaiting_file and kind == "incomplete_membership" and not rows and not cached:
+            # An ambiguous first empty reply cannot retire an accepted Queue.
+            # Ask for a new census promptly without treating it as idle.
+            retry = min(retry, _REPEATED_ACTIVE_RETRY if self.retry_active else _FIRST_ACTIVE_RETRY)
         if source == "fresh_unhealthy":
             self.rows, self.expires_at = rows, expiry
         self.retry_active = True

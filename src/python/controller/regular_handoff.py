@@ -18,7 +18,8 @@ if TYPE_CHECKING:
 def unchanged_stage(previous: ModelFile, candidate: ModelFile) -> bool:
     """A new zero after positive Local bytes is a reset, never a handoff."""
     return (
-        previous.state == ModelFile.State.DOWNLOADING and candidate.state == ModelFile.State.DEFAULT
+        previous.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
+        and candidate.state == ModelFile.State.DEFAULT
         and previous.file_id == candidate.file_id and candidate.parent is None
         and not previous.is_dir and not candidate.is_dir and not candidate.explicitly_stopped
         and not candidate.complete_local_coverage and not candidate.final_move_succeeded
@@ -53,7 +54,7 @@ def project_regular_handoff(
         )
         projection.mark_pending_placement(candidate, staged=True, independent=False)
         return True
-    if not pending.hold_for_observation(key, authority):
+    if previous.state != ModelFile.State.DOWNLOADING or not pending.hold_for_observation(key, authority):
         return False
     candidate.state = ModelFile.State.DOWNLOADING
     candidate.transferred_size = previous.transferred_size

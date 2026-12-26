@@ -18,13 +18,19 @@ from .scan.contract import ScannerResult
 from .scan.authority import datetime_strictly_after
 
 
+@dataclass(frozen=True, slots=True)
+class QueueCheck:
+    """An acknowledged Queue attempt, distinct from a native job identity."""
+    sequence: int
+
+
 class RegularRetirement(NamedTuple):
     """Field order is the active scanner's request protocol."""
 
     file_id: str
     name: str
     pair_id: str | None
-    job: tuple[int, str]
+    job: tuple[int, str] | QueueCheck
     retired_at: datetime
     lifecycle: int
     final_root: str
@@ -38,9 +44,16 @@ class RegularAuthority(NamedTuple):
     binding: Callable[[str, str | None], MoveBinding]
     contains: Callable[[str, str | None], bool]
     fences: dict
+    owns_queue: Callable[[str, int], bool] | None = None
 
-    def current(self, record: RegularRetirement) -> bool:
-        if self.refreshing or not self.contains(record.name, record.pair_id):
+    def current(self, record: RegularRetirement, *, queued: bool = False) -> bool:
+        if self.refreshing:
+            return False
+        if queued:
+            if (not isinstance(record.job, QueueCheck) or self.owns_queue is None
+                    or self.owns_queue(record.file_id, record.job.sequence) is not True):
+                return False
+        elif not self.contains(record.name, record.pair_id):
             return False
         binding = self.binding(record.file_id, record.pair_id)
         return type(binding.lifecycle_epoch) is int and binding == (
@@ -73,6 +86,7 @@ class PendingRegular:
         self._records: dict[str, RegularRetirement] = {}
         self._proofs: dict[str, dict[str, object]] = {}
         self._checking: dict[str, _FirstObservation] = {}
+        self._queued: set[str] = set()
         self._window = RegularProbeWindow()
         self._session = None
         self._generation = 0
@@ -93,36 +107,66 @@ class PendingRegular:
         return None
 
     def discard(self, file_id: str) -> None:
+        self._queued.discard(file_id)
         self._checking.pop(file_id, None)
         self._records.pop(file_id, None)
         self._proofs.pop(file_id, None)
 
     def take_over(self, file_id, job_id):
         record = self.record(file_id)
-        if record is not None and type(job_id) is int and job_id >= record.job[0]:
+        if record is not None and type(job_id) is int and (
+                isinstance(record.job, QueueCheck) or job_id >= record.job[0]):
             self.discard(file_id)
 
     def retire(self, file_id: str, name: object, pair_id: str | None, job: object, binding: MoveBinding) -> None:
         identity = regular_job_identity(job)
-        if identity is None or not isinstance(name, str) or (
+        if identity is not None and self._register(file_id, name, pair_id, identity, binding) and self._session:
+            # This deadline controls the waiting row, never completion evidence.
+            self._checking[file_id] = _FirstObservation(monotonic() + 10)
+
+    def check_queue(
+            self, file_id: str, name: str, pair_id: str, sequence: int, authority: RegularAuthority,
+    ) -> SystemFile | None:
+        """Request a fresh, scoped Stage check after an unseen transfer leaves the engine idle."""
+        if (type(sequence) is not int or sequence <= 0 or authority.refreshing or authority.owns_queue is None
+                or authority.owns_queue(file_id, sequence) is not True):
+            return None
+        check = QueueCheck(sequence)
+        existing = self.record(file_id)
+        if existing is None or existing.job != check:
+            if self._register(file_id, name, pair_id, check, authority.binding(file_id, pair_id)):
+                self._queued.add(file_id)
+            return None
+        proof = self.current(file_id, authority, queued=True)
+        root = proof.get("root") if proof else None
+        return root if isinstance(root, SystemFile) else None
+
+    def accept_queue(self, file_id: str, sequence: int) -> None:
+        """Only a successful idle handoff makes the check available to placement."""
+        record = self.record(file_id)
+        if record is not None and record.job == QueueCheck(sequence):
+            self._queued.discard(file_id)
+
+    def _register(
+            self, file_id: str, name: object, pair_id: str | None,
+            identity: tuple[int, str] | QueueCheck, binding: MoveBinding,
+    ) -> bool:
+        if not isinstance(name, str) or (
             os.path.basename(name) != name or name in ("", ".", "..") or "/" in name or "\\" in name
         ):
-            return
+            return False
         epoch = binding.lifecycle_epoch
-        if type(epoch) is not int or epoch < 0 or not all(
-            isinstance(path, str) and path for path in (binding.final_root, binding.staging_root)
-        ):
-            return
-        self._proofs.pop(file_id, None)
+        if (type(epoch) is not int or epoch < 0
+                or not isinstance(binding.final_root, str) or not binding.final_root
+                or not isinstance(binding.staging_root, str) or not binding.staging_root):
+            return False
+        self.discard(file_id)
         self._records[file_id] = RegularRetirement(
             file_id, name, pair_id, identity, datetime.now(), epoch,
             binding.final_root, binding.staging_root, binding.refresh_generation,
         )
 
-        # A status poll can retire the job before the first Stage observation.
-        # This is a presentation deadline only, never evidence of completion.
-        if self._session:
-            self._checking[file_id] = _FirstObservation(monotonic() + 10)
+        return True
 
     def hold_for_observation(self, file_id: str, authority: RegularAuthority) -> bool:
         check = self._checking.get(file_id)
@@ -151,16 +195,17 @@ class PendingRegular:
 
     def current(
             self, file_id: str, authority: RegularAuthority,
-            own_fence: tuple[object, str, int, int] | None = None,
+            own_fence: tuple[object, str, int, int] | None = None, *, queued: bool = False,
     ) -> dict[str, object] | None:
         proof = self._proofs.get(file_id)
         record = self.record(file_id)
-        if proof is None or record is None or not authority.current(record):
+        if (queued != (file_id in self._queued) or proof is None or record is None
+                or not authority.current(record, queued=queued)):
             return None
         root = proof.get("root")
         if (proof.get("file_id") != file_id or proof.get("name") != record.name
                 or proof.get("pair_id") != record.pair_id or proof.get("job") != record.job
-                or regular_job_identity(proof.get("job")) is None
+                or (not isinstance(record.job, QueueCheck) and regular_job_identity(proof.get("job")) is None)
                 or proof.get("retired_at") != record.retired_at
                 or type(proof.get("lifecycle")) is not int or proof.get("lifecycle") != record.lifecycle
                 or self._session != authority.session or proof.get("scan_session") != self._session
@@ -197,13 +242,16 @@ class PendingRegular:
                 for file_id, proof in incoming.items():
                     if file_id in self._records and isinstance(proof, dict):
                         self._proofs[file_id] = dict(proof, scan_session=session, scan_generation=self._generation)
+        for key in tuple(self._queued):
+            if not authority.current(self._records[key], queued=True):
+                self.discard(key)
         for file_id in tuple(self._proofs):
-            if self.current(file_id, authority) is None:
+            if self.current(file_id, authority, queued=file_id in self._queued) is None:
                 del self._proofs[file_id]
                 self._window.invalidate()
         return released
 
     def schedule(self, authority: RegularAuthority, setter, force_scan):
         records = [record for file_id, record in sorted(self._records.items())
-                   if file_id not in self._proofs and authority.current(record)]
+                   if file_id not in self._proofs and authority.current(record, queued=file_id in self._queued)]
         self._window.publish(records, setter, force_scan)

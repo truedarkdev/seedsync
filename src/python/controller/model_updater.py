@@ -55,6 +55,7 @@ from .delete.auto_purge import AutoPurgeCandidates
 from .completion_trace import CompletionTrace
 from .child_trace import ChildTrace, ChildTraceHistory
 from .queue_dispatch_registry import PendingQueueDispatch, QueueDispatchRegistry, pending_queue_observation
+from .queue_file_check import check_unseen_file
 from .pending_completion import PendingCompletions
 from .stage_publication import request_final_move_scan
 from .active_progress_trace import ActiveProgressTrace
@@ -119,6 +120,7 @@ from .automatic_placement import (
     move_publication_binding, _pending_regular_proof_current, regular_authority,
 )
 from .progress_observation import (
+    observe_file_check,
     _active_delta_poll_decision_diagnostics,
     _active_delta_rejection_trace_enabled, _active_delta_status_count_bucket,
     record_poll_consumption, record_private_poll, _pending_queue_attempts, _record_lftp_poll_join_breadcrumb, _record_lftp_status_breadcrumb,
@@ -1331,8 +1333,12 @@ class ModelUpdater:
                 observation = observation._replace(finished_at=datetime.now())
 
         # Native status consumption may settle an operation. Bind retry to the epoch after that handoff.
+        dispatches = getattr(controller, "_Controller__pending_queues", None)
+        awaiting_file = (observation.completed and not observation.polled_rows
+                         and isinstance(dispatches, QueueDispatchRegistry)
+                         and any(item.awaiting_file for item in dispatches.values()))
         intake = status_state.consume(
-            observation, scope.epoch,
+            observation, scope.epoch, awaiting_file=awaiting_file,
             current_epoch=getattr(controller, "_Controller__progress_publication_epoch", 0),
             is_stopped=getattr(controller, "_Controller__is_explicitly_stopped", None),
         )
@@ -1441,11 +1447,22 @@ class ModelUpdater:
         pending = cast(Mapping[str, PendingQueueDispatch], _pending_queue_attempts(controller))
         configured = getattr(controller, "_Controller__path_pairs_by_id", {})
         idle_pairs = membership.idle_peers(filtered, configured) if pending and filtered else frozenset[str]()
+
+        def check_file(key: str, dispatch: PendingQueueDispatch) -> bool:
+            completions = controller._pending_completions
+            reason = check_unseen_file(
+                key, dispatch, getattr(controller, "scans", None), builder, completions.regular,
+                regular_authority(controller, completions), controller._Controller__is_explicitly_stopped,
+            )
+            observe_file_check(controller, key, dispatch.operation_sequence, reason)
+            return reason == "verified"
+
         proven = None if filtered and not idle_pairs else idle_completions(
             membership, pending, getattr(getattr(controller, "scans", None), "reconciled", None),
             getattr(builder, "has_complete_local_coverage", None),
             getattr(builder, "has_verified_complete_staging_remote_identity", None), idle_pairs=idle_pairs,
             path_ready=controller.scans.path_ready if isinstance(getattr(controller, "scans", None), ScanAccess) else None,
+            check_file=check_file,
         )
         result = reconcile(
             filtered, proven, diagnostic_statuses=membership.intake.rows,

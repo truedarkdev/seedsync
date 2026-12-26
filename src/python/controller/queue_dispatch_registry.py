@@ -70,6 +70,16 @@ class PendingQueueDispatch:
     job: TransferJob | None = None
     stopped_source: SystemFile | None = field(default=None, compare=False, repr=False)
     resume_proof: ResumeMeasurement | None = field(default=None, compare=False, repr=False)
+    acknowledged: bool = field(default=False, compare=False)
+    requested_source: tuple[int, int] | None = field(default=None, compare=False)
+
+    @property
+    def awaiting_file(self) -> bool:
+        return bool(
+            self.acknowledged and self.submission_started and self.path_pair_id
+            and not self.is_dir and self.job is None and not self.awaiting_journal
+            and self.child_source is None and self.queue_guard is None and "/" not in self.name
+        )
 
     def take_guard(self) -> QueueGuard | None:
         guard, self.queue_guard = self.queue_guard, None
@@ -308,9 +318,19 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
             return None
         if not self.owns(file_id, dispatch):
             return None
+        dispatch.acknowledged = True
         if dispatch.final_folder is not None:
             dispatch.final_folder.acknowledged = True
         return dispatch.take_startup_progress()
+
+    def owns_file_check(self, file_id: str, sequence: int) -> bool:
+        """Only an acknowledged native root attempt can finish without a running poll."""
+        dispatch = self._pending.get(file_id)
+        return bool(
+            dispatch and dispatch.awaiting_file
+            and dispatch.operation_sequence == sequence and self.owns(file_id, dispatch)
+            and ModelFile.build_file_id(dispatch.name, dispatch.path_pair_id) == file_id
+        )
 
     def record_final_folder_child(self, root_file_id: str) -> None:
         dispatch = self._pending.get(root_file_id)

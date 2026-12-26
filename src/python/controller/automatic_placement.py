@@ -35,6 +35,7 @@ def regular_authority(controller: object, pending: PendingCompletions) -> Regula
         getattr(getattr(controller, "_path_pair_refresh", None), "requested", False),
         partial(move_publication_binding, controller), pending.contains_scope,
         getattr(accumulator, "_ProgressiveScanAccumulator__move_invalidations_by_root", {}),
+        getattr(getattr(controller, "_Controller__pending_queues", None), "owns_file_check", None),
     )
 
 

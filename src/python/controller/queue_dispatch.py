@@ -217,7 +217,7 @@ class QueueTransfer:
         return PendingQueueDispatch(
             time.monotonic(), self.name if name is None else name, pair_id, self.is_dir, sequence,
             None if self.permission is FileResumePermission.SOURCE_BOUND else self.identity,
-            queue_guard=staging_guard, download_start_before=download_start,
+            queue_guard=staging_guard, download_start_before=download_start, requested_source=self.identity,
         )
 
     def bind(
