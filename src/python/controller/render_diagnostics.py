@@ -1,12 +1,13 @@
 """Report detached render observations after the controller releases shared state."""
 
 import json
+from collections import Counter
 from contextlib import contextmanager, suppress
 from threading import Lock, Thread, local
 from time import monotonic_ns, time_ns
 from typing import Any, Generator, Mapping, NamedTuple, cast
 
-from common.breadcrumb_trace import BreadcrumbTraceEmitter, opaque_trace_correlation
+from common.breadcrumb_trace import BreadcrumbTraceEmitter, is_critical_breadcrumb, opaque_trace_correlation
 from common.performance_diagnostics import (
     DURATION_CONTROLLER_RENDER_DRAIN, DURATION_RENDER_OBSERVER_DELIVERY, DURATION_RENDER_OBSERVER_FALLBACK, StageTimer,
 )
@@ -66,6 +67,23 @@ def _send(records: list[_Record]) -> None:
     records.clear()
 
 
+def _overflow(records: list[_Record], diagnostics: object | None) -> None:
+    """Account for a full local backlog without preparing a second batch on the controller."""
+    counts: Counter[tuple[BreadcrumbTraceEmitter, str, str]] = Counter()
+    for event in records:
+        meta = event.metadata
+        if "_root_progress" in meta or is_critical_breadcrumb("model_builder", event.message, event.details, meta):
+            # Critical observations retain their independent process queue.
+            _send([event])
+        else:
+            counts[event.emitter, meta.get("category", "model_builder"), meta.get("level", "info")] += 1
+    rejected = sum(emitter.reject_render_overflow(category, level, n)
+                   for (emitter, category, level), n in counts.items())
+    increment = getattr(diagnostics, "increment", None)
+    if rejected and callable(increment):
+        increment("render_observer_overflow", rejected)
+
+
 class RenderDelivery:
     """One bounded sender for large bursts of detached render observations."""
 
@@ -81,14 +99,22 @@ class RenderDelivery:
         if len(records) < _BULK and self._worker is None:
             return False
         with self._guard:
-            if self._closed or len(self._pending) + len(records) > _LIMIT:
+            if self._closed:
                 return False
             if self._worker is None:
                 worker = Thread(target=self._drain, args=(diagnostics,), name="SeedSyncRenderTrace", daemon=True)
                 worker.start()
                 self._worker = worker
-            self._pending.extend(records)
-            return True
+            # Reserve one small turn beyond the bulk limit. A wide refresh
+            # must not crowd out the next ordinary progress observation.
+            limit = _LIMIT + (_BULK if len(records) < _BULK else 0)
+            available = max(0, limit - len(self._pending))
+            self._pending.extend(records[:available])
+        if available < len(records):
+            # The accepted prefix belongs to the sender even if accounting fails.
+            with suppress(Exception):
+                _overflow(records[available:], diagnostics)
+        return True
 
     def _drain(self, diagnostics: object | None) -> None:
         timer = StageTimer(diagnostics)
@@ -130,8 +156,8 @@ class _TurnBuffer:
                 if self._delivery.offer(self.records, self._diagnostics):
                     self.records.clear()
                     return
-        # A saturated queue or failed worker launch must still submit the
-        # records through normal policy, redaction and loss accounting.
+        # Small turns without an active worker and failed launches still use
+        # normal policy, redaction and loss accounting.
         if self._delivery is None or len(self.records) < _BULK:
             _send(self.records)
             return

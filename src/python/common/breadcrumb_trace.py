@@ -1804,7 +1804,7 @@ class BreadcrumbTraceEmitter:
                             metadata.get("category", source), metadata.get("_root_progress"),
                         )
                 finally:
-                    admission.release(self.__ingress_inflight_count)
+                    self.__end_ingress_token()
             # The helper's disposition is only considered a loss candidate;
             # rejection token is the final linearized disposition; if close
             # won before that token was acquired, the caller is inert rather
@@ -1813,7 +1813,7 @@ class BreadcrumbTraceEmitter:
         try:
             return self.__record_internal(source, message, details, metadata, observed_ns)
         finally:
-            admission.release(self.__ingress_inflight_count)
+            self.__end_ingress_token()
 
     def __record_internal(
             self, source: str, message: str, details: object, metadata: dict[str, Any], observed_ns: int | None,
@@ -1971,6 +1971,9 @@ class BreadcrumbTraceEmitter:
             self.__ingress_inflight_count, _BREADCRUMB_INGRESS_INFLIGHT_CAPACITY,
         )
 
+    def __end_ingress_token(self) -> None:
+        admission.release(self.__ingress_inflight_count)
+
     def __ingress_state_is_open(self) -> bool:
         try:
             return self.__closed_gate is None or int(self.__closed_gate.value) == _BREADCRUMB_LIFECYCLE_OPEN
@@ -1989,14 +1992,14 @@ class BreadcrumbTraceEmitter:
                 counter.value += 1
             if self.__ingress_state_is_open():
                 return True
-            admission.release(self.__ingress_inflight_count)
+            self.__end_ingress_token()
             return False
         except Exception:
             try:
                 counter.value = int(counter.value) + 1
                 if self.__ingress_state_is_open():
                     return True
-                admission.release(self.__ingress_inflight_count)
+                self.__end_ingress_token()
                 return False
             except Exception:
                 return False
@@ -2022,12 +2025,12 @@ class BreadcrumbTraceEmitter:
                     if self.__ingress_state_is_open() and self.is_enabled():
                         self.__reject(False)
                 finally:
-                    admission.release(self.__ingress_inflight_count)
+                    self.__end_ingress_token()
             return False
         try:
             return self.__record_root_progress_health_internal(outcome)
         finally:
-            admission.release(self.__ingress_inflight_count)
+            self.__end_ingress_token()
 
     def __record_root_progress_health_internal(self, outcome: object) -> bool:
         if type(outcome) is not str:
@@ -2092,21 +2095,33 @@ class BreadcrumbTraceEmitter:
         except (TypeError, ValueError, UnicodeError, json.JSONDecodeError):
             return None
 
-    def __reject(self, critical: bool = False, *, full: bool = False) -> None:
+    def reject_render_overflow(self, category: str, level: str, count: int) -> int:
+        """Account for normal observations declined before the process queue."""
+        if count <= 0 or not self.__begin_rejection_token():
+            return 0
+        try:
+            if not self.is_effectively_enabled(category, level):
+                return 0
+            self.__reject(count=count)
+            return count
+        finally:
+            self.__end_ingress_token()
+
+    def __reject(self, critical: bool = False, *, full: bool = False, count: int = 1) -> None:
         try:
             with self.__rejected_count.get_lock():
-                self.__rejected_count.value += 1
+                self.__rejected_count.value += count
         except Exception:
             pass
         counter = self.__critical_rejected_count if critical else self.__normal_rejected_count
         if counter is not None:
             try:
                 with counter.get_lock():
-                    counter.value += 1
+                    counter.value += count
                     if full:
                         reason = self.__critical_full_count if critical else self.__normal_full_count
                         if reason is not None:
-                            reason.value += 1
+                            reason.value += count
             except Exception:
                 pass
 

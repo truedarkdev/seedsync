@@ -186,7 +186,8 @@ def test_durable_writer_cannot_change_peer_queue_or_progress(tmp_path, mode):
 
 
 @pytest.mark.parametrize("pair", ["one", "two"])
-def test_wide_render_delivery_cannot_hold_a_peer_turn(tmp_path, pair):
+@pytest.mark.parametrize("saturated", [False, True])
+def test_wide_render_delivery_cannot_hold_a_peer_turn(tmp_path, pair, saturated):
     from itertools import count
     from threading import Event, get_ident
     from time import monotonic
@@ -213,7 +214,8 @@ def test_wide_render_delivery_cannot_hold_a_peer_turn(tmp_path, pair):
     emitter.record_observation = hold
     try:
         with _downloads(tmp_path) as controller, patch(
-                "controller.render_diagnostics.time_ns", new=count(1_750_000_000_000_000_000).__next__):
+                "controller.render_diagnostics.time_ns", new=count(1_750_000_000_000_000_000).__next__), \
+                (patch("controller.render_diagnostics._LIMIT", 512) if saturated else nullcontext()):
             context = controller._Controller__context
             context.breadcrumb_trace = collector
             diagnostics = context.performance_diagnostics = PerformanceDiagnosticsCollector(lambda: True)
@@ -226,6 +228,11 @@ def test_wide_render_delivery_cannot_hold_a_peer_turn(tmp_path, pair):
                 controller.runtime_turn.run()
                 assert entered.wait(2)
                 assert sender != [get_ident()]
+                if saturated:
+                    for _ in range(3):
+                        controller._Controller__model_builder.request_rebuild()
+                        controller.runtime_turn.run()
+                    assert diagnostics.snapshot()["counters"]["render_observer_overflow"] > 0
                 key = ModelFile.build_file_id("peer", pair)
                 queued = _submit(controller, Controller.Command.Action.QUEUE, key)
                 _drive(controller, lambda: queued)
@@ -245,6 +252,7 @@ def test_wide_render_delivery_cannot_hold_a_peer_turn(tmp_path, pair):
         diagnostics.record_sample({}, close_window_at=monotonic())
         metrics = diagnostics.snapshot()["samples"][-1]["stage_window"]["metrics"]
         assert metrics["render_observer_delivery"]["count"] >= 1
+        assert metrics["render_observer_fallback"]["count"] == 0
     finally:
         collector.close(timeout=3)
 
@@ -388,3 +396,71 @@ def test_turn_overflow_reuses_the_sender_and_preserves_every_record():
         release.set()
         delivery.close()
         collector.close(timeout=2)
+
+
+@pytest.mark.parametrize("policy", ["enabled", "disabled", "closed", "metrics_error"])
+def test_full_render_backlog_never_sends_normal_batches_on_the_controller(policy):
+    from threading import Event, get_ident
+    from controller.render_diagnostics import RenderDelivery
+
+    delivery = RenderDelivery()
+    collector = BreadcrumbTraceCollector(lambda: True, max_entries=64)
+    metrics = PerformanceDiagnosticsCollector(lambda: True)
+    emitter = collector.create_emitter()
+    send = emitter.record_observation
+    entered, release = Event(), Event()
+    owner = get_ident()
+    inline = []
+
+    def hold(stamp, source, message, details, metadata):
+        if get_ident() == owner:
+            inline.append(details["id"])
+        elif not entered.is_set():
+            entered.set()
+            release.wait(5)
+        return send(stamp, source, message, details, metadata)
+
+    def publish(first, count):
+        with render_observations(delivery=delivery, diagnostics=metrics):
+            for index in range(first, first + count):
+                record_render(emitter, "model_candidate", {"id": index})
+
+    try:
+        emitter.record_observation = hold
+        with patch("controller.render_diagnostics._BULK", 2), patch("controller.render_diagnostics._LIMIT", 4):
+            publish(0, 4)
+            assert entered.wait(2)
+            publish(4, 3)
+            if policy == "disabled":
+                collector.apply_policy({"default": "off"})
+            elif policy == "closed":
+                collector.close(timeout=2)
+            elif policy == "metrics_error":
+                metrics.increment = Mock(side_effect=RuntimeError("measurement failed"))
+            # One slot left for wide turns. The excess must not wait for the sender.
+            publish(7, 4)
+            publish(11, 4)
+            assert not inline
+            if policy in ("disabled", "closed"):
+                assert metrics.snapshot()["counters"]["render_observer_overflow"] == 0
+                assert not collector.ingress_snapshot()["normal_rejected_count"]
+                return
+            # A small handoff still fits. Errors keep their ordinary priority.
+            publish(15, 1)
+            with render_observations(delivery=delivery, diagnostics=metrics):
+                for index in range(16, 20):
+                    record_render(emitter, "model_candidate", {"id": index}, level="error")
+            health = collector.performance_diagnostic_health_snapshot()["ingress"]
+            assert health["normal_rejected"] == 7 and health["normal_queue_full"] == 0
+            assert health["critical_rejected"] == 0
+            if policy == "enabled":
+                assert metrics.snapshot()["counters"]["render_observer_overflow"] == 7
+        release.set()
+        delivery.close()
+        entries = collector.snapshot()["entries"]
+        assert sorted(row["details"]["id"] for row in entries) == [*range(8), *range(15, 20)]
+        assert collector.ingress_snapshot()["normal_rejected_count"] == 7
+    finally:
+        release.set()
+        delivery.close()
+        collector.close(timeout=3)

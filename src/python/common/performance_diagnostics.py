@@ -260,7 +260,7 @@ _COUNTERS = frozenset((
     "controller_cleanup_process_completed", "controller_cleanup_worker_exceptions",
     "controller_cleanup_post_callback_exceptions", "controller_cleanup_delete_lifecycle_exceptions",
     "controller_cleanup_callback_exceptions",
-    "duration_spans_dropped",
+    "duration_spans_dropped", "render_observer_overflow",
     "model_full_snapshot_requests", "model_full_snapshot_listener_registrations",
     "model_scoped_snapshot_registrations",
     "model_summary_snapshot_registrations", "model_page_serializations", "model_summary_serializations",
