@@ -43,6 +43,21 @@ def test_snapshot_retains_every_label_and_discard_removes_all_exact_id_aliases()
     assert not pending.authority_rebuilt(exact_id)
 
 
+def test_scan_discovery_never_replaces_a_transfer_retirement_or_outlives_its_file():
+    selected, peer = ("file", "one", None), ("file", "two", None)
+    key, other = (ModelFile.build_file_id(*entry[:2]) for entry in (selected, peer))
+    pending = PendingCompletions()
+    pending.add(selected, discovered=True)
+    pending.add(peer, discovered=True)
+    assert pending.discovered(key) and pending.discovered(other)
+    pending.register_retirements({selected: key})
+    pending.add(selected, discovered=True)
+    assert not pending.discovered(key) and pending.discovered(other)
+    pending.discard(other)
+    pending.add(peer)
+    assert not pending.discovered(other)
+
+
 def test_registering_a_new_retirement_reuses_exact_ids_and_rearms_only_its_authority():
     selected, peer = ("folder", "selected", None), ("folder", "peer", None)
     targets = {entry: ModelFile.build_file_id(*entry[:2]) for entry in (selected, peer)}

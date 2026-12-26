@@ -79,7 +79,7 @@ class PlacementCycle:
             if (source != "staging" or not file.remote_present or file.state != ModelFile.State.DOWNLOADED
                     or file.complete_local_coverage is not True):
                 return None
-            self.markers.pending.add((file.full_path, file.path_pair_id, file.path_pair_name))
+            self.markers.pending.add((file.full_path, file.path_pair_id, file.path_pair_name), discovered=not file.is_dir)
         terminal = file.state in TERMINAL_COMPLETION_STATES or (
             file.state == ModelFile.State.DEFAULT and file.complete_local_coverage is True
         )

@@ -137,6 +137,15 @@ class ScanAccess:
         )
         return local, remote
 
+    def staged_regular(self, file: ModelFile) -> bool:
+        """Prove a rediscovered Stage file from the exact adopted partial census."""
+        proof = self.observation("local", file.path_pair_id, file.name)
+        builder = self.evidence().builder
+        return (proof is not None and proof.state == "present" and proof.entry is proof.root
+                and proof.root is not None and proof.root.is_staging and not proof.root.scan_incomplete
+                and not proof.root.status_sidecar_ready and not proof.root.has_staging_collision
+                and builder is not None and builder.has_verified_pending_regular_source(file.file_id, proof.root))
+
     def ready(self, file: ModelFile) -> bool:
         return self.path_ready(file.path_pair_id, file.full_path)
 

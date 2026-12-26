@@ -62,6 +62,7 @@ class CompletionGate:
     trace: CompletionTrace
     correlation: str | None
     remote_covered: Callable[[ModelFile], bool] | None = None
+    discovered_regular: Callable[[ModelFile], bool] | None = None
 
     def current_scan(self) -> tuple[LocalScanCohort | None, _ProgressiveScanAccumulator | None]:
         process, accumulator = self.scans()
@@ -140,8 +141,13 @@ class CompletionGate:
             cohort = LocalScanCohort.bind(getattr(process, "session_token", None), getattr(process, "generation", None))
             if cohort is None:
                 return False
-            if file.is_dir is not True and witness().verified:
-                return True
+            if not file.is_dir:
+                if witness().verified:
+                    return True
+                # A cold discovery has no retired job. Its own current census
+                # can stand in for the pair, never for a live transfer receipt.
+                if self.discovered_regular is not None and self.discovered_regular(file):
+                    return True
             provenance = None if file.is_dir is True else self.provenance(file_id)
             proof = read_local_completion_root(file, file_id, cohort, self.builder, accumulator, provenance)
         except Exception:

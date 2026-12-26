@@ -88,6 +88,39 @@ def _denied(directory):
             directory.chmod(mode)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("blocked", [None, "sibling", "other"])
+def test_restart_places_verified_regular_stage_despite_unrelated_denial(tmp_path, blocked):
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        final = tmp_path / "final" / "one"
+        stage = tmp_path / "one" / "stage" / "other"
+        remote = tmp_path / "one" / "remote" / "other"
+        remote.write_bytes(b"fixture" * 24)
+        shutil.copy2(remote, stage)
+        key = ModelFile.build_file_id("other", "one")
+        with _denied(final / blocked if blocked else tmp_path / "outside"):
+            scan()
+            assert controller.scans.reconciled("two")
+            assert controller.scans.reconciled("one") == (blocked is None)
+            if blocked == "other":
+                assert controller.scans.observation("local", "one", "other") is None
+                for _ in range(3):
+                    controller.process()
+                assert stage.read_bytes() == remote.read_bytes() and (final / "other").is_dir()
+                assert not controller._Controller__lftp.queue.called
+                return
+            deadline = time.monotonic() + 2
+            while stage.exists() and time.monotonic() < deadline:
+                controller.process()
+                time.sleep(.005)
+            assert not stage.exists()
+            assert (final / "other").read_bytes() == remote.read_bytes()
+            scan()
+            row = controller._Controller__model.get_file(key)
+            assert row.state == ModelFile.State.DOWNLOADED and not row.final_move_pending
+            assert not controller._Controller__lftp.queue.called
+
+
 @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
 @pytest.mark.parametrize("blocked", [None, ".Trash", "mixed/private", "mixed"])
 def test_scoped_child_placement(tmp_path, blocked):

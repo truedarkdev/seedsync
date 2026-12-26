@@ -423,13 +423,13 @@ class _ProgressiveScanAccumulator:
         root = observed[0]
         return generation if root.is_dir and not root.is_staging else None
 
-    def awaits_folder_scan(self, pair: PairId, root: str, generation: int, token: int) -> bool:
+    def awaits_folder_scan(self, pair_id: PairId, root_name: str, generation: int, token: int) -> bool:
         """A committed folder may have earlier child receipts awaiting the same scan.
 
         This qualifies a display hold only. Physical operations still require
         the single committed move checked by awaits_post_move_scan.
         """
-        entries = self.__move_invalidations_by_root.get((pair, root), {})
+        entries = self.__move_invalidations_by_root.get((pair_id, root_name), {})
         move = entries.get(token)
         if (move is None or move[:2] != (generation, "committed") or move[2] is None
                 or token in self.__completed_children):

@@ -32,6 +32,7 @@ class PendingCompletions:
 
     def __init__(self, entries: Iterable[CompletionEntry] = ()) -> None:
         self.regular = PendingRegular()
+        self._discovered: set[str] = set()
         self.folders = FolderHandoffs()
         self._folder_exits: dict[str, TransferExit] = {}
         self._by_id: dict[str, frozenset[CompletionEntry]] = {}
@@ -77,8 +78,13 @@ class PendingCompletions:
         )
         return cache.value
 
-    def add(self, entry: CompletionEntry) -> None:
+    def discovered(self, file_id: str) -> bool:
+        return file_id in self._discovered
+
+    def add(self, entry: CompletionEntry, *, discovered: bool = False) -> None:
         file_id = ModelFile.build_file_id(entry[0], entry[1])
+        if discovered and file_id not in self._by_id:
+            self._discovered.add(file_id)
         entries = self._by_id.get(file_id, frozenset())
         if entry not in entries:
             self._by_id[file_id] = entries | {entry}
@@ -99,6 +105,7 @@ class PendingCompletions:
             self._by_id.update({file_id: frozenset(entries) for file_id, entries in changed.items()})
             self._cache = _SnapshotCache()
         for file_id in targets.values():
+            self._discovered.discard(file_id)
             self.invalidate_authority(file_id)
             self.folders.discard(file_id)
             self._folder_exits.pop(file_id, None)
@@ -117,6 +124,7 @@ class PendingCompletions:
     def discard(self, file_id: str) -> None:
         if self._by_id.pop(file_id, None) is not None:
             self._cache = _SnapshotCache()
+        self._discovered.discard(file_id)
         self.regular.discard(file_id)
         self.folders.discard(file_id)
         self._folder_exits.pop(file_id, None)

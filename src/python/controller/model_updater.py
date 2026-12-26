@@ -1834,6 +1834,7 @@ class ModelUpdater:
             between_empty_polls=(intake.source == "retry_empty" and intake.observation.kind == "not_due"
                                  and not intake.rows and bool(transfer.rows.consumed)),
         )
+        access = getattr(controller, "scans", None)
         completion_gate = CompletionGate(
             completion_poll, reconciled_local_path_pair_ids, reconciled_remote_path_pair_ids, model_builder,
             scans=lambda: (getattr(controller, "_Controller__local_scan_process", None),
@@ -1844,7 +1845,9 @@ class ModelUpdater:
             if hasattr(controller, "_completion_custody") else None,
             idle=lambda: bool(getattr(getattr(controller, "_lftp_status", None), "idle_authoritative", False)),
             trace=self.completion_trace, correlation=transfer.observations.correlation,
-            remote_covered=controller.scans.remote_covered if isinstance(getattr(controller, "scans", None), ScanAccess) else None,
+            remote_covered=access.remote_covered if isinstance(access, ScanAccess) else None,
+            discovered_regular=(lambda file: pending_completions.discovered(file.file_id) and access.staged_regular(file))
+            if isinstance(access, ScanAccess) else None,
         )
         handoff_released = pending_completions.folders.reconcile(
             local_scan_session, local_scan_generation, getattr(controller, "_Controller__progressive_local_scan_state", None),
