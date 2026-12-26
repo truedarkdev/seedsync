@@ -4161,11 +4161,12 @@ class TestLftpPromptClassification(unittest.TestCase):
                 call("set cmd:save-rl-history false"),
                 call("set cmd:save-cwd-history false"),
                 call("set sftp:auto-confirm 1"),
+                call("set -a | grep sftp:connect-program"),
                 call("set pget:save-status 0.25"),
             ],
             process.sendline.call_args_list
         )
-        self.assertEqual(6, process.expect.call_count)
+        self.assertEqual(7, process.expect.call_count)
 
     @patch("lftp.lftp.pexpect.spawn", create=True)
     def test_init_disables_pty_command_echo_at_spawn(self, spawn):
@@ -4213,12 +4214,13 @@ class TestLftpPromptClassification(unittest.TestCase):
                 call("set cmd:save-rl-history false"),
                 call("set cmd:save-cwd-history false"),
                 call("set sftp:auto-confirm 1"),
+                call("set -a | grep sftp:connect-program"),
                 call("set sftp:set-permissions false"),
                 call("set pget:save-status 0.25"),
             ],
             process.sendline.call_args_list
         )
-        self.assertEqual(7, process.expect.call_count)
+        self.assertEqual(8, process.expect.call_count)
 
     @patch("lftp.lftp.pexpect.spawn", create=True)
     def test_init_skips_permissions_override_when_umask_is_invalid_or_whitespace(self, spawn):
@@ -4238,12 +4240,21 @@ class TestLftpPromptClassification(unittest.TestCase):
                         call("set cmd:save-rl-history false"),
                         call("set cmd:save-cwd-history false"),
                         call("set sftp:auto-confirm 1"),
+                        call("set -a | grep sftp:connect-program"),
                         call("set pget:save-status 0.25"),
                     ],
                     process.sendline.call_args_list
                 )
                 self.assertNotIn(call("set sftp:set-permissions false"), process.sendline.call_args_list)
-                self.assertEqual(6, process.expect.call_count)
+                self.assertEqual(7, process.expect.call_count)
+
+    def test_sftp_setup_preserves_a_custom_connection_program(self):
+        client = Lftp.__new__(Lftp)
+        custom = 'set sftp:connect-program "ssh -a -x -i custom-key"'
+        with patch.object(client, "_Lftp__run_command", return_value=custom) as run:
+            client._Lftp__setup_sftp()
+        self.assertIn(call("set -a | grep sftp:connect-program", require_prompt_ready=False), run.call_args_list)
+        self.assertFalse(any(c.args[0].startswith("set sftp:connect-program ") for c in run.call_args_list))
 
     def test_set_skips_prompt_readiness_probe(self):
         lftp = Lftp.__new__(Lftp)

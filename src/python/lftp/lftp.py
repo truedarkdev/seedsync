@@ -1864,6 +1864,12 @@ class Lftp:
     def __setup_sftp(self):
         # Auto-add server to known host file
         self.sftp_auto_confirm = True
+        # A silent SSH greeting can strand a single pget range until LFTP's
+        # network timeout. Bound only the stock connector's handshake, leaving
+        # established transfers and custom connection programs untouched.
+        default = 'set sftp:connect-program "ssh -a -x"'
+        if default in self.__run_command("set -a | grep sftp:connect-program", require_prompt_ready=False).splitlines():
+            self.sftp_connect_program = '"ssh -a -x -o ConnectTimeout=10"'
         # Let a valid explicit UMASK control downloaded file permissions.
         if Lftp.__has_valid_umask():
             self.__set(Lftp.__SET_SFTP_SET_PERMISSIONS, "false")
