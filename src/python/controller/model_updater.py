@@ -1858,8 +1858,13 @@ class ModelUpdater:
             if scope_tokens else current_local_scan_authority_kwargs
         )
         intake = transfer.rows.intake
+        status = getattr(controller, "_lftp_status", None)
+        # A previous positive row may still be displayed during a failed
+        # poll's cooldown. It supplies no new evidence for a pending move.
+        retrying = (intake.source == "cached_retry" and isinstance(status, LftpStatusState)
+                    and status.retry_active)
         completion_poll = CompletionPoll.capture(
-            intake.healthy, transfer.rows.consumed,
+            intake.healthy and not retrying, transfer.rows.consumed,
             between_empty_polls=(intake.source == "retry_empty" and intake.observation.kind == "not_due"
                                  and not intake.rows and bool(transfer.rows.consumed)),
         )
@@ -1884,7 +1889,6 @@ class ModelUpdater:
         )
         if self.__retirement_history.take_ready():
             _request_model_rebuild(model_builder, diagnostics, MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING)
-        status = getattr(controller, "_lftp_status", None)
         refreshing = isinstance(status, LftpStatusState) and status.refreshing_current(
             intake, transfer.rows.epoch, getattr(controller, "_Controller__progress_publication_epoch", 0), retry_now,
         )

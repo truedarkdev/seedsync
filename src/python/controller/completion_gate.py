@@ -177,7 +177,9 @@ class CompletionGate:
             # Optional selection and time conversion cannot reject valid evidence.
             return
 
-    def _observe_wake(self, file_id: str, reason: str | None, file: ModelFile | None) -> None:
+    def _observe_wake(
+            self, file_id: str, reason: str | None, file: ModelFile | None, *, retained: bool = False,
+    ) -> None:
         try:
             if not self.trace.enabled():
                 return
@@ -188,6 +190,8 @@ class CompletionGate:
             "decision": "blocked" if reason else "wake_allowed",
             "reason": reason or "authority_available",
         }
+        if retained:
+            details["retained_check"] = True
         if file is not None and (reason == "local_scope_unreconciled" or
                                  (reason is None and file.path_pair_id not in self.local)):
             try:
@@ -222,22 +226,27 @@ class CompletionGate:
                         process.allow_completion(file.path_pair_id)
                 authority, _ = self.read(file, file_id)
                 reason = authority.blocker.value[0] if authority.blocker is not None else None
-                # Polling a peer cannot fill missing bytes or prove a staged
-                # source's identity. Placement stays blocked and a candidate
-                # still rereads all proofs, including after a scan change.
-                if refreshing and authority.blocker is CompletionBlocker.POLL:
+                if authority.blocker is CompletionBlocker.POLL:
+                    # Only remember a negative scheduling decision across a failed
+                    # poll. A missing source and missing bytes cannot be repaired
+                    # by polling an unrelated transfer. A scan, ready signal or new
+                    # retirement still wakes the root. Placement always rereads proof.
+                    missing = not file.complete_local_coverage
+                    waiting = pending.awaiting_source(file_id)
+                    unchanged = (missing or waiting) if refreshing else (missing and waiting)
                     keep_acknowledgement = (
-                        file.is_dir and file.path_pair_id is not None
-                        and (not file.complete_local_coverage or pending.awaiting_source(file_id))
+                        unchanged and file.is_dir and file.path_pair_id is not None
                         and bool(self.poll.active) and file_id not in self.poll.active
-                        and file.name not in self.poll.unscoped and not stopped(file.full_path, file.path_pair_id)
+                        and file.name not in self.poll.unscoped and not file.explicitly_stopped
+                        and not stopped(file.full_path, file.path_pair_id)
                     )
                 if reason is None and stopped(file.full_path, file.path_pair_id):
                     reason = "explicit_stop"
             if reason is not None:
                 if not keep_acknowledgement:
                     pending.invalidate_authority(file_id)
-                self._observe_wake(file_id, reason, file)
+                self._observe_wake(file_id, reason, file,
+                                   retained=keep_acknowledgement and pending.authority_rebuilt(file_id))
                 continue
             assert file is not None
             ready = callable(take_ready) and take_ready(file.path_pair_id, file_id) is True

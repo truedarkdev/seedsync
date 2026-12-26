@@ -1,8 +1,10 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
+from common.breadcrumb_trace import BreadcrumbTraceCollector
 from controller.completion_gate import CompletionGate, CompletionPoll
 from controller.completion_trace import CompletionTrace
 from controller.pending_completion import PendingCompletions
@@ -100,3 +102,66 @@ def test_scoped_rebuild_consumes_all_ready_signals_and_rearms_after_stop():
     assert not gate.needs_rebuild(pending, model, set(), stopped, None)
     stopped.return_value = False
     assert gate.needs_rebuild(pending, model, set(), stopped, None)
+
+
+@pytest.mark.parametrize("change", ["none", "incomplete_only", "exact", "unscoped", "complete", "stopped",
+                                    "no_peer", "regular", "missing_remote", "new_retirement"])
+def test_failed_poll_only_preserves_the_known_missing_source_of_an_incomplete_peer(change):
+    model, pending = Model(), PendingCompletions()
+    file = ModelFile("root", change != "regular")
+    file.path_pair_id = "one"
+    file.complete_local_coverage = change == "complete"
+    model.add_file(file)
+    key = file.file_id
+    pending.add((file.name, "one", None))
+    pending.acknowledge_authority(key)
+    if change != "incomplete_only":
+        pending.await_source(key)
+    if change == "new_retirement":
+        pending.register_retirements({("root", "one", None): key})
+    active = {key if change == "exact" else ModelFile.build_file_id("peer", "one")}
+    poll = CompletionPoll(False, set() if change == "no_peer" else active,
+                          {"root"} if change == "unscoped" else set())
+    gate = _gate(local={"one"}, remote=set() if change == "missing_remote" else {"one"},
+                 poll=poll, idle=lambda: False)
+    ready = Mock(return_value=True)
+    assert not gate.needs_rebuild(pending, model, set(), lambda *_: change == "stopped", ready)
+    ready.assert_not_called()
+    assert gate.read(file, key)[0].blocker is not None
+    assert pending.awaiting_source(key) is (change == "none")
+    healthy = _gate(local={"one"})
+    assert healthy.needs_rebuild(pending, model, set(), lambda *_: False, None) is (change != "none")
+    assert healthy.needs_rebuild(pending, model, set(), lambda *_: False, ready)
+    ready.assert_called_once_with("one", key)
+
+
+@pytest.mark.parametrize("mode", ["disabled", "failing", "durable"])
+def test_missing_source_wait_does_not_depend_on_diagnostics(tmp_path, mode):
+    model, pending = Model(), PendingCompletions()
+    file = ModelFile("incomplete-private-folder", True)
+    file.path_pair_id = "one"
+    file.complete_local_coverage = False
+    model.add_file(file)
+    pending.add((file.name, "one", None))
+    pending.acknowledge_authority(file.file_id)
+    pending.await_source(file.file_id)
+    sink = BreadcrumbTraceCollector(lambda: mode != "disabled", max_entries=8,
+                                    durable_enabled=mode == "durable", durable_path=str(tmp_path))
+    try:
+        if mode == "failing":
+            sink.record = Mock(side_effect=RuntimeError("busy"))
+        gate = _gate(local={"one"}, poll=CompletionPoll(False, {"peer"}, set()),
+                     trace=CompletionTrace(lambda: sink), idle=lambda: False)
+        assert not gate.needs_rebuild(pending, model, set(), lambda *_: False, None)
+        assert pending.awaiting_source(file.file_id)
+        assert gate.read(file, file.file_id)[0].blocker is CompletionBlocker.POLL
+        if mode == "failing":
+            sink.record.assert_called_once()
+    finally:
+        sink.close()
+    if mode == "durable":
+        rows = [json.loads(row) for row in (tmp_path / "breadcrumbs.jsonl").read_bytes().splitlines()]
+        record, = (r for r in rows if r.get("message") == "pending_completion_authority_wake")
+        assert record["details"]["retained_check"] is True
+        assert record["details"]["decision"] == "blocked"
+        assert file.name not in json.dumps(record)

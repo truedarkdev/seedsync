@@ -187,6 +187,78 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
                 [*range(8), 12, 8, 9, 10], [row["index"] for row in rows if "index" in row],
             )
 
+    @unittest.skipIf(os.name == "nt", "requires POSIX health sync")
+    def test_stalled_sync_preserves_room_for_critical_work_and_releases_flushed_records(self):
+        take = BreadcrumbDurableSpool._BreadcrumbDurableSpool__take_batch
+        real_sync = os.fsync
+        for phase in ("data_sync", "health_sync"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as path:
+                parked, start, blocked, finish = (threading.Event() for _ in range(4))
+
+                def first_batch(instance):
+                    if not parked.is_set():
+                        parked.set()
+                        start.wait(5)
+                        instance._BreadcrumbDurableSpool__next_health_publish_at = 0
+                    return take(instance)
+
+                def sync(fd):
+                    if spool.snapshot()["pressure"]["phase"] == phase and not blocked.is_set():
+                        blocked.set()
+                        if not finish.wait(5):
+                            raise TimeoutError("admissions waited for disk")
+                    return real_sync(fd)
+
+                with patch.object(BreadcrumbDurableSpool, "_BreadcrumbDurableSpool__take_batch", first_batch):
+                    spool = BreadcrumbDurableSpool(path, batch_size=256)
+                    try:
+                        self.assertTrue(parked.wait(2))
+                        # The observed batch left 71 normal reservations after the first 32 slots.
+                        for i in range(103):
+                            self.assertTrue(spool.enqueue({"version": i}, i < 15))
+                        with patch("os.fsync", sync):
+                            start.set()
+                            self.assertTrue(blocked.wait(2))
+                            retained = 71 if phase == "data_sync" else 0
+                            active = spool.snapshot()
+                            self.assertEqual(retained, active["pressure"]["normal_reserved"])
+                            self.assertEqual(0 if retained else 103, active["written"])
+                            self.assertEqual(bool(retained), bool(active["inflight_bytes"]))
+                            self.assertTrue(active["writing"])
+                            # Sparse critical arrivals can be separated by more than
+                            # a full batch of routine records during a slow sync.
+                            self.assertTrue(spool.enqueue({"critical": 0}, True))
+                            for i in range(128 - retained):
+                                self.assertTrue(spool.enqueue({"normal": i}, False))
+                            self.assertFalse(spool.enqueue({"overflow": True}, False))
+                            for i in range(1, 128):
+                                self.assertTrue(spool.enqueue({"critical": i}, True))
+                            self.assertFalse(spool.enqueue({"overflow": True}, True))
+                            current = spool.snapshot()
+                            self.assertEqual(128, current["critical_pending"])
+                            self.assertEqual(128, current["normal_capacity"])
+                            self.assertEqual(128 - retained, current["normal_pending"])
+                            self.assertFalse(finish.is_set())
+                            finish.set()
+                    finally:
+                        start.set()
+                        finish.set()
+                        result = spool.close(timeout=5)
+                self.assertEqual(2, result["lost"])
+                self.assertEqual(1, result["normal_priority_refusals"])
+                self.assertEqual(103 + 256 - retained, result["written"])
+                self.assertEqual((64, 192), (result["critical_capacity"], result["normal_capacity"]))
+                self.assertTrue(result["terminal"])
+                self.assertEqual(0, result["pressure"]["errors"])
+                observed = result["pressure"]["phases"][phase]
+                self.assertEqual((1, 1), (observed["critical_full"], observed["normal_full"]))
+                self.assertEqual(retained, observed["normal_reserved_sum"])
+                with open(os.path.join(path, "breadcrumbs.jsonl"), encoding="utf-8") as handle:
+                    emitted = [json.loads(row) for row in handle]
+                for lane, size in (("normal", 128 - retained), ("critical", 128)):
+                    self.assertEqual(list(range(size)), [row[lane] for row in emitted if lane in row])
+                self.assertFalse(any("overflow" in row for row in emitted))
+
     def test_ready_backlog_shares_one_sync_without_lending_outstanding_slots(self):
         parked, release = threading.Event(), threading.Event()
         writing, finish = threading.Event(), threading.Event()

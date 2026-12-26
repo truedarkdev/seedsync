@@ -966,14 +966,36 @@ def test_refreshing_peer_progress_does_not_rebuild_an_unchanged_pending_folder(t
             assert current["model_update_choice_full"] == first["model_update_choice_full"]
         assert current["model_update_choice_active"] > first["model_update_choice_active"]
 
-        turn(lambda: ([], False))
-        assert not pending.authority_rebuilt(target)
-        assert turn(healthy)["model_rebuild_deferred_move_pending"] == 2
-        state.expires_at = datetime.now() - timedelta(seconds=1)
-        state.healthy_lease = (state.expires_at, owner._Controller__progress_publication_epoch)
-        turn(lambda: state.begin_poll(asynchronous=True))
-        assert not pending.authority_rebuilt(target)
-        assert turn(healthy)["model_rebuild_deferred_move_pending"] == 3
+        # A timeout cannot supply the incomplete folder's missing bytes.
+        # Complete but unverified metadata must still be rechecked.
+        for expired in (False, True):
+            if expired:
+                state.expires_at = datetime.now() - timedelta(seconds=1)
+                state.healthy_lease = (state.expires_at, owner._Controller__progress_publication_epoch)
+                turn(lambda: state.begin_poll(asynchronous=True))
+            else:
+                turn(lambda: ([], False))
+                assert state.retry_active
+                # The asynchronous owner has no new census during cooldown.
+                # A cached positive row must not become healthy placement proof.
+                state.begin_poll(asynchronous=True)
+                state.next_poll_at = datetime.now() + timedelta(seconds=5)
+                owner._get_lftp_status_snapshot = Mock(side_effect=AssertionError("premature retry"))
+                owner.runtime_turn.run()
+                owner._get_lftp_status_snapshot.assert_not_called()
+                assert pending.authority_rebuilt(target) is (not unverified)
+                turn(lambda: state.begin_poll(asynchronous=True))
+            assert pending.authority_rebuilt(target) is (not unverified)
+            assert target in pending and final.exists() is unverified
+            assert owner.get_model_root_updates(pair, [peer])["records"][0]["transferred_size"] == progress
+            progress += 10
+            current = turn(healthy)
+            expected = 1 + (int(expired) + 1 if unverified else 0)
+            assert current["model_rebuild_deferred_move_pending"] == expected
+            if not unverified:
+                assert current["model_update_choice_full"] == first["model_update_choice_full"]
+            assert pending.awaiting_source(target)
+            assert owner.get_model_root_updates(pair, [peer])["records"][0]["transferred_size"] == progress
 
         if unverified:
             # A metadata-only scan change must still permit rediscovery.

@@ -483,6 +483,7 @@ class BreadcrumbDurableSpool:
             "normal_lost": 0,
             "critical_queue_full": 0,
             "normal_queue_full": 0,
+            "normal_priority_refusals": 0,
             "writer_failures": 0,
             "flush_count": 0,
             "backlog_flushes": 0,
@@ -574,11 +575,17 @@ class BreadcrumbDurableSpool:
                     return False
                 # Both queues share this admission lock with the single reader.
                 # Never evict an accepted record to make room for a later one.
-                used_critical = self.__critical_records.qsize() + self.__reserved_critical
+                waiting = self.__critical_records.qsize()
+                used_critical = waiting + self.__reserved_critical
                 used_normal = self.__normal_records.qsize() + self.__reserved_normal
                 if (used_critical + used_normal >= self.__slot_limit
                         or (used_critical if critical else used_normal) >= target.maxsize):
                     self.__record_loss_locked(critical, full=True)
+                    return False
+                if not critical and used_normal >= self.__normal_limit(waiting):
+                    # A subset of normal lane refusals, never an additional loss.
+                    self.__health["normal_priority_refusals"] += 1
+                    self.__record_loss_locked(False, full=True)
                     return False
                 target.put_nowait((snapshot, critical, estimated_bytes))
                 if critical:
@@ -592,11 +599,23 @@ class BreadcrumbDurableSpool:
         self.__wake.set()
         return True
 
+    def __normal_limit(self, waiting_critical: int) -> int:
+        # A critical record waiting behind disk I/O cannot benefit from
+        # reader priority until the next batch. Protect half the slots then,
+        # leaving room for a normal record even after a large batch.
+        if self.__writing and waiting_critical:
+            return min(self.normal_capacity, max(self.__slot_limit // 2, self.__reserved_normal + 1))
+        return self.normal_capacity
+
     def __update_lane_capacity(self) -> None:
-        """Report the current allocation, returning borrowed slots as soon as they drain."""
-        allocated = max(self.critical_capacity, self.__critical_records.qsize() + self.__reserved_critical)
-        self.__health["critical_capacity"] = allocated
-        self.__health["normal_capacity"] = self.__slot_limit - allocated
+        """Report the current allocation without displacing any earlier admission."""
+        waiting = self.__critical_records.qsize()
+        limit = self.__normal_limit(waiting)
+        if limit < self.normal_capacity:
+            limit = max(limit, self.__normal_records.qsize() + self.__reserved_normal)
+        normal = min(limit, self.__slot_limit - waiting - self.__reserved_critical)
+        self.__health["critical_capacity"] = self.__slot_limit - normal
+        self.__health["normal_capacity"] = normal
 
     def __observe_offer(self, critical: bool, full: bool) -> None:
         try:
@@ -642,17 +661,13 @@ class BreadcrumbDurableSpool:
             if has_work:
                 with self.__lock:
                     self.__writing = True
+                    self.__update_lane_capacity()
                 try:
                     self.__write_batch(batch)
                 finally:
                     charge = sum(item[2] for item in batch)
                     del batch
-                    with self.__lock:
-                        self.__inflight_bytes = max(0, self.__inflight_bytes - charge)
-                        self.__reserved_critical = self.__reserved_normal = 0
-                        self.__pressure.critical_inflight = self.__pressure.normal_inflight = 0
-                        self.__update_lane_capacity()
-                        self.__writing = False
+                    self.__finish_batch(charge)
             if self.__stop.is_set() and self.__queues_empty():
                 break
             if not has_work:
@@ -676,6 +691,22 @@ class BreadcrumbDurableSpool:
                 self.__health["incomplete"] = False
                 self.__health["state"] = self.__terminal_state
         self.__publish_health()
+
+    def __finish_batch(self, charge: int) -> None:
+        # Release the records before syncing the independent health report.
+        # Flush and shutdown still wait for the writer to finish that report.
+        with self.__lock:
+            self.__inflight_bytes = max(0, self.__inflight_bytes - charge)
+            self.__reserved_critical = self.__reserved_normal = 0
+            self.__pressure.critical_inflight = self.__pressure.normal_inflight = 0
+            self.__update_lane_capacity()
+        try:
+            if not self.__active_file_disabled:
+                self.__publish_health_if_due()
+        finally:
+            with self.__lock:
+                self.__writing = False
+                self.__update_lane_capacity()
 
     def __publish_session_boundary(self) -> bool:
         """Commit the writer session binding before any ordinary record.
@@ -1273,7 +1304,6 @@ class BreadcrumbDurableSpool:
             if not self.__prune_rotated_files():
                 self.__active_file_disabled = True
                 raise _DurableRetentionFailure("durable retention failed after write")
-            self.__publish_health_if_due()
         except Exception as error:
             self.__close_file()
             with self.__lock:
