@@ -679,6 +679,14 @@ class ModelUpdater:
         self.__final_folder_presentations.await_child_scan(
             pair_id, root, ChildScanWait(session, token, child, current, remote=remote), scans,
         )
+        access = getattr(self._controller, "scans", None)
+        if scans.session_token == session and isinstance(access, ScanAccess):
+            # The normal successor still covers the move if the optional
+            # directory reader cannot start after publication.
+            try:
+                access.refresh_after_child(pair_id, root, just_placed=True)
+            except Exception:
+                self._controller.logger.warning("Could not request an early scan after placing a child", exc_info=True)
 
     def confirm_local_delete(self, file_id: str, path_pair_id: Optional[str]) -> bool:
         """Fence one confirmed delete against the scanner's current session/work."""

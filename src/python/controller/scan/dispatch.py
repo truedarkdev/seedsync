@@ -29,7 +29,10 @@ def scan_retired_roots(local: object, retired: Collection[tuple[str, str | None,
         targets = sorted(pair for pair in by_pair if pair is not None)
     for pair in targets:
         if type(local) is ScannerProcess:
-            local.force_scan(pair, caller="transfer_retirement", first=tuple(by_pair[pair]))
+            roots = tuple(dict.fromkeys(by_pair[pair]))
+            if pair and local.prioritize_roots(pair, roots, caller="transfer-retirement"):
+                continue
+            local.force_scan(pair, caller="transfer_retirement", first=roots)
         elif pair is None:
             force_scan_with_caller(local, caller="transfer_retirement")
         else:

@@ -9,7 +9,7 @@ import threading
 from collections import deque
 from datetime import datetime, timezone
 from functools import partial
-from typing import Callable, List, Optional, cast
+from typing import Callable, List, Literal, Optional, cast
 import queue
 import uuid
 from multiprocessing.queues import Queue as MPQueue
@@ -687,27 +687,39 @@ class ScannerProcess:
             self.__revisit_tokens[key] = token
 
     def prioritize_directory(self, pair: str, root: str) -> bool:
-        """Run the selected Local successor alongside a busy traversal if possible."""
+        return self.prioritize_roots(pair, (root,), caller="queue-local")
+
+    def prioritize_roots(self, pair: str, roots: tuple[str, ...], *,
+                         caller: Literal["queue-local", "transfer-retirement", "placed-child"]) -> bool:
+        """Run one covering Local successor alongside a busy traversal if possible."""
         select = getattr(self.__scanner, "selected_pair", None)
-        if (self.__recycle_scan_worker or self.source not in (None, "local") or not callable(select)
+        if (self.__recycle_scan_worker or self.__scan_target_queue is None or self.source not in (None, "local")
+                or not callable(select) or self.__terminate_event.is_set()
                 or not self.__configured_path_pair_ids or pair not in self.__configured_path_pair_ids
-                or not root or root in (".", "..") or "/" in root or "\\" in root):
+                or not roots or any(not root or root in (".", "..") or "/" in root or "\\" in root
+                                    or "\0" in root for root in roots)):
             return False
 
         def scan() -> None:
             try:
-                scanner = select(pair, root)
+                scanner = select(pair, roots)
                 scanner.set_base_logger(self.logger)
                 with self.__scan_admission_lock:
                     if self.__terminate_event.is_set():
                         return
                     generation = self.__admit_scan_generation_locked({pair})
 
+                reader = threading.current_thread()
+                waiting = set(roots)
+
                 def publish(result: ScannerResult) -> None:
                     if not self.__terminate_event.is_set() and self.__local_scan_current(pair, generation):
                         self.__publish_result(result)
+                        if waiting and (seen := waiting.intersection(row.name for row in result.files)):
+                            self.__readers.visited(reader, pair, seen)
+                            waiting.difference_update(seen)
 
-                flow = f"queue-local:{generation}"
+                flow = f"{caller}:{generation}"
                 with suppress(Exception):
                     self.__record_scan_started({pair}, flow, generation=generation)
                 execute_scan(
@@ -720,9 +732,10 @@ class ScannerProcess:
                 if not self.__terminate_event.is_set():
                     self.prioritize_scan(pair, require_successor=True)
 
-        if self.__inline_scan_active.is_set() and self.__readers.start((pair, root), scan):
+        keys = frozenset((pair, root) for root in roots)
+        if self.__inline_scan_active.is_set() and self.__readers.start_batch(keys, scan):
             return True
-        self.prefer_roots(pair, frozenset((root,)))
+        self.prefer_roots(pair, frozenset(roots))
         return False
 
     def __run_inline_scan(self) -> None:

@@ -74,6 +74,11 @@ def test_four_placed_before_unrelated_traversal(tmp_path, native, restored):
             assert session == local.session_token
             assert builder.has_current_local_root_scan_proof(_ROOT, session, generation, expected_source=root)
             assert all(not leaf.is_staging for leaf in root.iter_children())
+            _drive(controller, lambda: not controller.get_model_root_updates("one", [_ROOT])["records"][0]["final_move_pending"])
+            current, = controller.get_model_root_updates("one", [_ROOT])["records"]
+            assert builder.has_verified_final_folder_identity(_ROOT)
+            assert current["state"] == "downloaded"
+            assert not current["final_move_pending"] and not current["final_move_active"]
             assert not controller.scans.reconciled("one")
             assert controller.scans.reconciled("two")
             assert controller.scans.observation("local", "one", "denied") is None
@@ -270,3 +275,72 @@ def test_held_revisit_leaves_other_directories_and_pair_census_current(tmp_path,
         assert controller.scans.reconciled("two") == (peer_pair != "two")
         assert controller.scans.observation("local", peer_pair, "peer/one").state == "present"
         assert all((peer / n).read_bytes() == n.encode() for n in ("one", "two"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX directory scans")
+@pytest.mark.parametrize("held_pair", ["one", "two"])
+@pytest.mark.parametrize("roots", [("folder",), ("folder", "second")])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_retired_folders_reach_placement_before_an_unrelated_read_returns(tmp_path, held_pair, roots, mixed):
+    from controller import Controller
+    from lftp import LftpJobStatus
+    from tests.unittests.test_controller.test_independent_download_updates import _submit
+
+    with _controller(tmp_path, tmp_path / "out") as (controller, scan):
+        local = controller._Controller__local_scan_process
+        backend = controller._Controller__lftp
+        stage, remote = (tmp_path / "one" / side for side in ("stage", "remote"))
+        final = tmp_path / "out" / "one"
+        keys = [ModelFile.build_file_id(root, "one") for root in roots]
+        jobs = []
+        for index, name in enumerate(roots, 1):
+            (remote / name).mkdir()
+            if mixed:
+                (final / name).mkdir()
+                (remote / name / "keep").write_bytes(b"matched")
+                shutil.copy2(remote / name / "keep", final / name / "keep")
+            (remote / name / "leaf").write_bytes(b"finished")
+            job = LftpJobStatus(index, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, name, "")
+            job.path_pair_id = "one"
+            job.total_transfer_state = LftpJobStatus.TransferState(6, 8, 6, 8, 1)
+            jobs.append(job)
+        (tmp_path / "out" / held_pair / "a-slow").mkdir()
+        scan()
+
+        def records():
+            return controller.get_model_root_updates("one", keys)["records"]
+
+        def finished():
+            rows = records()
+            return len(rows) == len(roots) and all(
+                row["state"] == "downloaded" and not row["final_move_pending"] and not row["final_move_active"]
+                for row in rows
+            )
+
+        queued = [_submit(controller, Controller.Command.Action.QUEUE, key) for key in keys]
+        _drive(controller, lambda: all(queued))
+        assert all(reply == ["ok"] for reply in queued)
+        backend.status.return_value = jobs
+        controller._lftp_status.next_poll_at = None
+        _drive(controller, lambda: len(records()) == len(keys) and all(r["state"] == "downloading" for r in records()))
+
+        local.force_scan(held_pair)
+        with _during_local_scan(local, "a-slow"):
+            controller.process()
+            for name in roots:
+                (stage / name).mkdir()
+                shutil.copy2(remote / name / "leaf", stage / name / "leaf")
+            backend.status.return_value = []
+            controller._lftp_status.next_poll_at = None
+            controller.process()
+            for name in roots:
+                assert controller._pending_completions.contains_entry((name, "one", None))
+            _drive(controller, lambda: all((final / name / "leaf").exists() for name in roots))
+            _drive(controller, finished)
+            for name in roots:
+                assert not (stage / name / "leaf").exists()
+                assert (final / name / "leaf").read_bytes() == b"finished"
+                if mixed:
+                    assert (final / name / "keep").read_bytes() == b"matched"
+        controller.process()
+        assert finished()
