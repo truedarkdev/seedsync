@@ -104,9 +104,12 @@ class FolderPublication:
             if key is None:
                 continue
             current = self.model.published_file(key)
-            if (current is not None and not current.final_move_active
-                    and self.controller.placement_continuity.preparing_copy(current) is True):
+            if current is not None and not current.final_move_active and self._preparing_copy(current):
                 self.model.publish_child_move(key)
+
+    def _preparing_copy(self, file: ModelFile) -> bool:
+        return (not file.current_child_active and not file.is_stoppable
+                and self.controller.placement_continuity.preparing_copy(file) is True)
 
     def annotate(self, scans: UpdateScans, file: ModelFile, previous: Optional[ModelFile] = None) -> None:
         file.final_move_active = False
@@ -125,9 +128,13 @@ class FolderPublication:
                 or file.complete_local_coverage or not file.local_size
                 or _copy_publication_source(previous) != _copy_publication_source(file)
                 or not self.controller._pending_completions.contains_entry((file.name, file.path_pair_id, file.path_pair_name))
-                or (scans.drain.remote is not None and not scans.intake.progressive)
-                or (file.path_pair_id, file.name) in scans.result.remote_touched
                 or self.controller._Controller__is_explicitly_stopped(file.full_path, file.path_pair_id)):
+            return
+        if ((scans.drain.remote is not None and not scans.intake.progressive)
+                or (file.path_pair_id, file.name) in scans.result.remote_touched):
+            # A rescan invalidates historical presentation evidence. The live
+            # copy checks its own source object and lifecycle before reporting.
+            file.final_move_active = self._preparing_copy(file)
             return
         settling = (getattr(getattr(self.controller, "placement_continuity", None), "child_active", None)
                     or getattr(self.controller, "_has_current_native_child_settlement", None))

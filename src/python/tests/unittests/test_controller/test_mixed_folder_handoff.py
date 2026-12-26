@@ -150,8 +150,9 @@ def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
             assert _record(owner, key)["view"]["status"] == "moving"
             child = ModelFile.build_file_id(relative, "one")
             _drive(owner, lambda: child in owner._final_moves.published)
-            for _ in range(3):
-                owner.process()
+            # Publication precedes asynchronous journal settlement. The next
+            # scan must start after that exact handoff, even on a busy host.
+            _drive(owner, lambda: owner._Controller__native_children.find(child) is None)
             assert _record(owner, key)["view"]["status"] == "moving"
             progress = owner._Controller__pending_completion_progress
             if removed:
@@ -370,7 +371,8 @@ def test_split_folder_keeps_renamed_child_during_active_stage_scan(tmp_path, rem
 @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
 @pytest.mark.parametrize("last_in_final", [False, True])
 @pytest.mark.parametrize("fallback", [False, True])
-def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch, last_in_final, fallback):
+@pytest.mark.parametrize("rescan_remote", [False, True])
+def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch, last_in_final, fallback, rescan_remote):
     from threading import Event
     from controller import placement_publication
 
@@ -391,6 +393,18 @@ def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch, l
         shutil.copy2(remote / "in-final", final / "in-final")
         key = ModelFile.build_file_id("series", "one")
         versions = _observe(owner, key)
+
+        def assert_moving(*, since_start=False, allow_completion=False):
+            frames = [entry.record() for _, _, entry in versions if entry is not None]
+            render_model_records({"records": frames})
+            states = [frame["view"]["visible_status"] for frame in frames]
+            if since_start:
+                assert "stopped" not in states
+                states = states[states.index("moving"):]
+            if allow_completion:
+                assert states and states[-1] == "downloaded"
+            assert set(states) <= ({"moving", "downloaded"} if allow_completion else {"moving"}), states
+
         entered, release = Event(), Event()
         native = placement_publication.copy_regular_file_to_temporary
 
@@ -415,9 +429,7 @@ def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch, l
                 row = _record(owner, key)
                 assert row["view"]["status"] == "moving"
                 assert not row["view"]["actions"]
-                frames = [entry.record() for _, _, entry in versions if entry is not None]
-                render_model_records({"records": frames})
-                assert all(frame["view"]["visible_status"] != "stopped" for frame in frames)
+                assert_moving(since_start=True)
                 versions.clear()
                 # Rescanning can end the retirement wait while a private
                 # worker still owns the other file in the same folder.
@@ -425,10 +437,14 @@ def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch, l
                     owner._lftp_status.next_poll_at = None
                     owner._Controller__local_scan_process.run_loop()
                     owner._Controller__active_scan_process.run_loop()
+                    if rescan_remote:
+                        owner._Controller__remote_scan_process.run_loop()
+                        owner._Controller__model_builder.request_rebuild()
                     owner.process()
                 row = _record(owner, key)
                 assert row["view"]["status"] == "moving"
                 assert row["complete_local_coverage"] is last_in_final
+                assert_moving()
                 if last_in_final:
                     assert row["local_size"] == 12288 and row["final_move_pending"]
                 else:
@@ -447,6 +463,11 @@ def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch, l
                 with monkeypatch.context() as change:
                     change.setattr(activity, "_stopped", lambda path, pair: path == "series/copying")
                     assert not activity.child_active(root)
+                with monkeypatch.context() as change:
+                    # Equal counts do not make a replacement the admitted Remote root.
+                    sources = owner._Controller__model_builder._ModelBuilder__remote_files_by_pair["one"]
+                    change.setitem(sources, key, copy.deepcopy(sources[key]))
+                    assert not activity.preparing_copy(root)
                 if not last_in_final:
                     shutil.copy2(remote / "last", stage / "last")
             finally:
@@ -458,6 +479,7 @@ def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch, l
                     owner.process()
                     time.sleep(0.005)
             assert _record(owner, key)["view"]["status"] == "downloaded"
+            assert_moving(allow_completion=True)
             assert not activity.child_active(root)
             assert owner._Controller__lftp.queue.call_count == 1
             for name in ("in-final", "copying", "last"):
