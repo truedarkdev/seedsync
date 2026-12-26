@@ -7,11 +7,11 @@ import json
 from common.breadcrumb_trace import model_trace_enabled, opaque_trace_correlation
 from system import SystemFile
 
-from .local_scan_sources import LocalRootProof, RootBucket, SourceBuckets
+from .local_scan_sources import RootBucket, SourceBuckets
 from .model_render_trace import ModelRenderTrace
 
 
-ProofReader = Callable[[str], LocalRootProof | None]
+ProofReader = Callable[[str], tuple[object, object, object] | None]
 
 
 def _has_proof(roots: RootBucket, read: ProofReader) -> bool:
