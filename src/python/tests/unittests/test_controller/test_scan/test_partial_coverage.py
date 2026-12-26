@@ -163,6 +163,65 @@ def test_manual_file_queue_while_refresh_supersedes_a_partial_scan(tmp_path, obs
 
 
 @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
+@pytest.mark.parametrize("change", ["none", "in_progress", "context", "destination", "claim", "malformed"])
+def test_manual_requeue_after_removing_a_placed_file_during_partial_refresh(tmp_path, change):
+    from controller import retirement_journal
+
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as output, _controller(tmp_path, Path(output)) as (controller, scan):
+        final, stage, remote = Path(output) / "one", tmp_path / "one" / "stage", tmp_path / "one" / "remote"
+        name = "target.bin"
+        key = ModelFile.build_file_id(name, "one")
+        (remote / name).write_bytes(b"source" * 24)
+        (final / "a-hold").mkdir()
+        shutil.copy2(remote / name, stage / name)
+        with _denied(final / "unrelated"):
+            scan()
+            deadline = time.monotonic() + 3
+            while (stage / name).exists() and time.monotonic() < deadline:
+                controller.process()
+                time.sleep(.005)
+            assert (final / name).read_bytes() == (remote / name).read_bytes()
+            journal, context = controller._placement_paths.journal(
+                name, "one", str(stage / name), str(final / name), (str(stage), str(final)),
+            )
+            previous = retirement_journal.read(journal)
+            assert previous and previous["phase"] == "settled" and previous["context"] == context
+            scan()
+            (final / name).unlink()
+            scan()
+            row = controller._Controller__model.get_file(key)
+            assert not row.local_present and not controller.scans.awaiting_local_scan(row)
+            if change == "in_progress":
+                retirement_journal.write(journal, {**previous, "phase": "deleting"})
+            elif change == "context":
+                retirement_journal.write(journal, {**previous, "context": ["other"]})
+            elif change == "destination":
+                retirement_journal.write(journal, {**previous, "destination": str(final / "elsewhere")})
+            elif change == "claim":
+                Path(previous["claim"]).write_bytes(b"occupied")
+            elif change == "malformed":
+                Path(journal).write_bytes(b"{")
+            before = Path(journal).read_bytes()
+            with _during_local_scan(controller._Controller__local_scan_process, "a-hold"):
+                controller.process()
+                assert controller.scans.blocked(row)
+                assert (controller.scans.missing(row, probe=True) is not None) == (change == "none")
+                assert Path(journal).read_bytes() == before
+                replies = _submit(controller, Controller.Command.Action.QUEUE, key)
+                deadline = time.monotonic() + 2
+                while not replies and time.monotonic() < deadline:
+                    controller.process()
+                    time.sleep(.005)
+                if change == "none":
+                    assert replies == ["ok"]
+                    assert controller._Controller__lftp.queue.call_count == 1
+                else:
+                    assert len(replies) == 1 and replies[0][1] == 409
+                    assert not controller._Controller__lftp.queue.called
+                    assert Path(journal).read_bytes() == before
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
 @pytest.mark.parametrize("blocked", [None, ".Trash", "mixed/private", "mixed"])
 def test_scoped_child_placement(tmp_path, blocked):
     with tempfile.TemporaryDirectory(dir="/dev/shm") as output, _controller(tmp_path, Path(output)) as (controller, scan):

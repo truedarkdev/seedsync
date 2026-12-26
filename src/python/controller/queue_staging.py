@@ -162,7 +162,7 @@ def missing_root_token(
         file: ModelFile, scanner: object, remote_ready: Iterable[str | None], *, probe: bool,
         pending_completion: Callable[[tuple[str, str, str | None]], bool],
         resolve: Callable[[str, str], tuple[str, str, str, str] | None],
-        retirement: Callable[[str, str, str, str, tuple[str, str]], tuple[str, object]],
+        retirement: Callable[[str, str, str, str, tuple[str, str]], tuple[str, list[object]]],
 ) -> tuple[str, int] | None:
     """Bind a fresh remote-only root to exact local absence for manual Queue."""
     pair_id = file.path_pair_id
@@ -190,8 +190,11 @@ def missing_root_token(
         if paths is None:
             return None
         staging_root, final_root, staging, final = paths
-        journal, _ = retirement(file.name, pair_id, staging, final, paths[:2])
-        if retirement_journal.path_exists(journal):
+        journal, context = retirement(file.name, pair_id, staging, final, paths[:2])
+        if file.is_dir:
+            if retirement_journal.path_exists(journal):
+                return None
+        elif not retirement_journal.permits_fresh_file(journal, context, staging, final):
             return None
         return token if roots_absent(staging_root, final_root, file.name) else None
     except OSError:

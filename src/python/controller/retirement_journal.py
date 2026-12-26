@@ -422,18 +422,36 @@ def read(path: str) -> RetirementRecord | None:
     return cast(RetirementRecord, record)
 
 
-def reset_settled(path: str, context: list | None, sync: Callable[[str], None], *,
+def _resettable(record: RetirementRecord, context: list[object] | None) -> bool:
+    if record["context"] != context or record["phase"] != "settled":
+        return False
+    claim = record["claim"]
+    return ((record["version"] == 4 and claim is None)
+            or (isinstance(claim, str) and _owned_claim(record["source"], claim) and not path_exists(claim)))
+
+
+def permits_fresh_file(path: str, context: list[object], source: str, destination: str) -> bool:
+    """Check eligibility without clearing the previous receipt before submission."""
+    try:
+        initial = file_stamp(os.lstat(path))
+    except FileNotFoundError:
+        return True
+    try:
+        record = read(path)
+        return (record is not None and record["source"] == source and record["destination"] == destination
+                and _resettable(record, context) and initial == file_stamp(os.lstat(path)))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return False
+
+
+def reset_settled(path: str, context: list[object] | None, sync: Callable[[str], None], *,
                   current: Callable[[], bool] | None = None) -> None:
     try:
         initial = file_stamp(os.lstat(path))
     except FileNotFoundError:
         initial = None
     record = read(path)
-    if record is None or record["context"] != context or record["phase"] != "settled":
-        return
-    claim = record["claim"]
-    if (record["version"] == 4 and claim is None) or \
-            (isinstance(claim, str) and _owned_claim(record["source"], claim) and not path_exists(claim)):
+    if record is not None and _resettable(record, context):
         if initial != file_stamp(os.lstat(path)) or (current is not None and not current()):
             raise OSError(errno.EAGAIN, "retirement journal changed during Queue", path)
         os.unlink(path)
