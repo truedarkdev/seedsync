@@ -1972,10 +1972,9 @@ class Controller:
             lambda file_id: self._auxiliary.validate.control_process.clear(file_id), self._folder_resume,
             self._command_completions,
             DeleteEffects(
-                self.events.command, self.transfer_lifecycle.advance, self.scans.reconciled,
+                self.events.command, self.transfer_lifecycle.advance, self.scans,
                 self._has_active_collision_comparison, self.pair_activity.busy_ids,
                 self.transfer_authority.lifecycle_token, self.placement_authority.fence, self.queue_command, self.transfer_authority.remote_delete_eligible,
-                self.scans.blocked,
             ), self.__MAX_MOVE_FAILURES, self.logger,
         )
 

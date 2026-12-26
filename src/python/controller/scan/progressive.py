@@ -1835,6 +1835,13 @@ class _ProgressiveScanAccumulator:
     def incomplete_pairs(self) -> set[Optional[str]]:
         return set(self.__incomplete_pairs)
 
+    def refreshing(self, pair_id: PairId) -> bool:
+        pair = self.inventory.pairs.get(pair_id)
+        if pair is None:
+            return False
+        source = pair.side(self.side)
+        return source.committed_once and source.coverage == "partial" and not source.failure_pending
+
     def pair_scan_membership(self, pair_id: str) -> tuple[bool, bool]:
         """Observe completed and incomplete membership for one pair."""
         coverage = self._source(pair_id).coverage

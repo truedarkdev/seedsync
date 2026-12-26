@@ -51,6 +51,7 @@ class LocalDeletePreparation:
     scope: LocalDeleteScope
     lifecycle: int
     future: Future[LocalDeletePlan]
+    refresh_deadline: float | None = None
 
 
 @dataclass(frozen=True)

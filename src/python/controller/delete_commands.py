@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from .queue_retry import DeferredQueueOwner
     from .root_move_retries import RootMoveRetries
     from .scan import ScannerProcess
+    from .scan.access import ScanAccess
 
 
 def auto_purge_eligible(file: ModelFile, persist: ControllerPersist) -> bool:
@@ -69,14 +70,13 @@ class DeleteScanState:
 class DeleteEffects:
     record: Callable[..., None]
     advance: Callable[[str], None]
-    reconciled: Callable[[str | None], bool]
+    scans: ScanAccess
     comparing: Callable[[str, str | None], bool]
     busy_ids: Callable[..., set[str]]
     lifecycle: Callable[[ModelFile], tuple[int, int]]
     fence: Callable[[PlacementCommandScope], PlacementFence]
     enqueue: Callable[[Command], None]
     remote_delete_eligible: Callable[[ModelFile], bool]
-    blocked: Callable[[ModelFile], bool] = lambda _: False
 
 
 @dataclass(frozen=True)
@@ -131,7 +131,7 @@ class DeleteExecution:
             scans_current=lambda: (
                 bool(self.scans().legacy_local)
                 and bool(self.scans().legacy_remote)
-                and self.effects.reconciled(pair_id)
+                and self.effects.scans.reconciled(pair_id)
             ),
             status=self.status, poll_healthy=getattr(self.backend, "last_status_poll_healthy", False) is True,
             staging_busy=lambda: (file_id in self.builder.get_unresolved_staging_collision_file_ids()
@@ -192,7 +192,7 @@ class DeleteExecution:
 
     def launch_worker(self, delete: DeleteCommand, proof: LocalDeleteProof | None) -> None:
         file = delete.file
-        if self.effects.blocked(file):
+        if self.effects.scans.blocked(file):
             delete.refuse("Delete target could not be verified")
             return
         if not delete.reserve_worker(proof, partial(self.folder_resume().cancel, file), self.effects.advance):
@@ -223,7 +223,7 @@ class DeleteExecution:
     def delete_local(self, delete: DeleteCommand) -> None:
         command, file = delete.command, delete.file
         file_id, auto_purge = file.file_id, command.auto_purge
-        if self.effects.blocked(file):
+        if self.effects.scans.blocked(file):
             if auto_purge is not None:
                 self.purge.defer(file.path_pair_id, file_id)
             delete.refuse("Delete target could not be verified")
@@ -251,9 +251,14 @@ class DeleteExecution:
             self.collisions, partial(self.active, file_id, command.action),
             partial(self.effects.comparing, file.full_path, file.path_pair_id),
             partial(self.scope_for, file), lambda: self.epochs.get(file_id, 0),
-            partial(self.repair_blocker, file),
         )
         if proof is None:
+            return
+        if (proof.plan.requires_absence_proof and self.effects.scans.refreshing(file.path_pair_id)
+                and delete.wait_for_repair_scan()):
+            return
+        if (failure := proof.refusal(command.filename, partial(self.repair_blocker, file))) is not None:
+            delete.refuse(*failure)
             return
         if proof.plan.mode is LocalDeleteMode.METADATA_REPAIR:
             folder = self.folder_resume().for_file(file)

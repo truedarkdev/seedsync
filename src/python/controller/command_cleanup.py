@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from logging import Logger
 from multiprocessing import Pipe
@@ -720,10 +720,22 @@ class DeleteCommand:
         with self.lock:
             self.processes.admissions.park(self.command, self.deferred)
 
+    def wait_for_repair_scan(self) -> bool:
+        """Retain this exact proof and its callbacks for at most one second."""
+        proof = self.command.local_delete_preparation
+        if proof is None:
+            return False
+        now = monotonic()
+        if proof.refresh_deadline is None:
+            self.command.local_delete_preparation = replace(proof, refresh_deadline=now + 1.0)
+        elif now >= proof.refresh_deadline:
+            return False
+        self._park()
+        return True
+
     def prepare_local(
             self, collisions: CollisionWork, active: Callable[[], bool], colliding: Callable[[], bool],
-            read_scope: Callable[[], LocalDeleteScope],
-            lifecycle: Callable[[], int], absent_blocker: Callable[[], str | None],
+            read_scope: Callable[[], LocalDeleteScope], lifecycle: Callable[[], int],
     ) -> LocalDeleteProof | None:
         file_id = self.file.file_id
         if active():
@@ -746,9 +758,6 @@ class DeleteCommand:
             return None
         except (LftpError, OSError) as error:
             self.refuse(str(error))
-            return None
-        if proof is not None and (failure := proof.refusal(self.command.filename, absent_blocker)) is not None:
-            self.refuse(*failure)
             return None
         return proof
 

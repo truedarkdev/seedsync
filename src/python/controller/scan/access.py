@@ -50,6 +50,16 @@ class ScanAccess:
         unknown = getattr(current.builder, "unknown_local_path_pair_ids_snapshot", None)
         return pair_id not in (unknown() if callable(unknown) else ())
 
+    def refreshing(self, pair: PairId) -> bool:
+        """Allow a brief wait for a replacement scan or its pending model publication."""
+        current = self.evidence()
+        for covered, progress in ((current.local_pairs, current.progressive),
+                                  (current.remote_pairs, current.remote_progressive)):
+            if pair not in covered and (progress is None or not progress.refreshing(pair)):
+                return False
+        # Both scans can complete a turn before the model drops its unknown flag.
+        return not self.reconciled(pair)
+
     def restored(self, pair: PairId, root: str) -> None:
         """A scan taken during a private comparison can omit the restored entry."""
         state = self.evidence()

@@ -14849,6 +14849,73 @@ class TestController(unittest.TestCase):
                 self.assertNotIn(file.file_id, recorded.stopped_file_names)
             controller.validate_process.clear.assert_not_called()
 
+    def test_absence_repair_joins_a_local_refresh(self):
+        self._exercise_absence_during_refresh("local", "current")
+
+    def test_absence_repair_joins_a_remote_refresh(self):
+        self._exercise_absence_during_refresh("remote", "current")
+
+    def test_absence_repair_waits_for_model_publication_after_refresh(self):
+        self._exercise_absence_during_refresh("remote", "publication")
+
+    def test_absence_repair_rejects_a_failed_refresh(self):
+        self._exercise_absence_during_refresh("local", "failure")
+
+    def test_absence_repair_refuses_a_reappearing_file_after_refresh(self):
+        self._exercise_absence_during_refresh("local", "reappeared")
+
+    def test_absence_repair_cannot_wait_forever_for_refresh(self):
+        self._exercise_absence_during_refresh("remote", "expired")
+
+    def _exercise_absence_during_refresh(self, side, outcome):
+        controller, file = self.controller, self._prepare_absent_terminal_move_delete()
+        pair = file.path_pair_id
+        scan = _ProgressiveScanAccumulator(retain_remote_fingerprints=side == "remote")
+        setattr(controller, f"_Controller__progressive_{side}_scan_state", scan)
+        source = scan.inventory.pair(pair).side(side)
+        source.commit({})
+        source.begin(2)
+        coverage = getattr(controller.scan_authority, side)
+        coverage.discard(pair)
+        command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, file.file_id)
+        callback = MagicMock()
+        command.add_callback(callback)
+        counts = controller._Controller__persist.move_failure_counts
+        with patch("controller.command_cleanup.DeleteLocalProcess") as worker, \
+                patch("controller.command_cleanup.monotonic", return_value=20.0) as clock:
+            controller.queue_command(command)
+            self._settle_local_delete_preparation(command)
+            callback.on_success.assert_not_called()
+            callback.on_failure.assert_not_called()
+            self.assertEqual(4, counts[file.file_id])
+            if outcome == "expired":
+                clock.return_value += 2
+            elif outcome == "failure":
+                source.fail()
+            else:
+                source.commit({})
+                coverage.add(pair)
+                if outcome == "publication":
+                    unknown = controller._Controller__model_builder.unknown_local_path_pair_ids_snapshot
+                    unknown.return_value = frozenset({pair})
+                    controller._Controller__process_commands()
+                    callback.on_success.assert_not_called()
+                    callback.on_failure.assert_not_called()
+                    unknown.return_value = frozenset()
+                if outcome == "reappeared":
+                    file.local_size = 137
+            controller._Controller__process_commands()
+            worker.assert_not_called()
+        if outcome in ("current", "publication"):
+            callback.on_success.assert_called_once_with()
+            callback.on_failure.assert_not_called()
+            self.assertNotIn(file.file_id, controller._Controller__persist.move_failure_counts)
+        else:
+            callback.on_success.assert_not_called()
+            callback.on_failure.assert_called_once()
+            self.assertEqual(409, callback.on_failure.call_args.args[1])
+            self.assertEqual(4, controller._Controller__persist.move_failure_counts[file.file_id])
+
     @patch("controller.command_cleanup.DeleteLocalProcess")
     def test_delete_local_explicitly_repairs_absent_terminal_move_failure_metadata(self, delete_local_process):
         file = self._prepare_absent_terminal_move_delete()
