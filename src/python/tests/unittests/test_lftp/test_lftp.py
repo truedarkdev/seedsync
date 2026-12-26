@@ -2385,7 +2385,7 @@ for command in sys.stdin:
             statuses = lftp.status()
 
         self.assertEqual([], statuses)
-        self.assertEqual("mirror: Access failed", lftp._Lftp__pending_error)
+        self.assertEqual("Lftp status terminal reported a backend error", lftp._Lftp__pending_error)
         self.assertFalse(lftp.last_status_poll_healthy)
         self.assertTrue(lftp._Lftp__last_command_timed_out)
         self.assertGreaterEqual(call_count["value"], 2)
@@ -4117,6 +4117,56 @@ class TestQueueLifecycleLftpBreadcrumbs(unittest.TestCase):
         lftp = TestLftp._build_status_poll_test_lftp()
         self.assertEqual([], lftp.status())
         self.assertEqual({}, lftp.incoming_recovery_last_status_observation)
+
+
+class TestTerminalErrorDelivery(unittest.TestCase):
+    failure = b"pget: Access failed: No such file (/private/missing)\r\n[0] Done (queue (sftp://host))"
+
+    def assert_safe_failure(self, client):
+        with self.assertRaisesRegex(LftpError, "^Lftp status terminal reported a backend error$"):
+            client.raise_pending_error()
+        client.raise_pending_error()
+        self.assertNotIn("/private/missing", str(client.logger.mock_calls))
+
+    def test_async_error_in_queue_reply_uses_the_same_pending_error(self):
+        client = TestLftp._build_status_poll_test_lftp()
+        client._Lftp__log_command_output = True
+        client._Lftp__process.before = self.failure
+        client.queue("sample", False)
+        self.assert_safe_failure(client)
+        self.assertEqual(1, client._Lftp__process.expect.call_count)
+
+    def test_denial_after_status_send_keeps_actionable_issue_only(self):
+        client = TestLftp._build_status_poll_test_lftp()
+        client._Lftp__process.before = b"pget: Access failed: Permission denied (/private/missing)"
+        self.assertEqual([], client.status())
+        self.assertFalse(client.last_status_poll_healthy)
+        self.assertEqual("source_read_denied", client.last_transfer_issue.code)
+        self.assertNotIn("/private/missing", repr(client.last_transfer_issue))
+        self.assert_safe_failure(client)
+
+    def test_errors_in_status_replies_never_establish_idle(self):
+        for grace in (False, True):
+            with self.subTest(grace=grace):
+                client = TestLftp._build_status_poll_test_lftp()
+                client._Lftp__status_poll_needs_connection_grace = grace
+                process = client._Lftp__process
+
+                def reply(command):
+                    process.before = self.failure if process.send.call_count > int(grace) else b""
+
+                process.send.side_effect = reply
+                self.assertEqual([], client.status())
+                self.assertEqual(1 + int(grace), process.send.call_count)
+                self.assertFalse(client.last_status_poll_healthy)
+                self.assertEqual("command_error", client.last_status_poll_failure_reason)
+                self.assertEqual(int(grace), client._Lftp__job_status_parser.parse.call_count)
+                self.assert_safe_failure(client)
+                process.send.side_effect = None
+                process.before = b""
+                self.assertEqual([], client.status())
+                self.assertTrue(client.last_status_poll_healthy)
+                self.assertIsNone(client.last_status_poll_failure_reason)
 
 
 class TestLftpPromptClassification(unittest.TestCase):

@@ -1599,6 +1599,9 @@ class _PathPair(Protocol):
     def local_path(self) -> str: ...
 
 
+_STATUS_TERMINAL_FAILURE = "Lftp status terminal reported a backend error"
+
+
 class LftpError(AppError):
     """
     Custom exception that describes the failure of the lftp command
@@ -2277,13 +2280,13 @@ class Lftp:
 
         def terminal_error() -> Optional[str]:
             if saw_host_key_prompt:
-                self.__pending_error = "Lftp status terminal reported a backend error"
+                self.__pending_error = _STATUS_TERMINAL_FAILURE
                 return "command_error"
             if saw_backend_error:
                 # Keep the established redacted pending-error contract even
                 # though this boundary intentionally discards the raw frame.
-                self.logger.error("Lftp status terminal reported a backend error")
-                self.__pending_error = "Lftp status terminal reported a backend error"
+                self.logger.error(_STATUS_TERMINAL_FAILURE)
+                self.__pending_error = _STATUS_TERMINAL_FAILURE
                 if saw_source_read_denied:
                     self.__record_source_read_denied()
                 return "command_error"
@@ -2370,7 +2373,7 @@ class Lftp:
     def __check_cancel_output(self) -> None:
         reply = self.__normalize_output(self.__decode_spawn_output(self.__process.before))
         if self.__detect_ssh_host_key_prompt(reply) or self.__detect_errors_from_output(reply):
-            self.__pending_error = "Lftp status terminal reported a backend error"
+            self.__pending_error = _STATUS_TERMINAL_FAILURE
             if _SOURCE_READ_DENIED.search(reply):
                 self.__record_source_read_denied()
             raise LftpError(self.__pending_error)
@@ -2397,6 +2400,7 @@ class Lftp:
         status_poll_timeout_seconds = None
         synchronized_response = False
         synchronization_deadline = None
+        queue_command = command.startswith("queue ")
         log_command_output = self.__log_command_output and not status_poll
         command_trace_enabled = trace_command_kind in LFTP_COMMAND_TRACE_KINDS
         safe_status_poll_correlation = _safe_lftp_status_poll_correlation(trace_status_poll_correlation)
@@ -2542,7 +2546,7 @@ class Lftp:
                     if self.__detect_ssh_host_key_prompt(predecessor) or self.__detect_errors_from_output(predecessor):
                         # Match the terminal-drain rejection contract, without
                         # publishing the predecessor's private output.
-                        self.__pending_error = "Lftp status terminal reported a backend error"
+                        self.__pending_error = _STATUS_TERMINAL_FAILURE
                         if _SOURCE_READ_DENIED.search(predecessor):
                             self.__record_source_read_denied()
                         self.__last_command_timed_out = True
@@ -2886,8 +2890,8 @@ class Lftp:
                     status_boundary["normalized"] = out
 
                 if log_command_output:
-                    if status_poll:
-                        self.logger.debug("status out ({} bytes, bounded)".format(len(out)))
+                    if queue_command and self.__detect_errors_from_output(out):
+                        self.logger.debug("Queue error response ({} bytes)".format(len(out)))
                     else:
                         self.logger.debug("out ({} bytes):\n {}".format(len(out), redact_credentials(out)))
                     after = self.__decode_spawn_output(self.__process.after).strip()
@@ -3020,11 +3024,18 @@ class Lftp:
                     phase="error_recovery",
                     command_outcome="error" if not status_poll else "unknown",
                 )
-                # we need to consume the actual output so that
-                # it doesn't get passed onto next command
-                error_out = out
+                # Async failures can arrive in the Queue reply or a later poll.
+                # Never retain their shared terminal frame as the error.
+                error = _STATUS_TERMINAL_FAILURE if status_poll or queue_command else redact_credentials(out)
+                self.__pending_error = error
+                self.logger.error("Lftp detected error: {}".format(error))
+                if queue_command:
+                    # An unfinished response remains owned by the normal prompt
+                    # fence. A completed Queue has no second prompt to wait for.
+                    return ""
                 try:
-                    self.__process.expect(self.__expect_pattern, timeout=timeout_seconds)
+                    budget = 0 if status_poll and final_prompt_reached else timeout_seconds
+                    self.__process.expect(self.__expect_pattern, timeout=budget)
                     self.__response_pending = False
                 except pexpect.exceptions.TIMEOUT:
                     if status_poll:
@@ -3045,10 +3056,9 @@ class Lftp:
                         self.logger.debug("retry out ({} bytes):\n {}".format(len(out), redact_credentials(out)))
                         after = self.__decode_spawn_output(self.__process.after).strip()
                         self.logger.debug("retry after: {}".format(after))
-                    redacted_error_out = redact_credentials(error_out)
-                    self.logger.error("Lftp detected error: {}".format(redacted_error_out))
-                    # save pending error
-                    self.__pending_error = redacted_error_out
+                if status_poll:
+                    # A prompt consumed during recovery does not prove idle.
+                    raise LftpError(_STATUS_TERMINAL_FAILURE)
             if not status_poll:
                 record_diagnostic_child(
                     classification="none", phase="prompt", command_outcome="success",
@@ -3520,57 +3530,51 @@ class Lftp:
             except Exception:
                 # Optional frame collection must never affect status ownership.
                 return
-        try:
-            status_command_kwargs: dict[str, object] = {
-                "timeout_seconds": 0,
-                "require_prompt_ready": False,
-                "status_poll": True,
-            }
-            if safe_trace_poll_correlation is not None:
-                status_command_kwargs["trace_status_poll_correlation"] = safe_trace_poll_correlation
-            if callable(diagnostic_recorder):
-                status_command_kwargs["diagnostic_recorder"] = diagnostic_recorder
-            out = self.__run_command("jobs -v", **status_command_kwargs)  # type: ignore[arg-type]
-        except pexpect.exceptions.TIMEOUT as exc:
-            self.__clear_status_timeout_predecessor()
-            self.__consecutive_status_errors = 0
-            self.__last_command_timed_out = True
-            self.__last_status_poll_failure_reason = "timeout"
-            self.__last_status_poll_healthy = False
-            record_status_result("prompt_timeout", exception=exc)
-            record_status_result("health", healthy=False, exception=exc)
-            self.logger.warning("Lftp timeout exception")
+
+        def poll_response(timeout: float) -> str | None:
+            try:
+                options: dict[str, Any] = {}
+                if safe_trace_poll_correlation is not None:
+                    options["trace_status_poll_correlation"] = safe_trace_poll_correlation
+                if callable(diagnostic_recorder):
+                    options["diagnostic_recorder"] = diagnostic_recorder
+                return self.__run_command(
+                    "jobs -v", timeout_seconds=timeout, require_prompt_ready=False, status_poll=True, **options,
+                )
+            except (pexpect.exceptions.TIMEOUT, pexpect.exceptions.EOF, LftpError) as exc:
+                self.__clear_status_timeout_predecessor()
+                self.__consecutive_status_errors = 0
+                self.__last_status_poll_healthy = False
+                if isinstance(exc, pexpect.exceptions.TIMEOUT):
+                    phase = "prompt_timeout"
+                    self.__last_status_poll_failure_reason = "timeout"
+                    self.logger.warning("Lftp timeout exception")
+                elif isinstance(exc, pexpect.exceptions.EOF):
+                    phase = "process_eof"
+                    self.__last_status_poll_failure_reason = "eof"
+                    self.logger.error("Lftp process died unexpectedly (EOF) during status poll")
+                else:
+                    phase = "command_error"
+                    if self.__last_status_poll_failure_reason not in {"eof", "timeout"}:
+                        self.__last_status_poll_failure_reason = "command_error"
+                    self.logger.warning("Ignoring status poll failure: {}".format(exc))
+                self.__last_command_timed_out = True
+                record_status_result(phase, exception=exc)
+                record_status_result("health", healthy=False, exception=exc)
+                return None
+            except Exception as exc:
+                # Preserve unexpected status-worker propagation while leaving a
+                # bounded, type-only breadcrumb for the independent poll lineage.
+                self.__clear_status_timeout_predecessor()
+                record_status_result(
+                    "health", healthy=False, exception=exc,
+                    failure_reason="unhealthy_snapshot",
+                )
+                raise
+
+        out = poll_response(0)
+        if out is None:
             return []
-        except pexpect.exceptions.EOF as exc:
-            self.__clear_status_timeout_predecessor()
-            self.__consecutive_status_errors = 0
-            self.__last_command_timed_out = True
-            self.__last_status_poll_failure_reason = "eof"
-            self.__last_status_poll_healthy = False
-            record_status_result("process_eof", exception=exc)
-            record_status_result("health", healthy=False, exception=exc)
-            self.logger.error("Lftp process died unexpectedly (EOF) during status poll")
-            return []
-        except LftpError as exc:
-            self.__clear_status_timeout_predecessor()
-            self.__consecutive_status_errors = 0
-            self.__last_command_timed_out = True
-            if self.__last_status_poll_failure_reason not in {"eof", "timeout"}:
-                self.__last_status_poll_failure_reason = "command_error"
-            self.__last_status_poll_healthy = False
-            record_status_result("command_error", exception=exc)
-            record_status_result("health", healthy=False, exception=exc)
-            self.logger.warning("Ignoring status poll failure: {}".format(exc))
-            return []
-        except Exception as exc:
-            # Preserve unexpected status-worker propagation while leaving a
-            # bounded, type-only breadcrumb for the independent poll lineage.
-            self.__clear_status_timeout_predecessor()
-            record_status_result(
-                "health", healthy=False, exception=exc,
-                failure_reason="unhealthy_snapshot",
-            )
-            raise
         timed_out = self.__last_command_timed_out
         preceded_timeout = timed_out is True
         used_connection_grace = False
@@ -3623,17 +3627,9 @@ class Lftp:
             input_phase = "connection_grace"
             connection_grace_timeout = max(STATUS_POLL_PROMPT_READY_TIMEOUT_SECONDS, 5.0)
             self.__last_status_parse_outcome = "not_attempted"
-            run_command: Any = self.__run_command
-            out = run_command(
-                "jobs -v",
-                timeout_seconds=connection_grace_timeout,
-                require_prompt_ready=False,
-                status_poll=True,
-                **({"trace_status_poll_correlation": safe_trace_poll_correlation}
-                   if safe_trace_poll_correlation is not None else {}),
-                **({"diagnostic_recorder": diagnostic_recorder}
-                   if callable(diagnostic_recorder) else {})
-            )
+            out = poll_response(connection_grace_timeout)
+            if out is None:
+                return []
             try:
                 try:
                     preparse_process_alive = self.__process.isalive()
@@ -4359,7 +4355,7 @@ class Lftp:
         self.__clear_status_timeout_predecessor()
         reply = self.__normalize_output(self.__decode_spawn_output(self.__process.before))
         if self.__detect_ssh_host_key_prompt(reply) or self.__detect_errors_from_output(reply):
-            self.__pending_error = "Lftp status terminal reported a backend error"
+            self.__pending_error = _STATUS_TERMINAL_FAILURE
             if _SOURCE_READ_DENIED.search(reply):
                 self.__record_source_read_denied()
 
