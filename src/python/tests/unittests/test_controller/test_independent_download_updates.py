@@ -584,6 +584,68 @@ def test_superseded_reset_cannot_publish_a_newer_queues_epoch_or_clear_its_stop(
             resets.close()
 
 
+def test_fresh_folder_queue_checks_authority_before_the_next_wide_render(tmp_path):
+    from controller.folder_commands import FolderWriteAuthority
+    from controller.folder_write_lifecycle import FolderWrites
+    from controller.queue_admission import QueueStagingAuthority
+
+    with _downloads(tmp_path) as controller:
+        controller.decisions.start()
+        persist = controller._Controller__persist
+        controller._Controller__persist_controller_path = str(tmp_path / "controller.json")
+        controller._Controller__persist_controller_state = lambda: persist.to_file(controller._Controller__persist_controller_path)
+        controller._Controller__persist_controller_state()
+        controller._Controller__folder_writes = FolderWrites(persist, controller.wake_process, controller.logger)
+        cfg = controller._Controller__context.config.lftp
+        cfg.protocol, cfg.remote_address, cfg.remote_port, cfg.remote_username = "sftp", "test", 22, "test"
+        controller._Controller__context.config.general.exclude_patterns = ""
+        controller._Controller__explicit_staging_path_configured = True
+        backend = controller._Controller__lftp = Mock(spec=Lftp)
+        backend.last_status_poll_healthy = True
+        backend._status_with_private_census.return_value = ([], True, True)
+        backend.status.return_value = []
+        backend.queue.return_value = True
+        owner = controller._Controller__lftp_owner
+        updater = controller._Controller__updater
+        key = ModelFile.build_file_id("peer", "one")
+        assert controller._folder_resume().identity(controller._Controller__model.get_file(key)) is not None
+        started, allow = Event(), Event()
+        native = FolderWriteAuthority.native_current
+        checks = []
+
+        def guarded(authority, dispatch):
+            started.set()
+            assert dispatch.folder_queue_authority is not None
+            assert allow.wait(3)
+            checks.append(native(authority, dispatch))
+            return checks[-1]
+
+        with patch.object(FolderWriteAuthority, "native_current", guarded), \
+                patch.object(owner, "submit", wraps=owner.submit) as submit, \
+                patch.object(updater, "update", wraps=updater.update) as render:
+            reply = _submit(controller, Controller.Command.Action.QUEUE, key)
+            try:
+                for _ in range(100):
+                    render.reset_mock()
+                    controller.runtime_turn.run()
+                    if any(call.args[0].action == "queue" for call in submit.call_args_list):
+                        break
+                    time.sleep(0.005)
+                assert started.wait(1)
+                assert key in persist.folder_resume_intents
+                assert not reply
+                render.assert_not_called()
+                # Waiting on a worker must never starve another file's model turn.
+                controller.runtime_turn.run()
+                render.assert_called_once()
+            finally:
+                allow.set()
+            _drive(controller, lambda: bool(reply))
+            assert reply == ["ok"]
+            assert checks == [QueueStagingAuthority.CURRENT]
+            controller._Controller__lftp.queue.assert_called_once()
+
+
 def test_foreign_folder_proof_cannot_authorize_a_replaced_queue(tmp_path):
     from controller.controller_persist import FolderIntentWrite
     from controller.folder_commands import FolderWriteAuthority

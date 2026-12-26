@@ -155,6 +155,8 @@ class LftpOperationOwner:
         self._start_fence = Lock()
         self._shutdown_started = False
         self._operations: list[LftpOperation] = []
+        self._guard_submitted = False
+        self._render_due = False
         self._status: LftpStatusPoll | None = None
         self.status = LftpStatusState()
 
@@ -188,6 +190,12 @@ class LftpOperationOwner:
 
     def operation_count(self) -> int:
         return len(self._operations)
+
+    def take_guarded_handoff(self) -> bool:
+        """Give a new folder guard one turn to reach the owner without starving progress."""
+        self._render_due = self._guard_submitted and not self._render_due
+        self._guard_submitted = False
+        return self._render_due
 
     def start(self) -> None:
         if self._executor is None and not self.closing:
@@ -258,6 +266,11 @@ class LftpOperationOwner:
             if initial and observe is not None:
                 _emit(observe, "enqueue_returned", "enqueued")
             future.add_done_callback(completed)
+            if command.action == "queue" and command.dispatch is not None and (
+                    command.can_retry or command.dispatch.startup_folder_recovery):
+                # Both the initial send and a fresh pre-send check need the
+                # controller. A slow or queued worker cannot reserve another turn.
+                self._guard_submitted = True
             return future
 
         if observe is not None:

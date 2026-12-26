@@ -70,6 +70,25 @@ def test_replacing_a_running_status_receipt_keeps_transport_order():
         owner.shutdown(lambda: None, None, 3, logging.getLogger(__name__))
 
 
+@pytest.mark.parametrize("saved", [False, True])
+def test_guarded_folders_share_one_handoff_and_cannot_starve_the_next_render(saved):
+    from controller.queue_dispatch_registry import PendingQueueDispatch
+
+    owner = LftpOperationOwner(lambda: None)
+    dispatch = PendingQueueDispatch(0, is_dir=True, startup_folder_recovery=saved)
+    command = LftpCommand("queue", lambda: True, dispatch=dispatch, can_retry=not saved)
+    try:
+        for expected in (True, False, True):
+            assert owner.submit(command, LftpExecutionTrace())
+            assert owner.submit(command, LftpExecutionTrace())
+            assert owner.take_guarded_handoff() is expected
+        assert not owner.take_guarded_handoff()
+        assert owner.submit(LftpCommand("queue", lambda: True, dispatch=PendingQueueDispatch(0)), LftpExecutionTrace())
+        assert not owner.take_guarded_handoff()
+    finally:
+        owner.shutdown(lambda: None, None, 3, logging.getLogger(__name__))
+
+
 def test_completed_status_from_an_older_epoch_cannot_be_taken_again():
     owner = LftpOperationOwner(lambda: None)
     try:

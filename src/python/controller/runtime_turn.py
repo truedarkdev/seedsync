@@ -81,8 +81,8 @@ class RuntimeModelTurn:
         self.synchronize()
         self.settle_children(publications, deliveries)
         self.project_copies(publications)
-        # A saved folder may be checking Stage on its worker. Give it a
-        # scheduling opportunity before a wide reconstruction.
+        # A new or resumed folder needs a pre-send decision. Its worker
+        # wakes the owner when ready. Never wait here for storage or SSH.
         if self.take_guarded_handoff():
             return
         roots = self.recovery.before_render()
