@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
+from time import monotonic
 from typing import NamedTuple
 import os
 
@@ -12,7 +14,7 @@ from system import SystemFile
 from .pending_completion_floor import regular_job_identity
 from .placement_completion import MoveBinding
 from .regular_probes import RegularProbeWindow
-from .scan import ScannerResult
+from .scan.contract import ScannerResult
 from .scan.authority import datetime_strictly_after
 
 
@@ -45,7 +47,7 @@ class RegularAuthority(NamedTuple):
             record.lifecycle, record.refresh_generation, record.final_root, record.staging_root,
         )
 
-    def permits(self, record: RegularRetirement, own_fence) -> bool:
+    def permits(self, record: RegularRetirement, own_fence: tuple[object, str, int, int] | None) -> bool:
         if not isinstance(self.fences, dict):
             return False
         key = record.pair_id, record.name
@@ -58,12 +60,19 @@ class RegularAuthority(NamedTuple):
         )
 
 
+@dataclass(slots=True)
+class _FirstObservation:
+    deadline: float
+    displayed: bool = False
+
+
 class PendingRegular:
     """Own transient jobs, the latest proof set and the bounded probe rotation."""
 
     def __init__(self) -> None:
         self._records: dict[str, RegularRetirement] = {}
-        self._proofs: dict[str, dict] = {}
+        self._proofs: dict[str, dict[str, object]] = {}
+        self._checking: dict[str, _FirstObservation] = {}
         self._window = RegularProbeWindow()
         self._session = None
         self._generation = 0
@@ -72,18 +81,19 @@ class PendingRegular:
     def session(self):
         return self._session
 
-    def record(self, file_id):
+    def record(self, file_id: str) -> RegularRetirement | None:
         return self._records.get(file_id)
 
     def has_proof(self, file_id):
         return file_id in self._proofs
 
-    def requested(self, record):
+    def requested(self, record: RegularRetirement | None) -> bool | None:
         if record is not None and self._window.requests is not None:
             return record in self._window.requests
         return None
 
-    def discard(self, file_id):
+    def discard(self, file_id: str) -> None:
+        self._checking.pop(file_id, None)
         self._records.pop(file_id, None)
         self._proofs.pop(file_id, None)
 
@@ -92,7 +102,7 @@ class PendingRegular:
         if record is not None and type(job_id) is int and job_id >= record.job[0]:
             self.discard(file_id)
 
-    def retire(self, file_id, name, pair_id, job, binding: MoveBinding):
+    def retire(self, file_id: str, name: object, pair_id: str | None, job: object, binding: MoveBinding) -> None:
         identity = regular_job_identity(job)
         if identity is None or not isinstance(name, str) or (
             os.path.basename(name) != name or name in ("", ".", "..") or "/" in name or "\\" in name
@@ -109,7 +119,40 @@ class PendingRegular:
             binding.final_root, binding.staging_root, binding.refresh_generation,
         )
 
-    def current(self, file_id, authority: RegularAuthority, own_fence=None):
+        # A status poll can retire the job before the first Stage observation.
+        # This is a presentation deadline only, never evidence of completion.
+        if self._session:
+            self._checking[file_id] = _FirstObservation(monotonic() + 10)
+
+    def hold_for_observation(self, file_id: str, authority: RegularAuthority) -> bool:
+        check = self._checking.get(file_id)
+        if check is None or self._session != authority.session:
+            return False
+        record = self._records[file_id]
+        if (self.requested(record) is not True or not authority.current(record)
+                or not authority.permits(record, None)):
+            return False
+        check.displayed = True
+        return True
+
+    def _release_checks(self, authority: RegularAuthority, started: datetime | None) -> bool:
+        if not self._checking:
+            return False
+        now, wake = monotonic(), False
+        for key, check in tuple(self._checking.items()):
+            record = self._records[key]
+            observed = (started is not None and self.requested(record) is True
+                        and datetime_strictly_after(started, record.retired_at) is True)
+            if (observed or now >= check.deadline or self._session != authority.session
+                    or not authority.current(record)):
+                wake |= check.displayed
+                del self._checking[key]
+        return wake
+
+    def current(
+            self, file_id: str, authority: RegularAuthority,
+            own_fence: tuple[object, str, int, int] | None = None,
+    ) -> dict[str, object] | None:
         proof = self._proofs.get(file_id)
         record = self.record(file_id)
         if proof is None or record is None or not authority.current(record):
@@ -125,26 +168,32 @@ class PendingRegular:
                 or datetime_strictly_after(proof.get("started_at"), record.retired_at) is not True
                 or not isinstance(root, SystemFile) or root.is_dir or root.name != record.name
                 or root.path_pair_id != record.pair_id or root.status_sidecar_ready or root.has_staging_collision
-                or not isinstance(proof.get("source_identity"), tuple) or len(proof["source_identity"]) != 6
+                or not isinstance(identity := proof.get("source_identity"), tuple) or len(identity) != 6
                 or not isinstance(proof.get("root_authority"), dict) or not authority.permits(record, own_fence)):
             return None
         return proof
 
-    def observe(self, result, generation, authority: RegularAuthority):
+    def observe(self, result: object, generation: int, authority: RegularAuthority) -> bool:
+        """Wake only displayed handoffs, including a failed first observation."""
         session = authority.session
+        last = self._generation if self._session == session else 0
+        accepted = result if (
+            isinstance(result, ScannerResult) and isinstance(session, str) and session
+            and result.session_token == session and type(result.generation) is int
+            and last < result.generation <= generation
+        ) else None
+        released = self._release_checks(authority, accepted.scan_started_at if accepted else None)
         if self._session != session:
             self._session, self._generation = session, 0
             self._window = RegularProbeWindow()
             self._proofs.clear()
-        if (isinstance(result, ScannerResult) and isinstance(session, str) and session
-                and result.session_token == session and type(result.generation) is int
-                and self._generation < result.generation <= generation):
+        if accepted is not None:
             # A successor supersedes all previous evidence, including on failure.
-            self._generation = result.generation
+            self._generation = accepted.generation
             self._window.consumed()
             self._proofs.clear()
-            incoming = getattr(result, "pending_regular_proofs", None)
-            if not result.failed and isinstance(incoming, dict):
+            incoming = getattr(accepted, "pending_regular_proofs", None)
+            if not accepted.failed and isinstance(incoming, dict):
                 for file_id, proof in incoming.items():
                     if file_id in self._records and isinstance(proof, dict):
                         self._proofs[file_id] = dict(proof, scan_session=session, scan_generation=self._generation)
@@ -152,6 +201,7 @@ class PendingRegular:
             if self.current(file_id, authority) is None:
                 del self._proofs[file_id]
                 self._window.invalidate()
+        return released
 
     def schedule(self, authority: RegularAuthority, setter, force_scan):
         records = [record for file_id, record in sorted(self._records.items())

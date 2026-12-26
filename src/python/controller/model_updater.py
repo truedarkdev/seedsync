@@ -116,7 +116,7 @@ from .placement_completion import MoveBinding
 from . import update_timing
 from .automatic_placement import (
     _current_final_presentation_binding,
-    move_publication_binding, _pending_regular_proof_current, _regular_authority,
+    move_publication_binding, _pending_regular_proof_current, regular_authority,
 )
 from .progress_observation import (
     _active_delta_poll_decision_diagnostics,
@@ -1287,7 +1287,9 @@ class ModelUpdater:
                 lambda pair: controller._Controller__get_path_pair(pair))
         with suppress(Exception):
             self._observe_active_jobs(intake, projection, state)
-        self._schedule_active_scan(scan_wave, pending)
+        if self._schedule_active_scan(scan_wave, pending):
+            diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
+            _request_model_rebuild(builder, diagnostics, MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING)
         rows = TransferRows(intake, scope.epoch, scope.active, membership.index, membership.counts,
                             set(membership.index), filtered, projection.displayed, projection.consumed)
         return TransferUpdate(rows, progress, retired, projection.folders, evictions,
@@ -1515,14 +1517,15 @@ class ModelUpdater:
         )
         return retired, completion_snapshot_evictions
 
-    def _schedule_active_scan(self, scan_wave: UpdateScans, pending_completions: PendingCompletions) -> None:
+    def _schedule_active_scan(self, scan_wave: UpdateScans, pending_completions: PendingCompletions) -> bool:
+        """Return whether a previously held file needs to be rendered again."""
         controller = self._controller
         # Pending proof results are separate from active presentation. They
         # are accepted only for this exact current scanner and retirement.
         regular_checks = pending_completions.regular
-        authority = _regular_authority(controller, pending_completions)
+        authority = regular_authority(controller, pending_completions)
         active_process = controller._Controller__active_scan_process
-        regular_checks.observe(scan_wave.drain.active, getattr(active_process, "generation", -1), authority)
+        released = regular_checks.observe(scan_wave.drain.active, getattr(active_process, "generation", -1), authority)
 
         # Update the active scanner's state.
         controller._Controller__set_active_scanner_files(
@@ -1538,6 +1541,7 @@ class ModelUpdater:
         request_setter = getattr(scanner, "set_pending_regular_requests", None)
         if callable(request_setter):
             regular_checks.schedule(authority, request_setter, active_process.force_scan)
+        return released
 
     def _observe_poll_request(self, scope: PollScope, scan_wave: UpdateScans,
                               request: LftpStatusPollRequest, model_builder: ModelBuilder) -> PollTraceInputs:

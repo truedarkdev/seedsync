@@ -3,13 +3,18 @@ from datetime import datetime, timedelta
 import os
 import queue
 import threading
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import pytest
 
 from common.path_pair import PathPair
+from controller import Controller
 from controller.pending_completion import PendingCompletions
 from controller.model_updater import ModelUpdater, _PendingCompletionPublication
+from controller.scan import MultiPathActiveScanner, ScannerResult
 from controller.scan.local_scanner import LocalScanner
 from controller.scan.scanner_process import ScannerProcess
+from lftp import LftpJobStatus
 from model import ModelFile
 from model.model import ActiveProgressOverlay
 from system import SystemFile
@@ -17,6 +22,143 @@ from system.scanner import SystemScanner
 from tests.private_capture_fixture import private_capture_paths, reset_private_capture
 from tests.unittests.test_controller import test_model_updater as model_updater_cases
 from tests.pending_completion_fixture import completion_progress_field, seed_completion_progress
+
+
+def _running_regular(tmp_path, local_size, last_count, kind):
+    pair = "selected"
+    name = "pending.bin"
+    key = ModelFile.build_file_id(name, pair)
+    controller = model_updater_cases.TestModelUpdater()._make_v092_pending_completion_controller(
+        path_pair_id=pair, complete=False,
+    )
+    final, staging = tmp_path / "final", tmp_path / "staging"
+    final.mkdir()
+    staging.mkdir()
+    (staging / name).write_bytes(b"0123456789")
+    os.utime(staging / name, ns=(1, 1))
+    controller._Controller__path_pairs_by_id = {pair: PathPair("/source", str(final), name=pair, id=pair)}
+    controller._Controller__path_pair_staging_paths = {pair: str(staging)}
+    controller.scan_authority.local = set()
+    builder = controller._Controller__model_builder
+    if local_size is None:
+        builder.set_local_files([])
+    else:
+        old = SystemFile(name, local_size, False, is_staging=True, mtime_ns=1)
+        old.path_pair_id = pair
+        builder.adopt_local_root_scan_sources({key: (old, "local", 4)})
+    controller._Controller__local_scan_process.session_token = "local"
+    controller._Controller__local_scan_process.generation = 4
+    scanner = controller._Controller__active_scanner = MultiPathActiveScanner({pair: str(staging)})
+    controller._Controller__set_active_scanner_files = scanner.set_active_files
+    controller._Controller__active_scan_process.session_token = "active"
+    controller._Controller__active_scan_process.generation = 3
+    job = LftpJobStatus(1, kind, LftpJobStatus.State.RUNNING, name, "")
+    job.path_pair_id = pair
+    if last_count is not None:
+        job.total_transfer_state = LftpJobStatus.TransferState(last_count, 10, last_count * 10, 4, 1)
+    builder.set_lftp_statuses([job])
+    model = controller._Controller__model = builder.build_model()
+    controller._Controller__lftp.last_status_poll_healthy = True
+    controller._Controller__lftp.status.side_effect = [[job], [], [], []]
+    updater = ModelUpdater(controller)
+    updater.update()
+    assert model.get_file(key).state == ModelFile.State.DOWNLOADING
+    assert model.get_file(key).local_size == local_size
+    controller._lftp_status.next_poll_at = datetime.min
+    return controller, updater, key
+
+
+@pytest.mark.parametrize("kind", [LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET])
+@pytest.mark.parametrize("local_size,last_count", [(0, None), (None, 10)])
+def test_retired_file_does_not_return_to_remote_only_while_checking_its_staged_bytes(
+        tmp_path, local_size, last_count, kind):
+    controller, updater, key = _running_regular(tmp_path, local_size, last_count, kind)
+    model = controller._Controller__model
+    events = []
+    listener = Mock()
+    listener.file_updated.side_effect = lambda _, row: events.append(Controller._model_record_visible_state(row))
+    model.add_listener(listener)
+    before = model.get_file(key).transferred_size
+    if last_count is not None:
+        assert before == last_count
+    updater.update()
+    pending = controller._pending_completions.regular
+    assert pending.record(key).job == (1, kind.value)
+    assert pending.requested(pending.record(key)) is True
+    row = model.get_file(key)
+    assert row.state == ModelFile.State.DOWNLOADING
+    assert row.transferred_size == before
+    assert row.downloading_speed is None and row.eta is None
+    assert not row.complete_local_coverage and not row.final_move_pending
+    controller._Controller__move_from_staging.assert_not_called()
+
+    # Supply the actual post-retirement probe before allowing placement.
+    scanner = controller._Controller__active_scanner
+    started = datetime.now()
+    files = scanner.scan()
+    proofs = scanner.pop_pending_regular_proofs()
+    assert proofs[key]["root"].size == 10
+    process = controller._Controller__active_scan_process
+    process.generation = 4
+    process.pop_latest_result.return_value = ScannerResult(
+        datetime.now(), files, session_token="active", generation=4, scan_started_at=started,
+        pending_regular_proofs=proofs, scanned_path_pair_ids={"selected"},
+    )
+    controller._lftp_status.next_poll_at = datetime.min
+    updater.update()
+    controller._Controller__move_from_staging.assert_called_once_with("pending.bin", "selected")
+    assert events[-2:] == ["moving", "downloaded"], events
+    assert set(events[:-2]) <= {"downloading"}, events
+
+
+@pytest.mark.parametrize("release", ["timeout", "failed", "absent", "session", "wrong_job", "short"])
+def test_failed_or_missing_first_observation_releases_file_activity(tmp_path, release):
+    controller, updater, key = _running_regular(tmp_path, 0, None, LftpJobStatus.Type.GET)
+    updater.update()
+    model = controller._Controller__model
+    assert model.get_file(key).state == ModelFile.State.DOWNLOADING
+    process = controller._Controller__active_scan_process
+    if release == "session":
+        process.session_token = "replacement"
+    if release in {"failed", "absent", "wrong_job", "short"}:
+        process.generation = 4
+        proofs = {}
+        started = datetime.now()
+        if release in {"wrong_job", "short"}:
+            if release == "short":
+                (tmp_path / "staging" / "pending.bin").write_bytes(b"partial")
+            scanner = controller._Controller__active_scanner
+            scanner.scan()
+            proofs = scanner.pop_pending_regular_proofs()
+            assert key in proofs
+            if release == "wrong_job":
+                proofs[key]["job"] = (7, "get")
+        process.pop_latest_result.return_value = ScannerResult(
+            datetime.now(), [], session_token="active", generation=4, scan_started_at=started,
+            failed=release == "failed", scanned_path_pair_ids={"selected"}, pending_regular_proofs=proofs,
+        )
+    with patch("controller.pending_regular.monotonic", return_value=float("inf") if release == "timeout" else 0):
+        updater.update()
+    assert model.get_file(key).state == ModelFile.State.DEFAULT
+    controller._Controller__move_from_staging.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["stop", "new_remote", "lost_bytes"])
+def test_first_observation_never_hides_stop_or_a_real_change(tmp_path, change):
+    controller, updater, key = _running_regular(tmp_path, 4 if change == "lost_bytes" else 0, None,
+                                                LftpJobStatus.Type.GET)
+    builder = controller._Controller__model_builder
+    if change == "stop":
+        controller._Controller__is_explicitly_stopped.return_value = True
+    elif change == "new_remote":
+        other = SystemFile("pending.bin", 12, False, mtime_ns=2)
+        other.path_pair_id = "selected"
+        builder.set_remote_files([other])
+    else:
+        builder.set_local_files([])
+    updater.update()
+    assert controller._Controller__model.get_file(key).state == ModelFile.State.DEFAULT
+    controller._Controller__move_from_staging.assert_not_called()
 
 
 def test_regular_root_moves_while_unrelated_sibling_is_scanning(tmp_path):

@@ -119,6 +119,35 @@ def test_receipt_requires_current_job_paths_session_and_exact_own_fence():
     assert not owner.has_proof(key)
 
 
+def test_observation_wakes_only_a_displayed_retirement_after_its_own_probe():
+    pending, authority, (first, second) = _fixture(2)
+    owner = pending.regular
+    owner.observe(None, 0, authority)
+    for key in (first, second):
+        record = owner.record(key)
+        owner.retire(key, record.name, record.pair_id, (18, "get"), authority.binding(key, record.pair_id))
+    owner.schedule(authority, lambda _: None, lambda: None)
+    assert owner.hold_for_observation(first, authority)
+    older = _result(1, {})
+    older.scan_started_at = owner.record(first).retired_at - timedelta(seconds=1)
+    assert not owner.observe(older, 1, authority)
+    owner.schedule(authority, lambda _: None, lambda: None)
+    assert owner.hold_for_observation(first, authority)
+    empty = _result(2, {})
+    empty.scan_started_at = owner.record(second).retired_at + timedelta(seconds=1)
+    assert owner.observe(empty, 2, authority)
+    owner.schedule(authority, lambda _: None, lambda: None)
+    assert not owner.hold_for_observation(first, authority)
+    second_record = owner.record(second)
+    owner.retire(second, second_record.name, second_record.pair_id, (19, "get"),
+                 authority.binding(second, second_record.pair_id))
+    owner.schedule(authority, lambda _: None, lambda: None)
+    unused = _result(3, {})
+    unused.scan_started_at = owner.record(second).retired_at + timedelta(seconds=1)
+    assert not owner.observe(unused, 3, authority)
+    assert not owner.hold_for_observation(second, authority)
+
+
 def test_takeover_and_discard_remove_only_matching_retirement():
     pending, authority, (left, right) = _fixture(2)
     owner = pending.regular

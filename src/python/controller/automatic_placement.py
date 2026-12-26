@@ -14,6 +14,7 @@ from .transfer_lifecycle import read_lifecycle_epochs
 from .final_folder_presentation import FinalMovePublication
 from .completion_trace import CompletionTrace
 from .measured_lock import MeasuredLock
+from .pending_completion import PendingCompletions
 from .pending_regular import RegularAuthority
 from .scan.progressive import _ProgressiveScanAccumulator
 from .move_copy_ownership import AutomaticCopyPlacement, MoveCopyAttempt
@@ -26,7 +27,7 @@ from .settled_copy_recovery import CopyRecoverySource
 from .scan_drain import _current_scan_session_token
 
 
-def _regular_authority(controller, pending) -> RegularAuthority:
+def regular_authority(controller: object, pending: PendingCompletions) -> RegularAuthority:
     accumulator = getattr(controller, "_Controller__progressive_local_scan_state", None)
     process = getattr(controller, "_Controller__active_scan_process", None)
     return RegularAuthority(
@@ -43,7 +44,7 @@ def _pending_regular_proof_current(
     pending = getattr(controller, "_pending_completions", None)
     if pending is None:
         return None
-    return pending.regular.current(file_id, _regular_authority(controller, pending), own_fence)
+    return pending.regular.current(file_id, regular_authority(controller, pending), own_fence)
 
 
 def move_publication_binding(controller: object, file_id: str, pair_id: Optional[str]) -> MoveBinding:

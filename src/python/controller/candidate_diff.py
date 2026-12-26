@@ -18,6 +18,7 @@ from common.performance_diagnostics import (
 )
 from model import Model, ModelDiff, ModelDiffUtil, ModelError, ModelFile
 
+from .automatic_placement import regular_authority
 from .final_folder_presentation import final_projection
 from .archive_trace import ArchiveTrace
 from .completion_trace import CompletionTrace
@@ -27,6 +28,7 @@ from .model_diff_publication import (
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .build_route import BuildRoute
 from .pending_folder import FolderEvidence, retains_activity
+from .regular_handoff import project_regular_handoff, unchanged_stage
 from .pending_completion_proof import (
     CompletionRoute,
 )
@@ -92,6 +94,19 @@ class CandidateDiff:
                 and (proof := self.moves.controller.scans.proof(file, allow_reconciled=True)) is not None
                 and proof[0] is local)
 
+    def _file_handoff(self, old: ModelFile, new: ModelFile) -> bool:
+        key = new.file_id
+        if (not unchanged_stage(old, new) or self.candidate.choice.pair.build is not None
+                or key in self.moves.parked or key in self.moves.recovering
+                or key in self.moves.markers.persist.final_move_succeeded_file_names
+                or self.candidate.local_source(key, new)[0] == "final"
+                or self.moves.placements.stopped(new.full_path, new.path_pair_id)):
+            return False
+        return project_regular_handoff(
+            old, new, self.pending.regular, regular_authority(self.moves.controller, self.pending),
+            self.candidate.model_builder,
+        )
+
     def prepare(self,
             change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile],
     ) -> Optional[PreparedDiff]:
@@ -121,11 +136,14 @@ class CandidateDiff:
         ):
             new_file.state = ModelFile.State.DOWNLOADING
 
-        floor_disposition, floor_reset = prepare_diff_floor(
-            change, old_file, new_file, terminalized=self.moves.parked,
-            remember=self.moves.remember, clear=partial(clear_floor, self.moves.controller),
-            apply=self.candidate.transfer.progress.apply_floor,
-        )
+        if old_file is not None and new_file is not None and self._file_handoff(old_file, new_file):
+            floor_disposition, floor_reset = "not_called", False
+        else:
+            floor_disposition, floor_reset = prepare_diff_floor(
+                change, old_file, new_file, terminalized=self.moves.parked,
+                remember=self.moves.remember, clear=partial(clear_floor, self.moves.controller),
+                apply=self.candidate.transfer.progress.apply_floor,
+            )
 
         if self.moves.pending.join is not None and isinstance(new_file, ModelFile) and \
                 new_file.file_id == self.moves.pending.file_id:
