@@ -1822,18 +1822,33 @@ class BreadcrumbTraceEmitter:
             return "disabled"
         if not self.is_effectively_enabled(metadata.get("category", source), metadata.get("level", "info")):
             return "dropped"
+        critical = is_critical_breadcrumb(source, message, details, metadata)
+        counted_producer = self.__ingress_inflight_count is not None
+        if observed_ns is not None and not critical and counted_producer:
+            # A wide render can overrun normal ingress. Account for a full
+            # lane before preparing a record that cannot enter it. Free space
+            # is never a reservation, so put_nowait still decides admission.
+            try:
+                full = self.__record_queue.full() is True
+            except Exception:
+                full = False
+            if full:
+                self.__reject(False, full=True)
+                self.__root_progress_reject_if_applicable(
+                    metadata.get("category", source), metadata.get("_root_progress"),
+                )
+                return "dropped"
         created_ns = time.time_ns() if observed_ns is None else observed_ns
         record = _bounded_ingress_record(source, message, details, metadata, created_ns, self.__policy_revision, self.__policy_epoch)
         if record is None:
-            self.__reject(is_critical_breadcrumb(source, message, details, metadata))
+            self.__reject(critical)
             self.__root_progress_reject_if_applicable(
                 metadata.get("category", source), metadata.get("_root_progress"),
             )
             return "dropped"
-        critical = is_critical_breadcrumb(source, message, details, metadata)
         # A counted producer already owns a token until this handoff ends.
         # Only legacy emitters without a counter need the gate here.
-        admission_lock = self.__admission_lock if self.__ingress_inflight_count is None else None
+        admission_lock = None if counted_producer else self.__admission_lock
         acquired = False
         reservation_counter = (
             self.__critical_reservation_count

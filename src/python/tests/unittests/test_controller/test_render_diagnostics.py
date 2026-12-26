@@ -293,6 +293,63 @@ def test_wide_render_preserves_the_turn_error_and_obeys_delivery_policy(failure)
         collector.close(timeout=2)
 
 
+@pytest.mark.parametrize("probe", ["available", "failed", "raced"])
+def test_saturated_render_rejects_before_encoding_and_keeps_critical_capacity(probe):
+    from common import breadcrumb_trace as trace
+
+    collector = BreadcrumbTraceCollector(lambda: True, max_entries=8)
+    emitter = collector.create_emitter()
+    try:
+        # Without a collector drain the process queue stays full until snapshot.
+        for n in range(8):
+            assert emitter.record("model_builder", "model_candidate", {"index": n}) == "enqueued"
+        lane = collector._BreadcrumbTraceCollector__normal_external_records
+        check = {"failed": OSError("pressure unavailable"), "raced": lambda: False, "available": lane.full}
+        with patch.object(lane, "full", side_effect=check[probe]), \
+                patch.object(trace, "_bounded_ingress_record", wraps=trace._bounded_ingress_record) as encode:
+            with render_observations():
+                for index in range(25):
+                    record_render(emitter, "model_candidate", {"index": index})
+                record_render(emitter, "model_live_publication", {"password": "unpublished"}, level="error")
+            assert encode.call_count == (1 if probe == "available" else 26)
+        health = collector.performance_diagnostic_health_snapshot()["ingress"]
+        assert health["normal_queue_full"] == health["normal_rejected"] == 25
+        assert health["critical_rejected"] == 0
+        assert collector.ingress_snapshot()["critical_pending"] == 1
+        collector.snapshot()
+        assert emitter.record_observation(42, "model_builder", "model_candidate", {"index": 31}, {}) == "enqueued"
+        assert any(row["message"] == "model_candidate" and row["details"].get("index") == 31
+                   for row in collector.snapshot()["entries"])
+    finally:
+        collector.close(timeout=3)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_bulk_fallback_records_its_own_cost_without_changing_delivery(enabled):
+    from controller.render_diagnostics import RenderDelivery
+    from time import monotonic
+
+    metrics = PerformanceDiagnosticsCollector(lambda: enabled)
+    delivery = RenderDelivery()
+    collector = BreadcrumbTraceCollector(lambda: True, max_entries=8)
+    try:
+        emitter = collector.create_emitter()
+        with patch("controller.render_diagnostics._BULK", 2), \
+                patch("controller.render_diagnostics.Thread", side_effect=RuntimeError("busy")), \
+                render_observations(delivery=delivery, diagnostics=metrics):
+            for index in range(3):
+                record_render(emitter, "model_candidate", {"index": index})
+        assert [row["details"]["index"] for row in collector.snapshot()["entries"]] == [0, 1, 2]
+        if enabled:
+            metrics.record_sample({}, close_window_at=monotonic())
+            sample = metrics.snapshot()["samples"][-1]["stage_window"]["metrics"]
+            assert sample["render_observer_fallback"]["count"] == 1
+            assert sample["render_observer_delivery"]["count"] == 0
+    finally:
+        delivery.close()
+        collector.close(timeout=3)
+
+
 def test_turn_overflow_reuses_the_sender_and_preserves_every_record():
     from threading import Event
     from controller.render_diagnostics import RenderDelivery

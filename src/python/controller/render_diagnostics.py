@@ -8,7 +8,7 @@ from typing import Any, Generator, Mapping, NamedTuple, cast
 
 from common.breadcrumb_trace import BreadcrumbTraceEmitter, opaque_trace_correlation
 from common.performance_diagnostics import (
-    DURATION_CONTROLLER_RENDER_DRAIN, DURATION_RENDER_OBSERVER_DELIVERY, StageTimer,
+    DURATION_CONTROLLER_RENDER_DRAIN, DURATION_RENDER_OBSERVER_DELIVERY, DURATION_RENDER_OBSERVER_FALLBACK, StageTimer,
 )
 
 
@@ -132,7 +132,15 @@ class _TurnBuffer:
                     return
         # A saturated queue or failed worker launch must still submit the
         # records through normal policy, redaction and loss accounting.
-        _send(self.records)
+        if self._delivery is None or len(self.records) < _BULK:
+            _send(self.records)
+            return
+        timer = StageTimer(self._diagnostics)
+        timer.switch(DURATION_RENDER_OBSERVER_FALLBACK)
+        try:
+            _send(self.records)
+        finally:
+            timer.finish()
 
 
 @contextmanager
