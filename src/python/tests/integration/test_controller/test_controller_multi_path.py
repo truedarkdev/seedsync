@@ -2689,6 +2689,55 @@ class TestControllerMultiPath(unittest.TestCase):
         self.assertEqual(bytes([255]) * size, final.read_bytes())
         self.assertFalse(Path(self.local_tv, name, leaf).exists())
 
+    def test_saved_folder_restart_fills_only_the_remaining_pget_gap(self):
+        from common.lftp_status import parse_lftp_pget_status_bytes
+
+        name, unit = "restart-series", 1024 * 1024
+        key = ModelFile.build_file_id(name, self.movies_pair_id)
+        remote = Path(self.remote_movies, name)
+        stage = Path(self.local_movies, "incomplete", name)
+        remote.mkdir()
+        original = os.urandom(16 * unit)
+        source = remote / "part.bin"
+        source.write_bytes(original)
+        os.utime(source, (1_700_000_000, 1_700_000_000))
+        self._allow_group_access(self.remote_movies)
+        cfg = self.context.config.lftp
+        cfg.use_temp_file = True
+        cfg.rate_limit = 2 * unit
+        self._start_controller()
+        self._process_until(lambda: self.controller.scans.reconciled(self.movies_pair_id),
+                            "Missing original folder scan")
+        identity = self.controller._folder_resume().identity(self.controller._Controller__model.get_file(key))
+        self.assertIsNotNone(identity)
+        self.controller.exit()
+        self.controller = None
+
+        stage.mkdir(parents=True, exist_ok=True)
+        payload = stage / "part.bin.lftp"
+        checkpoint = stage / "part.bin.lftp.lftp-pget-status"
+        payload.write_bytes(original[:6 * unit] + bytes(2 * unit) + original[8 * unit:])
+        checkpoint.write_text(f"size={16 * unit}\n0.pos={4 * unit}\n0.limit={4 * unit}\n"
+                              f"1.pos={6 * unit}\n1.limit={8 * unit}\n", encoding="ascii")
+        self.controller_persist.folder_resume_intents[key] = identity
+        target = Path(self.local_movies, name, "part.bin")
+        native = Lftp.queue
+        sends = []
+
+        def observe(backend, folder, is_dir, **kwargs):
+            sends.append((folder, is_dir, checkpoint.read_bytes()))
+            return native(backend, folder, is_dir, **kwargs)
+
+        with patch.object(Lftp, "queue", observe):
+            self._start_controller()
+            self._process_until(lambda: target.is_file() and not payload.exists() and not checkpoint.exists(),
+                                "The saved folder did not resume and finish")
+        self.assertEqual([(name, True)], [(folder, directory) for folder, directory, _ in sends])
+        restored = sends[0][2]
+        self.assertIn(b"\n0.pos=0000000\n0.limit=0000000\n", restored)
+        self.assertEqual(14 * unit, parse_lftp_pget_status_bytes(restored).covered_size)
+        self.assertEqual(original, target.read_bytes())
+
     def test_native_startup_resumes_selected_checkpoints_once_with_current_scans(self):
         root_name, nested_name, size = "checkpoint.bin", "release/part.bin", 768 * 1024
         targets = (

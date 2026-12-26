@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, AbstractSet, Callable, Container, Iterable, It
 from common import Constants
 from common.lftp_status import MAX_LFTP_PGET_STATUS_BYTES, parse_lftp_pget_status_bytes
 from lftp import Lftp
+from lftp.resume_gap import ResumeGap
 from model.transfer import TransferKind, TransferStatus
 from model import ModelFile
 from scan_fs import stream_root_fingerprint
@@ -124,6 +125,7 @@ class FolderStageProof:
     entries: tuple[tuple[str, tuple[int, ...] | None], ...]
     bytes_by_path: tuple[tuple[str, int], ...]
     counted_paths: frozenset[str] = frozenset()
+    resume_gaps: tuple[ResumeGap, ...] = ()
 
     def progress(
             self, source: SystemFile, fingerprint: str, excluded: set[str], local: SystemFile | None, final_bytes: int,
@@ -175,6 +177,7 @@ def verify_folder_stage(stage: str, source: SystemFile, single_stream_temp: bool
     status_suffix = ".lftp-pget-status"
     retained_bytes: dict[str, int] = {}
     counted_paths: set[str] = set()
+    resume_gaps: list[ResumeGap] = []
     entries = {stage: _stage_entry_identity(root)}
     for directory, directories, filenames in os.walk(stage, onerror=propagate, followlinks=False):
         parent = os.path.relpath(directory, stage).replace(os.sep, "/")
@@ -222,7 +225,8 @@ def verify_folder_stage(stage: str, source: SystemFile, single_stream_temp: bool
                 with os.fdopen(os.open(location, flags), "rb") as handle:
                     if _stage_entry_identity(os.fstat(handle.fileno())) != identity:
                         return None
-                    status = parse_lftp_pget_status_bytes(handle.read(MAX_LFTP_PGET_STATUS_BYTES + 1))
+                    raw = handle.read(MAX_LFTP_PGET_STATUS_BYTES + 1)
+                    status = parse_lftp_pget_status_bytes(raw)
                     if _stage_entry_identity(os.fstat(handle.fileno())) != identity:
                         return None
                 payload_path = os.path.join(directory, payload)
@@ -238,6 +242,9 @@ def verify_folder_stage(stage: str, source: SystemFile, single_stream_temp: bool
                     return None
                 retained_bytes[relative_payload] = status.covered_size
                 counted_paths.add(relative_payload)
+                gap = ResumeGap.capture(relative_payload, location, local, payload_info, raw, status)
+                if gap is not None:
+                    resume_gaps.append(gap)
             elif name + status_suffix in filename_set:
                 # The checkpoint's own entry verifies the exact payload.
                 if relative + status_suffix in remote:
@@ -265,7 +272,8 @@ def verify_folder_stage(stage: str, source: SystemFile, single_stream_temp: bool
                         local.st_mtime_ns // 1_000_000_000 != remote_payload.mtime_ns // 1_000_000_000:
                     return None
                 retained_bytes[relative] = remote_payload.size
-    return FolderStageProof(tuple(entries.items()), tuple(retained_bytes.items()), frozenset(counted_paths))
+    return FolderStageProof(tuple(entries.items()), tuple(retained_bytes.items()), frozenset(counted_paths),
+                            tuple(resume_gaps))
 
 
 @dataclass(frozen=True)

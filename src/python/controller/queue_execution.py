@@ -233,9 +233,15 @@ class QueueIssuer:
                     return QueueStagingAuthority.CHANGED
                 return previous_check() if previous_check is not None else QueueStagingAuthority.CURRENT
 
+        resume_stage = None
+        if target.asynchronous and target.native and saved_proof is not None and saved_proof.stage.resume_gaps:
+            connections = self.transport.context.config.lftp.num_max_connections_per_dir_file
+            if type(connections) is int and connections > 1:
+                resume_stage = saved_proof.stage
         queue_lftp = transfer.bind(
             self.transport.backend, exclude_patterns, transport_flow_id, queue_diagnostic_recorder,
             check_authority, authority_refusal=authority_refusal, dispatch=dispatch if not target.asynchronous else None,
+            resume_stage=resume_stage,
         )
         submit = partial(self.transport.submission, queue_lftp, file.file_id,
                          dispatch if target.asynchronous else None, queue_diagnostic_recorder)

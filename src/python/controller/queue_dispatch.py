@@ -223,15 +223,24 @@ class QueueTransfer:
             self, backend: Lftp | RcloneTransferBackend, exclusions: str | list[str | ExactPathExclusion] | None,
             trace_flow_id: str | None = None, diagnostic_recorder: Callable[[str, dict[str, object]], None] | None = None,
             check_authority: Callable[[], QueueStagingAuthority] | None = None, *, authority_refusal: str | None = None,
-            dispatch: PendingQueueDispatch | None = None,
+            dispatch: PendingQueueDispatch | None = None, resume_stage: FolderStageProof | None = None,
     ) -> Callable[[], object]:
         patterns = tuple(exclusions) if isinstance(exclusions, list) else exclusions
+        gaps = ()
+        if resume_stage is not None and self.is_dir and self.asynchronous and requires_census(backend):
+            globs, exact = partition_transfer_exclusions(patterns)
+            if not globs:
+                excluded = {item.relative_path for item in exact}
+                gaps = tuple(gap for gap in resume_stage.resume_gaps if gap.relative not in excluded)
 
         def send() -> object:
             if check_authority is not None and (authority := check_authority()) is not QueueStagingAuthority.CURRENT:
                 message = authority_refusal or ("staging custody or controller authority changed; retry Queue"
                                                 if authority is QueueStagingAuthority.CHANGED else "Controller is busy")
                 return LftpQueueResult(False, False, refusal=message, staging_authority=authority)
+            if gaps and (check_authority is None or not all(gap.prepare() for gap in gaps)):
+                return LftpQueueResult(False, False, refusal=QUEUE_ADMISSION_CHANGED.message,
+                                       staging_authority=QueueStagingAuthority.CHANGED)
             options: _QueueOptions = {}
             if patterns:
                 options["exclude_patterns"] = patterns if isinstance(patterns, str) else list(patterns)
