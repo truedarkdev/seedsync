@@ -273,7 +273,7 @@ class LftpOperationOwner:
                 command.action, future, file_id=command.file_id, operation_sequence=command.sequence,
                 pending_dispatch=command.dispatch,
                 executor_correlation=trace.correlation, stop=command.stop,
-                retry_staged_queue=attempt if command.can_retry else None,
+                retry_folder_queue=attempt if command.can_retry else None,
             ))
         return True
 

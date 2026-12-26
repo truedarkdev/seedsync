@@ -122,12 +122,18 @@ class ChildQueueGuard(QueuePublication):
 
 
 @dataclass(frozen=True)
-class StagingQueueGuard(QueuePublication):
+class FolderQueueGuard(QueuePublication):
+    """The owner may acknowledge a manual folder only after the backend accepts it."""
+
+    target = "folder"
+
+
+@dataclass(frozen=True)
+class StagingQueueGuard(FolderQueueGuard):
     plan: QueueStagingPlan
     refresh_generation: int
     deadline: float | None
     final_path: str | None
-    target = "folder"
 
     def authorize(
             self, staging_root: str | None, relative_path: str, decisions: OwnerDecisions,
@@ -162,7 +168,7 @@ class StagingQueueGuard(QueuePublication):
                 and scope_clear())
 
 
-QueueGuard = ChildQueueGuard | StagingQueueGuard
+QueueGuard = ChildQueueGuard | FolderQueueGuard
 
 
 class QueueStagingAuthority(Enum):

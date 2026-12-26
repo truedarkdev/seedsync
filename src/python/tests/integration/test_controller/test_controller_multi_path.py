@@ -1776,6 +1776,93 @@ class TestControllerMultiPath(unittest.TestCase):
         self._process_until(lambda: final.is_file(), "The disjoint folder did not reach Final")
         self.assertEqual(bytes([255]) * size, final.read_bytes())
 
+    def test_folder_queue_rechecks_a_timed_out_admission_before_success(self):
+        self._exercise_folder_admission("busy")
+
+    def test_folder_queue_cannot_report_success_for_a_changed_admission(self):
+        self._exercise_folder_admission("changed")
+
+    def test_expired_folder_admission_does_not_send_or_restart(self):
+        self._exercise_folder_admission("expired")
+
+    def _exercise_folder_admission(self, case):
+        from controller.queue_admission import QueueStagingAuthority
+
+        name, pair = "queued-series", self.movies_pair_id
+        key = ModelFile.build_file_id(name, pair)
+        remote = Path(self.remote_movies, name)
+        remote.mkdir()
+        (remote / "item.bin").write_bytes(b"submitted once")
+        self._allow_group_access(self.remote_movies)
+        trace = BreadcrumbTraceCollector(
+            lambda: True, max_entries=128, policy={"default": "off", "rules": {"queue.exclusion": "info"}},
+        )
+        self.context.breadcrumb_trace = trace
+        self.addCleanup(trace.close)
+        path = Path(self.work_dir, "pending-state.json")
+        self.controller = Controller(self.context, self.controller_persist, controller_persist_path=str(path))
+        owner = self.controller
+        owner.start()
+        self._process_until(lambda: owner.scans.reconciled(pair), "Initial scan did not complete")
+        app = self._authenticated_delete_app()
+        original = FolderWriteAuthority.native_current
+        queue = Lftp.queue
+        entered, release, checked = Event(), Event(), Event()
+        decisions, sent = [], []
+
+        def check(authority, dispatch):
+            if dispatch.name == name and not decisions:
+                entered.set()
+                self.assertTrue(release.wait(5))
+                if case == "expired":
+                    dispatch.queue_guard.command.queue_deadline_monotonic = time.monotonic() - 1
+                verdict = (QueueStagingAuthority.CHANGED if case == "changed"
+                           else original(authority, dispatch))
+                decisions.append(verdict)
+                checked.set()
+                return verdict
+            verdict = original(authority, dispatch)
+            decisions.append(verdict)
+            return verdict
+
+        def submit(backend, target, is_dir, **kwargs):
+            sent.append(target)
+            return queue(backend, target, is_dir, **kwargs)
+
+        with patch.object(FolderWriteAuthority, "native_current", check), patch.object(Lftp, "queue", submit), \
+                ThreadPoolExecutor(max_workers=1) as http:
+            query = urlencode({"file_id": key, "path_pair_id": pair})
+            response = http.submit(app.post, f"/server/command/queue/{name}?{query}", expect_errors=True)
+            try:
+                self._process_until(entered.is_set, "Missing final admission check")
+                self.assertIn(key, ControllerPersist.from_file(path).folder_resume_intents)
+                release.set()
+                # Leave the real owner idle while its worker waits for permission.
+                self.assertTrue(checked.wait(3))
+                self.assertFalse(sent)
+            finally:
+                release.set()
+                self._process_until(response.done, "Queue did not settle")
+            events = trace.query_events(category="queue.exclusion", limit=128)["events"]
+            outcomes = [event["details"] for event in events if event["message"] == "queue_future_outcome"
+                        and event["corr_id"] == f"fractional-mtime:{opaque_trace_correlation(key)}"]
+            self.assertEqual([decisions[0].value], [row["dispatch_check"] for row in outcomes if "dispatch_check" in row])
+            if case in ("changed", "expired"):
+                self.assertEqual([QueueStagingAuthority[case.upper()]], decisions)
+                self.assertEqual(409, response.result().status_int)
+                self.assertFalse(sent)
+                self.assertNotIn(key, owner._pending_queue_attempts())
+                self._process_until(lambda: key not in ControllerPersist.from_file(path).folder_resume_intents,
+                                    "Unsent Queue survived as a saved restart")
+                return
+            self.assertEqual([QueueStagingAuthority.WORK_LOCK_BUSY, QueueStagingAuthority.CURRENT], decisions)
+            self.assertEqual([name], sent)
+            self.assertEqual(200, response.result().status_int)
+            final = Path(self.local_movies, name, "item.bin")
+            self._process_until(final.is_file, "Retried folder did not arrive in Final")
+            self.assertEqual(b"submitted once", final.read_bytes())
+            self.assertEqual([name], sent)
+
     def test_authenticated_queue_reports_overdue_persistent_state_before_release(self):
         name, leaf, size = "persist-fenced-folder", "part.bin", 256 * 1024
         first, peer = self.movies_pair_id, self.tv_pair_id

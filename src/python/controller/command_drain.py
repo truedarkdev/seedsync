@@ -186,6 +186,14 @@ class CommandDrain(Generic[_FolderLaunch]):
 
         for command, resumed_id in self.commands(reject_start):
             action = command.action
+            if action is Command.Action.STOP and pending and (file := self.resolve_target()) is not None:
+                # A Stop parked behind a durable folder write must stay behind
+                # its admission, just as it stays behind its journal reset.
+                root = ModelFile.build_file_id(file.full_path.split("/", 1)[0], file.path_pair_id)
+                earlier = pending.get(root)
+                if earlier is not None and earlier.folder_queue_authority is not None and earlier.queue_guard is not None:
+                    self.deferred.append(command)
+                    continue
             if action is Command.Action.RETRY_MOVE and not retry_ready(command):
                 continue
             joined = None

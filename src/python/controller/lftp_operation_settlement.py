@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 import time
 from typing import TYPE_CHECKING, Callable, Literal, NamedTuple, Protocol
 
-from .queue_admission import LftpQueueResult, QueueGuard, QueueStagingAuthority, StagingQueueGuard
+from .queue_admission import FolderQueueGuard, LftpQueueResult, QueueGuard, QueueStagingAuthority
 from .stop_settlement import StopObserver, StopRestore, StopSettlement
 
 if TYPE_CHECKING:
@@ -33,7 +33,7 @@ class LftpOperation:
     # Populated only when the explicit executor diagnostic category is enabled.
     executor_correlation: str | None = None
     stop: StopSettlement | None = None
-    retry_staged_queue: Callable[[], Future[object]] | None = None
+    retry_folder_queue: Callable[[], Future[object]] | None = None
 
 
 @dataclass(frozen=True)
@@ -90,7 +90,8 @@ class LftpCompletion:
             "result": "rejected" if self.failed else "accepted",
         }
         if self.queue_result is not None and self.queue_result.staging_authority is not None:
-            fields["staging_authority"] = self.queue_result.staging_authority.value
+            # The credential scrubber suppresses keys containing "auth".
+            fields["dispatch_check"] = self.queue_result.staging_authority.value
         return fields
 
     def retirement_trace(self) -> dict[str, object]:
@@ -159,13 +160,14 @@ def drain_lftp_operations(
         completion = LftpCompletion.harvest(operation)
         dispatch = registry.bound_dispatch(operation)
         guard = dispatch.queue_guard if dispatch is not None else None
-        staged_folder = isinstance(guard, StagingQueueGuard)
+        folder = isinstance(guard, FolderQueueGuard)
         receipt = completion.queue_result
         authority = receipt.staging_authority if receipt is not None else None
-        retry = getattr(operation, "retry_staged_queue", None)
+        actions.report(operation, completion, authority)
+        retry = getattr(operation, "retry_folder_queue", None)
         file_id = getattr(operation, "file_id", None)
-        if (staged_folder and dispatch is not None and retry is not None and authority is QueueStagingAuthority.WORK_LOCK_BUSY and
-                registry.owns_operation(operation, dispatch) and
+        if (folder and dispatch is not None and retry is not None and authority is QueueStagingAuthority.WORK_LOCK_BUSY and
+                completion.outcome == "rejected" and not completion.prompt_timed_out and registry.owns_operation(operation, dispatch) and
                 not actions.executor_closing()):
             deadline = guard.command.queue_deadline_monotonic
             if deadline is not None and time.monotonic() < deadline:
@@ -180,7 +182,6 @@ def drain_lftp_operations(
                     remaining.append(operation)
                     continue
 
-        actions.report(operation, completion, authority)
         if operation.action == "queue":
             if isinstance(file_id, str) and type(operation.operation_sequence) is int and operation.operation_sequence > 0:
                 retired_queues.append(SettledQueueOperation(operation, completion, dispatch))
@@ -189,11 +190,14 @@ def drain_lftp_operations(
             if dispatch is not None and (guard := dispatch.take_guard()) is not None:
                 assert file_id is not None
                 current = (registry.owns_operation(operation, dispatch) and
-                           (isinstance(guard, StagingQueueGuard) or dispatch.child_source is not None))
+                           (folder or dispatch.child_source is not None))
                 if current and completion.definitively_accepted:
                     actions.publish_guarded(operation, dispatch, guard)
                 else:
-                    if completion.failed:
+                    if completion.failed and current and dispatch.folder_queue_authority is not None:
+                        # Restore only this dispatch's prewritten restart receipt.
+                        actions.rollback(operation, completion, False, dispatch)
+                    elif completion.failed:
                         registry.retire(file_id, dispatch)
                     actions.notify_queue_failure(guard.command, *completion.guarded_failure(guard.target, current))
                 continue

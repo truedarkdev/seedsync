@@ -14,7 +14,7 @@ from model import ModelError, ModelFile
 from model.file import rendered_descendant_matches
 
 from .lftp_operation_settlement import LftpCompletion
-from .queue_admission import QueueGuard, QueueOwnership, StagingQueueGuard
+from .queue_admission import FolderQueueGuard, QueueGuard, QueueOwnership
 from .queue_status_reconciliation import (
     QueueDisposition, QueueStatusPoll, acknowledge_queue_status, queue_operations_by_attempt,
 )
@@ -353,7 +353,7 @@ class QueueDispatchRegistry(Mapping[str, PendingQueueDispatch]):
             return queue_operations_by_attempt(operations)
 
         for file_id, dispatch, revision in snapshot:
-            if isinstance(dispatch.queue_guard, StagingQueueGuard) or not self.owns(file_id, dispatch, revision=revision):
+            if isinstance(dispatch.queue_guard, FolderQueueGuard) or not self.owns(file_id, dispatch, revision=revision):
                 continue
             rows = statuses.get(file_id)
             status = rows[-1] if rows else None

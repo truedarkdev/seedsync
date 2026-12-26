@@ -32,7 +32,7 @@ from .lftp_operation_settlement import (
 from .poll_trace import PollTrace
 from .queue_admission import (
     ChildQueueGuard,
-    StagingQueueGuard,
+    FolderQueueGuard,
 )
 from .queue_admission import (
     QueueStagingAuthority as _QueueStagingAuthority,
@@ -172,7 +172,7 @@ class LftpDispatch:
                 lambda attempt, claim: file_id is not None and current(file_id, attempt, claim),
             )
             guard = dispatch.queue_guard if dispatch is not None else None
-            command = replace(command, run=worker, can_retry=isinstance(guard, StagingQueueGuard))
+            command = replace(command, run=worker, can_retry=isinstance(guard, FolderQueueGuard))
         trace = executor_trace.bind(
             self.trace.queue.sink,
             action,

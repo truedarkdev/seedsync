@@ -21,7 +21,8 @@ from .child_resume import CensusRoots, child_census_matches
 from .controller_persist import FolderIntentWrite
 from .folder_write_lifecycle import FolderWriteResult
 from .queue_admission import (
-    QUEUE_ADMISSION_CHANGED, ChildQueueGuard, LftpQueueResult, QueuePublication, QueueStagingAuthority, QueueSubmission, StagingQueueGuard, invoke_queue,
+    QUEUE_ADMISSION_CHANGED, ChildQueueGuard, FolderQueueGuard, LftpQueueResult, QueuePublication,
+    QueueStagingAuthority, QueueSubmission, StagingQueueGuard, invoke_queue,
 )
 from .queue_dispatch_registry import PendingQueueDispatch
 from .queue_trace import queue_submission_fields, readiness_fields
@@ -441,6 +442,12 @@ class QueueLaunch:
         if receipt is not None:
             dispatch.joined_folder_write = receipt, previous
             dispatch.folder_resume_intent = receipt.identity
+        if self.transfer.asynchronous:
+            # This durable write still has a worker-side admission check. The
+            # executor accepting a task does not mean the transfer was admitted.
+            dispatch.queue_guard = FolderQueueGuard(
+                self.command, self.file, self.stopped_marked, self.admission.new_lifecycle,
+            )
         return None
 
     def settle(

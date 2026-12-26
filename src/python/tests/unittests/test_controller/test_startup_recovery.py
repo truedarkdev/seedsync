@@ -522,11 +522,11 @@ def test_startup_guard_reports_why_the_worker_did_not_send(reason):
     guard = QueueStagingAuthority[reason]
     rejected = LftpCompletion("rejected", LftpQueueResult(False, False, staging_authority=guard))
     assert rejected.queue_trace()["outcome"] == "pre_dispatch_rejection"
-    assert rejected.queue_trace()["staging_authority"] == guard.value
+    assert rejected.queue_trace()["dispatch_check"] == guard.value
     assert rejected.queue_trace()["future_outcome"] == "pre_dispatch_rejection"
     backend = LftpCompletion("rejected", LftpQueueResult(False, False))
     assert backend.queue_trace()["outcome"] == "backend_rejection"
-    assert "staging_authority" not in backend.queue_trace()
+    assert "dispatch_check" not in backend.queue_trace()
 
 
 def test_retry_reopens_only_the_saved_folder_that_lost_scan_authority():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
+from time import monotonic
 from typing import TYPE_CHECKING, Callable, Mapping, Optional, Protocol
 
 from model import ModelError, ModelFile
@@ -17,7 +18,8 @@ from .command_reply import CommandReject, CommandReply
 from .queue_command import QueueReplies
 from .folder_write_lifecycle import FolderWriteKind, FolderWriteResult
 from .controller_persist import FolderIntentWrite
-from .queue_admission import QueuePublication, QueueStageRoute, QueueStagingAuthority, StagingQueueGuard
+from .owner_decisions import DECISION_TIMEOUT
+from .queue_admission import FolderQueueGuard, QueuePublication, QueueStageRoute, QueueStagingAuthority, StagingQueueGuard
 from .queue_dispatch import FOLDER_WRITE_FAILED as _FOLDER_WRITE_FAILED, QueueLaunch as _QueueLaunch
 from .stop_command import StopLaunch, StopRoute
 from .stop_settlement import StopRestore
@@ -175,10 +177,16 @@ class FolderWriteAuthority:
             return QueueStagingAuthority.CURRENT
         # Storage proof stays on the worker. Only the owner may approve its
         # current source, exact pending dispatch and transfer plan.
-        proof, dispatch.resume_proof = dispatch.resume_proof, None
+        guard = dispatch.queue_guard
+        deadline = guard.command.queue_deadline_monotonic if isinstance(guard, FolderQueueGuard) else None
+        if deadline is not None and monotonic() >= deadline:
+            return QueueStagingAuthority.EXPIRED
+        proof = dispatch.resume_proof
         progress = proof.current(dispatch) if proof is not None else None
 
         def check() -> QueueStagingAuthority:
+            if deadline is not None and monotonic() >= deadline:
+                return QueueStagingAuthority.EXPIRED
             if (self.operations.closing or dispatch.folder_queue_authority is not authority
                     or not self.pending.owns(authority.edit.file_id, dispatch) or not self.plan_current(authority)):
                 return QueueStagingAuthority.CHANGED
@@ -186,7 +194,11 @@ class FolderWriteAuthority:
                 dispatch.startup_folder_progress = progress
             return QueueStagingAuthority.CURRENT
 
-        return self.decisions.decide(check, QueueStagingAuthority.WORK_LOCK_BUSY)
+        wait = DECISION_TIMEOUT if deadline is None else min(DECISION_TIMEOUT, deadline - monotonic())
+        verdict = self.decisions.decide(check, QueueStagingAuthority.WORK_LOCK_BUSY, wait)
+        if verdict is not QueueStagingAuthority.WORK_LOCK_BUSY:
+            dispatch.resume_proof = None
+        return verdict
 
 
 class NativeDirectoryReply(Protocol):

@@ -174,7 +174,7 @@ def test_cancelled_and_failed_operations_keep_exact_receipts_with_bad_diagnostic
         assert LftpCompletion.harvest(cancelled_receipt).stop_failure(True) == ("Stop was cancelled", 503)
         assert isinstance(failed.future.exception(timeout=3), ValueError)
         assert LftpCompletion.harvest(failed).stop_failure(False) == ("Transfer backend error", 500)
-        assert receipt.retry_staged_queue().result(timeout=3) == LftpQueueResult(False, False)
+        assert receipt.retry_folder_queue().result(timeout=3) == LftpQueueResult(False, False)
         assert [operation.operation_sequence for operation in owner.operations()] == [1, 2, 3]
     finally:
         release.set()
