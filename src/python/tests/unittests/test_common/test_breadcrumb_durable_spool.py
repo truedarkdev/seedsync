@@ -148,6 +148,75 @@ class TestBreadcrumbDurableSpool(unittest.TestCase):
             self.assertLessEqual(spool.critical_capacity + spool.normal_capacity, spool.total_capacity)
             spool.close(timeout=0.1)
 
+    def test_critical_burst_borrows_idle_slots_and_returns_them_after_drain(self):
+        parked, release = threading.Event(), threading.Event()
+        take = BreadcrumbDurableSpool._BreadcrumbDurableSpool__take_batch
+
+        def held_take(owner):
+            parked.set()
+            release.wait(5)
+            return take(owner)
+
+        with tempfile.TemporaryDirectory() as path, patch.object(
+            BreadcrumbDurableSpool, "_BreadcrumbDurableSpool__take_batch", held_take,
+        ):
+            spool = BreadcrumbDurableSpool(
+                path, total_capacity=12, critical_capacity=3, normal_capacity=9, batch_size=4,
+            )
+            try:
+                self.assertTrue(parked.wait(2))
+                for index in range(11):
+                    self.assertTrue(spool.enqueue({"index": index}, True))
+                self.assertFalse(spool.enqueue({"index": 11}, True))
+                self.assertTrue(spool.enqueue({"index": 12}, False))
+                self.assertFalse(spool.enqueue({"index": 13}, False))
+                busy = spool.snapshot()
+                self.assertEqual((11, 1), (busy["critical_pending"], busy["normal_pending"]))
+                self.assertEqual((11, 1), (busy["critical_capacity"], busy["normal_capacity"]))
+                self.assertEqual(1, busy["critical_queue_full"])
+                self.assertEqual(1, busy["normal_queue_full"])
+            finally:
+                release.set()
+                health = spool.close(timeout=3)
+            self.assertEqual((3, 9), (health["critical_capacity"], health["normal_capacity"]))
+            self.assertEqual((12, 12, 2), (health["accepted"], health["written"], health["lost"]))
+            self.assertEqual((0, 0), (health["queued_bytes"], health["inflight_bytes"]))
+            with open(os.path.join(path, "breadcrumbs.jsonl"), encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle]
+            self.assertEqual(
+                [*range(8), 12, 8, 9, 10], [row["index"] for row in rows if "index" in row],
+            )
+
+    def test_normal_backlog_keeps_critical_reservation_and_total_bound(self):
+        with tempfile.TemporaryDirectory() as path:
+            spool = BreadcrumbDurableSpool(
+                path, total_capacity=10, critical_capacity=3, normal_capacity=5, batch_size=1,
+            )
+            entered, release = threading.Event(), threading.Event()
+            write = spool._BreadcrumbDurableSpool__write_batch
+
+            def blocked_write(batch):
+                entered.set()
+                release.wait(5)
+                write(batch)
+
+            spool._BreadcrumbDurableSpool__write_batch = blocked_write
+            try:
+                self.assertTrue(spool.enqueue({"index": 0}, False))
+                self.assertTrue(entered.wait(2))
+                for index in range(5):
+                    self.assertTrue(spool.enqueue({"index": index + 1}, False))
+                self.assertFalse(spool.enqueue({"index": 6}, False))
+                for index in range(3):
+                    self.assertTrue(spool.enqueue({"index": index + 7}, True))
+                self.assertFalse(spool.enqueue({"index": 10}, True))
+                busy = spool.snapshot()
+                self.assertEqual((3, 5), (busy["critical_pending"], busy["normal_pending"]))
+            finally:
+                release.set()
+                health = spool.close(timeout=3)
+            self.assertEqual((9, 9, 2), (health["accepted"], health["written"], health["lost"]))
+
     def test_direct_constructor_clamps_batch_and_flush_configuration(self):
         with tempfile.TemporaryDirectory() as path:
             spool = BreadcrumbDurableSpool(

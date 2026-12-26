@@ -428,7 +428,12 @@ class BreadcrumbDurableSpool:
         self.max_files = max_files
         self.max_bytes = max_bytes
         self.__upstream_health_getter = upstream_health_getter
-        self.__critical_records: queue.Queue[tuple[Dict[str, Any], bool, int]] = queue.Queue(maxsize=critical_capacity)
+        # Critical entries may borrow idle normal slots. Leave at least one
+        # normal slot available even during a continuous critical burst.
+        self.__slot_limit = critical_capacity + normal_capacity
+        self.__critical_records: queue.Queue[tuple[Dict[str, Any], bool, int]] = queue.Queue(
+            maxsize=self.__slot_limit - 1,
+        )
         self.__normal_records: queue.Queue[tuple[Dict[str, Any], bool, int]] = queue.Queue(maxsize=normal_capacity)
         self.__stop = Event()
         self.__wake = Event()
@@ -558,7 +563,13 @@ class BreadcrumbDurableSpool:
                 ):
                     self.__record_loss_locked(critical)
                     return False
+                # Both queues share this admission lock with the single reader.
+                # Never evict an accepted record to make room for a later one.
+                if self.__critical_records.qsize() + self.__normal_records.qsize() >= self.__slot_limit:
+                    raise queue.Full
                 target.put_nowait((snapshot, critical, estimated_bytes))
+                if critical:
+                    self.__update_lane_capacity()
                 self.__queued_bytes += estimated_bytes
                 self.__health["accepted"] += 1
         except (queue.Full, OSError, ValueError) as error:
@@ -566,6 +577,12 @@ class BreadcrumbDurableSpool:
             return False
         self.__wake.set()
         return True
+
+    def __update_lane_capacity(self) -> None:
+        """Report the current allocation, returning borrowed slots as soon as they drain."""
+        allocated = max(self.critical_capacity, self.__critical_records.qsize())
+        self.__health["critical_capacity"] = allocated
+        self.__health["normal_capacity"] = self.__slot_limit - allocated
 
     def __record_loss(self, critical: bool, *, full: bool = False) -> None:
         with self.__lock:
@@ -708,67 +725,43 @@ class BreadcrumbDurableSpool:
         self.__publish_health()
         return True
 
+    def __take_next(self) -> tuple[Dict[str, Any], bool, int] | None:
+        # Keep the existing eight-to-one preference across batch boundaries.
+        critical, normal = self.__critical_records, self.__normal_records
+        lanes = (critical, normal) if self.__critical_budget else (normal, critical)
+        with self.__lock:
+            for lane in lanes:
+                try:
+                    item = lane.get_nowait()
+                except queue.Empty:
+                    continue
+                self.__queued_bytes = max(0, self.__queued_bytes - item[2])
+                self.__inflight_bytes += item[2]
+                if lane is critical:
+                    self.__update_lane_capacity()
+                    self.__critical_budget = (self.__critical_budget or BREADCRUMB_INGRESS_CRITICAL_BURST) - 1
+                else:
+                    self.__critical_budget = BREADCRUMB_INGRESS_CRITICAL_BURST
+                return item
+        return None
+
     def __take_batch(self) -> List[tuple[Dict[str, Any], bool, int]]:
         result: List[tuple[Dict[str, Any], bool, int]] = []
         batch_deadline: Optional[float] = None
-        # Critical records are preferred but a normal item is admitted after a
-        # bounded burst, preventing a permanently busy failure lane from
-        # starving regular context.
-        critical_budget = self.__critical_budget
         while len(result) < self.batch_size:
-            selected: Optional[queue.Queue[tuple[Dict[str, Any], bool, int]]] = None
-            if critical_budget > 0:
-                selected = self.__critical_records
-            else:
-                selected = self.__normal_records
-            try:
-                item = selected.get_nowait()
+            item = self.__take_next()
+            if item is not None:
                 result.append(item)
                 if batch_deadline is None:
                     batch_deadline = time.monotonic() + self.flush_interval_seconds
-                with self.__lock:
-                    self.__queued_bytes = max(0, self.__queued_bytes - item[2])
-                    self.__inflight_bytes += item[2]
-                if selected is self.__critical_records:
-                    critical_budget -= 1
-                else:
-                    critical_budget = BREADCRUMB_INGRESS_CRITICAL_BURST
                 continue
-            except queue.Empty:
-                if selected is self.__critical_records:
-                    try:
-                        item = self.__normal_records.get_nowait()
-                        result.append(item)
-                        if batch_deadline is None:
-                            batch_deadline = time.monotonic() + self.flush_interval_seconds
-                        with self.__lock:
-                            self.__queued_bytes = max(0, self.__queued_bytes - item[2])
-                            self.__inflight_bytes += item[2]
-                        critical_budget = BREADCRUMB_INGRESS_CRITICAL_BURST
-                        continue
-                    except queue.Empty:
-                        pass
-                else:
-                    try:
-                        item = self.__critical_records.get_nowait()
-                        result.append(item)
-                        if batch_deadline is None:
-                            batch_deadline = time.monotonic() + self.flush_interval_seconds
-                        with self.__lock:
-                            self.__queued_bytes = max(0, self.__queued_bytes - item[2])
-                            self.__inflight_bytes += item[2]
-                        critical_budget = max(0, BREADCRUMB_INGRESS_CRITICAL_BURST - 1)
-                        continue
-                    except queue.Empty:
-                        pass
-                if not result or self.__stop.is_set():
-                    break
-                remaining = max(0.0, batch_deadline - time.monotonic())
-                if remaining <= 0:
-                    break
-                self.__wake.wait(remaining)
-                self.__wake.clear()
-        self.__critical_budget = critical_budget
+            if batch_deadline is None or self.__stop.is_set():
+                break
+            remaining = batch_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self.__wake.wait(remaining)
+            self.__wake.clear()
         return result
 
     def __queues_empty(self) -> bool:
@@ -1450,9 +1443,8 @@ class BreadcrumbDurableSpool:
     def snapshot(self) -> Dict[str, Any]:
         with self.__lock:
             payload = copy.deepcopy(self.__health)
-        payload["critical_pending"] = self.__critical_records.qsize()
-        payload["normal_pending"] = self.__normal_records.qsize()
-        with self.__lock:
+            payload["critical_pending"] = self.__critical_records.qsize()
+            payload["normal_pending"] = self.__normal_records.qsize()
             payload["queued_bytes"] = self.__queued_bytes
             payload["inflight_bytes"] = self.__inflight_bytes
             payload["writing"] = self.__writing
