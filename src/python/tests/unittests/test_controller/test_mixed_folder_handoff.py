@@ -215,16 +215,20 @@ def test_mixed_folder_terminal_scan_handoff(tmp_path, event):
 
 
 @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
-@pytest.mark.parametrize("placed", ["a", "abc"])
-def test_restart_publishes_all_verified_parts_during_child_placement(tmp_path, monkeypatch, placed):
+@pytest.mark.parametrize("placed,phase", [("a", "copy"), ("abc", "copy"), ("abc", "scan"), ("abc", "fallback")])
+def test_restart_publishes_all_verified_parts_during_child_placement(tmp_path, monkeypatch, placed, phase):
+    import errno
     from threading import Event
     from unittest.mock import Mock
 
     from controller import placement_publication
+    from controller.retirement_journal import NativeRenameBinding
     from lftp import Lftp
     from model import Model
 
-    with tempfile.TemporaryDirectory(dir="/dev/shm") as output, _controller(tmp_path, Path(output)) as (owner, scan):
+    # A same-device share can reject rename and require a verified private copy.
+    device = tmp_path if phase == "fallback" else "/dev/shm"
+    with tempfile.TemporaryDirectory(dir=device) as output, _controller(tmp_path, Path(output)) as (owner, scan):
         owner._Controller__explicit_staging_path_configured = True
         cfg = owner._Controller__context.config.lftp
         cfg.protocol, cfg.remote_address, cfg.remote_port, cfg.remote_username = "sftp", "test", 22, "test"
@@ -257,8 +261,20 @@ def test_restart_publishes_all_verified_parts_during_child_placement(tmp_path, m
         versions = _observe(owner, key)
         for name in "abcd":
             shutil.copy2(remote / name, (final if name in placed else stage) / name)
+            if phase != "copy":
+                # The transfer engine retains whole seconds on each leaf.
+                os.utime(remote / name, ns=(1_700_000_000_382_000_000,) * 2)
+        if phase != "copy":
+            os.utime(final, ns=(1_699_999_900_000_000_000,) * 2)
+            os.utime(stage, ns=(1_699_999_900_000_000_000,) * 2)
         entered, release = Event(), Event()
-        native = placement_publication.copy_regular_file_to_temporary
+        if phase == "fallback":
+            monkeypatch.setattr(placement_publication, "strict_placement_rename",
+                                lambda *_: OSError(errno.EXDEV, "copy required"))
+            target, method = NativeRenameBinding, "copy_fallback_current"
+        else:
+            target, method = placement_publication, "copy_regular_file_to_temporary"
+        native = getattr(target, method)
 
         def hold(*args, **kwargs):
             entered.set()
@@ -270,13 +286,20 @@ def test_restart_publishes_all_verified_parts_during_child_placement(tmp_path, m
             owner._Controller__active_scan_process.run_loop()
             owner.process()
 
-        monkeypatch.setattr(placement_publication, "copy_regular_file_to_temporary", hold)
+        monkeypatch.setattr(target, method, hold)
         with _denied(final.parent / "unrelated"):
             try:
                 refresh_stage()
                 assert _record(owner, key)["view"]["status"] == "queued"
                 scan()
                 _drive(owner, entered.is_set)
+                if phase != "copy":
+                    refresh_stage()
+                    owner._Controller__local_scan_process.run_loop()
+                    owner.process()
+                    assert _record(owner, key)["view"]["status"] == "moving"
+                    refresh_stage()
+                    scan()
                 row = _record(owner, key)
                 assert row["view"]["status"] == "moving"
                 assert row["view"]["transferred"] == 65536
@@ -446,6 +469,28 @@ def test_handoff_requires_exact_stage_remainder(risk):
         active.children[0].has_staging_collision = True
     child = "folder/b" if risk == "wrong_move" else "folder/a"
     assert (verified_child_handoff(remote, local, active, child) is not None) == (risk == "match")
+
+
+@pytest.mark.parametrize("risk", ["match", "missing", "extra", "short", "sidecar", "changed", "shadow", "partial"])
+def test_scan_refresh_cannot_explain_away_a_missing_or_changed_stage_leaf(risk):
+    epoch = 1_700_000_000_000_000_000
+    remote = SystemFile("folder", 6, True)
+    local = SystemFile("folder", 6, True)
+    active = SystemFile("folder", 3, True, is_staging=True)
+    for name in ("a", "b"):
+        remote.add_child(SystemFile(name, 3, mtime_ns=epoch + 42))
+        local.add_child(SystemFile(name, 3, mtime_ns=epoch, is_staging=name == "b"))
+    if risk != "missing":
+        leaf = SystemFile("b", 2 if risk == "short" else 3, is_staging=True,
+                          mtime_ns=epoch + (1_000_000_000 if risk == "changed" else 0))
+        leaf.status_sidecar_ready = risk == "sidecar"
+        active.add_child(leaf)
+    if risk in ("extra", "shadow"):
+        active.add_child(SystemFile("a" if risk == "shadow" else "c", 3, mtime_ns=epoch, is_staging=True))
+    if risk == "partial":
+        active = active.copy(incomplete=True)
+    result = verified_child_handoff(remote, local, active, None)
+    assert result is (local if risk == "match" else None)
 
 
 @pytest.mark.parametrize("case", ["match", "portable", "unknown", "changed", "larger", "unmarked"])

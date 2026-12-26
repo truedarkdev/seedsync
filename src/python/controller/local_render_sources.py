@@ -134,6 +134,18 @@ class LocalRenderSources:
             existing, remote, active, presence, allow_portable=allow_portable, observations=observations,
         )
 
+    def _refreshing_split(
+            self, file_id: str, existing: SystemFile, remote: SystemFile, authority: _LocalScanAuthority | None,
+    ) -> bool:
+        """A newer scan may start before its replacement for this folder arrives."""
+        pair = remote.path_pair_id
+        if authority is None or pair is None or pair not in authority[2]:
+            return False
+        scope = authority[3].get(pair)
+        proof = self.local.proof(pair, file_id)
+        return (proof is not None and proof.source is existing and scope is not None
+                and scope[0] == authority[0] == proof.session and proof.generation < scope[2])
+
     def _retained_evidence(
             self, file_id: str, existing: SystemFile, remote: Optional[SystemFile], active: SystemFile,
             split: SplitSourceEvidence, authority: Optional[_LocalScanAuthority], retain_final_for_model: bool,
@@ -222,15 +234,17 @@ class LocalRenderSources:
                 file_id, existing, remote, active_file, split, local_scan_authority, retain_final_for_model,
             ) if existing is not None and not split.requires_merge else RetainedSourceEvidence()
             choice = select_effective_local_source(split, retained)
-            # Active sees only Stage. A rename can remove the exact leaf still
-            # represented by Local before the next Final scan can adopt it.
+            # Active sees only Stage. Keep verified Final siblings in the
+            # display during a refresh, without granting completion authority.
             moving = self.child_handoffs.get(file_id)
-            if (retain_final_for_model and moving and existing is not None and remote is not None
+            if (retain_final_for_model and existing is not None and remote is not None
+                    and (moving or (choice.source == "active" and split.staging_descendant
+                                    and self._refreshing_split(file_id, existing, remote, local_scan_authority)))
                     and file_id not in self.statuses and file_id not in self.child_owned
                     and not self.is_stopped(file_id, remote, existing, None)
                     and (handoff := verified_child_handoff(remote, existing, active_file, moving)) is not None):
                 effective_local_files[file_id] = handoff
-                choice = EffectiveLocalSelection("local", "child_move_handoff", True)
+                choice = EffectiveLocalSelection("local", "child_move_handoff" if moving else "split_merge", True)
             if private_selection is not None and file_id == private_selection.get("root_id"):
                 private_selection["reason"] = choice.reason
             if selected_observations is not None:

@@ -222,14 +222,18 @@ def verified_complete_transfer_tree(
 
 
 def verified_child_handoff(
-        remote: SystemFile, local: SystemFile, active: SystemFile, child: str,
+        remote: SystemFile, local: SystemFile, active: SystemFile, child: str | None,
 ) -> SystemFile | None:
-    """Join the one moved leaf with Final and the still-present Stage leaves."""
-    if not child.startswith(remote.name + "/") or not active.is_dir:
+    """Account for every staged leaf. Only a named move may explain a missing one."""
+    if not active.is_dir:
         return None
-    moving = child[len(remote.name) + 1:]
-    if staging_leaf_reason(remote, local, moving) != "match":
-        return None
+    moving = None
+    if child is not None:
+        if not child.startswith(remote.name + "/"):
+            return None
+        moving = child[len(remote.name) + 1:]
+        if staging_leaf_reason(remote, local, moving) != "match":
+            return None
 
     def join(existing: SystemFile, stage: SystemFile | None, path: str) -> SystemFile | None:
         if existing.scan_incomplete or existing.has_staging_collision or not exact_scan_name(existing):
@@ -240,6 +244,10 @@ def verified_child_handoff(
         if not existing.is_dir:
             if not existing.is_staging or path == moving:
                 return existing if stage is None else None
+            if moving is None:
+                if existing.status_sidecar_ready or stage is None or not matches_staging_leaf_metadata(existing, stage):
+                    return None
+                return existing
             # A sibling may have finished since Local captured its checkpoint.
             # Active must supply the entire named leaf and match Remote below.
             if stage is None or existing.size > stage.size:
@@ -262,7 +270,8 @@ def verified_child_handoff(
         return existing.copy(children) if changed else existing
 
     selected = join(local, active, "")
-    return selected if verified_complete_transfer_tree(remote, selected) is not None else None
+    complete = verified_complete_transfer_tree(remote, selected, require_final_leaf=moving is None)
+    return selected if complete is not None else None
 
 
 def verified_staging_collision_identity(
