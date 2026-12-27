@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 import os
 import shutil
@@ -27,7 +28,7 @@ from tests.unittests.test_controller.test_private_copy_controller_isolation impo
 
 
 @contextmanager
-def _downloads(tmp_path):
+def _downloads(tmp_path, *, payload_size=100):
     controller = _fixture_controller(tmp_path)
     controller._Controller__model.start_download_snapshots()
     controller._Controller__updater.start_history(controller._placement_paths.config)
@@ -38,7 +39,7 @@ def _downloads(tmp_path):
         for directory in (stage, remote, final):
             directory.mkdir(parents=True)
         (remote / "peer").mkdir()
-        (remote / "peer" / "payload.bin").write_bytes(b"x" * 100)
+        (remote / "peer" / "payload.bin").write_bytes(b"x" * payload_size)
         pairs[pair] = PathPair(str(remote), str(final), name=pair, id=pair)
         stages[pair] = str(stage)
         local.append(LocalScanner(str(final), False, staging_path=str(stage), path_pair_id=pair))
@@ -67,10 +68,11 @@ def _downloads(tmp_path):
 
 @pytest.mark.parametrize("change", [
     "none", "replacement", "incomplete", "regression", "stop", "unknown", "changed_scan", "peer_regression",
-    "peer_unknown",
+    "peer_unknown", "stale_return", "stale_pair", "stale_size", "stale_percent", "stale_rounded", "stale_inconsistent",
 ])
 def test_fresh_mirror_counters_precede_an_explicit_rebuild_without_skipping_it(tmp_path, change):
-    with _downloads(tmp_path) as controller:
+    rounded = change in ("stale_rounded", "stale_inconsistent")
+    with _downloads(tmp_path, payload_size=260 if rounded else 100) as controller:
         pairs = ("one", "two")
         keys = [ModelFile.build_file_id("peer", pair) for pair in pairs]
         for key in keys:
@@ -86,7 +88,16 @@ def test_fresh_mirror_counters_precede_an_explicit_rebuild_without_skipping_it(t
             rows, raw = [], []
             for job, (pair, key) in enumerate(zip(pairs, keys), 1):
                 level = 20 if altered == "peer_regression" and pair == "one" else progress
+                if rounded and progress == 45:
+                    level = 31 if pair == "one" else 46
                 row = _status(job + int(altered == "replacement"), pair, level)
+                if rounded:
+                    # The engine truncates an in-progress total. The model
+                    # rounds the same bytes against the whole folder.
+                    percent = level * 100 // 259
+                    if altered == "stale_inconsistent" and pair == "one":
+                        percent -= 1
+                    row.total_transfer_state = row.total_transfer_state._replace(size_remote=259, percent_local=percent)
                 row.remote_path = str(tmp_path / pair / "remote" / "peer")
                 row.local_path = str(tmp_path / pair / "stage") + "/"
                 rows.append(row)
@@ -109,9 +120,26 @@ def test_fresh_mirror_counters_precede_an_explicit_rebuild_without_skipping_it(t
         progress = 30
         turn(received)
         assert visible() == [30, 30]
+        if change.startswith("stale_"):
+            # A previous build has already accounted for incomplete local scans.
+            # Neither running job depends on local file credit.
+            builder.set_unknown_local_path_pair_ids(set(pairs))
         builder.request_rebuild()
         turn(lambda: status.begin_poll(asynchronous=True))
         assert visible() == [30, 30]
+        if change.startswith("stale_"):
+            assert builder.unknown_local_path_pair_ids_snapshot() == set(pairs)
+            assert all(builder.get_local_source_root(key) is None for key in keys)
+        if change == "stale_return":
+            live = controller._Controller__model
+            first = builder.get_remote_source_root(keys[0])
+            scoped = builder.build_authoritative_pair_roots("one", [], [first], {"two"})
+            assert scoped is not None
+            assert builder.authorize_authoritative_pair_delta(live.has_root_file, scoped)
+            assert scoped.model.get_file(keys[0]).transferred_size == live.get_file(keys[0]).transferred_size
+            builder.adopt_authoritative_pair_delta(live, scoped)
+            assert builder.unknown_local_path_pair_ids_snapshot() == {"two"}
+            builder.set_unknown_local_path_pair_ids(set(pairs))
         if change == "stop":
             builder.set_stopped_files({keys[0]})
         elif change in ("unknown", "peer_unknown"):
@@ -122,6 +150,16 @@ def test_fresh_mirror_counters_precede_an_explicit_rebuild_without_skipping_it(t
             roots = [builder.get_remote_source_root(key) for key in keys]
             roots[0] = roots[0].copy(children=[SystemFile("replacement.bin", 100)])
             builder.set_remote_files(roots)
+        elif change in ("stale_size", "stale_percent"):
+            project = builder.build_read_only_lftp_root_counter_overlays
+
+            def extra_credit(*args, **kwargs):
+                result = project(*args, **kwargs)
+                field = "transferred_size" if change == "stale_size" else "download_progress"
+                result[keys[0]] = replace(result[keys[0]], **{field: 60})
+                return result
+
+            builder.build_read_only_lftp_root_counter_overlays = extra_credit
         builder.request_rebuild()
         progress, altered = (20 if change == "regression" else 45), change
         original = builder.build_model
@@ -133,13 +171,23 @@ def test_fresh_mirror_counters_precede_an_explicit_rebuild_without_skipping_it(t
 
         with patch.object(builder, "build_model", render):
             turn(received)
-        expected = {"none": [45, 45], "peer_regression": [30, 45], "peer_unknown": [30, 45]}.get(change, [30, 30])
+        expected = {
+            "none": [45, 45], "stale_pair": [45, 45], "peer_regression": [30, 45], "peer_unknown": [30, 45],
+            "stale_return": [30, 45], "stale_size": [30, 45], "stale_percent": [30, 45],
+            "stale_rounded": [31, 46], "stale_inconsistent": [30, 46],
+        }.get(change, [30, 30])
         assert before_render == [expected]
         if change == "peer_regression":
             assert visible() == [30, 45]
-        if change == "none":
+        if change in ("none", "stale_pair"):
             assert visible() == [45, 45]
             assert [controller._Controller__model.get_file(key).transferred_size for key in keys] == [45, 45]
+        if change.startswith("stale_"):
+            assert builder.unknown_local_path_pair_ids_snapshot() == set(pairs)
+            assert all(not controller._Controller__model.get_file(key).complete_local_coverage for key in keys)
+        if rounded:
+            assert visible() == [31, 46]
+            assert [controller._Controller__model.get_file(key).download_progress for key in keys] == [12, 18]
 
 
 def _add_history(controller, tmp_path):

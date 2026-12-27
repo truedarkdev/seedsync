@@ -8,12 +8,13 @@ import time
 from typing import TYPE_CHECKING
 
 from model.transfer import TransferStatus
-from model import ActiveProgressOverlay, Model, ModelError
+from model import ActiveProgressOverlay, Model, ModelError, ModelFile
 
 from .active_progress_publication import (
     admit_direct_root_counters, direct_root_status_rejection, superseded_overlay_reports,
     other_roots_need_reconciliation,
 )
+from .split_root_progress import percent_of_root
 
 if TYPE_CHECKING:
     from .model_builder import ModelBuilder
@@ -21,6 +22,33 @@ if TYPE_CHECKING:
 
 _Jobs = dict[str, tuple[int, str]]
 _Overlays = dict[str, ActiveProgressOverlay]
+
+
+def _verified_rebuild_rows(
+        rows: Sequence[TransferStatus], projected: _Overlays, unknown: Set[str | None],
+        previous: Mapping[str, ModelFile | None],
+) -> tuple[list[TransferStatus], _Overlays]:
+    """A stale scan may contribute no additional credit to early publication."""
+    selected = []
+    for row in rows:
+        overlay = projected[row.file_id]
+        prior = previous.get(row.file_id)
+        raw = row.total_transfer_state
+        if (prior is None or prior.download_progress is None or overlay.download_progress is None
+                or type(raw.percent_local) is not int
+                or not prior.download_progress <= overlay.download_progress < 100):
+            continue
+        if row.path_pair_id in unknown or raw.percent_local < prior.download_progress:
+            # LFTP truncates fractions. A whole-root projection can round the
+            # very same bytes up, without adding any local scan credit.
+            if raw.size_local is None or overlay.transferred_size != raw.size_local:
+                continue
+            if overlay.download_progress != raw.percent_local and (
+                    not prior.remote_size or raw.percent_local != raw.size_local * 100 // prior.remote_size
+                    or overlay.download_progress != percent_of_root(raw.size_local, prior.remote_size)):
+                continue
+        selected.append(row)
+    return selected, {row.file_id: projected[row.file_id] for row in selected}
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +143,7 @@ class DirectProgress:
                 self.outcome = "counter_shape"
                 return
             version = model.version
-            sources: dict[str, object] = {}
+            sources: dict[str, ModelFile | None] = {}
             eligible = {}
             for row in poll.rows:
                 key = row.file_id
@@ -131,11 +159,16 @@ class DirectProgress:
             # The updater still owns its builder. It sees only detached predicates
             # while projecting trees, never a reference into the published model.
             try:
+                rows = poll.rows
                 if before_rebuild:
                     overlays = project(self.base.__contains__, eligible.__contains__, selected=set(poll.raw))
+                    if overlays:
+                        rows, overlays = _verified_rebuild_rows(
+                            rows, overlays, builder.unknown_local_path_pair_ids_snapshot(), sources,
+                        )
                 else:
                     overlays = project(self.base.__contains__, eligible.__contains__)
-                admission = admit_direct_root_counters(poll.rows, overlays, self.prior_jobs)
+                admission = admit_direct_root_counters(rows, overlays, self.prior_jobs)
             except Exception:
                 # A failed calculation can also return after a newer publication.
                 admission = None

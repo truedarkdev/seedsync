@@ -173,7 +173,7 @@ class ProgressPublication:
                     or prior is None or job is None or job != self.structural_identity(prior)
                     or prior.remote_size != source.size or type(prior.transferred_size) is not int
                     or type(prior.download_progress) is not int
-                    or not prior.download_progress <= row.total_transfer_state.percent_local < 100
+                    or not 0 < row.total_transfer_state.percent_local < 100
                     or not prior.transferred_size <= row.total_transfer_state.size_local < source.size):
                 continue
             selected.append(row)

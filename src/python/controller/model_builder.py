@@ -210,6 +210,7 @@ class ModelBuilder:
         # This is only the input key for the cached render; proof eligibility
         # is rechecked against the current proof map and exact source each use.
         self.__cached_model_local_scan_authority: Optional[_LocalScanAuthority] = None
+        self.__rendered_unknown_pairs: frozenset[Optional[str]] = frozenset()
         self.__local_staging_paths: dict[Optional[str], str] = {}
         self.__cached_model: Optional[Model] = None
         # A cache miss by itself does not say whether rebuilding one root is
@@ -1787,6 +1788,8 @@ class ModelBuilder:
             if self.__file_id_path_pair_id(file_id) != pair_build.path_pair_id
         } | pair_build.staging_collision_coverage
         self.__lifecycle.unknown_pairs = set(pair_build.unknown_local_path_pair_ids)
+        # A completed pair can regain authority without a full model render.
+        self.__rendered_unknown_pairs = self.__rendered_unknown_pairs.intersection(self.__lifecycle.unknown_pairs)
         consumed_tokens = set(pair_build.invalidation_tokens)
         consumed_tokens.update(applied_invalidation_tokens or set())
         self.__invalidations.consume(consumed_tokens)
@@ -1938,11 +1941,14 @@ class ModelBuilder:
     def can_publish_during_rebuild(self, key: str) -> bool:
         """A requested refresh is still due, but neither scan nor lifecycle inputs changed."""
         changes = self.__invalidations
+        pair = self.__file_id_path_pair_id(key)
         return (
             changes.reasons == {MODEL_BUILDER_INVALIDATION_EXPLICIT, MODEL_BUILDER_INVALIDATION_LFTP_STATUSES}
             and key in changes.status_touched and key not in changes.status_regressed
             and key not in changes.structural_blocked_active
-            and self.__file_id_path_pair_id(key) not in self.__lifecycle.unknown_pairs
+            # A change in scan authority must be rendered first. A continuing
+            # gap elsewhere in the pair cannot invalidate the same job receipt.
+            and (pair not in self.__lifecycle.unknown_pairs or pair in self.__rendered_unknown_pairs)
             and self.__active_transfer_delta_global_state_is_safe({key})
         )
 
@@ -2720,6 +2726,7 @@ class ModelBuilder:
         self.__invalidations.selector_failure = None
         self.__invalidations.missing_status_match = None
         self.__local_sources.clear()
+        self.__rendered_unknown_pairs = frozenset()
         self.__transient_final_sources.clear()
         self.__child_handoffs = {}
         self.__local_inventory.clear()
@@ -3063,6 +3070,7 @@ class ModelBuilder:
         self.__publish_model_rows(model, roots, model_publication_trace_enabled)
         self.__cached_model = model
         self.__cached_model_local_scan_authority = local_scan_authority
+        self.__rendered_unknown_pairs = frozenset(self.__lifecycle.unknown_pairs)
         self.__invalidations.reasons.clear()
         self.__invalidations.tokens.clear()
         self.__invalidations.status_touched.clear()
