@@ -423,6 +423,21 @@ def _write_completed_migration_claim_marker(root: Path, payload: Dict[str, objec
             pass
 
 
+def completed_migration_claim_journal_exists(config_dir: str | Path) -> bool:
+    return os.path.lexists(Path(config_dir) / _COMPLETED_MIGRATION_CLAIM_JOURNAL_NAME)
+
+
+def has_migration_claim_version(payload: bytes) -> bool:
+    """Recognize a store-only migration claim using the ordinary store parser's key semantics."""
+    try:
+        store = json.loads(payload.decode("utf-8"))
+    except ValueError:
+        # Ordinary malformed JSON retains the existing store recovery policy.
+        return False
+    version = store.get("browser_handover_claimed_version") if isinstance(store, dict) else None
+    return isinstance(version, str) and re.fullmatch(r"migration-claim-[0-9a-f]{64}", version) is not None
+
+
 def completed_migration_claim_marker_exists(config_dir: str | Path) -> bool:
     return os.path.lexists(Path(config_dir) / _COMPLETED_MIGRATION_CLAIM_MARKER_NAME)
 
@@ -614,6 +629,13 @@ def clear_completed_migration_claim_journal(config_dir: str | Path) -> None:
 
 def validate_completed_migration_claimed_auth_state(config_dir: str | Path, binding: object) -> None:
     """Validate the product-created claimed phase bound to one receipt/backup."""
+    read_completed_migration_claimed_auth(config_dir, binding)
+
+
+def read_completed_migration_claimed_auth(
+    config_dir: str | Path, binding: object,
+) -> tuple["ApiKeyStore", str]:
+    """Return only the exact store and marker version that passed validation."""
     root = Path(config_dir)
     expected = _completed_migration_transition_binding(binding)
     marker_bytes = _read_completed_migration_auth_file(
@@ -728,7 +750,7 @@ def validate_completed_migration_claimed_auth_state(config_dir: str | Path, bind
     if not initial_claim or not remembered_claim:
         raise _completed_migration_claim_error()
     if stored_version == version:
-        return
+        return store, version.strip()
 
     recovery_key_ids = recovery_claim_key_ids & recovery_remembered_key_ids
     # Recovery-key and session creation are historical claim evidence.  A
@@ -757,6 +779,7 @@ def validate_completed_migration_claimed_auth_state(config_dir: str | Path, bind
         deadline_valid = False
     if not recovery_key_ids or not deadline_valid:
         raise _completed_migration_claim_error()
+    return store, version.strip()
 
 
 def completed_migration_claimed_browser_handover_version(config_dir: str | Path) -> str:
@@ -1802,9 +1825,12 @@ class ApiKeyStore(Persist):
     @classmethod
     def from_file(cls, file_path: str) -> "ApiKeyStore":
         store = super().from_file(file_path)
-        store.__file_path = file_path
-        store.__record_history_event("store_loaded", "loaded_existing_store", **store.__history_snapshot())
+        store.bind_loaded_file(file_path)
         return store
+
+    def bind_loaded_file(self, file_path: str) -> None:
+        self.bind_file_path(file_path)
+        self.__record_history_event("store_loaded", "loaded_existing_store", **self.__history_snapshot())
 
     @classmethod
     def from_str(cls, content: str) -> "ApiKeyStore":

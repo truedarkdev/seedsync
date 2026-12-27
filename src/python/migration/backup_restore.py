@@ -73,6 +73,10 @@ class BackupRestoreError(RuntimeError):
     """A backup or restore invariant could not be satisfied safely."""
 
 
+class BackupRootMismatch(BackupRestoreError):
+    """The retained backup identifies a different physical configuration root."""
+
+
 _publication_audit_logger = logging.getLogger(__name__)
 
 
@@ -1602,7 +1606,7 @@ def validate_backup(
     if os.name != "posix" and root_identity == list(_legacy_root_identity(config_root)):
         current_identity_matches = True
     if not current_identity_matches and not _allow_root_identity_mismatch:
-        raise BackupRestoreError("Migration backup belongs to a different configuration root")
+        raise BackupRootMismatch("Migration backup belongs to a different configuration root")
     entries_value = manifest.get("entries")
     if not isinstance(entries_value, list) or len(entries_value) > MAX_ENTRIES:
         raise BackupRestoreError("Migration backup manifest entry count is invalid")

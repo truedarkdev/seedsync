@@ -1880,6 +1880,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
     parent_sync = case in ("marker-parent-sync", "final-changes-during-marker-sync") or saved_parent_sync
     entered, release = Event(), Event()
     replaced_tail = Event()
+    changed_after_read = Event()
     checked_after_sync = Event()
     owners = []
     scandir = os.scandir
@@ -1982,6 +1983,7 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
         )
         if (case == "final-changes-after-read" or late_final_proof) and path == destination and witnessed:
             change_final()
+            changed_after_read.set()
         return digest
 
     def reach_recovery():
@@ -2378,14 +2380,15 @@ def test_held_automatic_copy_journal_replay_allows_peer(tmp_path, peer_pair, cas
                     turn.result(timeout=2)
                     _settle_request(queue, controller.process)
             turn.result(timeout=2)
-            if late_large_replacement:
-                # The controller turn returns before the copy worker finishes its Final proof.
-                # Keep the replacement hook installed through that exact worker's result.
+            if late_large_replacement or case in ("final-changes-after-read", "completion-late-leaf", "settling-late-leaf"):
+                # The Controller turn can finish while the proof worker is still
+                # rewriting the fixture. Keep its hook installed until this root
+                # has a result, then verify the intended mutation actually ran.
                 deadline = time.monotonic() + 5
                 while not controller.placement_continuity.take_root_ready(PAIR, recovery_id):
                     assert time.monotonic() < deadline, "late replacement proof did not finish"
                     time.sleep(0.005)
-                assert replaced_tail.is_set()
+                assert (replaced_tail if late_large_replacement else changed_after_read).is_set()
             controller._Controller__lftp.status.return_value = []
             controller._lftp_status.next_poll_at = None
             if parent_sync:

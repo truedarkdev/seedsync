@@ -197,8 +197,11 @@ class Seedsync:
             signal.signal(signal.SIGINT, self.signal)
             return
 
-        if self.migration_coordinator.repair_completed_v086_docker_paths():
-            self.migration_decision = self.migration_coordinator.preflight()
+        if (
+            self.migration_decision.completed_auth_phase == "preclaim"
+            and self.migration_coordinator.repair_completed_v086_docker_paths()
+        ):
+            self.migration_decision = self.migration_coordinator.require_normal_startup()
 
         try:
             self.runtime_exclusion = RuntimeExclusion(Path(args.config_dir), "normal-runtime")
@@ -308,15 +311,16 @@ class Seedsync:
         self.auto_queue_persist: AutoQueuePersist = self._load_persist(AutoQueuePersist, self.auto_queue_persist_path)
 
         self.api_key_store_path: str = os.path.join(args.config_dir, Seedsync.__FILE_API_KEY_STORE)
-        self.api_key_store: ApiKeyStore = self._load_persist(ApiKeyStore, self.api_key_store_path)
-        self.api_key_store.bind_file_path(self.api_key_store_path)
+        if self.migration_decision.completed_auth_phase == "claimed":
+            # Never reopen the path through the generic fresh-store fallback.
+            self.api_key_store = self.migration_coordinator.load_completed_claimed_auth(self.migration_decision)
+            self.api_key_store.bind_loaded_file(self.api_key_store_path)
+        else:
+            self.api_key_store = self._load_persist(ApiKeyStore, self.api_key_store_path)
+            self.api_key_store.bind_file_path(self.api_key_store_path)
         if self.migration_decision.completed_auth_phase == "preclaim":
             self.api_key_store.bind_completed_migration_claim_transition(
                 self.migration_coordinator.completed_auth_transition_binding(),
-            )
-        elif self.migration_decision.completed_auth_phase == "claimed":
-            self.api_key_store.bind_completed_migration_claimed_handover_version(
-                self.migration_coordinator.completed_claimed_auth_handover_version(),
             )
         self.api_key_store.bind_bootstrap_proof_path(
             os.path.join(tempfile.gettempdir(), Seedsync.__FILE_BOOTSTRAP_PROOF)

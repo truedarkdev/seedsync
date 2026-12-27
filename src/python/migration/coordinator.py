@@ -14,17 +14,18 @@ import stat
 import threading
 import uuid
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path, PurePosixPath
-from typing import Callable, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Callable, Mapping, Sequence, cast
 
 from common import Config, PathPair, PathPairManager, legacy_default_path_pair_id
 from common.path_pair import is_running_in_docker
 from controller import AutoQueuePersist, ControllerPersist
 from .backup_restore import (
     BackupRestoreError,
+    BackupRootMismatch,
     MANIFEST_NAME,
     RESTORE_JOURNAL_NAME,
     _fsync_directory,
@@ -36,6 +37,10 @@ from .backup_restore import (
     validate_backup,
 )
 from .runtime_exclusion import RuntimeExclusion, RuntimeExclusionError
+
+
+if TYPE_CHECKING:
+    from web.auth_store import ApiKeyStore
 
 
 CURRENT_SCHEMA_ID = "seedsync-current-v1"
@@ -267,6 +272,7 @@ class MigrationDecision:
     retryable: bool = False
     completed_auth_phase: str | None = None
     normal_startup_released: bool = True
+    claimed_binding: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
     @property
     def allows_normal_startup(self) -> bool:
@@ -1065,6 +1071,7 @@ def _read_bytes(
     max_bytes: int = _MAX_RELEVANT_FILE_BYTES,
     *,
     owner_only: bool = False,
+    require_owned_file: bool = False,
 ) -> bytes:
     initial = path.lstat()
     if stat.S_ISLNK(initial.st_mode) or not stat.S_ISREG(initial.st_mode):
@@ -1083,8 +1090,10 @@ def _read_bytes(
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (initial.st_dev, initial.st_ino):
             raise ValueError("Migration input must be a regular file")
-        if owner_only and info.st_nlink != 1:
+        if (owner_only or require_owned_file) and info.st_nlink != 1:
             raise ValueError("Migration input must not be hard-linked")
+        if require_owned_file and os.name == "posix" and info.st_uid != os.geteuid():
+            raise PermissionError("Migration input must belong to the effective user")
         if info.st_size > max_bytes:
             raise ValueError("Migration input exceeds the size limit")
         if owner_only:
@@ -1650,21 +1659,35 @@ class MigrationCoordinator:
             if decision.state in (MigrationState.REQUIRED, MigrationState.FAILED):
                 return decision
             if decision.state == MigrationState.COMPLETE:
-                # Root-rebind retains the copied current configuration and
-                # original completion receipt. Its exact attestation is the
-                # only narrow exception to the ordinary backup-root identity
-                # gate; the receipt remains the normal lineage authority.
-                rebound = self._completed_root_rebind_for_preflight()
-                if rebound is not None:
-                    rebound_metadata, rebound_manifest, rebound_binding = rebound
-                    return self._validate_completed_lineage(
-                        rebound_metadata,
-                        allow_root_identity_mismatch=True,
-                        validated_manifest=rebound_manifest,
-                        validated_binding=rebound_binding,
-                    )
                 return self._validate_completed_lineage(metadata)
             return self._failure_decision(None, "Migration lineage metadata is invalid", False)
+
+        from web.auth_store import (
+            completed_migration_claim_journal_exists,
+            completed_migration_claim_marker_exists,
+            has_migration_claim_version,
+        )
+
+        if (
+            os.path.lexists(self.metadata_path)
+            or os.path.lexists(self.root_rebind_attestation_path)
+            or os.path.lexists(self.recovery_intent_path)
+            or os.path.lexists(self.config_dir / RESTORE_JOURNAL_NAME)
+            or completed_migration_claim_marker_exists(self.config_dir)
+            or completed_migration_claim_journal_exists(self.config_dir)
+        ):
+            return self._failure_decision(None, "Migration receipt is missing or unsafe", False)
+        # Ordinary stores may still need the normal loader's permission
+        # hardening. Inspect the anchored file without changing mode or
+        # accepting linked or foreign data as an absent migration claim.
+        store_path = self.config_dir / "api-keys.json"
+        if os.path.lexists(store_path):
+            try:
+                payload = _read_bytes(store_path, self.config_dir, require_owned_file=True)
+            except (OSError, ValueError):
+                return self._failure_decision(None, "Migration claim could not be checked", False)
+            if has_migration_claim_version(payload):
+                return self._failure_decision(None, "Migration receipt is missing", False)
 
         relevant = [
             path for path in self.config_dir.iterdir()
@@ -1681,6 +1704,10 @@ class MigrationCoordinator:
             return self._decision_for_spec(MigrationState.REQUIRED, spec)
         if len(matches) > 1:
             return self._failure_decision(None, "Configuration matches more than one selected migration", False)
+        # A successful restore keeps the backup tree and restores a legacy
+        # fingerprint above. A current tree with stranded backups is ambiguous.
+        if os.path.lexists(self.config_dir / BACKUP_ROOT):
+            return self._failure_decision(None, "Migration receipt is missing", False)
         if _looks_current(self.config_dir):
             return MigrationDecision(MigrationState.NOT_REQUIRED)
         return self._failure_decision(None, "Nonempty configuration has an unsupported or ambiguous schema", False)
@@ -2051,33 +2078,13 @@ class MigrationCoordinator:
         )
         return attestation
 
-    def _completed_root_rebind_for_preflight(
-        self,
-    ) -> tuple[dict[str, object], dict[str, object], dict[str, str]] | None:
-        """Return one validated receipt/manifest snapshot for completed lineage."""
-        try:
-            attestation = _read_json_object(
-                self.root_rebind_attestation_path,
-                self.config_dir,
-                owner_only=True,
-            )
-            if attestation.get("phase") != "complete":
-                return None
-            return cast(
-                tuple[dict[str, object], dict[str, object], dict[str, str]],
-                self._consume_root_rebind_attestation_locked(
-                    validate_only=True, _return_snapshot=True,
-                ),
-            )
-        except (BackupRestoreError, OSError, ValueError, TypeError, json.JSONDecodeError):
-            return None
-
     def _consume_root_rebind_attestation_locked(
         self,
         *,
         expected_backup_reference: str | None = None,
         validate_only: bool = False,
         _return_snapshot: bool = False,
+        historical_startup: bool = False,
     ) -> dict[str, int] | tuple[dict[str, object], dict[str, object], dict[str, str]]:
         attestation_bytes = _read_bytes(
             self.root_rebind_attestation_path,
@@ -2122,7 +2129,12 @@ class MigrationCoordinator:
             os.name != "posix" and old_identity == _legacy_root_identity(self.config_dir)
         ):
             raise BackupRestoreError("Root rebind attestation root identity is stale")
-        if new_identity != current_identity:
+        # A completed audit can travel with a copy. It never grants authority
+        # to rebind, finish an interrupted ceremony or restore on another root.
+        if historical_startup:
+            if not (validate_only and _return_snapshot and attestation["phase"] == "complete"):
+                raise BackupRestoreError("Root rebind attestation is incomplete")
+        elif new_identity != current_identity:
             if attestation.get("phase") == "complete":
                 raise BackupRestoreError(
                     "Root rebind refuses a later independent configuration-root replacement"
@@ -2156,7 +2168,10 @@ class MigrationCoordinator:
         manifest_bytes = _read_bytes(
             backup_dir / MANIFEST_NAME, self.config_dir, _MAX_JSON_BYTES, owner_only=True,
         )
-        if hashlib.sha256(manifest_bytes).hexdigest() != attestation.get("backup_manifest_sha256"):
+        if (
+            hashlib.sha256(manifest_bytes).hexdigest() != attestation.get("backup_manifest_sha256")
+            or json.loads(manifest_bytes) != manifest
+        ):
             raise BackupRestoreError("Root rebind attestation backup manifest changed")
 
         try:
@@ -2414,12 +2429,26 @@ class MigrationCoordinator:
             return self._completed_auth_binding(metadata, backup)
 
     def completed_claimed_auth_handover_version(self) -> str:
-        """Return the marker-bound version only after claimed lineage validation."""
-        decision = self.preflight()
-        if decision.state != MigrationState.COMPLETE or decision.completed_auth_phase != "claimed":
-            raise MigrationBlockedError(decision)
-        from web.auth_store import completed_migration_claimed_browser_handover_version
-        return completed_migration_claimed_browser_handover_version(self.config_dir)
+        """Return the version from the validated marker and administrator snapshot."""
+        return self.load_completed_claimed_auth(self.require_normal_startup()).effective_browser_handover_version(None)
+
+    def load_completed_claimed_auth(self, expected: MigrationDecision) -> ApiKeyStore:
+        """Bind runtime auth to the same receipt and validated administrator store."""
+        from web.auth_store import read_completed_migration_claimed_auth
+
+        with _root_transaction(self.config_dir, self._root_identity):
+            decision = self.preflight()
+            if (
+                not decision.allows_normal_startup
+                or decision.completed_auth_phase != "claimed"
+                or not decision.claimed_binding
+                or decision.claimed_binding != expected.claimed_binding
+            ):
+                raise MigrationBlockedError(decision)
+            store, version = read_completed_migration_claimed_auth(self.config_dir, dict(decision.claimed_binding))
+            _verify_transaction_root(self.config_dir, _capture_root_identity(self.config_dir))
+            store.bind_completed_migration_claimed_handover_version(version)
+            return store
 
     def legacy_web_port(self, default: int = 8800) -> int:
         """Read only the bounded legacy Web port needed by migration mode."""
@@ -2449,13 +2478,54 @@ class MigrationCoordinator:
                 return ()
         return tuple(lineage)
 
+    def _copied_claim_binding(
+        self, metadata: Mapping[str, object], backup_dir: Path, spec: MigrationSpec,
+    ) -> dict[str, str]:
+        """Validate a historical root only for read-only, claimed startup."""
+        from web.auth_store import completed_migration_claim_journal_exists
+
+        if (
+            completed_migration_claim_journal_exists(self.config_dir)
+            or os.path.lexists(self.lock_path)
+            or os.path.lexists(self.recovery_intent_path)
+            or os.path.lexists(self.config_dir / RESTORE_JOURNAL_NAME)
+        ):
+            raise BackupRestoreError("Copied migration has unfinished work")
+        for name in ("settings.cfg", "path_pairs.json", "controller.persist", "autoqueue.persist"):
+            try:
+                info = (self.config_dir / name).lstat()
+            except FileNotFoundError:
+                continue  # The current-schema validator determines which files are optional.
+            if (
+                not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or (os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o022))
+            ):
+                raise BackupRestoreError("Copied migration has unsafe current files")
+        if os.path.lexists(self.root_rebind_attestation_path):
+            audit = self._consume_root_rebind_attestation_locked(
+                validate_only=True, _return_snapshot=True, historical_startup=True,
+            )
+            if not isinstance(audit, tuple) or audit[0] != metadata:
+                raise BackupRestoreError("Copied migration audit changed")
+            return audit[2]
+
+        manifest = _validate_manifest(backup_dir, self.config_dir, spec, allow_root_identity_mismatch=True)
+        receipt_bytes = _read_bytes(self.metadata_path, self.config_dir, _MAX_JSON_BYTES, owner_only=True)
+        manifest_bytes = _read_bytes(backup_dir / MANIFEST_NAME, self.config_dir, _MAX_JSON_BYTES, owner_only=True)
+        if json.loads(receipt_bytes) != metadata or json.loads(manifest_bytes) != manifest:
+            raise BackupRestoreError("Copied migration inputs changed")
+        binding = self._completed_auth_binding(
+            metadata, backup_dir, receipt_bytes=receipt_bytes, manifest_bytes=manifest_bytes,
+        )
+        self._validate_rebind_receipt(
+            metadata, backup_dir, manifest, _capture_root_identity(self.config_dir),
+            require_claimed_auth=False, binding=binding,
+        )
+        return binding
+
     def _validate_completed_lineage(
         self,
         metadata: Mapping[str, object],
-        *,
-        allow_root_identity_mismatch: bool = False,
-        validated_manifest: Mapping[str, object] | None = None,
-        validated_binding: Mapping[str, str] | None = None,
     ) -> MigrationDecision:
         expected_specs = self._expected_completed_specs()
         try:
@@ -2499,41 +2569,33 @@ class MigrationCoordinator:
         )
         if not valid_receipt:
             return self._failure_decision(None, "Completed migration lineage is invalid", False)
+        copied = False
         try:
             backup_dir = self.config_dir / cast(str, expected_backup)
-            if validated_manifest is None:
-                manifest = _validate_manifest(
-                    backup_dir,
-                    self.config_dir,
-                    last_spec,
-                    allow_root_identity_mismatch=allow_root_identity_mismatch,
-                )
-            else:
-                manifest = validated_manifest
-                if (
-                    manifest.get("backup_id") != backup_dir.name
-                    or manifest.get("migration_id") != last_spec.migration_id
-                    or manifest.get("source_schema") != last_spec.source_schema
-                    or manifest.get("target_schema") != last_spec.target_schema
-                ):
-                    raise ValueError("Completed migration backup snapshot is invalid")
-            binding = (
-                dict(validated_binding)
-                if validated_binding is not None
-                else self._completed_auth_binding(metadata, backup_dir)
-            )
             from web.auth_store import (
                 completed_migration_claim_marker_exists,
                 recover_completed_migration_claim_journal,
             )
-            # A browser first-claim can be interrupted after durable auth
-            # writes.  Recover its journal before classifying preclaim/claimed.
-            recover_completed_migration_claim_journal(self.config_dir)
-            claimed = completed_migration_claim_marker_exists(self.config_dir)
+            try:
+                _validate_manifest(backup_dir, self.config_dir, last_spec)
+            except BackupRootMismatch:
+                # A released claimed copy can start, but cannot continue a
+                # transaction, adopt restore authority, or fall back to preclaim.
+                copied = True
+                binding = self._copied_claim_binding(metadata, backup_dir, last_spec)
+                claimed = True
+            else:
+                if os.path.lexists(self.root_rebind_attestation_path):
+                    raise BackupRestoreError("Unexpected root rebind attestation")
+                binding = self._completed_auth_binding(metadata, backup_dir)
+                # Interrupted first claims are recoverable only on the original root.
+                recover_completed_migration_claim_journal(self.config_dir)
+                claimed = completed_migration_claim_marker_exists(self.config_dir)
             if claimed:
                 if last_spec.validate_completed_claimed is None:
                     raise ValueError("Completed migration has an unsupported claimed auth phase")
                 last_spec.validate_completed_claimed(self.config_dir, binding)
+                _verify_transaction_root(self.config_dir, _capture_root_identity(self.config_dir))
                 phase = "claimed"
             else:
                 (last_spec.validate_completed or last_spec.validate)(self.config_dir)
@@ -2542,10 +2604,7 @@ class MigrationCoordinator:
             return self._failure_decision(
                 last_spec.migration_id,
                 "Completed migration validation failed: {}".format(type(exc).__name__),
-                not (
-                    isinstance(exc, BackupRestoreError)
-                    and str(exc) == "Migration backup belongs to a different configuration root"
-                ),
+                not copied,
             )
         if len(applied) < len(expected_specs):
             next_spec = expected_specs[len(applied)]
@@ -2558,6 +2617,7 @@ class MigrationCoordinator:
             target_schema=decision.target_schema, features=decision.features, error=decision.error,
             retryable=decision.retryable, completed_auth_phase=phase,
             normal_startup_released=metadata.get("normal_startup_released", True),
+            claimed_binding=tuple(binding.items()) if claimed else (),
         )
 
     def _completed_auth_binding(
