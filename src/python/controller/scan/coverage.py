@@ -10,6 +10,7 @@ from typing import Literal
 from common import Constants
 from system import SystemFile
 
+from ..local_library_inventory import count_regular_files
 from .authority import PairId, ScanSide, ScanToken
 
 
@@ -106,11 +107,13 @@ class PartialInventory:
     roots: dict[str, SystemFile]
     namespace: frozenset[str]
     started_at: datetime | None
+    readable_totals: tuple[int, int] | None = None
 
     @classmethod
     def admit(cls, pair: PairId, side: ScanSide, token: ScanToken,
               unreadable: TraversalGaps, files: list[SystemFile], namespace: frozenset[str],
-              previous: dict[str, SystemFile], protected: set[str], started_at: datetime | None = None) -> PartialInventory | None:
+              previous: dict[str, SystemFile], protected: set[str], started_at: datetime | None = None,
+              *, count_readable: bool = False) -> PartialInventory | None:
         paths = unreadable.paths(side)
         if not paths or () in paths or any(file.path_pair_id != pair for file in files):
             return None
@@ -118,8 +121,10 @@ class PartialInventory:
         for path in paths:
             index.add(path)
         roots: dict[str, SystemFile] = {}
+        unambiguous = not protected
         for file in files:
             if file.name in roots or file.name_lossy:
+                unambiguous = False
                 index.add((file.name,))
             roots[file.name] = file
         for name in protected:
@@ -133,7 +138,10 @@ class PartialInventory:
                 roots.pop(name, None)
             else:
                 roots[name] = row
-        return cls(pair, side, token, index, roots, namespace, started_at)
+        # Count this traversal, never the projected rows borrowed from a prior
+        # generation under denied paths. These totals convey no path authority.
+        totals = count_regular_files(files) if count_readable and side == "local" and unambiguous else None
+        return cls(pair, side, token, index, roots, namespace, started_at, totals)
 
     def observe(self, path: str) -> PathObservation | None:
         parts = tuple(path.split("/"))

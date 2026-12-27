@@ -14,6 +14,7 @@ from model import ModelFile
 
 from .scan.authority_state import ScanAuthorityState, scan_read
 from .scan.coverage import PartialInventory
+from .scan.intake import current_pair_scan_cohort
 from .build_route import BuildRoute
 from .bounded_render import OrdinaryLocalAdditionRender
 from .model_builder import ModelBuilder
@@ -166,6 +167,18 @@ def settle_sources(folders: FolderPublication, model_builder: ModelBuilder, scan
             local_root_source_adoption_succeeded = True
             if isinstance(owner, ScanAuthorityState):
                 owner.partial.update(surveys)
+                # The aggregate also carries standing failures for untouched
+                # peers. Only the exact admitted traversal can refresh counts.
+                local = scan_wave.drain.local
+                if local is not None and isinstance(local_accumulator, _ProgressiveScanAccumulator):
+                    for pair in local.local_access_denied_pairs:
+                        survey = owner.partial.get(("local", pair))
+                        if (survey is not None and survey.readable_totals is not None
+                                and survey is local_accumulator.partial_inventory(pair)
+                                and getattr(local, "_scan_failure_tokens_by_pair", {}).get(pair) == survey.token
+                                and current_pair_scan_cohort(controller._Controller__local_scan_process,
+                                                            pair, survey.token) is not None):
+                            model_builder.record_readable_local_inventory(pair, survey.readable_totals)
         if scan_wave.intake.progressive and local_root_source_adoption_succeeded:
             _record_selected_root_scan_join(
                 controller, scan_wave.drain.local, side="local",

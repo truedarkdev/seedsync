@@ -362,6 +362,85 @@ def test_mixed_folder_queue_through_private_copy(tmp_path, blocked, prepared):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("blocked, warning", [(".Trash", False), (".private", False), ("folder/denied", True)])
+def test_readable_inventory_skips_local_gaps_without_granting_absence(tmp_path, caplog, blocked, warning):
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        final = tmp_path / "final" / "one"
+        denied = final / blocked
+        denied.mkdir(parents=True)
+        (denied / "item").write_bytes(b"old")
+        (final / ".visible").write_bytes(b"ok")
+        (final / "folder").mkdir(exist_ok=True)
+        (final / "folder/readable").write_bytes(b"hello")
+        remote = tmp_path / "one" / "remote" / blocked
+        remote.mkdir(parents=True)
+        (remote / "item").write_bytes(b"old")
+        builder = controller._Controller__model_builder
+
+        def verify_library(count, size):
+            library = builder.local_library_inventory_snapshot()[1]["one"]
+            assert (library.state, library.file_count, library.size) == ("up_to_date", count, size)
+            assert controller.scans.reconciled("two")
+            assert not controller._Controller__lftp.queue.called
+
+        for _ in range(2):
+            caplog.clear()
+            with _denied(denied):
+                for _ in range(2):
+                    scan()
+                    verify_library(2, 7)
+                    assert not controller.scans.reconciled("one")
+                    assert controller.scans.observation("local", "one", blocked + "/item") is None
+                    assert controller.scans.observation("local", "one", "folder/readable").state == "present"
+                    assert controller.scans.observation("local", "one", "folder/absent").state == "absent"
+            messages = [row.getMessage() for row in caplog.records
+                        if row.levelno >= 30 and "scanner" in row.name.lower()]
+            assert messages == (["Permission denied while enumerating a scan directory"] if warning else [])
+            scan()
+            verify_library(3, 10)
+            assert controller.scans.reconciled("one")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("obstacle", ["namespace", "root", "io"])
+def test_incomplete_census_cannot_replace_verified_inventory(tmp_path, obstacle):
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        final = tmp_path / "final" / "one"
+        (final / "item").write_bytes(b"old")
+        (final / ".private").mkdir()
+        (final / "later").mkdir()
+        scan()
+        (final / "item").write_bytes(b"changed")
+        original = os.scandir
+        visits = 0
+
+        def blocked(path):
+            nonlocal visits
+            if not isinstance(path, int):
+                if Path(path) == final:
+                    visits += 1
+                    if obstacle == "root" or (obstacle == "namespace" and visits > 1):
+                        raise PermissionError(13, "access denied", path)
+                if Path(path) == final / ".private":
+                    raise PermissionError(13, "access denied", path)
+                if obstacle == "io" and Path(path) == final / "later":
+                    raise OSError(5, "I/O error", path)
+            return original(path)
+
+        with patch("os.scandir", side_effect=blocked):
+            scan()
+        builder = controller._Controller__model_builder
+        library = builder.local_library_inventory_snapshot()[1]["one"]
+        assert library.size == 3 and library.state != "up_to_date"
+        assert not controller.scans.reconciled("one")
+        assert controller.scans.reconciled("two")
+        assert controller.scans.observation("local", "one", "missing") is None
+        scan()
+        assert builder.local_library_inventory_snapshot()[1]["one"].size == 7
+        assert controller.scans.reconciled("one")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
 def test_access_reversal_preserves_only_display_and_rejects_late_generations(tmp_path):
     with _controller(tmp_path, tmp_path / "final") as (controller, scan):
         final = tmp_path / "final" / "one"
@@ -381,7 +460,8 @@ def test_access_reversal_preserves_only_display_and_rejects_late_generations(tmp
             scans = controller.scans
             key = ModelFile.build_file_id("ordinary", "one")
             builder = controller._Controller__model_builder
-            assert builder.local_library_inventory_snapshot()[1]["one"].state == "stale"
+            library = builder.local_library_inventory_snapshot()[1]["one"]
+            assert (library.state, library.file_count, library.size) == ("up_to_date", 1, 5)
             assert scans.reconciled("two") and not scans.reconciled("one")
             assert scans.observation("local", "one", ".Trash/item").state == "present"
             assert scans.observation("local", "one", ".Trash/missing").state == "absent"

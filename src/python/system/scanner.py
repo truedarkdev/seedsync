@@ -233,6 +233,8 @@ class SystemScanner:
         self.__staging = staging
         self.__lftp_temp_file_suffix: str | None = None
         self.__scan_had_errors = False
+        self.__warned_denial = False
+        self.__previous_denial = False
         self.__scan_root_errors: set[str] = set()
         self.__unreadable: set[tuple[str, ...]] = set()
         self.__active_root_name: str | None = None
@@ -319,11 +321,8 @@ class SystemScanner:
         Scan the path to generate list of system files
         :return:
         """
-        self.__scan_had_errors = False
-        self.__scan_root_errors.clear()
-        self.__unreadable.clear()
+        self.reset_scan_errors()
         self.__active_root_name = None
-        self.__first_scan_error = None
         if not os.path.exists(self.path_to_scan):
             raise SystemScannerError("Path does not exist: {}".format(self.path_to_scan))
         elif not os.path.isdir(self.path_to_scan):
@@ -337,6 +336,8 @@ class SystemScanner:
 
     def reset_scan_errors(self) -> None:
         self.__scan_had_errors = False
+        self.__previous_denial = self.__warned_denial
+        self.__warned_denial = False
         self.__scan_root_errors.clear()
         self.__unreadable.clear()
         self.__first_scan_error = None
@@ -539,7 +540,8 @@ class SystemScanner:
             except (OSError, AttributeError):
                 pass
         if entry.is_dir():
-            sub_children = self.__create_children(entry.path)
+            hidden = self.__hidden_final(raw_name, entry_stat)
+            sub_children = self.__create_children(entry.path, hidden=hidden)
             size = sum(sub_child.size for sub_child in sub_children)
             time_created = SystemScanner.__get_created_time(entry_stat)
             time_modified = datetime.fromtimestamp(entry_stat.st_mtime)
@@ -725,7 +727,11 @@ class SystemScanner:
         """Relative components for this traversal only. An empty path fences the entire scan."""
         return frozenset(self.__unreadable)
 
-    def __denied(self, path: str, error: PermissionError) -> None:
+    def __hidden_final(self, name: str, info: os.stat_result | None = None) -> bool:
+        return (self.__scan_role == "local" and not self.__staging and
+                (name.startswith(".") or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_HIDDEN)))
+
+    def __denied(self, path: str, error: PermissionError, *, hidden: bool = False) -> None:
         relative = os.path.relpath(path, self.path_to_scan)
         parts = () if relative == "." else tuple(relative.split(os.sep))
         if parts:
@@ -735,9 +741,13 @@ class SystemScanner:
                 parts = (*parts[:-1], last[:-len(suffix)])
             self.__scan_root_errors.add(parts[0])
         self.__unreadable.add(parts)
-        first_error = not self.__scan_had_errors
         self.__scan_had_errors = True
-        if first_error and _breadcrumb_effectively_enabled(
+        if self.__active_root_name is not None:
+            self.__scan_root_errors.add(self.__active_root_name)
+        if self.__warned_denial or hidden or (parts and self.__hidden_final(parts[-1])):
+            return
+        self.__warned_denial = True
+        if _breadcrumb_effectively_enabled(
                 self.__breadcrumb_trace, "scanner_process", "info"):
             error_number = error.errno
             self.__first_scan_error = (
@@ -745,32 +755,31 @@ class SystemScanner:
                 error_number if type(error_number) is int and 0 <= error_number <= 65535 else None,
                 self.__active_root_name if type(self.__active_root_name) is str else None,
             )
-        if self.__active_root_name is not None:
-            self.__scan_root_errors.add(self.__active_root_name)
-        if first_error:
+        # A persistent denial should not repeat at every Local polling tick.
+        if not (parts and self.__scan_role == "local" and self.__previous_denial):
             try:
                 logging.getLogger("SystemScanner").warning(
                     "Permission denied while enumerating a scan directory"
                 )
             except Exception:
                 pass
-            _record_scandir_permission_denied(
-                self.__breadcrumb_trace, self.__scan_role, error,
-            )
+        _record_scandir_permission_denied(self.__breadcrumb_trace, self.__scan_role, error)
 
-    def __entries(self, path: str) -> Iterator[os.DirEntry[str]]:
+    def __entries(self, path: str, *, hidden: bool) -> Iterator[os.DirEntry[str]]:
         try:
+            # Opening the directory is the access check. Permission errors
+            # skip it before descent without masking different I/O failures.
             with os.scandir(path) as entries:
                 yield from entries
         except PermissionError as error:
-            self.__denied(path, error)
+            self.__denied(path, error, hidden=hidden)
         except FileNotFoundError:
             return
 
-    def __create_children(self, path: str) -> List[SystemFile]:
+    def __create_children(self, path: str, *, hidden: bool = False) -> List[SystemFile]:
         children: list[SystemFile] = []
         possible_aliases: dict[str, SystemFile] = {}
-        for entry in self.__entries(path):
+        for entry in self.__entries(path, hidden=hidden):
             try:
                 if (entry.is_symlink() and entry.is_dir()) or self.__excluded(entry):
                     continue

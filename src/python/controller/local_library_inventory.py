@@ -86,8 +86,6 @@ class LocalLibraryInventory:
                 state = "stale"
             elif terminal_failure:
                 state = "stale" if existing is not None else "waiting_for_scan"
-            elif failed or scope in unknown:
-                state = "scanning"
             else:
                 state = "stale" if existing is not None and existing.state == "stale" else "scanning"
             updated[scope] = existing.with_state(state) if existing is not None else LocalInventory(None, None, state)
@@ -100,6 +98,9 @@ class LocalLibraryInventory:
                 count, size = count_regular_files(sources.get(scope, {}).values())
                 updated[scope] = LocalInventory(count, size, "up_to_date")
         self._replace(updated)
+
+    def publish_readable(self, scope: Scope, totals: tuple[int, int]) -> None:
+        self._replace({**self._snapshot[1], scope: LocalInventory(*totals, "up_to_date")})
 
     def add_regular_file(self, scope: Scope, size: int) -> None:
         current = self._snapshot[1][scope]

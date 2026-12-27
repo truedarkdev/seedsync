@@ -291,7 +291,7 @@ def _run_scanner_once(scanner: IScanner, output_queue: Optional[object],
             performance_diagnostics_generation=performance_diagnostics_generation,
         )
         if result.failed:
-            outcome = ("recoverable", result.error_message)
+            outcome = ("recoverable", None if result.only_local_skips else result.error_message)
         _record_scan_breadcrumb(scanner, breadcrumb_trace, flow_id, "scan_result_published", lambda: {
             "targeted": scan_target_path_pair_ids is not None,
             "final": bool(result.is_scan_final), "full": bool(result.is_full_snapshot),
@@ -755,7 +755,7 @@ class ScannerProcess:
         finally:
             self.__inline_scan_active.clear()
             self.__inline_scan_target_path_pair_ids = None
-        if result.failed:
+        if result.failed and not result.only_local_skips:
             error_message = result.error_message
             if error_message != self.__last_recoverable_error_message:
                 origin_fields = result.failure_origin

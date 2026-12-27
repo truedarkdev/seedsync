@@ -166,10 +166,15 @@ class MultiPathLocalScanner(IScanner):
                             failure_origin = None
                     except Exception:
                         failure_origin = None
-                    error_message = "Failed to scan local path for pair '{}': {}".format(
-                        scanner.path_pair_name, str(err)
-                    )
-                    self.logger.warning(error_message)
+                    if scanner.path_pair_id in err.partial and scanner.path_pair_id in err.local_access_denied_pairs:
+                        # The filesystem scanner already warned once, without
+                        # exposing the pair or path. Retain the gaps for safety.
+                        error_message = "Skipped unreadable local entries"
+                    else:
+                        error_message = "Failed to scan local path for pair '{}': {}".format(
+                            scanner.path_pair_name, str(err)
+                        )
+                        self.logger.warning(error_message)
                     if not err.recoverable:
                         raise err
                     if scanner.path_pair_id in err.partial:

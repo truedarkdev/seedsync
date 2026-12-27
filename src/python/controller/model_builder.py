@@ -399,6 +399,9 @@ class ModelBuilder:
     def record_local_inventory_completion(self, path_pair_ids: Set[Optional[str]]) -> None:
         self.__local_inventory.complete(path_pair_ids, self.__local_files_by_pair)
 
+    def record_readable_local_inventory(self, pair: str | None, totals: tuple[int, int]) -> None:
+        self.__local_inventory.publish_readable(pair, totals)
+
     def __record_local_inventory_after_pair_source_commit(
             self, path_pair_id: Optional[str], local_sources_changed: bool,
     ) -> None:

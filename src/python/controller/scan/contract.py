@@ -105,6 +105,12 @@ class ScannerResult:
     """
     Results of a system scan
     """
+    @property
+    def only_local_skips(self) -> bool:
+        """Localized gaps retain command fences but need no aggregate warning."""
+        return (bool(self.partial) and self.unknown_path_pair_ids == self.partial.keys()
+                and self.unknown_path_pair_ids <= self.local_access_denied_pairs)
+
     def __init__(self,
                  timestamp: datetime,
                  files: List[SystemFile],

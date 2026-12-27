@@ -1152,6 +1152,7 @@ class _ProgressiveScanAccumulator:
             survey = PartialInventory.admit(
                 pair_id, self.side, (self.__session_token, generation), traversal.gaps,
                 traversal.roots, traversal.namespace, previous, protected_root_names, event.scan_started_at,
+                count_readable=pair_id in event.local_access_denied_pairs,
             )
             if survey is not None:
                 scan.partial = survey
@@ -1526,7 +1527,9 @@ class _ProgressiveScanAccumulator:
                 self.__recoverable_incomplete_pairs.intersection(published_incomplete)
             ),
             terminal_failure_path_pair_ids=terminal_failure_path_pair_ids,
-            local_access_denied_pairs=self.__local_access_denied_pairs.intersection(published_incomplete),
+            # The command fence survives a retry. Do not report the preceding
+            # denial as a new inventory failure during the next traversal.
+            local_access_denied_pairs=self.__local_access_denied_pairs.intersection(failed_generations),
             error_message=drain.error_message,
             generation=drain.newest_generation,
             # The aggregate is the result consumed by ModelUpdater's
