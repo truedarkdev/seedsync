@@ -27,6 +27,7 @@ from migration import (
 )
 from migration.coordinator import _process_is_alive
 from migration.runtime_exclusion import RuntimeExclusion
+import migration.backup_restore as migration_restore
 import migration.coordinator as migration_coordinator
 from seedsync import Seedsync
 from web.auth_store import ApiKeyStore
@@ -681,7 +682,9 @@ class TestMigrationCoordinator(unittest.TestCase):
             self.assertEqual(MigrationState.COMPLETE, restarted.state)
             self.assertTrue(restarted.allows_normal_startup)
 
-    def _complete_migrated_browser_claim(self, root: Path) -> tuple[MigrationCoordinator, str]:
+    def _complete_migrated_browser_claim(
+        self, root: Path, *, generated_version: bool = False,
+    ) -> tuple[MigrationCoordinator, str]:
         MigrationFixture(root).write()
         coordinator = MigrationCoordinator(root)
         self.assertEqual(MigrationState.COMPLETE, coordinator.apply_confirmed().state)
@@ -689,12 +692,13 @@ class TestMigrationCoordinator(unittest.TestCase):
         binding = coordinator.completed_auth_transition_binding()
         store = ApiKeyStore(file_path=str(root / "api-keys.json"))
         store.bind_completed_migration_claim_transition(binding)
+        version = store.effective_browser_handover_version(None) if generated_version else "migration-claim-v1"
         self.assertIsNotNone(store.ensure_bootstrap_proof())
-        created = store.create_initial_admin_api_key_if_available("migration-claim-v1", "migration-admin")
+        created = store.create_initial_admin_api_key_if_available(version, "migration-admin")
         self.assertIsNotNone(created)
         assert created is not None
         store.create_remembered_browser_session_for_api_key(created["record"].id)
-        store.complete_completed_migration_claim_transition(created["record"].id, "migration-claim-v1")
+        store.complete_completed_migration_claim_transition(created["record"].id, version)
         os.chmod(root / "api-keys.json", 0o600)
         return coordinator, created["record"].id
 
@@ -1753,6 +1757,143 @@ class TestMigrationCoordinator(unittest.TestCase):
         (replacement / ".seedsync.runtime.lock").unlink(missing_ok=True)
         return replacement, backup.name, manifest_bytes
 
+    @unittest.skipUnless(os.name == "posix", "Independent POSIX configuration roots")
+    def test_copied_claimed_runtime_uses_original_admin_without_restore_authority(self) -> None:
+        root, backup_id, _ = self._claimed_replaced_root()
+        marker = json.loads((root / "migration-claimed-auth.json").read_bytes())
+        for restart in range(2):
+            with self.subTest(restart=restart):
+                coordinator = MigrationCoordinator(root)
+                before = self._tree_bytes(root)
+                self.assertTrue(coordinator.require_normal_startup().allows_normal_startup)
+                self.assertFalse(coordinator.retained_backup_ready())
+                self.assertFalse(coordinator.recovery_eligibility()["eligible"])
+                self.assertEqual(before, self._tree_bytes(root))
+                with self.assertRaises(BackupRestoreError):
+                    coordinator.restore_offline(backup_id)
+                argv = ["seedsync.py", "-c", str(root), "--html", str(root), "--scanfs", "scanfs", "--exit"]
+                with patch.object(sys, "argv", argv), patch("seedsync.signal.signal"), \
+                        patch.object(ApiKeyStore, "from_file", side_effect=AssertionError("unvalidated auth reload")):
+                    app = Seedsync()
+                    self.assertEqual("claimed", app.migration_decision.completed_auth_phase)
+                    self.assertIsNotNone(app.api_key_store.get_api_key(marker["initial_admin_key_id"]))
+                    self.assertEqual(marker["browser_handover_version"],
+                                     app.api_key_store.effective_browser_handover_version(None))
+                    with self.assertRaises(ServiceExit):
+                        app.run()
+                for name, payload in before.items():
+                    if name.startswith("migration-") or name == "api-keys.json":
+                        self.assertEqual(payload, (root / name).read_bytes())
+                self.assertFalse((root / ".migration-root-rebind.json").exists())
+
+    def test_missing_receipt_with_migration_evidence_blocks_current_startup(self) -> None:
+        self._complete_migrated_browser_claim(self.root)
+        (self.root / "migration-state.json").unlink()
+        for name in ("migration-claimed-auth.json", "migration-backups"):
+            with self.subTest(evidence=name):
+                before = self._tree_bytes(self.root)
+                argv = ["seedsync.py", "-c", str(self.root), "--html", str(self.root), "--scanfs", "scanfs", "--exit"]
+                with patch.object(sys, "argv", argv):
+                    app = Seedsync()
+                self.assertEqual(MigrationState.FAILED, app.migration_decision.state)
+                self.assertFalse(hasattr(app, "api_key_store"))
+                self.assertEqual(before, self._tree_bytes(self.root))
+                if name == "migration-claimed-auth.json":
+                    (self.root / name).unlink()
+
+    def test_store_only_migration_claim_blocks_startup_without_receipt(self) -> None:
+        root = self.root / "source"
+        coordinator, _ = self._complete_migrated_browser_claim(root, generated_version=True)
+        self.assertEqual("claimed", coordinator.require_normal_startup().completed_auth_phase)
+        for name in ("migration-state.json", "migration-backups", "migration-claimed-auth.json",
+                     "api-keys.history.jsonl"):
+            (root / name).rename(self.root / name)
+        before = self._tree_bytes(root)
+        self.assertEqual(MigrationState.FAILED, MigrationCoordinator(root).preflight().state)
+        self.assertEqual(before, self._tree_bytes(root))
+        store_path = root / "api-keys.json"
+        if os.name == "posix":
+            alias = self.root / "linked-store"
+            os.link(store_path, alias)
+            with self.subTest(control="hardlink"):
+                self.assertEqual(MigrationState.FAILED, MigrationCoordinator(root).preflight().state)
+            alias.unlink()
+            store_path.chmod(0o660)
+            with self.subTest(control="group writable"):
+                self.assertEqual(MigrationState.FAILED, MigrationCoordinator(root).preflight().state)
+            store_path.chmod(0o600)
+        payload = json.loads(store_path.read_bytes())
+        payload["browser_handover_claimed_version"] = "ordinary-recovery"
+        # Ordinary stores may exceed the smaller completed-claim read limit.
+        store_path.write_text(json.dumps(payload) + " " * 65536, encoding="utf-8")
+        self.assertEqual(MigrationState.NOT_REQUIRED, MigrationCoordinator(root).preflight().state)
+        if os.name == "posix":
+            for mode in (0o660, 0o664):
+                with self.subTest(ordinary_mode=mode):
+                    store_path.chmod(mode)
+                    self.assertEqual(MigrationState.NOT_REQUIRED, MigrationCoordinator(root).preflight().state)
+                    self.assertEqual(mode, stat.S_IMODE(store_path.stat().st_mode))
+            store_path.chmod(0o600)
+        store_path.write_text("{", encoding="utf-8")
+        self.assertEqual(MigrationState.NOT_REQUIRED, MigrationCoordinator(root).preflight().state)
+
+    @unittest.skipUnless(os.name == "posix", "Independent POSIX configuration roots")
+    def test_copy_during_restore_cannot_start_or_resume_another_roots_transaction(self) -> None:
+        source, target = self.root / "source", self.root / "target"
+        coordinator, _ = self._complete_migrated_browser_claim(source)
+        backup_id = self._recorded_backup(source).name
+        walk = migration_restore._walk_current_paths_anchored
+
+        def observe(root):
+            if (source / ".migration-restore.json").is_file() and not target.exists():
+                self.assertTrue((source / ".migration.lock").is_file())
+                shutil.copytree(source, target, symlinks=True)
+            return walk(root)
+
+        with patch.object(migration_restore, "_walk_current_paths_anchored", side_effect=observe):
+            coordinator.restore_offline(backup_id)
+        self.assertEqual(MigrationState.REQUIRED, MigrationCoordinator(source).preflight().state)
+        self.assertTrue((target / ".migration-restore.json").is_file())
+        before = self._tree_bytes(target)
+        decision = MigrationCoordinator(target).preflight()
+        self.assertEqual(MigrationState.FAILED, decision.state)
+        self.assertFalse(decision.retryable)
+        self.assertEqual(before, self._tree_bytes(target))
+
+    @unittest.skipUnless(os.name == "posix", "Independent POSIX configuration roots")
+    def test_copied_claim_rejects_foreign_auth_unsafe_controls_and_unfinished_work(self) -> None:
+        source, other = self.root / "source", self.root / "foreign"
+        self._complete_migrated_browser_claim(source)
+        self._complete_migrated_browser_claim(other)
+        for case in ("foreign", "hardlink", "symlink", "receipt-mode", "backup", "preclaim", "audit",
+                     ".migration-claim-auth.journal.json", ".migration.lock", ".migration-recovery-intent.json",
+                     ".migration-restore.json"):
+            with self.subTest(case=case):
+                root = shutil.copytree(source, self.root / ("copy-" + case))
+                if case == "foreign":
+                    shutil.copy2(other / "api-keys.json", root / "api-keys.json")
+                elif case == "hardlink":
+                    os.link(root / "settings.cfg", root / "other-name")
+                elif case == "symlink":
+                    (root / "path_pairs.json").unlink()
+                    (root / "path_pairs.json").symlink_to(source / "path_pairs.json")
+                elif case == "receipt-mode":
+                    (root / "migration-state.json").chmod(0o644)
+                elif case == "backup":
+                    (self._recorded_backup(root) / "data/settings.cfg").write_bytes(b"changed")
+                elif case == "preclaim":
+                    for name in ("migration-claimed-auth.json", "api-keys.json", "api-keys.history.jsonl"):
+                        (root / name).unlink()
+                elif case == "audit":
+                    (root / ".migration-root-rebind.json").write_bytes(b"{}")
+                else:
+                    (root / case).write_bytes(b"{}")
+                before = self._tree_bytes(root)
+                decision = MigrationCoordinator(root).preflight()
+                self.assertEqual(MigrationState.FAILED, decision.state)
+                self.assertFalse(decision.retryable)
+                self.assertEqual(before, self._tree_bytes(root))
+
     @unittest.skipUnless(os.name == "nt", "Windows root identity normalization regression")
     def test_windows_root_rebind_rejects_same_root_identity(self) -> None:
         coordinator, _ = self._complete_migrated_browser_claim(self.root)
@@ -1800,8 +1941,8 @@ class TestMigrationCoordinator(unittest.TestCase):
             if name not in {".migration-root-rebind.json", ".seedsync.runtime.lock"}
         }
         decision = MigrationCoordinator(replacement).preflight()
-        self.assertEqual(MigrationState.FAILED, decision.state)
-        self.assertFalse(decision.retryable)
+        self.assertTrue(decision.allows_normal_startup)
+        self.assertEqual("claimed", decision.completed_auth_phase)
 
         with self.assertRaises(ValueError):
             coordinator.rebind_offline(
@@ -1881,9 +2022,10 @@ class TestMigrationCoordinator(unittest.TestCase):
         (later_root / ".seedsync.runtime.lock").unlink(missing_ok=True)
         before = self._tree_bytes(later_root)
         decision = MigrationCoordinator(later_root).preflight()
-        self.assertEqual(MigrationState.FAILED, decision.state)
-        self.assertFalse(decision.retryable)
+        self.assertTrue(decision.allows_normal_startup)
+        self.assertEqual("claimed", decision.completed_auth_phase)
         self.assertEqual(before, self._tree_bytes(later_root))
+        self.assertFalse(MigrationCoordinator(later_root).recovery_eligibility()["eligible"])
 
     @unittest.skipUnless(os.name == "posix", "Root-rebind final snapshot exercise requires POSIX identity semantics")
     def test_root_rebind_final_revalidation_rejects_mutation_before_completion(self) -> None:
