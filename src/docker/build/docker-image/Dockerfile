@@ -158,16 +158,8 @@ RUN mkdir /config && \
     chmod 700 /home/seedsync/.ssh && \
     chmod 600 /home/seedsync/.ssh/config
 
-# Switch to non-root user
-USER seedsync
-
-# First time config setup and replacement
-# Seed the default config during image build; runtime bootstrap uses the same tracked code path.
-RUN /scripts/entrypoint.sh --bootstrap-default-config \
-    && rm -rf -- /tmp/seedsync-bootstrap
-
-# Switch back to root so the runtime entrypoint can validate IDs, fix ownership,
-# and drop privileges with setpriv before launching the app.
+# Keep /config empty in every image layer. The entrypoint prepares the mounted
+# directory as root, then generates defaults after dropping privileges.
 USER root
 
 ENTRYPOINT [ "/scripts/entrypoint.sh" ]
