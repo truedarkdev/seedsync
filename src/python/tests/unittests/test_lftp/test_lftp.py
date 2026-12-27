@@ -3901,10 +3901,12 @@ for command in sys.stdin:
         self.assertNotIn("ARG SEEDSYNC_DEBUG_AUTHORITY_TIMEOUT_SECS", final_stage)
         self.assertNotIn("ENV INCOMING_RECOVERY_EXPERIMENTAL_AUTHORITY_TIMEOUT_SECS", final_stage)
         self.assertIn('VOLUME [ "/config", "/downloads" ]', contents)
-        self.assertIn("RUN /scripts/entrypoint.sh --bootstrap-default-config", contents)
+        self.assertNotIn("--bootstrap-default-config", contents)
+        self.assertIn('ENTRYPOINT [ "/scripts/entrypoint.sh" ]', final_stage)
         self.assertIn("        tini \\", contents)
         self.assertIn(
-            'exec setpriv --reuid="$USER_ID" --regid="$GROUP_ID" --clear-groups -- tini -g -- bash -lc',
+            'exec setpriv --reuid="$USER_ID" --regid="$GROUP_ID" --clear-groups -- tini -g -- bash -lc '
+            "'set -euo pipefail; bootstrap_default_config; exec \"$@\"'",
             entrypoint_contents,
         )
         self.assertNotIn("setup_default_config.sh", contents)
