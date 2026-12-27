@@ -489,7 +489,7 @@ class SystemScanner:
             pass
         return None
 
-    def __create_system_file(self, entry: _ScanEntry) -> SystemFile:
+    def __create_system_file(self, entry: _ScanEntry, *, hidden_parent: bool = False) -> SystemFile:
         """
         Creates a system file from a DirEntry.
 
@@ -540,7 +540,7 @@ class SystemScanner:
             except (OSError, AttributeError):
                 pass
         if entry.is_dir():
-            hidden = self.__hidden_final(raw_name, entry_stat)
+            hidden = hidden_parent or self.__hidden_final(raw_name, entry_stat)
             sub_children = self.__create_children(entry.path, hidden=hidden)
             size = sum(sub_child.size for sub_child in sub_children)
             time_created = SystemScanner.__get_created_time(entry_stat)
@@ -783,9 +783,12 @@ class SystemScanner:
             try:
                 if (entry.is_symlink() and entry.is_dir()) or self.__excluded(entry):
                     continue
-                sys_file = self.__create_system_file(entry)
+                # Hidden ancestry affects diagnostics only. Keep enumerating
+                # readable children and record every inaccessible path.
+                sys_file = (self.__create_system_file(entry, hidden_parent=True) if hidden
+                            else self.__create_system_file(entry))
             except PermissionError as error:
-                self.__denied(entry.path, error)
+                self.__denied(entry.path, error, hidden=hidden)
                 continue
             except FileNotFoundError:
                 continue

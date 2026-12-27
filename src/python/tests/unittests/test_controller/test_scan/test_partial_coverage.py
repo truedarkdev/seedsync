@@ -362,7 +362,9 @@ def test_mixed_folder_queue_through_private_copy(tmp_path, blocked, prepared):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
-@pytest.mark.parametrize("blocked, warning", [(".Trash", False), (".private", False), ("folder/denied", True)])
+@pytest.mark.parametrize("blocked, warning", [
+    (".Trash", False), (".private", False), (".private/denied", False), ("folder/denied", True),
+])
 def test_readable_inventory_skips_local_gaps_without_granting_absence(tmp_path, caplog, blocked, warning):
     with _controller(tmp_path, tmp_path / "final") as (controller, scan):
         final = tmp_path / "final" / "one"
@@ -399,6 +401,29 @@ def test_readable_inventory_skips_local_gaps_without_granting_absence(tmp_path, 
             scan()
             verify_library(3, 10)
             assert controller.scans.reconciled("one")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+def test_hidden_descendant_does_not_consume_the_ordinary_denial_warning(tmp_path, caplog):
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        final = tmp_path / "final" / "one"
+        hidden = final / ".private" / "readable"
+        hidden.mkdir(parents=True)
+        (hidden / "keep").write_bytes(b"keep")
+        with _denied(hidden / "denied"):
+            scan()
+            assert controller.scans.observation("local", "one", ".private/readable/denied") is None
+            assert controller.scans.observation("local", "one", ".private/readable/keep").state == "present"
+            assert not [r for r in caplog.records if r.name == "SystemScanner"]
+            with _denied(final / "ordinary"):
+                scan()
+                assert controller.scans.observation("local", "one", "ordinary") is None
+                warnings = [r for r in caplog.records if r.name == "SystemScanner" and r.levelno >= 30]
+                assert len(warnings) == 1
+                assert warnings[0].getMessage() == "Permission denied while enumerating a scan directory"
+                assert not controller.scans.reconciled("one")
+                library = controller._Controller__model_builder.local_library_inventory_snapshot()[1]["one"]
+                assert (library.file_count, library.size, library.state) == (1, 4, "up_to_date")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
