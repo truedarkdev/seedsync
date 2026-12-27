@@ -44,6 +44,8 @@ EXPOSE 22
 # src needs to be mounted on /src/
 WORKDIR /src/
 ENV PYTHONPATH=/src
+# Let spawned workers reuse bytecode while the source mount stays read-only.
+ENV PYTHONPYCACHEPREFIX=/tmp/python-cache
 
 ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["pytest", "-v"]
