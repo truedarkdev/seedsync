@@ -18,13 +18,23 @@ python_bin="${SEEDSYNC_PYTHON_BIN:-python3}"
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 verify_data_roots() {
-    local image_id="$1"
+    local image_id="$1" platform="${2:-}" container_id="${3:-}" archive_id="$1"
+    local -a save_args=(image save)
     [[ "${image_id}" =~ ^sha256:[0-9a-f]{64}$ ]] || die "expected an immutable sha256 image ID"
     command -v "${docker_bin}" >/dev/null 2>&1 || die "Docker CLI not found: ${docker_bin}"
     command -v "${python_bin}" >/dev/null 2>&1 || die "Python CLI not found: ${python_bin}"
-    "${docker_bin}" image save "${image_id}" |
-        "${python_bin}" "${script_dir}/verify_image_data_roots.py" "${image_id}"
-    echo "runtime image data gate passed for ${image_id}"
+    if [[ -n "${platform}" ]]; then
+        # Save by the local image ID, which can be a partially pulled index.
+        # The filtered archive contains the container's selected manifest
+        # instead of that index. Classic stores identify it by config ID.
+        save_args+=(--platform "${platform}")
+        archive_id="$("${docker_bin}" container inspect --format \
+            '{{if .ImageManifestDescriptor}}{{.ImageManifestDescriptor.Digest}}{{else}}{{.Image}}{{end}}' "${container_id}")"
+        [[ "${archive_id}" =~ ^sha256:[0-9a-f]{64}$ ]] || die "expected an immutable saved image ID"
+    fi
+    "${docker_bin}" "${save_args[@]}" "${image_id}" |
+        "${python_bin}" "${script_dir}/verify_image_data_roots.py" "${archive_id}"
+    echo "runtime image data gate passed for ${archive_id}"
 }
 
 if [[ "${1:-}" == "--local-data-roots" ]]; then
@@ -82,7 +92,7 @@ created_id="$("${docker_bin}" "${create_args[@]}")"
 [[ "${created_id}" =~ ^[0-9a-f]{64}$ ]] || die "Docker did not return a valid container id"
 container_id="${created_id}"
 image_id="$("${docker_bin}" container inspect --format '{{.Image}}' "${container_id}")"
-verify_data_roots "${image_id}"
+verify_data_roots "${image_id}" "${platform}" "${container_id}"
 
 rootfs_tar="${workdir}/rootfs.tar"
 "${docker_bin}" export --output "${rootfs_tar}" "${container_id}" >/dev/null
