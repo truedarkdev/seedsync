@@ -1,3 +1,29 @@
+seedsync (1.0.0) stable; urgency=low
+
+  * Reduce delays in Queue and progress updates while SeedSync scans or
+    moves files in other folders within the same Path Pair
+  * Fix Dashboard progress that could stall, go backwards or briefly show
+    Stopped while a download was still running
+  * Preserve verified progress when resuming a stopped folder or restarting
+    SeedSync partway through a multi-segment download
+  * Count each file once as it moves from staging to Final and show
+    Moving files while the last file in a folder is being copied
+  * Recheck for conflicts when queuing a file during a scan and protect
+    active transfers and replacement files from Delete Local
+  * Keep readable files in the library totals when a local scan encounters
+    a permission error
+  * Explain how to retry a download when the remote account lacks read
+    access to the source files
+  * Fix ZIP verification failures caused by missing tools in Docker and
+    Debian installations
+  * Allow a complete copy of a migrated configuration to start after
+    verifying its migration records, backup and administrator account
+  * Store browser session verifiers in place of reusable cookies in the
+    active store and its regular backups. Existing sessions survive the
+    upgrade. A downgrade requires signing in again
+
+ -- Johan Rosén <johan.rosen.91@gmail.com>  Mon, 28 Dec 2026 00:08:02 +0100
+
 seedsync (0.9.6) stable; urgency=low
 
   * Show authorized final moves as Moving files while they run, then retain the
