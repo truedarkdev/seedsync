@@ -366,6 +366,42 @@ def test_child_activity_changes_only_the_parent_label_and_never_grants_stop():
     assert root.state == ModelFile.State.DEFAULT
 
 
+@pytest.mark.parametrize("remote", [source(), item_folder()], ids=["file", "folder"])
+def test_remote_only_rows_start_at_zero_without_creating_transfer_counters(remote):
+    builder = ModelBuilder()
+    builder.set_remote_files([remote])
+    root = builder.build_model().get_file(ModelFile.build_file_id("item", "one"))
+    row = model_file_record(root)
+    assert row["remote_has_transferable_content"] and not row["local_present"]
+    assert row["transferred_size"] is row["download_progress"] is None
+    view = row["view"]
+    assert view["visible_status"] == "default"
+    assert (view["transferred"], view["total"], view["percent"]) == (0, 1000, 0)
+    assert view["actions"] == ["queue", "delete_remote"]
+
+
+def test_remote_only_zero_does_not_replace_missing_or_retained_progress():
+    root = ModelFile("folder", True)
+    root.remote_size = 1000
+    for state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING):
+        root.state = state
+        view = model_file_record(root)["view"]
+        assert view["transferred"] is view["percent"] is None
+    root.state = ModelFile.State.DEFAULT
+    root.current_child_active = True
+    view = model_file_record(root)["view"]
+    assert view["visible_status"] == "downloading"
+    assert view["transferred"] is view["percent"] is None
+    root.current_child_active = False
+    root.explicitly_stopped = True
+    view = model_file_record(root)["view"]
+    assert view["visible_status"] == "stopped"
+    assert view["transferred"] is view["percent"] is None
+    root.transferred_size = 300
+    view = model_file_record(root)["view"]
+    assert (view["visible_status"], view["transferred"], view["percent"]) == ("stopped", 300, 30)
+
+
 def test_unknown_active_bytes_do_not_use_local_apparent_length():
     root = ModelFile("item", False)
     root.state = ModelFile.State.DOWNLOADING
