@@ -2061,6 +2061,77 @@ class TestControllerMultiPath(unittest.TestCase):
     def test_auto_queue_reaches_final_during_a_same_pair_mirror(self):
         self._exercise_independent_folder_completion(same_pair=True, automatic=True)
 
+    def test_auto_queue_addition_to_completed_folder_waits_for_one_busy_slot(self):
+        from controller import AutoQueue, AutoQueuePattern
+
+        pair = self.movies_pair_id
+        remote = Path(self.remote_movies, "album")
+        final = Path(self.local_movies, "album")
+        remote.mkdir()
+        (remote / "first.bin").write_bytes(b"first" * 1024)
+        self._allow_group_access(self.remote_movies)
+        target = ModelFile.build_file_id("album", pair)
+        peer = ModelFile.build_file_id("busy.bin", pair)
+        held = ModelFile.build_file_id("held.bin", pair)
+        self.controller_persist.stopped_file_names.add(held)
+        self.context.path_pair_manager.get_pair_by_id(pair).auto_queue = True
+        self.context.config.lftp.num_max_parallel_downloads = 1
+        self.context.config.lftp.num_max_connections_per_dir_file = 1
+        self.context.config.lftp.rate_limit = 512 * 1024
+        self._start_controller()
+        owner = self.controller
+        patterns = AutoQueuePersist()
+        for name in ("album", "busy.bin", "held.bin"):
+            patterns.add_pattern(AutoQueuePattern(pattern=name))
+        automatic = AutoQueue(self.context, patterns, owner)
+        stage = Path(owner._placement_paths.stage(pair))
+
+        def wait(predicate, message):
+            def tick():
+                automatic.process()
+                return predicate()
+            self._process_until(tick, message)
+
+        def publish(path, payload):
+            incoming = Path(self.work_dir, path.name)
+            incoming.write_bytes(payload)
+            incoming.rename(path)
+
+        def completed(leaf):
+            return (final / leaf).is_file() and target not in owner._pending_completions and any(
+                row.file_id == target and row.state == ModelFile.State.DOWNLOADED
+                for row in owner.get_model_files())
+
+        def jobs():
+            # A queued model overlay alone does not establish backend admission.
+            return {row.file_id: row.state for row in owner._lftp_status.rows or ()}
+
+        backend = owner._Controller__lftp
+        with patch.object(backend, "queue", wraps=backend.queue) as sent:
+            wait(lambda: completed("first.bin"), "Initial automatic mirror did not reach Final")
+            retained = (final / "first.bin").stat()
+            publish(Path(self.remote_movies, "busy.bin"), b"b" * (3 * 1024 * 1024))
+            wait(lambda: jobs().get(peer) == LftpJobStatus.State.RUNNING, "Independent job did not occupy the slot")
+            publish(remote / "second.bin", b"s" * (1024 * 1024))
+            publish(Path(self.remote_movies, "held.bin"), b"stopped")
+            wait(lambda: jobs().get(peer) == LftpJobStatus.State.RUNNING and
+                 jobs().get(target) == LftpJobStatus.State.QUEUED, "Folder did not join the backend queue")
+            self.assertFalse((final / "second.bin").exists())
+            wait(lambda: jobs().get(target) == LftpJobStatus.State.RUNNING, "Queued mirror never ran")
+            wait(lambda: completed("second.bin"), "New child did not reach Final")
+            self.assertTrue(any(row.file_id == held and row.remote_present for row in owner.get_model_files()))
+            self.assertEqual(["album", "busy.bin", "album"], [call.args[0] for call in sent.call_args_list])
+
+        self.assertTrue(os.path.samestat(retained, (final / "first.bin").stat()))
+        for leaf in ("first.bin", "second.bin"):
+            self.assertEqual((remote / leaf).read_bytes(), (final / leaf).read_bytes())
+            self.assertFalse((stage / "album" / leaf).exists())
+        self.assertEqual(Path(self.remote_movies, "busy.bin").read_bytes(),
+                         Path(self.local_movies, "busy.bin").read_bytes())
+        self.assertIn(held, self.controller_persist.stopped_file_names)
+        self.assertFalse((stage / "held.bin").exists())
+        self.assertFalse(Path(self.local_movies, "held.bin").exists())
+
     def test_deferred_folder_retries_during_a_same_pair_mirror(self):
         self._exercise_independent_folder_completion(same_pair=True, defer_once=True)
 

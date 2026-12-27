@@ -757,7 +757,7 @@ class TestMigrationCoordinator(unittest.TestCase):
 
         payload = json.loads(store_path.read_text(encoding="utf-8"))
         payload["browser_handover_claimed_version"] = "recovery-v1"
-        payload["ui_sessions"] = []
+        payload["ui_session_verifiers"] = []
         payload["api_keys"] = [
             record for record in payload["api_keys"] if record.get("id") != recovery["record"].id
         ]
