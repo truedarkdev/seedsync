@@ -86,6 +86,10 @@ class LocalLibraryInventory:
                 state = "stale"
             elif terminal_failure:
                 state = "stale" if existing is not None else "waiting_for_scan"
+            elif failed and scope in recoverable:
+                # A new recoverable result owns a retry. Mere progress during
+                # a retry must not clear an outstanding access failure.
+                state = "scanning"
             else:
                 state = "stale" if existing is not None and existing.state == "stale" else "scanning"
             updated[scope] = existing.with_state(state) if existing is not None else LocalInventory(None, None, state)

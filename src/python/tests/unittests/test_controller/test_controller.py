@@ -24664,7 +24664,13 @@ class TestController(unittest.TestCase):
                 frozenset({blocked_pair_id}), builder.unknown_local_path_pair_ids_snapshot(),
             )
             _, remote_only_inventory = builder.local_library_inventory_snapshot()
-            self.assertEqual("stale", remote_only_inventory[blocked_pair_id].state)
+            # Only a child is inaccessible. The configured root was enumerated,
+            # so the readable inventory is empty, without proving path absence.
+            blocked_library = remote_only_inventory[blocked_pair_id]
+            self.assertEqual((0, 0, "up_to_date"), (
+                blocked_library.file_count, blocked_library.size, blocked_library.state,
+            ))
+            self.assertIsNone(controller.scans.observation("local", blocked_pair_id, "unreadable-root/sibling.bin"))
 
             authority_tokens = controller.scan_authority.tokens
             standing_local_token = authority_tokens["local"][healthy_pair_id]
@@ -24751,7 +24757,7 @@ class TestController(unittest.TestCase):
             self.assertEqual(remote_process.session_token, remote_session)
             self.assertGreater(remote_generation, failed_remote_generation)
             _, empty_remote_inventory = builder.local_library_inventory_snapshot()
-            self.assertEqual("stale", empty_remote_inventory[blocked_pair_id].state)
+            self.assertEqual(blocked_library, empty_remote_inventory[blocked_pair_id])
             self.assertEqual({"file_count": 3, "size": 22, "state": "up_to_date"}, {
                 "file_count": empty_remote_inventory[healthy_pair_id].file_count,
                 "size": empty_remote_inventory[healthy_pair_id].size,
@@ -24774,14 +24780,14 @@ class TestController(unittest.TestCase):
             self.assertEqual(22, healthy_summary["local_library_size"], first_healthy_authority)
             self.assertEqual("up_to_date", healthy_summary["local_library_state"], first_healthy_authority)
             blocked_inventory = first_healthy_authority["library_inventory"][blocked_pair_id]
-            self.assertEqual({"file_count": None, "size": None, "state": "stale"}, blocked_inventory)
+            self.assertEqual({"file_count": 0, "size": 0, "state": "up_to_date"}, blocked_inventory)
             blocked_summary = first_healthy_authority["summary"][blocked_pair_id]
             self.assertEqual(1, blocked_summary["root_count"], first_healthy_authority)
             self.assertEqual(6, blocked_summary["remote_size"], first_healthy_authority)
             self.assertTrue(blocked_summary["reconciled_remote"], first_healthy_authority)
-            self.assertIsNone(blocked_summary["local_library_file_count"], first_healthy_authority)
-            self.assertIsNone(blocked_summary["local_library_size"], first_healthy_authority)
-            self.assertEqual("stale", blocked_summary["local_library_state"], first_healthy_authority)
+            self.assertEqual(0, blocked_summary["local_library_file_count"], first_healthy_authority)
+            self.assertEqual(0, blocked_summary["local_library_size"], first_healthy_authority)
+            self.assertEqual("up_to_date", blocked_summary["local_library_state"], first_healthy_authority)
             self.assertEqual((), builder.get_trusted_final_leaf_paths(staging_id))
 
             # A later complete local full snapshot removes an absent root from
@@ -24843,6 +24849,12 @@ class TestController(unittest.TestCase):
             selected_staging_root = controller._Controller__model.get_file(staging_id)
             self.assertIsNotNone(selected_staging_root)
             self.assertTrue(controller.scans.has_proof(selected_staging_root))
+            # Count only the readable Stage leaf while retaining the previously
+            # verified Final row behind the per-path access fence.
+            readable = builder.local_library_inventory_snapshot()[1][healthy_pair_id]
+            self.assertEqual((1, 7, "up_to_date"), (readable.file_count, readable.size, readable.state))
+            self.assertIsNone(controller.scans.observation("local", healthy_pair_id, "complete-root/complete.bin"))
+            survey = controller.scan_authority.partial["local", healthy_pair_id]
             accepted_staging_proof = local_process.root_scan_authority_snapshot(healthy_pair_id)
             accepted_staging_source = controller._Controller__progressive_local_scan_state.\
                 current_root_scan_source_with_proof(healthy_pair_id, "stage-root")
@@ -24876,11 +24888,10 @@ class TestController(unittest.TestCase):
             self.assertFalse(retained_summary["scan_authority"]["full"])
             self.assertEqual(0, retained_summary["scan_authority"]["effective_local_reconciliation_after_count"])
             _, retained_inventory = builder.local_library_inventory_snapshot()
-            self.assertEqual((2, 15, "stale"), (
-                retained_inventory[healthy_pair_id].file_count,
-                retained_inventory[healthy_pair_id].size,
-                retained_inventory[healthy_pair_id].state,
-            ))
+            self.assertEqual(readable, retained_inventory[healthy_pair_id])
+            self.assertIs(survey, controller.scan_authority.partial["local", healthy_pair_id])
+            self.assertIsNone(controller.scans.observation("local", healthy_pair_id, "complete-root/complete.bin"))
+            self.assertEqual(8, controller._Controller__model.get_file(healthy_id).local_size)
 
             # A later accepted empty full snapshot replaces the retained local
             # bucket and completes its zero-leaf inventory without clearing
