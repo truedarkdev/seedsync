@@ -7,11 +7,12 @@ import sys
 import threading
 import time
 import multiprocessing
+import queue
 from logging.handlers import QueueHandler
 
 from testfixtures import LogCapture
 import pytest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from common import MultiprocessingLogger
 
@@ -145,6 +146,44 @@ class TestMultiprocessingLogger(unittest.TestCase):
                         producer.kill()
                         producer.join(timeout=0.5)
         self.assertEqual(producer.exitcode, 0)
+
+    def test_stop_limits_an_already_busy_drain(self):
+        for seconds_per_record, expected in ((0.5, 2), (0.0, 10000)):
+            with self.subTest(seconds_per_record=seconds_per_record):
+                mp_logger = MultiprocessingLogger(self.logger)
+                # Keep the listener's nonblocking reads continuously ready, with
+                # one record beyond the budget so a missed limit fails promptly.
+                backlog = queue.SimpleQueue()
+                record = self.logger.makeRecord("busy", logging.INFO, "", 0, "record", (), None)
+                for _ in range(expected + 2):
+                    backlog.put(record)
+
+                entered = threading.Event()
+                handled = 0
+
+                def on_record(record):
+                    nonlocal handled
+                    handled += 1
+                    if handled == 1:
+                        entered.set()
+                        self.assertTrue(mp_logger._MultiprocessingLogger__listener_shutdown.wait(timeout=2))
+                    return False
+
+                records = mp_logger.logger.getChild("busy")
+                records.addFilter(on_record)
+                try:
+                    with patch.object(mp_logger.queue, "get", backlog.get), \
+                            patch("common.multiprocessing_logger.time", wraps=time) as clock:
+                        clock.monotonic.side_effect = lambda: handled * seconds_per_record
+                        mp_logger.start()
+                        try:
+                            self.assertTrue(entered.wait(timeout=2))
+                        finally:
+                            mp_logger.stop()
+                        mp_logger.propagate_exception()
+                        self.assertEqual(handled, 1 + expected)
+                finally:
+                    records.removeFilter(on_record)
 
     def test_closed_stream_handlers_are_pruned_without_breaking_logging(self):
         closed_stream = io.StringIO()

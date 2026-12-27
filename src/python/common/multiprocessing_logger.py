@@ -95,11 +95,13 @@ class MultiprocessingLogger:
         shutdown_started_at = None
         shutdown_record_count = 0
         while True:
-            if self.__listener_shutdown.is_set() and shutdown_started_at is None:
-                shutdown_started_at = time.monotonic()
             # noinspection PyBroadException
             try:
                 while True:
+                    # A live producer can keep this drain busy across stop().
+                    # Start budgeting on the next read, without waiting for Empty.
+                    if shutdown_started_at is None and self.__listener_shutdown.is_set():
+                        shutdown_started_at = time.monotonic()
                     try:
                         record = self.__queue.get(block=False)
                         if shutdown_started_at is not None:
@@ -122,15 +124,7 @@ class MultiprocessingLogger:
                 break
 
             if self.__listener_shutdown.is_set():
-                if shutdown_started_at is None:
-                    shutdown_started_at = time.monotonic()
-                if (
-                    shutdown_record_count >= self.__SHUTDOWN_DRAIN_MAX_RECORDS
-                    or time.monotonic() - shutdown_started_at >= self.__SHUTDOWN_DRAIN_TIMEOUT_IN_SECS
-                ):
-                    break
-                # Reaching here means the non-blocking drain observed the queue
-                # empty, so all records currently available have been handled.
+                # The queue was empty or the shutdown budget was exhausted.
                 break
             time.sleep(MultiprocessingLogger.__LISTENER_SLEEP_INTERVAL_IN_SECS)
 
