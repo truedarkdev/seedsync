@@ -1232,8 +1232,14 @@ def _spawn_native_directory_at_rename_boundary(sandbox, phase):
             assert scope.file_id in persist.final_move_succeeded_file_names
             assert retirement_journal.read(str(marker))["phase"] == "settled"
             assert _inode_hash(final / "volume/one.bin") == observed["identity"]
+            # A worker saving during a controller turn sees its preceding
+            # snapshot. Let that turn publish before saving the crash state.
+            # The worker still owns the receipt, so handoff cannot start.
+            while persist.idle_revision() is None:
+                time.sleep(0.001)
             persist.to_file(str(persist_path))
             assert scope.file_id in ControllerPersist.from_file(str(persist_path)).final_move_succeeded_file_names
+            assert retirement_journal.read(str(marker))["phase"] == "settled"
             (sandbox / "directory-crash.json").write_text(json.dumps(observed), encoding="utf-8")
             os._exit(CRASH_EXIT)
         return result
