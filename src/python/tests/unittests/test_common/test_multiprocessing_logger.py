@@ -4,6 +4,7 @@ import io
 import unittest
 import logging
 import sys
+import threading
 import time
 import multiprocessing
 from logging.handlers import QueueHandler
@@ -45,6 +46,9 @@ def _process_1_children(log_queue, log_level):
 
 
 def _continuous_producer(log_queue, log_level, stop_event):
+    # This producer deliberately outlives the reader. Its trailing test records
+    # cannot be flushed once the listener stops draining the pipe.
+    log_queue.cancel_join_thread()
     logger = _child_logger(log_queue, log_level, "continuous")
     while not stop_event.is_set():
         logger.info("record")
@@ -105,25 +109,42 @@ class TestMultiprocessingLogger(unittest.TestCase):
 
     def test_stop_is_bounded_while_producer_is_still_live(self):
         mp_logger = MultiprocessingLogger(self.logger)
+        received = threading.Event()
+
+        def mark_received(record):
+            received.set()
+            return True
+
+        records = mp_logger.logger.getChild("continuous")
+        records.addFilter(mark_received)
+        self.addCleanup(records.removeFilter, mark_received)
         stop_event = multiprocessing.Event()
         producer = multiprocessing.Process(
             target=_continuous_producer,
             args=(mp_logger.queue, mp_logger.log_level, stop_event),
         )
+        self.addCleanup(mp_logger.stop)
         mp_logger.start()
-        producer.start()
-        time.sleep(0.2)
-
-        started_at = time.monotonic()
-        mp_logger.stop()
-        elapsed = time.monotonic() - started_at
-        stop_event.set()
-        producer.join(timeout=5)
-        if producer.is_alive():
-            producer.terminate()
-            producer.join()
-
-        self.assertLess(elapsed, 2.0)
+        try:
+            producer.start()
+            self.assertTrue(received.wait(timeout=2), "Listener received no producer records")
+            self.assertTrue(producer.is_alive())
+            started_at = time.monotonic()
+            mp_logger.stop()
+            elapsed = time.monotonic() - started_at
+            self.assertLess(elapsed, 2.0)
+            self.assertTrue(producer.is_alive())
+            mp_logger.propagate_exception()
+        finally:
+            if producer.pid is not None:
+                try:
+                    stop_event.set()
+                    producer.join(timeout=0.5)
+                finally:
+                    if producer.is_alive():
+                        producer.kill()
+                        producer.join(timeout=0.5)
+        self.assertEqual(producer.exitcode, 0)
 
     def test_closed_stream_handlers_are_pruned_without_breaking_logging(self):
         closed_stream = io.StringIO()
