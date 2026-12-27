@@ -671,6 +671,10 @@ class LocalScanner(IScanner):
                             failure_origin=self.__failure_origin(
                                 "missing_staging_root", True, root_name=root_name,
                             ),
+                            vanished_stage={self.__path_pair_id: root_name} if (
+                                self.__path_pair_id and not self.__scanner.scan_had_errors
+                                and not self.__staging_scanner.scan_had_errors
+                            ) else None,
                         )
                     if staging_result is not None:
                         if self.__managed_extract_folders_enabled and self.__staging_path is not None:

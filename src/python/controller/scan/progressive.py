@@ -14,6 +14,7 @@ from model import ModelFile
 from scan_fs import stream_root_fingerprint
 from system import SystemFile
 
+from ..final_leaf_inventory import matches_portable_final_identity, resolve_scan_path
 from .authority import PairId, ScanSide, bounded_generation, datetime_strictly_after
 from .inventory import DirectoryRefresh, Generation, Inventory, RootKey, SourceFacts
 from .contract import InventoryChange, LocalNamespace, ScannerResult
@@ -353,16 +354,22 @@ class _ProgressiveScanAccumulator:
                    for token in self.__move_invalidations_by_root.get((pair, root), ()))
 
     def child_refresh_token(self, pair: str, root: str) -> tuple[int, int] | None:
-        """Bind a recheck to a completed child and the active traversal of its own folder."""
+        """Bind a recheck to a completed child and its own traversal or vanished Stage root."""
         entries = self.__move_invalidations_by_root.get((pair, root))
         source = self._source(pair)
-        if (not entries or self.side != "local" or source.coverage != "partial" or source.scan is None
-                or root not in source.scan.files or source.scan.files[root] is not source.authority.get(root)):
+        scan = source.scan
+        if not entries or self.side != "local" or scan is None:
+            return None
+        if scan.failed:
+            if source.coverage != "failed" or scan.vanished_stage != root or root not in source.committed:
+                return None
+        elif (source.coverage != "partial" or root not in scan.files
+                or scan.files[root] is not source.authority.get(root)):
             return None
         for token, (_, status, completed) in entries.items():
             if status != "committed" or completed is None or token not in self.__completed_children:
                 return None
-        return source.scan.generation, max(entries)
+        return scan.generation, max(entries)
 
     def _accept_child_refresh(self, observation: _Observation) -> bool:
         event, pair = observation.event, observation.pair
@@ -383,10 +390,24 @@ class _ProgressiveScanAccumulator:
         if any(captured > event.generation or datetime_strictly_after(event.scan_started_at, completed) is not True
                for captured, _, completed in entries.values()):
             return False
-        scan = self._source(pair).scan
+        source = self._source(pair)
+        scan = source.scan
         assert scan is not None
-        previous = scan.refreshes.get(root.name)
-        original = previous.original if previous is not None else scan.files[root.name]
+        if scan.failed:
+            # A sibling observed the Stage directory before this placement
+            # removed it. A fresh read may prove only the committed children.
+            original = source.committed[root.name]
+            for token in entries:
+                path = tuple(self.__completed_children[token].split("/")[1:])
+                staged, _ = resolve_scan_path(original, path)
+                final, _ = resolve_scan_path(root, path)
+                if (staged is None or not staged.is_staging or staged.has_staging_collision
+                        or staged.status_sidecar_ready or final is None or final.status_sidecar_ready
+                        or not matches_portable_final_identity(staged, final)):
+                    return False
+        else:
+            previous = scan.refreshes.get(root.name)
+            original = previous.original if previous is not None else scan.files[root.name]
         scan.refreshes[root.name] = DirectoryRefresh(original, root, event.scan_started_at)
         for token, (captured, _, completed) in entries.items():
             self.__completed_children.pop(token, None)
@@ -1125,6 +1146,12 @@ class _ProgressiveScanAccumulator:
         # tree authority, but force the next scan to send full
         # roots by dropping only this pair's derived hints.
         source.fail()
+        scan.vanished_stage = None
+        if (self.side == "local" and event.producer == "local" and pair_id
+                and event.is_scan_final and not event.is_full_snapshot and event.is_targeted_scan
+                and event.unknown_path_pair_ids == event.recoverable_failure_path_pair_ids == {pair_id}
+                and not event.local_access_denied_pairs and traversal is None):
+            scan.vanished_stage = event.vanished_stage.get(pair_id)
         drain.completed.discard(pair_id)
         for root_name in protected_root_names:
             previous_file = self._source(pair_id).committed.get(root_name)

@@ -282,6 +282,110 @@ def test_held_revisit_leaves_other_directories_and_pair_census_current(tmp_path,
 @pytest.mark.parametrize("roots", [("folder",), ("folder", "second")])
 @pytest.mark.parametrize("mixed", [False, True])
 def test_retired_folders_reach_placement_before_an_unrelated_read_returns(tmp_path, held_pair, roots, mixed):
+    _retire_folders(tmp_path, held_pair, roots, mixed)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX directory scans")
+@pytest.mark.parametrize("receipt_first", [False, True])
+def test_placed_peer_loses_stage_after_refresh_manifest(tmp_path, monkeypatch, receipt_first):
+    from controller import directory_merge
+    from controller.scan import ScannerProcess
+    from controller.scan.access import ScanAccess
+
+    roots = ("folder", "second")
+    stage = tmp_path / "one" / "stage"
+    moving, manifested, removed, committed, failed = Event(), Event(), Event(), Event(), Event()
+    peer = None
+    failures, refreshed = [], []
+    names = SystemScanner.root_names
+    read = SystemScanner.scan_single_if_present
+    remove = directory_merge.remove_empty_stage
+    prioritize = ScannerProcess.prioritize_roots
+    select = MultiPathLocalScanner.selected_pair
+    refresh = ScanAccess.refresh_after_child
+    publish = ScannerProcess._ScannerProcess__publish_result
+
+    def announce(scanner, *args, **kwargs):
+        result = names(scanner, *args, **kwargs)
+        if Path(scanner.path_to_scan) == stage and peer in result:
+            manifested.set()
+        return result
+
+    def hold(scanner, name):
+        if Path(scanner.path_to_scan) == stage and name == peer and manifested.is_set():
+            assert (committed if receipt_first else removed).wait(1)
+        return read(scanner, name)
+
+    def placed(source, tracker):
+        closing_peer = peer is not None and Path(source) == stage / peer
+        if closing_peer:
+            assert (tmp_path / "out" / "one" / peer / "leaf").read_bytes() == b"finished"
+            assert Path(source).is_dir() and not (Path(source) / "leaf").exists()
+            moving.set()
+            assert manifested.wait(1)
+        result = remove(source, tracker)
+        if result and closing_peer:
+            removed.set()
+            if not receipt_first:
+                assert failed.wait(1)
+        return result
+
+    def requested(scanner, pair, selected, *, caller):
+        nonlocal peer
+        if caller == "placed-child" and peer is None:
+            peer, = set(roots).difference(selected)
+        return prioritize(scanner, pair, selected, caller=caller)
+
+    def select_after_move(scanner, pair, selected):
+        # Admission advances the pair floor. Starting it before the peer is
+        # physically moving could revoke the very placement under test.
+        if peer is not None:
+            assert moving.wait(1)
+        return select(scanner, pair, selected)
+
+    def receipt(access, pair, name, *, just_placed=False):
+        refresh(access, pair, name, just_placed=just_placed)
+        if just_placed and name == peer:
+            committed.set()
+
+    def delivered(scanner, event):
+        result = publish(scanner, event)
+        if event.failed:
+            failures.append(event)
+            failed.set()
+        if event.child_refresh_token is not None:
+            refreshed.append(event)
+        return result
+
+    monkeypatch.setattr(SystemScanner, "root_names", announce)
+    monkeypatch.setattr(SystemScanner, "scan_single_if_present", hold)
+    monkeypatch.setattr(directory_merge, "remove_empty_stage", placed)
+    monkeypatch.setattr(ScannerProcess, "prioritize_roots", requested)
+    monkeypatch.setattr(MultiPathLocalScanner, "selected_pair", select_after_move)
+    monkeypatch.setattr(ScanAccess, "refresh_after_child", receipt)
+    monkeypatch.setattr(ScannerProcess, "_ScannerProcess__publish_result", delivered)
+
+    def check(controller):
+        assert manifested.is_set() and removed.is_set() and committed.is_set()
+        failure, = failures
+        update, = refreshed
+        assert failure.vanished_stage == {"one": peer}
+        assert update.generation == failure.generation == controller._Controller__local_scan_process.generation
+        assert update.root_scan_outcomes_by_pair == {"one": {peer: (True, True)}}
+        assert not controller.scans.reconciled("one")
+        for root in roots:
+            progress = controller.scans.evidence().progressive
+            assert not progress.has_root_move_invalidation("one", root)
+            proof = progress.current_root_scan_source_with_proof("one", root)
+            key = ModelFile.build_file_id(root, "one")
+            builder = controller._Controller__model_builder
+            assert proof and proof[0] is builder.get_local_source_root(key)
+            assert builder.has_verified_final_folder_identity(key)
+
+    _retire_folders(tmp_path, "two", roots, True, check)
+
+
+def _retire_folders(tmp_path, held_pair, roots, mixed, check=None):
     from controller import Controller
     from lftp import LftpJobStatus
     from tests.unittests.test_controller.test_independent_download_updates import _submit
@@ -337,6 +441,8 @@ def test_retired_folders_reach_placement_before_an_unrelated_read_returns(tmp_pa
                 assert controller._pending_completions.contains_entry((name, "one", None))
             _drive(controller, lambda: all((final / name / "leaf").exists() for name in roots))
             _drive(controller, finished)
+            if check:
+                check(controller)
             for name in roots:
                 assert not (stage / name / "leaf").exists()
                 assert (final / name / "leaf").read_bytes() == b"finished"

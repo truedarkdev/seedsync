@@ -120,6 +120,7 @@ class MultiPathLocalScanner(IScanner):
         failure_origin: Optional[dict[str, object]] = None
         failed_local_namespace_by_pair: dict[Optional[str], frozenset[str]] = {}
         local_access_denied_pairs: set[str | None] = set()
+        vanished_stage: dict[str, str] = {}
         recoverable_error_count = 0
         self.__failed_path_pair_ids = set()
         scanners = [scanner for scanner in self.__scanners if self.__scan_target_path_pair_ids is None or
@@ -155,6 +156,8 @@ class MultiPathLocalScanner(IScanner):
                     recoverable_error_count += 1
                     if scanner.path_pair_id in err.local_access_denied_pairs:
                         local_access_denied_pairs.add(scanner.path_pair_id)
+                    if scanner.path_pair_id and scanner.path_pair_id in err.vanished_stage:
+                        vanished_stage[scanner.path_pair_id] = err.vanished_stage[scanner.path_pair_id]
                     namespace = err.failed_local_namespace_by_pair.get(scanner.path_pair_id)
                     if namespace is not None:
                         failed_local_namespace_by_pair[scanner.path_pair_id] = namespace
@@ -195,6 +198,7 @@ class MultiPathLocalScanner(IScanner):
                 failure_origin=failure_origin if recoverable_error_count == 1 else None,
                 failed_local_namespace_by_pair=failed_local_namespace_by_pair,
                 local_access_denied_pairs=local_access_denied_pairs,
+                vanished_stage=vanished_stage,
             )
         return all_files
 

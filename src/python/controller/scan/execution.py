@@ -186,6 +186,7 @@ class _ScanRun:
             failure_origin=scan_failure_origin_fields(error) or None,
             partial=error.partial, failed_local_namespace_by_pair=error.failed_local_namespace_by_pair,
             local_access_denied_pairs=error.local_access_denied_pairs,
+            vanished_stage=error.vanished_stage,
             diagnostic_terminal_source=terminal_failure_lineage(
                 self.scanner, self.session, self.generation, self.targets, self.started_ns),
         )

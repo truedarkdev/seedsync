@@ -31,7 +31,8 @@ class ScannerError(AppError):
                  failure_origin: Optional[dict[str, object]] = None,
                  failed_local_namespace_by_pair: Optional[dict[Optional[str], frozenset[str]]] = None,
                  local_access_denied_pairs: Optional[set[str | None]] = None,
-                 partial: dict[str | None, Traversal] | None = None):
+                 partial: dict[str | None, Traversal] | None = None,
+                 vanished_stage: dict[str, str] | None = None):
         super().__init__(message)
         self.recoverable = recoverable
         self.files = files
@@ -41,6 +42,7 @@ class ScannerError(AppError):
         self.failed_local_namespace_by_pair = failed_local_namespace_by_pair or {}
         self.partial = partial or {}
         self.local_access_denied_pairs = set(local_access_denied_pairs or ())
+        self.vanished_stage = vanished_stage or {}
 
 
 class IScanner(ABC):
@@ -148,8 +150,10 @@ class ScannerResult:
                  local_access_denied_pairs: Optional[set[str | None]] = None,
                  source: str | None = None, producer: str | None = None,
                  partial: dict[str | None, Traversal] | None = None,
-                 child_refresh_token: int | None = None):
+                 child_refresh_token: int | None = None,
+                 vanished_stage: dict[str, str] | None = None):
         self.child_refresh_token = child_refresh_token
+        self.vanished_stage = vanished_stage or {}
         self.change: InventoryChange | None = None
         self.source = source
         self.producer = producer

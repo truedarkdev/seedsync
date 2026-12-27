@@ -32,6 +32,7 @@ class Generation:
     failed: bool = False
     partial: PartialInventory | None = None
     refreshes: dict[str, DirectoryRefresh] = field(default_factory=dict)
+    vanished_stage: str | None = None
 
 
 @dataclass(slots=True)
