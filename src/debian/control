@@ -7,7 +7,7 @@ Standards-Version: 4.0.0
 
 Package: seedsync
 Architecture: amd64
-Depends: ${misc:Depends}, lftp, openssh-client, rclone
+Depends: ${misc:Depends}, lftp, openssh-client, rclone, libstring-crc32-perl, unzip
 Pre-Depends: debconf (>= 0.2.17)
 Description: fully GUI-configurable, lftp-based file transfer and management program
  seedsync is a lftp-based file transfer program to keep your local server

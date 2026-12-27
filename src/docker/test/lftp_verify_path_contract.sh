@@ -53,6 +53,10 @@ gzip -c "$file" > "$dir/archive.gz"
 check 0 archive.gz
 printf 'invalid gzip' > "$dir/archive.gz"
 check 1 archive.gz
+python3 -m zipfile -c "$dir/archive.zip" "$file"
+check 0 archive.zip
+printf 'invalid zip' > "$dir/archive.zip"
+check 1 archive.zip
 if "$verify" "$file" "$dir/archive.gz" </dev/null >/dev/null 2>&1; then
     echo 'multiple arguments did not aggregate failure' >&2; exit 1
 fi
