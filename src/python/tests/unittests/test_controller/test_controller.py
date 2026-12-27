@@ -17436,8 +17436,12 @@ class TestController(unittest.TestCase):
                 self.assertEqual(child_id, accepted_id)
                 observe(owner, registry, [child_job(roots, child, pair_id)], roots)
                 statuses = []
-                census = observe(owner, registry, statuses, roots)
                 scan_started = datetime.now()
+                # Resume requires a strictly later scan. Consecutive clock reads can tie.
+                with patch("controller.child_resume.datetime") as retirement_clock:
+                    retirement_clock.now.return_value = scan_started - timedelta(microseconds=1)
+                    census = observe(owner, registry, statuses, roots)
+                self.assertLess(resume.retired_at, scan_started)
                 controller._Controller__deferred_queue_intents = DeferredQueueOwner()
                 controller.scan_authority.local = {pair_id}
                 controller.scan_authority.remote = {pair_id}

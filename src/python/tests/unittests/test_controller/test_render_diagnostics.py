@@ -457,9 +457,12 @@ def test_full_render_backlog_never_sends_normal_batches_on_the_controller(policy
                 assert metrics.snapshot()["counters"]["render_observer_overflow"] == 7
         release.set()
         delivery.close()
+        # The sender can finish before the multiprocessing feeder has delivered its last batch.
+        collector.close(timeout=3)
         entries = collector.snapshot()["entries"]
         assert sorted(row["details"]["id"] for row in entries) == [*range(8), *range(15, 20)]
         assert collector.ingress_snapshot()["normal_rejected_count"] == 7
+        assert collector.ingress_snapshot()["shutdown_leftovers"] == 0
     finally:
         release.set()
         delivery.close()
