@@ -1,12 +1,15 @@
-import os
-import tempfile
-import unittest
+import hashlib
 import json
+import os
+import secrets
+import tempfile
 import threading
+import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 
-from common import Config, PersistError
+from common import AppError, Config, PersistError
 from web.auth_store import (
     ApiKeyStore,
     begin_completed_migration_claim_journal,
@@ -119,8 +122,8 @@ class TestApiKeyStore(unittest.TestCase):
                         handle.write(baseline)
                     payload = json.loads(open(store_path, encoding="utf-8").read())
                     payload["browser_handover_claimed_version"] = recovery_version
-                    payload["ui_sessions"] = [
-                        session for session in payload["ui_sessions"]
+                    payload["ui_session_verifiers"] = [
+                        session for session in payload["ui_session_verifiers"]
                         if session.get("api_key_id") != recovery["record"].id
                     ]
                     if disposition == "revoked":
@@ -280,14 +283,14 @@ class TestApiKeyStore(unittest.TestCase):
     def _tamper_initial_admin(path):
         payload = json.loads(open(path, encoding="utf-8").read())
         payload["api_keys"] = []
-        payload["ui_sessions"] = []
+        payload["ui_session_verifiers"] = []
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(payload, handle)
 
     @staticmethod
     def _tamper_remaining_session_binding(path):
         payload = json.loads(open(path, encoding="utf-8").read())
-        payload["ui_sessions"][0]["api_key_secret_hash"] = "not-an-active-key-hash"
+        payload["ui_session_verifiers"][0]["api_key_secret_hash"] = "not-an-active-key-hash"
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(payload, handle)
 
@@ -521,6 +524,133 @@ class TestApiKeyStore(unittest.TestCase):
             self.assertFalse(store.peek_bootstrap_proof(proof.secret))
             self.assertFalse(os.path.exists(proof_path))
 
+    def test_only_verifiers_survive_save_backup_restore_and_rotation(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "api-keys.json"
+            store = ApiKeyStore(file_path=str(path))
+            key = store.create_api_key("admin", ["admin"])["record"]
+            issued = store.create_remembered_browser_session_for_api_key(key.id)
+            ordinary = store.create_browser_session_for_api_key(key.id)
+            bootstrap = store.create_ui_session(["bootstrap"], bootstrap=True)
+            store.save()
+            payload = json.loads(path.read_bytes())
+            self.assertEqual([], payload["ui_sessions"])
+            expected = {hashlib.sha256(s.secret.encode()).hexdigest() for s in (issued, ordinary, bootstrap)}
+            self.assertEqual(expected, {s["secret_sha256"] for s in payload["ui_session_verifiers"]})
+            for file in path.parent.rglob("*"):
+                if file.is_file():
+                    for session in (issued, ordinary, bootstrap):
+                        self.assertNotIn(session.secret.encode(), file.read_bytes())
+            backup = sorted((path.parent / "backups").glob("api-keys-*.json"))[-1]
+            self.assertEqual(path.read_bytes(), backup.read_bytes())
+            path.write_bytes(backup.read_bytes())
+            restored = ApiKeyStore.from_file(str(path))
+            self.assertEqual(key.id, restored.resolve_ui_session_api_key(
+                restored.find_ui_session_by_secret(issued.secret)).id)
+            for verifier in expected:
+                self.assertIsNone(restored.find_ui_session_by_secret(verifier))
+            restored.invalidate_ui_session(bootstrap.secret)
+            restored.rotate_api_key(key.id)
+            restarted = ApiKeyStore.from_file(str(path))
+            for session in (issued, ordinary, bootstrap):
+                self.assertIsNone(restarted.find_ui_session_by_secret(session.secret))
+            replacement = restarted.create_remembered_browser_session_for_api_key(key.id)
+            restarted.revoke_api_key(key.id)
+            self.assertIsNone(ApiKeyStore.from_file(str(path)).find_ui_session_by_secret(replacement.secret))
+
+    def test_upgrade_migrates_claim_and_rolling_backup_before_first_save(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            binding, name, version = self._create_completed_migration_claim(temp_dir)
+            path = Path(name)
+            payload = json.loads(path.read_bytes())
+            rows = payload.pop("ui_session_verifiers")
+            secret = secrets.token_urlsafe(32)
+            del rows[0]["secret_sha256"]
+            rows[0]["secret"] = secret
+            payload["ui_sessions"] = rows
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            backup = path.parent / "backups" / "api-keys-2026-01-02T03-04-05-000006.json"
+            backup.parent.mkdir(exist_ok=True)
+            backup.write_bytes(path.read_bytes())
+            archive = path.parent / "migration-backups" / backup.name
+            archive.parent.mkdir()
+            archive.write_bytes(b"immutable")
+            validate_completed_migration_claimed_auth_state(temp_dir, binding)
+            original = path.read_bytes()
+            for failing_path in (backup, path):
+                with self.subTest(failing_path=failing_path.name):
+                    replace = os.replace
+
+                    def fail_selected_file(source, destination):
+                        if destination == failing_path:
+                            raise OSError("conversion unavailable")
+                        replace(source, destination)
+
+                    with patch("web.auth_store.os.replace", side_effect=fail_selected_file):
+                        with self.assertRaises(AppError) as error:
+                            ApiKeyStore.from_file(name)
+                    self.assertNotIsInstance(error.exception, PersistError)
+                    self.assertEqual(original, path.read_bytes())
+                    self.assertEqual(failing_path == backup, backup.read_bytes() == original)
+                    self.assertFalse(list(path.parent.rglob("*.tmp-*")))
+                    validate_completed_migration_claimed_auth_state(temp_dir, binding)
+            self.assertEqual("session_migration_failed", _read_history_entries(name)[-1]["reason"])
+            upgraded = ApiKeyStore.from_file(name)
+            self.assertEqual("session_verifiers_migrated", _read_history_entries(name)[-1]["reason"])
+            self.assertEqual(b"immutable", archive.read_bytes())
+            self.assertEqual(path.read_bytes(), backup.read_bytes())
+            self.assertNotIn(secret, path.read_text())
+            self.assertIsNotNone(upgraded.find_ui_session_by_secret(secret))
+            self.assertEqual(version, completed_migration_claimed_browser_handover_version(temp_dir))
+            upgraded.save()
+            with patch("web.auth_store.os.replace", side_effect=AssertionError("unexpected rewrite")):
+                self.assertIsNotNone(ApiKeyStore.from_file(name).find_ui_session_by_secret(secret))
+            self.assertEqual("loaded_existing_store", _read_history_entries(name)[-1]["reason"])
+            validate_completed_migration_claimed_auth_state(temp_dir, binding)
+            for file in path.parent.rglob("*"):
+                if file.is_file():
+                    self.assertNotIn(secret.encode(), file.read_bytes())
+
+    def test_claimed_store_near_size_limit_stays_readable_after_upgrade(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            binding, name, _ = self._create_completed_migration_claim(temp_dir)
+            path = Path(name)
+            payload = json.loads(path.read_bytes())
+            rows = payload.pop("ui_session_verifiers")
+            secret = secrets.token_urlsafe(32)
+            del rows[0]["secret_sha256"]
+            rows[0]["secret"] = secret
+            payload["ui_sessions"] = rows
+            payload["api_keys"][0]["name"] += "x" * (65536 - len(json.dumps(payload, indent=2)))
+            path.write_bytes(json.dumps(payload, indent=2).encode())
+            self.assertEqual(65536, path.stat().st_size)
+            validate_completed_migration_claimed_auth_state(temp_dir, binding)
+            upgraded = ApiKeyStore.from_file(name)
+            validate_completed_migration_claimed_auth_state(temp_dir, binding)
+            upgraded.save()
+            validate_completed_migration_claimed_auth_state(temp_dir, binding)
+            self.assertIsNotNone(ApiKeyStore.from_file(name).find_ui_session_by_secret(secret))
+
+    def test_malformed_or_ambiguous_verifiers_do_not_reopen_bootstrap(self):
+        from seedsync import Seedsync
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "api-keys.json"
+            store = ApiKeyStore()
+            key = store.create_api_key("admin", ["admin"])["record"]
+            issued = store.create_remembered_browser_session_for_api_key(key.id)
+            payload = json.loads(store.to_str())
+            row = payload["ui_session_verifiers"][0]
+            for bad in ([row, row], [dict(row, secret=issued.secret)], [dict(row, secret_sha256="bad")]):
+                payload["ui_session_verifiers"] = bad
+                original = json.dumps(payload).encode()
+                path.write_bytes(original)
+                with self.assertRaises(AppError) as error:
+                    Seedsync._load_persist(ApiKeyStore, str(path))
+                self.assertNotIsInstance(error.exception, PersistError)
+                self.assertEqual(original, path.read_bytes())
+                self.assertFalse(list(path.parent.glob("*.bak")))
+            self.assertNotIn(issued.secret, json.dumps(_read_history_entries(str(path))))
+
     def test_browser_session_is_persisted_and_tracks_current_api_key_state(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             store_path = os.path.join(temp_dir, "api-keys.json")
@@ -584,8 +714,8 @@ class TestApiKeyStore(unittest.TestCase):
                 12 * 60 * 60,
             )
 
-            store._ApiKeyStore__ui_sessions[bootstrap_session.secret].expires_at = "2000-01-01T00:00:00+00:00"
-            store._ApiKeyStore__ui_sessions[remembered_session.secret].expires_at = "2000-01-01T00:00:00+00:00"
+            store._ApiKeyStore__ui_sessions[bootstrap_session.secret_sha256].expires_at = "2000-01-01T00:00:00+00:00"
+            store._ApiKeyStore__ui_sessions[remembered_session.secret_sha256].expires_at = "2000-01-01T00:00:00+00:00"
             store.save()
 
             expired_reload = ApiKeyStore.from_file(store_path)
@@ -596,7 +726,7 @@ class TestApiKeyStore(unittest.TestCase):
 
             expired_reload.revoke_api_key(record.id)
             self.assertIsNone(expired_reload.find_ui_session_by_secret(remembered_session.secret))
-            self.assertNotIn(remembered_session.secret, expired_reload._ApiKeyStore__ui_sessions)
+            self.assertNotIn(remembered_session.secret_sha256, expired_reload._ApiKeyStore__ui_sessions)
 
             history_entries = _read_history_entries(store_path)
             remembered_creation = [
@@ -625,7 +755,7 @@ class TestApiKeyStore(unittest.TestCase):
             deleted = store.delete_api_key(record.id)
             self.assertEqual(record.id, deleted.id)
             self.assertIsNone(store.find_ui_session_by_secret(remembered_session.secret))
-            self.assertNotIn(remembered_session.secret, store._ApiKeyStore__ui_sessions)
+            self.assertNotIn(remembered_session.secret_sha256, store._ApiKeyStore__ui_sessions)
 
     def test_initial_admin_claim_reopens_when_handover_version_changes(self):
         store = ApiKeyStore()

@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, TypeGuard, TypedDict
 
-from common import Persist, PersistError
+from common import AppError, Persist, PersistError
 
 
 _ALLOWED_SCOPES = {"read", "write", "stream", "admin", "bootstrap"}
@@ -683,7 +683,7 @@ def read_completed_migration_claimed_auth(
     ):
         raise _completed_migration_claim_error()
     keys = raw_store.get("api_keys")
-    sessions = raw_store.get("ui_sessions")
+    sessions = raw_store.get("ui_session_verifiers", raw_store.get("ui_sessions"))
     if not isinstance(keys, list) or not isinstance(sessions, list):
         raise _completed_migration_claim_error()
     key_ids = [record.get("id") for record in keys if isinstance(record, dict)]
@@ -881,7 +881,7 @@ class ApiKeyRecord:
 
 @dataclass
 class UiSessionRecord:
-    secret: str
+    secret_sha256: str
     scopes: List[str] = field(default_factory=lambda: list[str]())
     created_at: str = ""
     expires_at: str = ""
@@ -896,6 +896,31 @@ class UiSessionRecord:
         created_at = datetime.fromisoformat(self.created_at)
         expires_at = datetime.fromisoformat(self.expires_at)
         return max(0, int((expires_at - created_at).total_seconds()))
+
+
+@dataclass(kw_only=True)
+class IssuedUiSession(UiSessionRecord):
+    # Only the issuing HTTP response needs the cookie. Never retain this
+    # subclass in the store or in rollback snapshots.
+    secret: str = field(repr=False)
+
+
+def _session_verifier(secret: str) -> str:
+    # Cookies contain 32 random bytes, unlike user-selected passwords.
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+def _serialize_auth_store(payload: Mapping[str, object]) -> str:
+    # A digest is longer than the old cookie. Avoid pushing a previously
+    # valid claimed store past the migration reader's limit just for spacing.
+    content = json.dumps(payload, indent=2)
+    if len(content) > _COMPLETED_MIGRATION_AUTH_MAX_BYTES:
+        return json.dumps(payload, separators=(",", ":"))
+    return content
+
+
+class _SessionFormatError(PersistError):
+    """A session parse failure must not trigger fresh-admin bootstrap."""
 
 
 @dataclass
@@ -926,6 +951,7 @@ class ApiKeyStore(Persist):
     __KEY_VERSION = "version"
     __KEY_API_KEYS = "api_keys"
     __KEY_UI_SESSIONS = "ui_sessions"
+    __KEY_UI_SESSION_VERIFIERS = "ui_session_verifiers"
     __KEY_BROWSER_HANDOVER_CLAIMED_VERSION = "browser_handover_claimed_version"
     __BROWSER_HANDOVER_DEADLINE_NAME = "browser-handover-deadline.json"
 
@@ -933,6 +959,7 @@ class ApiKeyStore(Persist):
         self.__file_path = file_path
         self.__api_keys: List[ApiKeyRecord] = []
         self.__ui_sessions: Dict[str, UiSessionRecord] = {}
+        self.__legacy_session_source: Optional[str] = None
         self.__browser_handover_claimed_version = ""
         self.__browser_handover_deadline: Optional[Dict[str, object]] = None
         self.__browser_handover_deadline_loaded = False
@@ -1120,7 +1147,7 @@ class ApiKeyStore(Persist):
         api_key_id: object = None,
         api_key_secret_hash: object = None,
         remembered: object = False
-    ) -> UiSessionRecord:
+    ) -> IssuedUiSession:
         normalized_scopes = _normalize_scopes(scopes)
         if type(bootstrap) is not bool:
             raise ValueError("Bootstrap session flag must be a boolean")
@@ -1133,8 +1160,9 @@ class ApiKeyStore(Persist):
         if bootstrap and remembered:
             raise ValueError("Bootstrap sessions cannot also be remembered")
         now = datetime.now(timezone.utc)
+        secret = secrets.token_urlsafe(32)
         record = UiSessionRecord(
-            secret=secrets.token_urlsafe(32),
+            secret_sha256=_session_verifier(secret),
             scopes=normalized_scopes,
             created_at=now.isoformat(timespec="seconds"),
             expires_at="" if remembered else (now + _UI_SESSION_TTL).isoformat(timespec="seconds"),
@@ -1143,7 +1171,7 @@ class ApiKeyStore(Persist):
             api_key_id=api_key_id.strip() if isinstance(api_key_id, str) else None,
             api_key_secret_hash=api_key_secret_hash.strip() if isinstance(api_key_secret_hash, str) else None,
         )
-        self.__ui_sessions[record.secret] = record
+        self.__ui_sessions[record.secret_sha256] = record
         self.__prune_expired_ui_sessions(now)
         self.save()
         if remembered:
@@ -1160,7 +1188,7 @@ class ApiKeyStore(Persist):
             api_key_id=record.api_key_id,
             scopes=record.scopes,
         )
-        return record
+        return IssuedUiSession(**asdict(record), secret=secret)
 
     def __create_api_key_record(self, name: object, scopes: object) -> CreatedApiKey:
         scopes = _normalize_scopes(scopes)
@@ -1180,7 +1208,7 @@ class ApiKeyStore(Persist):
         self.__api_keys.append(record)
         return {"record": record, "secret": secret}
 
-    def create_browser_session_for_api_key(self, key_id: object) -> UiSessionRecord:
+    def create_browser_session_for_api_key(self, key_id: object) -> IssuedUiSession:
         if not isinstance(key_id, str) or not key_id.strip():
             raise ValueError("API key id cannot be blank")
 
@@ -1196,7 +1224,7 @@ class ApiKeyStore(Persist):
             api_key_secret_hash=record.secret_hash
         )
 
-    def create_remembered_browser_session_for_api_key(self, key_id: object) -> UiSessionRecord:
+    def create_remembered_browser_session_for_api_key(self, key_id: object) -> IssuedUiSession:
         if not isinstance(key_id, str) or not key_id.strip():
             raise ValueError("API key id cannot be blank")
 
@@ -1214,46 +1242,33 @@ class ApiKeyStore(Persist):
         )
 
     def __discard_browser_sessions_for_api_key(self, key_id: str, reason: str) -> int:
-        matching_secrets = [
-            secret for secret, session in self.__ui_sessions.items()
+        matching_verifiers = [
+            verifier for verifier, session in self.__ui_sessions.items()
             if getattr(session, "api_key_id", None) == key_id
         ]
         remembered_count = len([
-            secret for secret in matching_secrets
-            if getattr(self.__ui_sessions.get(secret), "remembered", False)
+            verifier for verifier in matching_verifiers
+            if getattr(self.__ui_sessions.get(verifier), "remembered", False)
         ])
-        for secret in matching_secrets:
-            self.__ui_sessions.pop(secret, None)
+        for verifier in matching_verifiers:
+            self.__ui_sessions.pop(verifier, None)
         self.__record_history_event(
             "ui_sessions_discarded",
             reason,
             api_key_id=key_id,
-            discarded_count=len(matching_secrets),
+            discarded_count=len(matching_verifiers),
             remembered_count=remembered_count,
         )
-        return len(matching_secrets)
+        return len(matching_verifiers)
 
     def find_ui_session_by_secret(self, secret: str) -> Optional[UiSessionRecord]:
-        now = datetime.now(timezone.utc)
-        self.__prune_expired_ui_sessions(now)
-        record = self.__ui_sessions.get(secret)
-        if record is None:
-            return None
-        if getattr(record, "remembered", False):
-            return record
-        try:
-            if datetime.fromisoformat(record.expires_at) <= now:
-                self.__ui_sessions.pop(secret, None)
-                return None
-        except ValueError:
-            self.__ui_sessions.pop(secret, None)
-            return None
-        return record
+        self.__prune_expired_ui_sessions(datetime.now(timezone.utc))
+        return self.__ui_sessions.get(_session_verifier(secret))
 
     def invalidate_ui_session(self, secret: object) -> None:
         if not isinstance(secret, str) or not secret.strip():
             return
-        if self.__ui_sessions.pop(secret, None) is not None:
+        if self.__ui_sessions.pop(_session_verifier(secret), None) is not None:
             self.save()
 
     def resolve_ui_session_api_key(self, session: UiSessionRecord) -> Optional[ApiKeyRecord]:
@@ -1793,6 +1808,7 @@ class ApiKeyStore(Persist):
         secret = secrets.token_urlsafe(32)
         record.secret_hash = _hash_secret(secret)
         record.updated_at = _utc_now_iso()
+        self.__discard_browser_sessions_for_api_key(key_id, "api_key_rotated")
         self.save()
         self.__record_history_event(
             "api_key_rotated",
@@ -1824,13 +1840,69 @@ class ApiKeyStore(Persist):
 
     @classmethod
     def from_file(cls, file_path: str) -> "ApiKeyStore":
-        store = super().from_file(file_path)
+        try:
+            store = super().from_file(file_path)
+        except _SessionFormatError as exc:
+            append_api_key_store_history(file_path, "store_load_failed", "invalid_session_format")
+            raise AppError("Cannot load browser session records") from exc
         store.bind_loaded_file(file_path)
         return store
 
     def bind_loaded_file(self, file_path: str) -> None:
         self.bind_file_path(file_path)
-        self.__record_history_event("store_loaded", "loaded_existing_store", **self.__history_snapshot())
+        path = Path(file_path)
+        migrated = 0
+        try:
+            # Convert ordinary rolling backups first. Never walk into an
+            # immutable migration archive or create another plaintext backup.
+            backups = path.parent / "backups"
+            if path.name == _COMPLETED_MIGRATION_STORE_NAME and os.path.lexists(backups):
+                if not stat.S_ISDIR(backups.lstat().st_mode):
+                    raise ValueError("Invalid auth backup directory")
+                for backup in backups.iterdir():
+                    if _COMPLETED_MIGRATION_BACKUP_NAME.fullmatch(backup.name):
+                        migrated += self.__migrate_session_file(backup)
+            if self.__legacy_session_source is not None:
+                self.__migrate_session_file(path, expected=self.__legacy_session_source)
+                self.__legacy_session_source = None
+                migrated += 1
+        except (OSError, ValueError, PersistError) as exc:
+            self.__record_history_event("store_loaded", "session_migration_failed", files_migrated=migrated)
+            raise AppError("Cannot migrate browser session records") from exc
+        self.__record_history_event(
+            "store_loaded", "session_verifiers_migrated" if migrated else "loaded_existing_store",
+            **self.__history_snapshot()
+        )
+
+    @classmethod
+    def __migrate_session_file(cls, path: Path, expected: Optional[str] = None) -> int:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Invalid auth file")
+        original = path.read_bytes()
+        payload = _strict_completed_migration_json(original)
+        if not payload.get(cls.__KEY_UI_SESSIONS) and expected is None:
+            return 0
+        parsed = cls.from_str(original.decode("utf-8"))
+        if expected is not None and parsed.__legacy_session_source != expected:
+            raise ValueError("Auth store changed during session migration")
+        # Preserve all unrelated fields and timestamps, including those of
+        # expired rows. Normal expiry still applies on lookup and save.
+        rows = payload[cls.__KEY_UI_SESSIONS]
+        if not _is_object_list(rows):
+            raise ValueError("Invalid browser session list")
+        for row in rows:
+            if not _is_string_object_dict(row):
+                raise ValueError("Invalid browser session")
+            row["secret_sha256"] = _session_verifier(_required_string_field(row, "secret"))
+            del row["secret"]
+        payload[cls.__KEY_UI_SESSIONS] = []
+        payload[cls.__KEY_UI_SESSION_VERIFIERS] = rows
+        converted = _serialize_auth_store(payload).encode()
+        if len(original) <= _COMPLETED_MIGRATION_AUTH_MAX_BYTES < len(converted):
+            raise ValueError("Converted browser session records exceed the auth file limit")
+        _write_completed_migration_private_file(path.parent, path.name, converted)
+        return 1
 
     @classmethod
     def from_str(cls, content: str) -> "ApiKeyStore":
@@ -1888,11 +1960,19 @@ class ApiKeyStore(Persist):
 
         ui_sessions = payload.get(cls.__KEY_UI_SESSIONS, [])
         if not _is_object_list(ui_sessions):
-            raise PersistError("Invalid API key store JSON: ui_sessions must be a list")
+            raise _SessionFormatError("Invalid API key store JSON: ui_sessions must be a list")
+        if ui_sessions:
+            # Text-mode loading can normalize Windows newlines.
+            store.__legacy_session_source = hashlib.sha256(content.replace("\r\n", "\n").encode()).hexdigest()
+        if cls.__KEY_UI_SESSION_VERIFIERS in payload:
+            verifiers = payload[cls.__KEY_UI_SESSION_VERIFIERS]
+            if ui_sessions or not _is_object_list(verifiers):
+                raise _SessionFormatError("Invalid browser session verifier list")
+            ui_sessions = verifiers
 
         for raw_session in ui_sessions:
             if not _is_string_object_dict(raw_session):
-                raise PersistError("Invalid API key store JSON: ui session record must be an object")
+                raise _SessionFormatError("Invalid API key store JSON: ui session record must be an object")
             try:
                 api_key_id = raw_session.get("api_key_id")
                 api_key_secret_hash = raw_session.get("api_key_secret_hash")
@@ -1903,12 +1983,24 @@ class ApiKeyStore(Persist):
                     raise ValueError("API key session api_key_secret_hash must be a string")
                 if type(remembered) is not bool:
                     raise ValueError("API key session remembered flag must be a boolean")
-                secret = _required_string_field(raw_session, "secret")
+                if store.__legacy_session_source is not None:
+                    secret = _required_string_field(raw_session, "secret")
+                    if not secret.strip() or "secret_sha256" in raw_session:
+                        raise ValueError("Invalid legacy browser session")
+                    verifier = _session_verifier(secret)
+                else:
+                    verifier = _required_string_field(raw_session, "secret_sha256")
+                    if "secret" in raw_session or not re.fullmatch(r"[a-f0-9]{64}", verifier):
+                        raise ValueError("Invalid browser session verifier")
+                if verifier in store.__ui_sessions:
+                    raise ValueError("Duplicate browser session verifier")
                 bootstrap = raw_session.get("bootstrap", False)
                 if type(bootstrap) is not bool:
                     raise ValueError("API key session bootstrap flag must be a boolean")
-                store.__ui_sessions[secret] = UiSessionRecord(
-                    secret=secret,
+                if bootstrap and remembered:
+                    raise ValueError("Invalid remembered bootstrap session")
+                store.__ui_sessions[verifier] = UiSessionRecord(
+                    secret_sha256=verifier,
                     scopes=_normalize_scopes(raw_session.get("scopes", [])),
                     created_at=_required_string_field(raw_session, "created_at"),
                     expires_at=_required_string_field(raw_session, "expires_at"),
@@ -1918,9 +2010,9 @@ class ApiKeyStore(Persist):
                     api_key_secret_hash=api_key_secret_hash,
                 )
             except KeyError as exc:
-                raise PersistError("Invalid API key store JSON: missing field {}".format(exc)) from exc
+                raise _SessionFormatError("Invalid API key store JSON: missing field {}".format(exc)) from exc
             except ValueError as exc:
-                raise PersistError("Invalid API key store JSON: {}".format(exc)) from exc
+                raise _SessionFormatError("Invalid API key store JSON: {}".format(exc)) from exc
 
         return store
 
@@ -1932,29 +2024,33 @@ class ApiKeyStore(Persist):
         payload = {
             self.__KEY_VERSION: 3,
             self.__KEY_API_KEYS: [asdict(record) for record in self.__api_keys],
-            self.__KEY_UI_SESSIONS: [
+            # Older versions must see no sessions. Passing verifier rows to
+            # the old parser would trigger its fresh-store recovery path.
+            self.__KEY_UI_SESSIONS: [],
+            self.__KEY_BROWSER_HANDOVER_CLAIMED_VERSION: self.__browser_handover_claimed_version,
+        }
+        if self.__ui_sessions:
+            payload[self.__KEY_UI_SESSION_VERIFIERS] = [
                 asdict(record)
                 for record in sorted(
                     self.__ui_sessions.values(),
-                    key=lambda record: (record.created_at, record.secret)
+                    key=lambda record: (record.created_at, record.secret_sha256)
                 )
-            ],
-            self.__KEY_BROWSER_HANDOVER_CLAIMED_VERSION: self.__browser_handover_claimed_version,
-        }
-        return json.dumps(payload, indent=2)
+            ]
+        return _serialize_auth_store(payload)
 
     def __prune_expired_ui_sessions(self, now: datetime) -> None:
         expired_session_ids: List[str] = []
-        for secret, record in self.__ui_sessions.items():
+        for verifier, record in self.__ui_sessions.items():
             if getattr(record, "remembered", False):
                 continue
             try:
                 if datetime.fromisoformat(record.expires_at) <= now:
-                    expired_session_ids.append(secret)
-            except ValueError:
-                expired_session_ids.append(secret)
-        for secret in expired_session_ids:
-            self.__ui_sessions.pop(secret, None)
+                    expired_session_ids.append(verifier)
+            except (TypeError, ValueError):
+                expired_session_ids.append(verifier)
+        for verifier in expired_session_ids:
+            self.__ui_sessions.pop(verifier, None)
 
     def __prune_bootstrap_proof(self, now: datetime) -> None:
         if self.__bootstrap_proof is None:

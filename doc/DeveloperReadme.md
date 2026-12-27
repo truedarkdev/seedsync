@@ -744,8 +744,19 @@ The intended browser-access UX is:
   Deliberately restoring or deleting its full retained state is an operator
   recovery action, equivalent to requesting fresh browser-recovery state; it
   is outside the unprivileged browser threat boundary.
-- deleting or revoking the API key clears any remembered-browser state tied
-  to that key
+- rotating, deleting or revoking the API key clears remembered-browser
+  sessions tied to that key
+- SeedSync stores SHA-256 verifiers for random browser cookies. On upgrade,
+  it converts legacy sessions in ordinary timestamped auth backups and then
+  the active store, replacing each file atomically. Existing cookies continue
+  to work. A conversion failure blocks startup and preserves the failing file.
+  Repair its permissions or restore a valid copy before restarting. Already
+  converted files need no further conversion.
+- Older releases see the API keys and an empty session list. A downgrade
+  requires signing in again and may resume writing plaintext cookies.
+  Immutable migration archives and external copies remain untouched.
+  Protect older copies as credentials, and rotate the affected API keys if
+  old copies may have been exposed.
 - bootstrap and recovery sessions remain short-lived
 - setting `general.disable_browser_auth = True` (or Docker
   `SEEDSYNC_DISABLE_BROWSER_AUTH=1`) intentionally restores the original fully
