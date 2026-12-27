@@ -232,10 +232,10 @@ It is strongly recommended that you set up key-based authentication.
 
 1. Download the deb package from the [latest](https://github.com/truedarkdev/seedsync/releases/latest) release
 
-2. Install the deb package:
+2. From the download directory, install the package and its dependencies. Replace `seedsync.deb` with the downloaded filename.
 
         :::bash
-        sudo dpkg -i <deb file>
+        sudo apt install ./seedsync.deb
 
 3. During the first install, you will be prompted for a user name:
    ![Install prompt for username](https://raw.githubusercontent.com/truedarkdev/seedsync/master/doc/images/install_1.png)

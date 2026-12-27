@@ -9,6 +9,8 @@ RUN apt-get update && apt-get install -y \
     libexpat1 \
     expect \
     lftp \
+    libstring-crc32-perl \
+    unzip \
     openssh-client \
     rclone \
     curl && \
