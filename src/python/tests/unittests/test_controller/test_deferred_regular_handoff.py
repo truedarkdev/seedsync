@@ -37,6 +37,74 @@ def _turn(owner, *rows, active=False):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
+@pytest.mark.parametrize("event", ["full", "partial", "sidecar", "changed", "superseded"])
+def test_stage_probe_during_build_reaches_first_retired_publication(tmp_path, event):
+    with _controller(tmp_path, tmp_path / "final") as (owner, scan):
+        owner._Controller__explicit_staging_path_configured = True
+        measured = 96 if event == "partial" else 91
+        job, peer, successor = [_running(i, measured) for i in range(1, 4)]
+        for item in (job, peer, successor):
+            source = tmp_path / "one/remote" / item.name
+            source.write_bytes(b"x" * 100)
+            os.utime(source, (1700000000,) * 2)
+        key = job.file_id
+        versions = _observe(owner, key)
+        scan()
+        queued = _submit(owner, Controller.Command.Action.QUEUE, key)
+        owner.process()
+        assert queued == ["ok"]
+        _turn(owner, job, peer)
+        source = tmp_path / "one/remote" / job.name
+        stage = tmp_path / "one/stage" / job.name
+        sidecar = stage.with_name(stage.name + ".lftp-pget-status")
+        shutil.copy2(source, stage)
+        if event == "partial":
+            sidecar.write_text("size=100\n0.pos=88\n")
+        _turn(owner, job, peer, active=True)
+        assert _record(owner, key)["view"]["percent"] == measured
+        if event == "partial":
+            sidecar.unlink()
+        versions.clear()
+        pending = owner._pending_completions.regular
+        active = owner._Controller__active_scan_process
+        builder = owner._Controller__model_builder
+        build = builder.build_model
+
+        def finish_scan(*args, **kwargs):
+            result = build(*args, **kwargs)
+            assert pending.requested(pending.record(key))
+            if event == "sidecar":
+                sidecar.write_text("size=100\n0.pos=88\n")
+            elif event == "changed":
+                os.utime(stage, (1700000001,) * 2)
+            active._ScannerProcess__run_inline_scan()
+            if event == "superseded":
+                sidecar.write_text("size=100\n0.pos=75\n")
+                active._ScannerProcess__run_inline_scan()
+            return result
+
+        with patch.object(builder, "build_model", finish_scan):
+            _turn(owner, peer, successor)
+        assert versions and active.has_pending_results() and not pending.has_proof(key)
+        records = [entry.record() for _, _, entry in versions]
+        render_model_records({"records": records})
+        ready = event in ("full", "partial")
+        for row in records:
+            assert row["view"]["status"] == ("moving" if ready else "downloading")
+            assert row["view"]["percent"] == (100 if ready else measured)
+            assert row["state"] == "downloading" and row["transferred_size"] == measured
+            assert row["downloading_speed"] is None and row["eta"] is None
+            assert not row["view"]["actions"] and not row["final_move_succeeded"]
+        assert _record(owner, successor.file_id)["view"]["status"] == "downloading"
+        assert stage.exists() and not (tmp_path / "final/one" / job.name).exists()
+        assert not owner._peer_links.owns(key)
+        _turn(owner, peer, successor)
+        assert pending.has_proof(key) is (event in ("full", "partial", "changed"))
+        if ready:
+            assert _record(owner, key)["view"]["status"] == "moving"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
 def test_first_fresh_peer_poll_sees_rechecked_stage_after_inflight_turn(tmp_path):
     with _controller(tmp_path, tmp_path / "final") as (owner, scan):
         owner._Controller__explicit_staging_path_configured = True

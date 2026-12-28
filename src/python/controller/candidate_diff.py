@@ -213,6 +213,14 @@ class CandidateDiff:
             change, new_file, origin=self.candidate.local_source,
             route=partial(self.moves.route, trace_pending_decision=self.moves.tracing),
         )
+        if (reason is None and change == ModelDiff.Change.UPDATED and old_file is not None
+                and new_file is not None and not new_file.is_dir and new_file.state == ModelFile.State.DOWNLOADING
+                and self.candidate.transfer.evictions is not None
+                and new_file.file_id in self.candidate.transfer.evictions.file_ids
+                and new_file.file_id not in self.moves.parked and new_file.file_id not in self.moves.recovering):
+            row = deferred_regular_row(old_file, new_file, self.candidate, regular_authority(self.moves.controller, pending))
+            if row is not None:
+                return PreparedDiff(floor_disposition, floor_reset, False, presentation_only=row)
         if reason is not None:
             self.moves.deferred(new_file, reason)
             # Publishing a fully verified split does not admit a second,

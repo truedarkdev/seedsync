@@ -15,6 +15,7 @@ from .pending_completion_floor import regular_job_identity
 from .placement_completion import MoveBinding
 from .regular_probes import RegularProbeWindow
 from .scan.contract import ScannerResult
+from .scan.scanner_process import ScannerProcess
 from .scan.authority import datetime_strictly_after
 
 
@@ -208,7 +209,27 @@ class PendingRegular:
             self, file_id: str, authority: RegularAuthority,
             own_fence: tuple[object, str, int, int] | None = None, *, queued: bool = False,
     ) -> dict[str, object] | None:
-        proof = self._proofs.get(file_id)
+        return self._validate(file_id, authority, self._proofs.get(file_id), self._generation, own_fence, queued)
+
+    def presentation_probe(self, file_id: str, authority: RegularAuthority, process: object) -> SystemFile | None:
+        """Read a result that finished during this build. Never adopt it for placement."""
+        record = self.record(file_id)
+        if (not isinstance(process, ScannerProcess) or record is None or not self.requested(record) or not self._session
+                or self._session != authority.session or regular_job_identity(record.job) is None):
+            return None
+        snapshot = process.published_regular_probe(file_id, self._session)
+        if snapshot is None or snapshot[0] <= self._generation:
+            return None
+        generation, raw = snapshot
+        proof = dict(raw, scan_session=self._session, scan_generation=generation)
+        valid = self._validate(file_id, authority, proof, generation, None, False)
+        root = valid.get("root") if valid is not None else None
+        return root if isinstance(root, SystemFile) else None
+
+    def _validate(
+            self, file_id: str, authority: RegularAuthority, proof: dict[str, object] | None, generation: int,
+            own_fence: tuple[object, str, int, int] | None, queued: bool,
+    ) -> dict[str, object] | None:
         record = self.record(file_id)
         if (queued != (file_id in self._queued) or proof is None or record is None
                 or not authority.current(record, queued=queued)):
@@ -220,7 +241,7 @@ class PendingRegular:
                 or proof.get("retired_at") != record.retired_at
                 or type(proof.get("lifecycle")) is not int or proof.get("lifecycle") != record.lifecycle
                 or self._session != authority.session or proof.get("scan_session") != self._session
-                or type(proof.get("scan_generation")) is not int or proof.get("scan_generation") != self._generation
+                or type(proof.get("scan_generation")) is not int or proof.get("scan_generation") != generation
                 or datetime_strictly_after(proof.get("started_at"), record.retired_at) is not True
                 or not isinstance(root, SystemFile) or root.is_dir or root.name != record.name
                 or root.path_pair_id != record.pair_id or root.status_sidecar_ready or root.has_staging_collision

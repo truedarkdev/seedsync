@@ -425,6 +425,7 @@ class ScannerProcess:
         self.__revisit_tokens: dict[tuple[str, str], int] = {}
         self.__inline_scan_target_path_pair_ids: Optional[set[str]] = None
         self.__scan_generation = 0
+        self.__published_probes: tuple[int, dict[str, dict[str, object]]] | None = None
         self.__session_token = uuid.uuid4().hex
         self.__thread: Optional[threading.Thread] = None
         self.__terminate_event = threading.Event()
@@ -917,6 +918,15 @@ class ScannerProcess:
             if isinstance(metric, str):
                 diagnostics.observe_duration_aggregate(metric, aggregate, expected_generation=token[2])
 
+    def published_regular_probe(self, file_id: str, session: str) -> tuple[int, dict[str, object]] | None:
+        """Peek at the latest completed Active probe without draining the normal scan queue."""
+        snapshot = self.__published_probes
+        if (snapshot is None or session != self.__session_token or self.__terminate_event.is_set()
+                or snapshot[0] != self.__scan_generation or self.__queue is None):
+            return None
+        proof = snapshot[1].get(file_id)
+        return (snapshot[0], proof) if isinstance(proof, dict) else None
+
     def __publish_result(self, result: ScannerResult) -> None:
         assert self.__queue is not None
         if result.source is None:
@@ -926,6 +936,15 @@ class ScannerProcess:
             if _breadcrumb_effectively_enabled(self.__breadcrumb_trace, "scanner_process", "info"):
                 before_enqueue_monotonic_ms = time.monotonic_ns() // 1_000_000
         was_published = _publish_bounded_result(self.__queue, result)
+        # Retain only the bounded probe map, not the scan or its inventory.
+        # The producer hands off ownership at publication, and a new scan
+        # generation invalidates this snapshot even before its result arrives.
+        if result.producer == "active":
+            self.__published_probes = (
+                (result.generation, result.pending_regular_proofs)
+                if was_published and result.is_scan_final and not result.failed
+                and result.session_token == self.__session_token and result.pending_regular_proofs else None
+            )
         after_enqueue_monotonic_ms = None
         if before_enqueue_monotonic_ms is not None:
             with suppress(Exception):
