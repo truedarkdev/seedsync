@@ -85,7 +85,9 @@ class _ProgressiveScanAccumulator:
             Optional[str], tuple[int, dict[str, tuple[tuple[bool, bool], Optional[datetime]]]]
         ] = {}
         self.__recoverable_incomplete_pairs: set[Optional[str]] = set()
-        self.__local_access_denied_pairs: set[Optional[str]] = set()
+        # Membership fences commands until reconciliation. Only the recorded
+        # generation can attribute its own inventory failure to access denial.
+        self.__local_denial_generations: dict[PairId, int] = {}
         self.__session_has_progressive_evidence = False
         self.__last_touched_keys: set[tuple[Optional[str], str]] = set()
         self.__last_committed_changed_keys: set[tuple[Optional[str], str]] = set()
@@ -280,7 +282,7 @@ class _ProgressiveScanAccumulator:
         self.__session_token = session_token
         self.inventory.reset(self.side)
         self.__recoverable_incomplete_pairs.clear()
-        self.__local_access_denied_pairs.clear()
+        self.__local_denial_generations.clear()
         self.__root_scan_outcomes_by_pair.clear()
         self.__session_has_progressive_evidence = False
         self.__last_touched_keys.clear()
@@ -1226,7 +1228,7 @@ class _ProgressiveScanAccumulator:
         else:
             drain.terminal.add(pair_id)
         if pair_id in event.local_access_denied_pairs:
-            self.__local_access_denied_pairs.add(pair_id)
+            self.__local_denial_generations[pair_id] = generation
         drain.error_message = event.error_message
 
     def _apply_roots(self, observation: _Observation, drain: _Drain, source: SourceFacts, scan: Generation,
@@ -1310,7 +1312,7 @@ class _ProgressiveScanAccumulator:
             self.__last_final_comparison_proven_pairs.add(pair_id)
         drain.completed.add(pair_id)
         self.__recoverable_incomplete_pairs.discard(pair_id)
-        self.__local_access_denied_pairs.discard(pair_id)
+        self.__local_denial_generations.pop(pair_id, None)
         self._release_moves(observation)
 
     def _admit_roots(self, observation: _Observation, source: SourceFacts,
@@ -1578,9 +1580,10 @@ class _ProgressiveScanAccumulator:
                 self.__recoverable_incomplete_pairs.intersection(published_incomplete)
             ),
             terminal_failure_path_pair_ids=terminal_failure_path_pair_ids,
-            # The command fence survives a retry. Do not report the preceding
-            # denial as a new inventory failure during the next traversal.
-            local_access_denied_pairs=self.__local_access_denied_pairs.intersection(failed_generations),
+            local_access_denied_pairs={
+                pair for pair, generation in failed_generations.items()
+                if self.__local_denial_generations.get(pair) == generation
+            },
             error_message=drain.error_message,
             generation=drain.newest_generation,
             # The aggregate is the result consumed by ModelUpdater's
@@ -1970,7 +1973,7 @@ class _ProgressiveScanAccumulator:
         return outcome is not None and outcome[0] != (True, True)
 
     def access_denied(self, pair_id: PairId, path: str) -> bool:
-        return pair_id in self.__local_access_denied_pairs or self._incomplete_root(pair_id, path)
+        return pair_id in self.__local_denial_generations or self._incomplete_root(pair_id, path)
 
     def failure_pending(self, pair_id: PairId, path: str) -> bool:
         return self._source(pair_id).failure_pending or self._incomplete_root(pair_id, path)

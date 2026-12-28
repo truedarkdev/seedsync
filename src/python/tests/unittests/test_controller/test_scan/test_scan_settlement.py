@@ -1,6 +1,7 @@
 """Refresh admission must supersede inventory without granting path authority."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import os
 from threading import Event
 from unittest.mock import patch
@@ -9,7 +10,7 @@ import pytest
 
 from system import SystemScanner
 from tests.unittests.test_controller.test_scan.test_move_inventory import _summary
-from tests.unittests.test_controller.test_scan.test_partial_coverage import _controller, _denied
+from tests.unittests.test_controller.test_scan.test_partial_coverage import _controller, _denied, _during_local_scan
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
@@ -63,3 +64,60 @@ def test_scoped_successor_during_hidden_skip(tmp_path, next_pair, fail_next, cap
             assert _summary(controller) == ("up_to_date", 2, 10)
             assert not controller.scans.reconciled("one")
             assert not [r for r in caplog.records if r.name == "SystemScanner" and r.levelno >= 30]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("blocked", [".hidden", "visible"])
+def test_moved_stage_retry_does_not_inherit_a_previous_access_failure(tmp_path, blocked, caplog):
+    with _controller(tmp_path, tmp_path / "out") as (controller, scan):
+        final = tmp_path / "out" / "one"
+        stage = tmp_path / "one" / "stage"
+        local = controller._Controller__local_scan_process
+        updater = controller._Controller__updater
+        (final / "original").write_bytes(b"old")
+        with _denied(final / blocked):
+            scan()
+            assert _summary(controller) == ("up_to_date", 1, 3)
+            progress = controller.scans.evidence().progressive
+            assert progress.access_denied("one", blocked)
+            assert progress.partial_inventory("one").token == (local.session_token, local.generation)
+            name = "moving"
+            (stage / name).write_bytes(b"payload")
+            local.force_scan("one", caller="transfer_retirement")
+            with patch.object(local, "_ScannerProcess__publish_result", wraps=local._ScannerProcess__publish_result) as sent:
+                with _during_local_scan(local, name):
+                    # Placement finishes between the Stage manifest and its stat.
+                    token = updater.begin_final_move_local_root_invalidation(name, "one", local.generation)
+                    assert token is not None
+                    (stage / name).rename(final / name)
+                    updater.finish_final_move_local_root_invalidation(name, "one", token, True, datetime.now())
+            failure = sent.call_args.args[0]
+            assert failure.failed and failure.is_scan_final and failure.is_targeted_scan
+            assert failure.recoverable_failure_path_pair_ids == {"one"}
+            assert not failure.local_access_denied_pairs and not failure.partial
+            controller.process()
+            assert progress.partial_inventory("one") is None
+            assert progress.has_root_move_invalidation("one", name)
+            assert progress.access_denied("one", blocked) and not controller.scans.reconciled("one")
+            assert controller.scans.observation("local", "one", name) is None
+            assert controller.scans.observation("local", "one", blocked) is None
+            assert _summary(controller) == ("scanning", 1, 3)
+
+            # A disjoint publication cannot revive the previous denial either.
+            local.force_scan("two", caller="path_pair_refresh")
+            local.run_loop()
+            controller.process()
+            assert _summary(controller) == ("scanning", 1, 3)
+            local.force_scan("one", caller="path_pair_refresh")
+            with _during_local_scan(local, name):
+                controller.process()
+                assert _summary(controller) == ("scanning", 1, 3)
+            controller.process()
+            assert _summary(controller) == ("up_to_date", 2, 10)
+            assert controller.scans.observation("local", "one", blocked) is None
+            assert (final / name).read_bytes() == b"payload" and not (stage / name).exists()
+            assert not controller._Controller__lftp.queue.called
+            warnings = [r for r in caplog.records if r.name == "SystemScanner" and r.levelno >= 30]
+            assert bool(warnings) == (blocked == "visible")
+        scan()
+        assert controller.scans.reconciled("one") and not progress.access_denied("one", blocked)
