@@ -9,6 +9,7 @@ from system import SystemFile
 
 from .file_state_policy import LeafCompletion, settle_root_completion
 from .model_row_projection import fill_model_file
+from .pending_completion_floor import PendingCompletionRecord
 from .pending_regular import PendingRegular, RegularAuthority
 
 if TYPE_CHECKING:
@@ -32,7 +33,7 @@ def unchanged_stage(previous: ModelFile, candidate: ModelFile) -> bool:
 
 def project_regular_handoff(
         previous: ModelFile, candidate: ModelFile, pending: PendingRegular,
-        authority: RegularAuthority, builder: ModelBuilder,
+        authority: RegularAuthority, builder: ModelBuilder, progress: PendingCompletionRecord,
 ) -> bool:
     """Credit only the exact Stage probe, or retain the last reading while it runs.
 
@@ -67,6 +68,18 @@ def project_regular_handoff(
     if previous.state != ModelFile.State.DOWNLOADING or not pending.hold_for_observation(key, authority):
         return False
     candidate.state = ModelFile.State.DOWNLOADING
+    # The committed overlay can be newer than the structural row. Use its
+    # exact counters only for the job whose first Stage check is in flight.
+    retired = pending.record(key)
+    provenance = progress.provenance()
+    published = provenance.publication
+    if (retired is not None and provenance.committed and published is not None
+            and published.job_identity == provenance.identity == retired.job
+            and type(count := published.overlay.transferred_size) is int
+            and candidate.remote_size is not None and 0 <= count <= candidate.remote_size):
+        candidate.transferred_size = count
+        candidate.download_progress = published.overlay.download_progress
+        return True
     candidate.transferred_size = previous.transferred_size
     candidate.download_progress = previous.download_progress
     candidate.display_transferred_size = previous.display_transferred_size

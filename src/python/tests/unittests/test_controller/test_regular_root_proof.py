@@ -26,7 +26,7 @@ from tests.unittests.test_controller import test_model_updater as model_updater_
 from tests.pending_completion_fixture import completion_progress_field, seed_completion_progress
 
 
-def _running_regular(tmp_path, local_size, last_count, kind):
+def _running_regular(tmp_path, local_size, last_count, kind, *, total=10, checkpoint=False):
     pair = "selected"
     name = "pending.bin"
     key = ModelFile.build_file_id(name, pair)
@@ -36,17 +36,24 @@ def _running_regular(tmp_path, local_size, last_count, kind):
     final, staging = tmp_path / "final", tmp_path / "staging"
     final.mkdir()
     staging.mkdir()
-    (staging / name).write_bytes(b"0123456789")
+    (staging / name).write_bytes(b"x" * total)
     os.utime(staging / name, ns=(1, 1))
     controller._Controller__path_pairs_by_id = {pair: PathPair("/source", str(final), name=pair, id=pair)}
     controller._Controller__path_pair_staging_paths = {pair: str(staging)}
     controller.scan_authority.local = set()
     builder = controller._Controller__model_builder
+    if total != 10:
+        remote = SystemFile(name, total, False, mtime_ns=1)
+        remote.path_pair_id = pair
+        builder.set_remote_files([remote])
     if local_size is None:
         builder.set_local_files([])
     else:
         old = SystemFile(name, local_size, False, is_staging=True, mtime_ns=1)
         old.path_pair_id = pair
+        if checkpoint:
+            old.status_sidecar_ready = True
+            old.status_sidecar_coverage = (local_size, total)
         builder.adopt_local_root_scan_sources({key: (old, "local", 4)})
     controller._Controller__local_scan_process.session_token = "local"
     controller._Controller__local_scan_process.generation = 4
@@ -57,7 +64,7 @@ def _running_regular(tmp_path, local_size, last_count, kind):
     job = LftpJobStatus(1, kind, LftpJobStatus.State.RUNNING, name, "")
     job.path_pair_id = pair
     if last_count is not None:
-        job.total_transfer_state = LftpJobStatus.TransferState(last_count, 10, last_count * 10, 4, 1)
+        job.total_transfer_state = LftpJobStatus.TransferState(last_count, total, last_count * 100 // total, 4, 1)
     builder.set_lftp_statuses([job])
     model = controller._Controller__model = builder.build_model()
     controller._Controller__lftp.last_status_poll_healthy = True
@@ -111,6 +118,86 @@ def test_retired_file_does_not_return_to_remote_only_while_checking_its_staged_b
     controller._Controller__move_from_staging.assert_called_once_with("pending.bin", "selected")
     assert events[-2:] == ["moving", "downloaded"], events
     assert set(events[:-2]) <= {"downloading"}, events
+
+
+@pytest.mark.parametrize("kind", [LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET])
+@pytest.mark.parametrize("overlay_job", [1, 2])
+def test_retired_file_publishes_only_matching_overlay_while_waiting_for_stage(tmp_path, kind, overlay_job):
+    controller, updater, key = _running_regular(
+        tmp_path, 80, 90, kind, total=100, checkpoint=kind == LftpJobStatus.Type.PGET,
+    )
+    model = controller._Controller__model
+    identity = (overlay_job, kind.value)
+    assert model.publish_active_lftp_root_counters(
+        {key: ActiveProgressOverlay(99, 99, 4, 1)}, {key: identity}, lambda _: True,
+    )[1] == "accepted"
+    assert model.get_file(key).transferred_size == 90
+    published, job = model.published_file_with_job_identity(key)
+    assert job == identity and published.transferred_size == 99
+    listener = Mock()
+    observed = []
+    listener.file_updated.side_effect = lambda _, row: observed.append(
+        (row.transferred_size, row.download_progress, row.downloading_speed, row.eta)
+    )
+    model.add_listener(listener)
+    updater.update()
+    record = controller._pending_completions.regular.record(key)
+    assert record.job == (1, kind.value)
+    progress = controller._Controller__pending_completion_progress.record(key)
+    assert (progress.publication is not None) == (overlay_job == 1)
+    expected = 99 if overlay_job == 1 else 90
+    row = model.published_file(key)
+    assert row.state == ModelFile.State.DOWNLOADING and not row.complete_local_coverage
+    assert row.transferred_size == expected and row.download_progress == expected
+    assert row.downloading_speed is None and row.eta is None
+    assert observed and all(event == (expected, expected, None, None) for event in observed)
+    controller._Controller__move_from_staging.assert_not_called()
+
+
+@pytest.mark.parametrize("event", ["zero", "counter_zero", "lost", "stop", "new_job"])
+def test_overlay_handoff_does_not_override_a_new_owner_or_stage_reset(tmp_path, event):
+    kind = LftpJobStatus.Type.GET
+    controller, updater, key = _running_regular(tmp_path, 80, 90, kind, total=100)
+    model = controller._Controller__model
+    assert model.publish_active_lftp_root_counters(
+        {key: ActiveProgressOverlay(99, 99, 4, 1)}, {key: (1, kind.value)}, lambda _: True,
+    )[1] == "accepted"
+    builder = controller._Controller__model_builder
+    if event == "new_job":
+        job = LftpJobStatus(2, kind, LftpJobStatus.State.RUNNING, "pending.bin", "")
+        job.path_pair_id = "selected"
+        job.total_transfer_state = LftpJobStatus.TransferState(81, 100, 81, 5, 2)
+        controller._Controller__lftp.status.side_effect = [[job]]
+    elif event == "stop":
+        controller._Controller__is_explicitly_stopped.return_value = True
+        controller._Controller__persist.stopped_file_names.add(key)
+    elif event == "counter_zero":
+        assert model.publish_active_lftp_root_counters(
+            {key: ActiveProgressOverlay(0, 0, 0, None)}, {key: (1, kind.value)}, lambda _: True,
+        )[1] == "accepted"
+        assert model.published_file(key).transferred_size == 0
+    elif event == "lost":
+        builder.set_local_files([])
+    else:
+        zero = SystemFile("pending.bin", 0, False, is_staging=True, mtime_ns=1)
+        zero.path_pair_id = "selected"
+        builder.set_local_files([zero])
+    updater.update()
+    row = model.published_file(key)
+    if event == "new_job":
+        assert row.state == ModelFile.State.DOWNLOADING and row.transferred_size == 81
+        assert row.downloading_speed == 5
+    elif event == "zero":
+        # A new empty Local reading invalidates the overlay independently
+        # of any older measurement still retained by the builder.
+        assert row.local_size == 0 and row.transferred_size != 99
+        assert controller._Controller__pending_completion_progress.record(key).publication is None
+    elif event == "counter_zero":
+        assert row.transferred_size == row.download_progress == 0
+    else:
+        assert row.state == ModelFile.State.DEFAULT
+    assert not row.final_move_pending and not row.complete_local_coverage
+    controller._Controller__move_from_staging.assert_not_called()
 
 
 @pytest.mark.parametrize("release", ["timeout", "failed", "absent", "session", "wrong_job", "short"])
