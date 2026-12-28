@@ -103,6 +103,7 @@ class AutomaticMoveAttempts:
         self._prior_final = prior_final
         self._pre_admissions: dict[str, _PreAdmission] = {}
         self._attempted: set[str] = set()
+        self.current_token: object | None = None
 
     @property
     def available(self) -> bool:
@@ -177,7 +178,11 @@ class AutomaticMoveAttempts:
         try:
             if pre_admitted is None:
                 self._publish_pending(file, True)
-            result, lifecycle_current = place()
+            previous, self.current_token = self.current_token, token
+            try:
+                result, lifecycle_current = place()
+            finally:
+                self.current_token = previous
             if result is not None:
                 outcome = AutomaticMoveOutcome.resolve(result, prior_final=file_id in self._prior_final, quiet=quiet)
                 if not quiet:

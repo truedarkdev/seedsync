@@ -102,17 +102,21 @@ class PlacementStrategies:
             return
         if getattr(attempt.boundary, "native_only", False) is True:
             raise MovePublicationDeferred() from unavailable
-        # A disjoint transfer may continue only with an owned background
-        # copy. Never fall through to an inline copy or a journal replay.
-        if getattr(attempt.boundary, "peer_regular", False) is True and (
-                unavailable.errno != errno.EXDEV or not stat.S_ISREG(attempt.identity.st_mode)
+        # Only a verified root with an owned lane may fall back during a
+        # disjoint transfer. Keep cross-device copying on that lane.
+        peer = getattr(attempt.boundary, "peer_regular", False) is True
+        if peer and (
+                not stat.S_ISREG(attempt.identity.st_mode)
                 or attempt.prepared_root is None or attempt.copy is None or attempt.retirement is None):
             raise MovePublicationDeferred() from unavailable
         observe_fallback(unavailable)
         attempt.require_current()
         if attempt.retirement and stat.S_ISREG(attempt.identity.st_mode) and unavailable.errno != errno.EXDEV:
-            if self._accept(link(attempt), attempt) is None:
+            rejected = self._accept(link(attempt), attempt)
+            if rejected is None:
                 return
+            if peer:
+                raise MovePublicationDeferred() from rejected
             attempt.require_current()
         error = self._accept(self.copy(attempt), attempt)
         if error is not None:

@@ -96,7 +96,7 @@ class _AutomaticMoveBoundary:
             self, trace: CompletionTrace, controller: object,
             timed_model_lock: MeasuredLock | None, file: ModelFile,
             poll_correlation: Optional[str], *, require_pending_regular: bool = False,
-            peer_regular: bool = False, recovery_only: bool = False,
+            peer_regular: bool = False, recovery_only: bool = False, reservation: object | None = None,
     ) -> None:
         self.__controller = controller
         self.__file = file
@@ -104,6 +104,8 @@ class _AutomaticMoveBoundary:
         self.__requires_pending_regular = require_pending_regular or peer_regular
         self.__merge_namespace: Callable[[], bool] | None = None
         self.peer_regular = peer_regular
+        self.requires_atomic_publication = peer_regular
+        self.__reservation = reservation
         self.recovery_only = recovery_only
         self.publication_scope: Optional[MovePublicationScope] = None
         self.final_publication: Optional[FinalPublicationReceipt] = None
@@ -170,6 +172,10 @@ class _AutomaticMoveBoundary:
             )
         except Exception:
             pass
+
+    def submit_peer_link(self, attempt) -> None:
+        if self.peer_regular and self.__reservation is not None and self.publication_scope is not None:
+            self.__controller._peer_links.submit(self.__file, self.__reservation, self.publication_scope.binding, attempt)
 
     def pending_regular_proof(self) -> Optional[dict[str, object]]:
         return self.__pending_regular

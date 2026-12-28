@@ -359,6 +359,14 @@ class MoveCopyOwnership:
             return None
         return MoveCopyAttempt(pair.for_root(target), target, lambda: self._pairs.get(pair_id) is pair)
 
+    def link_attempt(self, pair_id: str, target: str) -> MoveCopyAttempt | None:
+        """Use either idle slot without moving a private copy or its failure to another lane."""
+        pair = self._configured_pair(pair_id)
+        if pair is None or any(target in lane.attempted_targets() for lane in pair.lanes):
+            return None
+        lane = next((lane for lane in pair.lanes if lane.idle()), None)
+        return MoveCopyAttempt(lane, target, lambda: self._pairs.get(pair_id) is pair) if lane is not None else None
+
     def child_attempt(self, pair_id: Optional[str], folder: str, target: str, *,
                       native: bool = False, retained_preparations: int = 0) -> Optional[MoveCopyAttempt]:
         pair = self._configured_pair(pair_id)

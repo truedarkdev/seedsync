@@ -409,7 +409,8 @@ class Controller:
                  context: Context,
                  persist: ControllerPersist, *,
                  persist_controller_state: Optional[Callable[[], None]] = None,
-                 controller_persist_path: str | None = None):
+                 controller_persist_path: str | None = None,
+                 retain_runtime: Callable[[], Callable[[], None] | None] | None = None):
         self.__context = context
         self.__persist = persist
         self.__persist_controller_path = controller_persist_path
@@ -498,6 +499,7 @@ class Controller:
         self._root_retries = RootMoveRetries()
         self.__child_retries = ChildPlacementRetries(self.__MOVE_RETRY_DELAYS)
         self._move_attempts = MoveReservations()
+        self._retain_runtime = retain_runtime
         self.__malformed_status_only_file_ids = set()
         self._auto_purge = AutoPurgeCandidates()
         self.__child_resumes = ChildResumeOwner()
@@ -1408,7 +1410,10 @@ class Controller:
         )
 
     def exit(self) -> None:
+        links = self._peer_links
+        links.seal()
         self.decisions.close()
+        links.close()
         if (turn := self.__dict__.get("runtime_turn")) is not None:
             self._shutdown.attempt("render diagnostics", turn.render_delivery.close)
 
@@ -1674,6 +1679,11 @@ class Controller:
     @cached_property
     def __resolve_safe_final_move_paths(self) -> Callable[..., tuple[str, str, str, str] | None]:
         return self.stage_execution.resolve
+
+    @cached_property
+    def _peer_links(self):
+        from .peer_link import PeerLinks
+        return PeerLinks(self)
 
     @cached_property
     def placement_projection(self) -> PlacementProjection:
@@ -2202,6 +2212,9 @@ class Controller:
     def __process_commands(self, terminal_deliveries: list[Callable[[], None]] | None = None):
         """Complete the current drain before resolving foreign ownership requests."""
         with terminal_replies(self.logger, terminal_deliveries) as deliveries:
+            links = self.__dict__.get("_peer_links")
+            if links is not None:
+                links.harvest()
             resets = getattr(self, "_queue_resets", None)
             if resets is not None:
                 resets.settle()
@@ -2210,7 +2223,8 @@ class Controller:
                                  self.command_targets.resolve, lambda: self.__model.structure_generation,
                                  self._pair_work, self._collisions,
                                  self.native_recovery.blocks_command, self._has_active_collision_comparison,
-                                 getattr(self, "_Controller__folder_writes", None), resets=resets)
+                                 getattr(self, "_Controller__folder_writes", None), resets=resets,
+                                 link_reserved=links.blocks if links else None)
             retry = self.__retry_moves
             writes = self._folder_command_writes()
             census_current = self._retry_execution().census_current

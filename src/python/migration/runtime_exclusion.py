@@ -7,6 +7,8 @@ import os
 import socket
 import stat
 from pathlib import Path
+from collections.abc import Callable
+from threading import Condition
 
 
 RUNTIME_LOCK_NAME = ".seedsync.runtime.lock"
@@ -30,6 +32,8 @@ class RuntimeExclusion:
         self.root = Path(os.path.abspath(config_root))
         self.path = self.root / RUNTIME_LOCK_NAME
         self.descriptor: int | None = None
+        self._lifetime = Condition()
+        self._retained = 0
         identity = _capture_root_identity(self.root)
         payload = json.dumps({
             "lock_version": 2,
@@ -122,11 +126,36 @@ class RuntimeExclusion:
                 )
             raise OSError(error, "Unable to acquire SeedSync runtime exclusion")
 
+    def retain_posix(self) -> Callable[[], None] | None:
+        """Keep the original flock until the last worker closes its own descriptor."""
+        with self._lifetime:
+            if os.name != "posix" or self.descriptor is None:
+                return None
+            descriptor = os.dup(self.descriptor)
+            self._retained += 1
+
+        def release_worker() -> None:
+            nonlocal descriptor
+            with self._lifetime:
+                if descriptor >= 0:
+                    os.close(descriptor)
+                    descriptor = -1
+                    self._retained -= 1
+                    self._lifetime.notify_all()
+
+        return release_worker
+
+    def wait_for_workers(self) -> None:
+        """A same-process restart must not compete with its own former workers."""
+        with self._lifetime:
+            self._lifetime.wait_for(lambda: not self._retained)
+
     def release(self) -> None:
-        if self.descriptor is None:
-            return
-        os.close(self.descriptor)
-        self.descriptor = None
+        with self._lifetime:
+            if self.descriptor is None:
+                return
+            os.close(self.descriptor)
+            self.descriptor = None
 
     def __enter__(self) -> "RuntimeExclusion":
         return self

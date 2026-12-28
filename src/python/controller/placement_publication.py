@@ -1547,6 +1547,8 @@ def publish_staging_no_replace(
     if copy_placement is None:
         copy_placement = cast(CopyPlacement | None, automatic_move_boundary)
     source, pending = _read_stage(src, automatic_move_boundary)
+    if getattr(automatic_move_boundary, "peer_regular", False) is True and pending is None:
+        raise MovePublicationDeferred()
     prepared_root = _prepared_root(src, dst, source, copy_placement)
     if isinstance(captured_stage, RetryStageCopy) and (
             prepared_root is None or rejected_native is not None or source is None or
@@ -1642,6 +1644,12 @@ def _record_fallback(attempt: PublicationAttempt, error: OSError) -> None:
 
 
 def _publish_link(attempt: PublicationAttempt) -> PublicationFact:
+    if getattr(attempt.boundary, "peer_regular", False) is True:
+        submit = getattr(attempt.boundary, "submit_peer_link", None)
+        if callable(submit):
+            submit(attempt)
+        raise MovePublicationDeferred()
+
     def publish() -> OSError | None:
         retirement = attempt.retirement
         assert retirement is not None

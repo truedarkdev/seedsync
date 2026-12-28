@@ -332,6 +332,7 @@ class CandidateMoves:
                 self.candidate.transfer.observations.correlation,
                 require_pending_regular=require_pending_regular,
                 peer_regular=route is CompletionRoute.PEER, recovery_only=route is CompletionRoute.JOURNAL,
+                reservation=self.attempts.current_token if route is CompletionRoute.PEER else None,
             )
             move_result = self.automatic_move(file.name, file.path_pair_id, boundary)
         else:
@@ -417,6 +418,9 @@ class CandidateMoves:
     def run(self,
             file: ModelFile, route: CompletionRoute, trace_completion_gate: bool = False, *, quiet: bool = False,
     ) -> None:
+        links = getattr(self.controller, "_peer_links", None)
+        if links is not None and links.owns(file.file_id) is True:
+            return
         resets = getattr(self.controller, "_queue_resets", None)
         if resets is not None and resets.overlaps(file.full_path, file.path_pair_id):
             return

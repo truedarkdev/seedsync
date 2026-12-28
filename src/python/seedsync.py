@@ -402,6 +402,7 @@ class Seedsync:
         controller = Controller(
             self.context, self.controller_persist,
             controller_persist_path=self.controller_persist_path,
+            retain_runtime=getattr(getattr(self, "runtime_exclusion", None), "retain_posix", None),
         )
 
         # Create auto queue
@@ -960,6 +961,7 @@ class Seedsync:
 def _run_process_loop(seedsync_factory: Callable[[], Seedsync] = Seedsync) -> None:
     """Reconstruct SeedSync after either an ordinary return or requested restart."""
     while True:
+        seedsync = None
         try:
             seedsync = seedsync_factory()
             seedsync.run()
@@ -968,14 +970,19 @@ def _run_process_loop(seedsync_factory: Callable[[], Seedsync] = Seedsync) -> No
         except ServiceRestart:
             if Seedsync.logger is not None:
                 Seedsync.logger.info("Restarting...")
-            continue
         except Exception as e:
             if Seedsync.logger is not None:
                 Seedsync.logger.exception("Caught exception")
             raise
 
-        if Seedsync.logger is not None:
-            Seedsync.logger.info("Exited successfully")
+        else:
+            if Seedsync.logger is not None:
+                Seedsync.logger.info("Exited successfully")
+        # Only wait on work retained by the instance we just stopped. A
+        # different process owning this configuration still fails startup.
+        lease = getattr(seedsync, "runtime_exclusion", None)
+        if isinstance(lease, RuntimeExclusion):
+            lease.wait_for_workers()
 
 
 if __name__ == "__main__":

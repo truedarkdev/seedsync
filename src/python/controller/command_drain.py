@@ -73,6 +73,7 @@ class CommandDrain(Generic[_FolderLaunch]):
     collision_overlaps: Callable[[str, str | None], bool]
     folder_writes: FolderWrites[_FolderLaunch, Command] | None = None
     resets: QueueResets | None = None
+    link_reserved: Callable[[object], bool] | None = None
     file_ids: set[str] = field(default_factory=set, init=False)
     deferred: list[Command] = field(default_factory=list, init=False)
     stopped: set[str] = field(default_factory=set, init=False)
@@ -186,6 +187,14 @@ class CommandDrain(Generic[_FolderLaunch]):
 
         for command, resumed_id in self.commands(reject_start):
             action = command.action
+            if self.link_reserved is not None and (
+                    self.link_reserved(self._target[0]) or self.link_reserved(command.filename)
+                    or ((target := self.resolve_target()) is not None and self.link_reserved(target.file_id))):
+                if command.origin == "startup_recovery":
+                    self.deferred.append(command)
+                else:
+                    reject(command, *_BUSY, self.resolve_target())
+                continue
             if action is Command.Action.STOP and pending and (file := self.resolve_target()) is not None:
                 # Keep Stop behind its root's admission, including a file
                 # awaiting an independent storage check on the worker.

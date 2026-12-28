@@ -718,7 +718,7 @@ def recover(
     if record is None:
         return None
     if record["version"] == 3:
-        return _recover_regular_link(src, dst, path, context, retirement_roots, record, tracker)
+        return _recover_regular_link(src, dst, path, context, retirement_roots, record, tracker, guarded=True)
     source, destination = _bind_copy_recovery(src, dst, context, retirement_roots, record)
     claim = record["claim"]
 
@@ -1132,9 +1132,41 @@ class NativeRenameReceipt:
             return False
 
 
+def _require_regular_record(path: str, record: RetirementRecord) -> None:
+    try:
+        if read(path) == record:
+            return
+    except (ValueError, RecursionError):
+        pass
+    raise OSError(errno.EAGAIN, "regular link intent changed", path)
+
+
+def _write_guarded_link(path: str, record: RetirementRecord, prior: RetirementRecord | None) -> None:
+    """Install a fresh intent exclusively and rejoin each phase after its slow sync.
+
+    The runtime lease and controller writer serialize application mutations.
+    Reject a displaced marker even when it changed during preparation.
+    """
+    directory = os.path.dirname(path)
+    before = file_stamp(os.lstat(path)) if prior is not None else None
+    with _durable_record_file(directory, record, bind_identity=True) as (temporary, stamp):
+        if file_stamp(os.lstat(temporary)) != stamp:
+            raise OSError(errno.EAGAIN, "regular link temporary changed", temporary)
+        if prior is None:
+            os.link(temporary, path, follow_symlinks=False)
+        else:
+            _require_regular_record(path, prior)
+            if file_stamp(os.lstat(path)) != before:
+                raise OSError(errno.EAGAIN, "regular link journal replaced", path)
+            os.replace(temporary, path)
+    sync_directory(directory)
+    _require_regular_record(path, record)
+
+
 def _recover_regular_link(src: str, dst: str, path: str,
                           context: Optional[list], roots: Optional[tuple[str, str]],
-                          record: RetirementRecord, tracker: Optional[RegularRetirementTracker] = None) -> Optional[bool]:
+                          record: RetirementRecord, tracker: Optional[RegularRetirementTracker] = None, *,
+                          guarded: bool = False) -> Optional[bool]:
     """Recover only the exact same-inode regular-file publication."""
     claim = record["claim"]
     if not _bound_to(record, os.path.abspath(src), os.path.abspath(dst), context) or \
@@ -1151,11 +1183,21 @@ def _recover_regular_link(src: str, dst: str, path: str,
         except FileNotFoundError:
             return False
 
+    def advance(phase: RetirementPhase) -> None:
+        if guarded:
+            updated = record.copy()
+            updated["phase"] = phase
+            _write_guarded_link(path, updated, record)
+            record["phase"] = phase
+        else:
+            _record_phase(path, record, phase)
+
     source_exists = path_exists(src)
     claim_exists = path_exists(claim)
     final_exists = path_exists(dst)
     if record["phase"] == "intent" and not final_exists and source_exists and not claim_exists and matches(src):
         # No link happened. Removing only our intent permits a normal retry.
+        _require_regular_record(path, record)
         os.unlink(path)
         sync_directory(os.path.dirname(path))
         return None
@@ -1168,7 +1210,7 @@ def _recover_regular_link(src: str, dst: str, path: str,
             return False
         if record["phase"] == "intent":
             sync_directory(os.path.dirname(dst))
-            _record_phase(path, record, "linked")
+            advance("linked")
         if roots_proof(src, dst, roots) != record["root_authority"] or \
                 not matches(src) or not matches(dst) or path_exists(claim):
             return False
@@ -1178,7 +1220,7 @@ def _recover_regular_link(src: str, dst: str, path: str,
     if claim_exists:
         if record["phase"] not in ("linked", "deleting") or not matches(claim):
             return False
-        _record_phase(path, record, "deleting")
+        advance("deleting")
         if roots_proof(src, dst, roots) != record["root_authority"] or \
                 path_exists(src) or not matches(dst) or not matches(claim):
             return False
@@ -1190,7 +1232,10 @@ def _recover_regular_link(src: str, dst: str, path: str,
             roots_proof(src, dst, roots) != record["root_authority"] or not matches(dst):
         return False
     sync_directory(os.path.dirname(src))
-    _confirm_settled(path, record)
+    if guarded and record["phase"] != "settled":
+        advance("settled")
+    else:
+        _confirm_settled(path, record)
     if tracker is not None:
         tracker.capture_regular_destination(dst, identity)
     return True
@@ -1198,7 +1243,8 @@ def _recover_regular_link(src: str, dst: str, path: str,
 
 def publish_regular_link(src: str, dst: str, journal_path: Optional[str],
                            context: Optional[list], roots: Optional[tuple[str, str]],
-                           tracker: Optional[RegularRetirementTracker]) -> OSError | None:
+                           tracker: Optional[RegularRetirementTracker], *,
+                           guard: Callable[[Callable[[], None]], None] | None = None) -> OSError | None:
     """Return a rejected link syscall only after durably clearing its untouched intent."""
     path = journal_path or source_marker_path(src)
     authority = roots_proof(src, dst, roots)
@@ -1213,14 +1259,36 @@ def publish_regular_link(src: str, dst: str, journal_path: Optional[str],
               "claim": claim, "source_identity": identity, "source_snapshot": snapshot,
               "final_snapshot": snapshot, "root_authority": authority, "directories": {},
               "phase": "intent", "context": context}
-    write(path, record)
+    if guard is None:
+        write(path, record)
+    else:
+        try:
+            _write_guarded_link(path, record, None)
+        except OSError as error:
+            if is_no_replace_capability_error(error) and not path_exists(path):
+                return error
+            raise
     link_attempted = False
-    try:
-        if roots_proof(src, dst, roots) != authority or not _regular_matches(src, identity, snapshot):
-            raise OSError(errno.EAGAIN, "regular link source changed", src)
+    intent = file_stamp(os.lstat(path)) if guard is not None else None
+
+    def intent_current() -> bool:
+        return intent is None or file_stamp(os.lstat(path)) == intent
+
+    def link() -> None:
+        nonlocal link_attempted
+        if not intent_current() or roots_proof(src, dst, roots) != authority or not _regular_matches(src, identity, snapshot):
+            raise OSError(errno.EAGAIN, "regular link source or intent changed", src)
         link_attempted = True
         os.link(src, dst, follow_symlinks=False)
-    except OSError as error:
+
+    if guard is not None:
+        _require_regular_record(path, record)
+    try:
+        if guard is None:
+            link()
+        else:
+            guard(link)
+    except Exception as error:
         # A failing transport is not proof that it left no link behind.
         # Retain the intent unless the exact authority and source remain
         # intact and both destination and claim are positively absent.
@@ -1228,18 +1296,19 @@ def publish_regular_link(src: str, dst: str, journal_path: Optional[str],
         try:
             untouched = roots_proof(src, dst, roots) == authority and \
                 _regular_matches(src, identity, snapshot) and \
-                not path_exists(dst) and not path_exists(claim)
+                not path_exists(dst) and not path_exists(claim) and intent_current()
         except OSError:
             pass
         if untouched:
             os.unlink(path)
             sync_directory(os.path.dirname(path))
-            if link_attempted:
+            if link_attempted and isinstance(error, OSError):
                 return error
         raise
     if tracker is not None:
         tracker.mutated()
-    if _recover_regular_link(src, dst, path, context, roots, record, tracker) is not True:
+    if not intent_current() or _recover_regular_link(
+            src, dst, path, context, roots, record, tracker, guarded=guard is not None) is not True:
         raise OSError(errno.EAGAIN, "regular link retirement pending", src)
     return None
 

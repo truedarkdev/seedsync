@@ -81,7 +81,7 @@ def owns_completion_publication(
 
 class CompletionBusy(Protocol):
     def __call__(self, pair_id: str | None, *, ignored_pending_completion_file_id: str | None = None,
-                 ignored_deferred_move_file_id: str | None = None) -> set[str]: ...
+                 ignored_deferred_move_file_id: str | None = None, ignored_move_attempt: object | None = None) -> set[str]: ...
 
 
 @dataclass(frozen=True)
@@ -263,7 +263,7 @@ class CompletionCustody:
                 (not requires_census(self.backend) or self.complete_membership(statuses)) and
                 all(status.path_pair_id in self.paths.pairs for status in statuses))
 
-    def root_ownership_clear(self, file: ModelFile) -> bool:
+    def root_ownership_clear(self, file: ModelFile, *, reservation: object | None = None) -> bool:
         """Disprove overlapping work on the controller's single writer."""
         pair_id = file.path_pair_id
         if (file.parent is not None or file.full_path != file.name or pair_id is None or pair_id not in self.paths.pairs or
@@ -297,6 +297,7 @@ class CompletionCustody:
         busy = self.busy_ids(
             pair_id, ignored_pending_completion_file_id=file.file_id,
             ignored_deferred_move_file_id=file.file_id,
+            **({"ignored_move_attempt": reservation} if reservation is not None else {}),
         )
         # A queued command may still carry a relative alias instead of a
         # canonical ID. The pair-specific busy snapshot resolved its scope.

@@ -345,19 +345,104 @@ def _collision_command(action, file_id, results):
     return value
 
 
-@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
-@pytest.mark.parametrize("peer_pair,change", [
-    ("pair-a", "none"), ("pair-b", "none"), ("pair-a", "source"), ("pair-a", "conflict"), ("pair-a", "stop"),
-])
-def test_retired_regular_copy_yields_to_peer_and_rechecks_publication(tmp_path, peer_pair, change, monkeypatch):
+@pytest.fixture
+def retired_regular(tmp_path, peer_pair, request):
     from controller.automatic_placement import _AutomaticMoveBoundary, regular_authority
+    from migration.runtime_exclusion import RuntimeExclusion
 
     controller, scans, roots, *_, peer_id = _collision_controller(tmp_path, peer_pair)
     stage, remote, final = roots["pair-a"]
     name, pair = "regular.bin", "pair-a"
     key = ModelFile.build_file_id(name, pair)
     source, destination = stage / name, final / name
-    (remote / name).write_bytes(b"selected")
+    names = (name, *getattr(request, "param", ()))
+    for selected in names:
+        (remote / selected).write_bytes(b"selected")
+    lease = RuntimeExclusion(tmp_path, "normal-runtime")
+    controller._retain_runtime = lease.retain_posix
+
+    def serve(*, complete=True):
+        from unittest.mock import MagicMock
+        from controller.lftp_status_intake import StatusReceipt
+        from lftp import Lftp
+
+        peer_stage, peer_remote, _ = roots[peer_pair]
+        status = LftpJobStatus(2, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, "peer.bin", "",
+                               remote_path=str(peer_remote / "peer.bin"), local_path=str(peer_stage))
+        status.path_pair_id = peer_pair
+        epoch = controller._Controller__progress_publication_epoch
+        rows = ((status.file_id, peer_pair, status.remote_path, status.local_path, status.type, status.state, None),)
+        statuses = [status]
+        receipt = StatusReceipt(statuses, epoch, None, (rows, True, complete, epoch, None))
+        with (controller.decisions.turn(),
+              patch.object(controller, "_Controller__lftp", MagicMock(spec=Lftp, last_status_poll_healthy=True)),
+              patch.object(controller._lftp_status, "latest", receipt),
+              patch.object(controller._lftp_status, "rows", statuses),
+              patch.object(controller._lftp_status, "expires_at", datetime.now() + timedelta(seconds=2))):
+            controller.decisions.serve()
+
+    def place(*, wait=True, selected=name):
+        key = ModelFile.build_file_id(selected, pair)
+        file = controller._Controller__model.get_file(key)
+        token = controller._reserve_move_attempt(key)
+        assert token is not None
+        try:
+            boundary = _AutomaticMoveBoundary(controller._Controller__updater.completion_trace, controller, None,
+                                              file, None, peer_regular=True, reservation=token)
+            assert boundary.pending_regular_proof() is not None
+            result = controller.stage_execution.move_automatic(selected, pair, boundary)
+        finally:
+            controller._release_move_attempt(key, token)
+        if not wait or not controller._peer_links.owns(key):
+            return result
+        assert result is Controller.MoveFromStagingResult.DEFERRED
+        job = controller._peer_links._jobs[key]
+        deadline = time.monotonic() + 5
+        while not job.future.done():
+            assert time.monotonic() < deadline
+            if controller.decisions._pending:
+                serve()
+            time.sleep(.002)
+        return controller._peer_links.finish(key)
+
+    try:
+        for scan in scans:
+            scan.run_init()
+            scan.run_loop()
+        controller.runtime_turn.run()
+        assert all(controller.scans.reconciled(k) for k in roots)
+        controller.placement_continuity.synchronize()
+        pending = controller._pending_completions
+        authority = regular_authority(controller, pending)
+        for job_id, selected in enumerate(names, 17):
+            selected_key = ModelFile.build_file_id(selected, pair)
+            (stage / selected).write_bytes(b"selected")
+            os.utime(stage / selected, ns=((remote / selected).stat().st_mtime_ns,) * 2)
+            pending.add((selected, pair, None))
+            pending.regular.retire(selected_key, selected, pair, (job_id, "get"), authority.binding(selected_key, pair))
+        active = scans[0]
+        pending.regular.schedule(authority, controller._Controller__active_scanner.set_pending_regular_requests,
+                                 active.force_scan)
+        active.run_loop()
+        pending.regular.observe(active.pop_latest_result(), active.generation, authority)
+        proof = pending.regular.current(key, authority)
+        assert proof and controller._Controller__model_builder.has_verified_pending_regular_source(key, proof["root"])
+        controller.decisions.start(scheduled=True)
+        yield controller, peer_id, key, source, destination, place, serve
+    finally:
+        controller.exit()
+        lease.release()
+        for scan in scans:
+            scan.close_queues()
+
+
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair,change", [
+    ("pair-a", "none"), ("pair-b", "none"), ("pair-a", "source"), ("pair-a", "conflict"), ("pair-a", "stop"),
+])
+def test_retired_regular_copy_yields_to_peer_and_rechecks_publication(retired_regular, peer_pair, change, monkeypatch):
+    controller, peer_id, key, source, destination, place, _ = retired_regular
+    pair = "pair-a"
     entered, release = Event(), Event()
     copy = placement_publication.copy_regular_file_to_temporary
     rename = placement_publication.rename_no_replace
@@ -374,33 +459,7 @@ def test_retired_regular_copy_yields_to_peer_and_rechecks_publication(tmp_path, 
             raise OSError(errno.EXDEV, "separate volumes")
         return rename(src, dst)
 
-    def place():
-        boundary = _AutomaticMoveBoundary(controller._Controller__updater.completion_trace, controller, None,
-                                          file, None, require_pending_regular=True, peer_regular=True)
-        assert boundary.pending_regular_proof() is not None
-        return controller.stage_execution.move_automatic(name, pair, boundary)
-
     try:
-        for scan in scans:
-            scan.run_init()
-            scan.run_loop()
-        controller.runtime_turn.run()
-        assert all(controller.scans.reconciled(k) for k in roots)
-        controller.placement_continuity.synchronize()
-        source.write_bytes(b"selected")
-        os.utime(source, ns=((remote / name).stat().st_mtime_ns,) * 2)
-        file = controller._Controller__model.get_file(key)
-        pending = controller._pending_completions
-        pending.add((name, pair, None))
-        authority = regular_authority(controller, pending)
-        pending.regular.retire(key, name, pair, (17, "get"), authority.binding(key, pair))
-        active = scans[0]
-        pending.regular.schedule(authority, controller._Controller__active_scanner.set_pending_regular_requests,
-                                 active.force_scan)
-        active.run_loop()
-        pending.regular.observe(active.pop_latest_result(), active.generation, authority)
-        proof = pending.regular.current(key, authority)
-        assert proof and controller._Controller__model_builder.has_verified_pending_regular_source(key, proof["root"])
         monkeypatch.setattr(placement_publication, "copy_regular_file_to_temporary", hold)
         monkeypatch.setattr(placement_publication, "rename_no_replace", across_devices)
         with controller._Controller__work_state_lock, controller._Controller__model_lock:
@@ -449,9 +508,560 @@ def test_retired_regular_copy_yields_to_peer_and_rechecks_publication(tmp_path, 
                 assert not destination.exists()
     finally:
         release.set()
+
+
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair,change", [
+    ("pair-a", "none"), ("pair-b", "none"), ("pair-a", "stop"), ("pair-a", "source"),
+    ("pair-a", "conflict"), ("pair-a", "sidecar"), ("pair-a", "link-unavailable"),
+    ("pair-a", "after-source"), ("pair-a", "after-final"), ("pair-a", "after-stop"),
+    ("pair-a", "after-interrupt"), ("pair-a", "interrupt"), ("pair-a", "refresh"),
+    ("pair-a", "marker"), ("pair-a", "after-marker"), ("pair-a", "delete"),
+])
+def test_retired_regular_link_during_peer_transfer(retired_regular, peer_pair, change, monkeypatch):
+    from controller import retirement_journal as journal
+
+    controller, peer_id, key, source, destination, place, _ = retired_regular
+    original = source.stat()
+    write, link = journal._write_guarded_link, os.link
+    entered, release = Event(), Event()
+    markers, attempts = [], []
+
+    def reject_rename(src, dst):
+        assert (src, dst) == (str(source), str(destination))
+        raise OSError(errno.EINVAL if peer_pair == "pair-a" else errno.ENOSYS, "unsupported")
+
+    def hold():
+        entered.set()
+        assert release.wait(5)
+        if change.endswith("interrupt"):
+            raise InterruptedError("interrupted")
+
+    def save(path, record, prior):
+        write(path, record, prior)
+        if record["phase"] == "intent":
+            markers.append((path, record["context"], record["root_authority"]))
+            if not change.startswith("after-"):
+                hold()
+
+    def publish(src, dst, **kwargs):
+        if src != str(source):
+            return link(src, dst, **kwargs)
+        attempts.append(dst)
+        if change == "link-unavailable":
+            raise OSError(errno.ENOTSUP, "no link")
+        link(src, dst, **kwargs)
+
+    recover = journal._recover_regular_link
+
+    def settle(*args, **kwargs):
+        if change.startswith("after-"):
+            hold()
+        return recover(*args, **kwargs)
+
+    monkeypatch.setattr(placement_publication, "rename_no_replace", reject_rename)
+    monkeypatch.setattr(placement_publication, "copy_regular_file_to_temporary", lambda *a, **k: pytest.fail("copy"))
+    monkeypatch.setattr(journal, "_write_guarded_link", save)
+    monkeypatch.setattr(journal, "_recover_regular_link", settle)
+    monkeypatch.setattr(os, "link", publish)
+    results = []
+    controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, peer_id, results))
+    controller._Controller__lftp.status.return_value = [_status(2, peer_pair, 15)]
+    controller._lftp_status.next_poll_at = None
+    controller.runtime_turn.run()
+    assert [code for code, _ in results] == [200]
+    assert controller.get_model_root_updates(peer_pair, [peer_id])["records"][0]["transferred_size"] == 15
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(place)
+        try:
+            assert entered.wait(1), future.result(1)
+            assert destination.exists() == change.startswith("after-")
+            for lock in (controller._Controller__work_state_lock, controller._Controller__model_lock,
+                         controller._Controller__command_flow_lock, controller._Controller__persist._ControllerPersist__lock,
+                         controller._path_pair_refresh.lock, controller._Controller__command_queue.mutex):
+                assert lock.acquire(blocking=False), "journal work retained a shared lock"
+                lock.release()
+            if change in ("stop", "after-stop"):
+                controller.queue_command(Controller.Command(Controller.Command.Action.STOP, key))
+            elif change == "delete":
+                controller.queue_command(Controller.Command(Controller.Command.Action.DELETE_LOCAL, key))
+            elif change == "refresh":
+                controller._path_pair_refresh.requested = True
+            elif change.endswith("marker"):
+                marker = markers[0][0]
+                record = journal.read(marker)
+                record["context"] = ["foreign"]
+                journal.write(marker, record)
+            elif change in ("source", "after-source", "after-final"):
+                replacement = source.with_suffix(".replacement")
+                replacement.write_bytes(b"replaced")
+                replacement.replace(destination if change == "after-final" else source)
+            elif change == "conflict":
+                destination.write_bytes(b"existing")
+            elif change == "sidecar":
+                source.with_name(source.name + ".lftp-pget-status").touch()
+        finally:
+            release.set()
+        result = future.result(2)
+    assert len(markers) == 1
+    marker, context, roots = markers[0]
+    if change in ("none", "after-stop"):
+        assert result is Controller.MoveFromStagingResult.COMPLETED
+        assert journal.read(marker)["phase"] == "settled"
+        assert not source.exists() and destination.read_bytes() == b"selected"
+        assert os.path.samestat(original, destination.stat())
+    else:
+        assert result is not Controller.MoveFromStagingResult.COMPLETED
+        assert source.read_bytes() == (b"replaced" if change.endswith("source") else b"selected")
+        if change.startswith("after-"):
+            assert destination.read_bytes() == (b"replaced" if change == "after-final" else b"selected")
+        elif change == "conflict":
+            assert destination.read_bytes() == b"existing"
+        else:
+            assert not destination.exists()
+        if change in ("stop", "delete", "sidecar", "link-unavailable", "refresh"):
+            assert not os.path.exists(marker)
+        elif change.endswith("marker"):
+            assert journal.read(marker)["context"] == ["foreign"]
+        else:
+            assert journal.read(marker)["phase"] == "intent"
+            monkeypatch.setattr(journal, "_recover_regular_link", recover)
+            if not change.startswith("after-") and change != "conflict":
+                assert place() is Controller.MoveFromStagingResult.DEFERRED
+            outcome = journal.recover(str(source), str(destination), marker, context,
+                                      tuple(roots[k]["configured_path"] for k in ("staging", "final")),
+                                      require_owned_directory=lambda _: pytest.fail("directory"))
+            if change == "after-interrupt":
+                assert outcome is True and not source.exists() and destination.read_bytes() == b"selected"
+            elif change == "interrupt":
+                assert outcome is None and not os.path.exists(marker)
+            else:
+                assert outcome is False and source.exists()
+    attempted = change.startswith("after-") or change in ("none", "link-unavailable", "conflict")
+    assert attempts == ([str(destination)] if attempted else [])
+
+
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair", ["pair-a", "pair-b"])
+@pytest.mark.parametrize("window", ["intent", "link", "linked", "unlink", "displaced"])
+def test_peer_link_owner_finishes_before_delete_can_dispatch(retired_regular, peer_pair, window, monkeypatch):
+    from controller import retirement_journal as journal
+
+    controller, peer_id, key, source, destination, place, _ = retired_regular
+    entered, release = Event(), Event()
+    sync, unlink, link = os.fsync, os.unlink, os.link
+    claims = []
+
+    def reject_rename(src, dst):
+        assert (src, dst) == (str(source), str(destination))
+        raise OSError(errno.EINVAL, "unsupported")
+
+    def hold():
+        entered.set()
+        assert release.wait(5)
+
+    def publish(src, dst, **kwargs):
+        if window == "link" and src == str(source):
+            hold()
+        link(src, dst, **kwargs)
+
+    def sync_file(fd):
+        temp = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if temp.name.startswith(".seedsync-retirement-write-"):
+            phase = journal.read(str(temp))["phase"]
+            if window == phase:
+                hold()
+            if window == "displaced" and phase == "deleting":
+                claims.extend(source.parent.glob(".seedsync-retire-*"))
+                hold()
+        sync(fd)
+
+    def remove(path, *args, **kwargs):
+        if window == "unlink" and os.path.basename(path).startswith(".seedsync-retire-"):
+            claims.append(Path(path))
+            hold()
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(placement_publication, "rename_no_replace", reject_rename)
+    monkeypatch.setattr(os, "fsync", sync_file)
+    monkeypatch.setattr(os, "link", publish)
+    monkeypatch.setattr(os, "unlink", remove)
+    admissions = controller._Controller__command_processes.admissions
+    action = Controller.Command.Action.DELETE_LOCAL
+    rejected = []
+    command = _collision_command(action, key, rejected)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(place)
+        try:
+            assert entered.wait(2), future.result(1)
+            assert destination.exists() == (window not in ("intent", "link"))
+            assert (source if not claims else claims[0]).read_bytes() == b"selected"
+            controller.queue_command(command)
+            aliases = []
+            for operation, target in (
+                (Controller.Command.Action.STOP, key),
+                (Controller.Command.Action.QUEUE, key),
+                (Controller.Command.Action.QUEUE, ModelFile.build_file_id(source.name + "/child", "pair-a")),
+                (Controller.Command.Action.STOP, source.name),
+            ):
+                controller.queue_command(_collision_command(operation, target, aliases))
+            assert not controller._peer_links.blocks(ModelFile.build_file_id(source.name, "pair-b"))
+            assert admissions.owns(command) and command in controller._Controller__command_queue.queue
+            assert not admissions.matches(command, key) and not admissions.native_for(key)
+            assert controller._reserve_move_attempt(key) is None
+            results = []
+            start = time.monotonic()
+            controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, peer_id, results))
+            for transferred in (15, 60):
+                controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
+                controller._lftp_status.next_poll_at = None
+                controller.runtime_turn.run()
+                row = controller.get_model_root_updates(peer_pair, [peer_id])["records"][0]
+                assert row["transferred_size"] == transferred
+                assert not admissions.matches(command, key) and not admissions.native_for(key)
+                assert [code for code, _ in aliases] == [503] * 4
+                assert [code for code, _ in rejected] == [503]
+                assert key not in controller._Controller__persist.final_move_succeeded_file_names
+                assert controller._peer_links.owns(key) and not future.done()
+            assert [code for code, _ in results] == [200]
+            print(window, peer_pair, "queue_ms", (results[0][1] - start) * 1000,
+                  "progress_ms", (time.monotonic() - start) * 1000)
+            if window == "displaced":
+                replacement = source.with_suffix(".replacement")
+                replacement.write_bytes(b"replaced")
+                replacement.replace(destination)
+        finally:
+            release.set()
+        result = future.result(2)
+    assert [code for code, _ in rejected] == [503]
+    assert not admissions.owns(command) and command not in controller._Controller__command_queue.queue
+    assert not admissions.matches(command, key) and not admissions.native_for(key)
+    assert not controller._peer_links.owns(key) and key not in controller._move_attempts.entries
+    if window == "intent":
+        assert result is Controller.MoveFromStagingResult.DEFERRED
+        assert source.read_bytes() == b"selected" and not destination.exists()
+    elif window == "displaced":
+        assert result is Controller.MoveFromStagingResult.FAILED
+        assert destination.read_bytes() == b"replaced" and claims[0].read_bytes() == b"selected"
+    else:
+        assert result is Controller.MoveFromStagingResult.COMPLETED
+        assert key in controller._Controller__persist.final_move_succeeded_file_names
+        assert not source.exists() and destination.read_bytes() == b"selected"
+        assert not any(source.parent.glob(".seedsync-retire-*"))
+
+
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair", ["pair-a"])
+@pytest.mark.parametrize("phase,restart", [
+    ("intent", False), ("linked", False), ("deleting", False), ("settled", False),
+    ("linked", True), ("deleting", True), ("settled", True),
+])
+def test_peer_link_preserves_intervening_journal_during_fsync(
+        retired_regular, peer_pair, phase, restart, monkeypatch, tmp_path):
+    from controller import retirement_journal as journal
+
+    controller, peer_id, key, source, destination, place, _ = retired_regular
+    marker = tmp_path / journal.marker_name(key)
+    fsync = os.fsync
+    replaced = []
+
+    def reject_rename(src, dst):
+        assert (src, dst) == (str(source), str(destination))
+        raise OSError(errno.EINVAL, "unsupported")
+
+    def displace(fd):
+        fsync(fd)
+        temp = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if temp.name.startswith(".seedsync-retirement-write-") and journal.read(str(temp))["phase"] == phase:
+            assert marker.exists() == (phase != "intent")
+            foreign = tmp_path / "foreign"
+            foreign.write_bytes(b"other owner")
+            foreign.replace(marker)
+            replaced.append(marker.stat())
+
+    monkeypatch.setattr(placement_publication, "rename_no_replace", reject_rename)
+    monkeypatch.setattr(os, "fsync", displace)
+    if restart:
+        with patch.object(journal, "_recover_regular_link", side_effect=InterruptedError("linked")):
+            assert place() is Controller.MoveFromStagingResult.FAILED
+        intent = journal.read(str(marker))
+        assert intent["phase"] == "intent" and source.samefile(destination)
+        with pytest.raises(OSError):
+            placement_publication.settle_retirement_journal(
+                str(source), str(destination), str(marker), intent["context"],
+                (str(source.parent), str(destination.parent)),
+            )
+    else:
+        assert place() is not Controller.MoveFromStagingResult.COMPLETED
+    assert len(replaced) == 1 and os.path.samestat(marker.stat(), replaced[0])
+    assert marker.read_bytes() == b"other owner"
+    assert not list(tmp_path.glob(".seedsync-retirement-write-*"))
+    assert source.exists() == (phase in ("intent", "linked"))
+    assert destination.exists() == (phase != "intent")
+    claims = list(source.parent.glob(".seedsync-retire-*"))
+    assert len(claims) == int(phase == "deleting")
+    for path in (source, destination, *claims):
+        if path.exists():
+            assert path.read_bytes() == b"selected"
+
+
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair", ["pair-a"])
+@pytest.mark.parametrize("failure", ["journal", "payload"])
+def test_peer_link_unsupported_waits_for_idle_before_fallback(retired_regular, peer_pair, failure, monkeypatch):
+    controller, peer_id, key, source, destination, place, _ = retired_regular
+    link = os.link
+    failures = []
+
+    def reject_rename(src, dst):
+        raise OSError(errno.EINVAL, "unsupported")
+
+    def reject_link(src, dst, **kwargs):
+        if (failure == "journal" and os.path.basename(src).startswith(".seedsync-retirement-write-")
+                or failure == "payload" and src == str(source)):
+            failures.append(src)
+            raise OSError(errno.ENOTSUP, "unsupported")
+        return link(src, dst, **kwargs)
+
+    monkeypatch.setattr(placement_publication, "rename_no_replace", reject_rename)
+    monkeypatch.setattr(os, "link", reject_link)
+    with patch.object(placement_publication, "copy_to_publish_temporary", side_effect=AssertionError("inline copy")):
+        assert place() is Controller.MoveFromStagingResult.DEFERRED
+    assert len(failures) == 1 and not destination.exists() and source.read_bytes() == b"selected"
+    assert controller.stage_execution.move(source.name, "pair-a") is Controller.MoveFromStagingResult.COMPLETED
+    assert not source.exists() and destination.read_bytes() == b"selected"
+
+
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair", ["pair-a"])
+@pytest.mark.parametrize("stale", ["census", "reservation", "proof", "lifecycle", "root", "restart"])
+def test_peer_link_writer_revalidates_current_owner(retired_regular, peer_pair, stale, monkeypatch):
+    controller, _, key, source, destination, place, serve = retired_regular
+
+    def reject_rename(*_):
+        raise OSError(errno.ENOTSUP, "unsupported")
+
+    monkeypatch.setattr(placement_publication, "rename_no_replace", reject_rename)
+    with controller.decisions.turn():
+        assert place(wait=False) is Controller.MoveFromStagingResult.DEFERRED
+    job = controller._peer_links._jobs[key]
+    deadline = time.monotonic() + 2
+    while not controller.decisions._pending:
+        assert time.monotonic() < deadline
+        time.sleep(.002)
+    foreign = object()
+    if stale == "reservation":
+        controller._move_attempts.entries[key] = foreign
+    elif stale == "proof":
+        controller._pending_completions.regular.discard(key)
+    elif stale == "lifecycle":
+        controller.transfer_lifecycle.advance(key)
+    elif stale == "root":
+        controller._Controller__path_pair_staging_paths["pair-a"] = str(source.parent / "other")
+    elif stale == "restart":
+        monkeypatch.setattr(controller._Controller__active_scan_process, "_ScannerProcess__session_token", "replacement")
+    serve(complete=stale != "census")
+    assert isinstance(job.future.exception(2), placement_publication.MovePublicationDeferred)
+    controller._peer_links.harvest()
+    assert not job.committed and not controller._peer_links.owns(key)
+    assert source.read_bytes() == b"selected" and not destination.exists()
+    if stale == "reservation":
+        assert controller._move_attempts.entries.pop(key) is foreign
+
+
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair", ["pair-a"])
+@pytest.mark.parametrize("phase", ["intent", "linked", "deleting"])
+def test_peer_link_shutdown_keeps_lease_until_worker_exits(
+        retired_regular, peer_pair, phase, tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from controller import retirement_journal as journal
+
+    controller, _, key, source, destination, place, serve = retired_regular
+    lease = controller._retain_runtime.__self__
+    marker = tmp_path / journal.marker_name(key)
+    entered, release = Event(), Event()
+    sync = os.fsync
+
+    def hold(fd):
+        sync(fd)
+        temp = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if temp.name.startswith(".seedsync-retirement-write-") and journal.read(str(temp))["phase"] == phase:
+            entered.set()
+            assert release.wait(8)
+            if phase != "intent":
+                raise InterruptedError("interrupted before phase installation")
+
+    def reject_rename(*_):
+        raise OSError(errno.EINVAL, "unsupported")
+
+    def contender():
+        result = subprocess.run([sys.executable, "-c", """
+from pathlib import Path
+import sys
+from migration.runtime_exclusion import RuntimeExclusion, RuntimeExclusionError
+from controller import placement_publication as fs, retirement_journal as journal
+root, src, dst, marker = sys.argv[1:]
+try:
+    lease = RuntimeExclusion(Path(root), "normal-runtime")
+except RuntimeExclusionError:
+    print("blocked")
+else:
+    with lease:
+        record = journal.read(marker)
+        if record:
+            assert fs.settle_retirement_journal(src, dst, marker, record["context"],
+                                               (str(Path(src).parent), str(Path(dst).parent))) is True
+        print("recovered" if record else "absent")
+""", str(tmp_path), str(source), str(destination), str(marker)],
+                                timeout=5, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    monkeypatch.setattr(placement_publication, "rename_no_replace", reject_rename)
+    monkeypatch.setattr(os, "fsync", hold)
+    with controller.decisions.turn():
+        assert place(wait=False) is Controller.MoveFromStagingResult.DEFERRED
+    job = controller._peer_links._jobs[key]
+    try:
+        deadline = time.monotonic() + 3
+        while not entered.wait(.002):
+            assert time.monotonic() < deadline
+            if controller.decisions._pending:
+                serve()
+        started = time.monotonic()
         controller.exit()
-        for scan in scans:
-            scan.close_queues()
+        elapsed = time.monotonic() - started
+        assert elapsed < 2 and not job.future.done()
+        lease.release()
+        assert lease.retain_posix() is None
+        assert contender() == "blocked"
+        assert controller._peer_links.owns(key) and controller._peer_links._closed
+        print("shutdown", phase, "elapsed_ms", elapsed * 1000)
+    finally:
+        release.set()
+    assert job.future.exception(2) is not None
+    assert contender() == ("absent" if phase == "intent" else "recovered")
+    assert source.exists() == (phase == "intent")
+    assert destination.exists() == (phase != "intent")
+    assert (source if source.exists() else destination).read_bytes() == b"selected"
+    assert not list(source.parent.glob(".seedsync-retire-*"))
+
+
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair", ["pair-a"])
+@pytest.mark.parametrize("retired_regular", [("second.bin", "third.bin")], indirect=True)
+def test_peer_link_uses_both_owned_slots_and_defers_only_when_full(retired_regular, peer_pair, monkeypatch):
+    controller, _, key, source, destination, place, serve = retired_regular
+    second, third = "second.bin", "third.bin"
+    second_key, third_key = (ModelFile.build_file_id(name, peer_pair) for name in (second, third))
+    entered = {name: Event() for name in (source.name, second)}
+    release = {name: Event() for name in entered}
+    link = os.link
+
+    def reject_rename(*_):
+        raise OSError(errno.EINVAL, "unsupported")
+
+    def hold(src, dst, **kwargs):
+        name = os.path.basename(src)
+        if name in entered:
+            entered[name].set()
+            assert release[name].wait(5)
+        link(src, dst, **kwargs)
+
+    def start(name):
+        with controller.decisions.turn():
+            assert place(wait=False, selected=name) is Controller.MoveFromStagingResult.DEFERRED
+        deadline = time.monotonic() + 2
+        while not entered[name].wait(.002):
+            assert time.monotonic() < deadline
+            if controller.decisions._pending:
+                serve()
+
+    monkeypatch.setattr(placement_publication, "rename_no_replace", reject_rename)
+    monkeypatch.setattr(os, "link", hold)
+    try:
+        start(source.name)
+        assert controller.placement_continuity.copies.link_attempt(peer_pair, key) is None
+        start(second)
+        assert controller._peer_links.owns(key) and controller._peer_links.owns(second_key)
+        assert place(wait=False, selected=third) is Controller.MoveFromStagingResult.DEFERRED
+        assert not controller._peer_links.owns(third_key) and third_key not in controller._move_attempts.entries
+        assert (source.parent / third).read_bytes() == b"selected"
+        release[second].set()
+        assert controller._peer_links._jobs[second_key].future.result(2) is None
+        with controller.decisions.turn():
+            controller._peer_links.harvest()
+        assert second_key in controller._Controller__persist.final_move_succeeded_file_names
+        assert (destination.parent / second).read_bytes() == b"selected"
+        assert not (source.parent / second).exists()
+        assert place(selected=third) is Controller.MoveFromStagingResult.COMPLETED
+        assert (destination.parent / third).read_bytes() == b"selected"
+        assert controller._peer_links.owns(key) and source.exists() and not destination.exists()
+    finally:
+        for gate in release.values():
+            gate.set()
+    assert controller._peer_links._jobs[key].future.result(2) is None
+    controller.runtime_turn.run()
+    assert not controller._peer_links and not source.exists() and destination.read_bytes() == b"selected"
+
+
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair", ["pair-a"])
+def test_peer_link_restart_waits_only_for_its_previous_worker(retired_regular, peer_pair, tmp_path, monkeypatch):
+    from common import ServiceExit, ServiceRestart
+    from controller import retirement_journal as journal
+    from migration.runtime_exclusion import RuntimeExclusion
+    from seedsync import _run_process_loop
+
+    controller, _, key, source, destination, place, serve = retired_regular
+    lease = controller._retain_runtime.__self__
+    entered, release, stopped, rebuilt = Event(), Event(), Event(), Event()
+    sync = os.fsync
+
+    def reject_rename(*_):
+        raise OSError(errno.EINVAL, "unsupported")
+
+    def hold(fd):
+        sync(fd)
+        temp = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if temp.name.startswith(".seedsync-retirement-write-") and journal.read(str(temp))["phase"] == "linked":
+            entered.set()
+            assert release.wait(6)
+
+    def first():
+        controller.exit()
+        lease.release()
+        stopped.set()
+        raise ServiceRestart()
+
+    def second():
+        with RuntimeExclusion(tmp_path, "normal-runtime"):
+            rebuilt.set()
+            assert not source.exists() and destination.read_bytes() == b"selected"
+            assert journal.read(str(tmp_path / journal.marker_name(key)))["phase"] == "settled"
+        raise ServiceExit()
+
+    instances = iter([SimpleNamespace(run=first, runtime_exclusion=lease), SimpleNamespace(run=second)])
+    monkeypatch.setattr(placement_publication, "rename_no_replace", reject_rename)
+    monkeypatch.setattr(os, "fsync", hold)
+    with controller.decisions.turn():
+        assert place(wait=False) is Controller.MoveFromStagingResult.DEFERRED
+    deadline = time.monotonic() + 2
+    while not entered.wait(.002):
+        assert time.monotonic() < deadline
+        if controller.decisions._pending:
+            serve()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_run_process_loop, lambda: next(instances))
+        try:
+            assert stopped.wait(2)
+            assert not rebuilt.wait(.1) and not future.done()
+        finally:
+            release.set()
+        future.result(2)
+    assert rebuilt.is_set()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires native collision custody")
