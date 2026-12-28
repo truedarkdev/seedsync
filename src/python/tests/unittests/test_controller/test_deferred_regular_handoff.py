@@ -161,6 +161,10 @@ def _check_conflicts(owner, previous, candidate, update, authority):
         return deferred_regular_row(previous, source, refresh, binding)
 
     assert project(evidence=replace(rows, epoch=rows.epoch + 1)) is None
+    with patch.object(owner, "_Controller__progress_publication_epoch", None):
+        assert project() is None
+    with patch.object(owner, "_completion_custody", None):
+        assert project() is None
     assert project(evidence=replace(rows, intake=rows.intake._replace(source="cached_retry"))) is None
     assert project(evidence=replace(rows, raw_index={key: [_running(7, 5)]})) is None
     assert project(binding=authority._replace(refreshing=True)) is None

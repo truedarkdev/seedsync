@@ -245,12 +245,18 @@ class CandidatePublication:
         """Only an intact, current poll can detach a previously published writer."""
         key, rows = file.file_id, self.transfer.rows
         controller = self.folders.controller
+        # A synchronous status adapter can report rows without owning
+        # publication epochs or a complete transfer census.
+        epoch = getattr(controller, "_Controller__progress_publication_epoch", None)
+        custody = getattr(controller, "_completion_custody", None)
+        if type(epoch) is not int or epoch != rows.epoch or not callable(custody):
+            return None
         state = controller._lftp_status
         census = state.origin(rows.epoch)
-        if (rows.epoch != controller._Controller__progress_publication_epoch or not rows.intake.accepted_snapshot
+        if (not rows.intake.accepted_snapshot
                 or census is None or not census.complete or census is not state.latest
                 or census.statuses is not rows.intake.rows or census.unobserved
-                or not controller._completion_custody().census_current()
+                or not custody().census_current()
                 or key in rows.raw_index or key in self.evidence.poll.active
                 or file.name in self.evidence.poll.unscoped
                 or any(row.path_pair_id in (None, file.path_pair_id) and retry_paths_overlap(row.name, file.name)
