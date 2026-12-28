@@ -69,6 +69,34 @@ def test_moving_bytes_require_matching_current_scan_evidence(event, expected):
     assert not folder.final_move_succeeded and folder.download_progress is None
 
 
+@pytest.mark.parametrize("collision", [False, True])
+def test_moving_checkpoint_handles_deep_trees_without_recursion(collision):
+    root, remote, local = ModelFile("folder", True), SystemFile("folder", 10, True), SystemFile("folder", 7, True)
+    root.path_pair_id = remote.path_pair_id = local.path_pair_id = "selected"
+    root.final_move_active = True
+    root.remote_size, root.local_size, root.transferred_size = 10, 7, 0
+    row, source, observed = root, remote, local
+    for _ in range(600):
+        child, target, entry = ModelFile("x", True), SystemFile("x", 10, True), SystemFile("x", 7, True)
+        child.remote_size, child.local_size = 10, 7
+        row.add_child(child)
+        source.add_child(target)
+        observed.add_child(entry)
+        row, source, observed = child, target, entry
+    observed.has_staging_collision = collision
+    leaf = ModelFile("part", False)
+    leaf.local_size = leaf.remote_size = 7
+    row.add_child(leaf)
+    source.add_child(SystemFile("part", 7, mtime_ns=1))
+    source.add_child(SystemFile("missing", 3, mtime_ns=1))
+    observed.add_child(SystemFile("part", 7, is_staging=True, mtime_ns=1))
+
+    credit_moving_checkpoint(root, remote, local)
+
+    assert root.transferred_size == (0 if collision else 7)
+    assert not root.complete_local_coverage and not root.final_move_succeeded
+
+
 def test_only_positive_absence_of_both_locations_is_conclusive(tmp_path):
     root = ModelFile("folder", True)
     stage, final = tmp_path / "stage", tmp_path / "final"

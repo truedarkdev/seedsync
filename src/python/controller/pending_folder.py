@@ -136,28 +136,32 @@ def waiting_folder(file: ModelFile) -> bool:
 
 def _moving_bytes(row: ModelFile, remote: SystemFile, local: SystemFile) -> int:
     """Count each unambiguous scanned leaf once, independently of job counters."""
-    if (row.explicitly_stopped or row.name != remote.name or row.name != local.name
-            or row.is_dir != remote.is_dir or row.is_dir != local.is_dir
-            or not exact_scan_name(remote) or not exact_scan_name(local)
-            or local.has_staging_collision or local.scan_incomplete or remote.scan_incomplete
-            or row.remote_size != remote.size or row.local_size != local.size):
-        return 0
-    if row.is_dir:
-        sources, observed = children_by_identity(remote), children_by_identity(local)
-        return sum(
-            _moving_bytes(child, source, match)
-            for child in row.iter_children()
-            if (source := sources.get(child.name)) is not None
-            and (match := observed.get(child.name)) is not None
-        )
-    if local.status_sidecar_ready:
-        # A sparse file length or a map for another total is not progress.
-        if (local.is_staging and row.resume_checkpoint_present and 0 < local.size < remote.size
-                and local.status_sidecar_coverage == (local.size, remote.size)):
-            return local.size
-        return 0
-    matches = matches_staging_leaf_metadata if local.is_staging else matches_portable_final_identity
-    return remote.size if matches(remote, local) else 0
+    total = 0
+    pending = [(row, remote, local)]
+    while pending:
+        row, remote, local = pending.pop()
+        if (row.explicitly_stopped or row.name != remote.name or row.name != local.name
+                or row.is_dir != remote.is_dir or row.is_dir != local.is_dir
+                or not exact_scan_name(remote) or not exact_scan_name(local)
+                or local.has_staging_collision or local.scan_incomplete or remote.scan_incomplete
+                or row.remote_size != remote.size or row.local_size != local.size):
+            continue
+        if row.is_dir:
+            sources, observed = children_by_identity(remote), children_by_identity(local)
+            for child in row.iter_children():
+                source, match = sources.get(child.name), observed.get(child.name)
+                if source is not None and match is not None:
+                    pending.append((child, source, match))
+        elif local.status_sidecar_ready:
+            # A sparse file length or a map for another total is not progress.
+            if (local.is_staging and row.resume_checkpoint_present and 0 < local.size < remote.size
+                    and local.status_sidecar_coverage == (local.size, remote.size)):
+                total += local.size
+        else:
+            matches = matches_staging_leaf_metadata if local.is_staging else matches_portable_final_identity
+            if matches(remote, local):
+                total += remote.size
+    return total
 
 
 def credit_moving_checkpoint(row: ModelFile, remote: SystemFile | None, local: SystemFile | None) -> None:
