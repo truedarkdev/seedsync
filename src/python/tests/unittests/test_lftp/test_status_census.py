@@ -536,3 +536,30 @@ def test_long_segment_time_never_overrides_other_census_checks(before, after):
     assert before in frame
     poll = mixed_poll(frame.replace(before, after, 1))
     assert not poll.complete and not poll.positive and not poll.rows
+
+
+@pytest.mark.parametrize('lead,rows,expected', [
+    (PGET_LEAD, PGET_ROWS, None),
+    (PGET_LEAD, PGET_ROWS.replace('@host', '@other'), 'title_endpoint_mismatch'),
+    (PGET_LEAD, PGET_ROWS + '\x1b[?2004h\n', 'title_terminal_control'),
+    (PGET_LEAD, PGET_ROWS + "\\chunk 1-30\n`/remote/different' at 10 (5%) [Receiving data]\n",
+     'title_pget_segment'),
+    (PGET_LEAD, PGET_ROWS + "`/remote/third file', got 10 of 20 (50%) [4] pget -c /x -o /stage/\n",
+     'title_pget_progress'),
+    (PGET_LEAD + PGET_QUEUE + 'cd /remote\n', PGET_ROWS, 'title_queue_cd'),
+    (PGET_LEAD + PGET_QUEUE + 'cd /remote [4] pget -c /other -o /stage/\n', PGET_ROWS, 'title_queue_cd'),
+    (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD + FOLDER_CHILD, 'title_mirror_child'),
+    (MIXED, FILE_ROW + FOLDER_ROW + SEGMENT_CHILD + FIRST_SEGMENT * 2, 'title_mirror_segment'),
+])
+def test_parallel_context_observation_does_not_change_membership(lead, rows, expected):
+    from common import native_poll
+
+    event = {}
+    plain = mixed_poll(lead + rows)
+    measured = native_poll.measure(lambda: mixed_poll(lead + rows), event)
+    assert measured.healthy and plain.healthy
+    assert measured.complete is plain.complete is (expected is None)
+    assert measured.positive is plain.positive is (expected is None)
+    assert len(measured.statuses) == len(plain.statuses) >= 2
+    assert event.get('reason') == expected
+    assert '/remote' not in repr(event)

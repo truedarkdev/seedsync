@@ -16,7 +16,7 @@ from tests.unittests.test_lftp import test_lftp, test_status_census as frames
 from web import WebAppBuilder
 
 
-@pytest.mark.parametrize("mode", ["enabled", "disabled", "broken", "complete"])
+@pytest.mark.parametrize("mode", ["enabled", "disabled", "broken", "complete", "mismatch"])
 def test_poll_observation(tmp_path, monkeypatch, mode):
     web = BaseTestWebApp()
     web.setUp()
@@ -33,8 +33,13 @@ def test_poll_observation(tmp_path, monkeypatch, mode):
             assert client.get(endpoint).json["enabled"] is enabled
             backend = test_lftp.TestLftp._build_status_poll_test_lftp()
             backend._Lftp__job_status_parser = LftpJobStatusParser()
-            lead = frames.PGET_LEAD if mode == "complete" else frames.PGET_LEAD.replace("900.1", "900.2")
-            backend._Lftp__run_command = MagicMock(return_value=frames.PREFIX + lead + frames.PGET_ROWS)
+            lead = frames.PGET_LEAD
+            rows = frames.PGET_ROWS
+            if mode == "mismatch":
+                lead = lead.replace("900.1", "900.2")
+            elif mode != "complete":
+                rows = rows.replace("@host", "@other")
+            backend._Lftp__run_command = MagicMock(return_value=frames.PREFIX + lead + rows)
             monkeypatch.setattr(owner, "_Controller__lftp", backend)
             if mode == "broken":
                 monkeypatch.setattr(owner.peer_observations, "append_poll", MagicMock(side_effect=RuntimeError))
@@ -71,7 +76,8 @@ def test_poll_observation(tmp_path, monkeypatch, mode):
             if mode == "complete":
                 assert event["absence"] and "reason" not in event
                 return
-            assert event["reason"] == "title_mismatch" and not event["absence"]
+            expected = "title_mismatch" if mode == "mismatch" else "title_endpoint_mismatch"
+            assert event["reason"] == expected and not event["absence"]
             for reason, latest in (
                 ("incomplete_census", receipt), ("missing_receipt", None),
                 ("missing_census", replace(receipt, census=None)),

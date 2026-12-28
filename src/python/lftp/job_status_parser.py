@@ -72,6 +72,13 @@ class _MembershipParse:
     mirror_children: dict[int, set[str]] = field(default_factory=dict)
     parallel_details: bool = True
     queue_endpoint: str | None = None
+    parallel_reason: str | None = None
+
+    def reject_parallel(self, reason: str) -> None:
+        self.parallel_details = False
+        # A later detail must not overwrite the first structural refusal.
+        if self.parallel_reason is None:
+            self.parallel_reason = reason
 
     def reject(self) -> None:
         self.complete = False
@@ -571,7 +578,12 @@ class LftpJobStatusParser:
         """Bind pget output directories only after verifying the entire repeated listing."""
         if (census.executing is None or census.terminal_controls
                 or not census.parallel_details or census.queue_endpoint is None):
-            native_poll.note("title_context")
+            native_poll.note(
+                "title_missing_execution" if census.executing is None else
+                "title_terminal_control" if census.terminal_controls else
+                "title_missing_endpoint" if census.queue_endpoint is None else
+                census.parallel_reason or "title_context"
+            )
             return False
         summaries = [census.executing, *census.repeats]
         if (len(summaries) != len(census.running_headers)
@@ -902,7 +914,7 @@ class LftpJobStatusParser:
                     native_poll.note("endpoint")
                     census.reject()
                 if lines[0].split("/", 3)[:3] != (census.queue_endpoint or "").split("/"):
-                    census.parallel_details = False
+                    census.reject_parallel("title_endpoint_mismatch")
                 lines.popleft()  # pop the 'sftp' line
 
                 # Data line may not exist. Peek before consuming so a following
@@ -920,7 +932,7 @@ class LftpJobStatusParser:
                     result_at2 = chunk_at2_m.search(line)
                     result_got = chunk_got_m.search(line)
                     if census.executing and not exact_progress(line, result.group("remote")):
-                        census.parallel_details = False
+                        census.reject_parallel("title_pget_progress")
 
                 id_ = int(result.group("id"))
                 name = os.path.basename(os.path.normpath(result.group("remote")))
@@ -987,7 +999,7 @@ class LftpJobStatusParser:
                 continue
 
             if known_options_mirror is not None:
-                census.parallel_details = False
+                census.reject_parallel("title_mirror_options")
                 census.running_headers.append(line)
                 id_, flags, remote_path, local_path, progress, exclusions = known_options_mirror
                 status = LftpJobStatus(job_id=id_,
@@ -1035,7 +1047,7 @@ class LftpJobStatusParser:
             # Note: this must be after the more restrictive mirror header above
             result = mirror_fl_header_m.search(line)
             if result:
-                census.parallel_details = False
+                census.reject_parallel("title_mirror_connecting")
                 census.running_headers.append(line)
                 # There may be a 'Connecting' or 'cd' line ahead, but not always
                 if lines and (
@@ -1066,12 +1078,12 @@ class LftpJobStatusParser:
             # detail. A mixed census needs an exact child or segment instead.
             if census.executing and census.parallel_details:
                 if prev_job is None or not lines:
-                    census.parallel_details = False
+                    census.reject_parallel("title_missing_detail")
                 elif prev_job.type == LftpJobStatus.Type.MIRROR:
                     if chunk_header_m.fullmatch(line):
-                        census.parallel_details = segments is not None and segments.accept(
-                            prev_job.id, line, chunk_at_m.fullmatch(lines[0]) or segment_terse_m.fullmatch(lines[0]),
-                        )
+                        if segments is None or not segments.accept(
+                                prev_job.id, line, chunk_at_m.fullmatch(lines[0]) or segment_terse_m.fullmatch(lines[0])):
+                            census.reject_parallel("title_mirror_segment")
                     else:
                         segments = None
                         child = filename_m.fullmatch(line)
@@ -1080,7 +1092,7 @@ class LftpJobStatusParser:
                                 or re.search(r"\[\d+\]\s+(?:mirror|pget|get)\s", name)
                                 or name in census.mirror_children.get(prev_job.id, ())
                                 or not exact_progress(lines[0], posixpath.basename(name))):
-                            census.parallel_details = False
+                            census.reject_parallel("title_mirror_child")
                         else:
                             census.mirror_children.setdefault(prev_job.id, set()).add(name)
                             got = chunk_got_m.fullmatch(lines[0])
@@ -1089,7 +1101,7 @@ class LftpJobStatusParser:
                 elif not chunk_header_m.fullmatch(line) or not (
                         exact_progress(lines[0], prev_job.remote_path)
                         or ((short := segment_terse_m.fullmatch(lines[0])) and short["name"] == prev_job.remote_path)):
-                    census.parallel_details = False
+                    census.reject_parallel("title_pget_segment")
 
             # Search for filename
             result = filename_m.search(line)
@@ -1393,7 +1405,7 @@ class LftpJobStatusParser:
                         queue.append(status)
                     elif re.match(r"^cd\s.*$", line):
                         # 'cd' line after pget, ignore
-                        census.parallel_details = False
+                        census.reject_parallel("title_queue_cd")
                         lines.popleft()
                     else:
                         # no match, exit loop
