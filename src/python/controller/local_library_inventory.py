@@ -43,6 +43,7 @@ class LocalLibraryInventory:
     """Replace the revision and its copy-on-write values as one snapshot."""
 
     def __init__(self, initial: dict[Scope, LocalInventory] | None = None):
+        self._pending_denials: set[Scope] = set()
         self._snapshot: tuple[int, dict[Scope, LocalInventory]] = (0, dict(initial or {}))
 
     @property
@@ -54,7 +55,11 @@ class LocalLibraryInventory:
         return self._snapshot[0]
 
     def get(self, scope: Scope) -> LocalInventory | None:
-        return self._snapshot[1].get(scope)
+        value = self._snapshot[1].get(scope)
+        # Builder decisions must still see the denial before settlement.
+        if scope in self._pending_denials and value is not None:
+            return value.with_state("stale")
+        return value
 
     def _replace(self, updated: dict[Scope, LocalInventory]) -> None:
         revision, previous = self._snapshot
@@ -62,6 +67,7 @@ class LocalLibraryInventory:
             self._snapshot = revision + 1, updated
 
     def clear(self) -> None:
+        self._pending_denials.clear()
         self._replace({})
 
     def begin_generation(self, enabled: Set[Scope]) -> None:
@@ -70,6 +76,16 @@ class LocalLibraryInventory:
             for scope, value in self._snapshot[1].items()
             if scope in enabled
         })
+
+    def defer_denial(self, scope: Scope) -> None:
+        # Keep the last published value until this turn either admits the
+        # exact readable survey or rejects it. No path authority is granted.
+        self._pending_denials.add(scope)
+
+    def finish_denials(self) -> None:
+        if self._pending_denials:
+            denied, self._pending_denials = self._pending_denials, set()
+            self.observe(set(), set(), denied, True, set(), None, denied)
 
     def observe(
             self, scanned: Set[Scope], completed: Set[Scope], unknown: Set[Scope], failed: bool,
@@ -83,6 +99,8 @@ class LocalLibraryInventory:
             existing = updated.get(scope)
             terminal_failure = scope in terminal if terminal is not None else failed and scope not in recoverable
             if scope in access_denied:
+                if scope in self._pending_denials:
+                    continue
                 state = "stale"
             elif terminal_failure:
                 state = "stale" if existing is not None else "waiting_for_scan"
@@ -105,6 +123,7 @@ class LocalLibraryInventory:
 
     def publish_readable(self, scope: Scope, totals: tuple[int, int]) -> None:
         self._replace({**self._snapshot[1], scope: LocalInventory(*totals, "up_to_date")})
+        self._pending_denials.discard(scope)
 
     def add_regular_file(self, scope: Scope, size: int) -> None:
         current = self._snapshot[1][scope]

@@ -234,6 +234,14 @@ def adopt_sources(
             raw_scanned_ids = getattr(scan_wave.drain.local, "scanned_path_pair_ids", set())
             raw_completed_ids = getattr(scan_wave.drain.local, "completed_path_pair_ids", set())
             raw_unknown_ids = getattr(scan_wave.drain.local, "unknown_path_pair_ids", set())
+            local = scan_wave.drain.local
+            accumulator = scan_wave.intake.local.accumulator
+            if isinstance(model_builder, ModelBuilder) and isinstance(accumulator, _ProgressiveScanAccumulator):
+                for pair in local.local_access_denied_pairs:
+                    survey = accumulator.partial_inventory(pair)
+                    if (survey is not None and survey.readable_totals is not None
+                            and getattr(local, "_scan_failure_tokens_by_pair", {}).get(pair) == survey.token):
+                        model_builder.defer_local_inventory_denial(pair)
             inventory_observer(
                 set(raw_scanned_ids) if isinstance(raw_scanned_ids, set) else set(),
                 set(raw_completed_ids) if isinstance(raw_completed_ids, set) else set(),

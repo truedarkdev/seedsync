@@ -404,6 +404,69 @@ def test_readable_inventory_skips_local_gaps_without_granting_absence(tmp_path, 
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("blocked", [".Trash", "ordinary/denied"])
+def test_scoped_refresh_never_publishes_a_provisional_denial(tmp_path, blocked):
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        final = tmp_path / "final" / "one"
+        (final / "item").write_bytes(b"old")
+        (final / ".Recycle.Bin").mkdir()
+        updater = controller._Controller__updater
+        before_settlement = updater._apply_worker_results
+        builder = controller._Controller__model_builder
+        snapshots = []
+
+        def observe(*args, **kwargs):
+            snapshots.append(builder.local_library_inventory_snapshot()[1]["one"])
+            return before_settlement(*args, **kwargs)
+
+        with _denied(final / blocked):
+            scan()
+            with patch.object(updater, "_apply_worker_results", observe):
+                for size in (5, 6):
+                    (final / "item").write_bytes(b"x" * size)
+                    controller.scans.prioritize_path_pair_scan("one")
+                    scan()
+                    current = builder.local_library_inventory_snapshot()[1]["one"]
+                    assert (current.state, current.file_count, current.size) == ("up_to_date", 1, size)
+                    assert not controller.scans.reconciled("one")
+                    assert controller.scans.observation("local", "one", blocked + "/item") is None
+            assert [(row.state, row.size) for row in snapshots] == [("up_to_date", 3), ("up_to_date", 5)]
+            assert controller.scans.reconciled("two")
+            assert not controller._Controller__lftp.queue.called
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("failure", ["adoption", "superseded", "aborted"])
+def test_unsettled_readable_survey_fails_closed_in_the_same_turn(tmp_path, failure):
+    with _controller(tmp_path, tmp_path / "final") as (controller, scan):
+        final = tmp_path / "final" / "one"
+        (final / "item").write_bytes(b"old")
+        scan()
+        (final / "item").write_bytes(b"changed")
+        builder = controller._Controller__model_builder
+        updater = controller._Controller__updater
+        with _denied(final / ".Trash"):
+            if failure == "adoption":
+                with patch.object(builder, "adopt_local_root_scan_sources", side_effect=RuntimeError("reject")):
+                    scan()
+            elif failure == "superseded":
+                with patch("controller.scan_commit.current_pair_scan_cohort", return_value=None):
+                    scan()
+            else:
+                controller._Controller__local_scan_process.run_loop()
+                with patch.object(updater, "_apply_worker_results", side_effect=RuntimeError("abort")):
+                    with pytest.raises(RuntimeError, match="abort"):
+                        updater.update()
+            current = builder.local_library_inventory_snapshot()[1]["one"]
+            assert (current.state, current.file_count, current.size) == ("stale", 1, 3)
+            assert not controller.scans.reconciled("one")
+            assert not controller._Controller__lftp.queue.called
+            scan()
+            recovered = builder.local_library_inventory_snapshot()[1]["one"]
+            assert (recovered.state, recovered.size) == ("up_to_date", 7)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
 def test_hidden_descendant_does_not_consume_the_ordinary_denial_warning(tmp_path, caplog):
     with _controller(tmp_path, tmp_path / "final") as (controller, scan):
         final = tmp_path / "final" / "one"

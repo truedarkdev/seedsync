@@ -399,6 +399,12 @@ class ModelBuilder:
     def record_local_inventory_completion(self, path_pair_ids: Set[Optional[str]]) -> None:
         self.__local_inventory.complete(path_pair_ids, self.__local_files_by_pair)
 
+    def defer_local_inventory_denial(self, pair: str | None) -> None:
+        self.__local_inventory.defer_denial(pair)
+
+    def finish_local_inventory_denials(self) -> None:
+        self.__local_inventory.finish_denials()
+
     def record_readable_local_inventory(self, pair: str | None, totals: tuple[int, int]) -> None:
         self.__local_inventory.publish_readable(pair, totals)
 

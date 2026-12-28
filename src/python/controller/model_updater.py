@@ -1195,6 +1195,8 @@ class ModelUpdater:
             build_triggered = self._update_once(child_trace=child_trace)
             update_succeeded = True
         finally:
+            if not update_succeeded and isinstance(model_builder, ModelBuilder):
+                model_builder.finish_local_inventory_denials()
             self._checkpoint_ownership.finish(update_succeeded)
             with suppress(Exception):
                 self.__active_progress_trace.flush()
@@ -2307,6 +2309,8 @@ class ModelUpdater:
             folders, model_builder, scan_wave, sources, choice, self.__remote_refresh_overlay,
             self._REMOTE_OVERLAY_RECHECK_SECONDS, self.__local_addition_render, transfer, evidence,
         )
+        if isinstance(model_builder, ModelBuilder):
+            model_builder.finish_local_inventory_denials()
         # Recovery checks each enabled pair's standing, current scan tokens.
         recovery = self._recover_startup(scan_wave, evidence.enabled, evidence, model_builder)
         publish_scan(folders, model_builder, scan_wave, sources, choice, transfer, authority,
