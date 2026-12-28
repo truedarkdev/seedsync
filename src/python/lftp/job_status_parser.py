@@ -520,9 +520,10 @@ class LftpJobStatusParser:
             and all(posixpath.isabs(row.remote_path) and posixpath.isabs(row.local_path) for row in statuses)
         )
         complete_repeated_pget = known_membership and census.complete and self.__single_repeated_pget(census, statuses)
+        verified_pgets = (known_membership and (complete_repeated_pget or bool(census.repeats))
+                          and self.__verify_pget_titles(census, statuses))
         self.__last_census_complete = known_membership and (
-            legacy_match or complete_repeated_summary or complete_repeated_pget
-            or self.__parallel_pget_census(census, statuses)
+            legacy_match or complete_repeated_summary or complete_repeated_pget or verified_pgets
         )
         if running_ids and (self.__last_census_complete or repeated_mirrors):
             self.__last_running_row_provenance = LftpRunningRowProvenance.UNAMBIGUOUS
@@ -547,9 +548,9 @@ class LftpJobStatusParser:
         return True
 
     @classmethod
-    def __parallel_pget_census(cls, census: _MembershipParse, statuses: list[LftpJobStatus]) -> bool:
-        """Account for every executing and queued title in a parallel pget listing."""
-        if (not census.repeats or census.executing is None or census.terminal_controls
+    def __verify_pget_titles(cls, census: _MembershipParse, statuses: list[LftpJobStatus]) -> bool:
+        """Bind pget output directories only after verifying the entire repeated listing."""
+        if (census.executing is None or census.terminal_controls
                 or not census.parallel_details or census.queue_endpoint is None):
             return False
         summaries = [census.executing, *census.repeats]
@@ -575,6 +576,7 @@ class LftpJobStatusParser:
         # uniqueness again without it, including commands still in the queue.
         sources, destinations = set(), set()
         folders = set()
+        directories = []
         for row, header in zip(statuses, [*census.queued_headers, *census.running_headers], strict=True):
             if (row.type not in (LftpJobStatus.Type.PGET, LftpJobStatus.Type.MIRROR) or row.id <= 0
                     or not posixpath.isabs(row.remote_path) or row.remote_path.startswith("//")
@@ -600,7 +602,10 @@ class LftpJobStatusParser:
                     or remote not in (row.remote_path, f'"{row.remote_path}"', f"'{row.remote_path}'")):
                 return False
             if row.state == LftpJobStatus.State.RUNNING and not local.endswith("/"):
+                if row.type != LftpJobStatus.Type.PGET or row.local_path != local:
+                    return False
                 local = local.rpartition("  --")[0]
+                directories.append((row, local))
             if (not posixpath.isabs(local) or local.startswith("//") or not local.endswith("/")
                     or " --" in local or any(c in header for c in "\t\x1b\x00")):
                 return False
@@ -616,6 +621,11 @@ class LftpJobStatusParser:
             if (any(path.startswith(folder + "/") for path in sources)
                     or any(path.startswith(target + "/") for path in destinations)):
                 return False
+        # A literal path can look like a speed. Only the exact one-space
+        # summary and two-space standalone title establish a rate suffix.
+        # A mismatch anywhere leaves every parsed destination untouched.
+        for row, directory in directories:
+            row.local_path = directory
         return True
 
     @classmethod
@@ -855,7 +865,7 @@ class LftpJobStatusParser:
                     raise ValueError("Missing the 'sftp' line for pget header '{}'".format(line))
                 if re.fullmatch(r"sftp://\S+@\S+", lines[0]) is None:
                     census.reject()
-                if census.repeats and lines[0].split("/", 3)[:3] != (census.queue_endpoint or "").split("/"):
+                if lines[0].split("/", 3)[:3] != (census.queue_endpoint or "").split("/"):
                     census.parallel_details = False
                 lines.popleft()  # pop the 'sftp' line
 
@@ -873,7 +883,7 @@ class LftpJobStatusParser:
                     result_at = chunk_at_m.search(line)
                     result_at2 = chunk_at2_m.search(line)
                     result_got = chunk_got_m.search(line)
-                    if census.repeats and not exact_progress(line, result.group("remote")):
+                    if census.executing and not exact_progress(line, result.group("remote")):
                         census.parallel_details = False
 
                 id_ = int(result.group("id"))
@@ -1018,7 +1028,7 @@ class LftpJobStatusParser:
 
             # Compatibility parsing below can ignore or partially consume a
             # detail. A mixed census needs an exact child or segment instead.
-            if census.repeats and census.parallel_details:
+            if census.executing and census.parallel_details:
                 if prev_job is None or not lines:
                     census.parallel_details = False
                 elif prev_job.type == LftpJobStatus.Type.MIRROR:

@@ -449,3 +449,43 @@ def test_mixed_poll_accepts_remaining_mirror_segments_for_each_child(chunks):
 def test_unbound_mirror_segments_never_confirm_absence(child):
     poll = mixed_poll(MIXED + FILE_ROW + FOLDER_ROW + child)
     assert not poll.complete and not poll.positive and not poll.rows
+
+
+@pytest.mark.parametrize('lead,rows', [
+    (f'Now executing: {FILE_SUMMARY}\n', FILE_ROW),
+    (PGET_LEAD, PGET_ROWS),
+    (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD),
+])
+def test_verified_pget_directory_excludes_rate_at_the_native_poll_boundary(lead, rows):
+    body = (lead + rows).replace('/remote/second', '"/remote/other  -- file.bin"')
+    first = mixed_poll(body)
+    later = mixed_poll(body.replace('2.5 MiB/s', '3.2 MiB/s'))
+    for poll in (first, later):
+        assert poll.complete and poll.positive
+        assert poll.statuses[0].name == 'other  -- file.bin'
+        assert all(row.local_path == '/stage/' for row in poll.statuses)
+        assert all(row[3] == '/stage/' for row in poll.rows)
+    assert first.rows == later.rows
+
+
+@pytest.mark.parametrize('lead,rows', [
+    (f'Now executing: {FILE_SUMMARY.replace("2.5", "2.6")}\n', FILE_ROW),
+    (f'Now executing: {FILE_SUMMARY.replace("/stage/", "/other/")}\n', FILE_ROW),
+    (f'Now executing: {FILE_SUMMARY}\n', FILE_ROW.replace('@host/', '@other/')),
+    (f'Now executing: {FILE_SUMMARY}\n', FILE_ROW + 'cd /remote [4] pget -c /x -o /stage/\n'),
+    (f'Now executing: {FILE_SUMMARY}\n' + PGET_QUEUE, FILE_ROW),
+    ('Queue is running.\n', FILE_ROW),
+    (PGET_LEAD.replace('900.1', '999.9'), PGET_ROWS),
+    (PGET_LEAD, PGET_ROWS.replace('third file', 'other file')),
+    (PGET_LEAD + PGET_QUEUE.replace('fourth', 'second'), PGET_ROWS),
+])
+def test_unverified_pget_directory_remains_literal(lead, rows):
+    poll = mixed_poll(lead + rows)
+    row, = [r for r in poll.statuses if r.name == 'second' and r.id == 2]
+    assert row.local_path == '/stage/  -- 2.5 MiB/s'
+
+
+def test_rate_like_path_text_is_not_a_verified_directory_suffix():
+    literal = FILE_ROW.splitlines()[0]
+    poll = mixed_poll(f'Now executing: {literal}\n' + FILE_ROW)
+    assert poll.statuses[0].local_path == '/stage/  -- 2.5 MiB/s'
