@@ -1,0 +1,197 @@
+"""Check retired regular jobs through the controller's published download snapshots."""
+
+from dataclasses import replace
+from datetime import datetime
+import os
+import shutil
+import sys
+from unittest.mock import patch
+
+import pytest
+
+from controller import Controller, candidate_diff
+from controller.model_query import render_model_records
+from controller.placement_cycle import PlacementCycle
+from controller.regular_handoff import deferred_regular_row
+from lftp import LftpJobStatus
+from model import ModelFile
+from tests.unittests.test_controller.test_independent_download_updates import _submit
+from tests.unittests.test_controller.test_mixed_folder_handoff import _controller, _drive, _observe, _record
+
+
+def _running(index, count):
+    status = LftpJobStatus(index, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, f"{index}.bin", "")
+    status.path_pair_id = "one"
+    status.total_transfer_state = LftpJobStatus.TransferState(count, 100, count, 123, 2)
+    return status
+
+
+def _turn(owner, *rows, active=False):
+    owner._Controller__lftp.status.return_value = list(rows)
+    owner._lftp_status.next_poll_at = None
+    if active:
+        owner._Controller__active_scan_process._ScannerProcess__run_inline_scan()
+    # Exercise full model publication while disjoint transfers change.
+    owner._Controller__model_builder.request_rebuild()
+    owner.process()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
+@pytest.mark.parametrize("partial_scan", [False, True])
+def test_retired_writers_leave_progress_before_disjoint_placement(tmp_path, monkeypatch, partial_scan):
+    with _controller(tmp_path, tmp_path / "final") as (owner, scan):
+        owner._Controller__explicit_staging_path_configured = True
+        stage, remote = tmp_path / "one/stage", tmp_path / "one/remote"
+        final = tmp_path / "final/one"
+        jobs = [_running(i, 79) for i in range(1, 5)]
+        keys = [job.file_id for job in jobs]
+        for job in jobs:
+            source = remote / job.name
+            source.write_bytes(bytes([job.id]) * 100)
+            os.utime(source, (1700000000,) * 2)
+        versions = [_observe(owner, key) for key in keys[:2]]
+        scan()
+        # The test adapter can report every job but cannot authorize
+        # placement next to a peer. The idle turn can admit it normally.
+        decisions = []
+        inspected = set()
+
+        def check_retirement(previous, candidate, update, authority):
+            result = deferred_regular_row(previous, candidate, update, authority)
+            if result is None or not result.final_move_pending or candidate.file_id in inspected:
+                return result
+            _check_conflicts(owner, previous, candidate, update, authority)
+            inspected.add(candidate.file_id)
+            return result
+
+        monkeypatch.setattr(candidate_diff, "deferred_regular_row", check_retirement)
+        before = PlacementCycle.before_publication
+
+        def observe(self, change, file, **kwargs):
+            result = before(self, change, file, **kwargs)
+            if result and file.file_id in keys[:2]:
+                decisions.append((file.file_id, result))
+            return result
+
+        monkeypatch.setattr(PlacementCycle, "before_publication", observe)
+        replies = _submit(owner, Controller.Command.Action.QUEUE, keys[0])
+        owner.process()
+        assert replies == ["ok"]
+        _turn(owner, *jobs[:2])
+        for job in jobs[:2]:
+            shutil.copy2(remote / job.name, stage / job.name)
+        sidecar = stage / "1.bin.lftp-pget-status"
+        if partial_scan:
+            sidecar.write_text("size=100\n0.pos=86\n")
+        _turn(owner, *jobs[:2], active=True)
+        if partial_scan:
+            sidecar.unlink()
+        for key in keys[:2]:
+            row = _record(owner, key)
+            assert row["complete_local_coverage"] == (key == keys[1] or not partial_scan)
+            assert row["view"]["percent"] == 79
+            assert row["downloading_speed"] == 123 and row["eta"] == 2
+
+        _turn(owner, *jobs[1:3])
+        first = _record(owner, keys[0])
+        assert first["view"]["status"] == "downloading" and first["view"]["percent"] == 79
+        assert first["downloading_speed"] is None and first["eta"] is None
+        assert not first["view"]["actions"] and not first["final_move_pending"]
+        assert not owner._pending_completions.regular.has_proof(keys[0])
+        assert _record(owner, keys[1])["downloading_speed"] == 123
+        _turn(owner, *jobs[2:], active=True)
+        assert _record(owner, keys[1])["downloading_speed"] is None
+        for count in (80, 83, 87):
+            _turn(owner, _running(3, count), _running(4, count), active=True)
+            for key in keys[2:]:
+                row = _record(owner, key)
+                assert row["view"]["percent"] == count and row["downloading_speed"] == 123
+        for key, job, snapshots in zip(keys, jobs, versions):
+            assert key in inspected and (key, "completion_authority_missing") in decisions
+            assert key in owner._pending_completions
+            row = _record(owner, key)
+            assert row["view"]["status"] == "moving" and row["view"]["transferred"] == 100
+            assert row["state"] == "downloading"
+            assert row["final_move_pending"] and not row["final_move_succeeded"]
+            assert not row["view"]["actions"] and row["downloading_speed"] is None and row["eta"] is None
+            assert (stage / job.name).read_bytes() == (remote / job.name).read_bytes()
+            assert not (final / job.name).exists()
+            assert all(v == published and entry is not None for v, published, entry in snapshots)
+            records = [entry.record() for _, _, entry in snapshots]
+            render_model_records({"records": records})
+            started = next(i for i, record in enumerate(records) if record["state"] == "downloading")
+            assert all(record["state"] == "downloading" for record in records[started:])
+            assert all(record["view"]["status"] in ("downloading", "moving") for record in records[started:])
+            assert records[-1]["view"] == row["view"]
+            summary = snapshots[-1][2].summary.project()
+            assert summary.completed == 100 and summary.transferred == 79
+            assert summary.visible_state == "moving" and summary.speed is None and summary.eta is None
+            assert not owner._Controller__persist.final_move_succeeded_file_names
+            assert not owner._Controller__persist.downloaded_file_names
+        if partial_scan:
+            # A new checkpoint contradicts the Stage receipt. A displayed
+            # 100% must never become this replacement's transfer floor.
+            (stage / jobs[0].name).write_bytes(b"x" * 30)
+            sidecar.write_text("size=100\n0.pos=20\n")
+            _turn(owner, *jobs[2:], active=True)
+            row = _record(owner, keys[0])
+            assert not row["complete_local_coverage"] and not row["final_move_succeeded"]
+            assert row["view"]["status"] not in ("moving", "downloaded")
+            assert (row["view"]["transferred"] or 0) <= 79
+            assert not (final / jobs[0].name).exists()
+            return
+        _turn(owner, active=True)
+        _drive(owner, lambda: all((final / job.name).exists() for job in jobs[:2]))
+        for job in jobs[:2]:
+            assert (final / job.name).read_bytes() == (remote / job.name).read_bytes()
+            assert not (stage / job.name).exists()
+
+
+def _check_conflicts(owner, previous, candidate, update, authority):
+    """Vary one fact inside the same proven publication without changing the live model."""
+    key = candidate.file_id
+    pending = owner._pending_completions.regular
+    assert pending.current(key, authority)
+    state = owner._lftp_status
+    receipt = state.latest
+    rows = update.transfer.rows
+
+    def project(*, source=candidate, evidence=rows, binding=authority):
+        refresh = replace(update, transfer=replace(update.transfer, rows=evidence))
+        return deferred_regular_row(previous, source, refresh, binding)
+
+    assert project(evidence=replace(rows, epoch=rows.epoch + 1)) is None
+    assert project(evidence=replace(rows, intake=rows.intake._replace(source="cached_retry"))) is None
+    assert project(evidence=replace(rows, raw_index={key: [_running(7, 5)]})) is None
+    assert project(binding=authority._replace(refreshing=True)) is None
+    assert project(binding=authority._replace(fences={("one", candidate.name): {1: (1, "pending", None)}})) is None
+    current = authority.binding(key, "one")
+    assert project(binding=authority._replace(binding=lambda *_: current._replace(
+        lifecycle_epoch=current.lifecycle_epoch + 1,
+    ))) is None
+    for field, value in (("explicitly_stopped", True), ("complete_local_coverage", False), ("remote_size", 101)):
+        changed = candidate.detached_snapshot()
+        setattr(changed, field, value)
+        assert project(source=changed) is None
+
+    with patch.object(state, "expires_at", datetime.min):
+        assert project() is None
+    with patch.object(state, "latest", replace(receipt)):
+        assert project() is None
+    for rejected in (replace(receipt, complete=False), replace(receipt, unobserved=(_running(1, 21),))):
+        with patch.object(state, "latest", rejected), patch.object(state, "adopted", rejected):
+            assert project() is None
+    model = owner._Controller__model
+    with patch.object(model, "published_file_with_job_identity", return_value=(model.published_file(key), (91, "pget"))):
+        assert project() is None
+    for name in (candidate.name, candidate.name.upper() + "/child"):
+        conflict = LftpJobStatus(77, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, name, "")
+        conflict.path_pair_id = "one"
+        statuses = [*rows.intake.rows, conflict]
+        overlap = replace(receipt, statuses=statuses)
+        with patch.object(state, "latest", overlap), patch.object(state, "adopted", overlap), \
+                patch.object(state, "rows", statuses):
+            assert project(evidence=replace(rows, intake=rows.intake._replace(rows=statuses))) is None
+    assert project(binding=authority._replace(session="new-reader")) is None
+    with patch.object(update.model_builder, "has_verified_pending_regular_source", return_value=False):
+        assert project() is None

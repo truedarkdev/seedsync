@@ -53,7 +53,7 @@ class PreparedDiff:
     floor_disposition: str
     floor_reset: bool
     folder_waiting: bool
-    moving_only: bool = False
+    presentation_only: ModelFile | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +176,10 @@ class ModelDiffPublisher:
             prepared = prepare(change, old, new)
             if prepared is None:
                 continue
+            if prepared.presentation_only is not None:
+                # This row cannot reserve, execute or settle a move. Keep
+                # the candidate used by the placement cycle unchanged.
+                new = prepared.presentation_only
             metadata = None
             if change == ModelDiff.Change.UPDATED:
                 assert new is not None
@@ -187,7 +191,7 @@ class ModelDiffPublisher:
             if before is not None and new is not None:
                 assert self._probe is not None
                 self._probe.record(before, new, prepared, old)
-            if not prepared.moving_only:
+            if prepared.presentation_only is None:
                 finish(change, old, new, prepared)
 
     def _current(self, change: ModelDiff.Change, file_id: str, old: ModelFile | None, new: ModelFile | None) -> bool:

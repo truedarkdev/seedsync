@@ -9,11 +9,77 @@ from system import SystemFile
 
 from .file_state_policy import LeafCompletion, settle_root_completion
 from .model_row_projection import fill_model_file
-from .pending_completion_floor import PendingCompletionRecord
+from .pending_completion_floor import PendingCompletionRecord, regular_job_identity
 from .pending_regular import PendingRegular, RegularAuthority
+from .placement_commands import retry_paths_overlap
 
 if TYPE_CHECKING:
+    from .candidate_publication import CandidatePublication
     from .model_builder import ModelBuilder
+
+
+def deferred_regular_row(
+        previous: ModelFile, candidate: ModelFile, update: CandidatePublication, authority: RegularAuthority,
+) -> ModelFile | None:
+    """Drop a retired writer's rate without granting the deferred move."""
+    controller = update.folders.controller
+    key = candidate.file_id
+    pending = controller._pending_completions.regular
+    retired = pending.record(key)
+    if (retired is None or regular_job_identity(retired.job) is None
+            or previous.state != ModelFile.State.DOWNLOADING or previous.is_dir
+            or previous.explicitly_stopped or previous.final_move_succeeded or previous.final_move_pending
+            or candidate.explicitly_stopped or candidate.final_move_succeeded or candidate.is_dir
+            or candidate.path_pair_id is None or candidate.parent is not None
+            or retired.pair_id != candidate.path_pair_id or retired.name != candidate.name
+            or previous.file_id != key or previous.remote_size != candidate.remote_size
+            or previous.remote_modified_timestamp != candidate.remote_modified_timestamp
+            or candidate.state != ModelFile.State.DOWNLOADED or not candidate.complete_local_coverage
+            or not candidate.remote_present or not candidate.remote_size or candidate.local_size != candidate.remote_size
+            or update.choice.pair.build is not None or update.local_source(key, candidate)[0] == "final"
+            or not authority.current(retired) or not authority.permits(retired, None)):
+        return None
+
+    rows = update.transfer.rows
+    state = controller._lftp_status
+    census = state.origin(rows.epoch)
+    if (rows.epoch != controller._Controller__progress_publication_epoch or not rows.intake.accepted_snapshot
+            or census is None or not census.complete or census is not state.latest
+            or census.statuses is not rows.intake.rows or census.unobserved
+            or not controller._completion_custody().census_current()
+            or key in rows.raw_index or key in update.evidence.poll.active
+            or candidate.name in update.evidence.poll.unscoped
+            or any(row.path_pair_id in (None, retired.pair_id) and retry_paths_overlap(row.name, retired.name)
+                   for row in census.statuses)):
+        return None
+
+    published, job = update.folders.model.published_file_with_job_identity(key)
+    if (published is None or published.state != ModelFile.State.DOWNLOADING
+            or published.explicitly_stopped or (job is not None and job != retired.job)):
+        return None
+    proof = pending.current(key, authority)
+    if proof is not None and update.model_builder.has_verified_pending_regular_source(key, proof["root"]) is True:
+        # A current, post-retirement Stage proof is enough for the existing
+        # pending placement view. The placement gate still owns execution.
+        row = candidate.detached_snapshot()
+        # A DOWNLOADED transition would also notify completion listeners.
+        # Only the pending flag and proven Stage count belong on this row.
+        row.state = ModelFile.State.DOWNLOADING
+        # A later replacement or resumable checkpoint must not inherit
+        # this Stage observation as a measured writer counter.
+        row.download_progress = published.download_progress
+        row.transferred_size = published.transferred_size
+        row.display_size_total = row.display_transferred_size = row.remote_size
+        row.final_move_pending = True
+    elif published.downloading_speed is not None or published.eta is not None or published.is_stoppable:
+        # A complete-looking scan can predate retirement or be preallocated.
+        # Until the fresh probe succeeds, preserve only the published bytes.
+        row = published.detached_snapshot()
+    else:
+        return None
+    row.downloading_speed = row.eta = None
+    row.is_stoppable = False
+    return row
 
 
 def unchanged_stage(previous: ModelFile, candidate: ModelFile) -> bool:

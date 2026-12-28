@@ -28,7 +28,7 @@ from .model_diff_publication import (
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .build_route import BuildRoute
 from .pending_folder import FolderEvidence, credit_moving_checkpoint, retains_activity
-from .regular_handoff import project_regular_handoff, unchanged_stage
+from .regular_handoff import deferred_regular_row, project_regular_handoff, unchanged_stage
 from .pending_completion_proof import (
     CompletionRoute,
 )
@@ -182,7 +182,14 @@ class CandidateDiff:
                     and new_file.complete_local_coverage and new_file.state == ModelFile.State.DOWNLOADED
                     and (self._startup_placement(new_file)
                          or self.candidate.folders.moving_child(new_file.file_id, include_copy=True) is not None)):
-                return PreparedDiff(floor_disposition, floor_reset, False, moving_only=True)
+                return PreparedDiff(floor_disposition, floor_reset, False, presentation_only=new_file)
+            if (reason == "completion_authority_missing" and change == ModelDiff.Change.UPDATED
+                    and old_file is not None and new_file is not None and not new_file.is_dir
+                    and new_file.file_id not in self.moves.parked and new_file.file_id not in self.moves.recovering):
+                row = deferred_regular_row(old_file, new_file, self.candidate,
+                                           regular_authority(self.moves.controller, pending))
+                if row is not None:
+                    return PreparedDiff(floor_disposition, floor_reset, False, presentation_only=row)
             return None
         if (self.moves.pending.join is not None and new_file is not None
                 and new_file.file_id == self.moves.pending.file_id and self.moves.attempts.pre_admitted(new_file.file_id)):
