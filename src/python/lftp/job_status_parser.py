@@ -741,9 +741,11 @@ class LftpJobStatusParser:
         chunk_at2_m = re.compile(chunk_at2_pattern)
         # A segment can lose its trailing connection description between reads.
         # Unlike the compatibility prefix match, consume the whole detail.
+        # Require a number for every unit before checking their usual order.
+        segment_eta = r"(?=(?:[0-9]+[dhms])+$)" + LftpJobStatusParser.__TIME_UNITS_REGEX
         segment_terse_m = re.compile(
-            chunk_at2_pattern + r"(?: \d+(?:\.\d+)?(?:{})/s eta:\d+[sm])?$".format(
-                LftpJobStatusParser.__SIZE_UNITS_REGEX,
+            chunk_at2_pattern + r"(?: \d+(?:\.\d+)?(?:{})/s eta:{})?$".format(
+                LftpJobStatusParser.__SIZE_UNITS_REGEX, segment_eta,
             )
         )
 

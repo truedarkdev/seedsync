@@ -489,3 +489,50 @@ def test_rate_like_path_text_is_not_a_verified_directory_suffix():
     literal = FILE_ROW.splitlines()[0]
     poll = mixed_poll(f'Now executing: {literal}\n' + FILE_ROW)
     assert poll.statuses[0].local_path == '/stage/  -- 2.5 MiB/s'
+
+
+def _terse_segment_listing(eta, *, folder, single=False):
+    detail = FIRST_SEGMENT.replace('[Receiving data]', f'248b/s eta:{eta}')
+    if folder:
+        rows = FOLDER_ROW + SEGMENT_CHILD + detail
+        if single:
+            return f'Now executing: {FOLDER_SUMMARY}\n' + rows
+        return MIXED + PGET_QUEUE + FILE_ROW + rows
+    rows = FILE_ROW + detail.replace('item.bin', '/remote/second')
+    if single:
+        return f'Now executing: {FILE_SUMMARY}\n' + rows
+    return MIXED + PGET_QUEUE + rows + FOLDER_ROW + FOLDER_CHILD
+
+
+@pytest.mark.parametrize('folder', [True, False])
+@pytest.mark.parametrize('single', [False, True])
+@pytest.mark.parametrize('eta', ['0s', '23m', '23h', '23h1m', '1h11m', '59m59s', '1d', '1d2h3m4s'])
+def test_terse_segment_time_keeps_native_owners_and_counters(folder, single, eta):
+    poll = mixed_poll(_terse_segment_listing(eta, folder=folder, single=single))
+    control = mixed_poll(_terse_segment_listing('23s', folder=folder, single=single))
+    assert poll.healthy and poll.complete and poll.positive
+    assert len(poll.rows) == (1 if single else 3)
+    assert poll.rows == control.rows
+    assert poll.statuses == control.statuses
+
+
+@pytest.mark.parametrize('folder', [True, False])
+@pytest.mark.parametrize('eta', [
+    '', 'h', '1hm', '1h2', '1h2h', '1s2m', '1m2h', '1.2h', '-1h', '1w', '1h 2m', '1h11m junk',
+    '23h [4] pget -c /remote/other -o /stage/', '23h1m 2. mirror -c /remote/missing /stage/',
+])
+def test_terse_mixed_segment_time_rejects_missing_or_ambiguous_units(folder, eta):
+    poll = mixed_poll(_terse_segment_listing(eta, folder=folder))
+    assert poll.healthy and len(poll.statuses) == 3
+    assert not poll.complete and not poll.positive and not poll.rows
+
+
+@pytest.mark.parametrize('before,after', [
+    ('0-10', '0-41'), ('at 4', 'at 11'), ("`item.bin' at", "`other.bin' at"),
+    ('1. pget', '2. pget'), ('900.1 KiB/s', '900.2 KiB/s'),
+])
+def test_long_segment_time_never_overrides_other_census_checks(before, after):
+    frame = _terse_segment_listing('1h11m', folder=True)
+    assert before in frame
+    poll = mixed_poll(frame.replace(before, after, 1))
+    assert not poll.complete and not poll.positive and not poll.rows
