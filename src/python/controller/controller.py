@@ -969,6 +969,8 @@ class Controller:
 
 
     def __bind_transfer_status(self) -> None:
+        from .omitted_stage import bind_stage_observation
+
         def observe_children(statuses: list[TransferStatus], census: tuple) -> None:
             self.__child_resumes.observe_census(
                 statuses, census, lambda: self._placement_paths.census_roots(), self.__pending_queues.sequence,
@@ -977,7 +979,9 @@ class Controller:
         status = TransferStatusRuntime(
             StatusPollTransport(
                 lambda: self.__lftp_owner, lambda: self.__lftp, lambda: self.__uses_async_lftp_owner(),
-                lambda poll, binding: self.__submit_lftp_operation("status", poll, status_binding=binding),
+                lambda poll, binding: self.__submit_lftp_operation(
+                    "status", bind_stage_observation(self, poll, binding[0]), status_binding=binding,
+                ),
             ),
             lambda: self._lftp_status,
             StatusPublicationFence(

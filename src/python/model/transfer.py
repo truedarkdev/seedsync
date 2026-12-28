@@ -176,3 +176,4 @@ class TransferPoll(NamedTuple):
     rows: tuple[tuple[object, ...], ...] = ()
     positive: bool = False
     exits: tuple[TransferExit, ...] = ()
+    staged_display: tuple[object, ...] = ()

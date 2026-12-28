@@ -145,6 +145,7 @@ from .render_choice import RebuildEvidence, select_render
 from .render_choice import RenderChoice
 from .candidate_publication import CandidatePublication, PublicationRetry, clear_floor
 from .retirement_history import RetirementHistory
+from .omitted_stage import needs_stage_display
 from .pending_observation import PendingObservation
 from .render_observation import RenderObservation
 from .candidate_publication import _filter_actionable_move_retry_ids
@@ -1299,7 +1300,7 @@ class ModelUpdater:
                 lambda pair: controller._Controller__get_path_pair(pair))
         with suppress(Exception):
             self._observe_active_jobs(intake, projection, state)
-        if self._schedule_active_scan(scan_wave, pending):
+        if self._schedule_active_scan(scan_wave, pending) or needs_stage_display(state, intake, scope.epoch, model):
             diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
             _request_model_rebuild(builder, diagnostics, MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING)
         rows = TransferRows(intake, scope.epoch, scope.active, membership.index, membership.counts,

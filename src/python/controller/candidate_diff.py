@@ -48,6 +48,7 @@ from .render_choice import RenderChoice
 from .source_update import SourceUpdate
 from .candidate_publication import CandidatePublication, clear_floor, _CandidateLifecycleFallback
 from .candidate_moves import CandidateMoves
+from .omitted_stage import display_rows
 from .render_observation import RenderObservation, trace_candidates
 
 if TYPE_CHECKING:
@@ -61,6 +62,7 @@ class CandidateDiff:
         self.moves = moves
         self.candidate = moves.candidate
         self.rebuild_requested = False
+        self.omitted = {}
 
     @property
     def pending(self) -> PendingCompletions:
@@ -196,6 +198,9 @@ class CandidateDiff:
             change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile],
     ) -> Optional[PreparedDiff]:
         pending = self.pending
+        if new_file is not None and new_file.file_id in self.omitted:
+            row = self.omitted[new_file.file_id]
+            return None if row == old_file else PreparedDiff("not_called", False, False, presentation_only=row)
         folder_missing_from_scan = (
             isinstance(new_file, ModelFile) and new_file.parent is None and new_file.is_dir
             and new_file.state == ModelFile.State.DEFAULT and new_file.local_size is None
@@ -385,6 +390,15 @@ class CandidateDiff:
         completion_progress = controller._Controller__pending_completion_progress
         persist = controller._Controller__persist
         self.moves.placements.restore()
+        # A retained row can be structurally unchanged when another job
+        # takes the slot. Offer its verified display before the peer update.
+        previews = []
+        for key, old, new, row in display_rows(self.candidate):
+            self.omitted[key] = row
+            previews.append(ModelDiff(ModelDiff.Change.UPDATED, old, new))
+        if previews:
+            model_diff = previews + [diff for diff in model_diff
+                                     if diff.new_file is None or diff.new_file.file_id not in self.omitted]
 
         def timed_model_diff_application():
             with _ModelFinalizationBreadcrumbSpan(
