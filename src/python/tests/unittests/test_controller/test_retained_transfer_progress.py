@@ -6,6 +6,21 @@ from controller.retained_transfer_progress import (
     _RecentLiveTransferSnapshot, _TransferState, RetainedProgressEviction,
     coalesce_resumed_progress, retained_progress_without_counters,
 )
+from controller.transfer_retention import TransferRetention
+
+
+def test_preserved_mirror_drops_only_its_own_root_and_child_rates():
+    retention = TransferRetention()
+    recent = retention.recent
+    for key, job in (("folder", 3), ("folder/leaf", 3), ("folder/new", 4)):
+        recent[key] = _RecentLiveTransferSnapshot("folder", 89, 89, 123, 1, job, "mirror")
+    preserved = {"folder": (3, "mirror")}
+    assert retention.retire_snapshots({}, preserved, set(), pytest.fail)
+    for key in ("folder", "folder/leaf"):
+        assert recent[key].speed is None and recent[key].eta is None
+        assert recent[key].size_local == 89 and recent[key].percent_local == 89
+    assert recent["folder/new"].speed == 123 and recent["folder/new"].eta == 1
+    assert not retention.retire_snapshots({}, preserved, set(), pytest.fail)
 
 
 @pytest.mark.parametrize(

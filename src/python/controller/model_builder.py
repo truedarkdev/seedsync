@@ -4,7 +4,7 @@ import os
 import logging
 from datetime import datetime, timezone
 from copy import copy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import cache
 from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 import json
@@ -2467,28 +2467,12 @@ class ModelBuilder:
             if identity is not None:
                 expected.add(identity)
 
-        changed = False
-        for file_id, snapshot in list(self.__transfer_retention.recent.items()):
-            # A committed overlay protects measured bytes, not the retired
-            # mirror's rate. A later rebuild can still read this snapshot.
-            if (snapshot.root_file_id in preserved_file_ids
-                    and snapshot.lftp_job_type == TransferKind.FOLDER_WORK.value
-                    and handoffs.get(snapshot.root_file_id) == (snapshot.lftp_job_id, snapshot.lftp_job_type)
-                    and (snapshot.speed is not None or snapshot.eta is not None)):
-                self.__transfer_retention.recent[file_id] = replace(snapshot, speed=None, eta=None)
-                changed = True
-            expected = retired_identities_by_root.get(snapshot.root_file_id)
-            if expected is None or (expected and (snapshot.lftp_job_id, snapshot.lftp_job_type) not in expected):
-                continue
-            if self.__is_pending_staging_pget_snapshot(file_id, snapshot) and \
-                    file_id not in release_checkpoint_file_ids and \
-                    snapshot.root_file_id not in release_checkpoint_file_ids:
-                # Keep the accepted PGET floor until a scan proves completion
-                # or a reset. Status retirement only starts physical completion.
-                continue
-            self.__transfer_retention.recent.pop(file_id, None)
-            changed = True
-        if changed:
+        preserved_jobs = {key: job for key, job in handoffs.items()
+                          if key in preserved_file_ids and job is not None}
+        if self.__transfer_retention.retire_snapshots(
+                retired_identities_by_root, preserved_jobs, release_checkpoint_file_ids,
+                self.__is_pending_staging_pget_snapshot,
+        ):
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES)
 
     def recent_live_transfer_snapshot_identities(

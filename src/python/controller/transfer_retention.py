@@ -299,6 +299,31 @@ class TransferRetention:
             file_id, root_file_id, lftp_job_id, lftp_job_type, self.revoked,
         )
 
+    def retire_snapshots(
+            self, retired: Mapping[str, set[tuple[int, str]]], preserved: Mapping[str, tuple[int, str]],
+            released: AbstractSet[str], pending_checkpoint: Callable[[str, _RecentLiveTransferSnapshot], bool],
+    ) -> bool:
+        """Retire matching roots and child snapshots, reporting whether a rebuild is needed."""
+        changed = False
+        for key, snapshot in list(self.recent.items()):
+            root = snapshot.root_file_id
+            identity = snapshot.lftp_job_id, snapshot.lftp_job_type
+            # A committed overlay protects measured bytes, not the retired
+            # mirror's rate. A later rebuild can still read this snapshot.
+            if (snapshot.lftp_job_type == TransferKind.FOLDER_WORK.value and preserved.get(root) == identity
+                    and (snapshot.speed is not None or snapshot.eta is not None)):
+                self.recent[key] = replace(snapshot, speed=None, eta=None)
+                changed = True
+            expected = retired.get(root)
+            if expected is None or (expected and identity not in expected):
+                continue
+            # PGET counters remain until a scan proves completion or a reset.
+            if pending_checkpoint(key, snapshot) and key not in released and root not in released:
+                continue
+            self.recent.pop(key, None)
+            changed = True
+        return changed
+
     def discard_completed(self,
                                               file_id: str,
                                               root_file_id: Optional[str] = None) -> None:

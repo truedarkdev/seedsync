@@ -17,7 +17,9 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _dur
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
-@pytest.mark.parametrize("event", ["verified", "not_ready", "wrong_mtime", "sidecar", "missing", "superseded"])
+@pytest.mark.parametrize("event", [
+    "verified", "not_ready", "wrong_mtime", "sidecar", "missing", "superseded", "invalidated",
+])
 def test_retired_partial_mirror_yields_its_slot_on_first_publication(tmp_path, event):
     with _controller(tmp_path, tmp_path / "final", pair_ids=("one",)) as (owner, scan):
         owner._Controller__explicit_staging_path_configured = True
@@ -69,6 +71,10 @@ def test_retired_partial_mirror_yields_its_slot_on_first_publication(tmp_path, e
             if event == "missing":
                 (stage / folder / "2").unlink()
             local._ScannerProcess__run_inline_scan()
+            if event == "invalidated":
+                owner._Controller__progressive_local_scan_state.begin_root_invalidation(
+                    "one", folder, local.generation,
+                )
             if event == "superseded":
                 (stage / folder / "1").unlink()
                 local._ScannerProcess__run_inline_scan()
