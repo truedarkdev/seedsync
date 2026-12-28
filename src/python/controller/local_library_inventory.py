@@ -123,7 +123,7 @@ class LocalLibraryInventory:
 
     def settle_readable(self, scope: Scope, totals: tuple[int, int] | None) -> None:
         if totals is None:
-            # A move still owns a readable root. Keep the last verified
+            # A move or a newer scan owns the refresh. Keep the last verified
             # counts until a later traversal can account for it exactly.
             previous = self._snapshot[1].get(scope)
             value = previous.with_state("scanning") if previous else LocalInventory(None, None, "scanning")
