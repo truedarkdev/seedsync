@@ -159,3 +159,65 @@ def test_takeover_and_discard_remove_only_matching_retirement():
     assert owner.current(right, authority)
     pending.discard(right)
     assert owner.record(right) is None and not owner.has_proof(right)
+
+
+def test_refresh_never_displaces_an_unproved_file_or_exceeds_the_probe_limit():
+    pending, authority, keys = _fixture(40)
+    owner = pending.regular
+    ready = keys[:32]
+    owner.observe(_result(1, {key: _proof(owner.record(key)) for key in ready}), 1, authority)
+    batches, wakes = [], []
+    owner.schedule(authority, batches.append, lambda: wakes.append(True))
+    owner.schedule(authority, pytest.fail, pytest.fail)
+    sent = [record.file_id for record in batches[0]]
+    assert sent[:8] == keys[32:]
+    assert len(set(sent)) == len(sent) == 32 and wakes == [True]
+    owner.observe(_result(2, {key: _proof(owner.record(key)) for key in sent}), 2, authority)
+    owner.schedule(authority, batches.append, lambda: wakes.append(True))
+    following = [record.file_id for record in batches[1]]
+    assert set(following[:8]) == set(keys) - set(sent)
+    assert len(set(following)) == len(following) == 32 and wakes == [True, True]
+
+
+def test_retired_file_is_reobserved_when_first_proof_arrives_between_polls(tmp_path):
+    from controller.scan import MultiPathActiveScanner, ScannerProcess
+
+    pending, _, (key,) = _fixture()
+    owner = pending.regular
+    stage, final = tmp_path / "stage", tmp_path / "final"
+    stage.mkdir()
+    final.mkdir()
+    record = owner.record(key)
+    path = stage / record.name
+    path.write_bytes(b"payload")
+    binding = MoveBinding(2, 4, str(final), str(stage))
+    owner.retire(key, record.name, record.pair_id, record.job, binding)
+    scanner = MultiPathActiveScanner({"selected": str(stage)}, use_temp_file=False)
+    process = ScannerProcess(scanner, 1, False)
+    authority = RegularAuthority(process.session_token, False, lambda *_: binding, pending.contains_scope, {})
+    wakes = []
+
+    def observe():
+        owner.schedule(authority, scanner.set_pending_regular_requests, lambda: wakes.append(True))
+        process._ScannerProcess__run_inline_scan()
+        owner.observe(process.pop_latest_result(), process.generation, authority)
+        return owner.current(key, authority)
+
+    try:
+        process.run_init()
+        owner.observe(None, 0, authority)
+        first = observe()
+        assert first and first["scan_generation"] == 1
+        # Placement cannot proceed until the current status poll returns.
+        # A normal scanner tick must produce new proof, never reuse the old one.
+        second = observe()
+        assert second and second["scan_generation"] == 2 and second is not first
+        assert second["source_identity"] == first["source_identity"]
+        assert wakes == [True]
+        (stage / (record.name + ".lftp-pget-status")).write_bytes(b"pending")
+        assert observe() is None
+        assert not owner.has_proof(key) and wakes == [True]
+        owner.schedule(authority, scanner.set_pending_regular_requests, lambda: wakes.append(True))
+        assert wakes == [True, True]
+    finally:
+        process.close_queues()

@@ -263,6 +263,13 @@ class PendingRegular:
         return released
 
     def schedule(self, authority: RegularAuthority, setter, force_scan):
-        records = [record for file_id, record in sorted(self._records.items())
-                   if file_id not in self._proofs and authority.current(record, queued=file_id in self._queued)]
-        self._window.publish(records, setter, force_scan)
+        records, refresh = [], []
+        for key, record in sorted(self._records.items()):
+            if key not in self._proofs:
+                if authority.current(record, queued=key in self._queued):
+                    records.append(record)
+            elif regular_job_identity(record.job) is not None and authority.current(record):
+                # The poll can still be in flight when this proof arrives.
+                # A later scan must observe the file again, not carry credit.
+                refresh.append(record)
+        self._window.publish(records, setter, force_scan, refresh=refresh)

@@ -5,7 +5,7 @@ from operator import itemgetter
 
 
 class RegularProbeWindow:
-    """Rotate by file ID. Successful proofs leave the eligible list for one scan."""
+    """Rotate unproved files first. Recheck retired writers only in spare slots."""
 
     def __init__(self):
         self._after = None
@@ -20,7 +20,7 @@ class RegularProbeWindow:
     def invalidate(self):
         self.requests = None
 
-    def publish(self, eligible, set_requests, force_scan):
+    def publish(self, eligible, set_requests, force_scan, *, refresh=()):
         """Accept records in ascending file ID order, preserving scanner wire format."""
         if not eligible:
             self._after = None
@@ -28,10 +28,11 @@ class RegularProbeWindow:
         batch = eligible[start:start + 32]
         if len(batch) < 32:
             batch += eligible[:min(start, 32 - len(batch))]
+            batch += refresh[:32 - len(batch)]
         key = tuple(batch)
         if key == self.requests:
             return
         set_requests(batch)
         self.requests = key
-        if batch:
+        if eligible:
             force_scan()

@@ -37,6 +37,42 @@ def _turn(owner, *rows, active=False):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
+def test_first_fresh_peer_poll_sees_rechecked_stage_after_inflight_turn(tmp_path):
+    with _controller(tmp_path, tmp_path / "final") as (owner, scan):
+        owner._Controller__explicit_staging_path_configured = True
+        job, peer, successor = [_running(i, 96) for i in range(1, 4)]
+        for item in (job, peer, successor):
+            source = tmp_path / "one/remote" / item.name
+            source.write_bytes(b"x" * 100)
+            os.utime(source, (1700000000,) * 2)
+        key = job.file_id
+        scan()
+        queued = _submit(owner, Controller.Command.Action.QUEUE, key)
+        owner.process()
+        assert queued == ["ok"]
+        _turn(owner, job, peer)
+        source = tmp_path / "one/remote" / job.name
+        stage = tmp_path / "one/stage" / job.name
+        shutil.copy2(source, stage)
+        _turn(owner, job, peer, active=True)
+        _turn(owner, peer, successor)
+        pending = owner._pending_completions.regular
+        assert not pending.has_proof(key)
+        with patch.object(owner, "_get_lftp_status_snapshot", return_value=None):
+            _turn(owner, peer, successor, active=True)
+        assert pending.has_proof(key)
+        waiting = _record(owner, key)
+        assert waiting["view"]["percent"] == 96 and not waiting["final_move_pending"]
+        assert waiting["downloading_speed"] is None and waiting["eta"] is None
+        _turn(owner, peer, successor, active=True)
+        assert pending.has_proof(key)
+        row = _record(owner, key)
+        assert row["view"]["status"] == "moving" and row["view"]["percent"] == 100
+        assert not row["final_move_succeeded"] and not row["view"]["actions"]
+        assert stage.read_bytes() == source.read_bytes() and not (tmp_path / "final/one" / job.name).exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
 @pytest.mark.parametrize("partial_scan", [False, True])
 def test_retired_writers_leave_progress_before_disjoint_placement(tmp_path, monkeypatch, partial_scan):
     with _controller(tmp_path, tmp_path / "final") as (owner, scan):
