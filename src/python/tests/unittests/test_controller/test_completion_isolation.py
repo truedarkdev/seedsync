@@ -196,7 +196,7 @@ def test_optional_final_projection_failure_preserves_completed_move(tmp_path, mo
                                   "fence_additional", "fence_committed", "fence_delete",
                                   "fence_wrong_token", "fence_wrong_pair", "fence_wrong_generation", "fence_missing", "fence_removed",
                                   "source_old_temp", "source_old_checkpoint", "source_recreated_temp", "source_partial_checkpoint",
-                                  "source_committed_checkpoint", "source_native", "source_ordinary", "source_exdev", "source_link", "source_recovery", "source_recovery_metadata_failure", "source_metadata_failure",
+                                  "source_committed_checkpoint", "source_two_checkpoints", "source_native", "source_ordinary", "source_exdev", "source_link", "source_recovery", "source_recovery_metadata_failure", "source_metadata_failure",
                                   "source_session", "source_session_missing", "source_owner", "source_unscoped_owner", "source_config", "source_lifecycle", "source_conflict",
                                   "source_direct_missing", "source_replaced", "source_delete", "source_confirmed", "source_restart",
                                   "source_partial_final", "source_postmove_config", "source_postmove_lifecycle"])
@@ -270,12 +270,13 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
         return original_scan(system_scanner,candidate)
     assert isinstance(controller._Controller__updater, ModelUpdater)
     assert controller._Controller__updater._controller is controller
-    committed_checkpoint = case == "source_committed_checkpoint"
+    two_checkpoints = case == "source_two_checkpoints"
+    committed_checkpoint = two_checkpoints or case == "source_committed_checkpoint"
     process=ScannerProcess(LocalScanner(str(final),committed_checkpoint,staging_path=str(stage),path_pair_id=pair),60000,False)
     controller._Controller__local_scan_process=process
     if committed_checkpoint:
         # Commit a parsed checkpoint, then let the next working set
-        # observe the full Stage before the move while a sibling lags.
+        # observe a newer Stage before the move while a sibling lags.
         controller._Controller__explicit_staging_path_configured = True
         checkpoint = stage / (name + ".lftp-pget-status")
         checkpoint.write_text("size=10\n0.pos=8\n")
@@ -525,12 +526,19 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 updater.update()
                 assert builder._ModelBuilder__active_files.get(file_id) is not None
                 if committed_checkpoint:
+                    if two_checkpoints:
+                        checkpoint.write_text("size=10\n0.pos=9\n")
                     intake["hold"] = False
                     release_early.set()
                     assert entered.get(timeout=6) == "late"
                     updater.update()
                     current = builder.get_local_source_root(file_id)
-                    assert current is not prior and current.is_staging and current.size == 10
+                    assert current is not prior and current.is_staging
+                    if two_checkpoints:
+                        assert current.size == 9 and current.status_sidecar_coverage == (9, 10)
+                        checkpoint.unlink()
+                    else:
+                        assert current.size == 10
                 elif prior_temp:
                     assert builder.get_local_source_root(file_id) is prior
                 else:
@@ -663,7 +671,9 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                            and proof["scan_session"] == active_process.session_token for proof in reissue["proofs"])
                 assert process.is_alive()
             assert candidates, 'candidate not rendered'
-            if prior_temp:
+            if two_checkpoints:
+                assert file_id in retained and not (stage/name).exists()
+            elif prior_temp:
                 # Diff preparation applies the verified regular handoff
                 # after the candidate observer has seen the empty Stage.
                 assert ("DEFAULT", False) in candidates
@@ -728,6 +738,11 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                         if committed_checkpoint:
                             from model.file_record import model_file_record
                             assert builder.get_local_source_root(file_id) is current
+                            if two_checkpoints:
+                                updater.update()
+                                assert builder.get_local_source_root(file_id) is current
+                                row = model_file_record(controller._Controller__model.get_file(file_id))
+                                assert row["view"]["visible_status"] == "downloaded"
                             release.set()
                             assert first_done.wait(6)
                             for _ in range(2):
@@ -739,7 +754,9 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                                 assert row["view"]["visible_status"] == "downloaded"
                                 assert row["local_size"] == row["transferred_size"] == 10
                                 builder.request_rebuild()
-                            assert retained.get(file_id).pre_move_stage.leaf is prior
+                            bound = retained.get(file_id).pre_move_stage
+                            assert bound.leaf is (current if two_checkpoints else prior)
+                            assert bound.matches(prior, 10) and not bound.matches(prior.copy(), 10)
                             consume_new_final()
                             assert file_id not in retained and not builder.get_local_source_root(file_id).is_staging
                             assert os.path.samestat(before_stat, (final / name).stat()) and not (stage / name).exists()

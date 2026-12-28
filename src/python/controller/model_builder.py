@@ -748,8 +748,9 @@ class ModelBuilder:
                 self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES)
             raise
         if self.__cached_model is not None and any(
-                adoption.previous.get(prior.path_pair_id, {}).get(key) is prior and self.__local_file(key) is not prior
-                for key, (prior, _) in self.__pre_move_stages.items()
+                prior.includes(adoption.previous.get(prior.leaf.path_pair_id, {}).get(key))
+                and not prior.includes(self.__local_file(key))
+                for key, prior in self.__pre_move_stages.items()
         ):
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES)
         if self.__cached_model is not None and cached_authority is not None:
@@ -1478,8 +1479,9 @@ class ModelBuilder:
             # Equal scan metadata can describe a newly created Stage. The
             # pre-move observation is valid only for its original object.
             changed = next_local_files != previous_local_files or any(
-                self.__local_file(key) is prior and next_local_files.get(prior.path_pair_id, {}).get(key) is not prior
-                for key, (prior, _) in self.__pre_move_stages.items()
+                prior.includes(self.__local_file(key))
+                and not prior.includes(next_local_files.get(prior.leaf.path_pair_id, {}).get(key))
+                for key, prior in self.__pre_move_stages.items()
             )
             if changed:
                 self.__local_sources.replace_snapshot(next_local_files)

@@ -42,13 +42,17 @@ class MovePublicationScope:
 
 
 class PreMoveStage(NamedTuple):
-    """The specific Local observation superseded by a verified regular move."""
+    """Exact Local observations superseded by one verified regular move."""
 
     leaf: SystemFile
     job: tuple[int, str] | None = None
+    fallback: SystemFile | None = None
+
+    def includes(self, local: SystemFile | None) -> bool:
+        return local is not None and (local is self.leaf or local is self.fallback)
 
     def matches(self, local: SystemFile, total: int) -> bool:
-        if (self.leaf is not local or not local.is_staging or local.is_dir or total <= 0
+        if (not self.includes(local) or not local.is_staging or local.is_dir or total <= 0
                 or local.has_staging_collision or local.scan_incomplete or local.name_lossy):
             return False
         if local.size == 0:

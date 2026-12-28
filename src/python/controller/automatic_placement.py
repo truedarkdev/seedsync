@@ -204,19 +204,22 @@ class _AutomaticMoveBoundary:
                     if (session and isinstance(stage, SystemFile) and stage.name == root_name
                             and stage.path_pair_id == pair_id and isinstance(proof, SystemFile)):
                         prior = PreMoveStage(stage, regular_job_identity(self.__pending_regular.get("job")))
-                        if prior.matches(stage, proof.size):
+                        partial = prior.matches(stage, proof.size)
+                        if partial:
                             self.__pre_move_stage = session, prior
-                        elif (stage.is_staging and not stage.is_dir and not stage.status_sidecar_ready
+                        if partial or (stage.is_staging and not stage.is_dir and not stage.status_sidecar_ready
                               and not stage.has_staging_collision and not stage.scan_incomplete and not stage.name_lossy
                               and stage.size == proof.size and stage.mtime_ns == proof.mtime_ns):
-                            # A protected snapshot can roll this complete working
-                            # root back to the last committed partial checkpoint.
+                            # A protected snapshot can restore the previous
+                            # committed checkpoint even if the working root
+                            # itself still shows partial progress at rename.
                             scan = self.__controller._Controller__progressive_local_scan_state
                             previous = scan.pre_move_fallback(pair_id, stage, session, generation, token)
                             if previous is not None:
                                 fallback = PreMoveStage(previous, prior.job)
-                                if fallback.matches(previous, proof.size):
-                                    self.__pre_move_stage = session, fallback
+                                if fallback.matches(previous, proof.size) and previous.size <= stage.size:
+                                    bound = prior._replace(fallback=previous) if partial else fallback
+                                    self.__pre_move_stage = session, bound
                 except Exception:
                     # Optional presentation must not affect publication.
                     pass
