@@ -2351,8 +2351,17 @@ class ModelUpdater:
         # A long structural turn may already owe the next read. Remember
         # only this exact adopted poll, never an old counter or a new lease.
         state = controller._lftp_status
-        if (choice.route.required and transfer.rows.intake.fresh_healthy and isinstance(state, LftpStatusState)
+        if (choice.route.required and isinstance(state, LftpStatusState)
                 and state.next_poll_at is not None and datetime.now() >= state.next_poll_at):
-            state.render_overrun = state.origin(transfer.rows.epoch)
+            intake = transfer.rows.intake
+            receipt = state.origin(transfer.rows.epoch)
+            # A placement wake can enter just before the deadline and
+            # finish well past it. Only schedule a read from that same
+            # healthy snapshot, never from a retry or an outstanding poll.
+            if intake.fresh_healthy or (
+                    intake.observation.kind == "not_due" and intake.source == "cached_retry"
+                    and not state.retry_active and receipt is not None and receipt is state.latest
+                    and receipt.statuses is intake.rows and receipt.complete and not receipt.unobserved):
+                state.render_overrun = receipt
         return sources.added_pair is not None or choice.route.required or choice.roots.applied or choice.pair.published or \
             choice.delta.applied
