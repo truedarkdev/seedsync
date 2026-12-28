@@ -77,7 +77,7 @@ def _percent(file: ViewFacts, done: int | None, total: int, *, union: bool, loca
                    and file["state"] in _COMPLETE) else 0
 
 
-def project_download(file: ViewFacts) -> DownloadView:
+def project_download(file: ViewFacts, *, fresh_queue: bool = False) -> DownloadView:
     active = file["state"] in _ACTIVE
     local_only = (file["local_present"] and not file["remote_has_transferable_content"]
                   and not active and not _moving(file)
@@ -103,9 +103,10 @@ def project_download(file: ViewFacts) -> DownloadView:
     if (not local_only and file["is_dir"] and file["current_child_active"] and not file["explicitly_stopped"]
             and file["state"] == "default" and status in {"default", "stopped"}):
         visible = "downloading"
-    # A pristine Remote Only row has no local work to credit. Keep this
-    # display zero separate from measured counters and unknown active work.
-    if (visible == "default" and file["remote_has_transferable_content"] and not file["local_present"]
+    # Carry the pristine Remote Only baseline through its unstarted Queue.
+    # Saved requests and counterless active work have no such baseline.
+    pristine = visible == "default" or (visible == "queued" and fresh_queue and not file["current_child_active"])
+    if (pristine and file["remote_has_transferable_content"] and not file["local_present"]
             and known_total is not None and done is None and file["download_progress"] is None):
         done = 0
     percent = _percent(file, done, total, union=union, local_only=local_only, retained=retained)

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass, replace
 from typing import Callable, Optional
 
@@ -63,7 +64,21 @@ class PendingQueueProgress:
     ) -> list[TransferStatus]:
         """Make accepted queue intent visible before LFTP can acknowledge its prompt."""
         result = list(statuses)
-        seen = {status.file_id for status in result}
+        seen = set()
+        for index, row in enumerate(statuses):
+            key = row.file_id
+            seen.add(key)
+            dispatch = self.pending.get(key)
+            if dispatch is None or dispatch.fresh_queue_size is None:
+                continue
+            if row.state == TransferStatus.State.RUNNING:
+                # The dispatch can outlive launch while its journal settles.
+                dispatch.fresh_queue_size = None
+            elif (row.type.is_folder == dispatch.is_dir
+                  and (dispatch.job is None or dispatch.job == (row.id, row.type.value))):
+                # Keep the engine poll intact for reconciliation.
+                result[index] = copy(row)
+                result[index].fresh_queue_size = dispatch.fresh_queue_size
         for file_id, dispatch in self.pending.items():
             if file_id in seen or stopped(dispatch.name, dispatch.path_pair_id):
                 continue
@@ -77,6 +92,7 @@ class PendingQueueProgress:
                     TransferStatus.State.QUEUED,
                     dispatch.name,
                 )
+                status.fresh_queue_size = dispatch.fresh_queue_size
             status.path_pair_id = dispatch.path_pair_id
             path_pair = pair(dispatch.path_pair_id)
             status.path_pair_name = path_pair.name if path_pair is not None else None

@@ -200,7 +200,7 @@ class ModelFile:
         return (
             self.transferred_size, self.display_size_total, self.display_transferred_size,
             self.download_progress, self.downloading_speed, self.eta, self.is_extractable, self.is_stoppable,
-            self.current_child_active, self.explicitly_stopped, self.complete_local_coverage,
+            self.current_child_active, self.explicitly_stopped, self.complete_local_coverage, self.fresh_queue,
             self.downloaded_timestamp, self.validation_progress, self.validation_error, self.corrupt_chunks,
             self.final_move_succeeded, self.final_move_pending, self.final_move_active,
         )
@@ -454,6 +454,14 @@ class ModelFile:
         if type(value) is not bool:
             raise TypeError
         self.__set_runtime("current_child_active", value, False)
+
+    @property
+    def fresh_queue(self) -> bool:
+        return self.__runtime_value("fresh_queue", False) is True
+
+    @fresh_queue.setter
+    def fresh_queue(self, value: bool):
+        self.__set_runtime("fresh_queue", value, False)
 
     @property
     def resume_checkpoint_present(self) -> bool:

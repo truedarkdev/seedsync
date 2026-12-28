@@ -72,6 +72,7 @@ class PendingQueueDispatch:
     resume_proof: ResumeMeasurement | None = field(default=None, compare=False, repr=False)
     acknowledged: bool = field(default=False, compare=False)
     requested_source: tuple[int, int] | None = field(default=None, compare=False)
+    fresh_queue_size: int | None = field(default=None, compare=False)
 
     @property
     def awaiting_file(self) -> bool:

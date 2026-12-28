@@ -176,6 +176,9 @@ class RootRenderer:
             row, staged=origin == "staging" and not facts.already_placed(selected), independent=independent_placement,
         )
         row.is_stoppable = is_stoppable_model_file(row, local, transfer.current, status)
+        if (row.state == ModelFile.State.QUEUED and status is not None and status.fresh_queue_size is not None
+                and status.fresh_queue_size == row.remote_size and facts.scanned is None and not facts.child_owned):
+            row.fresh_queue = True
         hidden_reason = self._hidden_reason(row, selected, facts)
         return RootRenderResult(
             row=row, local_origin=origin, final_mtime=final_mtime, retain_independent_stage=keep_stage,

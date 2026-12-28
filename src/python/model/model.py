@@ -229,6 +229,7 @@ class Model:
         published.is_extractable = file.is_extractable
         published.is_stoppable = file.is_stoppable
         published.current_child_active = file.current_child_active
+        published.fresh_queue = file.fresh_queue
         published.explicitly_stopped = file.explicitly_stopped
         published.complete_local_coverage = file.complete_local_coverage
         published.resume_checkpoint_present = file.resume_checkpoint_present

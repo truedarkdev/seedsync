@@ -75,6 +75,8 @@ class TransferStatus:
         # Exact source-relative omissions, distinct from configured globs.
         # None means that no exclusion contract was reported.
         self.excluded_paths: frozenset[str] | None = None
+        # Display evidence attached to a detached Queue projection, never a counter.
+        self.fresh_queue_size: int | None = None
         self._pair: str | None = None
         self._pair_name: str | None = None
         self._counters = TransferCounters(None, None, None, None, None)
@@ -144,6 +146,7 @@ class TransferStatus:
             return NotImplemented
         return (self.id == other.id and self.type == other.type and self.state == other.state
                 and self.name == other.name and self.excluded_paths == other.excluded_paths
+                and self.fresh_queue_size == other.fresh_queue_size
                 and self._counters == other._counters and self._children == other._children)
 
 

@@ -22,6 +22,7 @@ from .queue_dispatch import QueueTransfer, exclude_staging_leaves
 from .queue_dispatch_registry import PendingFinalFolderQueue
 from .queue_retry import DeferredQueueIntent, DeferredQueueRetirement, DeferredQueueWaiter, StagingQueueScanWait
 from .queue_trace import dispatch_fields, readiness_fields
+from .startup_resume import FileResumePermission
 
 if TYPE_CHECKING:
     from logging import Logger
@@ -41,7 +42,7 @@ if TYPE_CHECKING:
     from .queue_retry_scheduler import QueueRetryScheduler
     from .queue_trace import QueueTrace
     from .command_reply import CallbackObservation
-    from .startup_resume import FileResumePermission, SavedFolderProof
+    from .startup_resume import SavedFolderProof
 
 
 def transfer_relative_path(file: ModelFile) -> str:
@@ -162,6 +163,14 @@ class AdmittedQueueLaunch:
                                  target.stage, source_identity, permission, target.asynchronous)
         dispatch = transfer.pending(file.path_pair_id, self.operation_sequence, name=file.full_path,
                                     download_start=download_start, staging_guard=guard)
+        # A pending Queue is not in itself proof of a zero starting point.
+        # Bind the display baseline to a new, untouched remote root only.
+        if (command.origin in ("manual", "auto_queue") and self.transport.new_lifecycle
+                and not target.stopped and permission is FileResumePermission.NONE and stage_plan is None
+                and file.parent is None and file.state == file.State.DEFAULT and not file.local_present
+                and not file.current_child_active and not file.explicitly_stopped
+                and not file.transferred_size and not file.download_progress and not file.display_transferred_size):
+            dispatch.fresh_queue_size = file.remote_size
         if target.native and file.is_dir and file.full_path == file.name:
             source, digest = (stage_plan.source, stage_plan.fingerprint) if stage_plan is not None else selected_source()
             if isinstance(source, SystemFile):

@@ -34,6 +34,7 @@ def capture_model_file_record(
         "is_extractable": file.is_extractable,
         "is_stoppable": file.is_stoppable,
         "current_child_active": file.current_child_active,
+        "_fresh_queue": file.fresh_queue,
         "explicitly_stopped": file.explicitly_stopped,
         "complete_local_coverage": file.complete_local_coverage,
         "local_created_timestamp": file.local_created_timestamp,
@@ -67,8 +68,9 @@ def render_model_file_record(record: dict[str, object], *, startup_queued: bool 
     # scalar fields stay available to clients predating the view contract.
     # Legacy events retain the structural state field. The view still
     # reflects a separately committed startup Queue, as scoped pages do.
+    fresh_queue = record.pop("_fresh_queue", False) is True
     facts = cast(RowFacts, dict(record, state="queued") if startup_queued else record)
-    view = project_download(facts)
+    view = project_download(facts, fresh_queue=fresh_queue and not startup_queued)
     record["view"] = {**view._asdict(), "actions": row_actions(facts, view.status)}
     return record
 
