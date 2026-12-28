@@ -158,6 +158,7 @@ class LftpOperationOwner:
         self._guard_submitted = False
         self._render_due = False
         self._status: LftpStatusPoll | None = None
+        self._early_read: LftpStatusPoll | None = None
         self.status = LftpStatusState()
 
     @property
@@ -191,10 +192,18 @@ class LftpOperationOwner:
     def operation_count(self) -> int:
         return len(self._operations)
 
+    def start_overdue_read(self, start_peer_poll: Callable[[], bool]) -> None:
+        """Overlap a due read with the wake following a slow placement turn."""
+        if not self._render_due and not self._guard_submitted and self.status.render_overrun is not None:
+            if start_peer_poll():
+                self._early_read = self._status
+
     def take_guarded_handoff(self, start_peer_poll: Callable[[], bool] | None = None) -> bool:
         """A folder guard and a peer poll share one turn before a mandatory render."""
+        early, self._early_read = self._early_read, None
         self._render_due = not self._render_due and (
-            self._guard_submitted or (start_peer_poll is not None and start_peer_poll())
+            self._guard_submitted or (early is not None and early is self._status and not early.future.done())
+            or (start_peer_poll is not None and start_peer_poll())
         )
         self._guard_submitted = False
         return self._render_due
@@ -294,6 +303,7 @@ class LftpOperationOwner:
 
     def discard_status(self, *, cancel: bool = False, refresh: bool = False) -> None:
         poll, self._status = self._status, None
+        self._early_read = None
         if refresh:
             self.status.refresh_at()
         if cancel and poll is not None:

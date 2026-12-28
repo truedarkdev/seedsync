@@ -1409,12 +1409,20 @@ class Controller:
             ),
             partial(self.__lftp_owner.take_guarded_handoff, self.__start_peer_poll),
         )
+        def after_decisions() -> None:
+            # Offer the current census to placement first. Do not start a
+            # new read ahead of an already waiting command or configuration.
+            if (self._pending_completions and not self._transfer_settings.pending()
+                    and not queue_busy(self.__command_queue)):
+                self.__lftp_owner.start_overdue_read(self.__start_peer_poll)
+
         return RuntimeTurn(
             self._shutdown,
             CommandPhases(lambda: self.__drain_lftp_operations(), lambda deliveries: self.__cleanup_commands(deliveries),
                         lambda deliveries: self.__process_commands(deliveries)),
             RuntimeTurnWork(observe_workers, configuration.turn, model.run,
-                            lambda: self.__reap_idle_auxiliary_workers(), lambda: self.periodic_memory.sample()),
+                            lambda: self.__reap_idle_auxiliary_workers(), lambda: self.periodic_memory.sample(),
+                            after_decisions),
             context=lambda: self.__context, persist=lambda: self.__persist, poll_correlation=lambda: self._poll_trace.correlation,
             logger=self.logger, decisions=self.decisions,
         )

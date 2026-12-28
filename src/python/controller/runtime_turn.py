@@ -41,6 +41,7 @@ class RuntimeTurnWork:
     update_model: Callable[[Effects, Effects], None]
     reap_idle: Callable[[], None]
     sample: Callable[[], None]
+    after_decisions: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -138,5 +139,7 @@ class RuntimeTurn:
             timer.switch(DURATION_MODEL_UPDATE)
             self.work.update_model(publications, deliveries)
             self.decisions.serve()
+            if self.work.after_decisions is not None:
+                self.work.after_decisions()
         finally:
             timer.finish()
