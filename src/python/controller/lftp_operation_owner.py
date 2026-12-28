@@ -17,6 +17,7 @@ from transfer.observation import poll_transfers
 
 from .lftp_operation_settlement import LftpOperation, LftpSettlementActions, SettledQueueOperation, drain_lftp_operations
 from .lftp_status_intake import LftpStatusResult, LftpStatusState
+from .queue_admission import RootQueueGuard
 
 if TYPE_CHECKING:
     from transfer import RcloneTransferBackend
@@ -199,7 +200,7 @@ class LftpOperationOwner:
                 self._early_read = self._status
 
     def take_guarded_handoff(self, start_peer_poll: Callable[[], bool] | None = None) -> bool:
-        """A folder guard and a peer poll share one turn before a mandatory render."""
+        """A root Queue guard and a peer poll share one turn before a mandatory render."""
         early, self._early_read = self._early_read, None
         self._render_due = not self._render_due and (
             self._guard_submitted or (early is not None and early is self._status and not early.future.done())
@@ -278,9 +279,11 @@ class LftpOperationOwner:
                 _emit(observe, "enqueue_returned", "enqueued")
             future.add_done_callback(completed)
             if command.action == "queue" and command.dispatch is not None and (
-                    command.can_retry or command.dispatch.startup_folder_recovery):
-                # Both the initial send and a fresh pre-send check need the
-                # controller. A slow or queued worker cannot reserve another turn.
+                    command.can_retry or command.dispatch.startup_folder_recovery
+                    or isinstance(command.dispatch.queue_guard, RootQueueGuard)):
+                # Root acceptance retires a pre-confirmation poll. Give the
+                # worker one turn before submitting that read or rendering
+                # cached peers. A slow send cannot defer another render.
                 self._guard_submitted = True
             return future
 
