@@ -153,6 +153,71 @@ def test_local_completion_followed_by_next_manifest_only_bridges_matching_final(
     assert (key in projected) is (change == "matching")
 
 
+@pytest.mark.parametrize("negative", [
+    "healthy", "failed_then_manifest", "coalesced_failure", "incomplete_final", "incomplete_stage", "new_move",
+])
+def test_refreshing_receipt_rejects_negative_local_evidence(final_sources, negative):
+    from types import SimpleNamespace
+    from controller import ModelBuilder
+    from controller.scan_drain import _drain_progressive_scan_updates
+
+    owner, record, projected, published, _, _ = final_sources
+    key, _ = record(PAIR_ID)
+    published.add(key)
+    root = SystemFile(ROOT_NAME, 10, time_created=STAMP, mtime_ns=1)
+    root.path_pair_id = PAIR_ID
+    owner.record(key, FinalPublicationReceipt(MovePublicationScope(FENCE, BINDING), root, STAMP))
+    scans = _ProgressiveScanAccumulator(retain_remote_fingerprints=False)
+    scans.set_session_token("local")
+    controller = SimpleNamespace(
+        _Controller__progressive_local_scan_state=scans, _Controller__path_pairs_by_id={PAIR_ID: object()},
+        _final_presentation_sources=owner,
+    )
+
+    def drain(*events):
+        process = SimpleNamespace(session_token="local", pop_results=lambda: list(events))
+        return _drain_progressive_scan_updates(controller, "local", process)
+
+    def event(generation, files=(), **kwargs):
+        return ScannerResult(
+            STAMP, list(files), generation=generation, session_token="local", is_progress=True,
+            scanned_path_pair_ids={PAIR_ID}, scan_started_at=STAMP + timedelta(seconds=generation), **kwargs,
+        )
+
+    final = event(5, [root.copy()], is_full_snapshot=True,
+                  completed_path_pair_ids={PAIR_ID}, full_snapshot_path_pair_ids={PAIR_ID})
+    manifest = event(6, is_scan_final=False)
+    failed = event(6, failed=True, unknown_path_pair_ids={PAIR_ID}, recoverable_failure_path_pair_ids={PAIR_ID},
+                   failed_local_namespace_by_pair={PAIR_ID: frozenset()})
+    successor = event(7, is_scan_final=False)
+    if negative == "coalesced_failure":
+        drain(final, manifest, failed, successor)
+    else:
+        drain(final, manifest)
+        assert projected.get(key) is root and key not in owner.file_ids()
+        if negative == "failed_then_manifest":
+            drain(failed, successor)
+        elif negative.startswith("incomplete"):
+            roles = (negative != "incomplete_final", negative != "incomplete_stage")
+            drain(event(6, [root.copy()], is_scan_final=False,
+                        root_scan_outcomes_by_pair={PAIR_ID: {ROOT_NAME: roles}}))
+        elif negative == "new_move":
+            assert scans.begin_root_invalidation(PAIR_ID, ROOT_NAME, 6) is not None
+            drain(event(6, is_scan_final=False))
+    if negative not in ("healthy", "new_move"):
+        assert scans.failure_pending(PAIR_ID, ROOT_NAME)
+    assert PAIR_ID not in scans.completed_pairs()
+    assert key not in owner.file_ids()
+    builder = ModelBuilder()
+    builder.set_remote_files([root])
+    builder.set_local_files([])
+    builder.set_transient_final_sources(projected)
+    row = builder.build_model().get_file(key)
+    assert row.local_present is (negative == "healthy")
+    assert (row.state == ModelFile.State.DOWNLOADED) is (negative == "healthy")
+    assert not builder.has_complete_local_coverage(key)
+
+
 def test_final_source_scoped_takeover_and_lifecycle_discard_keep_peer_sources(final_sources):
     owner, record, projected, published, _, _ = final_sources
     own_id, _ = record(PAIR_ID)

@@ -1669,7 +1669,11 @@ class _ProgressiveScanAccumulator:
     def refreshing_final(self, pair: PairId, expected: SystemFile) -> bool:
         """A newer manifest displaced a matching Final before pair adoption."""
         source = self._source(pair)
-        if (self.side != "local" or source.coverage != "partial" or expected.is_dir
+        # A new manifest clears working roots but does not heal a failed
+        # traversal. Never fall back to committed data over negative evidence.
+        if (self.side != "local" or not self.refreshing(pair) or expected.is_dir
+                or self._incomplete_root(pair, expected.name) or self.has_root_move_invalidation(pair, expected.name)
+                or (expected.name in source.authority and source.authority[expected.name] is None)
                 or type(expected.mtime_ns) is not int or expected.timestamp_created is None
                 or expected.path_pair_id != pair):
             return False
