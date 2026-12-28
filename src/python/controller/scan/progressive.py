@@ -1713,6 +1713,48 @@ class _ProgressiveScanAccumulator:
             return observed, False
         return None
 
+    def standing_stage_checkpoint(self, checkpoint: SystemFile, verified: SystemFile) -> bool:
+        """Check a Moving display only. Pair-wide command fences still apply."""
+        pair, name = checkpoint.path_pair_id, checkpoint.name
+        source = self._source(pair)
+        if (self.side != "local" or self._incomplete_root(pair, name)
+                or self.has_root_move_invalidation(pair, name)):
+            return False
+        if pair not in self.__local_denial_generations:
+            return (not source.failure_pending and source.visible(name) is checkpoint
+                    and source.authority.get(name, checkpoint) is checkpoint)
+
+        # A partial traversal admits readable leaves individually. Its
+        # committed fallback is not the source the builder used for them.
+        survey = self.partial_inventory(pair)
+        if survey is not None:
+            admitted = survey.observe(name)
+            if admitted is None or admitted.root is None or source.authority.get(name) is not admitted.root:
+                return False
+            if admitted.root is checkpoint:
+                return True
+            leaf = admitted.root
+        else:
+            scan = source.scan
+            if (scan is None or scan.failed or source.coverage != "partial" or source.last_partial is None
+                    or source.last_partial.get(name) is not checkpoint):
+                return False
+            if name not in source.authority:
+                # Only bridge the immediate successor before it visits this leaf.
+                return name not in scan.files and self.__local_denial_generations[pair] == scan.generation - 1
+            observed = self.current_regular_root_observation(pair, name, self.__session_token, scan.generation)
+            if observed is None or source.visible(name) is not observed[0]:
+                return False
+            leaf, _ = observed
+        # The next scan can already have verified the full Stage while
+        # the builder still holds the partial checkpoint from its predecessor.
+        # The Active probe carries the pair ID without its display name.
+        return (not leaf.is_dir and leaf.is_staging and not leaf.status_sidecar_ready
+                and not (leaf.has_staging_collision or leaf.scan_incomplete or leaf.name_lossy)
+                and (verified.path_pair_id, verified.name) == (pair, name)
+                and leaf.size == verified.size and leaf.mtime_ns == verified.mtime_ns
+                and leaf.timestamp_created is not None and leaf.timestamp_created == verified.timestamp_created)
+
     def refreshing_final(self, pair: PairId, expected: SystemFile) -> bool:
         """A newer manifest displaced a matching Final before pair adoption."""
         source = self._source(pair)

@@ -1,6 +1,7 @@
 """Check retired regular jobs through the controller's published download snapshots."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime
 import os
@@ -19,6 +20,7 @@ from controller.regular_handoff import deferred_regular_row
 from lftp import LftpJobStatus
 from model import ModelFile
 from tests.unittests.test_controller.test_independent_download_updates import _submit
+from tests.unittests.test_controller.test_scan.test_partial_coverage import _denied, _during_local_scan
 from tests.unittests.test_controller.test_mixed_folder_handoff import _controller, _drive, _observe, _record
 
 
@@ -43,9 +45,14 @@ def _turn(owner, *rows, active=False):
 @pytest.mark.parametrize("event", [
     "verified", "sidecar", "mtime", "new_job", "counterless", "counterless_sidecar",
     "counterless_missing", "counterless_replacement", "counterless_local_reset", "counterless_stop",
+    "counterless_hidden", "counterless_hidden_refresh", "counterless_hidden_wait", "counterless_target_denied",
+    "counterless_hidden_reset",
 ])
 def test_inflight_poll_cannot_revive_a_retired_rate_after_moving(tmp_path, event):
-    with _controller(tmp_path, tmp_path / "final") as (owner, scan):
+    with _controller(tmp_path, tmp_path / "final") as (owner, scan), ExitStack() as stack:
+        hidden = event.startswith("counterless_hidden")
+        if hidden:
+            stack.enter_context(_denied(tmp_path / "final/one/.unreadable"))
         owner._Controller__explicit_staging_path_configured = True
         counterless = event.startswith("counterless")
         job = _running(1, 99)
@@ -68,6 +75,12 @@ def test_inflight_poll_cannot_revive_a_retired_rate_after_moving(tmp_path, event
         scan()
         _turn(owner, job, active=True)
         assert _record(owner, key)["local_size"] == 870
+        if hidden:
+            progress = owner.scans.evidence().progressive
+            assert not owner.scans.reconciled("one") and progress.access_denied("one", job.name)
+            observed = owner.scans.observation("local", "one", job.name)
+            assert observed is not None and observed.root is owner._Controller__model_builder.get_local_source_root(key)
+            assert observed.root.size == 870 and owner.scans.observation("local", "one", ".unreadable") is None
         assert _record(owner, key)["downloading_speed"] == 123
         sidecar.unlink()
         active = owner._Controller__active_scan_process
@@ -111,7 +124,11 @@ def test_inflight_poll_cannot_revive_a_retired_rate_after_moving(tmp_path, event
                 replaced = stage.stat()
                 assert replaced.st_ino != original.st_ino
                 assert (replaced.st_size, replaced.st_mtime_ns) == (original.st_size, original.st_mtime_ns)
-            if event == "counterless_local_reset":
+            if event == "counterless_target_denied":
+                stage.unlink()
+                stack.enter_context(_denied(stage))
+                owner._Controller__local_scan_process.run_loop()
+            if event in ("counterless_local_reset", "counterless_hidden_reset"):
                 # Active finished before a later Local observation of the reset.
                 stage.write_bytes(b"x" * 140)
                 owner._Controller__local_scan_process.run_loop()
@@ -130,13 +147,34 @@ def test_inflight_poll_cannot_revive_a_retired_rate_after_moving(tmp_path, event
 
         with patch.object(owner, "_get_lftp_status_snapshot", return_value=None), \
                 patch.object(candidate_diff.CandidateDiff, "prepare", inspect):
-            _turn(owner, active=event not in ("verified", "counterless", "counterless_local_reset"))
+            if event in ("counterless_hidden_refresh", "counterless_hidden_wait"):
+                held = "held" if event == "counterless_hidden_refresh" else job.name
+                if held != job.name:
+                    (tmp_path / "final/one" / held).mkdir()
+                with _during_local_scan(owner._Controller__local_scan_process, held):
+                    _turn(owner)
+                    assert progress.access_denied("one", job.name)
+                    assert owner.scans.observation("local", "one", job.name) is None
+                    scope = "one", job.name
+                    _, admitted = progress.select_roots({scope})
+                    if event == "counterless_hidden_wait":
+                        assert scope not in admitted
+                    else:
+                        assert admitted[scope].size == 1000 and not admitted[scope].status_sidecar_ready
+            else:
+                _turn(owner, active=not hidden and event not in (
+                    "verified", "counterless", "counterless_local_reset", "counterless_target_denied",
+                ))
         row = _record(owner, key)
         assert row["downloading_speed"] is None and row["eta"] is None, row
         assert not row["final_move_succeeded"]
         assert stage.exists() is (event != "counterless_missing")
         assert not (tmp_path / "final/one" / job.name).exists()
-        if event not in ("verified", "counterless"):
+        if event == "counterless_target_denied":
+            assert owner.scans.evidence().progressive.access_denied("one", job.name)
+            assert owner.scans.observation("local", "one", job.name) is None
+        if event not in ("verified", "counterless", "counterless_hidden", "counterless_hidden_refresh",
+                          "counterless_hidden_wait"):
             if event == "counterless_stop":
                 assert row["explicitly_stopped"] and row["view"]["status"] == "stopped"
             assert not row["final_move_pending"] and row["view"]["status"] != "moving"

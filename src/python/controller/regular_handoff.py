@@ -127,10 +127,7 @@ def project_regular_handoff(
                 or controller._Controller__active_scan_process.generation != receipt["scan_generation"]):
             return False
         scans = controller._Controller__progressive_local_scan_state
-        root = candidate.path_pair_id, candidate.name
-        visible, admitted = scans.select_roots({root})
-        if (visible.get(root) is not local or admitted.get(root, local) is not local
-                or scans.failure_pending(*root) or scans.access_denied(*root)):
+        if not scans.standing_stage_checkpoint(local, receipt["root"]):
             return False
     if candidate.state == ModelFile.State.DOWNLOADING:
         # A retained byte floor can outlive a short or missing observation.
