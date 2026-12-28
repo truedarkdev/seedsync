@@ -82,6 +82,7 @@ class RetirementHistory:
         self.reads = RetirementReads(wake) if wake is not None else None
         self._folder_reads = RetirementReads(wake) if wake is not None else None
         self._folders: dict[str, _PendingFolder] = {}
+        self._next_folder = 0
         self._directory: RetirementDirectory | None = None
         self._index: MarkerIndex | None = None
         self._reading: dict[str, _Observation] = {}
@@ -101,9 +102,11 @@ class RetirementHistory:
             self._folder_reads.close()
         self._folders.clear()
 
-    def take_ready(self) -> bool:
+    def take_ready(self, *, refreshing: bool = False) -> bool:
         changed = self._directory is not None and self._directory.take_changed()
-        folder_ready = self._folder_reads is not None and self._folder_reads.take_ready()
+        # A routine in-flight poll cannot certify a disjoint folder. Leave
+        # its ready signal for the poll result without rearming the wake.
+        folder_ready = not refreshing and self._folder_reads is not None and self._folder_reads.take_ready()
         return (self.reads is not None and self.reads.take_ready()) or folder_ready or changed
 
     def folder_waiting(self, key: str) -> bool:
@@ -129,29 +132,64 @@ class RetirementHistory:
                 reserved[key] = request.children
         return reserved
 
+    def prepare_splits(self, controller: Controller, builder: ModelBuilder, epoch: int, files: list[ModelFile]) -> None:
+        """Rotate across eligible peers. Even rejected probes spend a slot."""
+        for _ in range(min(len(files), 2 - len(self._folders))):
+            index = self._next_folder % len(files)
+            self._next_folder = index + 1
+            self.prepare_split(controller, builder, epoch, files[index])
+
+    def prepare_split(self, controller: Controller, builder: ModelBuilder, epoch: int, file: ModelFile) -> None:
+        """Start the existing read during a required render, never grant a move."""
+        key = file.file_id
+        # Never queue speculative reads beyond the two existing readers.
+        if self._folder_reads is None or key in self._folders or len(self._folders) >= 2:
+            return
+        local = builder.get_local_source_root(key)
+        if local is None or local.is_staging or local.has_staging_origin is not True:
+            return
+        remote = builder.get_remote_source_root(key)
+        # Bound the extra verification on the controller. Large and nested
+        # trees keep the ordinary post-render path and are walked only there.
+        if remote is None or any(
+                not root.has_children or len(root.children) > 64
+                or any(child.is_dir for child in root.iter_children())
+                for root in (local, remote)):
+            return
+        custody = controller._completion_custody()
+        check = custody.folder_storage_check(file, remote, local, final=False)
+        if check is not None:
+            self._resolve_folder(controller, builder, epoch, file, check, remote, local)
+
     def folder_ready(
             self, candidate: CandidatePublication, file: ModelFile, check: FolderStorageCheck,
             remote: SystemFile, local: SystemFile,
     ) -> bool:
         """Join a physical read only to its still-current controller-owned sources."""
+        return self._resolve_folder(candidate.folders.controller, candidate.model_builder,
+                                    candidate.transfer.rows.epoch, file, check, remote, local)
+
+    def _resolve_folder(
+            self, controller: Controller, builder: ModelBuilder, epoch: int, file: ModelFile,
+            check: FolderStorageCheck, remote: SystemFile, local: SystemFile,
+    ) -> bool:
         key, pair = file.file_id, file.path_pair_id
         reads = self._folder_reads
         if reads is None or reads.waiting(key):
             return False
-        controller = candidate.folders.controller
         expiry = controller._lftp_status.expires_at
-        if not isinstance(expiry, datetime):
+        if not isinstance(expiry, datetime) or datetime.now() > expiry:
             return False
         tokens = controller.scan_authority.tokens
         observation = _FolderObservation(remote, local,
-            move_publication_binding(controller, key, pair), candidate.transfer.rows.epoch,
+            move_publication_binding(controller, key, pair), epoch,
             read_scan_token(tokens["local"].get(pair), bounded=True),
             read_scan_token(tokens["remote"].get(pair), bounded=True),
-            candidate.model_builder.local_root_scan_proof_generation(key),
+            builder.local_root_scan_proof_generation(key),
         )
         prior = self._folders.pop(key, None)
         if prior is not None and (datetime.now() > prior.expires or
-                                  not prior.source.matches(observation, candidate.model_builder, key)):
+                                  not prior.source.matches(observation, builder, key)):
             reads.discard(key)
         # resolve also compares every captured leaf, job and root, even if a
         # mutable source or configured path changed without a new scan token.

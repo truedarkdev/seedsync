@@ -219,11 +219,13 @@ class CompletionGate:
             and not stopped(file.full_path, file.path_pair_id)
         )
 
-    def needs_rebuild(self, pending: PendingCompletions, model: Model, covered: Set[str | None],
+    def needs_rebuild(self, pending: PendingCompletions, model: Model, covered: Set[str | None] | None,
                       stopped: Callable[[str, str | None], bool],
-                      take_ready: Callable[[str | None, str], bool] | None, *, refreshing: bool = False) -> bool:
+                      take_ready: Callable[[str | None, str], bool] | None, *, refreshing: bool = False,
+                      prepare_folders: Callable[[list[ModelFile]], None] | None = None) -> bool:
         """Consume every ready signal, including roots covered by an existing pair build."""
         wake = set()
+        folders = []
         for file_id in pending.snapshot().file_ids:
             file = pending_completion_subject(pending, model, file_id)
             keep_acknowledgement = False
@@ -254,6 +256,11 @@ class CompletionGate:
             if not pending.authority_rebuilt(file_id) or ready:
                 self._observe_wake(file_id, None, file)
                 wake.add(file_id)
+                if (prepare_folders is not None and authority.folder_peer and file.is_dir
+                        and not file.explicitly_stopped and (not covered or file.path_pair_id not in covered)):
+                    folders.append(file)
+        if folders and prepare_folders is not None:
+            prepare_folders(folders)
         if wake and covered:
             # Use the current membership because a proof read can retire a root.
             by_pair = pending.snapshot().by_pair
