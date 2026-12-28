@@ -27,7 +27,6 @@ from system import SystemFile
 
 
 from .contract import IScanner, ScannerError as ScannerError, ScannerResult, ScanProgressCallback as ScanProgressCallback
-from .active_scanner import _ActiveProbes
 from .execution import execute_scan
 from .directory_readers import DirectoryReaders
 from .schedule import ScanSchedule, StartupOrder
@@ -742,6 +741,9 @@ class ScannerProcess:
         return False
 
     def __run_inline_scan(self) -> None:
+        # Importing the process coordinator must not load scanner implementations.
+        from .active_scanner import _ActiveProbes
+
         timestamp_start, flow_id, scan_target_path_pair_ids = self.__next_scan()
         with self.__scan_admission_lock:
             self.__apply_pending_accepted_root_fingerprints()
