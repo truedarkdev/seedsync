@@ -7,6 +7,7 @@ from __future__ import annotations
 from contextlib import suppress
 
 from functools import partial
+from itertools import chain
 from typing import Callable, Optional, TYPE_CHECKING
 
 from common.performance_diagnostics import (
@@ -94,9 +95,12 @@ class ProgressiveRoots:
             file for file in scan_wave.result.remote_files
             if (file.path_pair_id, file.name) in keys
         ]
+        # A touched root may still be waiting for its other scan half.
+        # Same-pair Active rows can appear in the partial model, but only
+        # reconciled roots may replace a published structural row.
         delta_file_ids = {
-            ModelFile.build_file_id(name, path_pair_id)
-            for path_pair_id, name in keys
+            ModelFile.build_file_id(file.name, file.path_pair_id)
+            for file in chain(progressive_local_delta_files, progressive_remote_delta_files)
         }
         held_delta_keys = folders.holds.selected_keys(delta_file_ids)
         held_local_sources = {
