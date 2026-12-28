@@ -74,10 +74,11 @@ class RootRenderResult(NamedTuple):
 
 class RootRenderer:
     def __init__(self, children: ChildRenderer, active_sources: Mapping[str, SystemFile],
-                 retention: TransferRetention) -> None:
+                 retention: TransferRetention, current_source: Callable[[str, SystemFile], bool]) -> None:
         self.children = children
         self.active_sources = active_sources
         self.retention = retention
+        self._current_source = current_source
 
     def render(
             self, selected: RootRenderInput, facts: RootLocalFacts,
@@ -186,16 +187,19 @@ class RootRenderer:
             inherited_remote_queued_child_count=children.inherited_remote_queued_count, witness=root_witness,
         )
 
-    @staticmethod
-    def _hidden_reason(row: ModelFile, selected: RootRenderInput, facts: RootLocalFacts) -> str | None:
-        _, remote, local, status = selected
+    def _hidden_reason(self, row: ModelFile, selected: RootRenderInput, facts: RootLocalFacts) -> str | None:
+        key, remote, local, status = selected
         if status is None and local is None and not row.remote_has_transferable_content:
             return "remote_empty_tree"
         if (remote is None and status is None and local is not None and local is facts.scanned
-                and not (facts.stopped or facts.active or facts.child_owned or facts.unknown)
+                and not (facts.stopped or facts.active or facts.child_owned or facts.move_pending)
                 and row.state == ModelFile.State.DEFAULT and not row.is_stoppable
                 and _RETIREMENT_CLAIM_NAME.fullmatch(local.name) is not None
-                and empty_staging_directory_tree(local)):
+                and not (local.name_lossy or local.scan_incomplete)
+                and empty_staging_directory_tree(local)
+                # The pair overlay can still describe the preceding scan at
+                # startup. Only exact current root proof can bridge that gap.
+                and (not facts.unknown or self._current_source(key, local))):
             return "empty_staging_retirement"
         return None
 

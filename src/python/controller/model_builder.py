@@ -71,7 +71,10 @@ from .lifecycle_publication_trace import LifecyclePublicationTrace
 from .lftp_status_intake import PendingMeasurement
 from .live_progress_projection import LiveProgressSources, known_roots
 from .local_library_inventory import LocalInventory, LocalLibraryInventory
-from .local_render_sources import LocalRenderSources, StagePlacementProof, _LocalScanAuthority, _LocalScanScope, normalize_scan_authority
+from .local_render_sources import (
+    LocalRenderSources, StagePlacementProof, _LocalScanAuthority, _LocalScanScope,
+    normalize_scan_authority, selected_local_source_current,
+)
 from .local_scan_sources import LocalRootProof, LocalScanSources, LocalScanToken, SourceBuckets
 from .local_source_trace import record_adoption
 from .mirror_final_credit import MirrorFinalCredit
@@ -3155,6 +3158,7 @@ class ModelBuilder:
                     self.__promote_recent_live_pget_snapshot_to_display_floor,
                 ),
             ), self.__active_sources.roots, self.__transfer_retention,
+            lambda key, root: selected_local_source_current(self.__local_sources, key, root, authority),
         )
         local_rows = self.__local_folders.begin(
             renderer.children, self.__lifecycle, self.__active_sources.file_ids,
