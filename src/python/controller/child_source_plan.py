@@ -171,6 +171,33 @@ class ChildSourcePlan:
             self._content[key] = any(self.has_remote_content(child) for child in self._view(remote).scan_order)
         return self._content[key]
 
+    def settled_leaves(self, root: ModelFile) -> Iterator[tuple[ModelFile, ModelFile, SystemFile]]:
+        """Walk covered Remote leaves in the detached tree's breadth-first order."""
+        assert self.remote is not None and self.local is not None
+        pending = deque([(root, self.remote, self.local)])
+        while pending:
+            parent, remote, local = pending.popleft()
+            remote_entries = self._take_named(remote)
+            local_entries = self._take_named(local)
+            for row in parent.iter_children():
+                source = remote_entries.get(row.name)
+                if source is None:
+                    # A Local-only Final subtree has no Remote credit and
+                    # cannot contain Stage or collision evidence on this route.
+                    continue
+                match = local_entries[row.name]
+                if self.coverage_observation is not None:
+                    try:
+                        self.coverage_observation.observe(
+                            source, match, ancestor_collision=False, parent_has_remote=True,
+                        )
+                    except Exception:
+                        self.coverage_observation = None
+                if source.is_dir:
+                    pending.append((row, source, match))
+                else:
+                    yield parent, row, source
+
     def __iter__(self) -> Iterator[ChildSourceInput]:
         if self.remote is None and self.local is None:
             return

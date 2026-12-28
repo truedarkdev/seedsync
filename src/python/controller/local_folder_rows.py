@@ -10,6 +10,8 @@ from model import ModelFile
 from system import SystemFile
 
 from .child_renderer import ChildRenderer
+from .local_render_sources import _LocalScanAuthority, selected_local_source_current
+from .local_scan_sources import LocalScanSources
 from .rendered_lifecycle import FileLifecycleRows
 from .root_render_plan import RootRenderInput
 from .root_renderer import RootLocalFacts, RootRenderResult
@@ -25,6 +27,7 @@ class LocalInput(NamedTuple):
     finalized: bool
     timestamp: float | None
     remote: SystemFile | None
+    scoped: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +35,7 @@ class _Folder:
     inputs: LocalInput
     template: ModelFile
     children: frozenset[str]
+    markers: frozenset[tuple[str, bool, bool, float | None]]
 
 
 class LocalFolderRows:
@@ -45,15 +49,18 @@ class LocalFolderRows:
         candidate._entries = self._entries
         return candidate
 
-    def begin(self, children: ChildRenderer, lifecycle: FileLifecycleRows, active: Set[str]) -> LocalRender:
+    def begin(self, children: ChildRenderer, lifecycle: FileLifecycleRows, active: Set[str],
+              sources: LocalScanSources, authority: _LocalScanAuthority | None) -> LocalRender:
         previous, self._entries = self._entries, {}
-        return LocalRender(children, lifecycle, previous, self._entries, active)
+        return LocalRender(children, lifecycle, previous, self._entries, active, sources, authority)
 
 
 class LocalRender:
     def __init__(self, children: ChildRenderer, lifecycle: FileLifecycleRows,
-                 previous: dict[str, _Folder], current: dict[str, _Folder], active: Set[str]):
+                 previous: dict[str, _Folder], current: dict[str, _Folder], active: Set[str],
+                 sources: LocalScanSources, authority: _LocalScanAuthority | None):
         self._previous, self._current = previous, current
+        self._sources, self._authority = sources, authority
         self._lifecycle = lifecycle
         transfers = children.transfers
         self._dynamic = set[str]().union(
@@ -62,10 +69,19 @@ class LocalRender:
             transfers.retention.recent.root_ids(),
             (snapshot.root_file_id for snapshot in transfers.retention.stopped.values()),
         )
-        self._changed_children = self._dynamic.union(
-            lifecycle.finalized, lifecycle.downloaded or (), transfers.timestamps, active,
-        )
+        self._changing = self._dynamic.union(active)
+        self._downloaded = lifecycle.downloaded or set()
+        self._timestamps = transfers.timestamps
+        self._marked = lifecycle.finalized.union(self._downloaded, self._timestamps)
         self.reused = 0
+
+    def _markers(self, ids: frozenset[str]) -> frozenset[tuple[str, bool, bool, float | None]]:
+        # Compare actual child membership, not just counts or the root's
+        # marker. Include removals and timestamp changes on the same scan.
+        return frozenset(
+            (key, key in self._downloaded, key in self._lifecycle.finalized, self._timestamps.get(key))
+            for key in ids.intersection(self._marked)
+        )
 
     def inputs(self, selected: RootRenderInput, facts: RootLocalFacts) -> LocalInput | None:
         key, remote, local, status = selected
@@ -75,28 +91,33 @@ class LocalRender:
                 or facts.stopped or facts.active or facts.child_owned
                 or key in self._dynamic or local.name in self._dynamic):
             return None
-        # A pair refresh prevents proving an absence. It cannot change a
-        # present, settled Final row with identical scan and lifecycle inputs.
-        # Only read a previous template here. Paired roots still render their
-        # current coverage and completion independently of the child rows.
-        if facts.unknown and (key not in self._previous or local.scan_incomplete
-                              or facts.published is not None or not self._previous[key].template.local_present):
-            return None
+        # A pair refresh prevents proving an absence. An existing complete
+        # template may still match the selected Final. A new paired template
+        # requires positive scanner proof of this exact root on every use.
+        scoped = False
+        if facts.unknown:
+            prior = self._previous.get(key)
+            if local.scan_incomplete or facts.published is not None or (prior and not prior.template.local_present):
+                return None
+            if prior is None or prior.inputs.scoped:
+                if remote is None or not selected_local_source_current(self._sources, key, local, self._authority):
+                    return None
+                scoped = True
         if remote is not None and (
                 not remote.is_dir or remote.path_pair_id != local.path_pair_id
                 or remote.scan_incomplete or local.scan_incomplete or facts.published is not None):
             return None
         return LocalInput(local, key in (facts.downloaded or ()), key in self._lifecycle.finalized,
-                          self._lifecycle.downloaded_timestamps.get(key), remote)
+                          self._lifecycle.downloaded_timestamps.get(key), remote, scoped)
 
     def restore(self, key: str, inputs: LocalInput) -> tuple[ModelFile, set[str]] | None:
         cached = self._previous.get(key)
-        if cached is None or not cached.children.isdisjoint(self._changed_children):
+        if cached is None or not cached.children.isdisjoint(self._changing):
             return None
         try:
-            if cached.inputs != inputs:
+            if cached.inputs != inputs or cached.markers != self._markers(cached.children):
                 return None
-            row = cached.template.detached_snapshot()
+            row = cached.template.copy_render_tree()
         except RecursionError:
             return None
         self._current[key] = cached
@@ -107,7 +128,7 @@ class LocalRender:
     def remember(self, key: str, inputs: LocalInput, result: RootRenderResult) -> None:
         # Never reuse progress or a placement decision. Lifecycle and coverage
         # of a transfer must still pass through the normal gate on every build.
-        if key in self._current or inputs.source.path_pair_id in self._lifecycle.unknown_pairs:
+        if key in self._current or (not inputs.scoped and inputs.source.path_pair_id in self._lifecycle.unknown_pairs):
             return
         if (result.local_origin != "final" or result.transfer.displayed is not None
                 or result.retain_independent_stage or result.row.is_stoppable
@@ -117,13 +138,18 @@ class LocalRender:
                 not result.row.complete_local_coverage or result.row.state != ModelFile.State.DOWNLOADED):
             return
         ids = frozenset(result.seen_file_ids)
-        if ids and ids.isdisjoint(self._changed_children):
+        if ids and ids.isdisjoint(self._changing):
+            markers = self._markers(ids)
+            # Only paired templates rerun the root lifecycle and coverage
+            # checks. Keep Local-only marked descendants on the full path.
+            if markers and inputs.remote is None:
+                return
             try:
                 captured = inputs._replace(
                     source=_snapshot(inputs.source),
                     remote=_snapshot(inputs.remote) if inputs.remote is not None else None,
                 )
-                self._current[key] = _Folder(captured, result.row.detached_snapshot(), ids)
+                self._current[key] = _Folder(captured, result.row.copy_render_tree(), ids, markers)
             except RecursionError:
                 # Deep trees remain supported by the iterative renderer.
                 return

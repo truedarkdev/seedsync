@@ -87,7 +87,7 @@ class RootRenderer:
                                _RenderedTransfer],
             apply_lifecycle: Callable[[ModelFile, SystemFile | None], None],
             verify_stage: Callable[[], bool], *,
-            settled_children: ModelFile | None = None, witness: InputArbitrationWitness | None = None,
+            settled_children: tuple[ModelFile, set[str]] | None = None, witness: InputArbitrationWitness | None = None,
             observe_completion: Callable[[ChildSourcePlan, ModelFile, RootCompletionProjection], None] | None = None,
             observe_child: ChildObserver | None = None,
     ) -> RootRenderResult:

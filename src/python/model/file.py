@@ -134,6 +134,49 @@ class ModelFile:
         """Copy the file graph for a listener without sharing live model state."""
         return self.__copy_snapshot(self, {}, [])
 
+    def copy_render_tree(self) -> "ModelFile":
+        """Clone a private settled tree. Only immutable scan values may be shared."""
+        if self.__parent is not None:
+            return self.detached_snapshot()
+        try:
+            return self.__copy_render_node(None)
+        except TypeError:
+            # A subclass, custom timestamp, or mutable runtime payload needs
+            # the full graph copier, including its alias and parent handling.
+            return self.detached_snapshot()
+
+    def __copy_render_node(self, parent: Optional["ModelFile"]) -> "ModelFile":
+        if type(self) is not ModelFile or type(self.__name) is not str:
+            raise TypeError
+        row = object.__new__(ModelFile)
+        row.__name = self.__name
+        row.__flags = self.__flags
+        row.__state = self.__state
+        row.__remote_size = self.__remote_size
+        row.__local_size = self.__local_size
+        row.__path_pair_id = self.__path_pair_id
+        row.__path_pair_name = self.__path_pair_name
+        for value in (self.__local_created_timestamp, self.__local_modified_timestamp,
+                      self.__remote_created_timestamp, self.__remote_modified_timestamp, self.__update_timestamp):
+            if value is not None and type(value) is not float and not (type(value) is datetime and value.tzinfo is None):
+                raise TypeError
+        row.__local_created_timestamp = self.__local_created_timestamp
+        row.__local_modified_timestamp = self.__local_modified_timestamp
+        row.__remote_created_timestamp = self.__remote_created_timestamp
+        row.__remote_modified_timestamp = self.__remote_modified_timestamp
+        row.__update_timestamp = self.__update_timestamp
+        runtime = self.__runtime
+        if runtime is not None:
+            for value in runtime.values():
+                if type(value) not in (int, float, bool, str) and not (type(value) is datetime and value.tzinfo is None):
+                    raise TypeError
+        row.__runtime = runtime.copy() if runtime is not None else None
+        row.__parent = parent
+        row.__children = None if self.__children is None else [
+            child.__copy_render_node(row) for child in self.__children
+        ]
+        return row
+
     @staticmethod
     def __copy_snapshot_timestamp(
             value: _SnapshotTimestamp, memo: dict[int, object], retained_dates: list[datetime],

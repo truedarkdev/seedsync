@@ -29,6 +29,7 @@ _BULK = 128
 # live model, scanner object, mutable context, or caller-supplied payload.
 _DETACHED = frozenset({
     "model_candidate", "model_live_publication", "model_presentation_anomaly",
+    "persist_authority_before", "persist_authority_after",
     "mixed_root_decision", "root_default_decision",
 })
 

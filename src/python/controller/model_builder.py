@@ -3164,6 +3164,7 @@ class ModelBuilder:
         )
         local_rows = self.__local_folders.begin(
             renderer.children, self.__lifecycle, self.__active_sources.file_ids,
+            self.__local_sources, authority,
         ) if self.__local_folders else None
         roots = RenderedRoots([], {}, {})
         self.__cached_staging_collision_coverage = {}
@@ -3192,7 +3193,7 @@ class ModelBuilder:
                 reused = local_rows.restore(file_id, inputs)
                 if reused is not None and remote is not None:
                     # The root still needs fresh coverage, lifecycle and placement checks.
-                    settled_children = reused[0]
+                    settled_children = reused
                 elif reused is not None:
                     row, children = reused
                     self.__stage_placement.forget(file_id)
