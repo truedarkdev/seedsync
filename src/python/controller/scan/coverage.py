@@ -108,6 +108,11 @@ class PartialInventory:
     namespace: frozenset[str]
     started_at: datetime | None
     readable_totals: tuple[int, int] | None = None
+    awaiting_move: bool = False
+
+    @property
+    def can_settle_inventory(self) -> bool:
+        return self.readable_totals is not None or self.awaiting_move
 
     @classmethod
     def admit(cls, pair: PairId, side: ScanSide, token: ScanToken,
@@ -121,12 +126,19 @@ class PartialInventory:
         for path in paths:
             index.add(path)
         roots: dict[str, SystemFile] = {}
-        unambiguous = not protected
+        unambiguous = True
         for file in files:
             if file.name in roots or file.name_lossy:
                 unambiguous = False
                 index.add((file.name,))
             roots[file.name] = file
+        # A protected root can change during traversal. Wait for another
+        # count only when every such root was seen and its own paths were
+        # readable. Missing or denied roots still need ordinary settlement.
+        eligible = count_readable and side == "local" and unambiguous
+        awaiting_move = eligible and bool(protected) and all(
+            name in roots and not index.overlaps((name,)) for name in protected
+        )
         for name in protected:
             index.add((name,))
         for name in roots.keys() | previous.keys():
@@ -140,8 +152,8 @@ class PartialInventory:
                 roots[name] = row
         # Count this traversal, never the projected rows borrowed from a prior
         # generation under denied paths. These totals convey no path authority.
-        totals = count_regular_files(files) if count_readable and side == "local" and unambiguous else None
-        return cls(pair, side, token, index, roots, namespace, started_at, totals)
+        totals = count_regular_files(files) if eligible and not protected else None
+        return cls(pair, side, token, index, roots, namespace, started_at, totals, awaiting_move)
 
     def observe(self, path: str) -> PathObservation | None:
         parts = tuple(path.split("/"))

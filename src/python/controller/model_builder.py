@@ -410,8 +410,8 @@ class ModelBuilder:
     def finish_local_inventory_denials(self) -> None:
         self.__local_inventory.finish_denials()
 
-    def record_readable_local_inventory(self, pair: str | None, totals: tuple[int, int]) -> None:
-        self.__local_inventory.publish_readable(pair, totals)
+    def settle_local_inventory(self, pair: str | None, totals: tuple[int, int] | None) -> None:
+        self.__local_inventory.settle_readable(pair, totals)
 
     def __record_local_inventory_after_pair_source_commit(
             self, path_pair_id: Optional[str], local_sources_changed: bool,

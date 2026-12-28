@@ -121,8 +121,15 @@ class LocalLibraryInventory:
                 updated[scope] = LocalInventory(count, size, "up_to_date")
         self._replace(updated)
 
-    def publish_readable(self, scope: Scope, totals: tuple[int, int]) -> None:
-        self._replace({**self._snapshot[1], scope: LocalInventory(*totals, "up_to_date")})
+    def settle_readable(self, scope: Scope, totals: tuple[int, int] | None) -> None:
+        if totals is None:
+            # A move still owns a readable root. Keep the last verified
+            # counts until a later traversal can account for it exactly.
+            previous = self._snapshot[1].get(scope)
+            value = previous.with_state("scanning") if previous else LocalInventory(None, None, "scanning")
+        else:
+            value = LocalInventory(*totals, "up_to_date")
+        self._replace({**self._snapshot[1], scope: value})
         self._pending_denials.discard(scope)
 
     def add_regular_file(self, scope: Scope, size: int) -> None:

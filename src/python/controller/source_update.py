@@ -239,7 +239,7 @@ def adopt_sources(
             if isinstance(model_builder, ModelBuilder) and isinstance(accumulator, _ProgressiveScanAccumulator):
                 for pair in local.local_access_denied_pairs:
                     survey = accumulator.partial_inventory(pair)
-                    if (survey is not None and survey.readable_totals is not None
+                    if (survey is not None and survey.can_settle_inventory
                             and getattr(local, "_scan_failure_tokens_by_pair", {}).get(pair) == survey.token):
                         model_builder.defer_local_inventory_denial(pair)
             inventory_observer(
