@@ -223,7 +223,7 @@ class SystemScanner:
     __LFTP_STATUS_FILE_SUFFIX = ".lftp-pget-status"
     __COLLISION_SIDECAR = re.compile(r"\.seedsync-retire-[0-9a-f]{48}\.json")
 
-    def __init__(self, path_to_scan: str, *, staging: bool = False):
+    def __init__(self, path_to_scan: str, *, staging: bool = False, local_library: bool = False):
         """
         :param path_to_scan: path to file or directory to scan
         """
@@ -231,6 +231,9 @@ class SystemScanner:
         self.exclude_prefixes: list[str] = []
         self.exclude_suffixes: list[str] = [SystemScanner.__LFTP_STATUS_FILE_SUFFIX]
         self.__staging = staging
+        # A local unlink may leave a temporary directory entry until the
+        # last reader closes. Keep raw and remote enumeration unchanged.
+        self.__skip_unlinked_fuse = staging or local_library
         self.__lftp_temp_file_suffix: str | None = None
         self.__scan_had_errors = False
         self.__warned_denial = False
@@ -366,12 +369,10 @@ class SystemScanner:
                 except Exception:
                     pass
             try:
-                if entry.is_symlink() and entry.is_dir():
+                if (entry.is_symlink() and entry.is_dir()) or self.__excluded(entry):
                     continue
             except PermissionError as error:
                 self.__denied(entry.path, error)
-                continue
-            if self.__excluded(entry):
                 continue
             name = entry.name
             if self.__lftp_temp_file_suffix and name != self.__lftp_temp_file_suffix and \
@@ -449,7 +450,7 @@ class SystemScanner:
 
     def __excluded(self, entry: os.DirEntry[str]) -> bool:
         name = entry.name
-        if self.__staging and name.startswith(".fuse_hidden"):
+        if self.__skip_unlinked_fuse and name.startswith(".fuse_hidden"):
             try:
                 if is_unlinked_fuse_file(name, os.lstat(entry.path)):
                     return True
