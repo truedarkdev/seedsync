@@ -153,6 +153,33 @@ def test_local_completion_followed_by_next_manifest_only_bridges_matching_final(
     assert (key in projected) is (change == "matching")
 
 
+def test_pre_move_fallback_requires_the_same_working_root_and_pending_move():
+    scans = _ProgressiveScanAccumulator(retain_remote_fingerprints=False)
+    scans.set_session_token("local")
+    previous = SystemFile(ROOT_NAME, 8, is_staging=True)
+    current = SystemFile(ROOT_NAME, 10, is_staging=True)
+    previous.path_pair_id = current.path_pair_id = PAIR_ID
+    scans.apply([
+        ScannerResult(STAMP, [previous], generation=5, session_token="local", is_progress=True,
+                      scanned_path_pair_ids={PAIR_ID}, is_full_snapshot=True,
+                      completed_path_pair_ids={PAIR_ID}, full_snapshot_path_pair_ids={PAIR_ID}),
+        ScannerResult(STAMP, [current], generation=6, session_token="local", is_progress=True,
+                      scanned_path_pair_ids={PAIR_ID}, is_scan_final=False),
+    ])
+    token = scans.begin_root_invalidation(PAIR_ID, ROOT_NAME, 6)
+    lookup = scans.pre_move_fallback
+    assert lookup(PAIR_ID, current, "local", 6, token) is previous
+    assert lookup(PAIR_ID, current.copy(), "local", 6, token) is None
+    assert lookup(PAIR_ID, current, "other", 6, token) is None
+    assert lookup(PAIR_ID, current, "local", 5, token) is None
+    assert lookup(PAIR_ID, current, "local", 6, token + 1) is None
+    other = scans.begin_root_invalidation(PAIR_ID, ROOT_NAME, 6)
+    assert lookup(PAIR_ID, current, "local", 6, token) is None
+    scans.finish_root_invalidation(PAIR_ID, ROOT_NAME, other, False)
+    scans.finish_root_invalidation(PAIR_ID, ROOT_NAME, token, True, STAMP)
+    assert lookup(PAIR_ID, current, "local", 6, token) is None
+
+
 @pytest.mark.parametrize("negative", [
     "healthy", "failed_then_manifest", "coalesced_failure", "incomplete_final", "incomplete_stage", "new_move",
 ])

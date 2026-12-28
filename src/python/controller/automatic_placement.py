@@ -200,6 +200,17 @@ class _AutomaticMoveBoundary:
                         prior = PreMoveStage(stage, regular_job_identity(self.__pending_regular.get("job")))
                         if prior.matches(stage, proof.size):
                             self.__pre_move_stage = session, prior
+                        elif (stage.is_staging and not stage.is_dir and not stage.status_sidecar_ready
+                              and not stage.has_staging_collision and not stage.scan_incomplete and not stage.name_lossy
+                              and stage.size == proof.size and stage.mtime_ns == proof.mtime_ns):
+                            # A protected snapshot can roll this complete working
+                            # root back to the last committed partial checkpoint.
+                            scan = self.__controller._Controller__progressive_local_scan_state
+                            previous = scan.pre_move_fallback(pair_id, stage, session, generation, token)
+                            if previous is not None:
+                                fallback = PreMoveStage(previous, prior.job)
+                                if fallback.matches(previous, proof.size):
+                                    self.__pre_move_stage = session, fallback
                 except Exception:
                     # Optional presentation must not affect publication.
                     pass

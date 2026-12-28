@@ -196,7 +196,7 @@ def test_optional_final_projection_failure_preserves_completed_move(tmp_path, mo
                                   "fence_additional", "fence_committed", "fence_delete",
                                   "fence_wrong_token", "fence_wrong_pair", "fence_wrong_generation", "fence_missing", "fence_removed",
                                   "source_old_temp", "source_old_checkpoint", "source_recreated_temp", "source_partial_checkpoint",
-                                  "source_native", "source_ordinary", "source_exdev", "source_link", "source_recovery", "source_recovery_metadata_failure", "source_metadata_failure",
+                                  "source_committed_checkpoint", "source_native", "source_ordinary", "source_exdev", "source_link", "source_recovery", "source_recovery_metadata_failure", "source_metadata_failure",
                                   "source_session", "source_session_missing", "source_owner", "source_unscoped_owner", "source_config", "source_lifecycle", "source_conflict",
                                   "source_direct_missing", "source_replaced", "source_delete", "source_confirmed", "source_restart",
                                   "source_partial_final", "source_postmove_config", "source_postmove_lifecycle"])
@@ -270,8 +270,27 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
         return original_scan(system_scanner,candidate)
     assert isinstance(controller._Controller__updater, ModelUpdater)
     assert controller._Controller__updater._controller is controller
-    process=ScannerProcess(LocalScanner(str(final),False,staging_path=str(stage),path_pair_id=pair),60000,False)
+    committed_checkpoint = case == "source_committed_checkpoint"
+    process=ScannerProcess(LocalScanner(str(final),committed_checkpoint,staging_path=str(stage),path_pair_id=pair),60000,False)
     controller._Controller__local_scan_process=process
+    if committed_checkpoint:
+        # Commit a parsed checkpoint, then let the next working set
+        # observe the full Stage before the move while a sibling lags.
+        controller._Controller__explicit_staging_path_configured = True
+        checkpoint = stage / (name + ".lftp-pget-status")
+        checkpoint.write_text("size=10\n0.pos=8\n")
+        process.run_init()
+        process.force_scan()
+        process.run_loop()
+        running = LftpJobStatus(1, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, name, "")
+        running.path_pair_id = pair
+        running.total_transfer_state = LftpJobStatus.TransferState(9, 10, 90, 100, 0)
+        controller._Controller__lftp.status.return_value = [running]
+        controller._lftp_status.next_poll_at = None
+        updater.update()
+        prior = builder.get_local_source_root(file_id)
+        assert prior.is_staging and prior.size == 8 and prior.status_sidecar_coverage == (8, 10)
+        checkpoint.unlink()
     real_pop = process.pop_results
     intake = {"hold": source_case, "events": []}
     def gated_pop(*args, **kwargs):
@@ -292,7 +311,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
             if result.generation == 3 and not result.is_scan_final and not third_started.is_set():
                 third_started.set()
                 assert finish_third.wait(10)
-        if result.is_scan_final and result.generation == 1:
+        if result.is_scan_final and result.generation == (2 if committed_checkpoint else 1):
             first_done.set(); assert continue_scan.wait(15)
     process._ScannerProcess__publish_result=capture_result
 
@@ -505,7 +524,14 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 active_process._ScannerProcess__run_inline_scan()
                 updater.update()
                 assert builder._ModelBuilder__active_files.get(file_id) is not None
-                if prior_temp:
+                if committed_checkpoint:
+                    intake["hold"] = False
+                    release_early.set()
+                    assert entered.get(timeout=6) == "late"
+                    updater.update()
+                    current = builder.get_local_source_root(file_id)
+                    assert current is not prior and current.is_staging and current.size == 10
+                elif prior_temp:
                     assert builder.get_local_source_root(file_id) is prior
                 else:
                     assert not builder._ModelBuilder__local_files_by_pair.get(pair)
@@ -699,6 +725,25 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                         assert (published.st_mode, published.st_size, published.st_mtime_ns) == (
                             before_stat.st_mode, before_stat.st_size, before_stat.st_mtime_ns,
                         )
+                        if committed_checkpoint:
+                            from model.file_record import model_file_record
+                            assert builder.get_local_source_root(file_id) is current
+                            release.set()
+                            assert first_done.wait(6)
+                            for _ in range(2):
+                                updater.update()
+                                assert builder.get_local_source_root(file_id) is prior
+                                assert not builder.has_complete_local_coverage(file_id)
+                                row = model_file_record(controller._Controller__model.get_file(file_id))
+                                assert row["final_move_succeeded"] and row["complete_local_coverage"]
+                                assert row["view"]["visible_status"] == "downloaded"
+                                assert row["local_size"] == row["transferred_size"] == 10
+                                builder.request_rebuild()
+                            assert retained.get(file_id).pre_move_stage.leaf is prior
+                            consume_new_final()
+                            assert file_id not in retained and not builder.get_local_source_root(file_id).is_staging
+                            assert os.path.samestat(before_stat, (final / name).stat()) and not (stage / name).exists()
+                            return
                         if case != "source_ordinary":
                             assert not builder.has_verified_complete_staging_remote_identity(file_id)
                             assert not builder.has_complete_local_coverage(file_id)

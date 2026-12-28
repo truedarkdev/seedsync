@@ -508,6 +508,25 @@ class _ProgressiveScanAccumulator:
         self.__record_move_root_lifecycle(key, "created", generation)
         return token
 
+    def pre_move_fallback(
+            self, pair: PairId, current: SystemFile, session: str, generation: int, token: int,
+    ) -> SystemFile | None:
+        """Return the committed root a protected full snapshot can restore."""
+        name = current.name
+        if (self.side != "local" or not session or session != self.__session_token
+                or not self.refreshing(pair) or self.access_denied(pair, name)
+                or self.__generation(pair) != generation
+                or self.__move_invalidations_by_root.get((pair, name)) != {token: (generation, "pending", None)}):
+            return None
+        source = self._source(pair)
+        if (source.authority.get(name) is not current or source.scan.files.get(name) is not current
+                or current.path_pair_id != pair):
+            return None
+        previous = source.committed.get(name)
+        if previous is not None and previous.name == name and previous.path_pair_id == pair:
+            return previous
+        return None
+
     def finish_root_invalidation(
             self, path_pair_id: Optional[str], root_name: str, token: int, mutated: bool,
             completed_at: Optional[datetime] = None, *, child_path: str | None = None,
