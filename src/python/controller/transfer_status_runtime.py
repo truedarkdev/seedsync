@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from common import native_poll
 from common.status import TransferIssue
-from model.transfer import TransferStatus
+from model.transfer import TransferKind, TransferStatus
 from transfer.observation import only_reserved_launches
 
 from .lftp_operation_owner import LftpOperationOwner, poll_lftp_status
@@ -20,6 +20,7 @@ from .poll_trace import PollTrace
 
 if TYPE_CHECKING:
     from .pending_completion import PendingCompletions
+    from .queue_dispatch_registry import QueueDispatchRegistry
     from common import Context
     from lftp import Lftp
     from logging import Logger
@@ -99,7 +100,11 @@ class TransferStatusRuntime:
             self._diagnostics.trace().snapshot(context, backend, correlation, statuses, healthy, disposition)
         return statuses, healthy
 
-    def start_peer_poll(self, pending: PendingCompletions, stopped: Callable[[str, str | None], bool]) -> bool:
+    def start_peer_poll(
+            self, pending: PendingCompletions, stopped: Callable[[str, str | None], bool],
+            queued: QueueDispatchRegistry, visible: Sequence[tuple[str, str | None, str | None]],
+            recovered: bool,
+    ) -> bool:
         """Start a due read before scan intake after a slow render or during regular retirement.
 
         A submission cannot certify a move. Leave the scan wave intact for the
@@ -126,11 +131,33 @@ class TransferStatusRuntime:
                 return False
         elif not waiting.file_ids or any(pending.regular.record(key) is None for key in waiting.file_ids):
             return False
+        # A Queue acknowledged by the backend can remain pending for an
+        # entire transfer. Only overlap reads for already displayed peers
+        # and a complete, unchanged census of those exact queued attempts.
+        displayed = None
+        if queued or not recovered:
+            if (receipt is not state.render_overrun or not visible
+                    or len(visible) + len(queued) != len(receipt.statuses)):
+                return False
+            displayed = {(name, pair) for name, pair, _ in visible}
+            if queued:
+                membership = receipt.membership_states(state.rows, epoch)
+                if membership is None or any(value is None for value in membership):
+                    return False
         seen = set()
         for row in receipt.statuses:
-            if (not row.path_pair_id or row.type.is_folder or row.state != TransferStatus.State.RUNNING
+            if (not row.path_pair_id or row.type.is_folder
                     or not row.name or "/" in row.name or row.file_id in waiting.file_ids or row.file_id in seen
                     or stopped(row.name, row.path_pair_id)):
+                return False
+            if displayed is not None and row.type not in (TransferKind.SEGMENTED, TransferKind.STREAM):
+                return False
+            if row.state == TransferStatus.State.QUEUED:
+                dispatch = queued.get(row.file_id)
+                if dispatch is None or not queued.owns_file_check(row.file_id, dispatch.operation_sequence):
+                    return False
+            elif (row.state != TransferStatus.State.RUNNING
+                  or displayed is not None and (row.name, row.path_pair_id) not in displayed):
                 return False
             seen.add(row.file_id)
         self.poll_snapshot()

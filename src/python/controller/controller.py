@@ -1000,11 +1000,12 @@ class Controller:
         )
         self._get_lftp_status_snapshot = status.poll_snapshot
         self.__start_peer_poll = lambda: (
-            (bool(self._pending_completions) or self._lftp_status.render_overrun is not None) and not self.__pending_queues
+            (bool(self._pending_completions) or self._lftp_status.render_overrun is not None)
             and not self._path_pair_refresh.requested
-            and (self._startup_recovery.complete
-                 or self._lftp_status.rendered_running_files(self.__active_downloading_file_names))
-            and status.start_peer_poll(self._pending_completions, self.__is_explicitly_stopped)
+            and status.start_peer_poll(
+                self._pending_completions, self.__is_explicitly_stopped, self.__pending_queues,
+                self.__active_downloading_file_names, self._startup_recovery.complete,
+            )
         )
         self._has_current_complete_lftp_membership = status.has_current_complete_membership
         self._has_current_reserved_launches = status.current_launches

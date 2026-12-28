@@ -180,25 +180,6 @@ class LftpStatusState:
     render_overrun: StatusReceipt | None = None
     native_observation: dict | None = field(default=None, repr=False, compare=False)
 
-    def rendered_running_files(self, visible: Sequence[tuple[str, str | None, str | None]]) -> bool:
-        """A missing startup scan need not delay a due read of already displayed files.
-
-        This is a scheduling hint only. The poll owner still checks the current
-        generation, lease, disjoint paths and command state before submission.
-        """
-        receipt = self.render_overrun
-        if (receipt is None or receipt is not self.latest or receipt is not self.adopted
-                or not self.rows or receipt.statuses is not self.rows or receipt.unobserved
-                or not receipt.complete or len(visible) != len(self.rows)):
-            return False
-        displayed = {(name, pair) for name, pair, _ in visible}
-        for row in self.rows:
-            if (not row.path_pair_id or row.state != TransferStatus.State.RUNNING
-                    or row.type not in (TransferKind.SEGMENTED, TransferKind.STREAM)
-                    or (row.name, row.path_pair_id) not in displayed):
-                return False
-        return True
-
     @property
     def census(self) -> tuple | None:
         return self.latest.census if self.latest is not None else None
