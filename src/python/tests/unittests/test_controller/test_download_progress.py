@@ -639,7 +639,9 @@ def test_stop_and_queue_never_republish_disjoint_peers_old_bases(tmp_path, targe
         publication = updater._progress_publication(
             scope, PollMembership.capture(intake, False), intake.rows, None, model, controller._pending_completions, builder,
         )
-        publication.replace_scan_delta(lambda: model.update_file(copy(model.get_file(key))), after_full_build=False)
+        publication.replace_scan_delta(
+            lambda: model.update_file(copy(model.get_file(key))), after_full_build=False, selected={key},
+        )
         assert [model.published_file(peer.file_id).transferred_size for peer in peers] == expected
         target.explicitly_stopped = True
         controller.transfer_lifecycle.advance(target.file_id, queued_file=target)

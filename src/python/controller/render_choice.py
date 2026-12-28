@@ -190,7 +190,9 @@ class ProgressiveRoots:
                                 floor_disposition,
                             ),
                         )
-        transfer.progress.replace_scan_delta(apply_progressive_delta, after_full_build=after_full_build)
+        transfer.progress.replace_scan_delta(
+            apply_progressive_delta, after_full_build=after_full_build, selected=delta_file_ids,
+        )
         self.applied = transfer.progress.finish_install(publication)
         if diagnostics is not None:
             try:

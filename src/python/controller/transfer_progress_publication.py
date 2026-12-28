@@ -330,11 +330,39 @@ class ProgressPublication:
             target=target,
         )
 
-    def replace_scan_delta(self, operation: Callable[[], object], *, after_full_build: bool) -> object:
+    def _scan_peers(self, selected: Set[str]) -> ProtectedOverlays:
+        # A partial scan has no new measurement for an unrelated running job.
+        # A recent positive row can confirm its existing projection even when
+        # the poll was not a complete census. It cannot grant new counters.
+        poll = self._poll
+        if (poll.intake.source not in {"cached_inflight", "cached_retry"} or not self._current()
+                or poll.state.expires_at is None or datetime.now() > poll.state.expires_at):
+            return {}
+        receipt = poll.state.origin(poll.epoch)
+        if receipt is None:
+            return {}
+        protected = {}
+        original = status_rows_by_file_id(receipt.statuses)
+        for key, row in unique_status_rows(original, poll.filtered).items():
+            if (key in selected or row is not original[key][0] or key in self.statuses
+                    or row.state is not TransferStatus.State.RUNNING or type(row.id) is not int
+                    or self._authority.stopped(row.name, row.path_pair_id)):
+                continue
+            count = row.total_transfer_state.size_local
+            overlay = self._model.active_progress_overlay(key)
+            if type(count) is int and count > 0 and overlay is not None and count == overlay.transferred_size:
+                protected[key] = overlay, (row.id, row.type.value)
+        return protected
+
+    def replace_scan_delta(
+            self, operation: Callable[[], object], *, after_full_build: bool, selected: Set[str],
+    ) -> object:
         if after_full_build:
             return self._model.apply_with_active_progress_retained(operation)
+        protected = self._scan_peers(selected)
         return self._model.apply_authoritative_root_replacement(
             operation, self.statuses, self._authority.root_epoch, cached_mirror_owners=self._cached_mirrors(),
+            protected_overlays=protected, confirmed_scan_peers=protected.keys(),
         )
 
     def _retire_quiet_mirrors(self) -> None:

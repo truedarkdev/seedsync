@@ -1024,6 +1024,7 @@ class Model:
             self, snapshots: Dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]],
             lifecycle_epoch_for: Callable[[str], object],
             *, counterless_base_file_ids: AbstractSet[str] = frozenset(),
+            confirmed_scan_peers: AbstractSet[str] = frozenset(),
             continuing_mirror_file_ids: AbstractSet[str] = frozenset(),
     ) -> Set[str]:
         """Check already-authorized older-row protection at the next Model boundary."""
@@ -1031,7 +1032,11 @@ class Model:
         for file_id, (overlay, identity) in snapshots.items():
             file = self.__files_by_id.get(file_id)
             epoch = self.__active.epoch(file_id)
-            continuing_mirror = file_id in continuing_mirror_file_ids and identity[1] == "mirror"
+            # The structural base may still be zero when an unrelated scan
+            # observes a job's first confirmed, positive progress overlay.
+            allow_zero = file_id in confirmed_scan_peers or (
+                file_id in continuing_mirror_file_ids and identity[1] == "mirror"
+            )
             try:
                 current_epoch = lifecycle_epoch_for(file_id)
             except Exception:
@@ -1042,8 +1047,8 @@ class Model:
                     self.__published_file_job_identities.get(file_id) == identity and \
                     self.__candidate_can_retain_active_projection(
                         file, allow_empty_local=True, max_progress=100,
-                        bound_counters=overlay if continuing_mirror or file_id in counterless_base_file_ids else None,
-                        allow_zero_base_counters=continuing_mirror,
+                        bound_counters=overlay if allow_zero or file_id in counterless_base_file_ids else None,
+                        allow_zero_base_counters=allow_zero,
                     ):
                 matched.add(file_id)
         return matched
@@ -1126,6 +1131,7 @@ class Model:
             *,
             protected_overlays: Optional[Dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]]] = None,
             counterless_base_file_ids: AbstractSet[str] = frozenset(),
+            confirmed_scan_peers: AbstractSet[str] = frozenset(),
             cached_mirror_owners: Optional[Dict[str, tuple[int, str]]] = None,
             pending_completion_matches: Optional[Callable[[str, tuple[int, str]], bool]] = None,
             target: Optional[str] = None,
@@ -1140,6 +1146,7 @@ class Model:
         """
         protected = self.matching_active_progress_overlays(
             protected_overlays or {}, lifecycle_epoch_for, counterless_base_file_ids=counterless_base_file_ids,
+            confirmed_scan_peers=confirmed_scan_peers,
         )
         retire: Set[str] = set()
         pending_retirements: Set[str] = set()
