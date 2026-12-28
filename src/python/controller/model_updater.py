@@ -2347,5 +2347,11 @@ class ModelUpdater:
                 model_builder.request_rebuild()
         self._settle_children(model_builder, scan_wave, transfer, child_trace, folders)
         self._retain_progress(model_builder, scan_wave, transfer)
+        # A long structural turn may already owe the next read. Remember
+        # only this exact adopted poll, never an old counter or a new lease.
+        state = controller._lftp_status
+        if (choice.route.required and transfer.rows.intake.fresh_healthy and isinstance(state, LftpStatusState)
+                and state.next_poll_at is not None and datetime.now() >= state.next_poll_at):
+            state.render_overrun = state.origin(transfer.rows.epoch)
         return sources.added_pair is not None or choice.route.required or choice.roots.applied or choice.pair.published or \
             choice.delta.applied

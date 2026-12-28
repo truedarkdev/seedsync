@@ -99,7 +99,7 @@ class TransferStatusRuntime:
         return statuses, healthy
 
     def start_peer_poll(self, pending: PendingCompletions, stopped: Callable[[str, str | None], bool]) -> bool:
-        """Start a due asynchronous read before draining scans during regular retirement.
+        """Start a due read before scan intake after a slow render or during regular retirement.
 
         A submission cannot certify a move. Leave the scan wave intact for the
         next turn, which always runs even if the worker has not finished.
@@ -116,8 +116,14 @@ class TransferStatusRuntime:
                 or state.next_poll_at is None or now < state.next_poll_at):
             return False
         waiting = pending.snapshot()
-        if not waiting.file_ids or None in waiting.by_pair or any(
-                pending.regular.record(key) is None for key in waiting.file_ids):
+        if None in waiting.by_pair:
+            return False
+        if receipt is state.render_overrun:
+            # A disjoint folder or an ordinary scan can also keep the
+            # controller busy. Never infer ownership of nested paths here.
+            if any(not name or "/" in name for name, _, _ in waiting.entries):
+                return False
+        elif not waiting.file_ids or any(pending.regular.record(key) is None for key in waiting.file_ids):
             return False
         seen = set()
         for row in receipt.statuses:

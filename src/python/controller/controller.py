@@ -996,7 +996,7 @@ class Controller:
         )
         self._get_lftp_status_snapshot = status.poll_snapshot
         self.__start_peer_poll = lambda: (
-            bool(self._pending_completions) and not self.__pending_queues
+            (bool(self._pending_completions) or self._lftp_status.render_overrun is not None) and not self.__pending_queues
             and self._startup_recovery.complete and not self._path_pair_refresh.requested
             and status.start_peer_poll(self._pending_completions, self.__is_explicitly_stopped)
         )

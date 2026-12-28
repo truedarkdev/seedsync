@@ -176,6 +176,7 @@ class LftpStatusState:
     positive: PositiveStatusRows | None = None
     peers: PeerLease | None = None
     _poll_started_ns: int | None = None
+    render_overrun: StatusReceipt | None = None
 
     @property
     def census(self) -> tuple | None:
@@ -183,6 +184,7 @@ class LftpStatusState:
 
     def begin_poll(self, *, asynchronous: bool) -> None:
         self._poll_started_ns = time.monotonic_ns()
+        self.render_overrun = None
         # Positive evidence can still support peer progress during a pending
         # poll. Absence of a job requires a new complete native census.
         self.latest = None
@@ -212,6 +214,7 @@ class LftpStatusState:
 
     def retire(self, *, epoch: int = 0, peers: set[str] | None = None) -> None:
         self._poll_started_ns = None
+        self.render_overrun = None
         self.peers = self._carry(peers or set(), epoch - 1, epoch)
         self.latest = self.positive = self.adopted = None
 
