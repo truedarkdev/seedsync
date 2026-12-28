@@ -1690,6 +1690,26 @@ class _ProgressiveScanAccumulator:
                 authority[key] = source.authority[name]
         return visible, authority
 
+    def standing_directory(self, root: SystemFile) -> tuple[SystemFile, bool] | None:
+        """Return the healthy scan cut and whether this directory still awaits a new observation."""
+        pair, name = root.path_pair_id, root.name
+        source = self._source(pair)
+        if (self.side != "local" or not root.is_dir or root.scan_incomplete or self.access_denied(pair, name)
+                or self.has_root_move_invalidation(pair, name) or source.failure_pending):
+            return None
+        if source.coverage == "complete":
+            observed = source.committed.get(name)
+        elif self.refreshing(pair):
+            if name not in source.authority:
+                return (root, True) if source.committed.get(name) is root and source.visible(name) is root else None
+            observed = source.authority[name]
+        else:
+            return None
+        if (observed is not None and observed.is_dir and observed.path_pair_id == pair and observed.name == name
+                and not observed.scan_incomplete and source.visible(name) is observed):
+            return observed, False
+        return None
+
     def refreshing_final(self, pair: PairId, expected: SystemFile) -> bool:
         """A newer manifest displaced a matching Final before pair adoption."""
         source = self._source(pair)

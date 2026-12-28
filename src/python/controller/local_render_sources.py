@@ -17,6 +17,7 @@ from .final_leaf_inventory import matches_portable_final_identity
 from .input_arbitration_witness import InputArbitrationWitness
 from .local_scan_sources import LocalScanSources, SourceBuckets
 from .mirror_final_credit import MirrorFinalCredit
+from .mirror_refresh import MirrorRefresh
 from .model_row_projection import completion_file_path
 from .root_render_plan import RootRenderPlan
 from .root_renderer import empty_staging_directory_tree
@@ -81,7 +82,10 @@ class LocalRenderSources:
             self, local: LocalScanSources, remote_buckets: SourceBuckets, active: Mapping[str, SystemFile],
             statuses: Mapping[str, TransferStatus], *, unknown_pairs: Set[str | None], child_owned: Set[str],
             is_stopped: StopSource, mirror_credit: MirrorFinalCredit, child_handoffs: Mapping[str, str],
+            refresh: MirrorRefresh | None = None, downloaded: Set[str] | None = None,
+            finalized: Set[str] = frozenset(), stopped: Set[str] = frozenset(),
     ) -> None:
+        self.refresh, self.downloaded, self.finalized, self.stopped = refresh, downloaded, finalized, stopped
         self.local = local
         self.remote_buckets = remote_buckets
         self.active = active
@@ -236,6 +240,13 @@ class LocalRenderSources:
             choice = select_effective_local_source(split, retained)
             # Active sees only Stage. Keep verified Final siblings in the
             # display during a refresh, without granting completion authority.
+            if (retain_final_for_model and choice.source == "active" and self.refresh is not None
+                    and file_id in self.refresh.refreshing and existing is not None and remote is not None
+                    and file_id not in self.child_owned and (projection := self.refresh.project(
+                        file_id, remote, existing, active_file, self.statuses, self.downloaded, self.finalized, self.stopped,
+                    )) is not None):
+                effective_local_files[file_id] = projection
+                choice = EffectiveLocalSelection("local", "split_merge", True)
             moving = self.child_handoffs.get(file_id)
             if (retain_final_for_model and existing is not None and remote is not None
                     and (moving or (choice.source == "active" and split.staging_descendant

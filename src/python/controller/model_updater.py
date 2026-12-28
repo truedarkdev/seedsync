@@ -1865,6 +1865,13 @@ class ModelUpdater:
                 "local_scan_generation": local_scan_generation,
                 "reconciled_remote_path_pair_ids": frozenset(reconciled_remote_path_pair_ids),
             }
+        if isinstance(model_builder, ModelBuilder):
+            scans = getattr(controller, "_Controller__progressive_local_scan_state", None)
+            model_builder.sync_mirror_refresh(
+                local_scan_session, reconciled_remote_path_pair_ids, read_lifecycle_epochs(controller),
+                scans.standing_directory if isinstance(scans, _ProgressiveScanAccumulator)
+                and scans.session_token == local_scan_session else None,
+            )
         current_local_render_authority_kwargs = (
             {**current_local_scan_authority_kwargs, "local_scan_scope_tokens": scope_tokens}
             if scope_tokens else current_local_scan_authority_kwargs

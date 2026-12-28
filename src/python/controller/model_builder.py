@@ -75,6 +75,7 @@ from .local_render_sources import LocalRenderSources, StagePlacementProof, _Loca
 from .local_scan_sources import LocalRootProof, LocalScanSources, LocalScanToken, SourceBuckets
 from .local_source_trace import record_adoption
 from .mirror_final_credit import MirrorFinalCredit
+from .mirror_refresh import MirrorRefresh
 from .model_render_trace import ModelRenderTrace
 from .model_row_projection import (
     _RenderedTransfer, completion_file_path, fill_model_file, staged_remote_leaf_bytes,
@@ -187,6 +188,7 @@ class ModelBuilder:
         self.__transient_final_sources: dict[str, SystemFile] = {}
         self.__pre_move_stages: dict[str, PreMoveStage] = {}
         self.__child_handoffs: dict[str, str] = {}
+        self.__mirror_refresh = MirrorRefresh()
         # This is derived while authoritative local source trees are replaced.
         # It deliberately never participates in model rendering or tree
         # traversal on the web-summary path.
@@ -669,6 +671,7 @@ class ModelBuilder:
                     self.clear_startup_folder_progress(file_id)
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_ROOT_PATHS)
             self.__mirror_final_credit.clear()
+            self.__mirror_refresh = MirrorRefresh()
             self.__stage_placement.clear()
         self.__visibility.local_paths = next_local_root_paths
         self.__local_staging_paths = next_local_staging_paths
@@ -1374,7 +1377,8 @@ class ModelBuilder:
             self.__local_sources, self.__remote_files_by_pair, self.__active_sources.roots, self.__lftp_statuses,
             unknown_pairs=self.__lifecycle.unknown_pairs, child_owned=self.__current_child_directories,
             is_stopped=self.__is_stopped_file, mirror_credit=self.__mirror_final_credit,
-            child_handoffs=self.__child_handoffs,
+            child_handoffs=self.__child_handoffs, refresh=self.__mirror_refresh,
+            downloaded=self.__lifecycle.downloaded, finalized=self.__lifecycle.finalized, stopped=self.__lifecycle.stopped,
         ).select(input_witness, local_scan_authority=local_scan_authority, private_selection=private_selection,
                  retain_final_for_model=retain_final_for_model, only_file_id=only_file_id,
                  completion_active_sources=completion_active_sources, root_plan=root_plan)
@@ -1425,6 +1429,21 @@ class ModelBuilder:
         )
         if changed:
             partial.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=changed)
+
+    def sync_mirror_refresh(
+            self, session: str | None, remote_pairs: Set[str | None], epochs: Mapping[str, int],
+            standing: Callable[[SystemFile], tuple[SystemFile, bool] | None] | None,
+    ) -> None:
+        previous = self.__mirror_refresh
+        self.__mirror_refresh = previous.sync(
+            self.__active_sources.roots, self.__lftp_statuses, self.__local_file, session, remote_pairs, epochs, standing,
+            self.__lifecycle.unknown_pairs, self.__transfer_retention.revoked,
+        )
+        changed = previous.refreshing ^ self.__mirror_refresh.refreshing
+        changed |= {key for key in previous.refreshing & self.__mirror_refresh.refreshing
+                    if previous.bound[key].observed is not self.__mirror_refresh.bound[key].observed}
+        if changed:
+            self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=changed)
 
     def sync_child_handoffs(self, moving_child: Callable[[str], str | None] | None) -> None:
         """Snapshot controller ownership before any partial or off-thread render."""
@@ -1545,6 +1564,7 @@ class ModelBuilder:
         partial.__current_child_ownership = set(self.__current_child_ownership)
         partial.__current_child_directories = set(self.__current_child_directories)
         partial.__child_handoffs = self.__child_handoffs
+        partial.__mirror_refresh = self.__mirror_refresh
         partial.__pre_move_stages = self.__pre_move_stages
         partial.logger = self.logger
         partial.__archive_trace.logger = self.__archive_trace.logger
@@ -2537,6 +2557,10 @@ class ModelBuilder:
         """
         if not file_ids:
             return
+        previous_refresh = self.__mirror_refresh
+        self.__mirror_refresh = previous_refresh.revoke(file_ids)
+        if changed := previous_refresh.refreshing - self.__mirror_refresh.refreshing:
+            self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=changed)
         for file_id in file_ids:
             status = self.__lftp_statuses.get(file_id)
             if status is not None and status.state == TransferStatus.State.RUNNING:
@@ -2744,6 +2768,7 @@ class ModelBuilder:
         self.__transient_final_sources.clear()
         self.__pre_move_stages = {}
         self.__child_handoffs = {}
+        self.__mirror_refresh = MirrorRefresh()
         self.__local_inventory.clear()
         self.__active_sources.roots.clear()
         self.__remote_files_by_pair.clear()
