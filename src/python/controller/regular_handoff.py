@@ -14,7 +14,6 @@ from .pending_regular import PendingRegular, RegularAuthority
 
 if TYPE_CHECKING:
     from .candidate_publication import CandidatePublication
-    from .model_builder import ModelBuilder
 
 
 def deferred_regular_row(
@@ -45,12 +44,13 @@ def deferred_regular_row(
     if published is None:
         return None
     proof = pending.current(key, authority)
-    source = proof["root"] if proof else None
     evictions = update.transfer.evictions
-    if (source is None and evictions is not None and key in evictions.file_ids
+    if (proof is None and evictions is not None and key in evictions.file_ids
             and evictions.retired_identities.get(key) == retired.job):
-        source = pending.presentation_probe(key, authority, controller._Controller__active_scan_process)
-    if isinstance(source, SystemFile) and update.model_builder.has_verified_pending_regular_source(key, source) is True:
+        proof = pending.presentation_probe(key, authority, controller._Controller__active_scan_process)
+    source = proof["root"] if proof else None
+    if (proof is not None and isinstance(source, SystemFile)
+            and update.model_builder.has_verified_pending_regular_source(key, source) is True):
         # A current, post-retirement Stage proof is enough for the existing
         # pending placement view. The placement gate still owns execution.
         row = candidate.detached_snapshot()
@@ -67,6 +67,7 @@ def deferred_regular_row(
         row.transferred_size = published.transferred_size
         row.display_size_total = row.display_transferred_size = row.remote_size
         row.final_move_pending = True
+        pending.bind_moving_stage(key, update.model_builder.get_local_source_root(key), proof)
     elif terminal and (published.downloading_speed is not None or published.eta is not None or published.is_stoppable):
         # A complete-looking scan can predate retirement or be preallocated.
         # Until the fresh probe succeeds, preserve only the published bytes.
@@ -81,12 +82,14 @@ def deferred_regular_row(
 def unchanged_stage(previous: ModelFile, candidate: ModelFile) -> bool:
     """Also recognize a retained reading behind a verified Moving row."""
     behind = (
-        previous.state == candidate.state == ModelFile.State.DOWNLOADING
+        previous.state == ModelFile.State.DOWNLOADING
         and previous.final_move_pending and previous.complete_local_coverage
         and not previous.explicitly_stopped and not previous.final_move_succeeded
         and previous.local_size == previous.remote_size
         and candidate.local_size is not None and candidate.local_size > 0
-        and candidate.transferred_size == previous.transferred_size
+        and ((candidate.state == ModelFile.State.DOWNLOADING and candidate.transferred_size == previous.transferred_size)
+             or (candidate.state == ModelFile.State.DEFAULT and candidate.transferred_size is None
+                 and candidate.download_progress is None))
     )
     return (
         previous.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
@@ -103,7 +106,7 @@ def unchanged_stage(previous: ModelFile, candidate: ModelFile) -> bool:
 
 def project_regular_handoff(
         previous: ModelFile, candidate: ModelFile, pending: PendingRegular,
-        authority: RegularAuthority, builder: ModelBuilder, progress: PendingCompletionRecord,
+        authority: RegularAuthority, update: CandidatePublication, progress: PendingCompletionRecord,
 ) -> bool:
     """Credit only the exact Stage probe, or retain the last reading while it runs.
 
@@ -111,7 +114,24 @@ def project_regular_handoff(
     and physical proofs before the model can publish it.
     """
     key = candidate.file_id
+    builder = update.model_builder
     receipt = pending.current(key, authority)
+    if (previous.final_move_pending and candidate.state == ModelFile.State.DEFAULT
+            and previous.local_size != candidate.local_size):
+        # The writer's counters can expire while the next poll is in flight.
+        # Only the very same Local checkpoint can still be behind Moving.
+        controller = update.folders.controller
+        local = builder.get_local_source_root(key)
+        if (receipt is None or local is None or local.size != candidate.local_size
+                or not pending.matches_moving_stage(key, local, receipt)
+                or controller._Controller__active_scan_process.generation != receipt["scan_generation"]):
+            return False
+        scans = controller._Controller__progressive_local_scan_state
+        root = candidate.path_pair_id, candidate.name
+        visible, admitted = scans.select_roots({root})
+        if (visible.get(root) is not local or admitted.get(root, local) is not local
+                or scans.failure_pending(*root) or scans.access_denied(*root)):
+            return False
     if candidate.state == ModelFile.State.DOWNLOADING:
         # A retained byte floor can outlive a short or missing observation.
         # It never restores the retired job's rate or its time estimate.

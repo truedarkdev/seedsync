@@ -40,12 +40,17 @@ def _turn(owner, *rows, active=False):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
-@pytest.mark.parametrize("event", ["verified", "sidecar", "mtime", "new_job"])
+@pytest.mark.parametrize("event", [
+    "verified", "sidecar", "mtime", "new_job", "counterless", "counterless_sidecar",
+    "counterless_missing", "counterless_replacement", "counterless_local_reset", "counterless_stop",
+])
 def test_inflight_poll_cannot_revive_a_retired_rate_after_moving(tmp_path, event):
     with _controller(tmp_path, tmp_path / "final") as (owner, scan):
         owner._Controller__explicit_staging_path_configured = True
+        counterless = event.startswith("counterless")
         job = _running(1, 99)
-        job.total_transfer_state = LftpJobStatus.TransferState(999, 1000, 99, 123, 0)
+        job.total_transfer_state = (LftpJobStatus.TransferState(980, 1000, 98, 123, 3) if counterless else
+                                    LftpJobStatus.TransferState(999, 1000, 99, 123, 0))
         key = job.file_id
         stage = tmp_path / "one/stage" / job.name
         remote = tmp_path / "one/remote" / job.name
@@ -87,20 +92,61 @@ def test_inflight_poll_cannot_revive_a_retired_rate_after_moving(tmp_path, event
             assert row["view"]["status"] == "downloading" and row["downloading_speed"] == 456
             assert not row["final_move_pending"] and owner._pending_completions.regular.record(key) is None
             return
-        if event == "sidecar":
+        if counterless:
+            # A full Local build can still select the old sidecar checkpoint
+            # after the retired writer's snapshot has been evicted.
+            moving = _record(owner, key)
+            assert moving["local_size"] == 1000 and moving["transferred_size"] == 980
+            assert moving["view"]["percent"] == 100 and not moving["view"]["actions"]
+            builder.evict_recent_live_transfer_snapshots_missing_roots(set())
+            assert not builder.recent_live_transfer_snapshot_identities({key})
+            if event == "counterless_missing":
+                stage.unlink()
+            if event == "counterless_stop":
+                owner._Controller__persist.stopped_file_names.add(key)
+            if event == "counterless_replacement":
+                original = stage.stat()
+                stage.rename(stage.with_suffix(".old"))
+                shutil.copy2(remote, stage)
+                replaced = stage.stat()
+                assert replaced.st_ino != original.st_ino
+                assert (replaced.st_size, replaced.st_mtime_ns) == (original.st_size, original.st_mtime_ns)
+            if event == "counterless_local_reset":
+                # Active finished before a later Local observation of the reset.
+                stage.write_bytes(b"x" * 140)
+                owner._Controller__local_scan_process.run_loop()
+        if event in ("sidecar", "counterless_sidecar"):
             sidecar.write_text("size=1000\n0.pos=200\n")
         if event == "mtime":
             os.utime(stage, (1700000010,) * 2)
-        with patch.object(owner, "_get_lftp_status_snapshot", return_value=None):
-            _turn(owner, active=event != "verified")
+        candidates = []
+        prepare = candidate_diff.CandidateDiff.prepare
+
+        def inspect(update, change, previous, current):
+            if current is not None and current.file_id == key:
+                candidates.append((current.state, current.local_size, current.transferred_size,
+                                   update.candidate.evidence.poll.healthy))
+            return prepare(update, change, previous, current)
+
+        with patch.object(owner, "_get_lftp_status_snapshot", return_value=None), \
+                patch.object(candidate_diff.CandidateDiff, "prepare", inspect):
+            _turn(owner, active=event not in ("verified", "counterless", "counterless_local_reset"))
         row = _record(owner, key)
         assert row["downloading_speed"] is None and row["eta"] is None, row
         assert not row["final_move_succeeded"]
-        assert stage.exists() and not (tmp_path / "final/one" / job.name).exists()
-        if event != "verified":
+        assert stage.exists() is (event != "counterless_missing")
+        assert not (tmp_path / "final/one" / job.name).exists()
+        if event not in ("verified", "counterless"):
+            if event == "counterless_stop":
+                assert row["explicitly_stopped"] and row["view"]["status"] == "stopped"
             assert not row["final_move_pending"] and row["view"]["status"] != "moving"
             return
         assert owner._pending_completions.regular.has_proof(key)
+        if counterless:
+            assert (ModelFile.State.DEFAULT, 870, None, False) in candidates
+            assert row["state"] == "downloading" and row["transferred_size"] == 980, row
+            assert row["local_size"] == 1000 and row["complete_local_coverage"]
+            assert not owner._Controller__persist.downloaded_file_names
         assert row["view"]["status"] == "moving" and row["view"]["percent"] == 100
         assert not row["view"]["actions"]
         _turn(owner, active=True)

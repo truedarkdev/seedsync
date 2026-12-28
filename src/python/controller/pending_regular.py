@@ -88,6 +88,7 @@ class PendingRegular:
         self._proofs: dict[str, dict[str, object]] = {}
         self._checking: dict[str, _FirstObservation] = {}
         self._deferred_moves: set[str] = set()
+        self._moving: dict[str, tuple[SystemFile, object]] = {}
         self._queued: set[str] = set()
         self._unsupported_links: set[str] = set()
         self._window = RegularProbeWindow()
@@ -124,6 +125,7 @@ class PendingRegular:
             self._unsupported_links.add(record.file_id)
 
     def discard(self, file_id: str) -> None:
+        self._moving.pop(file_id, None)
         self._deferred_moves.discard(file_id)
         self._unsupported_links.discard(file_id)
         self._queued.discard(file_id)
@@ -218,7 +220,9 @@ class PendingRegular:
     ) -> dict[str, object] | None:
         return self._validate(file_id, authority, self._proofs.get(file_id), self._generation, own_fence, queued)
 
-    def presentation_probe(self, file_id: str, authority: RegularAuthority, process: object) -> SystemFile | None:
+    def presentation_probe(
+            self, file_id: str, authority: RegularAuthority, process: object,
+    ) -> dict[str, object] | None:
         """Read a result that finished during this build. Never adopt it for placement."""
         record = self.record(file_id)
         if (not isinstance(process, ScannerProcess) or record is None or not self.requested(record) or not self._session
@@ -229,9 +233,18 @@ class PendingRegular:
             return None
         generation, raw = snapshot
         proof = dict(raw, scan_session=self._session, scan_generation=generation)
-        valid = self._validate(file_id, authority, proof, generation, None, False)
-        root = valid.get("root") if valid is not None else None
-        return root if isinstance(root, SystemFile) else None
+        return self._validate(file_id, authority, proof, generation, None, False)
+
+    def bind_moving_stage(self, key: str, local: SystemFile | None, proof: dict[str, object]) -> None:
+        """Remember which earlier Local checkpoint a verified Stage display superseded."""
+        self._moving.pop(key, None)
+        if (local is not None and not local.is_dir and local.is_staging and local.size > 0
+                and not (local.has_staging_collision or local.scan_incomplete or local.name_lossy)):
+            self._moving[key] = local, proof["source_identity"]
+
+    def matches_moving_stage(self, key: str, local: SystemFile | None, proof: dict[str, object]) -> bool:
+        prior = self._moving.get(key)
+        return prior is not None and prior[0] is local and prior[1] == proof["source_identity"]
 
     def _validate(
             self, file_id: str, authority: RegularAuthority, proof: dict[str, object] | None, generation: int,
@@ -270,6 +283,7 @@ class PendingRegular:
         if self._session != session:
             self._session, self._generation = session, 0
             self._window = RegularProbeWindow()
+            self._moving.clear()
             self._deferred_moves.clear()
             self._proofs.clear()
         if accepted is not None:

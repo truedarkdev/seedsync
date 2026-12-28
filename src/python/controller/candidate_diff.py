@@ -171,7 +171,7 @@ class CandidateDiff:
             return False
         return project_regular_handoff(
             old, new, self.pending.regular, regular_authority(self.moves.controller, self.pending),
-            self.candidate.model_builder, self.moves.controller._Controller__pending_completion_progress.record(key),
+            self.candidate, self.moves.controller._Controller__pending_completion_progress.record(key),
         )
 
     def settle_retained_regular(self) -> None:
