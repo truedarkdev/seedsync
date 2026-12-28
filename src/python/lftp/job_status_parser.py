@@ -29,6 +29,38 @@ class LftpRunningRowProvenance(Enum):
 
 
 @dataclass
+class _MirrorSegments:
+    """Match only the live ranges printed under one mirror child."""
+
+    job: int
+    name: str
+    total: int
+    first_end: int = 0
+    previous_start: int | None = None
+
+    def accept(self, job: int, header: str, detail: re.Match[str] | None) -> bool:
+        bounds = re.fullmatch(r"\\chunk (\d{1,19})-(\d{1,19})", header)
+        if (job != self.job or not bounds or not detail or detail["name"] != self.name
+                or len(detail["position"]) > 19 or any(c in detail.groupdict().get("desc", "") for c in "[]\x1b")):
+            return False
+        start, end = int(bounds[1]), int(bounds[2])
+        if not start <= int(detail["position"]) <= end < self.total:
+            return False
+        # LFTP prints the optional leading range first, ending at the
+        # next range's start. Other live ranges follow in descending order
+        # with inclusive ends. Finished ranges can disappear independently.
+        if start == 0:
+            if self.previous_start is not None or self.first_end or end == 0:
+                return False
+            self.first_end = end
+        else:
+            if start < self.first_end or (self.previous_start is not None and end >= self.previous_start):
+                return False
+            self.previous_start = start
+        return True
+
+
+@dataclass
 class _MembershipParse:
     complete: bool = True
     unknown: bool = False
@@ -697,6 +729,13 @@ class LftpJobStatusParser:
                              r"(?P<position>\d+)\s+"
                              r"(?:\(\d+%\))")
         chunk_at2_m = re.compile(chunk_at2_pattern)
+        # A segment can lose its trailing connection description between reads.
+        # Unlike the compatibility prefix match, consume the whole detail.
+        segment_terse_m = re.compile(
+            chunk_at2_pattern + r"(?: \d+(?:\.\d+)?(?:{})/s eta:\d+[sm])?$".format(
+                LftpJobStatusParser.__SIZE_UNITS_REGEX,
+            )
+        )
 
         chunk_got_pattern = (r"^" + LftpJobStatusParser.__QUOTED_FILE_NAME_REGEX + r",\s+"
                              r"got\s+"
@@ -775,6 +814,7 @@ class LftpJobStatusParser:
         chunk_wrap_m = re.compile(chunk_wrap_pattern)
 
         prev_job = None
+        segments = None
 
         def exact_progress(detail: str, remote: str) -> bool:
             match = chunk_at_m.fullmatch(detail) or chunk_got_m.fullmatch(detail) or chunk_at2_m.fullmatch(detail)
@@ -982,16 +1022,27 @@ class LftpJobStatusParser:
                 if prev_job is None or not lines:
                     census.parallel_details = False
                 elif prev_job.type == LftpJobStatus.Type.MIRROR:
-                    child = filename_m.fullmatch(line)
-                    name = child.group("name") if child else ""
-                    if (not name or any(part in ("", ".", "..") for part in name.split("/"))
-                            or re.search(r"\[\d+\]\s+(?:mirror|pget|get)\s", name)
-                            or name in census.mirror_children.get(prev_job.id, ())
-                            or not exact_progress(lines[0], posixpath.basename(name))):
-                        census.parallel_details = False
+                    if chunk_header_m.fullmatch(line):
+                        census.parallel_details = segments is not None and segments.accept(
+                            prev_job.id, line, chunk_at_m.fullmatch(lines[0]) or segment_terse_m.fullmatch(lines[0]),
+                        )
                     else:
-                        census.mirror_children.setdefault(prev_job.id, set()).add(name)
-                elif not chunk_header_m.fullmatch(line) or not exact_progress(lines[0], prev_job.remote_path):
+                        segments = None
+                        child = filename_m.fullmatch(line)
+                        name = child.group("name") if child else ""
+                        if (not name or any(part in ("", ".", "..") for part in name.split("/"))
+                                or re.search(r"\[\d+\]\s+(?:mirror|pget|get)\s", name)
+                                or name in census.mirror_children.get(prev_job.id, ())
+                                or not exact_progress(lines[0], posixpath.basename(name))):
+                            census.parallel_details = False
+                        else:
+                            census.mirror_children.setdefault(prev_job.id, set()).add(name)
+                            got = chunk_got_m.fullmatch(lines[0])
+                            if got and len(got["szremote"]) <= 19 and int(got["szlocal"]) <= int(got["szremote"]):
+                                segments = _MirrorSegments(prev_job.id, got["name"], int(got["szremote"]))
+                elif not chunk_header_m.fullmatch(line) or not (
+                        exact_progress(lines[0], prev_job.remote_path)
+                        or ((short := segment_terse_m.fullmatch(lines[0])) and short["name"] == prev_job.remote_path)):
                     census.parallel_details = False
 
             # Search for filename

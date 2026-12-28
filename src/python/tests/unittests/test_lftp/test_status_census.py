@@ -404,3 +404,48 @@ def test_mixed_poll_allows_retirement_of_only_the_missing_owner(lead, rows, queu
 def test_mixed_poll_rejects_unaccounted_ownership(lead, rows):
     poll = mixed_poll(lead + rows)
     assert not poll.complete and not poll.positive and not poll.rows
+
+
+SEGMENT_CHILD = "\\transfer `sub/item.bin'\n`item.bin', got 10 of 40 (25%) 1K/s eta:1s\n"
+FIRST_SEGMENT = "\\chunk 0-10\n`item.bin' at 4 (40%) [Receiving data]\n"
+LAST_SEGMENT = "\\chunk 30-39\n`item.bin' at 33 (30%) [Receiving data]\n"
+MIDDLE_SEGMENT = "\\chunk 10-19\n`item.bin' at 12 (20%) [Connecting...]\n"
+
+
+@pytest.mark.parametrize('chunks', [
+    FIRST_SEGMENT + LAST_SEGMENT + MIDDLE_SEGMENT,
+    LAST_SEGMENT + MIDDLE_SEGMENT,
+    FIRST_SEGMENT,
+    FIRST_SEGMENT.replace(' [Receiving data]', ''),
+    FIRST_SEGMENT.replace('[Receiving data]', '700.3K/s eta:12s'),
+])
+def test_mixed_poll_accepts_remaining_mirror_segments_for_each_child(chunks):
+    first = SEGMENT_CHILD + chunks
+    second = first.replace('item.bin', 'other.bin')
+    poll = mixed_poll(MIXED + FILE_ROW + FOLDER_ROW + first + second)
+    assert poll.complete and poll.positive and len(poll.rows) == 2
+
+
+@pytest.mark.parametrize('child', [
+    FIRST_SEGMENT + SEGMENT_CHILD,
+    FOLDER_CHILD + FIRST_SEGMENT,
+    SEGMENT_CHILD + FIRST_SEGMENT.replace('item.bin', 'other.bin'),
+    SEGMENT_CHILD + FIRST_SEGMENT + LAST_SEGMENT.splitlines()[0] + '\n',
+    SEGMENT_CHILD + FIRST_SEGMENT + FIRST_SEGMENT,
+    SEGMENT_CHILD + LAST_SEGMENT + FIRST_SEGMENT,
+    SEGMENT_CHILD + MIDDLE_SEGMENT + LAST_SEGMENT,
+    SEGMENT_CHILD + LAST_SEGMENT + MIDDLE_SEGMENT.replace('10-19', '10-30'),
+    SEGMENT_CHILD + FIRST_SEGMENT.replace('0-10', '7-5'),
+    SEGMENT_CHILD + FIRST_SEGMENT.replace('0-10', '0-40'),
+    SEGMENT_CHILD + FIRST_SEGMENT.replace('0-10', '0'),
+    SEGMENT_CHILD + FIRST_SEGMENT.replace('at 4', 'at 11'),
+    SEGMENT_CHILD + FIRST_SEGMENT.replace('[Receiving data]', '700K/s eta:12s [4] pget -c /x -o /stage/'),
+    SEGMENT_CHILD + FIRST_SEGMENT.replace('Receiving data', '[4] pget -c /remote/other -o /stage/'),
+    SEGMENT_CHILD + FIRST_SEGMENT.replace('Receiving data', 'Receiving data] junk [4]'),
+    SEGMENT_CHILD + LAST_SEGMENT.replace('at 33', 'at 29'),
+    SEGMENT_CHILD + FIRST_SEGMENT + SEGMENT_CHILD.replace('item.bin', 'different.bin') + LAST_SEGMENT,
+    SEGMENT_CHILD + FIRST_SEGMENT + FOLDER_ROW.replace('[3]', '[4]') + LAST_SEGMENT,
+])
+def test_unbound_mirror_segments_never_confirm_absence(child):
+    poll = mixed_poll(MIXED + FILE_ROW + FOLDER_ROW + child)
+    assert not poll.complete and not poll.positive and not poll.rows
