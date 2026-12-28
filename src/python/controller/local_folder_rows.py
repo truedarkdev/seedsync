@@ -10,7 +10,7 @@ from model import ModelFile
 from system import SystemFile
 
 from .child_renderer import ChildRenderer
-from .local_render_sources import _LocalScanAuthority, selected_local_source_current
+from .local_render_sources import _LocalScanAuthority, _LocalScanScope, selected_local_source_current
 from .local_scan_sources import LocalScanSources
 from .rendered_lifecycle import FileLifecycleRows
 from .root_render_plan import RootRenderInput
@@ -28,6 +28,7 @@ class LocalInput(NamedTuple):
     timestamp: float | None
     remote: SystemFile | None
     scoped: bool
+    refresh: tuple[str, int, _LocalScanScope | None] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +37,7 @@ class _Folder:
     template: ModelFile
     children: frozenset[str]
     markers: frozenset[tuple[str, bool, bool, float | None]]
+    refresh_sources: tuple[SystemFile, SystemFile | None] | None
 
 
 class LocalFolderRows:
@@ -91,29 +93,38 @@ class LocalRender:
                 or facts.stopped or facts.active or facts.child_owned
                 or key in self._dynamic or local.name in self._dynamic):
             return None
-        # A pair refresh prevents proving an absence. An existing complete
-        # template may still match the selected Final. A new paired template
-        # requires positive scanner proof of this exact root on every use.
+        # A pair refresh prevents proving an absence. Keep children from an
+        # unresolved scan separate from both settled and root-proven rows.
+        # They can only save projection work within the very same scan.
         scoped = False
+        refresh = None
         if facts.unknown:
             prior = self._previous.get(key)
             if local.scan_incomplete or facts.published is not None or (prior and not prior.template.local_present):
                 return None
-            if prior is None or prior.inputs.scoped:
-                if remote is None or not selected_local_source_current(self._sources, key, local, self._authority):
+            if prior is None or prior.inputs.scoped or prior.inputs.refresh is not None:
+                authority = self._authority
+                if authority is None or local.path_pair_id not in authority[2]:
                     return None
-                scoped = True
+                scoped = remote is not None and selected_local_source_current(self._sources, key, local, authority)
+                if not scoped:
+                    refresh = (authority[0], authority[1], authority[3].get(local.path_pair_id))
         if remote is not None and (
                 not remote.is_dir or remote.path_pair_id != local.path_pair_id
                 or remote.scan_incomplete or local.scan_incomplete or facts.published is not None):
             return None
         return LocalInput(local, key in (facts.downloaded or ()), key in self._lifecycle.finalized,
-                          self._lifecycle.downloaded_timestamps.get(key), remote, scoped)
+                          self._lifecycle.downloaded_timestamps.get(key), remote, scoped, refresh)
 
     def restore(self, key: str, inputs: LocalInput) -> tuple[ModelFile, set[str]] | None:
         cached = self._previous.get(key)
-        if cached is None or not cached.children.isdisjoint(self._changing):
+        if (cached is None or cached.inputs.refresh != inputs.refresh
+                or not cached.children.isdisjoint(self._changing)):
             return None
+        if cached.refresh_sources is not None:
+            local, remote = cached.refresh_sources
+            if local is not inputs.source or remote is not inputs.remote:
+                return None
         try:
             if cached.inputs != inputs or cached.markers != self._markers(cached.children):
                 return None
@@ -121,14 +132,29 @@ class LocalRender:
         except RecursionError:
             return None
         self._current[key] = cached
-        if inputs.remote is None:
+        if inputs.remote is None and inputs.refresh is None:
             self.reused += 1
         return row, set(cached.children)
+
+    def _capture(self, key: str, inputs: LocalInput) -> LocalInput:
+        # A new generation always renders fresh children. Only the private
+        # comparison copies of unchanged scan data can survive that boundary.
+        prior = self._previous.get(key)
+        if inputs.refresh is not None and prior is not None and prior.refresh_sources is not None:
+            local, remote = prior.refresh_sources
+            if (local is inputs.source and remote is inputs.remote
+                    and prior.inputs.source == local and prior.inputs.remote == remote):
+                return inputs._replace(source=prior.inputs.source, remote=prior.inputs.remote)
+        return inputs._replace(
+            source=_snapshot(inputs.source),
+            remote=_snapshot(inputs.remote) if inputs.remote is not None else None,
+        )
 
     def remember(self, key: str, inputs: LocalInput, result: RootRenderResult) -> None:
         # Never reuse progress or a placement decision. Lifecycle and coverage
         # of a transfer must still pass through the normal gate on every build.
-        if key in self._current or (not inputs.scoped and inputs.source.path_pair_id in self._lifecycle.unknown_pairs):
+        if key in self._current or (not inputs.scoped and inputs.refresh is None
+                                    and inputs.source.path_pair_id in self._lifecycle.unknown_pairs):
             return
         if (result.local_origin != "final" or result.transfer.displayed is not None
                 or result.retain_independent_stage or result.row.is_stoppable
@@ -145,11 +171,9 @@ class LocalRender:
             if markers and inputs.remote is None:
                 return
             try:
-                captured = inputs._replace(
-                    source=_snapshot(inputs.source),
-                    remote=_snapshot(inputs.remote) if inputs.remote is not None else None,
-                )
-                self._current[key] = _Folder(captured, result.row.copy_render_tree(), ids, markers)
+                captured = self._capture(key, inputs)
+                originals = (inputs.source, inputs.remote) if inputs.refresh is not None else None
+                self._current[key] = _Folder(captured, result.row.copy_render_tree(), ids, markers, originals)
             except RecursionError:
                 # Deep trees remain supported by the iterative renderer.
                 return

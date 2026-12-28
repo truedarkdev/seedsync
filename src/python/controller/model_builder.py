@@ -3189,7 +3189,7 @@ class ModelBuilder:
             settled_children = None
             if inputs is not None and local_rows is not None:
                 reused = local_rows.restore(file_id, inputs)
-                if reused is not None and remote is not None:
+                if reused is not None and (remote is not None or inputs.refresh is not None):
                     # The root still needs fresh coverage, lifecycle and placement checks.
                     settled_children = reused
                 elif reused is not None:

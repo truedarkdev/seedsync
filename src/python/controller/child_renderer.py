@@ -217,11 +217,12 @@ class ChildRenderer:
         observer: ChildObserver | None = None,
     ) -> RenderedChildren:
         remote, local = sources.remote, sources.local
-        if (settled is not None and root_model_file.complete_local_coverage and status is None
+        if (settled is not None and (remote is None or root_model_file.complete_local_coverage) and status is None
                 and not root_owns_counter and not check_stage_bytes
                 and root_model_file.state == ModelFile.State.DEFAULT):
             children = _settled_children(root_model_file, settled, sources, input_witness, root_witness, observer)
-            self.settled_rows += len(children.seen_file_ids)
+            if remote is not None:
+                self.settled_rows += len(children.seen_file_ids)
             return children
         input_credit = root_witness.credit if root_witness is not None else None
         directory_rollup = None
@@ -443,6 +444,10 @@ def _settled_children(
     for row in template.iter_children():
         root.add_child(row, _verified_unique=True)
     root.is_extractable = template.is_extractable
+    if sources.remote is None:
+        # No Remote leaves, transfer counters or completion evidence can
+        # come from this unmarked Local-only projection.
+        return RenderedChildren(LeafCompletion(None, None), 0 if observer is not None else None, ids)
     # LocalRender checked both complete trees and all child identities.
     # None are active, stopped or retained, so there is no child transfer
     # arbitration to report. Recount credit from current Remote leaves.
