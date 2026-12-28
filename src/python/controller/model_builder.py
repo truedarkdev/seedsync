@@ -2112,43 +2112,7 @@ class ModelBuilder:
             pass
         if applied_model is not None and not preserve_active_scan:
             self.__cached_model = applied_model
-        if preserve_active_scan:
-            # The root-only projection consumes the LFTP status snapshot, but
-            # it does not render the active scan tree. Keep the active scan
-            # dirty so a later topology/lifecycle change still reaches the
-            # authoritative reconciliation path. Coalesce repeated active
-            # cadence tokens: the latest scan supersedes earlier counter/mtime
-            # observations while the source remains in the same safe shape.
-            remaining_tokens = {
-                token: event for token, event in self.__invalidations.tokens.items()
-                if event[0] != MODEL_BUILDER_INVALIDATION_LFTP_STATUSES
-            }
-            active_tokens = {
-                token: event for token, event in remaining_tokens.items()
-                if event[0] == MODEL_BUILDER_INVALIDATION_ACTIVE_FILES
-            }
-            if active_tokens:
-                latest_active_token = max(active_tokens)
-                remaining_tokens = {
-                    token: event for token, event in remaining_tokens.items()
-                    if event[0] != MODEL_BUILDER_INVALIDATION_ACTIVE_FILES
-                } | {
-                    latest_active_token: active_tokens[latest_active_token],
-                }
-            self.__invalidations.tokens = remaining_tokens
-            self.__invalidations.reasons = {
-                reason for reason, _ in remaining_tokens.values()
-            }
-        else:
-            self.__invalidations.reasons.clear()
-            self.__invalidations.tokens.clear()
-        self.__invalidations.status_touched.clear()
-        self.__invalidations.strict_progress.clear()
-        if not preserve_active_scan:
-            self.__invalidations.active_touched.clear()
-            self.__invalidations.direct_progress.clear()
-            self.__invalidations.deferred_active.clear()
-        self.__invalidations.status_regressed.clear()
+        self.__invalidations.consume_overlay(preserve_active_scan=preserve_active_scan)
 
     def unknown_local_path_pair_ids_snapshot(self) -> frozenset[Optional[str]]:
         """Return the derived unknown-pair overlay without transferring ownership."""

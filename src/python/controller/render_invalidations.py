@@ -142,6 +142,46 @@ class RenderInvalidations:
         self.selector_failure = None
         self.missing_status_match = None
 
+    def consume_overlay(self, *, preserve_active_scan: bool) -> None:
+        """Consume projected status changes, retaining any deferred scan work."""
+        if preserve_active_scan:
+            # The root-only projection consumes the LFTP status snapshot, but
+            # it does not render the active scan tree. Keep the active scan
+            # dirty so a later topology/lifecycle change still reaches the
+            # authoritative reconciliation path. Coalesce repeated active
+            # cadence tokens: the latest scan supersedes earlier counter/mtime
+            # observations while the source remains in the same safe shape.
+            remaining_tokens = {
+                token: event for token, event in self.tokens.items()
+                if event[0] != MODEL_BUILDER_INVALIDATION_LFTP_STATUSES
+            }
+            active_tokens = {
+                token: event for token, event in remaining_tokens.items()
+                if event[0] == MODEL_BUILDER_INVALIDATION_ACTIVE_FILES
+            }
+            if active_tokens:
+                latest_active_token = max(active_tokens)
+                remaining_tokens = {
+                    token: event for token, event in remaining_tokens.items()
+                    if event[0] != MODEL_BUILDER_INVALIDATION_ACTIVE_FILES
+                } | {
+                    latest_active_token: active_tokens[latest_active_token],
+                }
+            self.tokens = remaining_tokens
+            self.reasons = {
+                reason for reason, _ in remaining_tokens.values()
+            }
+        else:
+            self.reasons.clear()
+            self.tokens.clear()
+        self.status_touched.clear()
+        self.strict_progress.clear()
+        if not preserve_active_scan:
+            self.active_touched.clear()
+            self.direct_progress.clear()
+            self.deferred_active.clear()
+        self.status_regressed.clear()
+
     def diagnostics(
             self, root_file_ids: Optional[Set[str]] = None,
             status_missing_provenance: Optional[dict[str, object]] = None, *,
