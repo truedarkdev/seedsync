@@ -178,6 +178,7 @@ class LftpStatusState:
     peers: PeerLease | None = None
     _poll_started_ns: int | None = None
     render_overrun: StatusReceipt | None = None
+    native_observation: dict | None = field(default=None, repr=False, compare=False)
 
     def rendered_running_files(self, visible: Sequence[tuple[str, str | None, str | None]]) -> bool:
         """A missing startup scan need not delay a due read of already displayed files.
@@ -203,6 +204,7 @@ class LftpStatusState:
         return self.latest.census if self.latest is not None else None
 
     def begin_poll(self, *, asynchronous: bool) -> None:
+        self.native_observation = None
         self._poll_started_ns = time.monotonic_ns()
         self.render_overrun = None
         # Positive evidence can still support peer progress during a pending
@@ -233,6 +235,7 @@ class LftpStatusState:
         return PeerLease(epoch, expiry, jobs) if jobs else None
 
     def retire(self, *, epoch: int = 0, peers: set[str] | None = None) -> None:
+        self.native_observation = None
         self._poll_started_ns = None
         self.render_overrun = None
         self.peers = self._carry(peers or set(), epoch - 1, epoch)

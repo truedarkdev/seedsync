@@ -9,6 +9,7 @@ from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING
 
+from common import native_poll
 from common.status import TransferIssue
 from model.transfer import TransferStatus
 from transfer.observation import only_reserved_launches
@@ -155,6 +156,11 @@ class TransferStatusRuntime:
                        command_correlation=command_correlation, observe=observe)
         epoch = self._publication.epoch()
         if asynchronous:
+            with suppress(Exception):
+                generation = self._diagnostics.context().performance_diagnostics.observation_generation()
+                if type(generation) is int:
+                    state.native_observation = dict(generation=generation, submitted_ns=str(state._poll_started_ns))
+                    poll = partial(native_poll.measure, poll, state.native_observation)
             if not self._transport.submit(poll, (epoch, correlation)):
                 trace.correlation = None
             return None

@@ -63,6 +63,7 @@ from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .transfer_progress_publication import (
     ProgressAuthority, ProgressPoll, ProgressPublication, healthy_mirror_sources,
 )
+from .peer_observation import observe_native_poll
 from .transfer_poll import PollMembership, PollScope, QueueProjection, RunningOwners, idle_completions
 from .extract.observations import ExtractionBatch, trace_results
 from .final_folder_presentation import ChildScanWait, FinalFolderPresentationHolds
@@ -1292,6 +1293,8 @@ class ModelUpdater:
         retired, evictions = self._retire_jobs(
             scope, membership, filtered, projection, owners, progress, correlation, scan_wave.drain.active, builder,
         )
+        with suppress(Exception):
+            observe_native_poll(controller, scope, membership)
         controller._Controller__active_downloading_file_names = owners.visible
         if controller._Controller__malformed_status_only_file_ids != previous:
             state.refresh_at()

@@ -8,7 +8,7 @@ from itertools import count
 import time
 from typing import TYPE_CHECKING
 
-from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_correlation
+from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_correlation, safe_lftp_poll_correlation
 
 if TYPE_CHECKING:
     from .controller import Controller
@@ -35,9 +35,13 @@ class PeerObservations:
     def __init__(self) -> None:
         self._events: deque[tuple[int, dict]] = deque(maxlen=128)
         self._sequence = count(1)
+        self._polls: deque[tuple[int, dict]] = deque(maxlen=64)
 
     def append(self, generation: int, event: dict) -> None:
         self._events.append((generation, dict(sequence=next(self._sequence), **event)))
+
+    def append_poll(self, generation: int, event: dict) -> None:
+        self._polls.append((generation, event))
 
     def snapshot(self, generation: int) -> dict:
         return {
@@ -45,6 +49,8 @@ class PeerObservations:
             "process_session": opaque_trace_correlation(MODEL_TRACE_PROCESS_SCOPE),
             "limit": self._events.maxlen,
             "events": [dict(row) for current, row in self._events.copy() if current == generation],
+            "poll_limit": self._polls.maxlen,
+            "native_polls": [dict(row) for current, row in self._polls.copy() if current == generation],
         }
 
 
@@ -92,3 +98,26 @@ def observe_peer(
         controller.peer_observations.append(generation, event)
     except Exception:
         pass
+
+
+def observe_native_poll(controller: Controller, scope, membership) -> None:
+    """Bind the serial worker's interval to this exact accepted poll."""
+    intake = membership.intake
+    if not intake.observation.completed:
+        return
+    state = controller._lftp_status
+    receipt = state.latest
+    if receipt is None or receipt.statuses is not intake.observation.polled_rows or receipt.epoch != scope.epoch:
+        return
+    timing = state.native_observation
+    if not timing or "end_ns" not in timing:
+        return
+    origin = state.origin(scope.epoch)
+    adopted = origin is not None and origin.accepted_ns == receipt.accepted_ns
+    event = dict(timing, utc_ms=time.time_ns() // 1_000_000, monotonic_ms=time.monotonic_ns() // 1_000_000,
+                 accepted_ns=str(receipt.accepted_ns), epoch=scope.epoch, source=intake.source,
+                 poll_correlation=safe_lftp_poll_correlation(receipt.poll), adopted=adopted, complete=receipt.complete,
+                 absence=membership.complete, healthy=intake.healthy, rows=len(receipt.statuses))
+    if receipt.complete:
+        event.pop("reason", None)
+    controller.peer_observations.append_poll(timing["generation"], event)

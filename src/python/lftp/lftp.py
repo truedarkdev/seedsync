@@ -19,7 +19,7 @@ from typing import Any, Callable, Union, List, Optional, Dict, Iterable, Concate
 import pexpect
 
 # my libs
-from common import AppError
+from common import AppError, native_poll
 from model.transfer import TransferPoll
 from common.breadcrumb_trace import opaque_trace_correlation
 from common.config import Checkers
@@ -4383,6 +4383,7 @@ class Lftp:
                               status.local_path, status.type, status.state, status.job_correlation)
                              for status in statuses or ())
             except Exception:
+                native_poll.note("row_projection")
                 complete = positive = False
         return TransferPoll(list(statuses or []), healthy, complete, rows, positive)
 
@@ -4407,6 +4408,8 @@ class Lftp:
         if usable and getattr(self.__job_status_parser, "last_running_row_provenance", None) is \
                 LftpRunningRowProvenance.UNAMBIGUOUS:
             self.__positive_running_rows = statuses
+        if not usable:
+            native_poll.note("unhealthy" if not healthy else "not_alive" if not alive else "unusable_reply")
         return statuses, healthy, usable and complete
 
     def _running_row_provenance(self, statuses: Optional[List[LftpJobStatus]]) -> LftpRunningRowProvenance:

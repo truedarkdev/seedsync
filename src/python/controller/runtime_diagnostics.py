@@ -61,6 +61,28 @@ def observe_cycle(context: object, correlation: str | None) -> Iterator[StageTim
         finish_optional_duration(diagnostics, DURATION_CONTROLLER_PROCESS, started)
 
 
+def _membership_reason(receipt, statuses, epoch: int) -> str:
+    """Explain a failed diagnostic count only. Never confer membership."""
+    if receipt is None:
+        return "missing_receipt"
+    if receipt.epoch != epoch:
+        return "epoch"
+    if receipt.statuses is not statuses:
+        return "list_identity"
+    census = receipt.census
+    if not isinstance(census, tuple) or len(census) != 5:
+        return "missing_census"
+    if census[1] is not True:
+        return "unhealthy_census"
+    if census[2] is not True:
+        return "incomplete_census"
+    if census[3:] != (epoch, receipt.poll):
+        return "census_binding"
+    if not isinstance(census[0], tuple) or len(census[0]) != len(statuses):
+        return "row_count"
+    return "row_identity_or_state"
+
+
 def status_counts(
         statuses: list[TransferStatus] | None, expires_at: datetime | None, healthy: bool, retained_empty: bool,
         pending: bool, read_membership: Callable[[list[TransferStatus]], Iterator[TransferStatus.State | None] | None],
@@ -298,13 +320,25 @@ class RuntimeCounters:
                 return "dispatch_state_unavailable"
             return len(runtime.pending()), len(intents), len(commands)
 
+        membership_detail = {}
+
         def status() -> tuple[int, ...] | str:
             state = transfer.status
-            return status_counts(
+            epoch = transfer.epoch()
+            result = status_counts(
                 state.rows, state.expires_at, transfer.backend_healthy() and state.retry_active is False,
                 state.idle_authoritative is True, transfer.owner.status_future is not None,
-                partial(state.membership_states, epoch=transfer.epoch()),
+                partial(state.membership_states, epoch=epoch),
             )
+            if result == "status_membership_incomplete":
+                try:
+                    receipt = state.latest
+                    membership_detail.update(epoch=epoch,
+                                             accepted_ns=str(receipt.accepted_ns) if receipt else None,
+                                             membership_reason=_membership_reason(receipt, state.rows, epoch))
+                except Exception:
+                    pass
+            return result
 
         def commands() -> tuple[int, ...] | str:
             processes = runtime.commands()
@@ -318,10 +352,14 @@ class RuntimeCounters:
                 return "lftp_registry_unavailable"
             return (transfer.owner.operation_count() + int(requested),)
 
-        return runtime_counts(
+        counts = runtime_counts(
             runtime.queue, runtime.work_lock(), runtime.command_lock(), dispatch, status, commands,
             self.persist(), getattr(settings, "lock", None), operations,
         )
+        status_section = counts["lftp_status"]
+        if isinstance(status_section, dict) and status_section.get("reason") == "status_membership_incomplete":
+            status_section.update(membership_detail)
+        return counts
 
 
 def _builder_memory_roots(live: Model, builder: ModelBuilder) -> tuple[OwnershipRoot, ...]:
