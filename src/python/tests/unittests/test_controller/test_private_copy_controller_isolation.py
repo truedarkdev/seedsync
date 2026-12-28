@@ -361,7 +361,7 @@ def retired_regular(tmp_path, peer_pair, request):
     lease = RuntimeExclusion(tmp_path, "normal-runtime")
     controller._retain_runtime = lease.retain_posix
 
-    def serve(*, complete=True):
+    def serve(*, complete=True, expired=False):
         from unittest.mock import MagicMock
         from controller.lftp_status_intake import StatusReceipt
         from lftp import Lftp
@@ -378,7 +378,7 @@ def retired_regular(tmp_path, peer_pair, request):
               patch.object(controller, "_Controller__lftp", MagicMock(spec=Lftp, last_status_poll_healthy=True)),
               patch.object(controller._lftp_status, "latest", receipt),
               patch.object(controller._lftp_status, "rows", statuses),
-              patch.object(controller._lftp_status, "expires_at", datetime.now() + timedelta(seconds=2))):
+              patch.object(controller._lftp_status, "expires_at", datetime.min if expired else datetime.now() + timedelta(seconds=2))):
             controller.decisions.serve()
 
     def place(*, wait=True, selected=name):
@@ -1172,6 +1172,136 @@ def test_peer_link_failure_is_charged_only_to_the_retired_owner(
         replace_job()
     assert regular.link_candidate(key) is regular.record(key) and regular.record(key).job == (29, "get")
     assert source.read_bytes() == b"selected" and not destination.exists()
+
+
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair", ["pair-a"])
+@pytest.mark.parametrize("change", ["current", "incomplete", "expired", "stop", "shutdown", "unserved"])
+def test_reserved_peer_link_rechecks_authority_after_slow_writer(retired_regular, peer_pair, change, monkeypatch):
+    from controller.owner_decisions import DECISION_TIMEOUT
+
+    controller, _, key, source, destination, place, serve = retired_regular
+    controller.scan_authority.local = set()
+    controller._Controller__model_builder.set_unknown_local_path_pair_ids({peer_pair})
+
+    def reject_rename(*_):
+        raise OSError(errno.EINVAL, "unsupported")
+
+    monkeypatch.setattr(placement_publication, "rename_no_replace", reject_rename)
+    with controller.decisions.turn():
+        assert place(wait=False) is Controller.MoveFromStagingResult.DEFERRED
+        job = controller._peer_links._jobs[key]
+        deadline = time.monotonic() + 2
+        while not controller.decisions._pending:
+            assert time.monotonic() < deadline
+            time.sleep(.002)
+        # No foreground caller or lock may be tied to the reserved wait.
+        if change in ("current", "expired", "unserved"):
+            time.sleep(DECISION_TIMEOUT + .15)
+        assert not destination.exists() and source.read_bytes() == b"selected"
+        if change == "stop":
+            controller.queue_command(Controller.Command(Controller.Command.Action.STOP, key))
+        assert not job.future.done()
+        if change == "unserved":
+            # This writer never serves the request. Shutdown must refuse
+            # it even with a controller turn still bound.
+            controller.decisions.close()
+    if change in ("shutdown", "unserved"):
+        before_close = time.monotonic()
+        controller.exit()
+        assert time.monotonic() - before_close < 1
+    else:
+        serve(complete=change != "incomplete", expired=change == "expired")
+    error = job.future.exception(2)
+    controller._peer_links.harvest()
+    assert not controller._peer_links.owns(key)
+    if change == "current":
+        assert error is None and job.committed
+        assert not source.exists() and destination.read_bytes() == b"selected"
+        assert key in controller._Controller__persist.final_move_succeeded_file_names
+    else:
+        assert isinstance(error, placement_publication.MovePublicationDeferred) and not job.committed
+        assert not destination.exists() and source.read_bytes() == b"selected"
+        assert key not in controller._Controller__persist.final_move_succeeded_file_names
+
+
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair", ["pair-a", "pair-b"])
+def test_peer_commands_during_queued_link_decision(retired_regular, peer_pair, monkeypatch):
+    controller, peer_id, key, source, destination, place, serve = retired_regular
+    controller.scan_authority.local = set()
+    controller._Controller__model_builder.set_unknown_local_path_pair_ids({"pair-a"})
+
+    def reject_rename(*_):
+        raise OSError(errno.EINVAL, "unsupported")
+
+    monkeypatch.setattr(placement_publication, "rename_no_replace", reject_rename)
+    with controller.decisions.turn():
+        assert place(wait=False) is Controller.MoveFromStagingResult.DEFERRED
+        job = controller._peer_links._jobs[key]
+        deadline = time.monotonic() + 2
+        while not controller.decisions._pending:
+            assert time.monotonic() < deadline
+            time.sleep(.002)
+        # A request queued during command dispatch waits for its next
+        # service point. Disjoint work still runs and Stop cancels the grant.
+        peer, stop = [], []
+        start = time.monotonic()
+        controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, peer_id, peer))
+        controller.queue_command(_collision_command(Controller.Command.Action.STOP, key, stop))
+        controller._Controller__process_commands()
+        assert [code for code, _ in peer] == [200]
+        assert [code for code, _ in stop] == [503]
+        assert job.cancelled and not job.committed and not job.future.done()
+        print(peer_pair, "queue_ms", (peer[0][1] - start) * 1000, "stop_ms", (stop[0][1] - start) * 1000)
+    serve()
+    assert isinstance(job.future.exception(2), placement_publication.MovePublicationDeferred)
+    controller._peer_links.harvest()
+    assert key not in controller._move_attempts.entries
+    assert source.read_bytes() == b"selected" and not destination.exists()
+
+
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair", ["pair-a"])
+@pytest.mark.parametrize("retired_regular", [("second.bin",)], indirect=True)
+def test_reserved_peer_links_survive_repeated_slow_turns(retired_regular, peer_pair, monkeypatch):
+    controller, _, _, source, destination, place, serve = retired_regular
+    controller.scan_authority.local = set()
+    controller._Controller__model_builder.set_unknown_local_path_pair_ids({peer_pair})
+    attempts = []
+
+    def reject_rename(src, dst):
+        attempts.append(src)
+        raise OSError(errno.EINVAL, "unsupported")
+
+    monkeypatch.setattr(placement_publication, "rename_no_replace", reject_rename)
+    for selected in (source.name, "second.bin"):
+        key = ModelFile.build_file_id(selected, peer_pair)
+        with controller.decisions.turn():
+            assert place(wait=False, selected=selected) is Controller.MoveFromStagingResult.DEFERRED
+            job = controller._peer_links._jobs[key]
+            deadline = time.monotonic() + 2
+            while not controller.decisions._pending:
+                assert time.monotonic() < deadline
+                time.sleep(.002)
+            # Foreground work still times out when a writer cannot service
+            # it. The prepared worker has no such caller waiting for it.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                began = time.monotonic()
+                response = pool.submit(controller.decisions.decide, lambda: pytest.fail("late grant"), False)
+                assert response.result(1.7) is False
+                elapsed = time.monotonic() - began
+                assert elapsed < 1.7
+                time.sleep(max(0, 2.4 - elapsed))
+            assert not job.future.done() and not job.committed
+        serve()
+        assert job.future.result(2) is None
+        controller._peer_links.harvest()
+        assert key in controller._Controller__persist.final_move_succeeded_file_names
+        assert (destination.parent / selected).read_bytes() == b"selected"
+        assert not (source.parent / selected).exists()
+        print("slow_turn_ms", (time.monotonic() - began) * 1000, "foreground_ms", elapsed * 1000)
+    assert attempts == [str(source), str(source.parent / "second.bin")]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires native collision custody")

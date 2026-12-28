@@ -61,19 +61,32 @@ class OwnerDecisions:
 
     def decide(self, check: Callable[[], _Result], unavailable: _Result,
                timeout: float = DECISION_TIMEOUT, *, pre_send: bool = False) -> _Result:
-        if self._closed or timeout <= 0:
+        return self._request(check, unavailable, timeout, pre_send=pre_send)
+
+    def decide_reserved(self, check: Callable[[], bool]) -> bool:
+        """A reserved background worker waits for the writer or shutdown.
+
+        No user request or shared lock may wait on this path. The reservation
+        protects the worker's intent, never the freshness of its evidence.
+        """
+        return self._request(check, False, None, pre_send=False)
+
+    def _request(self, check: Callable[[], _Result], unavailable: _Result,
+                 timeout: float | None, *, pre_send: bool) -> _Result:
+        if self._closed or (timeout is not None and timeout <= 0):
             return unavailable
         if (self._owner is None and not self._scheduled) or self._owner is current_thread():
             return check()
 
-        deadline = monotonic() + timeout
+        deadline = None if timeout is None else monotonic() + timeout
         result: Future[_Result] = Future()
 
         def run() -> None:
             if not result.set_running_or_notify_cancel():
                 return
             try:
-                result.set_result(unavailable if self._closed or monotonic() >= deadline else check())
+                expired = deadline is not None and monotonic() >= deadline
+                result.set_result(unavailable if self._closed or expired else check())
             except BaseException as error:
                 result.set_exception(error)
 
@@ -88,6 +101,8 @@ class OwnerDecisions:
             except Exception:
                 if result.cancel():
                     return unavailable
+        if deadline is None:
+            return result.result()
         try:
             return result.result(timeout=max(0.0, deadline - monotonic()))
         except TimeoutError:

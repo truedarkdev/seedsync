@@ -60,9 +60,10 @@ class _Link:
         )
 
     def _permit(self, link: Callable[[], None]) -> None:
-        # The worker waits for the writer, never the other way around. A
-        # timed-out request cannot execute on a later controller turn.
-        if not self.controller.decisions.decide(self._commit, False):
+        # Keep this prepared intent across long renders. Only the reserved
+        # worker waits. Shutdown refuses an unserved request and the writer
+        # rechecks every ownership and evidence predicate before granting it.
+        if self.cancelled or not self.controller.decisions.decide_reserved(self._commit):
             raise MovePublicationDeferred()
         # The writer committed this one operation while holding the command
         # gate. The reservation excludes overlapping commands and refresh
