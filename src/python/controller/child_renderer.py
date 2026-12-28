@@ -82,6 +82,8 @@ class ChildTransfers:
             root_remote: SystemFile | None, root_local: SystemFile | None, *,
             child_root_scope: tuple[str, tuple[str, ...]],
     ) -> RecentTransferReuse | None:
+        if not self.retention.recent.has_candidate(file_id, child_root_scope[1]):
+            return None
         return self.retention.recent_transfer(
             file_id, remote, local, root_remote, root_local,
             statuses=self.statuses, is_stopped=self.is_stopped, child_root_scope=child_root_scope,

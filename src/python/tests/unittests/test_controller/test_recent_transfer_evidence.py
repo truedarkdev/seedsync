@@ -4,7 +4,7 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 from controller.model_builder import ModelBuilder
-from controller.recent_transfer_evidence import RecentTransferEvidence
+from controller.recent_transfer_evidence import RecentTransferEvidence, snapshot_root_aliases
 from controller.retained_transfer_progress import LiveTransferObservation, _RecentLiveTransferSnapshot, _TransferState
 from lftp import LftpJobStatus
 from model import ModelFile
@@ -25,6 +25,34 @@ def _status(pair, job, size=None, name="release.bin"):
 
 def _snapshot(root_id, job=7, size=70, timestamp=20):
     return _RecentLiveTransferSnapshot(root_id, size, size, 7, 3, job, "pget", size, 100, timestamp)
+
+
+def test_child_candidate_check_tracks_exact_keys_aliases_and_root_rebinding():
+    store = RecentTransferEvidence()
+    root = ModelFile.build_file_id("folder", "one")
+    peer = ModelFile.build_file_id("folder", "two")
+    child = ModelFile.build_file_id("folder/leaf", "one")
+    aliases = snapshot_root_aliases(root)
+    store[peer] = _snapshot(peer)
+    assert not store.has_candidate(child, aliases)
+    # An exact key must still reach the resolver even with a conflicting owner.
+    store[child] = _snapshot(peer)
+    assert store.has_candidate(child, aliases)
+    assert store.resolve(child, root) == (None, None)
+    del store[child]
+    for alias in aliases:
+        store[alias] = _snapshot(peer)
+        assert store.has_candidate(child, aliases)
+        del store[alias]
+        store["folder/leaf"] = _snapshot(alias)
+        store["folder/other"] = _snapshot(alias)
+        assert store.has_candidate(child, aliases)
+        assert store.resolve(child, root) == (None, None)
+        store["folder/other"] = _snapshot(peer)
+        assert store.has_candidate(child, aliases)
+        assert store.resolve(child, root) == (child, _snapshot(root))
+        store.evict_root(root)
+        assert not store.has_candidate(child, aliases)
 
 
 def test_job_lookup_visits_only_the_candidate_root_scope_and_preserves_reset_order():
@@ -142,6 +170,34 @@ def _regular_sources(builder, pairs, *, remote_mtime=_EPOCH):
     builder.set_remote_files(remote)
     builder.set_local_files(local)
     return remote, local
+
+
+def test_unrelated_running_transfer_skips_child_reuse_but_keeps_progress():
+    builder = ModelBuilder(publish_rendered_roots=False)
+    remote, _ = _regular_sources(builder, ("one",))
+    running = _status("one", 7, 70)
+    builder.set_lftp_statuses([running])
+    assert builder.build_model().get_file(running.file_id).transferred_size == 70
+    store = builder._ModelBuilder__recent_live_transfer_snapshots
+    assert store[running.file_id].size_local == 70
+    store.reuse = Mock(wraps=store.reuse)
+    folders = []
+    for pair in ("one", "two"):
+        folder = SystemFile("wide", 32, True)
+        folder.path_pair_id = pair
+        for index in range(32):
+            folder.add_child(SystemFile(f"part-{index}", 1))
+        folders.append(folder)
+    builder.set_remote_files(remote + folders)
+    builder.set_lftp_statuses([_status("one", 7, 85)])
+    model = builder.build_model()
+    assert model.get_file(running.file_id).transferred_size == 85
+    for folder in folders:
+        row = model.get_file(ModelFile.build_file_id(folder.name, folder.path_pair_id))
+        assert row.child_count == 32
+        assert all(child.transferred_size in (None, 0) for child in row.iter_children())
+        children = {child.file_id for child in row.iter_children()}
+        assert children.isdisjoint(call.args[0] for call in store.reuse.call_args_list)
 
 
 def test_builder_scoped_replacement_cannot_resurrect_through_status_absence_or_peer_partial():

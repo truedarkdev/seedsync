@@ -176,6 +176,15 @@ class RecentTransferEvidence(MutableMapping[str, _Snapshot]):
     def root_ids(self) -> Set[str]:
         return self._keys_by_root.keys()
 
+    def has_candidate(self, file_id: str, root_aliases: tuple[str, ...]) -> bool:
+        """Check all key sources in find_snapshot without deciding scope or uniqueness."""
+        if file_id in self._entries:
+            return True
+        for alias in root_aliases:
+            if alias in self._entries or alias in self._keys_by_root:
+                return True
+        return False
+
     def iter_root_keys(self, root_ids: Iterable[str]) -> Iterator[str]:
         for root_id in dict.fromkeys(root_ids):
             yield from self._keys_by_root.get(root_id, ())
