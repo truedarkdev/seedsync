@@ -9,6 +9,7 @@ from typing import NamedTuple
 from model import ModelError, ModelFile
 from system import SystemFile
 
+from .final_leaf_inventory import children_by_identity, exact_scan_name, final_mtime_category
 from .root_render_evidence import RootCoverageObservation
 
 
@@ -61,6 +62,7 @@ class ChildSourcePlan:
         self._root_path = root_path
         self._pair_id = pair_id
         self._active = active
+        self._active_children: dict[int, dict[str, SystemFile | None]] = {}
         self._children: dict[int, _Children] = {}
         self._coverage: dict[tuple[int, int], bool] = {}
         self._content: dict[int, bool] = {}
@@ -87,6 +89,44 @@ class ChildSourcePlan:
         if cached is not None:
             return cached.named()
         return {child.name: child for child in source.iter_children()}
+
+    def mirror_stage(self, child: ChildSourceInput) -> SystemFile | None:
+        """Resolve the Active inode separately from Local or a merged display copy."""
+        selected, remote = child.local, child.remote
+        if (selected is None or remote is None or child.is_dir or child.ancestor_collision
+                or not selected.is_staging or selected.has_staging_collision or selected.scan_incomplete
+                or not exact_scan_name(selected) or not exact_scan_name(remote) or remote.scan_incomplete):
+            return None
+        if selected.status_sidecar_ready:
+            if not (0 < selected.size <= remote.size and selected.status_sidecar_coverage == (selected.size, remote.size)):
+                return None
+        elif (selected.size != remote.size or final_mtime_category(remote.mtime_ns, selected.mtime_ns)
+              not in ("exact", "portable_second_match")):
+            return None
+
+        root = ModelFile.build_file_id(self._root_path, self._pair_id)
+        active = self._active.get(root)
+        if active is None or active.path_pair_id != self._pair_id or active.name != self._root_path:
+            return None
+        for part in child.full_path.split(os.sep)[1:]:
+            if (not active.is_dir or not active.is_staging or active.has_staging_collision
+                    or active.scan_incomplete or not exact_scan_name(active)):
+                return None
+            names = self._active_children.get(id(active))
+            if names is None:
+                names = self._active_children[id(active)] = children_by_identity(active)
+            active = names.get(part)
+            if active is None:
+                return None
+        if (active.is_dir or not active.is_staging or not exact_scan_name(active) or active.name != remote.name
+                or active.scan_incomplete or active.has_staging_collision or active.active_stat_witness is None
+                or len(active.active_stat_witness) != 5
+                or (selected.active_stat_witness is not None and selected.active_stat_witness != active.active_stat_witness)):
+            return None
+        if active.status_sidecar_ready and (not 0 < active.size <= remote.size
+                                            or active.status_sidecar_coverage != (active.size, remote.size)):
+            return None
+        return active
 
     def local_origin(self) -> tuple[str, bool]:
         """Classify selected Local custody, sharing directory reads with coverage and rendering."""

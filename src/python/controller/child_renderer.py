@@ -19,7 +19,9 @@ from .input_arbitration_witness import InputArbitrationWitness, RootInputWitness
 from .lftp_status_intake import PendingMeasurement
 from .model_row_projection import _RenderedTransfer, apply_path_pair_metadata, fill_model_file, is_stoppable_model_file
 from .recent_transfer_evidence import RecentTransferReuse, snapshot_root_aliases
-from .retained_transfer_progress import LiveTransferObservation, SourceVersion, _RecentLiveTransferSnapshot, _TransferState
+from .retained_transfer_progress import (
+    LiveTransferObservation, MirrorCheckpoint, SourceVersion, _RecentLiveTransferSnapshot, _TransferState,
+)
 from .split_root_progress import project_transfer
 from .transfer_retention import StopSource, TransferRetention, read_transfer_state, resolve_transfer_root_id
 
@@ -87,13 +89,18 @@ class ChildTransfers:
 
     def mirror_handoff_bytes(
             self, file_id: str, status: TransferStatus | None, remote: SystemFile | None, local: SystemFile | None,
+            selected: SystemFile | None,
     ) -> int | None:
         """A child can leave a running mirror before Active reads its last checkpoint."""
         snapshot = self.retention.recent.get(file_id)
         if snapshot is None or snapshot.stage_checkpoint is None:
             return None
-        witness, checkpoint = snapshot.stage_checkpoint
+        witness, checkpoint, prior_selected, disputed = snapshot.stage_checkpoint
+        if disputed:
+            return None
+        selected_bytes = selected.size if selected is not None and selected.status_sidecar_ready else None
         size = snapshot.size_local
+        current = local.active_stat_witness if local is not None else None
         if (status is not None and not isinstance(status, PendingMeasurement)
                 and status.type == TransferKind.FOLDER_WORK and status.state == TransferStatus.State.RUNNING
                 and snapshot.root_file_id == status.file_id and snapshot.lftp_job_id == status.id
@@ -101,7 +108,8 @@ class ChildTransfers:
                 and not self.retention.revoked_identity(status.file_id, status.id, status.type)
                 and not self.retention.revoked_identity(file_id, status.id, status.type)
                 and remote is not None and local is not None and snapshot.source == SourceVersion.of(remote)
-                and local.active_stat_witness == witness and local.is_staging and not local.has_staging_collision
+                and (selected_bytes is None or prior_selected is not None and selected_bytes >= prior_selected)
+                and snapshot.stage_checkpoint.owns(local) and local.is_staging and not local.has_staging_collision
                 and not local.scan_incomplete and not remote.scan_incomplete and exact_scan_name(local)
                 and exact_scan_name(remote) and remote.name == local.name and not local.is_dir and not remote.is_dir
                 and size is not None and 0 < size < remote.size and 0 < checkpoint <= remote.size
@@ -109,35 +117,69 @@ class ChildTransfers:
                 and snapshot.measurement.size_remote == remote.size):
             if local.status_sidecar_ready:
                 if local.status_sidecar_coverage == (local.size, remote.size) and checkpoint <= local.size:
-                    if local.size > checkpoint:
-                        self.retention.recent[file_id] = replace(snapshot, stage_checkpoint=(witness, local.size))
+                    if local.size > checkpoint or selected_bytes != prior_selected:
+                        self.retention.recent[file_id] = replace(
+                            snapshot, stage_checkpoint=MirrorCheckpoint(witness, local.size, selected_bytes),
+                        )
                     return max(size, local.size)
             elif local.size == remote.size and final_mtime_category(remote.mtime_ns, local.mtime_ns) in (
                     "exact", "portable_second_match"):
+                if current != witness or selected_bytes != prior_selected:
+                    self.retention.recent[file_id] = replace(
+                        snapshot, stage_checkpoint=MirrorCheckpoint(current, checkpoint, selected_bytes),
+                    )
                 return max(size, checkpoint)
-        # Discard only the display association. Later scans cannot revive
-        # this checkpoint after an explicit reset or a different owner.
-        self.retention.recent[file_id] = replace(snapshot, stage_checkpoint=None)
+        # Keep the rejection until a fresh measurement can bind both
+        # observations again. Dropping it would revive the old subset floor.
+        self.retention.recent[file_id] = replace(snapshot, stage_checkpoint=snapshot.stage_checkpoint._replace(disputed=True))
         return None
+
+    @staticmethod
+    def _rebinds_checkpoint(
+            active: int, selected: int | None, measured: _TransferState,
+            previous: _RecentLiveTransferSnapshot | None, total: int,
+    ) -> bool:
+        # Agreement between two reset scans alone cannot validate a repeated
+        # pre-reset sample. Require agreement with the new baseline or
+        # progress from a positive count that both scans have reached.
+        size = measured.size_local
+        if selected != active or measured.size_remote != total or size is None or not active <= size <= total:
+            return False
+        prior = previous.measurement if previous is not None else None
+        before = prior.size_local if prior is not None else None
+        return size == active or (before is not None and 0 < before <= active < size)
 
     def write_row(
             self, row: ModelFile, remote: SystemFile | None, local: SystemFile | None,
             transfer: _TransferState | None, *, live_observation: LiveTransferObservation | None,
-            file_id: str, remote_has_content: bool, ancestor_collision: bool = False,
+            file_id: str, remote_has_content: bool, mirror_stage: SystemFile | None = None,
+            reset_checkpoint: bool = False,
     ) -> _RenderedTransfer:
         if transfer is not None and live_observation is not None:
             checkpoint = None
-            if (not ancestor_collision and live_observation.status.type == TransferKind.FOLDER_WORK
-                    and local is not None and remote is not None and not local.is_dir and not remote.is_dir
-                    and exact_scan_name(local) and exact_scan_name(remote) and local.name == remote.name
-                    and local.is_staging and local.status_sidecar_ready and local.active_stat_witness is not None
-                    and not local.has_staging_collision and not local.scan_incomplete and not remote.scan_incomplete
-                    and type(remote.mtime_ns) is int and local.status_sidecar_coverage == (local.size, remote.size)):
-                checkpoint = local.active_stat_witness, local.size
+            if reset_checkpoint:
+                # A missing Active scan must not erase the rejection and
+                # revive the old subset floor on the next measurement.
+                prior = self.retention.recent.get(file_id)
+                if prior is not None and prior.stage_checkpoint is not None:
+                    checkpoint = prior.stage_checkpoint._replace(disputed=True)
+            if mirror_stage is not None and remote is not None and type(remote.mtime_ns) is int:
+                if mirror_stage.status_sidecar_ready:
+                    selected = local.size if local is not None and local.status_sidecar_ready else None
+                    if not reset_checkpoint or self._rebinds_checkpoint(
+                            mirror_stage.size, selected, live_observation.raw, prior, remote.size,
+                    ):
+                        checkpoint = MirrorCheckpoint(mirror_stage.active_stat_witness, mirror_stage.size, selected)
+                elif (transfer.size_local and self.mirror_handoff_bytes(
+                        file_id, live_observation.status, remote, mirror_stage, local,
+                ) is not None):
+                    # A final measured row can arrive after the sidecar left.
+                    # Preserve the already verified association with that inode.
+                    checkpoint = self.retention.recent[file_id].stage_checkpoint
             snapshot = self.retention.recent.record(
                 file_id, live_observation.file_id, transfer, live_observation.raw,
                 live_observation.status.id, live_observation.status.type.value,
-                self.retention.revoked, merge_matching_subset_floor=True, resolve_root_alias=False,
+                self.retention.revoked, merge_matching_subset_floor=not reset_checkpoint, resolve_root_alias=False,
                 source=SourceVersion.of(remote) if remote is not None else None, stage_checkpoint=checkpoint,
             )
             if snapshot is not None:
@@ -264,15 +306,30 @@ class ChildRenderer:
             _child_model_file.state = rendering.state
             _child_arbitration_source = rendering.source
 
+            # A selected Local root or merged copy can lack Active's inode
+            # identity. Keep it as the display source and bind only progress
+            # evidence to the exact live scanner path.
+            mirror_stage = None
+            if (root_transfers is not None and _child_status is None and not finalized
+                    and status is not None and status.type == TransferKind.FOLDER_WORK
+                    and (observation is not None or _child_file_id in self.transfers.retention.recent)):
+                mirror_stage = sources.mirror_stage(child)
+            reset_checkpoint = False
             if observation is not None and not _ancestor_has_staging_collision and not _is_dir:
+                previous = (self.transfers.retention.recent.get(_child_file_id) or
+                            self.transfers.retention.stopped.get(_child_file_id))
+                if (observation.status.type == TransferKind.FOLDER_WORK and previous is not None
+                        and previous.stage_checkpoint is not None
+                        and previous.stage_checkpoint.regressed(mirror_stage, _local_child)):
+                    # A fresh measurement still counts. Neither a retained
+                    # subset floor nor a lagging scan may inflate it.
+                    reset_checkpoint = True
+                    previous = None
                 _child_current_transfer_state = project_transfer(
-                    observation.raw, _remote_child, _local_child,
-                    self.transfers.retention.recent.get(_child_file_id) or
-                    self.transfers.retention.stopped.get(_child_file_id),
+                    observation.raw, _remote_child, _local_child, previous,
                     observation.status.id, observation.status.type,
                     self.transfers.checkpoint_bytes(_child_file_id, _remote_child, _local_child, observation.raw),
                 )
-            # fill the rest
             transfer = self.transfers.write_row(
                 _child_model_file,
                 _remote_child,
@@ -280,17 +337,21 @@ class ChildRenderer:
                 _child_current_transfer_state or _child_recent_transfer_state,
                 live_observation=observation,
                 file_id=_child_file_id,
-                remote_has_content=sources.has_remote_content(_remote_child), ancestor_collision=_ancestor_has_staging_collision,
+                remote_has_content=sources.has_remote_content(_remote_child), mirror_stage=mirror_stage,
+                reset_checkpoint=reset_checkpoint,
             )
             # Select one display count before the existing directory barriers.
             # A retired counter cannot supply speed, ETA or completion proof.
-            if rendering.source == "queued_by_root_state" and self.transfers.retention.recent:
-                eligible = (root_transfers is not None and _child_status is None
-                            and not _ancestor_has_staging_collision and not finalized)
+            # The last verification row may have an offset but no measured bytes.
+            counterless = (rendering.source == "live_status" and observation is not None
+                           and observation.raw.size_local is None and observation.raw.percent_local is None)
+            if (rendering.source == "queued_by_root_state" or counterless) and self.transfers.retention.recent:
+                eligible = (mirror_stage is not None and (not counterless or
+                            observation.raw.size_remote in (None, _remote_child.size)))
                 retained = self.transfers.mirror_handoff_bytes(
-                    _child_file_id, status if eligible else None, _remote_child, _local_child,
+                    _child_file_id, status if eligible else None, _remote_child, mirror_stage, _local_child,
                 )
-                if retained is not None:
+                if retained is not None and retained > (_child_model_file.transferred_size or 0):
                     _child_model_file.transferred_size = retained
                     transfer = _RenderedTransfer(False, retained)
             if transfer.leaf_bytes is not None:

@@ -13,7 +13,7 @@ from model.transfer import TransferKind, TransferStatus
 from model import ModelError
 
 from .retained_transfer_progress import (
-    LiveTransferObservation, SourceVersion, _RecentLiveTransferSnapshot, _TransferState, normalize_download_progress,
+    LiveTransferObservation, MirrorCheckpoint, SourceVersion, _RecentLiveTransferSnapshot, _TransferState, normalize_download_progress,
     select_recent_snapshot_key, snapshot_matches_job,
 )
 
@@ -238,7 +238,7 @@ class RecentTransferEvidence(MutableMapping[str, _Snapshot]):
             self, file_id: str, root_file_id: str, state: _TransferState, raw: _TransferState | None,
             job_id: int | None, job_type: str | None, revoked: _RevokedJobs, *,
             merge_matching_subset_floor: bool, resolve_root_alias: bool, source: SourceVersion | None = None,
-            stage_checkpoint: tuple[tuple[int, int, int, int, str], int] | None = None,
+            stage_checkpoint: MirrorCheckpoint | None = None,
     ) -> _Snapshot | None:
         if state.size_local is None or _revoked(revoked, (job_id, job_type), root_file_id):
             return None

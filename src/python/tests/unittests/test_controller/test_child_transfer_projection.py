@@ -9,7 +9,7 @@ import pytest
 
 from controller.model_builder import ModelBuilder
 from controller.model_query import capture_model_page, render_model_records
-from controller.scan import MultiPathActiveScanner
+from controller.scan import LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner
 from lftp import LftpJobStatus, LftpJobStatusParser
 from model import ModelFile
 from system import SystemFile
@@ -457,3 +457,139 @@ def test_child_checkpoint_replacement_with_equal_scan_metadata(layout, change):
     builder.set_active_files([files(change)], check_layout=layout)
     assert not builder.has_changes()
     assert row() == (990 if change == "unchanged" else 970)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Active scan witnesses")
+@pytest.mark.parametrize("event", [
+    "local", "mixed", "temporary", "new_inode", "wrong_time", "missing_active", "active_reset",
+    "live_old", "live_new", "both_reset", "missing_live", "tiny_decline",
+    "alias_collision", "late_measurement", "late_replacement", "selected_reset", "selected_regression", "lagging_local",
+])
+def test_mirror_verification_retains_only_the_same_active_file(tmp_path, event):
+    final, stage = tmp_path / "final", tmp_path / "stage"
+    final.mkdir()
+    folder = stage / "bundle"
+    folder.mkdir(parents=True)
+    temporary = event in ("temporary", "new_inode", "wrong_time", "alias_collision", "late_replacement")
+    payload = folder / ("a.lftp" if temporary else "a")
+    payload.write_bytes(b"a" * 1000)
+    checkpoint = folder / (payload.name + ".lftp-pget-status")
+    checkpoint.write_text("size=1000\n0.pos=970\n")
+    stamp = 1_700_000_000_000_000_000
+    if event == "mixed":
+        (final / "bundle").mkdir()
+        sibling = final / "bundle" / "b"
+        sibling.write_bytes(b"b" * 100)
+        os.utime(sibling, ns=(stamp,) * 2)
+    remote = SystemFile("bundle", 1100, True)
+    remote.path_pair_id = "one"
+    remote.add_child(SystemFile("a", 1000, mtime_ns=stamp + 123))
+    remote.add_child(SystemFile("b", 100, mtime_ns=stamp + 123))
+    local = MultiPathLocalScanner([LocalScanner(str(final), True, staging_path=str(stage), path_pair_id="one")])
+    active = MultiPathActiveScanner({"one": str(stage)}, use_temp_file=True)
+    active.set_active_files([("bundle", "one", "one")])
+    builder = ModelBuilder()
+    builder.set_remote_files([remote])
+    key = file_id("one", "bundle")
+
+    def render(progress="", *, read_local=True, active_roots=None):
+        job, = LftpJobStatusParser().parse(
+            "[1] queue (sftp://user:@localhost)\nsftp://user:@localhost/remote\nQueue is running.\n"
+            "[2] mirror -c /remote/bundle /local/ -- 990/1100 (90%)\n"
+            + ("\\transfer `a'\n`a'" + progress + "\n" if progress else "")
+        )
+        job.path_pair_id = "one"
+        builder.set_lftp_statuses([job])
+        if read_local:
+            builder.set_local_files(local.scan())
+        builder.set_active_files(active.scan() if active_roots is None else active_roots)
+        builder.request_rebuild()
+        model = builder.build_model()
+        rows = render_model_records(capture_model_page(model, "one", 10, None, None, key))["records"]
+        return next(row for row in rows if row["name"] == "a")
+
+    first = render(", got 990 of 1000 (99%) 5K/s eta:1s")
+    assert first["transferred_size"] == 990 and first["local_size"] == 970
+    selected = builder._ModelBuilder__build_effective_local_files()[key]
+    assert next(f for f in selected.iter_children() if f.name == "a").active_stat_witness is None
+    verifying = render(" at 250 (25%) 5K/s [Receiving data->Verifying...]")
+    assert verifying["state"] == "downloading" and verifying["transferred_size"] == 990
+    if event == "missing_active":
+        assert render(active_roots=[])["transferred_size"] == 970
+        return
+    if event == "tiny_decline":
+        checkpoint.write_text("size=1000\n0.pos=100\n")
+        assert render(", got 989 of 1000 (98%)")["transferred_size"] == 989
+        assert render(" at 25 (2%) 5K/s [Receiving data->Verifying...]")["transferred_size"] is None
+        assert render()["transferred_size"] == 100
+        assert render(", got 110 of 1000 (11%)")["transferred_size"] == 110
+        checkpoint.write_text("size=1000\n0.pos=110\n")
+        assert render(", got 120 of 1000 (12%)")["transferred_size"] == 120
+        assert render()["transferred_size"] == 120
+        return
+    if event in ("both_reset", "missing_live"):
+        missing = [] if event == "missing_live" else None
+        checkpoint.write_text("size=1000\n0.pos=100\n")
+        for _ in range(2):
+            assert render(", got 990 of 1000 (99%)", active_roots=missing)["transferred_size"] == 990
+        if missing is not None:
+            assert render(", got 100 of 1000 (10%)", active_roots=missing)["transferred_size"] == 100
+        assert render(" at 25 (2%) 5K/s [Receiving data->Verifying...]", active_roots=missing)["transferred_size"] is None
+        assert render(active_roots=missing)["transferred_size"] == 100
+        checkpoint.write_text("size=1000\n0.pos=110\n")
+        assert render(", got 110 of 1000 (11%)")["transferred_size"] == 110
+        assert render()["transferred_size"] == 110
+        return
+    if event in ("live_old", "live_new"):
+        prior = active.scan()
+        checkpoint.write_text("size=1000\n0.pos=100\n")
+        count = 990 if event == "live_old" else 100
+        for _ in range(2):
+            measured = render(f", got {count} of 1000 ({count // 10}%)", active_roots=prior)
+            assert measured["transferred_size"] == count
+        waiting = render(" at 25 (2%) 5K/s [Receiving data->Verifying...]", active_roots=prior)
+        assert waiting["transferred_size"] is None
+        assert render(active_roots=prior)["transferred_size"] == 100
+        assert render(", got 110 of 1000 (11%)")["transferred_size"] == 110
+        # Only the fresh 100-byte report is corroborated by the new scans.
+        assert render()["transferred_size"] == (110 if event == "live_new" else 100)
+        return
+    if event == "lagging_local":
+        checkpoint.write_text("size=1000\n0.pos=980\n")
+        assert render(read_local=False)["transferred_size"] == 990
+        return
+    if event == "selected_regression":
+        prior = active.scan()
+        checkpoint.write_text("size=1000\n0.pos=100\n")
+        assert render(active_roots=prior)["transferred_size"] == 100
+        assert render(", got 110 of 1000 (11%)")["transferred_size"] == 110
+        assert render()["transferred_size"] == 100
+        return
+    if event in ("active_reset", "selected_reset"):
+        prior = active.scan()
+        checkpoint.write_text("size=1000\n0.pos=0\n")
+        if event == "active_reset":
+            assert render(read_local=False)["transferred_size"] == 970
+        else:
+            assert render(active_roots=prior)["transferred_size"] == 0
+        return
+    if event == "alias_collision":
+        (folder / "a").write_bytes(b"other")
+        assert render(read_local=False)["transferred_size"] == 970
+        return
+    assert render()["transferred_size"] == 990
+    checkpoint.unlink()
+    if event in ("new_inode", "late_replacement"):
+        payload = folder / "a"
+        payload.write_bytes(b"b" * 1000)
+        (folder / "a.lftp").unlink()
+    elif temporary:
+        payload = payload.rename(folder / "a")
+    os.utime(payload, ns=(stamp + 2_000_000_000 if event == "wrong_time" else stamp,) * 2)
+    if event in ("late_measurement", "late_replacement"):
+        assert render(", got 995 of 1000 (99%) 5K/s eta:1s")["transferred_size"] == 995
+    row = render()
+    assert row["state"] == "queued" and not row["final_move_succeeded"]
+    assert row["local_size"] == 1000 and row["downloading_speed"] is None and row["eta"] is None
+    expected = {"new_inode": None, "wrong_time": None, "late_replacement": None, "late_measurement": 995}
+    assert row["transferred_size"] == expected.get(event, 990)

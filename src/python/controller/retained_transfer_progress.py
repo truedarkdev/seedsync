@@ -30,6 +30,28 @@ class SourceVersion(NamedTuple):
         return cls(source.is_dir, source.size, modified)
 
 
+class MirrorCheckpoint(NamedTuple):
+    """The two scanners can progress independently on the same staged child."""
+
+    witness: tuple[int, int, int, int, str]
+    active_bytes: int
+    selected_bytes: int | None
+    disputed: bool = False
+
+    def owns(self, active: SystemFile) -> bool:
+        current = active.active_stat_witness
+        return current == self.witness or (
+            current is not None and self.witness[4] == "temporary_ctime" and current[4] == "named_ctime"
+            and self.witness[:4] == current[:4] and current[3] == 1 and not active.status_sidecar_ready
+        )
+
+    def regressed(self, active: SystemFile | None, selected: SystemFile | None) -> bool:
+        return (self.disputed or active is None or selected is None or not self.owns(active)
+                or (active.status_sidecar_ready and active.size < self.active_bytes)
+                or (selected.status_sidecar_ready and
+                    (self.selected_bytes is None or selected.size < self.selected_bytes)))
+
+
 @dataclass(frozen=True)
 class _RecentLiveTransferSnapshot:
     root_file_id: str
@@ -48,7 +70,7 @@ class _RecentLiveTransferSnapshot:
     measurement: _TransferState | None = field(default=None, compare=False, repr=False)
     frozen_folder: bool = False
     # Active scanner identity and parsed coverage at the last measured mirror child.
-    stage_checkpoint: tuple[tuple[int, int, int, int, str], int] | None = field(
+    stage_checkpoint: MirrorCheckpoint | None = field(
         default=None, compare=False, repr=False,
     )
 
